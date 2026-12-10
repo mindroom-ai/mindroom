@@ -30,6 +30,7 @@ __all__ = [
     "check_current_execution_authority",
     "current_job_call",
     "enclosing_grant",
+    "without_tool_call_authority",
 ]
 
 
@@ -79,7 +80,7 @@ _CALL: ContextVar[_BoundCall | None] = ContextVar("tool_job_call", default=None)
 
 
 @contextmanager
-def _bound_call(current: _BoundCall) -> Iterator[None]:
+def _bound_call(current: _BoundCall | None) -> Iterator[None]:
     token = _CALL.set(current)
     try:
         yield
@@ -106,6 +107,13 @@ def enclosing_grant() -> Iterator[None]:
         yield
         return
     with _bound_call(replace(current, entering=False)):
+        yield
+
+
+@contextmanager
+def without_tool_call_authority() -> Iterator[None]:
+    """Do not carry an outer call's grant or consumption identity into a workflow node's scope."""
+    with _bound_call(None):
         yield
 
 

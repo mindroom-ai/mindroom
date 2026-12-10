@@ -1461,6 +1461,54 @@ class WorkflowEngine:
         except SupersededAttemptError:
             raise WorkflowRunStoreError(_TAKEN.format(run_id=run_id)) from None
 
+    @asynccontextmanager
+    async def publish_settlements(
+        self,
+        run_id: str,
+        publish: Callable[[int], Awaitable[None]],
+        *,
+        revision: int,
+    ) -> AsyncIterator[None]:
+        """Reconcile progress from durable settlements at attachment, on notification, and at exit."""
+        loop = asyncio.get_running_loop()
+        changed = asyncio.Event()
+        changed.set()
+        stop = False
+
+        async def forward() -> None:
+            published = revision
+            delay = _STOP_POLL_SECONDS
+            while True:
+                await changed.wait()
+                changed.clear()
+                final = stop
+                try:
+                    current = await run_blocking_until_complete(self.store.settlement_revision, run_id)
+                    if current > published:
+                        await publish(current)
+                        published = current
+                except Exception:
+                    logger.warning("Could not publish workflow progress revision", run_id=run_id, exc_info=True)
+                    if not stop:
+                        with suppress(TimeoutError):
+                            async with asyncio.timeout(delay):
+                                await changed.wait()
+                        delay = min(delay * 2, 1.0)
+                        changed.set()
+                else:
+                    delay = _STOP_POLL_SECONDS
+                if final:
+                    return
+
+        with self.store.observe_node_settlements(run_id, partial(loop.call_soon_threadsafe, changed.set)):
+            task = asyncio.create_task(forward(), name=f"workflow-progress:{run_id}")
+            try:
+                yield
+            finally:
+                stop = True
+                changed.set()
+                await wait_for_future_until_complete(task)
+
     async def wait(
         self,
         run_id: str,

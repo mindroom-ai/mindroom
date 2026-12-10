@@ -8,7 +8,7 @@ import json
 from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from concurrent.futures import Future
-from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, closing, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -41,6 +41,7 @@ from mindroom._headless_team import run_detached_team
 from mindroom._headless_workflow import (
     execute_tool_workflow,
     execute_workflow,
+    prepare_workflow_job,
     recover_tool_workflows,
     workflow_problems,
 )
@@ -73,13 +74,16 @@ from mindroom.budgets.run_budget import (
 )
 from mindroom.config.database import StoreDatabaseConfig
 from mindroom.constants import tracking_dir
+from mindroom.delegation.cost import SubagentCost
 from mindroom.delegation.lifecycle import detached_child_run_scope, running_child_run
 from mindroom.delegation.steering import MAX_STEERING_CHARS, SteeringMailbox
 from mindroom.entity_resolution import persist_offline_entity_accounts
 from mindroom.file_locks import release_file_lock, try_exclusive_file_lock
 from mindroom.history.session_context import create_scope_session_storage, scope_session_database_path
+from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import HistoryScope
 from mindroom.hooks.context import HookBindings
+from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.hooks.registry import HookRegistryState
 from mindroom.http_pool import runtime_http_pool
 from mindroom.legacy_state_root_records import migrate_state_root_records
@@ -105,7 +109,9 @@ from mindroom.response_turn import TurnSinks, detached_turn_context
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.script_runs.manager import ScriptRunManagerError
 from mindroom.session_storage.agent_storage import session_database_settings
+from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.storage_format import StorageFormatError
+from mindroom.tool_jobs.detached import DetachedJobTurn, DetachedSessionJobs
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.output_files import tool_workdir
@@ -140,6 +146,8 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import TurnCompleted
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.mcp.manager import MCPServerManager
+    from mindroom.session_storage.store import ConversationStore
+    from mindroom.tool_jobs.runtime import BackgroundJob
     from mindroom.tool_system.authoring import Toolkit
     from mindroom.tool_system.events import StreamInputChunk
     from mindroom.tool_system.plugins import ConfigPlugins
@@ -584,6 +592,7 @@ class _OpenSession:
     tools: ToolRegistry
     mcp: MCPServerManager | None
     reachable: frozenset[str]
+    jobs: DetachedSessionJobs | None
 
     def approval_plan(
         self,
@@ -605,9 +614,13 @@ class _TurnControl:
     budget_stopped: bool = False
     final_text_at_cost_limit: str | None = None
     record: AnyRunRecord | None = None
+    turn_recorder: TurnRecorder = field(default_factory=TurnRecorder)
+    subagent_cost: SubagentCost = field(default_factory=SubagentCost)
     send_finished: asyncio.Future[None] = field(default_factory=lambda: asyncio.get_running_loop().create_future())
     steering: SteeringMailbox[str] = field(default_factory=SteeringMailbox)
     interrupted: asyncio.Event = field(default_factory=asyncio.Event)
+    jobs: DetachedJobTurn | None = None
+    staged_notice: tuple[LoopState, str, tuple[BackgroundJob, ...]] | None = None
     # A note is visible to compaction before it is acknowledged at request start.
     staged: tuple[LoopState, str, int] | None = None
 
@@ -641,6 +654,18 @@ class _TurnControl:
             )
         return self.budget_stopped
 
+    @staticmethod
+    def _stage(state: LoopState, message: Message) -> tuple[LoopState, str]:
+        state.staged_message_ids.add(message.id)
+        state.messages.append(message)
+        return state, message.id
+
+    @staticmethod
+    def _unstage(state: LoopState, message_id: str, *, keep_message: bool = False) -> None:
+        if not keep_message:
+            state.messages[:] = [message for message in state.messages if message.id != message_id]
+        state.staged_message_ids.remove(message_id)
+
     async def before_compaction(self, state: LoopState) -> SendRequest | EndRun:
         if self.record_spend(state.record):
             return EndRun("interrupted")
@@ -651,24 +676,88 @@ class _TurnControl:
                 content=f"[Steering update]\n{update}",
                 meta=MessageMeta(parent_steering=True),
             )
-            self.staged = state, message.id, len(notes)
-            state.staged_message_ids.add(message.id)
-            state.messages.append(message)
+            self.staged = (*self._stage(state, message), len(notes))
+        if self.jobs is not None and (runtime := self.jobs.session.runtime) is not None:
+            session = self.jobs.session
+            if ended := session.reserve_notices(await runtime.ended_for_owner(session.lead)):
+                text = "\n".join(f"- {job.job_id}: {job.status}" for job in ended)
+                message = runtime_enrichment_message(
+                    "background_jobs",
+                    f'Background jobs ended:\n{text}\nUse job(action="collect") or job(action="wait") to read results.',
+                    event="handoff",
+                )
+                self.staged_notice = (*self._stage(state, message), ended)
         return SendRequest()
 
     def request_started(self) -> None:
+        self._finish_notice(delivered=True)
         if self.staged is not None:
             state, message_id, count = self.staged
-            state.staged_message_ids.remove(message_id)
+            self._unstage(state, message_id, keep_message=True)
             self.steering.drain(count)
             self.staged = None
+        if self.jobs is not None and not self.jobs.frozen and not self.steering.has_pending:
+            self.jobs.released.clear()
+            self.jobs.binding_released.clear()
 
     def discard_unsent(self) -> None:
+        self._finish_notice(delivered=False)
         if self.staged is not None:
             state, message_id, _count = self.staged
-            state.messages[:] = [message for message in state.messages if message.id != message_id]
-            state.staged_message_ids.remove(message_id)
+            self._unstage(state, message_id)
             self.staged = None
+
+    def _finish_notice(self, *, delivered: bool) -> None:
+        if self.staged_notice is not None:
+            assert self.jobs is not None
+            state, message_id, ended = self.staged_notice
+            self._unstage(state, message_id)
+            self.jobs.session.finish_notices(ended, delivered=delivered)
+            self.staged_notice = None
+
+    @asynccontextmanager
+    async def job_lifetime(self, paths: RuntimePaths, session_id: str) -> AsyncIterator[None]:
+        """Drain before making a result or leaving this send's budget and execution scopes."""
+        unwinding = False
+        try:
+            yield
+        except BaseException:
+            unwinding = True
+            raise
+        finally:
+            if (jobs := self.jobs) is not None:
+                self.settle()
+                jobs.freeze()
+                try:
+                    await run_coroutine_until_complete(self._drain_jobs(jobs, paths, session_id))
+                except Exception:
+                    if not unwinding and not self.task.cancelling():
+                        raise
+                    logger.exception("Headless background job teardown failed while unwinding")
+
+    async def _drain_jobs(self, jobs: DetachedJobTurn, paths: RuntimePaths, session_id: str) -> None:
+        await jobs.close_turn()
+        # The turn driver names the final replay row even on failure; a budget's last sampled record need not be it.
+        run_id = self.turn_recorder.run_id
+        if jobs.session.runtime is None or run_id is None or not (changes := self.subagent_cost.to_metadata()):
+            return
+        identity = jobs.session.lead
+
+        def patch(store: ConversationStore) -> None:
+            with closing(store):
+                store.patch_run_metadata(session_id, run_id, changes)
+
+        await run_session_storage_operation(
+            partial(
+                create_scope_session_storage,
+                scope=HistoryScope(kind="agent", scope_id=identity.agent_name),
+                config=self.config,
+                runtime_paths=paths,
+                execution_identity=identity,
+            ),
+            patch,
+            session_id=session_id,
+        )
 
     async def continue_after_text(self, state: LoopState, turn: TurnCompleted) -> TextContinuation:
         if self.record_spend(state.record):
@@ -792,7 +881,21 @@ async def _open_session(
         await stack.enter_async_context(_headless_http_connections())
         if storage is None:
             await stack.enter_async_context(temporary_storage_live_sessions(paths.storage_root))
-        return _OpenSession(stack.pop_all(), authority, identity, workdir, tools, mcp, reachable)
+
+        def private_of() -> tuple[Path, ...]:
+            workspace = DetachedToolRuntime(authority, identity).agent_workspace_root(create=False).resolve()
+            return (paths.storage_root.resolve(), workspace, *(() if workdir is None else (workdir,)))
+
+        jobs = None
+        if (
+            scope.kind == "agent"
+            and not minimal
+            and not workflow_problems(config, paths)
+            and "workflow" in resolve_agent_tools(config, name, tools).tool_names
+        ):
+            job_stack = await stack.enter_async_context(AsyncExitStack())
+            jobs = DetachedSessionJobs(job_stack, identity, outside=private_of)
+        return _OpenSession(stack.pop_all(), authority, identity, workdir, tools, mcp, reachable, jobs)
 
 
 @asynccontextmanager
@@ -1069,6 +1172,8 @@ class HeadlessSession:
             raise RuntimeError(msg)
         if (opened := self._open) is not None:
             self._open = None
+            if self._active is not None and self._active.jobs is not None:
+                self._active.jobs.freeze()
             self._close_task = asyncio.create_task(self._teardown(opened))
         if self._close_task is not None:
             await wait_for_future_until_complete(self._close_task)
@@ -1169,7 +1274,7 @@ class HeadlessSession:
             structured=structured,
         )
 
-    async def _send(
+    async def _send(  # noqa: PLR0915 - One send owns the model loop, turn scopes, and result finalization.
         self,
         opened: _OpenSession,
         prompt: str,
@@ -1210,18 +1315,23 @@ class HeadlessSession:
             )
             owner_run = OwnerRun(OwnerRunOption.GOAL, f"headless:{turn.correlation_id}") if effective_goal else None
             if not workflow_problems(config, paths):
+                if opened.jobs is not None:
+                    control.jobs = DetachedJobTurn(opened.jobs, turn.correlation_id)
+                bind_workflow = partial(
+                    partial,
+                    workdir=opened.workdir,
+                    mcp=opened.mcp,
+                    headers=partial(_headers_scope, agent, effective_headers),
+                )
                 authority = replace(
                     authority,
+                    job_host=control.jobs,
                     workflow_host=HeadlessWorkflowHost(
                         lead=identity,
                         correlation_id=turn.correlation_id,
-                        execute=partial(
-                            execute_tool_workflow,
-                            workdir=opened.workdir,
-                            mcp=opened.mcp,
-                            headers=partial(_headers_scope, agent, effective_headers),
-                        ),
+                        execute=bind_workflow(execute_tool_workflow),
                         recover=recover_tool_workflows,
+                        prepare_job=bind_workflow(prepare_workflow_job),
                     ),
                 )
             observer = None if on_event is None else _Events(on_event, include_reasoning).emit
@@ -1235,29 +1345,32 @@ class HeadlessSession:
 
             with run_cost_budget_scope(cost_budget), wall_time_budget_scope(self._wall_budget):
                 async with _turn_scope(opened, authority, effective_headers, minimal=self._minimal):
-                    result = await ai_response(
-                        replace(
-                            turn,
-                            show_tool_calls=False,
-                            show_reasoning=include_reasoning,
-                            agent_mode="minimal" if self._minimal else "standard",
-                            model_prompt=None if structured is None else structured.model_prompt,
-                            preserve_raw_prompt=structured is not None,
-                            owner_run=owner_run,
-                        ),
-                        paths,
-                        config,
-                        sinks=TurnSinks(
-                            model_call_budget=budget,
-                            loop_control=control,
-                            inline_tool_approval=opened.approval_plan(
-                                self._on_approval,
-                                self._approval_timeout,
-                                control.interrupted,
+                    async with control.job_lifetime(paths, self.session_id):
+                        result = await ai_response(
+                            replace(
+                                turn,
+                                show_tool_calls=False,
+                                show_reasoning=include_reasoning,
+                                agent_mode="minimal" if self._minimal else "standard",
+                                model_prompt=None if structured is None else structured.model_prompt,
+                                preserve_raw_prompt=structured is not None,
+                                owner_run=owner_run,
                             ),
-                        ),
-                        on_update=observe if cost_budget is not None else observer,
-                    )
+                            paths,
+                            config,
+                            sinks=TurnSinks(
+                                turn_recorder=control.turn_recorder,
+                                subagent_cost=control.subagent_cost,
+                                model_call_budget=budget,
+                                loop_control=control,
+                                inline_tool_approval=opened.approval_plan(
+                                    self._on_approval,
+                                    self._approval_timeout,
+                                    control.interrupted,
+                                ),
+                            ),
+                            on_update=observe if cost_budget is not None else observer,
+                        )
                     undelivered = control.steering.close()
                     # A tool or request-limit stop can bypass both loop hooks after the last billed call.
                     control.record_spend(control.record)
@@ -1284,6 +1397,7 @@ class HeadlessSession:
                     if on_result is not None:
                         on_result(reply)
         finally:
+            control.discard_unsent()
             _ACTIVE_SENDS.reset(token)
             self._active = None
             control.send_finished.set_result(None)
@@ -1312,6 +1426,8 @@ class HeadlessSession:
         if rejected in ("full", "limit"):
             msg = "The active send's steering limit was exceeded"
             raise ValueError(msg)
+        if control.jobs is not None:
+            control.jobs.release_for_steering()
 
     def interrupt(self) -> bool:
         """Signal the active send to stop at a safe boundary; return false when idle or closed."""
@@ -1319,6 +1435,8 @@ class HeadlessSession:
             return False
         self._check_loop()
         control.interrupted.set()
+        if control.jobs is not None:
+            control.jobs.stop()
         return True
 
 

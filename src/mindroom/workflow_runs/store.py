@@ -10,7 +10,7 @@ from collections import OrderedDict, defaultdict
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime
-from threading import Condition, local
+from threading import Condition, Lock, local
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.database_runtime import effective_store_database
@@ -112,6 +112,9 @@ _RUN_UPDATE_FIELDS = frozenset(field.name for field in fields(WorkflowRun)) - {
     *_OWNER_COLUMNS,
 }
 _ENDED_NODE_STATES = frozenset(WorkflowNodeState) - LIVE_NODE_STATES
+type _SettlementListener = Callable[[], object]
+
+_NOT_FAN_OUT = "members_json = 'null'"
 # What a stamp may change on a node: never its identity, its generation, or its outcome.
 _NODE_STAMP_FIELDS = frozenset(
     {"state", "waiting_on", "handle", "attempt", "stale", "label", "name", "phase", "members"}
@@ -204,6 +207,8 @@ class WorkflowRunStore:
         self._is_postgres = postgres is not None
         # Told the run of each write that changed what the run shows, after the write is saved, on the writer's thread.
         self.on_change: Callable[[str], None] | None = None
+        self._settlement_lock = Lock()
+        self._settlement_listeners: dict[str, _SettlementListener] = {}
         # On the writer's thread, just before committing a new reservation or change of owner.
         self.before_admission_commit: Callable[[], None] | None = None
         self._local = _ThreadConnection()
@@ -513,6 +518,33 @@ class WorkflowRunStore:
                 if (owner := row["owner"]) is not None and nested_owner_parent(owner, row["parent_run_id"]) == run_id
             ]
 
+    @contextmanager
+    def observe_node_settlements(self, run_id: str, settled: _SettlementListener) -> Iterator[None]:
+        """Observe commits for an owned run. A resumed run may take over before its old job finishes delivery."""
+        with self._settlement_lock:
+            self._settlement_listeners[run_id] = settled
+        try:
+            yield
+        finally:
+            with self._settlement_lock:
+                if self._settlement_listeners.get(run_id) is settled:
+                    del self._settlement_listeners[run_id]
+
+    def _settlement_listener(self, run_id: str) -> _SettlementListener | None:
+        with self._settlement_lock:
+            return self._settlement_listeners.get(run_id)
+
+    def _write_notifying[T](
+        self,
+        run_id: str,
+        write: Callable[[WorkflowConnection], tuple[T, _SettlementListener | None]],
+    ) -> T:
+        """Fire the listener captured by the fenced write only after commit."""
+        result, settled = self.write(write, run_id=run_id, changed=run_id)
+        if settled is not None:
+            settled()
+        return result
+
     def put_node(self, node: WorkflowNode, epoch: int, *, dirty_after: bool = False) -> WorkflowNode:
         """Claim a new key, or the next generation of a saved one, for the holder of *epoch*; return the node as stored.
 
@@ -522,7 +554,7 @@ class WorkflowRunStore:
         settled, the same write makes what earlier attempts left after the node run again (`_forget_after`).
         """
 
-        def save(connection: WorkflowConnection) -> WorkflowNode:
+        def save(connection: WorkflowConnection) -> tuple[WorkflowNode, _SettlementListener | None]:
             _fenced(connection, node.run_id, epoch)
             saved = connection.execute(
                 "SELECT seq, generation FROM workflow_nodes WHERE run_id = ? AND key = ?",
@@ -550,12 +582,13 @@ class WorkflowRunStore:
             )
             _put_node(connection, stored)
             _write_spill(connection, stored.run_id, stored.seq, stored.generation, spill)
-            _count_progress(connection, node.run_id, node.state)
+            settled = node.state in _ENDED_NODE_STATES and node.members is None
+            _count_progress(connection, node.run_id, node.state, settled=settled)
             if dirty_after:
                 _forget_after(connection, node.run_id, node.key, node.attempt)
-            return stored
+            return stored, self._settlement_listener(node.run_id) if settled else None
 
-        return self.write(save, run_id=node.run_id, changed=node.run_id)
+        return self._write_notifying(node.run_id, save)
 
     def save_dispatched(self, node: WorkflowNode, epoch: int, *, dirty_after: bool = True) -> WorkflowNode | None:
         """Persist a dispatched *node*: insert when unsaved (`seq == 0`), or update an already-saved generation."""
@@ -651,6 +684,15 @@ class WorkflowRunStore:
                 self._cache_put(self._nodes_cache, key, cached, _MAX_CACHED_NODE_LISTS)
             return [_copy_node(node) for node in cached]
 
+    def settlement_revision(self, run_id: str) -> int:
+        """Read the durable progress cursor, independent of which node rows the run retains."""
+        with self.read_connection() as connection:
+            row = connection.execute(
+                "SELECT settlement_revision FROM workflow_runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            return 0 if row is None else int(row["settlement_revision"])
+
     def unposted_questions(self, run_id: str) -> list[WorkflowNode]:
         """Return every waiting, non-stale question of *run_id* whose card has no `event_id` yet."""
         if self.is_postgres:
@@ -701,19 +743,19 @@ class WorkflowRunStore:
             msg = f"A node settles into an ended state, not {state}."
             raise WorkflowRunStoreError(msg)
 
-        def settle(connection: WorkflowConnection) -> bool:
+        def settle(connection: WorkflowConnection) -> tuple[bool, _SettlementListener | None]:
             _fenced(connection, run_id, epoch)
             pg = isinstance(connection, PostgresConnection)
             saved = connection.execute(
-                "SELECT seq, state, result_file, attempt, links_json FROM workflow_nodes "
-                "WHERE run_id = ? AND key = ? AND generation = ?",
+                f"SELECT seq, state, result_file, attempt, links_json, {_NOT_FAN_OUT} AS counts_settlement "  # noqa: S608
+                "FROM workflow_nodes WHERE run_id = ? AND key = ? AND generation = ?",
                 (run_id, key, generation),
             ).fetchone()
             if saved is None or saved["result_file"] is not None:
-                return False
+                return False, None
             proven = saved["state"] == WorkflowNodeState.INDETERMINATE and state is not WorkflowNodeState.INDETERMINATE
             if saved["state"] in _ENDED_NODE_STATES and not proven:
-                return False
+                return False, None
             preview, result_file, spill = self._prepare_result(run_id, saved["seq"], generation, result)
             projection = ""
             if pg:
@@ -735,12 +777,13 @@ class WorkflowRunStore:
                 (state, _dumps(preview), result_file, _dumps(error), utc_timestamp(), links_json, *extra, run_id, key),
             )
             _write_spill(connection, run_id, saved["seq"], generation, spill)
-            _count_progress(connection, run_id, state)
+            _count_progress(connection, run_id, state, settled=bool(saved["counts_settlement"]))
             if dirty_after:
                 _forget_after(connection, run_id, key, saved["attempt"])
-            return True
+            # Capture the listener while fenced, not later when a new job could already own this run.
+            return True, self._settlement_listener(run_id) if saved["counts_settlement"] else None
 
-        return self.write(settle, run_id=run_id, changed=run_id)
+        return self._write_notifying(run_id, settle)
 
     def result_size(self, node: WorkflowNode) -> int:
         """Return the encoded result size without opening or fetching a spill body."""
@@ -1567,7 +1610,10 @@ def _record_fields(row: WorkflowRow, *, skip: Collection[str] = ()) -> dict[str,
 
 
 def _run_from_row(row: WorkflowRow) -> WorkflowRun:
-    values = _record_fields(row, skip={"reservation_digest", "hook_source", "turn_restrictions_json"})
+    values = _record_fields(
+        row,
+        skip={"reservation_digest", "hook_source", "turn_restrictions_json", "settlement_revision"},
+    )
     for field in _RUN_UTF8_FIELDS:
         if isinstance(text := values.get(field), bytes):
             values[field] = text.decode()
@@ -1772,10 +1818,15 @@ def sum_usage(entries: Iterable[dict[str, Any]]) -> UsageTotals:
     return totals
 
 
-def _count_progress(connection: WorkflowConnection, run_id: str, state: WorkflowNodeState) -> None:
-    """Start the run's count of idle attempts again with the node that completed, in that node's own transaction."""
-    if state is WorkflowNodeState.COMPLETED:
-        connection.execute("UPDATE workflow_runs SET idle_resumes = 0 WHERE run_id = ?", (run_id,))
+def _count_progress(connection: WorkflowConnection, run_id: str, state: WorkflowNodeState, *, settled: bool) -> None:
+    """Record a settlement and reset idle attempts on completion in the node's own transaction."""
+    completed = state is WorkflowNodeState.COMPLETED
+    if completed or settled:
+        connection.execute(
+            "UPDATE workflow_runs SET idle_resumes = CASE WHEN ? THEN 0 ELSE idle_resumes END, "
+            "settlement_revision = settlement_revision + ? WHERE run_id = ?",
+            (completed, int(settled), run_id),
+        )
 
 
 def _create_schema(connection: sqlite3.Connection) -> None:
@@ -1795,7 +1846,8 @@ _SCHEMA_STATEMENTS = (
         max_concurrent INTEGER NOT NULL, max_cost_usd REAL, large INTEGER NOT NULL, resource_profile TEXT,
         runtime_seconds_left REAL, state TEXT NOT NULL, attempt INTEGER NOT NULL, idle_resumes INTEGER NOT NULL,
         script_run_id TEXT, job_id TEXT, card_event_id TEXT, card_epoch INTEGER, result_json TEXT NOT NULL, error TEXT,
-        created_at TEXT NOT NULL, finished_at TEXT, turn_restrictions_json TEXT, budget_stop_json TEXT NOT NULL DEFAULT 'null'
+        created_at TEXT NOT NULL, finished_at TEXT, turn_restrictions_json TEXT,
+        budget_stop_json TEXT NOT NULL DEFAULT 'null', settlement_revision INTEGER NOT NULL DEFAULT 0
     )
     """,
     "CREATE INDEX IF NOT EXISTS workflow_runs_script_run_idx ON workflow_runs(script_run_id)",
@@ -2040,6 +2092,21 @@ def _add_run_budget_stop(connection: sqlite3.Connection) -> None:
         connection.execute("ALTER TABLE workflow_runs ADD COLUMN budget_stop_json TEXT NOT NULL DEFAULT 'null'")
 
 
+def _add_run_settlement_revision(connection: sqlite3.Connection) -> None:
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(workflow_runs)")}
+    if "settlement_revision" not in columns:
+        connection.execute("ALTER TABLE workflow_runs ADD COLUMN settlement_revision INTEGER NOT NULL DEFAULT 0")
+        connection.execute(
+            """
+            UPDATE workflow_runs AS r SET settlement_revision = coalesce((
+                SELECT sum(CASE WHEN state NOT IN ('queued', 'running', 'waiting')
+                                THEN generation ELSE generation - 1 END)
+                FROM workflow_nodes WHERE run_id = r.run_id AND members_json = 'null'
+            ), 0)
+            """,
+        )
+
+
 # Each entry upgrades the database by one schema version; the stored version is how many have run.
 _MIGRATIONS: tuple[Callable[[sqlite3.Connection], None] | None, ...] = (
     _create_schema,
@@ -2049,5 +2116,6 @@ _MIGRATIONS: tuple[Callable[[sqlite3.Connection], None] | None, ...] = (
     _add_run_description_and_status,
     _add_state_version,
     _add_run_budget_stop,
+    _add_run_settlement_revision,
 )
 SCHEMA_VERSION = len(_MIGRATIONS)

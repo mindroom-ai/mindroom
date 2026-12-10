@@ -27,7 +27,8 @@ def test_ad_hoc_lead_keeps_workflow_child_compaction(cli: Cli, monkeypatch: pyte
     data["models"]["windowed"] = priced_model("windowed") | {"context_window": 200_000}
     cli.config(data)
     source = 'from mindroom.workflow import agent\ndef main(args): return agent("Answer", model="windowed")'
-    lead = ScriptedModel([calls(tool_call("workflow_write", "start", action="start", source=source)), answer("Done")])
+    start = tool_call("workflow_write", "start", action="start", source=source, background_after=30)
+    lead = ScriptedModel([calls(start), answer("Done")])
     child = ScriptedModel([answer("Workflow answer")])
     install_model_providers(monkeypatch, {model: lead, "windowed": child})
     child_history = []

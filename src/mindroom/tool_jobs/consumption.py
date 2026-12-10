@@ -424,6 +424,7 @@ def _received_value(item: _StagedPayload, caller: BudgetStatus) -> Any:  # noqa:
     value = item.payload.value
     if (
         item.job.kind == "workflow"
+        and item.payload.project_workflow_budget_stop
         and isinstance(value, str)
         and (result := decode_result_envelope(value)) is not None
         and "run_id" in result
@@ -570,18 +571,21 @@ async def consume_tool_job(
     *,
     job_call: JobCall | None = None,
     returned_inline: bool = False,
+    staging: StagedConsumptions | None = None,
 ) -> tuple[Any, ToolResultPayload]:
     """Read a claimed outcome's value and payload, retaining the claim until the parent run saves this tool call.
 
     ``job_call`` is the call that consumes it, the management call running now when omitted; ``returned_inline``
-    says this tool call is the one that started the job.
+    says this tool call is the one that started the job. If supplied, the caller commits or releases ``staging``
+    after finalizing the output.
     """
-    staging = StagedConsumptions(job_call)
+    claims = StagedConsumptions(job_call) if staging is None else staging
     try:
-        await staging.stage(runtime, job, claim, returned_inline=returned_inline)
-        (prepared,) = staging.prepare_values()
-        await staging.commit()
+        await claims.stage(runtime, job, claim, returned_inline=returned_inline)
+        (prepared,) = claims.prepare_values()
+        if staging is None:
+            await claims.commit()
     except BaseException:
-        await staging.release()
+        await claims.release()
         raise
     return prepared.value, prepared.payload

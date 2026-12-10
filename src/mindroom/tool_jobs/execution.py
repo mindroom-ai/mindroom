@@ -39,9 +39,10 @@ from mindroom.tool_jobs.background_after import (
     read_background_after,
     service_schema,
 )
-from mindroom.tool_jobs.consumption import consume_tool_job, job_outcome, session_state_delta
+from mindroom.tool_jobs.consumption import StagedConsumptions, consume_tool_job, job_outcome, session_state_delta
 from mindroom.tool_jobs.control import counted_tool_call, job_checkpoint, job_owns_execution
 from mindroom.tool_jobs.conversation import current_approval_wait_timeout
+from mindroom.tool_jobs.detached import ManagedWorkflowToolkit, current_detached_job_turn
 from mindroom.tool_jobs.execution_authority import (
     JobCall,
     JobTool,
@@ -54,13 +55,18 @@ from mindroom.tool_jobs.provenance import function_provenance
 from mindroom.tool_jobs.resources import current_execution_resources
 from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload, encode_tool_result
 from mindroom.tool_jobs.runtime import JOB_ID_LENGTH, BackgroundOutcome, JobSpec, ManagedJobToolkit, legacy_call_job_id
-from mindroom.tool_jobs.settings import toolkit_is_background_excluded
+from mindroom.tool_jobs.settings import background_tool_jobs_enabled, toolkit_is_background_excluded
 from mindroom.tool_system.agent_tool_calls import cli_dispatch_active
 from mindroom.tool_system.call_record import record_call
-from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
 from mindroom.tool_system.dynamic_toolkits import search_definition_projection
 from mindroom.tool_system.invocation import JobAdmission, run_tool_call
+from mindroom.tool_system.output_files import (
+    ToolOutputFileRequest,
+    finalize_tool_output_file_async,
+    output_delivery_succeeded,
+)
 from mindroom.tool_system.runtime_context import current_execution_identity
 from mindroom.tool_system.tool_function import (
     SERVICE_ARGUMENT,
@@ -68,9 +74,11 @@ from mindroom.tool_system.tool_function import (
     ToolGate,
     ToolOutcome,
     ToolValue,
+    check_turn_restrictions,
     read_service,
+    turn_restrictions_refusal,
 )
-from mindroom.tool_system.tool_hooks import owned_sync_tool_completion
+from mindroom.tool_system.tool_hooks import mask_given_secret_text, owned_sync_tool_completion
 from mindroom.tool_system.toolkits import requires_connect
 
 if TYPE_CHECKING:
@@ -80,12 +88,13 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.model_loop import BeforeRequestHook, LoopState
     from mindroom.llm.provider import ToolSpec
     from mindroom.tool_jobs.approvals import ToolJobApproval
+    from mindroom.tool_jobs.detached import DetachedJobTurn
     from mindroom.tool_jobs.resources import ExecutionResourceReference, ExecutionResources
-    from mindroom.tool_jobs.runtime import ToolJobRuntime
+    from mindroom.tool_jobs.runtime import BackgroundJob, JobClaim, ToolJobRuntime
     from mindroom.tool_system.authoring import Toolkit
     from mindroom.tool_system.dynamic_toolkits import DefinitionProjector
     from mindroom.tool_system.invocation import CallResult, ToolCall, ToolMiddleware, ToolNext
-    from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.tool_system.runtime_context import DetachedRequesterContext, ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -296,10 +305,40 @@ def offered_definitions(actor: JobActor, definitions: Sequence[ToolSpec]) -> tup
     return _definition_projector(actor)(definitions)
 
 
+def _detached_turn(actor: JobActor, authority: DetachedRequesterContext) -> DetachedJobTurn | None:
+    if actor.inline_only or actor.team:
+        return None
+    return current_detached_job_turn(authority.runtime_paths, current_execution_identity(), depth=actor.depth)
+
+
+def _detached_workflow(authority: DetachedRequesterContext, tool: JobTool) -> bool:
+    function = tool.function
+    return (
+        (function.registered_toolkit, function.name) == ("workflow", "workflow_write")
+        and isinstance(tool.toolkit, ManagedWorkflowToolkit)
+        and function.offer_background_after
+        and function.gate != ToolGate.JOB
+        and not function.require_explicit_approval
+        and not tool.sandboxed
+        and background_tool_jobs_enabled(authority.config, authority.runtime_paths)
+        and not toolkit_is_background_excluded("workflow", authority.config, authority.runtime_paths)
+    )
+
+
 def _definition_projector(actor: JobActor) -> DefinitionProjector:
     """Capture the caller's policy now, before a tool runs in a job of its own."""
     scope = _job_scope()
-    if scope is None or actor.inline_only:
+    if scope is None:
+        authority = get_detached_requester_context()
+        if (
+            authority is not None
+            and (turn := _detached_turn(actor, authority)) is not None
+            and not turn.frozen
+            and any(_detached_workflow(authority, tool) for tool in actor.tools.values())
+        ):
+            return partial(_project_definitions, managed={"workflow_write": None})
+        return tuple
+    if actor.inline_only:
         return tuple
     managed = {
         name: _default_wait(tool.function)
@@ -388,6 +427,9 @@ async def _admit(actor: JobActor, inner: Sequence[ToolMiddleware], call: ToolCal
             raise ValueError(SERVICE_REQUIRES_MANAGED_CALL)
         if job_approval:
             raise ValueError(_UNASKABLE)
+        authority = get_detached_requester_context()
+        if scope is None and authority is not None and authority.job_host is not None:
+            return await _admit_detached(actor, authority, inner, call, call_next, job_call)
         job_checkpoint()
         check_current_execution_authority()
         return await _run_here(call_next, call.arguments, unassembled=job_call is None)
@@ -422,20 +464,81 @@ async def _admit(actor: JobActor, inner: Sequence[ToolMiddleware], call: ToolCal
     )
 
 
-def _wait_budget(call: ToolCall, *, mode: ToolWaitMode, depth: int, inline_only: bool = False) -> float | None:
-    """Return how long the caller waits for this call's job, or raise ValueError for an unusable budget."""
-    background_after = None
-    if mode != "native":
-        if _declares_background_after(call.function.parameters):
-            msg = (
-                f"Tool {call.function.name!r} declares its own {BACKGROUND_AFTER} parameter. "
-                "Rename it or add its toolkit to background_tool_jobs.exclude_toolkits."
+async def _admit_detached(
+    actor: JobActor,
+    authority: DetachedRequesterContext,
+    inner: Sequence[ToolMiddleware],
+    call: ToolCall,
+    call_next: ToolNext,
+    job_call: JobCall | None,
+) -> object:
+    owner, turn = current_execution_identity(), _detached_turn(actor, authority)
+    application_wait = _declares_background_after(call.function.parameters)
+    managed = (
+        not application_wait
+        and turn is not None
+        and job_call is not None
+        and _detached_workflow(authority, job_call.tool)
+        and call.arguments.get("action") in ("start", "resume")
+    )
+    background_after = None if application_wait else read_background_after(call.arguments, owned_execution=False)
+    if background_after is not None and not managed:
+        msg = "background_after is only supported for top-level managed workflow starts and resumes here."
+        raise ValueError(msg)
+    job_checkpoint()
+    with (
+        authorized_tool_call(owner, job_call)
+        if turn is not None
+        and owner is not None
+        and job_call is not None
+        and isinstance(job_call.tool.toolkit, JobTools)
+        else nullcontext()
+    ):
+        check_current_execution_authority()
+        if denial := check_turn_restrictions(
+            authority.turn_restrictions,
+            function=call.function,
+            arguments=call.arguments,
+            runtime_context=None,
+        ):
+            return turn_restrictions_refusal(call.function, denial)
+        if not managed:
+            return await _run_here(
+                call_next,
+                call.arguments
+                if application_wait
+                else application_arguments(call.arguments, offer_service=call.function.offer_service),
+                unassembled=job_call is None,
             )
-            raise ValueError(msg)
-        background_after = read_background_after(
-            call.arguments,
-            owned_execution=inline_only or job_owns_execution() or depth > 0,
+    assert owner is not None
+    assert job_call is not None
+    assert turn is not None
+    return await _run_managed_call(
+        inner,
+        call.function,
+        job_call,
+        turn,
+        owner,
+        depth=0,
+        background_after=background_after,
+        service=False,
+    )
+
+
+def _wait_budget(call: ToolCall, *, mode: ToolWaitMode, depth: int, inline_only: bool) -> float | None:
+    """Return how long the caller waits for this call's job, or raise ValueError for an unusable budget."""
+    if mode == "native":
+        return None
+    if _declares_background_after(call.function.parameters):
+        msg = (
+            f"Tool {call.function.name!r} declares its own {BACKGROUND_AFTER} parameter. "
+            "Rename it or add its toolkit to background_tool_jobs.exclude_toolkits."
         )
+        raise ValueError(msg)
+    background_after = read_background_after(
+        call.arguments,
+        owned_execution=inline_only or job_owns_execution() or depth > 0,
+    )
     if call.function.require_explicit_approval and background_after is not None:
         msg = f"{BACKGROUND_AFTER} is not supported for tools that require explicit approval"
         raise ValueError(msg)
@@ -480,7 +583,8 @@ async def _call_job(
     function: ToolFunction,
     job_call: JobCall,
     detached: JobCall,
-    scope: _JobScope,
+    context: ToolRuntimeContext | None,
+    runtime: ToolJobRuntime,
     owner: ToolExecutionIdentity,
     *,
     job_id: str,
@@ -497,12 +601,18 @@ async def _call_job(
             function.name,
             dict(detached.arguments),
             job_id=job_id,
-            runtime=scope.runtime,
+            runtime=runtime,
         )
         if isinstance(job, str):
+            # Detached preparation can refuse before the operation's masking and hook scopes exist.
+            if context is None and (authority := get_detached_requester_context()) is not None:
+                job = await mask_given_secret_text(job, owner, authority.runtime_paths)
             raise _JobCallError(job)
         if job is not None:
             return job
+    if context is None:
+        msg = "This detached call cannot become a background job."
+        raise _JobCallError(msg)
     # The job's state changes are read against the copy it starts from, so a key a sibling adds to the live state
     # after that copy never reads as deleted by this job.
     baseline = deepcopy(detached.context.session_state)
@@ -512,16 +622,16 @@ async def _call_job(
     async def ask_approval() -> ToolJobApproval:
         # The policy and approver current when the job asks decide, as for a paused reply.
         decision = await ask_tool_call_approval(
-            scope.runtime,
+            runtime,
             job_id,
             detached,
             owner=owner,
-            config=scope.context.current_config,
-            runtime_paths=scope.context.runtime_paths,
+            config=context.current_config,
+            runtime_paths=context.runtime_paths,
             response_event_id=response_event_id,
         )
         if decision.approved:
-            scope.runtime.finish_pre_execution_approval(job_id)
+            runtime.finish_pre_execution_approval(job_id)
         return decision
 
     approval = ask_approval if function.gate is ToolGate.JOB else None
@@ -565,11 +675,11 @@ async def _managed_admission(
         yield job_id
 
 
-async def _run_managed_call(
+async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, its resource lease, and wait ownership together.
     inner: Sequence[ToolMiddleware],
     function: ToolFunction,
     job_call: JobCall,
-    scope: _JobScope,
+    scope: _JobScope | DetachedJobTurn,
     owner: ToolExecutionIdentity,
     *,
     depth: int,
@@ -581,7 +691,17 @@ async def _run_managed_call(
     ``function`` is the function the loop called, which a tool's job runs; a subagent call's job runs the child its
     toolkit prepares (``_call_job``). ``job_call`` holds the call's grant.
     """
-    context, runtime = scope.context, scope.runtime
+    if isinstance(scope, _JobScope):
+        turn = None
+        context, runtime, resources = scope.context, scope.runtime, scope.resources
+        source_event_id, source_kind, silent = context.membership_turn_id, context.source_kind, context.silent
+    else:
+        turn = scope
+        context, runtime, resources = None, turn.session.runtime, current_execution_resources()
+        source_event_id, source_kind, silent = turn.correlation_id, None, False
+        if resources is None:
+            msg = "Managed tool execution requires a live response resource scope"
+            raise ValueError(msg)
     run_id, call_id = job_call.context.run_id, job_call.context.call_id
     if not run_id or not call_id:
         msg = "Managed tool execution requires an exact run and tool-call identity"
@@ -591,83 +711,109 @@ async def _run_managed_call(
     detached = _detached(job_call)
     # The reply records the call before its job starts, as an inline call's hooks do; the job body runs unrecorded.
     record_return = await record_call(function.name, dict(detached.arguments))
+    admitter = asyncio.current_task()
+    clock = asyncio.get_running_loop().time
+    deadline = None if turn is None or not background_after else clock() + background_after
     claim = None
     retained = False
     job: JobSpec | None = None
     reference: ExecutionResourceReference | None = None
+
+    def stopped() -> bool:
+        assert turn is not None
+        return turn.frozen or (admitter is not None and admitter.cancelling() > 0)
+
     try:
-        async with _managed_admission(runtime, detached, job_id, legacy_id) as job_id:
-            job = await _call_job(
-                inner,
-                function,
-                job_call,
-                detached,
-                scope,
-                owner,
-                job_id=job_id,
-            )
-            if service:
-                job.adapter[SERVICE_ARGUMENT] = True
-            reference = scope.resources.acquire()
-            span = current_span()
-            # A workflow run's job is tied to no reply, so a later Stop of the reply that started it ends no run.
-            reply = None if span is None or job.kind == "workflow" else span
-            try:
-                _, claim = await runtime.start(
-                    job_id,
-                    tool_name=job.tool_name,
-                    depth=depth,
-                    kind=job.kind,
-                    toolkit_name=job.toolkit_name,
-                    source_event_id=context.membership_turn_id,
-                    source_kind=context.source_kind,
-                    silent=context.silent,
-                    adapter=job.adapter,
-                    owner=owner,
-                    operation=partial(_releasing, reference, job.operation, function.name),
-                    cancel=job.cancel,
-                    reattach=True,
-                    # A Stop of the reply making the call refuses the job every later approval, and a stopped span
-                    # starts none.
-                    reply_id=None if reply is None else reply.reply_id,
-                    reply_stop_order=None if reply is None else reply.reply.stop_receipt_order,
-                    span_stopped=None if span is None else span.stopped,
-                    # Only the service default has no work allowance in which to evaluate the approval policy.
-                    pre_execution_approval=service and background_after is None and job.pre_execution_approval,
+        # Deliveries of one call take turns from preparing the job to the runtime's answer.
+        with turn.admission() if turn is not None else nullcontext():
+            if runtime is None:
+                assert turn is not None
+                runtime = await turn.session.runtime_for_admission()
+            async with _managed_admission(runtime, detached, job_id, legacy_id) as job_id:
+                job = await _call_job(
+                    inner,
+                    function,
+                    job_call,
+                    detached,
+                    context,
+                    runtime,
+                    owner,
+                    job_id=job_id,
                 )
-            except BaseException:
-                if job.refused is not None:
-                    # No job has this ID, so nothing owns what preparing it wrote: a refused or cancelled start
-                    # checks and takes it back inside one shielded task, holding the lock until it is gone.
-                    await run_coroutine_until_complete(_undo_refused_job(runtime, job_id, job.refused))
-                raise
-        waited = await runtime.wait(
-            job_id,
-            owner=owner,
-            depth=depth,
-            timeout=background_after,
-            claim=claim,
-            # The reply waits this long for a human decision its job, or a subagent's child, awaits, then goes on
-            # while the job waits for it.
-            approval_timeout=current_approval_wait_timeout(),
-            # Without a budget of its own, a call waits its function's default for its work, approvals aside.
-            work_timeout=_default_wait(function, job_kind=job.kind, service=service)
-            if background_after is None
-            else None,
-            pause_on_human_wait=pause_current_active_run,
+                if service:
+                    job.adapter[SERVICE_ARGUMENT] = True
+                reference = resources.acquire()
+                span = current_span()
+                # A workflow run's job is tied to no reply, so a later Stop of the reply that started it ends no run.
+                reply = None if span is None or job.kind == "workflow" else span
+                try:
+                    _, claim = await runtime.start(
+                        job_id,
+                        tool_name=job.tool_name,
+                        depth=depth,
+                        kind=job.kind,
+                        toolkit_name=job.toolkit_name,
+                        source_event_id=source_event_id,
+                        source_kind=source_kind,
+                        silent=silent,
+                        adapter=job.adapter,
+                        owner=owner,
+                        operation=partial(_releasing, reference, job.operation, function.name),
+                        cancel=partial(_release_on_cancel, reference, job.cancel),
+                        reattach=True,
+                        # A Stop of the reply making the call refuses the job every later approval, and a stopped span
+                        # starts none.
+                        reply_id=None if reply is None else reply.reply_id,
+                        reply_stop_order=None if reply is None else reply.reply.stop_receipt_order,
+                        span_stopped=stopped if turn is not None else None if span is None else span.stopped,
+                        # Only the service default has no work allowance in which to evaluate the approval policy.
+                        pre_execution_approval=service and background_after is None and job.pre_execution_approval,
+                        progress_revision=job.progress_revision,
+                    )
+                except BaseException:
+                    if job.refused is not None:
+                        # No job has this ID, so nothing owns what preparing it wrote: a refused or cancelled start
+                        # checks and takes it back inside one shielded task, holding the lock until it is gone.
+                        await run_coroutine_until_complete(_undo_refused_job(runtime, job_id, job.refused))
+                    raise
+        binding = (
+            None
+            if turn is None
+            else await runtime.wait_for_workflow_binding(job_id, deadline=deadline, release=turn.binding_released)
         )
-        if waited.claim is None:
-            result = waited.handle(job.handle)
+        if binding is not None and (
+            ("workflow" in binding.adapter and not background_after)
+            or ("workflow" not in binding.adapter and not binding.is_terminal)
+        ):
+            # Omitted/zero hands off any bound run, even if it finished during admission. A deadline
+            # or steering before binding hands off only the job ID; no run is promised yet.
+            assert job.handle is not None
+            result = job.handle(binding)
         else:
-            value, payload = await consume_tool_job(
-                runtime,
-                waited.job,
-                waited.claim,
-                job_call=job_call,
-                returned_inline=True,
+            waited = await runtime.wait(
+                job_id,
+                owner=owner,
+                depth=depth,
+                timeout=background_after if deadline is None else max(0.0, deadline - clock()),
+                claim=claim,
+                approval_timeout=current_approval_wait_timeout(),
+                work_timeout=_default_wait(function, job_kind=job.kind, service=service)
+                if background_after is None
+                else None,
+                pause_on_human_wait=pause_current_active_run,
+                release=None if turn is None else turn.released,
             )
-            retained = True
-            result = job_outcome(waited.job, value, payload)
+            if waited.claim is None:
+                if binding is not None and "workflow" not in binding.adapter:
+                    # A simultaneous redelivery already owns this failure's claim.
+                    result = ToolOutcome(content=binding.result or "Workflow admission failed.", is_error=True)
+                else:
+                    result = waited.handle(job.handle)
+            else:
+                output = None
+                if turn is not None and (policy := function.output_file_policy) is not None:
+                    output = ToolOutputFileRequest(policy, function.name, path=None)
+                result, retained = await _deliver_inline_outcome(runtime, waited.job, waited.claim, job_call, output)
         # A released wait's call returned its job handle, which names the job a restart's account points to. A
         # failed call is recorded as failed, with the text the model reads.
         await record_return(result)
@@ -678,12 +824,45 @@ async def _run_managed_call(
         await record_return(ToolOutcome(content=failure_text(failure), is_error=True))
         raise
     finally:
-        admitted = job is not None and runtime.owns_execution(job_id, job.adapter)
-        if not retained:
-            await runtime.release_wait(job_id, claim)
-        if reference is not None and job is not None and not admitted:
-            await reference.release()
+        admitted = job is not None and runtime is not None and runtime.owns_execution(job_id, job.adapter)
+        try:
+            if not retained and runtime is not None:
+                await runtime.release_wait(job_id, claim)
+        finally:
+            if reference is not None and not admitted:
+                await reference.release()
     return result
+
+
+async def _deliver_inline_outcome(
+    runtime: ToolJobRuntime,
+    job: BackgroundJob,
+    claim: JobClaim,
+    job_call: JobCall,
+    output: ToolOutputFileRequest | None,
+) -> tuple[object, bool]:
+    """Auto-save the delivery, not the retained payload; keep the report available if delivery fails."""
+    staging = None if output is None else StagedConsumptions(job_call)
+    try:
+        value, payload = await consume_tool_job(
+            runtime,
+            job,
+            claim,
+            job_call=job_call,
+            returned_inline=True,
+            staging=staging,
+        )
+        result = job_outcome(job, value, payload)
+        if output is None or staging is None:
+            return result, True
+        finalized = await finalize_tool_output_file_async(output, result)
+        delivered = output_delivery_succeeded(result, finalized)
+        if delivered:
+            await staging.commit()
+        return finalized, delivered
+    finally:
+        if staging is not None:
+            await staging.release()
 
 
 async def _undo_refused_job(
@@ -699,6 +878,18 @@ async def _undo_refused_job(
         return
     if not exists:
         await refused()
+
+
+async def _release_on_cancel(
+    reference: ExecutionResourceReference,
+    cancel: Callable[[BackgroundJob], Awaitable[BackgroundOutcome | None]] | None,
+    job: BackgroundJob,
+) -> BackgroundOutcome | None:
+    """Also release a reference whose cancelled task never took its first step."""
+    try:
+        return None if cancel is None else await cancel(job)
+    finally:
+        await reference.release()
 
 
 async def _releasing(

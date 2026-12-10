@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import os
 import re
 import sys
@@ -10,7 +12,7 @@ from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, supp
 from dataclasses import dataclass, replace
 from functools import partial
 from time import monotonic
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
 from fastapi import FastAPI
@@ -27,9 +29,10 @@ from mindroom.background_tasks import (
     run_blocking_until_complete,
     run_coroutine_until_complete,
 )
-from mindroom.budgets.run_budget import current_wall_time_budget, wall_time_budget_scope
-from mindroom.delegation.lifecycle import bind_child_run, running_child_run
+from mindroom.budgets.run_budget import binding_budget_facts, current_wall_time_budget, wall_time_budget_scope
+from mindroom.delegation.lifecycle import bind_child_run, budget_for_child_admission, running_child_run
 from mindroom.event_journal.store import EventJournalStore
+from mindroom.failure_text import failure_text
 from mindroom.file_locks import wait_for_exclusive_lock
 from mindroom.mcp.toolkit import mcp_server_manager_scope
 from mindroom.path_confinement import (
@@ -42,14 +45,26 @@ from mindroom.script_runs.manager import ScriptRunManager, workflow_placement
 from mindroom.script_runs.store import ScriptRunStore
 from mindroom.script_runs.worker_client import ScriptWorkerClient
 from mindroom.shell.supervisor import background_script_supervision_supported
+from mindroom.tool_jobs.execution_authority import without_tool_call_authority
 from mindroom.tool_jobs.instances import background_runtime_scope
-from mindroom.tool_jobs.runtime import JobAccessError, ToolJobRuntime, is_workflow_node_job
+from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload
+from mindroom.tool_jobs.runtime import (
+    DETACHED_WORKFLOW_ADMISSION,
+    BackgroundOutcome,
+    JobAccessError,
+    JobSpec,
+    ToolJobRuntime,
+    is_workflow_node_job,
+    no_retained_cleanup,
+)
 from mindroom.tool_system.output_files import tool_workdir
 from mindroom.tool_system.runtime_context import (
     DetachedToolRuntime,
     tool_execution_scope,
     with_derived_turn_restrictions,
 )
+from mindroom.tool_system.tool_function import ToolOutcome
+from mindroom.tool_system.tool_hooks import check_external_tool_result, given_secret_masker
 from mindroom.workflow_runs.agent_nodes import AgentRuntime
 from mindroom.workflow_runs.engine import WorkflowEngine
 from mindroom.workflow_runs.limits import (
@@ -59,7 +74,7 @@ from mindroom.workflow_runs.limits import (
 )
 from mindroom.workflow_runs.models import TERMINAL_RUN_STATES, WorkflowRunState
 from mindroom.workflow_runs.peer_delivery import workflow_peer_engine_scope
-from mindroom.workflow_runs.start import reserve_workflow, workflow_limits
+from mindroom.workflow_runs.start import masked_failure_error, reserve_workflow, start_workflow_hooks, workflow_limits
 from mindroom.workflow_runs.store import (
     SupersededAttemptError,
     WorkflowRunNotFoundError,
@@ -69,13 +84,14 @@ from mindroom.workflow_runs.store import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
     from contextlib import AbstractContextManager
     from pathlib import Path
 
     from starlette.types import Receive, Scope, Send
 
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
+    from mindroom.budgets.run_budget import BudgetStatus
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.mcp.manager import MCPServerManager
@@ -90,6 +106,7 @@ if TYPE_CHECKING:
 __all__ = [
     "execute_tool_workflow",
     "execute_workflow",
+    "prepare_workflow_job",
     "recover_tool_workflows",
     "workflow_problems",
 ]
@@ -187,10 +204,6 @@ class _Owner:
 def _deny_background_tool(*_: object) -> None:
     msg = "Headless workflows do not admit generic background jobs."
     raise JobAccessError(msg)
-
-
-async def _no_retained_cleanup(_job: BackgroundJob) -> None:
-    """Leave empty-journal recovery alone; live specs carry their own cancellation cleanup."""
 
 
 _ACTIVE_OWNERS: set[str] = set()
@@ -375,6 +388,13 @@ async def _run(engine: WorkflowEngine, run: WorkflowRun, wall_deadline: float | 
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _JobReporting:
+    bind: Callable[[WorkflowRun, int], Awaitable[None]]
+    publish: Callable[[int], Awaitable[None]]
+    on_cancelled: Callable[[WorkflowRunStore, WorkflowRun], Awaitable[object]]
+
+
 @asynccontextmanager
 async def execute_workflow(
     context: DetachedToolRuntime,
@@ -387,11 +407,12 @@ async def execute_workflow(
     limits: WorkflowLimits | None = None,
     resume: WorkflowResume | None = None,
     standalone: bool = False,
+    job_reporting: _JobReporting | None = None,
 ) -> AsyncIterator[tuple[WorkflowRun, WorkflowRunStore]]:
     """Reserve or reopen an inline root, then launch, settle and yield it while the store is still open."""
     authority, identity, paths = context.authority, context.execution_identity, context.runtime_paths
     # The initiating turn can own a workflow, but neither its script nor its nodes acquire that capability.
-    context = replace(context, authority=replace(authority, workflow_host=None))
+    context = replace(context, authority=replace(authority, workflow_host=None, job_host=None))
     context = with_derived_turn_restrictions(context, None)
     limits = limits or workflow_limits(context, context.agent_name)
     store = await run_blocking_or_compensate(
@@ -444,7 +465,7 @@ async def execute_workflow(
                         engine.cancel(owner.run_id, owner=owner_id, reason="Headless workflow caller stopped."),
                     )
                 raise
-        run = await _run_root(stack, owner, engine, run, store.directory, bind, wall_deadline)
+        run = await _run_root(stack, owner, engine, run, bind, wall_deadline, job_reporting)
         settled = True
         yield run, store
     finally:
@@ -482,6 +503,7 @@ async def _open_gateway(
     def bind(run: WorkflowRun | None = None, node: WorkflowNode | None = None) -> Iterator[None]:
         runtime = engine.agents()
         with (
+            without_tool_call_authority(),
             bind_child_run(initiating_child),
             wall_time_budget_scope(wall_budget),
             tool_execution_scope(context),
@@ -531,30 +553,202 @@ async def execute_tool_workflow(
         return await run_blocking_until_complete(partial(workflow_delivery, store, run, stop=stop))
 
 
-async def _run_root(
+def _failed_workflow_outcome(text: str) -> BackgroundOutcome:
+    payload = ToolResultPayload(value=text, project_workflow_budget_stop=False)
+    return BackgroundOutcome("failed", text, encode_result_payload(payload))
+
+
+@dataclass(slots=True)
+class _DetachedWorkflowDelivery:
+    context: DetachedToolRuntime
+    arguments: Mapping[str, Any]
+    terminal: tuple[WorkflowRun, str, BudgetStatus | None] | None = None
+    outcome: BackgroundOutcome | None = None
+    check_started: bool = False
+
+    async def record(self, store: WorkflowRunStore, run: WorkflowRun) -> tuple[str, BudgetStatus | None]:
+        await receive_workflow_attempt_cost(store, run, nested=False)
+        raw_stop = None if run.budget_stop is None else binding_budget_facts(run.budget_stop)
+        text = await run_blocking_until_complete(partial(workflow_delivery, store, run, stop=raw_stop))
+        if run.state in TERMINAL_RUN_STATES:
+            self.terminal = run, text, raw_stop
+        return text, raw_stop
+
+    async def checked(self, run: WorkflowRun, text: str, raw_stop: BudgetStatus | None) -> BackgroundOutcome:
+        if self.outcome is not None:
+            return self.outcome
+        self.check_started = True
+        context = self.context
+        # An external interrupt can start the drain outside the originating send's hook context.
+        with tool_execution_scope(context):
+            checked, hooks_ran = await check_external_tool_result(
+                execution_identity=context.execution_identity,
+                config=context.config,
+                runtime_paths=context.runtime_paths,
+                tool_name="workflow_write",
+                arguments=dict(self.arguments),
+                result=text,
+                correlation_id=context.correlation_id,
+            )
+        status = cast('Literal["completed", "failed", "cancelled", "interrupted"]', run.state.value)
+        text = checked.content if isinstance(checked, ToolOutcome) else checked
+        if isinstance(checked, ToolOutcome) and checked.is_error:
+            status = "failed"
+        project_workflow_budget_stop = raw_stop is not None and not hooks_ran and isinstance(checked, str)
+        payload = ToolResultPayload(value=text, project_workflow_budget_stop=project_workflow_budget_stop)
+        self.outcome = BackgroundOutcome(status, text, encode_result_payload(payload))
+        return self.outcome
+
+    async def cancelled(self, job: BackgroundJob) -> BackgroundOutcome | None:
+        if self.outcome is not None:
+            return self.outcome
+        if self.check_started:
+            return None  # A cancelled check cannot authorize a retry on the raw report.
+        if self.terminal is None or job.adapter.get("workflow") != self.terminal[0].run_id:
+            return None
+        try:
+            return await self.checked(*self.terminal)
+        except Exception as error:
+            mask = await given_secret_masker(self.context.execution_identity, self.context.runtime_paths)
+            return _failed_workflow_outcome(mask(failure_text(error)))
+
+
+def prepare_workflow_job(
+    context: DetachedToolRuntime,
+    arguments: Mapping[str, Any],
+    limits: WorkflowLimits,
+    resume: WorkflowResume | None,
+    job_id: str,
+    runtime: ToolJobRuntime,
+    *,
+    workdir: Path | None,
+    mcp: MCPServerManager | None,
+    headers: _NodeScope,
+) -> JobSpec:
+    """Describe the exact call without reserving a run or opening any execution resources."""
+    fingerprint = hashlib.sha256(json.dumps(dict(arguments), sort_keys=True).encode()).hexdigest()
+    delivery = _DetachedWorkflowDelivery(context, arguments)
+
+    async def admitted(mask: Callable[[str], str], run: WorkflowRun, baseline: int) -> None:
+        title = arguments.get("title") if resume is None else None
+        display_title = mask(title) if isinstance(title, str) else None
+        await runtime.bind_workflow_run(job_id, run.run_id, run.owner, display_title, progress_revision=baseline)
+
+    async def operation() -> BackgroundOutcome:
+        mask = await given_secret_masker(context.execution_identity, context.runtime_paths)
+        try:
+            return await execute(mask)
+        except Exception as error:
+            return _failed_workflow_outcome(mask(failure_text(error)))
+
+    async def execute(mask: Callable[[str], str]) -> BackgroundOutcome:
+        budget, remaining, scope_key = budget_for_child_admission(context.config)
+        if budget is not None and remaining <= 0:
+            raise WorkflowRunStoreError(budget.child_refusal(scope_key))
+        after = await start_workflow_hooks(context, dict(arguments), mask_failure=mask)
+        reporting = _JobReporting(
+            partial(admitted, mask),
+            partial(runtime.publish_progress_revision, job_id),
+            delivery.record,
+        )
+        try:
+            async with execute_workflow(
+                context,
+                arguments,
+                workdir=workdir,
+                mcp=mcp,
+                headers=headers,
+                limits=limits,
+                resume=resume,
+                job_reporting=reporting,
+            ) as (run, store):
+                text, raw_stop = await delivery.record(store, run)
+            outcome = await delivery.checked(run, text, raw_stop)
+        except asyncio.CancelledError:
+            await after(error=asyncio.CancelledError())
+            raise
+        except Exception as error:
+            text, report = masked_failure_error(error, mask)
+            await after(error=report)
+            return _failed_workflow_outcome(text)
+        await after(result=outcome.result)
+        return outcome
+
+    def handle(job: BackgroundJob) -> str:
+        return json.dumps(
+            {
+                "job_id": job.job_id,
+                **({"run_id": run_id} if (run_id := job.adapter.get("workflow")) is not None else {}),
+                "status": job.status,
+                "progress_revision": job.progress_revision,
+                "lifetime": "turn",
+                "note": "Active jobs are cancelled and drained when this send ends; wait or collect before answering.",
+            },
+        )
+
+    return JobSpec(
+        tool_name="workflow",
+        kind="workflow",
+        toolkit_name="workflow",
+        adapter={DETACHED_WORKFLOW_ADMISSION: fingerprint},
+        operation=operation,
+        cancel=delivery.cancelled,
+        handle=handle,
+    )
+
+
+async def _run_root(  # noqa: PLR0915 - Keep root launch and owner-bound teardown together.
     stack: AsyncExitStack,
     owner: _Owner,
     engine: WorkflowEngine,
     run: WorkflowRun,
-    directory: Path,
     bind: _NodeScope,
     wall_deadline: float | None,
+    job_reporting: _JobReporting | None,
 ) -> WorkflowRun:
+    ran = False
+
     async def stop() -> None:
         with bind(None, None):
             engine.broker.close_call_admission()
+            reason = "Headless workflow caller stopped."
             try:
-                await engine.cancel(run.run_id, owner=run.owner, reason="Headless workflow caller stopped.")
+                ended = await engine.cancel(run.run_id, owner=run.owner, reason=reason)
+            except Exception:
+                # The workflow store may be down, but this engine still knows its local attempts.
+                with suppress(Exception):
+                    await engine.scripts.begin_shutdown()
+                for script_run_id in tuple(engine.launched):
+                    with suppress(Exception):
+                        await engine.scripts.revoke(script_run_id, reason=reason)
+                    with suppress(Exception):
+                        await engine.scripts.reconcile_durable(run_id=script_run_id)
+                raise
+            else:
+                if not ran and job_reporting is not None and ended.owner == run.owner:
+                    if ended.state in TERMINAL_RUN_STATES:
+                        await job_reporting.on_cancelled(engine.store, ended)
+                    else:
+                        await receive_workflow_attempt_cost(engine.store, ended, nested=False)
             finally:
-                await engine.scripts.begin_shutdown()
-                await engine.close()
-                await drain_script_tool_cleanup(
-                    engine.broker,
-                    timeout_seconds=engine.scripts.cancellation_grace_seconds,
-                )
+                try:
+                    await engine.scripts.begin_shutdown()
+                finally:
+                    try:
+                        await engine.close()
+                    finally:
+                        await drain_script_tool_cleanup(
+                            engine.broker,
+                            timeout_seconds=engine.scripts.cancellation_grace_seconds,
+                        )
 
     try:
-        journal = EventJournalStore.open_sqlite(directory / "jobs" / f"{run.run_id}.sqlite3")
+        if job_reporting is not None:
+            baseline = await run_blocking_until_complete(engine.store.settlement_revision, run.run_id)
+            await job_reporting.bind(run, baseline)
+            settlements = engine.publish_settlements(run.run_id, job_reporting.publish, revision=baseline)
+            await stack.enter_async_context(settlements)
+        journal = EventJournalStore.open_sqlite(engine.store.directory / "jobs" / f"{run.run_id}.sqlite3")
         stack.push_async_callback(journal.close)
         job_store = journal.tool_jobs(run.run_id)
         await job_store.take_ownership()
@@ -563,12 +757,14 @@ async def _run_root(
             job_store,
             grant=owner.job_grant,
             authorize_execution=_deny_background_tool,
-            cancel=_no_retained_cleanup,
+            cancel=no_retained_cleanup,
         )
         stack.push_async_callback(jobs.shutdown)
         engine.agents = lambda: AgentRuntime(jobs, context.config, context.runtime_paths, bind)
         engine.broker.open_call_admission()
         with bind(None, None):
-            return await _run(engine, run, wall_deadline)
+            ended = await _run(engine, run, wall_deadline)
+        ran = True
+        return ended
     finally:
         stack.push_async_callback(stop)
