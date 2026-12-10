@@ -729,15 +729,16 @@ def _check_github_copilot(
             elif sdk_unavailable:
                 continue
             else:
-                provider = build_provider(resolved, runtime_paths, execution_identity=None)
+                try:
+                    provider = build_provider(resolved, runtime_paths, execution_identity=None)
+                except ImportError:
+                    sdk_unavailable = True
+                    raise
                 asyncio.run(provider.preflight())
                 valid, detail = True, ""
         except OSError as exc:
             valid, detail = None, str(exc)
-        except ImportError as exc:
-            sdk_unavailable = True
-            valid, detail = False, str(exc)
-        except (ProviderError, ValueError) as exc:
+        except (ProviderError, ValueError, ImportError) as exc:
             valid, detail = (None if isinstance(exc, ProviderError) and exc.retryable else False), str(exc)
         subject = f"github_copilot ({name})"
         p, f, w = _print_validation(

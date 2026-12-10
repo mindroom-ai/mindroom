@@ -24,7 +24,7 @@ from mindroom.file_locks import advisory_file_lock
 from mindroom.vendor_telemetry import vendor_telemetry_env_values
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Mapping
+    from collections.abc import Iterator, Mapping
 
     from packaging.requirements import Requirement
 
@@ -269,12 +269,6 @@ def _in_virtualenv() -> bool:
     return sys.prefix != sys.base_prefix
 
 
-def _merged_uv_tool_extras(extras: list[str], current_extras: Iterable[str]) -> list[str]:
-    merged_by_name = {_normalize_extra_name(extra): extra for extra in current_extras}
-    merged_by_name.update({_normalize_extra_name(extra): extra for extra in extras})
-    return sorted(merged_by_name.values())
-
-
 def _uv_registry_requirement(fields: object) -> Requirement:
     """Reconstruct a registry requirement without guessing at other uv source types."""
     from packaging.requirements import Requirement  # noqa: PLC0415 - keep packaging out of the import surface
@@ -324,52 +318,19 @@ def _uv_tool_bin_dir(entrypoints: object) -> Path:
     return directories.pop()
 
 
-def _uv_tool_option_env(options: object) -> dict[str, str]:
-    """Replay common uv settings without exposing recorded index URLs in commands or hints."""
-    msg = "Cannot preserve the uv tool options from the receipt."
-    # Replaying a legacy index as UV_DEFAULT_INDEX would record a second index if UV_INDEX_URL is still exported.
-    scalar_options = {"link-mode": "UV_LINK_MODE", "index-url": "UV_INDEX_URL"}
-    if (
-        not isinstance(options, dict)
-        or options.keys() - {*scalar_options, "index"}
-        or any(not isinstance(options[key], str) for key in scalar_options.keys() & options.keys())
-    ):
-        raise ValueError(msg)
-    overrides = {var: options[key] for key, var in scalar_options.items() if key in options}
-    indexes = options.get("index", [])
-    if indexes == []:
-        return overrides
-    if not isinstance(indexes, list) or len(indexes) != 1 or "index-url" in options:
-        raise ValueError(msg)
-    [index] = indexes
-    # A single ordinary CLI index can be replayed without rebuilding uv's index configuration.
-    if (
-        not isinstance(index, dict)
-        or index.keys() - {"name", "url", "default", "explicit", "format", "authenticate"}
-        or not isinstance(url := index.get("url"), str)
-        or not isinstance(name := index.get("name", ""), str)
-        or index.get("explicit", False)
-        or index.get("format", "simple") != "simple"
-        or index.get("authenticate", "auto") != "auto"
-    ):
-        raise ValueError(msg)
-    index_var = "UV_DEFAULT_INDEX" if index.get("default", False) else "UV_INDEX"
-    overrides[index_var] = f"{name}={url}" if name else url
-    return overrides
-
-
 def _uv_tool_install_plan(extras: list[str]) -> tuple[list[str], dict[str, str]]:
     """Replay the receipt's registry requirements, changing only MindRoom's extras."""
     prefix = Path(sys.prefix)
-    receipt = prefix / _RECEIPT_NAME
-    tool = tomllib.loads(receipt.read_text(encoding="utf-8")).get("tool")
+    tool = tomllib.loads((prefix / _RECEIPT_NAME).read_text(encoding="utf-8")).get("tool")
     msg = "Cannot preserve this uv tool installation from its receipt."
-    # Don't replay installations with resolver options, constraints, or other settings we can't preserve.
+    # Receipt options reflect uv's merged configuration, which can't be safely replayed.
     if (
         not prefix.is_absolute()
         or prefix.name != _PACKAGE_NAME
         or not isinstance(tool, dict)
         or tool.keys() - {"requirements", "entrypoints", "python", "options"}
+        or not isinstance(options := tool.get("options", {}), dict)
+        or options
         or not isinstance(requirements := tool.get("requirements"), list)
         or not requirements
     ):
@@ -378,28 +339,26 @@ def _uv_tool_install_plan(extras: list[str]) -> tuple[list[str], dict[str, str]]
     primary, *add_ons = map(_uv_registry_requirement, requirements)
     if primary.name != _PACKAGE_NAME:
         raise ValueError(msg)
-    primary.extras = set(_merged_uv_tool_extras(extras, primary.extras))
+    merged_extras = {_normalize_extra_name(extra): extra for extra in (*primary.extras, *extras)}
+    primary.extras = set(merged_extras.values())
     args = [str(primary)]
     for add_on in add_ons:
         args.extend(("--with", str(add_on)))
-    return args, {
-        **_uv_tool_option_env(tool.get("options", {})),
-        "UV_TOOL_DIR": str(prefix.parent),
-        "UV_TOOL_BIN_DIR": str(bin_dir),
-    }
+    return args, {"UV_TOOL_DIR": str(prefix.parent), "UV_TOOL_BIN_DIR": str(bin_dir)}
 
 
 def _format_install_hint(extra_name: str) -> str:
+    resolved_extra = _resolve_optional_extra_name(extra_name) or extra_name
     if not _is_uv_tool_install():
-        return f"Install with: pip install '{_PACKAGE_NAME}[{extra_name}]'"
+        return f"Install with: pip install '{_PACKAGE_NAME}[{resolved_extra}]'"
     try:
-        args, _ = _uv_tool_install_plan([_resolve_optional_extra_name(extra_name) or extra_name])
+        args, _ = _uv_tool_install_plan([resolved_extra])
     except (OSError, ValueError):
         return (
-            f"Re-run the original uv tool install command with the {extra_name} extra, "
-            "keeping its existing requirements, options, and directories."
+            f"Re-run your original uv tool install command with the {resolved_extra} extra, "
+            "keeping its existing pin, plugins, options, and directories."
         )
-    return f"Install with: uv tool install {shlex.join(args)} (use the original uv options and tool/bin directories)."
+    return f"Install with: uv tool install {shlex.join(args)}"
 
 
 def _find_uv_binary() -> str | None:
@@ -425,10 +384,8 @@ def _find_uv_binary() -> str | None:
 def _install_via_uv_tool(requirement_args: list[str], overrides: Mapping[str, str]) -> bool:
     if (uv := _find_uv_binary()) is None:
         return False
-    # Pin the exact interpreter this environment was created from (what stdlib `venv` uses) and skip
-    # `--force`: a bare `X.Y` request resolving to another patch or arch, or `--force`, makes uv delete
-    # the live environment before building, so a failed build would leave nothing behind. Without them
-    # uv updates the environment in place, syncing it exactly to the requirements we pass.
+    # Keep the exact interpreter and skip --force so uv updates the environment in place.
+    # A different interpreter or --force would make uv delete the environment before building.
     base_python = sys._base_executable  # ty: ignore[missing-attribute]  # typeshed omits it
     cmd = [uv, "tool", "install", *requirement_args, "--python", base_python, "-q"]
     env = {**os.environ, **vendor_telemetry_env_values(), **overrides}
@@ -436,11 +393,8 @@ def _install_via_uv_tool(requirement_args: list[str], overrides: Mapping[str, st
         # Let uv validate its own receipt schema before install, which deletes a tool with an unreadable receipt.
         list_cmd = [uv, "tool", "list", "--color", "never"]
         tools = subprocess.run(list_cmd, check=False, capture_output=True, text=True, env=env)
-        if tools.returncode != 0 or not any(
-            line.startswith(f"{_PACKAGE_NAME} v") for line in tools.stdout.splitlines()
-        ):
-            return False
-        return subprocess.run(cmd, check=False, env=env).returncode == 0
+        if tools.returncode == 0 and any(line.startswith(f"{_PACKAGE_NAME} v") for line in tools.stdout.splitlines()):
+            return subprocess.run(cmd, check=False, env=env).returncode == 0
     return False
 
 
@@ -467,9 +421,9 @@ def install_command_for_current_python() -> list[str]:
     return cmd
 
 
-def _install_via_uv_sync(extras: list[str]) -> bool:
+def _install_via_uv_sync(extras: list[str], *, uv: str | None = None) -> bool:
     """Install extras using ``uv sync --locked --inexact`` for pinned versions from uv.lock."""
-    if (uv := _find_uv_binary()) is None:
+    if uv is None and (uv := _find_uv_binary()) is None:
         return False
     cmd = [uv, "sync", "--locked", "--inexact", "--no-dev"]
     env = {**os.environ, **vendor_telemetry_env_values()}
@@ -507,8 +461,8 @@ def _install_optional_extras(extras: list[str]) -> bool:
                 # Installing with a partial receipt could remove existing dependencies.
                 return False
             return _install_via_uv_tool(requirement_args, overrides)
-        if _has_lockfile() and _in_virtualenv() and _find_uv_binary():
-            return _install_via_uv_sync(extras)
+        if _has_lockfile() and _in_virtualenv() and (uv := _find_uv_binary()):
+            return _install_via_uv_sync(extras, uv=uv)
         return _install_in_environment(extras)
 
 

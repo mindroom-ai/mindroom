@@ -239,6 +239,32 @@ def test_doctor_handles_a_missing_copilot_sdk(
         assert not cli.entries()
 
 
+def test_doctor_checks_other_models_after_a_preflight_import_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={})
+    config = Config(
+        models={
+            "broken": ModelConfig(provider="github_copilot", id="broken"),
+            "eligible": ModelConfig(provider="github_copilot", id=MODEL_ID),
+        },
+    )
+
+    async def preflight(provider: GitHubCopilotProvider) -> None:
+        if provider.identity.id == "broken":
+            msg = "Cannot import a preflight helper"
+            raise ImportError(msg)
+
+    monkeypatch.setattr(GitHubCopilotProvider, "preflight", preflight)
+
+    assert _check_github_copilot(config, paths, config.models.keys()) == (1, 1, 0)
+    output = capsys.readouterr().out
+    assert "github_copilot (broken): GitHub Copilot cannot answer (Cannot import a preflight helper)" in output
+    assert "github_copilot (eligible): sign-in and model access verified" in output
+
+
 def test_auto_with_reasoning_effort_fails_preflight_stream_and_doctor(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
