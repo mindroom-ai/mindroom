@@ -551,7 +551,8 @@ class RunRecord(_RunRecordCommon):
         )
         partial = self.content or ""
         if detail:
-            partial = "" if partial == detail else partial.removesuffix(f"{_TEXT_SEPARATOR}{detail}")
+            stripped = detail.strip()
+            partial = "" if partial in (detail, stripped) else partial.removesuffix(f"{_TEXT_SEPARATOR}{stripped}")
         return labeled_partial(cause, joined_texts([partial, cut_off or ""]))
 
     def to_dict(self) -> dict[str, Any]:

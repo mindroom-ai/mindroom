@@ -961,12 +961,18 @@ def _failing_tool_events(logs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [entry for entry in logs if entry["event"].startswith("failing_tool_")]
 
 
-async def test_a_tool_that_keeps_failing_is_refused_and_a_model_that_keeps_calling_it_ends_the_run() -> None:
+@pytest.mark.parametrize("error_ending", ["", "\n"], ids=["plain-error", "trailing-newline"])
+async def test_a_tool_that_keeps_failing_is_refused_and_a_model_that_keeps_calling_it_ends_the_run(
+    error_ending: str,
+) -> None:
     limit = MAX_CONSECUTIVE_TOOL_FAILURES
     model = ScriptedModel(
         [
-            calls(tool_call("boom", "c1", reason="bad link 1"), content="Fetching the file."),
-            *(calls(tool_call("boom", f"c{index}", reason=f"bad link {index}")) for index in range(2, limit + 3)),
+            calls(tool_call("boom", "c1", reason=f"bad link 1{error_ending}"), content="Fetching."),
+            *(
+                calls(tool_call("boom", f"c{index}", reason=f"bad link {index}{error_ending}"))
+                for index in range(2, limit + 3)
+            ),
             answer("never sent"),
         ],
     )
@@ -983,25 +989,26 @@ async def test_a_tool_that_keeps_failing_is_refused_and_a_model_that_keeps_calli
             hooks=LoopHooks(after_tool_batch=(after_batch,)),
         )
 
+    last_error = f"bad link {limit}{error_ending}"
     # The tool runs until its streak reaches the limit; the next calls get a refusal quoting its last error.
     assert [message.content for message in messages if message.role == "tool"] == [
-        *(f"bad link {index}" for index in range(1, limit + 1)),
-        _failing_tool_refusal(f"bad link {limit}"),
-        _failing_tool_refusal(f"bad link {limit}"),
+        *(f"bad link {index}{error_ending}" for index in range(1, limit + 1)),
+        _failing_tool_refusal(last_error),
+        _failing_tool_refusal(last_error),
     ]
     assert record.tools is not None
     assert all(tool.is_error for tool in record.tools)
     # The model called it again after reading the refusal, so the run ends before another request, and the reply
     # says why after the text so far.
-    stop = f"Stopped: tool boom failed in {limit} requests with no success in between. Its last error: bad link {limit}"
+    stop = f"Stopped: tool boom failed in {limit} requests with no success in between. Its last error: {last_error}"
     assert len(model.requests) == limit + 2
     # No request reads what a batch hook would add after the batch that ends the run, so none runs there.
     assert batches == [f"c{index}" for index in range(1, limit + 2)]
     # The refused call's tool events come right before the line, and the reply separates text after a tool event.
     assert [event.text for event in events if isinstance(event, TextDelta)][-1] == stop
     assert record.loop_stop_reason == "failing_tool"
-    assert record.unfinished_handoff() == f"{stop}\n\nPartial text (not a final answer):\nFetching the file."
-    assert record.content == f"Fetching the file.\n\n{stop}"
+    assert record.unfinished_handoff() == f"{stop}\n\nPartial text (not a final answer):\nFetching."
+    assert record.content == f"Fetching.\n\n{stop.strip()}"
     assert events[-1] == LoopEnded(paused=False)
     fields = {"log_level": "warning", "entity": "code", "tool_name": "boom"}
     assert _failing_tool_events(logs) == [
