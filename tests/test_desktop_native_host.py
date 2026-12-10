@@ -2601,10 +2601,14 @@ async def test_full_stdout_pipe_keeps_serving_and_coalesces_status(
     short_write = asyncio.Event()
 
     def record_write(out_fd: int, data: Buffer) -> int:
-        written = raw_write(out_fd, data)
-        if out_fd == fd and written < memoryview(data).nbytes:
-            short_write.set()
-        return written
+        if out_fd == fd and not short_write.is_set():
+            # Write a real prefix without depending on the kernel's pipe capacity or page size.
+            view = memoryview(data)
+            if len(view) > 1:
+                written = raw_write(out_fd, view[: len(view) // 2])
+                short_write.set()
+                return written
+        return raw_write(out_fd, data)
 
     monkeypatch.setattr(os, "write", record_write)
     with _native_pipe() as (stdin, commands):
@@ -2620,10 +2624,8 @@ async def test_full_stdout_pipe_keeps_serving_and_coalesces_status(
             status.assert_not_called()
             assert not os.get_blocking(fd)
 
-            # Make just enough room for readiness, so the large frame forces a real short write.
-            os.read(reader.fileno(), os.fpathconf(fd, "PC_PIPE_BUF"))
-            await short_write.wait()
             async with _read_native_pipe(reader) as stream:
+                await short_write.wait()
                 assert json.loads((await stream.readline()).lstrip(b"\0")) == host.hello()
                 responses = [json.loads(await stream.readline()) for _ in request_ids]
                 assert [(item["type"], item["request_id"], item["ok"]) for item in responses] == [
@@ -2690,6 +2692,41 @@ async def test_full_stdout_pipe_cleans_up_on_eof(
             await asyncio.wait_for(serving, timeout=0.5)
             assert os.get_blocking(fd)
             assert not asyncio.get_running_loop().remove_writer(fd)
+
+
+@pytest.mark.asyncio
+async def test_full_stdout_pipe_skips_drain_when_cancelled_after_eof(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    full_native_pipe: tuple[BinaryIO, BinaryIO],
+) -> None:
+    _, output = full_native_pipe
+    fd = output.fileno()
+    host = _host(tmp_path)
+    shutdown = host.shutdown
+    shutdown_pending = asyncio.Event()
+    release_shutdown = asyncio.Event()
+
+    async def pause_shutdown() -> None:
+        await shutdown()
+        shutdown_pending.set()
+        await release_shutdown.wait()
+
+    monkeypatch.setattr(host, "shutdown", pause_shutdown)
+    monkeypatch.setattr(native_host, "_OUTPUT_DRAIN_TIMEOUT_SECONDS", SETTLE_TIMEOUT_SECONDS)
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS), asyncio.TaskGroup() as tasks:
+        serving = tasks.create_task(_serve_native_stream(host, input_stream=io.BytesIO(), output_stream=output))
+        try:
+            await shutdown_pending.wait()
+            assert not os.get_blocking(fd)
+            serving.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(serving), timeout=1)
+        finally:
+            release_shutdown.set()
+
+    assert os.get_blocking(fd)
+    assert not asyncio.get_running_loop().remove_writer(fd)
 
 
 @pytest.mark.parametrize("immediate_action", ["grant_control", "revoke_control", "decide_shell", "revoke_shell"])

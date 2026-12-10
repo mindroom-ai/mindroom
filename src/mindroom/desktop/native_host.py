@@ -1651,6 +1651,9 @@ async def _serve_native_stream(
                 watcher.cancel()
                 await asyncio.gather(watcher, return_exceptions=True)
                 await shutdown
+    except asyncio.CancelledError:
+        reached_eof = False  # Cancellation during shutdown must not start an output drain.
+        raise
     finally:
         await output.aclose(drain=reached_eof)
 
