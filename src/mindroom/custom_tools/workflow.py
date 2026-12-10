@@ -871,7 +871,7 @@ async def _resume_job(
     known = runtime.retained_job(job_id)
     accepted = known.adapter.get("resume") if known is not None else None
     run, request = await _resumption(engine, context, arguments, limits, accepted, owner=job_id)
-    baseline = await asyncio.to_thread(engine.store.settled_node_count, run.run_id) if known is None else None
+    baseline = await asyncio.to_thread(engine.store.settlement_revision, run.run_id) if known is None else None
     spec = _run_job(engine, run, job_id, context, limits, after=after, resume=request, runtime=runtime)
     return replace(spec, progress_revision=baseline)
 

@@ -582,15 +582,11 @@ class WorkflowRunStore:
             )
             _put_node(connection, stored)
             _write_spill(connection, stored.run_id, stored.seq, stored.generation, spill)
-            _count_progress(connection, node.run_id, node.state)
+            settled = node.state in _ENDED_NODE_STATES and node.members is None
+            _count_progress(connection, node.run_id, node.state, settled=settled)
             if dirty_after:
                 _forget_after(connection, node.run_id, node.key, node.attempt)
-            settled = (
-                self._settlement_listener(node.run_id)
-                if node.state in _ENDED_NODE_STATES and node.members is None
-                else None
-            )
-            return stored, settled
+            return stored, self._settlement_listener(node.run_id) if settled else None
 
         return self._write_notifying(node.run_id, save)
 
@@ -688,17 +684,14 @@ class WorkflowRunStore:
                 self._cache_put(self._nodes_cache, key, cached, _MAX_CACHED_NODE_LISTS)
             return [_copy_node(node) for node in cached]
 
-    def settled_node_count(self, run_id: str) -> int:
-        """Count settled generations, including stale nodes but not structural fan-out rows."""
+    def settlement_revision(self, run_id: str) -> int:
+        """Read the durable progress cursor, independent of which node rows the run retains."""
         with self.read_connection() as connection:
             row = connection.execute(
-                "SELECT coalesce(sum(CASE WHEN state NOT IN (?, ?, ?) "  # noqa: S608
-                "THEN generation ELSE generation - 1 END), 0) AS count "
-                f"FROM workflow_nodes WHERE run_id = ? AND {_NOT_FAN_OUT}",
-                (*sorted(LIVE_NODE_STATES), run_id),
+                "SELECT settlement_revision FROM workflow_runs WHERE run_id = ?",
+                (run_id,),
             ).fetchone()
-            assert row is not None
-            return int(row["count"])
+            return 0 if row is None else int(row["settlement_revision"])
 
     def unposted_questions(self, run_id: str) -> list[WorkflowNode]:
         """Return every waiting, non-stale question of *run_id* whose card has no `event_id` yet."""
@@ -784,7 +777,7 @@ class WorkflowRunStore:
                 (state, _dumps(preview), result_file, _dumps(error), utc_timestamp(), links_json, *extra, run_id, key),
             )
             _write_spill(connection, run_id, saved["seq"], generation, spill)
-            _count_progress(connection, run_id, state)
+            _count_progress(connection, run_id, state, settled=bool(saved["counts_settlement"]))
             if dirty_after:
                 _forget_after(connection, run_id, key, saved["attempt"])
             # Capture the listener while fenced, not later when a new job could already own this run.
@@ -1617,7 +1610,10 @@ def _record_fields(row: WorkflowRow, *, skip: Collection[str] = ()) -> dict[str,
 
 
 def _run_from_row(row: WorkflowRow) -> WorkflowRun:
-    values = _record_fields(row, skip={"reservation_digest", "hook_source", "turn_restrictions_json"})
+    values = _record_fields(
+        row,
+        skip={"reservation_digest", "hook_source", "turn_restrictions_json", "settlement_revision"},
+    )
     for field in _RUN_UTF8_FIELDS:
         if isinstance(text := values.get(field), bytes):
             values[field] = text.decode()
@@ -1822,10 +1818,15 @@ def sum_usage(entries: Iterable[dict[str, Any]]) -> UsageTotals:
     return totals
 
 
-def _count_progress(connection: WorkflowConnection, run_id: str, state: WorkflowNodeState) -> None:
-    """Start the run's count of idle attempts again with the node that completed, in that node's own transaction."""
-    if state is WorkflowNodeState.COMPLETED:
-        connection.execute("UPDATE workflow_runs SET idle_resumes = 0 WHERE run_id = ?", (run_id,))
+def _count_progress(connection: WorkflowConnection, run_id: str, state: WorkflowNodeState, *, settled: bool) -> None:
+    """Record a settlement and reset idle attempts on completion in the node's own transaction."""
+    completed = state is WorkflowNodeState.COMPLETED
+    if completed or settled:
+        connection.execute(
+            "UPDATE workflow_runs SET idle_resumes = CASE WHEN ? THEN 0 ELSE idle_resumes END, "
+            "settlement_revision = settlement_revision + ? WHERE run_id = ?",
+            (completed, int(settled), run_id),
+        )
 
 
 def _create_schema(connection: sqlite3.Connection) -> None:
@@ -1845,7 +1846,8 @@ _SCHEMA_STATEMENTS = (
         max_concurrent INTEGER NOT NULL, max_cost_usd REAL, large INTEGER NOT NULL, resource_profile TEXT,
         runtime_seconds_left REAL, state TEXT NOT NULL, attempt INTEGER NOT NULL, idle_resumes INTEGER NOT NULL,
         script_run_id TEXT, job_id TEXT, card_event_id TEXT, card_epoch INTEGER, result_json TEXT NOT NULL, error TEXT,
-        created_at TEXT NOT NULL, finished_at TEXT, turn_restrictions_json TEXT, budget_stop_json TEXT NOT NULL DEFAULT 'null'
+        created_at TEXT NOT NULL, finished_at TEXT, turn_restrictions_json TEXT,
+        budget_stop_json TEXT NOT NULL DEFAULT 'null', settlement_revision INTEGER NOT NULL DEFAULT 0
     )
     """,
     "CREATE INDEX IF NOT EXISTS workflow_runs_script_run_idx ON workflow_runs(script_run_id)",
@@ -2090,6 +2092,21 @@ def _add_run_budget_stop(connection: sqlite3.Connection) -> None:
         connection.execute("ALTER TABLE workflow_runs ADD COLUMN budget_stop_json TEXT NOT NULL DEFAULT 'null'")
 
 
+def _add_run_settlement_revision(connection: sqlite3.Connection) -> None:
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(workflow_runs)")}
+    if "settlement_revision" not in columns:
+        connection.execute("ALTER TABLE workflow_runs ADD COLUMN settlement_revision INTEGER NOT NULL DEFAULT 0")
+        connection.execute(
+            """
+            UPDATE workflow_runs AS r SET settlement_revision = coalesce((
+                SELECT sum(CASE WHEN state NOT IN ('queued', 'running', 'waiting')
+                                THEN generation ELSE generation - 1 END)
+                FROM workflow_nodes WHERE run_id = r.run_id AND members_json = 'null'
+            ), 0)
+            """,
+        )
+
+
 # Each entry upgrades the database by one schema version; the stored version is how many have run.
 _MIGRATIONS: tuple[Callable[[sqlite3.Connection], None] | None, ...] = (
     _create_schema,
@@ -2099,5 +2116,6 @@ _MIGRATIONS: tuple[Callable[[sqlite3.Connection], None] | None, ...] = (
     _add_run_description_and_status,
     _add_state_version,
     _add_run_budget_stop,
+    _add_run_settlement_revision,
 )
 SCHEMA_VERSION = len(_MIGRATIONS)

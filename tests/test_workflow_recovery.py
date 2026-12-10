@@ -964,7 +964,7 @@ async def test_rerun_names_a_call_for_one_attempt_only(stack: WorkflowStack) -> 
     assert rerun.generation == 2
     wake = await _woken(stack, resumed["job_id"], after_revision=1)
     assert (wake.wake_reason, wake.job.progress_revision) == ("progress", 2)
-    assert stack.store.settled_node_count(stack.run_id) == 2
+    assert stack.store.settlement_revision(stack.run_id) == 2
     await _interrupt(stack, PLUGIN_TOOLS_CHANGED)
 
     await _next_attempt(stack)
@@ -981,6 +981,48 @@ async def _resumed_by_a_person(stack: WorkflowStack, **arguments: object) -> dic
     handle = json.loads(await stack.call("workflow_write", action="resume", run_id=stack.run_id, **arguments))
     await stack.until(lambda: stack.store.get_run(stack.run_id).attempt == attempt + 1)
     return handle
+
+
+@pytest.mark.asyncio
+async def test_edited_resume_keeps_progress_when_a_work_node_becomes_a_fan_out(stack: WorkflowStack) -> None:
+    """Replacing a settled key with a structural group cannot hide the first new branch's settlement."""
+    await _started(stack)
+    assert await stack.result("@0", "tool", _A) == "appended"
+    resumed = await _resumed_by_a_person(
+        stack,
+        source="""\
+from mindroom.workflow import parallel, tool
+
+def main(args):
+    return parallel([
+        lambda: tool("counter", "append", line="a"),
+        lambda: tool("counter", "append", line="b"),
+    ])
+""",
+    )
+    assert resumed["progress_revision"] == 1
+    await stack.submit("@0", "group", {"op": "parallel"}, {"members": ["/0:0", "/0:1"]})
+    assert await stack.result("/0:0@0", "tool", _A) == "appended"
+    running, release = asyncio.Event(), asyncio.Event()
+
+    async def pause_slow() -> None:
+        running.set()
+        await release.wait()
+
+    stack.counting_tool.after_effect = pause_slow
+    try:
+        slow = await stack.submit("/0:1@0", "tool", _B)
+        await stack.until(running.is_set)
+        waited = await stack.call("job", action="wait", job_id=resumed["job_id"], after_revision=1, wait_timeout=2)
+        wake = json.loads(waited)
+        assert (wake["wake_reason"], wake["progress_revision"]) == ("progress", 2), wake
+        node = stack.store.get_node(stack.run_id, "/0:1@0")
+        assert node is not None
+        assert node.state is WorkflowNodeState.RUNNING
+    finally:
+        release.set()
+    assert (await stack.settled(slow)).result == "appended"
+    await stack.finish_attempt(result="report")
 
 
 async def _interrupted_and_resumed(stack: WorkflowStack) -> None:

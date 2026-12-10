@@ -1483,7 +1483,7 @@ class WorkflowEngine:
                 changed.clear()
                 final = stop
                 try:
-                    current = await run_blocking_until_complete(self.store.settled_node_count, run_id)
+                    current = await run_blocking_until_complete(self.store.settlement_revision, run_id)
                     if current > published:
                         await publish(current)
                         published = current

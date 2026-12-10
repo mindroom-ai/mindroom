@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 
 __all__ = ["PostgresBackend", "PostgresConnection", "PostgresSchemaError"]
 
-_PG_SCHEMA_VERSION = 2
+_PG_SCHEMA_VERSION = 3
 
 # SQLite's on-disk names are kept unchanged. Only SQL written by this package
 # goes through the renderer; all user values are bound as parameters.
@@ -222,13 +222,26 @@ def _initialize(pool: ConnectionPool, schema: str | None, expected: UUID | None)
 
 
 def _upgrade(schema: str, version: int) -> Iterable[str] | None:
-    if version != 1:
+    if version not in (1, 2):
         return None
     # Early v1 builds also lacked attribution. Keep the existing generation and ledger intact.
-    return (_render(schema, statement) for statement in (_ADD_BUDGET_STOP, *_USAGE_OWNER_SCHEMA))
+    v2 = (_ADD_BUDGET_STOP, *_USAGE_OWNER_SCHEMA) if version == 1 else ()
+    return (_render(schema, statement) for statement in (*v2, *_SETTLEMENT_REVISION_UPGRADE))
 
 
 _ADD_BUDGET_STOP = "ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS budget_stop_json TEXT NOT NULL DEFAULT 'null'"
+
+
+_SETTLEMENT_REVISION_UPGRADE = (
+    "ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS settlement_revision BIGINT NOT NULL DEFAULT 0",
+    """
+    UPDATE workflow_runs AS r SET settlement_revision = coalesce((
+        SELECT sum(CASE WHEN state NOT IN ('queued', 'running', 'waiting')
+                        THEN generation ELSE generation - 1 END)
+        FROM workflow_nodes WHERE run_id = r.run_id AND members_json = 'null'
+    ), 0)
+    """,
+)
 
 
 _USAGE_OWNER_SCHEMA = (
@@ -268,7 +281,8 @@ _SCHEMA = (
         attempt BIGINT NOT NULL, idle_resumes BIGINT NOT NULL,
         script_run_id TEXT COLLATE "C", job_id TEXT COLLATE "C", card_event_id TEXT COLLATE "C", card_epoch BIGINT,
         result_json TEXT NOT NULL, error BYTEA, created_at TEXT COLLATE "C" NOT NULL, finished_at TEXT COLLATE "C",
-        turn_restrictions_json TEXT, budget_stop_json TEXT NOT NULL DEFAULT 'null'
+        turn_restrictions_json TEXT, budget_stop_json TEXT NOT NULL DEFAULT 'null',
+        settlement_revision BIGINT NOT NULL DEFAULT 0
     )
     """,
     "CREATE INDEX IF NOT EXISTS workflow_runs_script_run_idx ON workflow_runs(script_run_id)",

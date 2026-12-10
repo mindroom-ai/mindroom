@@ -744,7 +744,7 @@ async def _run_root(  # noqa: PLR0915 - Keep root launch and owner-bound teardow
 
     try:
         if job_reporting is not None:
-            baseline = await run_blocking_until_complete(engine.store.settled_node_count, run.run_id)
+            baseline = await run_blocking_until_complete(engine.store.settlement_revision, run.run_id)
             await job_reporting.bind(run, baseline)
             settlements = engine.publish_settlements(run.run_id, job_reporting.publish, revision=baseline)
             await stack.enter_async_context(settlements)
