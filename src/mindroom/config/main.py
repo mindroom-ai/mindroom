@@ -366,6 +366,7 @@ class Config(BaseModel):
     _personal_agent_instances: dict[str, PersonalAgentInstance] = PrivateAttr(default_factory=dict)
     _personal_agent_call_templates: dict[str, str] = PrivateAttr(default_factory=dict)
     _personal_agent_call_agents: dict[str, str] = PrivateAttr(default_factory=dict)
+    _allows_unexpanded_team_members: bool = PrivateAttr(default=False)
     _generated_agent_dumps: dict[str, dict[str, Any]] = PrivateAttr(default_factory=dict)
     _generated_agents: dict[str, GeneratedAgentInfo] = PrivateAttr(default_factory=dict)
     _reserved_created_agent_names: frozenset[str] = PrivateAttr(default=frozenset())
@@ -827,14 +828,24 @@ class Config(BaseModel):
     @model_validator(mode="after")
     def validate_delegate_to(self, info: ValidationInfo) -> Config:
         """Ensure delegate_to targets exist."""
-        if self.personal_agents and _allows_unexpanded_personal_agents(info):
-            return self
-        for agent_name, agent_config in self.agents.items():
-            for target in agent_config.delegate_to:
-                if target not in self.agents:
-                    msg = f"Agent '{agent_name}' delegates to unknown agent '{target}'"
-                    raise ValueError(msg)
+        allow_unexpanded = bool(self.personal_agents) and _allows_unexpanded_personal_agents(info)
+        # Headless preflight checks reachable static agents, but never sees the template and override probes.
+        agent_names = self.agents
+        if allow_unexpanded and isinstance(info.context, dict):
+            agent_names = info.context.get("personal_agent_probe_names", ())
+        for agent_name in agent_names:
+            for target in self.agents[agent_name].delegate_to:
+                if target in self.agents or (allow_unexpanded and self._could_be_unexpanded_personal_agent(target)):
+                    continue
+                msg = f"Agent '{agent_name}' delegates to unknown agent '{target}'"
+                raise ValueError(msg)
         return self
+
+    def _could_be_unexpanded_personal_agent(self, name: str) -> bool:
+        """Check whether any template can produce a missing agent name."""
+        if name in self.teams or name in self.personal_agents or name in RESERVED_ENTITY_NAMES:
+            return False
+        return any(template.matches_agent_name(key, name) for key, template in self.personal_agents.items())
 
     @model_validator(mode="after")
     def validate_team_agents(self, info: ValidationInfo) -> Config:
@@ -845,6 +856,7 @@ class Config(BaseModel):
             if allow_unexpanded:
                 members = [name for name in members if name in self.agents]
             self.assert_team_agents_supported(members, team_name=team_name)
+        self._allows_unexpanded_team_members = allow_unexpanded
         return self
 
     def _explicit_compaction_model_references(self) -> list[tuple[str, str]]:
@@ -1517,6 +1529,10 @@ class Config(BaseModel):
                 private_targets=private_targets,
             ),
         )
+
+    def team_has_unexpanded_members(self, team: TeamConfig) -> bool:
+        """Return whether offline validation left some members of this team unresolved."""
+        return self._allows_unexpanded_team_members and any(name not in self.agents for name in team.agents)
 
     @classmethod
     def is_tool_preset(cls, tool_name: str) -> bool:

@@ -111,6 +111,14 @@ def test_ephemeral_cli_with_personal_reference(
     assert path.read_bytes() == original
 
 
+def test_ephemeral_cli_with_file_memory_and_incomplete_team(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A static member can recall memory without using an unexpanded team's scope."""
+    cli.config(_config() | {"memory": {"backend": "file"}, "teams": {"support_team": deepcopy(_TEAM)}})
+    ScriptedProvider(["done"]).install(monkeypatch)
+    result = cli.invoke("run", "go", "--agent", "research", "--ephemeral", "--storage-path", str(cli.root))
+    assert run_state(result)["text"] == "done"
+
+
 @pytest.mark.asyncio
 async def test_session_with_personal_calls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A session can serve a static agent even if calls are assigned to a personal agent."""
@@ -152,17 +160,41 @@ def test_personal_call_profile_is_validated(tmp_path: Path) -> None:
         validate_config(data, agent="research", storage=tmp_path / "storage")
 
 
+@pytest.mark.parametrize(
+    ("fields", "error"),
+    [
+        pytest.param({"model": "missing"}, "Unknown model.*missing", id="model"),
+        pytest.param({"delegate_to": ["missing"]}, "delegates to unknown agent 'missing'", id="delegate"),
+    ],
+)
 @pytest.mark.parametrize("override", [False, True], ids=["template", "override"])
-def test_personal_agent_probe_is_validated(tmp_path: Path, *, override: bool) -> None:
+def test_personal_agent_probe_is_validated(
+    tmp_path: Path,
+    fields: dict[str, Any],
+    error: str,
+    *,
+    override: bool,
+) -> None:
     """The template and user overrides are checked even though none of them are provisioned."""
     data = _config()
     template = data["personal_agents"]["mind"]
     if override:
-        template["users"] = {"@alice:localhost": {"model": "missing"}}
+        template["users"] = {"@alice:localhost": fields}
     else:
-        template["agent"]["model"] = "missing"
-    with pytest.raises(ConfigRuntimeValidationError, match=r"personal_agents would generate an invalid agent.*missing"):
+        template["agent"].update(fields)
+    with pytest.raises(ConfigRuntimeValidationError, match=f"personal_agents would generate an invalid agent.*{error}"):
         validate_config(data, agent="research", storage=tmp_path / "storage")
+
+
+def test_personal_agent_probe_allows_possible_unexpanded_delegates(tmp_path: Path) -> None:
+    """Static, self, and possible roster targets remain valid when probing a template offline."""
+    data = _config()
+    template = data["personal_agents"]["mind"]
+    template["agent"]["delegate_to"] = ["research", "mind", "mind_alice", "helper_bob_agent"]
+    data["personal_agents"]["helper"] = {"name": "helper_{username}_agent", "agent": {"display_name": "Helper"}}
+    config = validate_config(data, agent="research", storage=tmp_path / "storage")
+    assert set(config.agents) == {"research"}
+    assert config.authored_model_dump()["personal_agents"] == data["personal_agents"]
 
 
 def test_only_personal_summary_room_check_is_deferred(tmp_path: Path) -> None:

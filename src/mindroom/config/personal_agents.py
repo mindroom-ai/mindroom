@@ -117,6 +117,14 @@ class PersonalAgentTemplateConfig(BaseModel):
         """Render the agent key for one `{username}`, by default '<template key>_<username>'."""
         return _name_pattern(self.name, key).replace(_USERNAME_PLACEHOLDER, username)
 
+    def matches_agent_name(self, key: str, name: str) -> bool:
+        """Check whether the name fits this template with a generated username slug."""
+        prefix, _, suffix = _name_pattern(self.name, key).partition(_USERNAME_PLACEHOLDER)
+        if not name.startswith(prefix) or not name.endswith(suffix):
+            return False
+        username = name[len(prefix) : len(name) - len(suffix)]
+        return re.fullmatch(r"[a-z0-9_]+", username) is not None
+
     def rendered_matrix_username(self, username: str) -> str | None:
         """Render the custom Matrix localpart for one `{username}`, or None for the usual account."""
         if self.matrix_username is None:
@@ -267,6 +275,7 @@ class _PersonalAgentExpansion:
     call_templates: dict[str, str]
     # The calls.agents entries expansion added for generated agents, which saving drops again.
     call_agents: dict[str, str]
+    probe_agent_names: tuple[str, ...] = ()
 
 
 class PersonalAgentRoster(BaseModel):
@@ -480,7 +489,7 @@ def expand_personal_agents(data: object, roster: Sequence[PersonalAgentRosterEnt
         expanded, call_agents = _with_call_agents(expanded, call_templates, instances)
         if probe_data is not None:
             probe_data, _ = _with_call_agents(probe_data, call_templates, instances)
-    return _PersonalAgentExpansion(expanded, instances, probe_data, call_templates, call_agents)
+    return _PersonalAgentExpansion(expanded, instances, probe_data, call_templates, call_agents, tuple(probes))
 
 
 def personal_agent_roster_path(runtime_paths: RuntimePaths) -> Path:
