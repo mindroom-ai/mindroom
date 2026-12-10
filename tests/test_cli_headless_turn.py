@@ -78,8 +78,26 @@ def test_ad_hoc_provider_id_skips_unrelated_config(cli: Cli, monkeypatch: pytest
         ("agent", "default", {}, True),
         ("coder", "openai:scripted", {}, False),
         ("coder", "openai:scripted", {"defaults": {"compaction": None}}, False),
+        (
+            "coder",
+            "openai:scripted",
+            {"defaults": {"compaction": None}, "agent": {"compaction": {"enabled": True}}},
+            False,
+        ),
+        (
+            "coder",
+            "openai:scripted",
+            {"defaults": {"compaction": {"enabled": True}}, "agent": {"compaction": None}},
+            False,
+        ),
         ("coder", "openai:scripted", {"defaults": {"compaction": {"model": "default"}}}, True),
         ("coder", "openai:scripted", {"agent": {"compaction": {"model": "default"}}}, True),
+        (
+            "coder",
+            "openai:scripted",
+            {"defaults": {"compaction": {"model": "default"}}, "agent": {"compaction": {"model": None}}},
+            False,
+        ),
     ],
 )
 def test_compaction_for_model_override(
@@ -98,7 +116,7 @@ def test_compaction_for_model_override(
 
     def model(config: Config, _paths: RuntimePaths, _name: str, **_kwargs: object) -> ScriptedModel:
         history = resolve_scope(config, target).history_settings
-        assert (history.has_authored_compaction_config and history.compaction_config.enabled) is enabled
+        assert history.automatic_compaction is enabled
         return ScriptedModel([answer("done")])
 
     monkeypatch.setattr(registry, "build_model_provider", model)
@@ -109,13 +127,19 @@ def test_compaction_for_model_override(
 
 
 @pytest.mark.parametrize("model", ["default", "openai:scripted"])
-def test_ad_hoc_respects_selected_config_ai_policy(cli: Cli, monkeypatch: pytest.MonkeyPatch, model: str) -> None:
+@pytest.mark.parametrize("cost_limit", [(), ("--max-cost-usd", "1")])
+def test_ad_hoc_respects_selected_config_ai_policy(
+    cli: Cli,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    cost_limit: tuple[str, ...],
+) -> None:
     """The selected config can deny model calls even on a synthetic ad-hoc agent."""
     path = cli.config(configured_agent() | {"ai_policy": {"default": []}})
     adapter = ScriptedModel([answer("must not reach the provider")])
     monkeypatch.setattr(registry, "_build_adapter", lambda *_args, **_kwargs: adapter)
 
-    run = run_state(cli.invoke("run", "hello", "-c", str(path), "-m", model), 1)
+    run = run_state(cli.invoke("run", "hello", "-c", str(path), "-m", model, *cost_limit), 1)
     assert "blocked for chat" in run["error"]["message"]
     assert (run["model_calls"], run["cost_usd"], run["cost_unknown"]) == (0, None, False)
     assert not adapter.requests
@@ -439,7 +463,7 @@ def test_signal_during_turn_close_keeps_completed_result(cli: Cli, monkeypatch: 
         config = configured_agent(delegate_to=["helper"])
         config["agents"]["helper"] = {"display_name": "Helper", "tools": ["shell"], "include_default_tools": False}
         config["teams"] = {"crew": {"display_name": "Crew", "role": "Work", "agents": ["coder"]}}
-        target = ("-t", "crew")
+        target: tuple[str, ...] = ("-t", "crew")
     else:
         config = configured_agent(tools=["shell"])
         target = ("-a", "coder", "--minimal")

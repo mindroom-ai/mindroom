@@ -100,14 +100,16 @@ def _add_synthetic_model(models: Run, model: Run) -> str:
 
 def _disable_implicit_compaction(raw: Run, agent: Run) -> None:
     defaults = raw.get("defaults", {})
-    default = defaults.get("compaction", {}) if isinstance(defaults, dict) else None
-    override = agent.get("compaction", {})
-    if (
-        isinstance(default, dict)
-        and isinstance(override, dict)
-        and default.get("model") is None
-        and override.get("model") is None
-    ):
+    if not isinstance(defaults, dict):
+        return
+    default = defaults.get("compaction", {})
+    override = agent.get("compaction")
+    if default is None and override is None:
+        return
+    # A null agent block inherits defaults, but model: null clears the inherited summary model.
+    default = {} if default is None else default
+    override = {} if override is None else override
+    if isinstance(default, dict) and isinstance(override, dict) and override.get("model", default.get("model")) is None:
         agent["compaction"] = {**override, "enabled": False}
 
 
@@ -119,12 +121,15 @@ def _turn_config(launch: Launch, raw: Run) -> Run:
     tools = canonical_tool_names(list(launch.tools))
     if launch.kind == "ad_hoc" or launch.model is not None:
         models = _section(raw, "models")
-        alias = "default" if launch.model is None else launch.model
-        name, level = split_model_reference(alias)
-        if alias in models or (level is not None and name in models):
-            name = alias if alias in models else name
+        reference = "default" if launch.model is None else launch.model
+        name, level = split_model_reference(reference)
+        alias: str | None
+        if reference in models or (level is not None and name in models):
+            alias = reference
+            name = reference if reference in models else name
             model = _section(models, name)
-        elif (model := provider_model(alias)) is not None:
+        elif (synthetic_model := provider_model(reference)) is not None:
+            model = synthetic_model
             alias = None
         else:
             msg = "Specify --model as an exact config alias or provider:id (for example ollama:llama3:8b)."
@@ -189,6 +194,12 @@ def _result_fields(result: HeadlessResult) -> Run:
     model = metadata.get("model", {})
     cost = metadata.get("cost", {})
     billed = [Decimal(str(cost[key])) for key in ("usd", "subagents_usd", "workflows_usd") if key in cost]
+    # The SDK may flag an unpriced model during budget setup, before it makes any calls.
+    cost_unknown = result.model_calls > 0 and (
+        not billed
+        or bool(metadata.get("cost_unknown"))
+        or bool(result.run_metadata.get("run_cost_budget", {}).get("cost_unknown"))
+    )
     return {
         "ok": result.completed and not result.failed and result.stop_reason == "completed",
         "stop_reason": result.stop_reason,
@@ -197,9 +208,7 @@ def _result_fields(result: HeadlessResult) -> Run:
         "model": model.get("display_name") or model.get("id") or model.get("config"),
         "usage": metadata.get("usage"),
         "cost_usd": float(sum(billed)) if billed else None,
-        "cost_unknown": bool(metadata.get("cost_unknown", False))
-        or bool(result.run_metadata.get("run_cost_budget", {}).get("cost_unknown", False))
-        or (not billed and result.model_calls > 0),
+        "cost_unknown": cost_unknown,
         "model_calls": result.model_calls,
         "tool_calls": result.tool_calls,
         "error": asdict(result.error) if result.error else None,
