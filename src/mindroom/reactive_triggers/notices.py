@@ -34,9 +34,8 @@ from mindroom.matrix.client_delivery import (
     send_frozen_outcome,
 )
 from mindroom.matrix.message_builder import build_message_content
-from mindroom.matrix.provenance import FrozenContent
+from mindroom.matrix.provenance import FrozenContent, TurnOutput
 from mindroom.matrix.reserved_content import validate_plugin_content_keys
-from mindroom.matrix.source_provenance import TurnSource
 from mindroom.matrix.state import resolve_room_id
 from mindroom.reactive_triggers.matching import EVENT_SOURCE_NOTICE_KEY
 from mindroom.reactive_triggers.script_check import read_owner_joined
@@ -56,6 +55,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.event_sources import EventSourceEmitter
     from mindroom.reactive_triggers.store import EventSourceNoticeKey, ReactiveTriggerStore
+
+__all__ = ["EventSourceNoticeLock", "EventSourceNotices"]
 
 _STORE_ERRORS = (sqlite3.Error, ReactiveTriggerStoreError)
 
@@ -332,7 +333,7 @@ async def _freeze_notice(
             HOOK_MESSAGE_RECEIVED_DEPTH_KEY: 1,
         },
     )
-    provenance = TurnSource(
+    provenance = TurnOutput(
         TurnRestrictions(denied=frozenset({AUTOMATION_WRITE_CAPABILITY, *source.denied_capabilities})),
     )
     frozen = await prepare_message_content(client, room, content, provenance=provenance, inline_only=True)

@@ -692,6 +692,7 @@ async def login_flows(
 
 
 __all__ = [
+    "MatrixRoomSendAbortedError",
     "MatrixToDeviceSendAbortedError",
     "MindRoomAsyncClient",
     "PermanentMatrixStartupError",

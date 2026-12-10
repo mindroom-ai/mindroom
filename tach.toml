@@ -12251,7 +12251,6 @@ from = ["mindroom.matrix.source_provenance"]
 visibility = [
     "mindroom.external_triggers.executor",
     "mindroom.reactive_triggers.dispatch",
-    "mindroom.reactive_triggers.notices",
     "mindroom.router.relay",
 ]
 
@@ -17723,7 +17722,6 @@ depends_on = [
     "mindroom.matrix.message_builder",
     "mindroom.matrix.provenance",
     "mindroom.matrix.reserved_content",
-    "mindroom.matrix.source_provenance",
     "mindroom.matrix.state",
     "mindroom.reactive_triggers.matching",
     "mindroom.reactive_triggers.script_check",
@@ -20106,7 +20104,6 @@ visibility = [
     "mindroom.external_triggers.executor",
     "mindroom.hooks.sender",
     "mindroom.reactive_triggers.dispatch",
-    "mindroom.reactive_triggers.notices",
     "mindroom.router.relay",
     "mindroom.scheduling.executor",
     "mindroom.slack.turns",

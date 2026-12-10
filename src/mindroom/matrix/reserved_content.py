@@ -8,14 +8,13 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
 
 __all__ = [
-    "MATRIX_CONTENT_KEY_PREFIXES",
     "MINDROOM_RESERVED_PREFIXES",
     "reserved_content_keys",
     "validate_plugin_content_keys",
 ]
 
 # Matrix owns the unnamespaced top-level keys (e.g. body and msgtype) and these prefixes.
-MATRIX_CONTENT_KEY_PREFIXES = ("m.", "org.matrix.")
+_MATRIX_CONTENT_KEY_PREFIXES = ("m.", "org.matrix.")
 
 # MindRoom Chat trusts its `chat.mindroom.` keys on an agent account's notice, such as the call-failure notice.
 MINDROOM_RESERVED_PREFIXES = ("com.mindroom.", "io.mindroom.", "chat.mindroom.")
@@ -62,7 +61,7 @@ def validate_plugin_content_keys(
     if any(not isinstance(key, str) for key in keys):
         msg = "content keys must be strings."
         raise ValueError(msg)
-    if matrix_keys := sorted(key for key in extra if "." not in key or key.startswith(MATRIX_CONTENT_KEY_PREFIXES)):
+    if matrix_keys := sorted(key for key in extra if "." not in key or key.startswith(_MATRIX_CONTENT_KEY_PREFIXES)):
         msg = f"content must not set Matrix's own keys ({', '.join(matrix_keys)})."
         raise ValueError(msg)
     if reserved := sorted({key for key in keys if isinstance(key, str) and key.startswith(disallowed_prefixes)}):
