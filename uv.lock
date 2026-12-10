@@ -4383,7 +4383,7 @@ requires-dist = [
     { name = "mdit-py-plugins", specifier = ">=0.5" },
     { name = "mem0ai", marker = "extra == 'mem0'", specifier = ">=2.2.1" },
     { name = "microsoft-copilot-sdk", marker = "extra == 'github-copilot'", specifier = "~=2.0.4" },
-    { name = "mindroom-nio", extras = ["e2e"], specifier = "==1.4.7" },
+    { name = "mindroom-nio", extras = ["e2e"], specifier = "==1.4.8" },
     { name = "moviepy", marker = "extra == 'moviepy-video-tools'" },
     { name = "neo4j", marker = "extra == 'neo4j'" },
     { name = "newspaper4k", marker = "extra == 'newspaper'" },
@@ -4523,7 +4523,7 @@ dev = [
 
 [[package]]
 name = "mindroom-nio"
-version = "1.4.7"
+version = "1.4.8"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiofiles" },
@@ -4535,9 +4535,9 @@ dependencies = [
     { name = "pycryptodome" },
     { name = "unpaddedbase64" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/0a/a4/c87cdfc8cef83d876d01167b1c9db530e7b7fd96c50cc9598d3cfa6ffb2c/mindroom_nio-1.4.7.tar.gz", hash = "sha256:58894fc4498646897cbcf28a2723b7d9e6ce276f05747b7a0eb5e9c3d25711db", size = 223841, upload-time = "2026-12-06T16:12:00.426Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b1/08/d41b857d2865024d79ff8c3516640e107ce1073d99e99313191b354a3e6a/mindroom_nio-1.4.8.tar.gz", hash = "sha256:abc1dff4f10498d6d6d9428a7525df5acf09d95ab1583faf7a8b29fc28085cb3", size = 223915, upload-time = "2026-12-10T04:40:54.05Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/85/71/9e13bf5b384512eb0386b9f0dd6178c39d4bee38c5353e5560566c2bc183/mindroom_nio-1.4.7-py3-none-any.whl", hash = "sha256:000d92889296457f0f7e134c79486811fa6b48b32814f432ca8b1f5a97c3b6a8", size = 260172, upload-time = "2026-12-06T16:11:58.929Z" },
+    { url = "https://files.pythonhosted.org/packages/52/2f/b6730b6f9fdc0977fe6d6cea2b5a72593045b13002ea3369d081652338c4/mindroom_nio-1.4.8-py3-none-any.whl", hash = "sha256:7e41ebeb46af2cf1f15c941a5e82f57e84785051a125ca589ad024b2ce80084b", size = 260233, upload-time = "2026-12-10T04:40:52.566Z" },
 ]
 
 [package.optional-dependencies]
