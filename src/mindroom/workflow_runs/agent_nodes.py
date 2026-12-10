@@ -1079,9 +1079,12 @@ def _never_started(tool: ToolExecution) -> bool:
     return tool.is_paused or tool.result == RESTART_INTERRUPTION_REASON
 
 
+def _with_partial(message: str, partial_diagnostic: str | None) -> str:
+    return f"{message}\n\n{partial_diagnostic}" if partial_diagnostic else message
+
+
 def _schema_failure(node: WorkflowNode, made: bool, said: str, partial_diagnostic: str | None) -> Outcome:
-    if partial_diagnostic:
-        said = f"{said}\n\n{partial_diagnostic}"
+    said = _with_partial(said, partial_diagnostic)
     return unless_proven(node, made, (WorkflowNodeState.FAILED, None, {"kind": "schema", "message": said}), said)
 
 
@@ -1392,8 +1395,9 @@ async def _correct(
             cutoff = await asyncio.to_thread(budget_exceeded, engine.store, current_run)
             if cutoff is not None:
                 await engine.note_node_budget_stop(run, cutoff.limit)
-                stopped: Outcome = WorkflowNodeState.CANCELLED, None, {"kind": "cancelled", "message": cutoff.reason}
-                return unless_proven(node, made, stopped)
+                said = _with_partial(cutoff.reason, partial_diagnostic)
+                stopped: Outcome = WorkflowNodeState.CANCELLED, None, {"kind": "cancelled", "message": said}
+                return unless_proven(node, made, stopped, said if partial_diagnostic else None)
             return await launch_child(
                 engine,
                 run,
@@ -1411,8 +1415,9 @@ async def _correct(
                 raise
             await asyncio.sleep(RECHECK_SECONDS)
         except AgentNodeError as exc:
-            refused: Outcome = WorkflowNodeState.FAILED, None, {"kind": "refused", "message": str(exc)}
-            return unless_proven(node, made, refused)
+            said = _with_partial(str(exc), partial_diagnostic)
+            refused: Outcome = WorkflowNodeState.FAILED, None, {"kind": "refused", "message": said}
+            return unless_proven(node, made, refused, said if partial_diagnostic else None)
 
 
 async def node_waits(

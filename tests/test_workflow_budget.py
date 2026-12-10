@@ -461,23 +461,39 @@ async def test_uncapped_workflow_delivers_node_only_budget_stop(stack: WorkflowS
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("wrap_up", [True, False], ids=["budget-wrap-up", "correction-refused"])
+@pytest.mark.parametrize(
+    ("case", "state", "kind", "message"),
+    [
+        ("budget-wrap-up", "indeterminate", "indeterminate", "cost-limited agent's final answer"),
+        ("node-cap", "failed", "schema", "cost-limited agent's final answer"),
+        ("workflow-cap", "cancelled", "cancelled", "Stopped at the cost limit ($0.10 of $0.10)."),
+    ],
+)
 async def test_budget_stopped_schema_cutoff_still_reports_partial_diagnostic(
     stack: WorkflowStack,
-    *,
-    wrap_up: bool,
+    case: str,
+    state: str,
+    kind: str,
+    message: str,
 ) -> None:
     """The node cannot correct a budget-limited answer, but its caller can see the labeled draft."""
-    await stack.start()
+    workflow_cap = case == "workflow-cap"
+    wrap_up = case == "budget-wrap-up"
+    await stack.start(max_cost_usd=0.10 if workflow_cap else None)
     fragment = '{"findings":'
     *steps, completed = answer(fragment, metrics=None if wrap_up else _usd(0.10))
     assert isinstance(completed, TurnCompleted)
     prior = [calls(tool_call("text", "inspect", size=1), metrics=_usd(0.092))] if wrap_up else []
     model = stack.child_script(*prior, [*steps, replace(completed, stop_reason="output_limit")])
-    request = {"prompt": "Review", "max_cost_usd": 0.10, "schema": {"type": "object", "required": ["findings"]}}
-    with pytest.raises(NodeFailed, match="cost-limited agent's final answer") as failed:
+    request: dict[str, object] = {"prompt": "Review", "schema": {"type": "object", "required": ["findings"]}}
+    if not workflow_cap:
+        request["max_cost_usd"] = 0.10
+    with pytest.raises(NodeFailed) as failed:
         await stack.result("@0", "agent", request)
-    assert failed.value.kind == ("indeterminate" if wrap_up else "schema")
+    assert failed.value.kind == kind
+    assert failed.value.receipt.state == state
+    assert failed.value.receipt.result is None
+    assert message in str(failed.value)
     assert f"Partial text (not a final answer):\n{fragment}" in str(failed.value)
     assert len(model.requests) == (2 if wrap_up else 1)
     if not wrap_up:
