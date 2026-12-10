@@ -170,7 +170,13 @@ personal_agents:
         defer: true
       - name: browser
         defer: true
+      - name: desktop
+        defer: true
       - name: matrix_room
+        defer: true
+      - name: matrix_voice_message
+        defer: true
+      - name: matrix_api
         defer: true
       - name: thread_model
         defer: true
@@ -193,6 +199,8 @@ personal_agents:
         overrides:
           enable_show_canvas: true
       - name: usage_stats
+        defer: true
+      - name: code_mode
         defer: true
       - name: report_publishing
         defer: true
