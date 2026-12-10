@@ -12,7 +12,6 @@ on:
       - 'src/**'
       - 'frontend/**'
       - 'local/instances/deploy/Dockerfile.*'
-      - 'local/instances/deploy/build-sqlite.sh'
       - 'tailnet-gateway/**'
       - 'pyproject.toml'
       - 'uv.lock'

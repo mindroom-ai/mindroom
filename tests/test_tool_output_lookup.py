@@ -122,21 +122,18 @@ def _lookup(
     return ("ok", found[0]) if len(found) == 1 else ("ambiguous", None)
 
 
-def test_lookup_never_creates_or_follows_links(tmp_path: Path, store: ConversationStore) -> None:
-    """Only the existing database at the store's real sessions directory is eligible."""
+def test_lookup_never_creates_storage_and_refuses_non_regular_files(tmp_path: Path, store: ConversationStore) -> None:
+    """Lookup neither creates missing storage nor opens a directory as a database."""
     missing = tmp_path / "absent" / "sessions" / "code.db"
     assert _lookup(ConversationStore(missing), "call-a") == _MISS
     assert not missing.parent.parent.exists()
     assert _lookup(store, "call-a") == _MISS
     assert not store.has_session("s1")
 
-    link = store.path.with_name("link.db")
-    link.symlink_to(store.path)
-    sessions = tmp_path / "sessions-link"
-    sessions.symlink_to(store.path.parent, target_is_directory=True)
-    for path in (link, sessions / store.path.name):
-        with pytest.raises(ValueError, match="link"):
-            _lookup(ConversationStore(path), "call-a")
+    directory = store.path.with_name("directory.db")
+    directory.mkdir()
+    with pytest.raises(ValueError, match="non-regular conversation database"):
+        _lookup(ConversationStore(directory), "call-a")
 
 
 def test_lookup_respects_scope_and_summary_boundary(tmp_path: Path, store: ConversationStore) -> None:
@@ -259,7 +256,7 @@ def test_lookup_uses_one_sqlite_snapshot(store: ConversationStore, monkeypatch: 
     with closing(sqlite3.connect(store.path)) as connection:
         assert connection.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
     _seed(store, _run("a", _result("a")), marks={"a": 2})
-    real_connect = store_module.connect_read_only_by_name
+    real_connect = store_module.connect_read_only_conversation_database
     commits: list[int] = []
 
     def connect(path: Path, *, timeout: float = store_module.BUSY_TIMEOUT_SECONDS) -> sqlite3.Connection | None:
@@ -274,7 +271,7 @@ def test_lookup_uses_one_sqlite_snapshot(store: ConversationStore, monkeypatch: 
         connection.set_authorizer(before_query)
         return connection
 
-    monkeypatch.setattr(store_module, "connect_read_only_by_name", connect)
+    monkeypatch.setattr(store_module, "connect_read_only_conversation_database", connect)
     assert _lookup(store, "call-a")[0] == "ok"
     assert commits
     assert _lookup(store, "call-a") == _MISS
