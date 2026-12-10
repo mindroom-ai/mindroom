@@ -39,6 +39,11 @@ def _now() -> int:
     return int(time())
 
 
+def labeled_partial(cause: str, text: str) -> str:
+    """Append a redacted draft without presenting it as a final answer."""
+    return f"{cause}{_PARTIAL_HANDOFF_SEPARATOR}{redact_sensitive_text(text)}" if text.strip() else cause
+
+
 def relabel_partial(text: str, cause: str) -> str | None:
     """Replace an unfinished handoff's cause while preserving any already-rendered partial text."""
     _, marker, partial = text.partition(_PARTIAL_HANDOFF_SEPARATOR)
@@ -537,9 +542,7 @@ class RunRecord(_RunRecordCommon):
             None,
         )
         partial = joined_texts([self.content or "", cut_off or ""])
-        if not partial.strip():
-            return cause
-        return f"{cause}{_PARTIAL_HANDOFF_SEPARATOR}{redact_sensitive_text(partial)}"
+        return labeled_partial(cause, partial)
 
     def to_dict(self) -> dict[str, Any]:
         """Return the stored dict, keys in stored order, which the store splits across its run, message, and tool rows."""
@@ -646,6 +649,7 @@ __all__ = [
     "ToolExecution",
     "denial_note_for",
     "joined_texts",
+    "labeled_partial",
     "provider_calls_from_dicts",
     "relabel_partial",
     "run_tool_executions",

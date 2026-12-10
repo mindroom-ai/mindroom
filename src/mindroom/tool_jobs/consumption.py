@@ -511,7 +511,8 @@ class StagedConsumptions:
                 for key, usd, _ in (item.subagent_cost,)
                 if usd is not None
             }
-            caller = receiving_budget_status(current_run_cost_budget(), pending_receipts=receipts)
+            budget = current_run_cost_budget()
+            caller = receiving_budget_status(budget, scope_key=running_child_id(), pending_receipts=receipts)
         prepared = []
         for item in self._items:
             value = _received_value(item, caller)

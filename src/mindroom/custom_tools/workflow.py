@@ -508,7 +508,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
                 output_request.policy.max_bytes,
             )
 
-        detail = _node_detail(node)
+        detail = await run_blocking_until_complete(_node_detail, store, node)
         truncated_fields: list[str] = []
         detail["request"], clipped = _node_preview(node.request)
         if clipped:
@@ -570,7 +570,21 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
                 owner=origin,
                 receipt_id=f"{WORKFLOW_SCOPE_RECEIPT_PREFIX}{run.run_id}:{origin}",
             )
-            return report
+            # LEGACY_COMPAT: Plain-string claims in claims_json through v2026.12.347 (replacement unreleased).
+            # Return their original text; those entries did not retain any delivery facts. Covered by
+            # tests/test_workflow_owner.py::test_owner_that_a_store_upgrade_left_unrecorded_is_remembered_when_the_run_is_taken_from_it.
+            if isinstance(report, str):
+                return report
+            if isinstance(facts := report.get("budget_stopped"), dict):
+                stop = received_workflow_budget_stop(
+                    context.config,
+                    facts,
+                    parent_workflow_id=outer[0] if outer else None,
+                )
+                report = report | {"budget_stopped": stop}
+            elif nested and running_child_run() is None:
+                return "\n\n".join(str(report[key]) for key in ("notice", "report") if key in report)
+            return json.dumps(report, ensure_ascii=False)
         reopen = partial(engine.reopen, run.run_id, context, limits=self.limits, owner=origin, **request)
         return await _attend_inline(engine, context, self.limits, origin, reopen, nested=nested, run_id=run.run_id)
 
@@ -762,7 +776,7 @@ async def _inline_delivery(engine: WorkflowEngine, run: WorkflowRun, config: Con
     report = await engine.delivery(run)
     await receive_workflow_attempt_cost(engine.store, run, nested=nested)
     outer = _outer_call()
-    stop = received_workflow_budget_stop(config, run, parent_workflow_id=outer[0] if outer else None)
+    stop = received_workflow_budget_stop(config, run.budget_stop, parent_workflow_id=outer[0] if outer else None)
     # A script invoking another workflow as a tool still passes the report value back to that script.
     if nested and running_child_run() is None and stop is None:
         return report
@@ -1072,12 +1086,18 @@ def _node_metadata(node: WorkflowNode) -> dict[str, object]:
     }
 
 
-def _node_detail(node: WorkflowNode) -> dict[str, object]:
-    return _node_metadata(node) | {"state": node.state.value, "request": node.request, "links": node.links}
+def _node_detail(store: WorkflowRunStore, node: WorkflowNode) -> dict[str, object]:
+    usage = store.usage_summary(node.run_id, current_generations={node.key: node.generation})
+    return _node_metadata(node) | {
+        "state": node.state.value,
+        "request": node.request,
+        "links": node.links,
+        "runtime": node_runtime_facts(node, usage.by_node.get(node.key, {})),
+    }
 
 
 def _serialize_full_node_detail(store: WorkflowRunStore, node: WorkflowNode, max_bytes: int) -> str:
-    detail = _node_detail(node)
+    detail = _node_detail(store, node)
     if node.error is not None:
         detail["error"] = node.error
     elif node.result_file is not None:

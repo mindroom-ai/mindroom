@@ -425,7 +425,7 @@ async def test_restart_recovers_a_budget_decision_from_the_run_before_child_sett
     await _start(child, config, paths)
     storage = create_session_storage("child", config, paths, _identity("child", "child-session"))
     session = new_scope_session(session_id=child.session_id, scope=HistoryScope(kind="agent", scope_id="child"))
-    facts = {"limiting_scope": "explicit_cap", "explicit_cap_usd": 0.10, "child_remaining_usd": None}
+    facts = {"limiting_scope": "explicit_cap", "explicit_cap_usd": 0.10}
     wrapped = decision == "wrap_up"
     response = RunRecord(
         run_id=child.run_id,
@@ -434,7 +434,10 @@ async def test_restart_recovers_a_budget_decision_from_the_run_before_child_sett
         agent_id="child",
         status=RunStatus.completed,
         messages=[Message(role="assistant", content='{"ok": true}', meta=_CHILD_MODEL)] if wrapped else [],
-        metadata={CHILD_BUDGET_STOP: {"decision": decision, "facts": facts}, CHILD_CONTEXT_PEAK: 28479},
+        metadata={
+            CHILD_BUDGET_STOP: {"decision": decision, "facts": facts | {"child_remaining_usd": 0.5}},
+            CHILD_CONTEXT_PEAK: 28479,
+        },
     )
     assert storage.save_run(session, response, record_usage=False) == "written"
     assert child.status == "running"
@@ -443,7 +446,7 @@ async def test_restart_recovers_a_budget_decision_from_the_run_before_child_sett
     await interrupt_child(child, config=config, runtime_paths=paths, reason="Restarted")
 
     assert child.budget_stopped
-    assert child.budget_status == facts
+    assert child.budget_status == facts | {"child_remaining_usd": None, "can_admit_children": True}
     assert child.runtime_facts["stop_reason"] == "cost_limit"
     assert child.runtime_facts["ctx_peak_tokens"] == 28479
     assert (child.status, child.result) == (

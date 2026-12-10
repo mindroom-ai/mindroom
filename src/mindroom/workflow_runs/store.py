@@ -366,6 +366,7 @@ class WorkflowRunStore:
         rerun: Iterable[str] = (),
         max_active: int | None = None,
         turn_restrictions: TurnRestrictions | None = None,
+        kept_delivery: dict[str, object] | None = None,
         **changes: object,
     ) -> WorkflowRun:
         """Write the named fields of one run for the holder of *epoch*, and return the stored run.
@@ -411,8 +412,9 @@ class WorkflowRunStore:
                 # The owner it is taken from is remembered too: a run from before runs kept their takers names
                 # nobody else. If that owner waited for the run itself, no job keeps its report, so the run does,
                 # for that one owner and while the report is small: the run's own result is the next attempt's.
-                report = None if run.job_id else run.outcome_text()
-                kept = report if report is not None and len(report) <= _MAX_KEPT_REPORT_CHARS else None
+                report = None if run.job_id else kept_delivery or run.outcome_text()
+                size = len(report) if isinstance(report, str) else len(_dumps(report))
+                kept = report if size <= _MAX_KEPT_REPORT_CHARS else None
                 edits["claims"] = dict.fromkeys(run.claims) | {run.owner: kept, taker: None}
             _require_slot(connection, run, max_active)
             if rerun_keys:

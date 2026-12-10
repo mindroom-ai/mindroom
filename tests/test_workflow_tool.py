@@ -1891,6 +1891,7 @@ async def test_node_timing_agrees_in_list_and_detail_views(stack: WorkflowStack)
     read = partial(stack.call, "workflow_read", run_id=stack.run_id)
 
     try:
+        await stack.until(lambda: stack.store.get_node(stack.run_id, "@2").state is WorkflowNodeState.RUNNING)
         settled, immediate, active = json.loads(await read(action="get", nodes="all"))["nodes"]
         [listed_active] = json.loads(await read(action="get", nodes="active"))["nodes"]
         [listed_failed] = json.loads(await read(action="get", nodes="failed"))["nodes"]
@@ -1903,6 +1904,7 @@ async def test_node_timing_agrees_in_list_and_detail_views(stack: WorkflowStack)
             assert summary["started_at"] == detail["started_at"] == stored.started_at
             assert summary["ended_at"] == detail["ended_at"] == stored.ended_at
             assert summary["duration_seconds"] == detail["duration_seconds"]
+            assert summary["runtime"] == detail["runtime"]
 
         assert isinstance(settled["duration_seconds"], float)
         assert settled["duration_seconds"] >= 0.0
@@ -2109,6 +2111,8 @@ async def test_node_inspection_exports_full_typed_payload(
 
     assert (receipt["status"], receipt["path"]) == ("saved_to_file", "node.json")
     detail = json.loads((tmp_path / receipt["path"]).read_text(encoding="utf-8"))
+    inline = json.loads(await stack.call("workflow_read", action="node", run_id=stack.run_id, node_id=f"n{node.seq}"))
+    assert detail["runtime"] == inline["runtime"]
     assert (detail["id"], detail["state"], detail["request"], detail["links"]) == (
         f"n{node.seq}",
         node.state.value,

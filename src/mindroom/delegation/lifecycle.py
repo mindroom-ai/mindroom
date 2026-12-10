@@ -24,6 +24,7 @@ from mindroom.budgets.limits import validate_max_cost_usd
 from mindroom.budgets.pricing import model_prices, price_run_usage
 from mindroom.budgets.run_budget import (
     RunCostBudget,
+    binding_budget_facts,
     caller_budget_headroom,
     current_run_cost_budget,
     lookup_workflow_budget_binding,
@@ -481,13 +482,15 @@ def _restore_budget_outcome(child: DelegationChild, response: RunRecord) -> Lite
     decision = response.child_budget_stop
     child.budget_stopped = child.budget_stopped or (decision is not None)
     if decision is not None and child.budget_status is None:
-        child.budget_status = _saved_budget_facts(response)
+        child.budget_status = (_saved_budget_facts(response) or {}) | caller_budget_headroom(None)
     return decision
 
 
 def _saved_budget_facts(response: RunRecord) -> BudgetStatus | None:
     stop = (response.metadata or {}).get(CHILD_BUDGET_STOP)
-    return facts if isinstance(stop, dict) and isinstance(facts := stop.get("facts"), dict) else None
+    if isinstance(stop, dict) and isinstance(facts := stop.get("facts"), dict):
+        return binding_budget_facts(facts)
+    return None
 
 
 def _response_facts(response: RunRecord, reason: str | None) -> dict[str, int | float | str]:
@@ -551,8 +554,10 @@ async def finish_child_turn(
             decision = _restore_budget_outcome(child, interrupted_run)
             stop_reason = "cost_limit" if decision else "restart" if reason == RESTART_INTERRUPTION_REASON else status
             child.runtime_facts = _response_facts(interrupted_run, stop_reason)
-            # Recovery recognizes the retained restart receipt by its exact cause.
-            if reason != RESTART_INTERRUPTION_REASON:
+            if reason == RESTART_INTERRUPTION_REASON and decision is not None:
+                child.result = interrupted_run.unfinished_handoff("Restart interrupted the cost-limited child.")
+            elif reason != RESTART_INTERRUPTION_REASON:
+                # Recovery recognizes a continuable restart by its exact cause.
                 child.result = interrupted_run.unfinished_handoff(reason)
     if child.status not in TERMINAL_CHILD_STATUSES:
         msg = f"Cannot finish active delegation: {child.delegation_id}"
@@ -661,14 +666,13 @@ def budget_for_child_admission(
 def receiving_budget_status(
     budget: RunCostBudget | None,
     *,
-    workflow_scope: str | None = None,
+    scope_key: str | None,
     pending_receipts: Mapping[str, float] | None = None,
 ) -> BudgetStatus:
     """Show the receiver's own ledger and scoped admission headroom."""
     if budget is None:
         return caller_budget_headroom(None)
-    key = workflow_scope or running_child_id()
-    status = budget.format_budget_status(scope_key=key, pending_receipts=pending_receipts)
+    status = budget.format_budget_status(scope_key=scope_key, pending_receipts=pending_receipts)
     del status["limiting_scope"]  # The binding scope belongs to the stop, not to its receiver.
     return status
 
@@ -704,7 +708,7 @@ def child_usage_hook(config: Config) -> BeforeRequestHook:
             **(record.metadata or {}),
             CHILD_BUDGET_STOP: {
                 "decision": decision,
-                "facts": budget.format_budget_status(stop=stop) | _child_budget_headroom(observation),
+                "facts": stop.facts(),
             },
         }
         if decision == "stop":
@@ -731,12 +735,6 @@ def delegation_cost_limit(value: object, *, remaining_usd: float) -> float | Non
     limit = validate_max_cost_usd(value)
     # Admission handles exhausted budgets separately, including calls already in flight.
     return min(limit, remaining_usd) if limit is not None and remaining_usd > 0 else limit
-
-
-def _child_budget_headroom(observation: ChildRunObservation) -> BudgetStatus:
-    caller = observation.caller_budget
-    remaining = caller.remaining_for_child(observation.caller_budget_key) if caller is not None else None
-    return caller_budget_headroom(remaining)
 
 
 async def child_tool_result(
@@ -1042,7 +1040,12 @@ def _finish_budget_attempt(budget: RunCostBudget | None, observation: ChildRunOb
         if observation.owns(record):
             _record_child_spend(budget, observation.child, record, config)
             if record.child_budget_stop is not None and (facts := _saved_budget_facts(record)) is not None:
-                observation.child.budget_status = facts | _child_budget_headroom(observation)
+                caller = observation.caller_budget
+                status = receiving_budget_status(caller, scope_key=observation.caller_budget_key)
+                if caller is None:
+                    # Here the private ledger counts just this child and its descendants, not a caller cap.
+                    status["child_spend_usd"] = budget.child_spend_usd
+                observation.child.budget_status = facts | status
     finally:
         budget.unregister_child(key)
 

@@ -307,6 +307,8 @@ async def _sent_or_resumed(
             "its paused turn cannot be resumed" if owners is None or run is None else (child.task, (run, owners), run)
         )
     run = await read_child_run(child, config, runtime_paths)
+    if run is not None and run.child_budget_stop is not None:
+        return run.unfinished_handoff("Restart interrupted the cost-limited child.")
     prompt = await _continuation_prompt(job, child, run, config)
     if prompt is None:
         return "its turn's run holds calls recovery could not finish, as a run paused for a decision or a subagent does"

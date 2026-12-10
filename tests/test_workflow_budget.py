@@ -40,6 +40,7 @@ from mindroom.workflow_runs import nodes as nodes_module
 from mindroom.workflow_runs.limits import WorkflowLimits, run_usage
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.start import reserve_workflow
+from mindroom.workflow_runs.structured import SCHEMA_TURNS
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_workflow_local_integration import local_stack  # noqa: F401 - pytest fixture
@@ -507,6 +508,28 @@ async def test_budget_stopped_schema_cutoff_still_reports_partial_diagnostic(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("wrap_up", [False, True], ids=["last-correction", "budget-wrap-up"])
+async def test_terminal_schema_failure_labels_invalid_completed_answer(stack: WorkflowStack, *, wrap_up: bool) -> None:
+    """A complete model turn can still be only a draft when its requested schema rejects it."""
+    await stack.start()
+    draft = "Unstructured findings"
+    prior = (
+        [calls(tool_call("text", "inspect", size=1), metrics=_usd(0.092))]
+        if wrap_up
+        else [answer(draft)] * (SCHEMA_TURNS - 1)
+    )
+    model = stack.child_script(*prior, answer(draft))
+    request: dict[str, object] = {"prompt": "Review", "schema": {"type": "object"}}
+    if wrap_up:
+        request["max_cost_usd"] = 0.10
+    with pytest.raises(NodeFailed) as failed:
+        await stack.result("@0", "agent", request)
+    assert f"Partial text (not a final answer):\n{draft}" in str(failed.value)
+    assert failed.value.receipt.result is None
+    assert len(model.requests) == (2 if wrap_up else SCHEMA_TURNS)
+
+
+@pytest.mark.asyncio
 async def test_continued_node_persists_stop_before_managed_workflow_rebinds(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
@@ -514,10 +537,13 @@ async def test_continued_node_persists_stop_before_managed_workflow_rebinds(
     """A node continued first spends against its own cap, without the new workflow's budget registration."""
     stack.continues = lambda job: job.kind in ("workflow", "delegation")
     args = {"prompt": "Summarize", "max_cost_usd": 0.10}
-    original = stack.child_script([Await(asyncio.Event().wait), *answer("Never")])
+    original = stack.child_script(
+        calls(tool_call("text", "first", size=1), metrics=_usd(0)),
+        [Await(asyncio.Event().wait), *answer("Never")],
+    )
     job_id = await _managed_budget_run(stack, cap=0.25)
     await stack.submit("@0", "agent", args)
-    await stack.until(lambda: len(original.requests) == 1)
+    await stack.until(lambda: len(original.requests) == 2)
     node_job_id = stack.node_job("@0").job_id
 
     await stack.restart()
@@ -537,6 +563,7 @@ async def test_continued_node_persists_stop_before_managed_workflow_rebinds(
     await stack.finish_attempt(result="Recovered report")
     report = json.loads(await stack.call("job", action="wait", job_id=job_id))
     assert report["report"] == "Recovered report"
+    assert report["nodes"][0]["steps"] == 4
     assert report["budget_stopped"]["binding_spend_usd"] == pytest.approx(0.092)
     assert report["budget_stopped"]["binding_cap_usd"] == pytest.approx(0.10)
 

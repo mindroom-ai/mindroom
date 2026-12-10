@@ -57,7 +57,7 @@ from mindroom.delegation.workers import (
 )
 from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.llm.messages import is_own_model_message
-from mindroom.llm.runs import RunStatus, relabel_partial
+from mindroom.llm.runs import RunStatus, labeled_partial, relabel_partial
 from mindroom.llm.usage import TokenCounts
 from mindroom.logging_config import get_logger
 from mindroom.runtime_resolution import resolve_agent_runtime
@@ -882,8 +882,8 @@ async def _job_outcome(
                 evidence=tools,
                 cost_unknown=is_final and child.subagents_cost_unknown,
             )
-            # The final record's logical step count already includes the job's earlier runs.
-            if is_final and rec.model_calls is not None:
+            # Approval resumes share a record; restart continuations have their own step counts.
+            if rec.model_calls is not None:
                 entry["steps"] = rec.model_calls
             if (peak := reported_context_peak(rec)) is not None:
                 entry["ctx_peak_tokens"] = peak
@@ -1130,7 +1130,7 @@ def _answer_outcome(
         said = _BUDGET_SCHEMA_FAILURE
     else:
         return _CORRECTION.format(error=wrong)
-    return _schema_failure(node, made, said, partial_diagnostic)
+    return _schema_failure(node, made, labeled_partial(said, text or ""), partial_diagnostic)
 
 
 def _turn_outcome(

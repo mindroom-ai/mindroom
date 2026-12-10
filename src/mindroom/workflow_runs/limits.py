@@ -49,6 +49,7 @@ __all__ = [
     "usd",
     "workflow_cost_limit",
     "workflow_delivery",
+    "workflow_delivery_envelope",
     "workflow_runtime_facts",
 ]
 
@@ -415,15 +416,15 @@ def workflow_runtime_facts(
 
 def received_workflow_budget_stop(
     config: Config,
-    run: WorkflowRun,
+    facts: BudgetStatus | None,
     *,
     parent_workflow_id: str | None = None,
 ) -> BudgetStatus | None:
     """Project an inline stop for the model or script receiving that result."""
-    if run.budget_stop is None:
+    if facts is None:
         return None
     budget, _, scope = budget_for_child_admission(config, parent_workflow_id=parent_workflow_id)
-    return binding_budget_facts(run.budget_stop) | receiving_budget_status(budget, workflow_scope=scope)
+    return binding_budget_facts(facts) | receiving_budget_status(budget, scope_key=scope)
 
 
 def workflow_delivery(
@@ -433,7 +434,18 @@ def workflow_delivery(
     report: str | None = None,
     stop: BudgetStatus | None = None,
 ) -> str:
-    """Serialize Matrix or headless delivery; headless omits the display report and exposes errors separately."""
+    """Serialize the result envelope for tool delivery."""
+    return json.dumps(workflow_delivery_envelope(store, run, report=report, stop=stop), ensure_ascii=False)
+
+
+def workflow_delivery_envelope(
+    store: WorkflowRunStore,
+    run: WorkflowRun,
+    *,
+    report: str | None = None,
+    stop: BudgetStatus | None = None,
+) -> dict[str, object]:
+    """Build the delivery facts, with a display report for inline tools or a separate error for headless."""
     if report is None:
         outcome = {"report": run.result} if run.state is WorkflowRunState.COMPLETED else {"error": run.error}
     else:
@@ -446,22 +458,19 @@ def workflow_delivery(
         attempt=run.attempt,
         current_generations={node.key: node.generation for node in nodes},
     )
-    return json.dumps(
-        {
-            "run_id": run.run_id,
-            "status": run.state.value,
-            **outcome,
-            "runtime": workflow_runtime_facts(run, run_usage(store, run.run_id, root_summary=used), nodes),
-            "nodes": [
-                {"id": f"n{node.seq}", "kind": node.kind, **node_runtime_facts(node, used.by_node.get(node.key, {}))}
-                for node in nodes[:_RESULT_NODES]
-            ],
-            "node_count": len(nodes),
-            "details": 'Use workflow_read(action="get", nodes="all") or workflow_read(action="node") with this run_id.',
-            **({"budget_stopped": stop} if stop is not None else {}),
-        },
-        ensure_ascii=False,
-    )
+    return {
+        "run_id": run.run_id,
+        "status": run.state.value,
+        **outcome,
+        "runtime": workflow_runtime_facts(run, run_usage(store, run.run_id, root_summary=used), nodes),
+        "nodes": [
+            {"id": f"n{node.seq}", "kind": node.kind, **node_runtime_facts(node, used.by_node.get(node.key, {}))}
+            for node in nodes[:_RESULT_NODES]
+        ],
+        "node_count": len(nodes),
+        "details": 'Use workflow_read(action="get", nodes="all") or workflow_read(action="node") with this run_id.',
+        **({"budget_stopped": stop} if stop is not None else {}),
+    }
 
 
 def workflow_cost_limit(value: object) -> float | None:

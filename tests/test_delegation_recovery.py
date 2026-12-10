@@ -25,14 +25,20 @@ from mindroom.delegation.lifecycle import (
 from mindroom.delegation.records import DelegationRecordLocator, DelegationRecordOwner
 from mindroom.delegation.recovery import _cancel_delegations, interrupt_child, read_child_run
 from mindroom.delegation.sessions import reserve_subagent_turn
-from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState, child_scope
+from mindroom.delegation.state import (
+    DELEGATION_STATE_KEY,
+    RESTART_INTERRUPTION_REASON,
+    DelegationState,
+    child_scope,
+    interrupted_by_restart,
+)
 from mindroom.delegation.storage import freeze_delegation_storage, open_child_storage
 from mindroom.history.request_messages import scope_history_messages
 from mindroom.history.run_checkpoint import save_run_checkpoint
 from mindroom.history.storage import new_scope_session
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
-from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
+from mindroom.llm.runs import CHILD_BUDGET_STOP, RunRecord, RunStatus, ToolExecution
 from mindroom.llm.usage import ProviderCall, RunMetrics, TokenCounts
 from mindroom.redaction import redact_sensitive_text
 from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
@@ -483,6 +489,43 @@ async def test_recovery_keeps_budget_stop_from_either_snapshot(tmp_path: Path, s
     await interrupt_child(stale, config=config, runtime_paths=paths, reason="Restarted")
 
     assert stale.budget_stopped
+
+
+@pytest.mark.asyncio
+async def test_restart_settles_checkpointed_budget_wrap_up_without_continuing(tmp_path: Path) -> None:
+    """Even with headroom left, a checkpointed tool-free wrap-up must not resume as normal work."""
+    paths, config = test_runtime_paths(tmp_path), _config()
+    child = replace(_child(), max_cost_usd=0.10)
+    await reserve_child_turn(child, owner=_identity("leader", "parent-session"), runtime_paths=paths)
+    await _start(child, config, paths)
+    stop = {
+        "limiting_scope": "explicit_cap",
+        "binding_spend_usd": 0.092,
+        "binding_cap_usd": 0.10,
+        "binding_remaining_usd": 0.008,
+    }
+    identity = _identity(child.child_agent_name, child.session_id)
+    run = RunRecord(
+        run_id=child.run_id,
+        session_id=child.session_id,
+        user_id=identity.requester_id,
+        status=RunStatus.running,
+        content="Findings before the restart",
+        metadata={CHILD_BUDGET_STOP: {"decision": "wrap_up", "facts": stop}},
+    )
+    session = new_scope_session(session_id=child.session_id, scope=child_scope(child))
+    store = open_child_storage(config, paths, identity)
+    store.save_run(session, run, record_usage=False)
+
+    reason = RESTART_INTERRUPTION_REASON
+    await interrupt_child(child, config=config, runtime_paths=paths, reason=reason, status="failed")
+
+    assert child.status == "failed"
+    assert not interrupted_by_restart(child)
+    assert child.budget_stopped
+    assert child.budget_status == stop | {"can_admit_children": True, "child_remaining_usd": None}
+    assert child.runtime_facts["stop_reason"] == "cost_limit"
+    assert "Partial text (not a final answer):\nFindings before the restart" in (child.result or "")
 
 
 @pytest.mark.asyncio

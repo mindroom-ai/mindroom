@@ -1589,7 +1589,7 @@ async def test_standalone_child_wraps_only_below_its_hard_cap(
     worker = ScriptedModel(
         [
             calls(tool_call("run_shell_command", "probe", args="echo probe"), metrics=usage(tokens, 0)),
-            answer("Partial"),
+            answer("Partial", usage(3_000, 0)),
         ],
         identity=ModelIdentity(id="worker", provider="OpenAI"),
     )
@@ -1605,10 +1605,16 @@ async def test_standalone_child_wraps_only_below_its_hard_cap(
     assert stop["explicit_spend_usd"] == pytest.approx(tokens / 1_000_000)
     assert stop["explicit_remaining_usd"] == pytest.approx(max(0, 0.10 - tokens / 1_000_000))
     assert stop["can_admit_children"] is True
+    settled = (tokens + (3_000 if wraps else 0)) / 1_000_000
+    assert stop["child_spend_usd"] == pytest.approx(settled)
     if lead_limit is None:
         assert stop["child_remaining_usd"] is None
+        assert not {"run_cap_usd", "run_spend_usd", "run_remaining_usd", "child_pool_cap_usd"} & stop.keys()
     else:
-        assert stop["child_remaining_usd"] == pytest.approx(0.75 * lead_limit - tokens / 1_000_000)
+        assert stop["run_cap_usd"] == lead_limit
+        assert stop["run_spend_usd"] == pytest.approx(settled)
+        assert stop["run_remaining_usd"] == pytest.approx(lead_limit - settled)
+        assert stop["child_remaining_usd"] == pytest.approx(0.75 * lead_limit - settled)
     assert ("Partial" in report["result"]) is wraps
 
 

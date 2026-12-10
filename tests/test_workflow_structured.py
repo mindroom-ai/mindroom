@@ -223,7 +223,8 @@ async def test_correction_follows_a_turn_that_ran_a_subagent_of_its_own(stack: W
 async def test_five_bad_answers_fail_with_the_last_error(stack: WorkflowStack) -> None:
     """After five turns the call fails with kind `schema` and what was wrong with the last answer."""
     bad = [answer("```json\n{}\n```") for _ in range(SCHEMA_TURNS - 1)]
-    model = stack.child_script(*bad, answer('```json\n{"ok": "yes"}\n```'), answer(_GOOD))
+    draft = '```json\n{"ok": "yes"}\n```'
+    model = stack.child_script(*bad, answer(draft), answer(_GOOD))
 
     with pytest.raises(NodeFailed) as failed:
         await stack.result("@0", "agent", _ASK, {"name": "checker"})
@@ -231,7 +232,8 @@ async def test_five_bad_answers_fail_with_the_last_error(stack: WorkflowStack) -
     assert failed.value.kind == "schema"
     assert str(failed.value) == (
         "Agent 'checker' did not return JSON matching the schema after 5 attempts. "
-        "Last error: ok: 'yes' is not of type 'boolean'."
+        "Last error: ok: 'yes' is not of type 'boolean'.\n\n"
+        f"Partial text (not a final answer):\n{draft}"
     )
     assert (len(model.requests), _turns(stack)) == (5, ["1", "2", "3", "4", "5"])
     assert stack.store.get_node(stack.run_id, "@0").state is WorkflowNodeState.FAILED

@@ -54,6 +54,7 @@ from mindroom.workflow_runs.limits import (
     ceiling,
     run_usage,
     usd,
+    workflow_delivery_envelope,
 )
 from mindroom.workflow_runs.models import (
     ATTEMPT_DURABLE_WAITS,
@@ -1441,6 +1442,12 @@ class WorkflowEngine:
         try:
             async with self.condition(run_id):
                 # Waited for also by a caller that is cancelled here, so the run it finds says whether it took it.
+                if owner is not None and run.owner is not None and run.job_id is None:
+                    report = await self.delivery(run)
+                    kept = await run_blocking_until_complete(
+                        partial(workflow_delivery_envelope, self.store, run, report=report, stop=run.budget_stop),
+                    )
+                    take = partial(take, kept_delivery=kept)
                 reopened = await run_blocking_until_complete(take)
                 self.bind_run_budget(reopened, current_run_cost_budget(), prior_spend_usd=prior_spend_usd)
                 return reopened

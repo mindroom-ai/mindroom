@@ -509,6 +509,15 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 parameters=closed_parameters(self.run_shell_command, {**function.parameters, "properties": properties}),
             )
 
+        @property
+        def _primary_local_execution(self) -> bool:
+            return not (self._in_worker or self._runs_in_worker or self._in_sandbox_request or self._sandbox)
+
+        @property
+        def uses_private_scratch(self) -> bool:
+            """Only an unsandboxed default shell on the primary shares the child's private TMPDIR."""
+            return self._primary_local_execution and not self._local_sandbox_active
+
         def _command_env(
             self,
             process_environ: Mapping[str, str] | None = None,
@@ -528,10 +537,8 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 in_sandbox_request=self._in_sandbox_request,
                 sandbox=self._sandbox,
             )
-            # Local OS-sandboxed commands build their own environment instead of calling this method.
-            if (scratch := current_shell_scratch()) is not None and not (
-                self._in_worker or self._runs_in_worker or self._in_sandbox_request or self._sandbox
-            ):
+            # Sandboxed commands build their own environment; an approved host call still uses this one.
+            if (scratch := current_shell_scratch()) is not None and self._primary_local_execution:
                 scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
                 env["TMPDIR"] = str(scratch)
             return env

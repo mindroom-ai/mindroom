@@ -4399,6 +4399,7 @@ expose = [
     "usd",
     "workflow_cost_limit",
     "workflow_delivery",
+    "workflow_delivery_envelope",
     "workflow_runtime_facts",
 ]
 

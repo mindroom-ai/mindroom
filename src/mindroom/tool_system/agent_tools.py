@@ -232,6 +232,29 @@ class AgentTools:
             and (room_tools or not self._needs_room(entry.name) or (headless_workflow and entry.name == "workflow"))
         )
 
+    def deferred_shell_uses_private_scratch(
+        self,
+        entry: EffectiveToolConfig,
+        paths: RuntimePaths,
+        target: ResolvedWorkerTarget | None,
+    ) -> bool:
+        """Resolve the local sandbox mode of a shell not yet built for the agent CLI."""
+        if paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"]):
+            return False
+        allowed = self.config.get_worker_grantable_credentials() if target and target.worker_scope else None
+        try:
+            settings = resolve_tool_settings(
+                entry.name,
+                paths,
+                tools=self.tools,
+                worker_target=target,
+                allowed_shared_services=allowed,
+                tool_config_overrides=entry.tool_config_overrides,
+            )
+        except ValueError:
+            return False
+        return settings.values.get("local_sandbox", "off") == "off"
+
     def functions_for(
         self,
         entry: EffectiveToolConfig,

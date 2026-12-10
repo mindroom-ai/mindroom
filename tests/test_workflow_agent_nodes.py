@@ -2171,6 +2171,8 @@ async def test_workflow_agent_persists_provider_call_attribution_across_approval
         cards.decision.set_result(BackgroundApprovalDecision("approved", None))
         assert await gated.result("@0", "agent", _PROMPT) == "sent"
 
+    detail = json.loads(await gated.call("workflow_read", action="node", run_id=gated.run_id, node_id="n1"))
+    assert detail["runtime"]["steps"] == 2
     child = delegation_child(gated.node_job("@0"))
     run = await read_child_run(child, gated.context.config, gated.context.runtime_paths)
     assert run is not None

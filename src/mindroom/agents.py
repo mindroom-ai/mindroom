@@ -240,6 +240,7 @@ class _AgentToolAssembly:
     worker_routed_tool_names: tuple[str, ...]
     cli_deferred: tuple[DeferredAgentToolkit, ...]
     cli_shell: bool
+    private_shell_scratch: bool
     named_workers: bool
     prompt_tools: _PromptToolCapabilities
     skills: SkillsToolkit | None
@@ -1778,11 +1779,25 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             cli_shell=cli_shell,
         )
     )
+    private_shell_scratch = False
+    if not sandboxed and "shell" in local_tool_names and current_shell_scratch() is not None:
+        private_shell_scratch = any(
+            getattr(entry.toolkit, "uses_private_scratch", False)
+            for entry in offered
+            if any(fn.registered_toolkit == "shell" for fn in entry.adapted.functions)
+        )
+        if (lazy_shell := deferred_configs.get("shell")) is not None:
+            private_shell_scratch = agent_tools.deferred_shell_uses_private_scratch(
+                lazy_shell,
+                runtime_paths,
+                agent_runtime.execution.worker_target,
+            )
     assembly = _AgentToolAssembly(
         entries=offered,
         instructions=toolkit_instructions(entry.adapted for entry in offered),
         cli_deferred=tuple(cli_deferred),
         cli_shell=cli_shell,
+        private_shell_scratch=private_shell_scratch,
         named_workers=False
         if sandboxed
         else (
@@ -1816,6 +1831,7 @@ def _subagent_context(
     *,
     channel: ExecutionChannel,
     minimal: bool = False,
+    private_shell_scratch: bool = False,
 ) -> str:
     """Describe the immediate caller and the private channel this particular child can use."""
     if depth == 0:
@@ -1840,7 +1856,7 @@ def _subagent_context(
             if minimal
             else ' Use `workflow_peers.send_peer_message(to="script", ...)` to message the script.'
         )
-    if "shell" in toolkit_names and (scratch := current_shell_scratch()) is not None:
+    if private_shell_scratch and (scratch := current_shell_scratch()) is not None:
         retention = (
             "pruned with the workflow run" if obs and obs.child.workflow_run_id else "retained with the child session"
         )
@@ -2671,6 +2687,7 @@ def create_agent(
             delegation_depth,
             tool_assembly.local_tool_names,
             channel=channel,
+            private_shell_scratch=tool_assembly.private_shell_scratch,
         ),
     )
     prompt = PromptSpec(
@@ -2722,6 +2739,7 @@ def create_agent(
                 tool_assembly.local_tool_names,
                 channel=channel,
                 minimal=True,
+                private_shell_scratch=tool_assembly.private_shell_scratch,
             ),
             toolkit_names=tuple(dict.fromkeys(roster)),
             memory_root=(
