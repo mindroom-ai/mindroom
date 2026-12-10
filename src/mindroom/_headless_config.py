@@ -133,7 +133,13 @@ def _agent_problems(
     placement = tool_placement(runtime_paths, tools)
     allow_shell = config.defaults.allow_shell_without_worker
     problems = []
-    for name in sorted(reachable_agents(config, agent)):
+    # The closure can include absent delegatees when personal agents are unexpanded.
+    for name in sorted(reachable_agents(config, agent) & config.agents.keys()):
+        problems.extend(
+            f"agent {name!r}: delegates to unknown agent {target!r}"
+            for target in config.agents[name].delegate_to
+            if target not in config.agents
+        )
         if agent_knowledge_base_ids(config, name):
             problems.append(f"agent {name!r}: knowledge bases need a running MindRoom to index them")
         if memory_backend(config, name) == "file" and memory_search(config, name).mode == "semantic":
@@ -401,6 +407,7 @@ def validated_config(
         dict(config),
         runtime_paths,
         tolerate_plugin_load_errors=True,
+        read_personal_agent_roster=False,
         tool_registry_overlay=overlay if any(local.toolkits.values()) else None,
     )
     local = scoped_extensions(validated)

@@ -346,6 +346,11 @@ def _context_runtime_paths(info: ValidationInfo) -> RuntimePaths | None:
     return info.context.get("runtime_paths") if isinstance(info.context, dict) else None
 
 
+def _allows_unexpanded_personal_agents(info: ValidationInfo) -> bool:
+    """Return whether runtime validation deliberately left the personal-agent roster unexpanded."""
+    return isinstance(info.context, dict) and bool(info.context.get("allow_unexpanded_personal_agents"))
+
+
 class Config(BaseModel):
     """Complete configuration from YAML."""
 
@@ -731,8 +736,10 @@ class Config(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def validate_egress_service_agents(self) -> Config:
+    def validate_egress_service_agents(self, info: ValidationInfo) -> Config:
         """Ensure each egress service's `agents` list names configured agents."""
+        if self.personal_agents and _allows_unexpanded_personal_agents(info):
+            return self
         for name, service in self.egress_broker.services.items():
             unknown_agents = sorted(set(service.agents or ()) - set(self.agents))
             if unknown_agents:
@@ -818,8 +825,10 @@ class Config(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def validate_delegate_to(self) -> Config:
+    def validate_delegate_to(self, info: ValidationInfo) -> Config:
         """Ensure delegate_to targets exist."""
+        if self.personal_agents and _allows_unexpanded_personal_agents(info):
+            return self
         for agent_name, agent_config in self.agents.items():
             for target in agent_config.delegate_to:
                 if target not in self.agents:
@@ -828,10 +837,14 @@ class Config(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def validate_team_agents(self) -> Config:
+    def validate_team_agents(self, info: ValidationInfo) -> Config:
         """Ensure team members exist and do not use private requester-local state."""
+        allow_unexpanded = bool(self.personal_agents) and _allows_unexpanded_personal_agents(info)
         for team_name, team_config in self.teams.items():
-            self.assert_team_agents_supported(team_config.agents, team_name=team_name)
+            members = team_config.agents
+            if allow_unexpanded:
+                members = [name for name in members if name in self.agents]
+            self.assert_team_agents_supported(members, team_name=team_name)
         return self
 
     def _explicit_compaction_model_references(self) -> list[tuple[str, str]]:
@@ -1152,11 +1165,12 @@ class Config(BaseModel):
         ]
         references += [("room_models", room) for room in self.room_models]
         # A summary model may also be keyed by the responding agent or team, for rooms without a configured key.
-        references += [
-            ("room_thread_summary_models", room)
-            for room in self.room_thread_summary_models
-            if room not in self.agents and room not in self.teams
-        ]
+        if not (self.personal_agents and _allows_unexpanded_personal_agents(info)):
+            references += [
+                ("room_thread_summary_models", room)
+                for room in self.room_thread_summary_models
+                if room not in self.agents and room not in self.teams
+            ]
         unknown_rooms = sorted(
             f"{location} -> {room}"
             for location, room in references
