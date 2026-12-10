@@ -264,7 +264,7 @@ async def compact_recent_oversized_skill(
             prepared.opaque_bytes,
             identity=identity,
             timeout_seconds=timeout_seconds,
-            may_retry=can_apply,
+            may_dispatch=can_apply,
             on_usage=on_usage,
         )
         outcome.summary = redact_sensitive_text(plan.summary, max_length=500)

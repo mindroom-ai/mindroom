@@ -500,19 +500,21 @@ async def plan_compaction(
     identity: ToolExecutionIdentity | None,
     on_usage: Callable[[HelperUsage], Awaitable[None]],
     timeout_seconds: float = DEFAULT_COMPACTION_TIMEOUT_SECONDS,
-    may_retry: Callable[[], bool] = lambda: True,
+    may_dispatch: Callable[[], bool] = lambda: True,
 ) -> tuple[CompactedSkill, dict[str, bytes], SkillSize]:
     """Request and validate a replacement, allowing one repair within the original time budget."""
     clock = asyncio.get_running_loop().time
     deadline = clock() + timeout_seconds
     async with asyncio.timeout_at(deadline):
-        model = registry.build_model_provider(
+        model = await registry.abuild_model_provider(
             config,
             runtime_paths,
             alias,
             execution_identity=identity,
             purpose="memory",
         )
+        if not may_dispatch():
+            raise asyncio.CancelledError
 
         async def request(request_prompt: str) -> CompactedSkill | str:
             answer = await complete_prompt(
@@ -529,7 +531,7 @@ async def plan_compaction(
         try:
             return _validate_compaction_plan(draft, name, tree, opaque, opaque_bytes)
         except SkillEditError as exc:
-            if isinstance(exc, SkillChangedError) or not may_retry() or deadline - clock() < _REPAIR_MIN_SECONDS:
+            if isinstance(exc, SkillChangedError) or not may_dispatch() or deadline - clock() < _REPAIR_MIN_SECONDS:
                 raise
             headroom = evidence_budget(config.models[alias].context_window) - len(prompt)
             feedback = _repair_feedback(

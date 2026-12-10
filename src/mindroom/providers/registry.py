@@ -7,6 +7,7 @@ limit, the media fallback prompt, and the request log, then through its fallback
 
 from __future__ import annotations
 
+import asyncio
 from functools import cache, partial
 from typing import TYPE_CHECKING, Any, cast, get_args
 
@@ -81,6 +82,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = [
+    "abuild_composer_model_provider",
+    "abuild_model_provider",
     "build_composer_model_provider",
     "build_model_provider",
     "check_extra_kwargs",
@@ -287,6 +290,50 @@ def build_composer_model_provider(
         model_name,
         execution_identity=execution_identity,
         purpose="chat",
+        budget_monitor=budget_monitor,
+        fallback_models=fallback_models,
+    )
+
+
+async def abuild_model_provider(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    model_name: str = "default",
+    *,
+    execution_identity: ToolExecutionIdentity | None = None,
+    purpose: AIPurpose = "chat",
+) -> ModelProvider:
+    """Build a configured provider with its full request pipeline and configured fallbacks.
+
+    ``execution_identity`` scopes Codex and Kimi sessions and Claude Code and GitHub Copilot processes.
+    Raises ``ValueError`` for an unknown model, unsupported provider, or unsupported provider settings.
+    """
+    return await asyncio.to_thread(
+        build_model_provider,
+        config,
+        runtime_paths,
+        model_name,
+        execution_identity=execution_identity,
+        purpose=purpose,
+    )
+
+
+async def abuild_composer_model_provider(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    model_name: str,
+    *,
+    execution_identity: ToolExecutionIdentity,
+    budget_monitor: BudgetMonitor | None,
+    fallback_models: Sequence[str],
+) -> ModelProvider:
+    """Build a composer provider using its filtered fallback chain and the requester's detached budget monitor."""
+    return await asyncio.to_thread(
+        build_composer_model_provider,
+        config,
+        runtime_paths,
+        model_name=model_name,
+        execution_identity=execution_identity,
         budget_monitor=budget_monitor,
         fallback_models=fallback_models,
     )

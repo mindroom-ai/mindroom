@@ -1042,7 +1042,8 @@ async def _compact_stored_scope(
                 storage=storage,
                 session=session,
                 mode=state.compaction_mode,
-                summarizer=load_summarizer(
+                summarizer=await asyncio.to_thread(
+                    load_summarizer,
                     plan,
                     resolved_inputs.history_settings,
                     config=config,

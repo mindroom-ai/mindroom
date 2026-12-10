@@ -3466,6 +3466,34 @@ async def test_shutdown_fences_and_drains_compaction_preparation(
 
 
 @pytest.mark.asyncio
+async def test_shutdown_fences_compaction_dispatch_after_provider_build(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A shutdown that begins during provider construction prevents the first inference request."""
+    config, paths = _learner(tmp_path)
+    runner = _runner(paths)
+    _oversized_recent_skill(_skills_root(config, paths))
+    building, release = asyncio.Event(), Event()
+    model = ScriptedModel([])
+    builder = _pause_compaction_step(MagicMock(return_value=model), building, release)
+    monkeypatch.setattr(provider_registry, "build_model_provider", builder)
+    monkeypatch.setattr(runner_module, "review_conversation", AsyncMock(return_value=True))
+
+    await _complete_compaction_review(runner, config, "first")
+    [(_, task)] = runner._compactions.values()
+    try:
+        await asyncio.wait_for(building.wait(), timeout=5)
+        runner.begin_shutdown()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not model.requests
+    await runner.stop()
+
+
+@pytest.mark.asyncio
 async def test_reload_drains_applied_compaction_and_preserves_workspace_cooldown(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

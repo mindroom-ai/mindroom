@@ -9,11 +9,16 @@ the client their config injects.
 from __future__ import annotations
 
 import ast
+import asyncio
 import json
 import os
+import subprocess
+import sys
+import threading
 from copy import deepcopy
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, get_args
+from unittest.mock import Mock, sentinel
 
 import anthropic
 import httpx
@@ -23,6 +28,7 @@ from google.oauth2.credentials import Credentials
 from pydantic import ValidationError
 from structlog.testing import capture_logs
 
+from mindroom.ai_policy import AIPolicyScope, current_ai_policy_scope, rebind_ai_policy_scope
 from mindroom.budgets.pricing import model_prices, price_run_usage
 from mindroom.config.main import Config, iter_config_validation_messages
 from mindroom.config.models import DebugConfig, ModelConfig, ModelPricing
@@ -34,7 +40,7 @@ from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, ProviderCallSink, ToolSpec, TurnCompleted, UsageReported, complete
 from mindroom.llm.request_context import bind_request_headers
 from mindroom.llm.usage import RunMetrics, TokenCounts
-from mindroom.providers import names
+from mindroom.providers import names, registry
 from mindroom.providers.anthropic.messages import ClaudeProvider
 from mindroom.providers.anthropic.settings import ClaudeRouteKind
 from mindroom.providers.claude_code.adapter import ClaudeCodeProvider
@@ -55,6 +61,7 @@ from mindroom.providers.registry import (
     supports_tool_free_requests,
 )
 from mindroom.providers.synthetic_adapter import SyntheticProvider
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.agno_parity.golden_files import render
 from tests.providers.bare_adapter import bare_adapter, drain_into
 from tests.providers.golden_support import (
@@ -71,7 +78,7 @@ from tests.providers.golden_support import (
 from tests.providers.openai_family_support import provider_runtime, write_cli_logins
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
     from mindroom.constants import RuntimePaths
     from mindroom.llm.provider import StreamEvent
@@ -100,6 +107,89 @@ def runtime_paths(tmp_path: Path) -> RuntimePaths:
     config_path = tmp_path / "config.yaml"
     config_path.write_text("router:\n  model: default\n", encoding="utf-8")
     return resolve_runtime_paths(config_path=config_path, storage_path=tmp_path / "data", process_env={})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("composer", [False, True], ids=["model", "composer"])
+async def test_async_builder_keeps_loop_responsive_and_preserves_context(
+    runtime_paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+    composer: bool,
+) -> None:
+    """The patched sync builder sees the caller's policy and can block without stalling the loop."""
+    config = Config()
+    scope = AIPolicyScope(frozenset({"local"}), "test")
+    loop = asyncio.get_running_loop()
+    beat = threading.Event()
+
+    def build(*_args: object, **_kwargs: object) -> object:
+        loop.call_soon_threadsafe(beat.set)
+        assert beat.wait(timeout=2), "event loop stalled during provider construction"
+        assert current_ai_policy_scope() == scope
+        return sentinel.provider
+
+    builder = Mock(side_effect=build)
+    with rebind_ai_policy_scope(scope):
+        if composer:
+            identity = Mock(spec=ToolExecutionIdentity)
+            monkeypatch.setattr(registry, "build_composer_model_provider", builder)
+            result = await registry.abuild_composer_model_provider(
+                config,
+                runtime_paths,
+                model_name="primary",
+                execution_identity=identity,
+                budget_monitor=None,
+                fallback_models=(),
+            )
+            assert builder.call_args.kwargs["model_name"] == "primary"
+        else:
+            monkeypatch.setattr(registry, "build_model_provider", builder)
+            result = await registry.abuild_model_provider(config, runtime_paths)
+            builder.assert_called_once_with(config, runtime_paths, "default", execution_identity=None, purpose="chat")
+    assert result is sentinel.provider
+
+
+def test_async_builder_keeps_loop_responsive_during_cold_anthropic_import(tmp_path: Path) -> None:
+    """Observe a heartbeat from inside an actual first import, independent of how long the SDK takes to load."""
+    probe = """
+import asyncio, sys, threading
+from importlib.abc import MetaPathFinder
+from pathlib import Path
+
+from mindroom.config.main import Config
+from mindroom.config.models import ModelConfig
+from mindroom.constants import resolve_runtime_paths
+from mindroom.providers.registry import abuild_model_provider
+
+async def main():
+    root = Path(sys.argv[1])
+    paths = resolve_runtime_paths(config_path=root / "config.yaml", storage_path=root, process_env={})
+    config = Config(models={"default": ModelConfig(provider="anthropic", id="test-model", api_key="test-key")})
+    loop = asyncio.get_running_loop()
+    beat = threading.Event()
+
+    class WatchImport(MetaPathFinder):
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname == "anthropic":
+                loop.call_soon_threadsafe(beat.set)
+                assert beat.wait(timeout=2), "event loop stalled during lazy SDK import"
+            return None  # Let the real SDK import proceed.
+
+    sys.meta_path.insert(0, WatchImport())
+    assert "anthropic" not in sys.modules
+    await abuild_model_provider(config, paths)
+    assert "anthropic" in sys.modules and beat.is_set()
+
+asyncio.run(main())
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", probe, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=45,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
 
 
 def _user(text: str = "Hi", **media: Any) -> Message:  # noqa: ANN401 - media fields
@@ -1377,18 +1467,65 @@ def test_tool_free_readiness_rejects_openrouter_presets_and_sonar(
     assert supports_tool_free_requests(model, runtime_paths) is supported
 
 
-def test_source_modules_build_models_through_the_registry_module() -> None:
-    """``src`` calls ``build_model_provider`` on its module, the one attribute tests install their models at.
+_SYNC_PROVIDER_BUILDERS = {"build_model_provider", "build_composer_model_provider"}
 
-    ``plugin_api`` only re-exports it for plugins, and Tach keeps every MindRoom module from importing ``plugin_api``.
+
+def _provider_builder_sources() -> Iterator[tuple[Path, ast.Module]]:
+    root = Path(__file__).resolve().parents[2] / "src" / "mindroom"
+    for path in sorted(root.rglob("*.py")):
+        source = path.read_text(encoding="utf-8")
+        if any(builder in source for builder in _SYNC_PROVIDER_BUILDERS):
+            yield path.relative_to(root), ast.parse(source)
+
+
+def test_source_modules_build_models_through_the_registry_module() -> None:
+    """``src`` calls the sync builders on their module, where tests install their models.
+
+    ``plugin_api`` only re-exports a builder for plugins; Tach keeps other MindRoom modules from importing it.
     """
-    source_root = Path(__file__).resolve().parents[2] / "src" / "mindroom"
     bindings = [
-        f"{path.relative_to(source_root)}:{node.lineno}"
-        for path in sorted(source_root.rglob("*.py"))
-        if path != source_root / "plugin_api.py"
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
-        if isinstance(node, ast.ImportFrom) and any(alias.name == "build_model_provider" for alias in node.names)
+        f"{path}:{node.lineno}"
+        for path, tree in _provider_builder_sources()
+        if path != Path("plugin_api.py")
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and any(alias.name in _SYNC_PROVIDER_BUILDERS for alias in node.names)
     ]
 
     assert bindings == []
+
+
+def _callee_name(expr: ast.expr) -> str | None:
+    if isinstance(expr, ast.Name):
+        return expr.id
+    return expr.attr if isinstance(expr, ast.Attribute) else None
+
+
+def _loop_builder_calls(node: ast.AST) -> Iterator[int]:
+    if isinstance(node, ast.Call):
+        callee = node.func
+        while isinstance(callee, ast.Call) and _callee_name(callee.func) == "partial" and callee.args:
+            callee = callee.args[0]
+        if _callee_name(callee) in _SYNC_PROVIDER_BUILDERS:
+            yield node.lineno
+        elif isinstance(callee, ast.Lambda):
+            yield from _loop_builder_calls(callee.body)  # A lambda invoked here, not just passed to a worker.
+    # Callable arguments to thread helpers do not execute here; eagerly evaluated arguments and defaults do.
+    if isinstance(node, ast.Lambda):
+        yield from _loop_builder_calls(node.args)
+        return
+    for child in ast.iter_child_nodes(node):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or child not in node.body:
+            yield from _loop_builder_calls(child)
+
+
+def test_async_functions_do_not_call_sync_provider_builders() -> None:
+    """Flag direct builds on the event loop, but allow callables handed to workers."""
+    calls = [
+        f"{path}:{line}"
+        for path, tree in _provider_builder_sources()
+        for function in ast.walk(tree)
+        if isinstance(function, ast.AsyncFunctionDef)
+        for statement in function.body
+        for line in _loop_builder_calls(statement)
+    ]
+    assert not calls, "Synchronous provider construction in async code:\n" + "\n".join(calls)

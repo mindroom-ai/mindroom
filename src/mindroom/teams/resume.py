@@ -20,6 +20,7 @@ from mindroom.ai_runtime import reply_ended_for_follow_up
 from mindroom.approval.receipt_readers import add_approval_receipt_reader
 from mindroom.approval.resume import approval_decisions, with_resumed_turn_log_context
 from mindroom.approval.tool_owners import require_original_toolkit, required_approval_tool_names
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.config.resolution import entity_timezone
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.execution import drive_delegation_stream, resume_from_approval
@@ -463,18 +464,21 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
         if team_name is None:
             entity_name = materialized_team_label(members.display_names)
         owner_effects = resolve_owner_run(record=persisted)
-        built = build_team_spec(
-            members=members,
-            mode=mode,
-            config=config,
-            runtime_paths=runtime_paths,
-            scope_context=scope,
-            execution_identity=execution_identity,
-            model_name=model_name,
-            configured_team_name=team_name,
-            timezone=entity_timezone(config, configured_team_name),
-            system_enrichment=render_system_enrichment_block(system_enrichment_items),
-            owner_tool_offers=owner_effects.owner_tool_offers,
+        built = await run_blocking_until_complete(
+            partial(
+                build_team_spec,
+                members=members,
+                mode=mode,
+                config=config,
+                runtime_paths=runtime_paths,
+                scope_context=scope,
+                execution_identity=execution_identity,
+                model_name=model_name,
+                configured_team_name=team_name,
+                timezone=entity_timezone(config, configured_team_name),
+                system_enrichment=render_system_enrichment_block(system_enrichment_items),
+                owner_tool_offers=owner_effects.owner_tool_offers,
+            ),
         )
         await _build_paused_members(built.spec, persisted)
         plan = configured_replay_plan(
