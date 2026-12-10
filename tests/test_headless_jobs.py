@@ -58,6 +58,7 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ModelRequest, StreamEvent
     from mindroom.tool_jobs.detached import DetachedSessionJobs
     from mindroom.tool_jobs.resources import ExecutionResourceReference
+    from mindroom.tool_jobs.results import ToolResultPayload
     from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, _Entry
     from mindroom.workflow_runs.models import WorkflowRun
     from tests.fakes.scripted_model import ScriptStep
@@ -1374,7 +1375,32 @@ async def test_resume_keeps_the_stored_title_behind_workflow_read_policy(
         assert marker not in saved.job_json
 
 
-@pytest.mark.parametrize(("cancel", "delivery"), [("job", "wait"), ("workflow", "collect"), ("drain", "collect")])
+async def _send_and_read_cancelled_job(
+    session: HeadlessSession,
+    cancel: str,
+    interruptible: asyncio.Event,
+    interrupted: asyncio.Event,
+) -> None:
+    if cancel == "interrupt":
+        sending = asyncio.create_task(session.send("Start and interrupt the workflow"))
+        try:
+            await interruptible.wait()
+            assert get_detached_requester_context() is None
+            assert session.interrupt()
+        finally:
+            interrupted.set()
+            await sending
+    else:
+        result = await session.send("Start and cancel the workflow")
+        assert result.text == ("Draining" if cancel == "drain" else "Done")
+    if cancel in {"drain", "interrupt"}:
+        assert (await session.send("Read the cancelled job")).text == "Done"
+
+
+@pytest.mark.parametrize(
+    ("cancel", "delivery"),
+    [("job", "wait"), ("workflow", "collect"), ("drain", "collect"), ("interrupt", "collect")],
+)
 async def test_bound_cancellation_delivers_checked_workflow_envelope(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1382,7 +1408,7 @@ async def test_bound_cancellation_delivers_checked_workflow_envelope(
     delivery: str,
 ) -> None:
     """A cancelled workflow keeps its settled nodes and passes through the originating tool's hook."""
-    running = asyncio.Event()
+    running, interruptible, interrupted = asyncio.Event(), asyncio.Event(), asyncio.Event()
     checked: list[dict[str, object]] = []
     handle: dict[str, str] = {}
     source = """\
@@ -1404,6 +1430,9 @@ def main(args):
             return calls(tool_call("workflow_write", "cancel", action="cancel", run_id=handle["run_id"]))
         if cancel == "job":
             return calls(_job("cancel", "cancel", job_id=handle["job_id"]))
+        if cancel == "interrupt":
+            interruptible.set()
+            return [Await(interrupted.wait), *answer("Interrupted")]
         return answer("Draining")
 
     async def receive(_request: ModelRequest) -> Sequence[ScriptStep]:
@@ -1424,11 +1453,7 @@ def main(args):
     worker = ScriptedModel([answer("First node done"), [Await(block)]])
     install_model_providers(monkeypatch, {"default": lead, "worker": worker})
     async with HeadlessSession(_workers("worker"), agent="coder", storage=tmp_path, hooks=[check_cancelled]) as session:
-        result = await session.send("Start and cancel the workflow")
-        if cancel == "drain":
-            assert result.text == "Draining"
-            result = await session.send("Read the cancelled job")
-        assert result.text == "Done"
+        await _send_and_read_cancelled_job(session, cancel, interruptible, interrupted)
         text = _result(lead.requests[-1], delivery)
         assert text.lstrip().startswith("{") or "\n{" in text, text
         report = json.loads(text.split("\n", 1)[1] if delivery == "collect" else text)
@@ -1478,7 +1503,53 @@ async def test_prebinding_cancellation_delivers_generic_outcome(
     assert _result(lead.requests[-1], "wait").startswith("This call was cancelled before it returned a result.")
 
 
-@pytest.mark.parametrize("result_policy", ["original", "redacted", "redacted-and-saved"])
+_BUDGETED_WORKFLOW = """\
+from mindroom.workflow import agent
+
+def main(args):
+    agent("First", model="worker")
+    return agent("Second", model="worker")
+"""
+
+
+def _budgeted_workflow_fixture() -> tuple[dict[str, Any], ScriptedModel]:
+    config = _config("workflow")
+    config["models"]["worker"] = priced_model("worker")
+    worker = ScriptedModel(
+        [answer("Finding", usage(100_000, 0))],
+        identity=ModelIdentity(id="worker", provider="OpenAI"),
+    )
+    return config, worker
+
+
+def _assert_budget_stop_delivery(
+    payload: ToolResultPayload,
+    report: dict[str, Any],
+    raw_stop: dict[str, object],
+    result_policy: str,
+) -> None:
+    persisted = json.loads(payload.value)
+    stop = report["budget_stopped"]
+    assert persisted | {"budget_stopped": stop} == report
+    assert report["status"] == report["runtime"]["status"] == "interrupted"
+    assert report["node_count"] >= 1
+    assert raw_stop["limiting_scope"] == "explicit_cap"
+    assert raw_stop["binding_spend_usd"] == pytest.approx(0.1)
+    assert "child_spend_usd" not in raw_stop
+    assert "run_remaining_usd" not in raw_stop
+    project = result_policy in {"original", "report-only"}
+    assert payload.project_workflow_budget_stop is project
+    if project:
+        assert persisted["budget_stopped"] == raw_stop
+        assert stop["child_spend_usd"] == pytest.approx(0.1)
+        assert stop["run_remaining_usd"] == pytest.approx(0.9)
+    else:
+        assert stop == persisted["budget_stopped"] == {"redacted": True}
+    if result_policy == "report-only":
+        assert report["report"] == "Report withheld"
+
+
+@pytest.mark.parametrize("result_policy", ["original", "report-only", "redacted", "redacted-and-saved"])
 @pytest.mark.parametrize("delivery", ["inline", "wait", "collect"])
 async def test_managed_workflow_budget_stop_and_receipt_match_each_delivery(
     tmp_path: Path,
@@ -1487,21 +1558,13 @@ async def test_managed_workflow_budget_stop_and_receipt_match_each_delivery(
     result_policy: str,
 ) -> None:
     """One projected and checked result reaches every delivery path without charging workflow spend twice."""
-    config = _config("workflow")
-    config["models"]["worker"] = priced_model("worker")
+    config, worker = _budgeted_workflow_fixture()
     auto_save = result_policy == "redacted-and-saved"
     if auto_save:
         config["defaults"]["tool_output_auto_save_threshold_bytes"] = 1024
     checked_stops: list[dict[str, object]] = []
     finished = asyncio.Event()
     _watch_endings(monkeypatch, {"Budgeted": finished})
-    source = """\
-from mindroom.workflow import agent
-
-def main(args):
-    agent("First", model="worker")
-    return agent("Second", model="worker")
-"""
 
     async def receive(request: ModelRequest) -> Sequence[ScriptStep]:
         if delivery == "wait":
@@ -1518,24 +1581,23 @@ def main(args):
         checked_stops.append(report["budget_stopped"])
         if result_policy == "original":
             return None
-        report["budget_stopped"] = {"redacted": True}
+        if result_policy == "report-only":
+            report["report"] = "Report withheld"
+        else:
+            report["budget_stopped"] = {"redacted": True}
         if auto_save:
             report["report"] = "x" * 1100  # Keep the redacted result above the auto-save threshold.
         return json.dumps(report)
 
     start = _start(
         "start",
-        source,
+        _BUDGETED_WORKFLOW,
         title="Budgeted",
         background_after=30 if delivery == "inline" else 0,
         max_cost_usd=0.1,
     )
     steps = [answer("Done")] if delivery == "inline" else [receive, answer("Done")]
     lead = _Lead(calls(start), *steps)
-    worker = ScriptedModel(
-        [answer("Finding", usage(100_000, 0))],
-        identity=ModelIdentity(id="worker", provider="OpenAI"),
-    )
     install_model_providers(monkeypatch, {"default": lead, "worker": worker})
     async with HeadlessSession(
         config,
@@ -1548,7 +1610,7 @@ def main(args):
         result = await session.send("Run a bounded workflow")
         assert result.text == "Done"
         [job] = _job_runtime(session).retained_jobs()
-        persisted = json.loads((await read_result_payload(_job_runtime(session), job)).value)
+        payload = await read_result_payload(_job_runtime(session), job)
     assert len(worker.requests) == 1
     text = _result(lead.requests[-1], "start" if delivery == "inline" else delivery)
     if auto_save:
@@ -1556,17 +1618,75 @@ def main(args):
         assert receipt["status"] == "saved_to_file"
         text = Path(receipt["path"]).read_text()
     report = json.loads(text.split("\n", 1)[1] if delivery == "collect" else text)
-    assert persisted == report
-    assert report["status"] == report["runtime"]["status"] == "interrupted"
-    assert report["node_count"] >= 1
-    [stop] = checked_stops
-    assert stop["limiting_scope"] == "explicit_cap"
-    assert stop["binding_spend_usd"] == pytest.approx(0.1)
-    assert stop["child_spend_usd"] == pytest.approx(0.1)
-    assert stop["run_remaining_usd"] == pytest.approx(0.9)
-    assert report["budget_stopped"] == (stop if result_policy == "original" else {"redacted": True})
+    [raw_stop] = checked_stops
+    _assert_budget_stop_delivery(payload, report, raw_stop, result_policy)
     assert result.run_metadata["run_cost_budget"]["child_spend_usd"] == pytest.approx(0.1)
     assert float(result.run_metadata[AI_RUN_METADATA_KEY]["cost"]["workflows_usd"]) == pytest.approx(0.1)
+
+
+@pytest.mark.parametrize("receiving_cap", [0.2, None], ids=["tighter", "uncapped"])
+@pytest.mark.parametrize("delivery", ["wait", "collect"])
+@pytest.mark.parametrize("policy", ["unchanged", "report-only", "redact-stop"])
+async def test_later_send_projects_workflow_stop_against_its_own_cap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    receiving_cap: float | None,
+    delivery: str,
+    policy: str,
+) -> None:
+    """Historical binding facts survive, but headroom belongs to the receiving send unless the hook changed the stop."""
+    config, worker = _budgeted_workflow_fixture()
+    finished = asyncio.Event()
+    _watch_endings(monkeypatch, {"Budgeted": finished})
+    handle: dict[str, str] = {}
+
+    async def leave_uncollected(request: ModelRequest) -> Sequence[ScriptStep]:
+        handle.update(json.loads(_result(request, "start")))
+        await finished.wait()
+        return answer("Left for later")
+
+    async def receive(_request: ModelRequest) -> Sequence[ScriptStep]:
+        if delivery == "wait":
+            return calls(_job(delivery, delivery, job_id=handle["job_id"]))
+        return calls(_job(delivery, delivery))
+
+    @hook("tool:result_transform")
+    async def redact(ctx: ToolResultTransformContext) -> str | None:
+        if ctx.tool_name != "workflow_write":
+            return None
+        report = json.loads(ctx.result)
+        report["report"] = "Report withheld"
+        if policy == "redact-stop":
+            report["budget_stopped"] = {"redacted": True}
+        return json.dumps(report)
+
+    start = _start("start", _BUDGETED_WORKFLOW, title="Budgeted", max_cost_usd=0.1)
+    lead = _Lead(calls(start), leave_uncollected, receive, answer("Done"))
+    install_model_providers(monkeypatch, {"default": lead, "worker": worker})
+    hooks = [] if policy == "unchanged" else [redact]
+    async with HeadlessSession(config, agent="coder", storage=tmp_path, hooks=hooks) as session:
+        first = await session.send("Run a bounded workflow", max_cost_usd=1)
+        assert first.text == "Left for later"
+        assert first.run_metadata["run_cost_budget"]["child_spend_usd"] == pytest.approx(0.1)
+        assert (await session.send("Read the workflow", max_cost_usd=receiving_cap)).text == "Done"
+    text = _result(lead.requests[-1], delivery)
+    report = json.loads(text.split("\n", 1)[1] if delivery == "collect" else text)
+    assert report["run_id"] == handle["run_id"]
+    assert report["status"] == "interrupted"
+    if policy != "unchanged":
+        assert report["report"] == "Report withheld"
+    stop = report["budget_stopped"]
+    if policy == "redact-stop":
+        assert stop == {"redacted": True}
+    elif receiving_cap is None:
+        assert stop["binding_cap_usd"] == pytest.approx(0.1)
+        assert "run_cap_usd" not in stop
+        assert stop["child_remaining_usd"] is None
+    else:
+        assert stop["binding_cap_usd"] == pytest.approx(0.1)
+        assert stop["run_cap_usd"] == pytest.approx(receiving_cap)
+        assert stop["run_remaining_usd"] == pytest.approx(receiving_cap)
+        assert stop["child_spend_usd"] == pytest.approx(0)
 
 
 async def test_detached_inline_autosave_preserves_the_retained_report(

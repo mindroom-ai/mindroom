@@ -29,7 +29,7 @@ from mindroom.background_tasks import (
     run_blocking_until_complete,
     run_coroutine_until_complete,
 )
-from mindroom.budgets.run_budget import current_wall_time_budget, wall_time_budget_scope
+from mindroom.budgets.run_budget import binding_budget_facts, current_wall_time_budget, wall_time_budget_scope
 from mindroom.delegation.lifecycle import bind_child_run, budget_for_child_admission, running_child_run
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.failure_text import failure_text
@@ -92,6 +92,7 @@ if TYPE_CHECKING:
     from starlette.types import Receive, Scope, Send
 
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
+    from mindroom.budgets.run_budget import BudgetStatus
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.mcp.manager import MCPServerManager
@@ -395,7 +396,7 @@ async def _run(engine: WorkflowEngine, run: WorkflowRun, wall_deadline: float | 
 class _JobReporting:
     bind: Callable[[WorkflowRun, int], Awaitable[None]]
     publish: Callable[[int], Awaitable[None]]
-    on_cancelled: Callable[[WorkflowRunStore, WorkflowRun], Awaitable[str]]
+    on_cancelled: Callable[[WorkflowRunStore, WorkflowRun], Awaitable[object]]
 
 
 @asynccontextmanager
@@ -563,21 +564,65 @@ async def execute_tool_workflow(
 
 
 def _failed_workflow_outcome(text: str) -> BackgroundOutcome:
-    return BackgroundOutcome("failed", text, encode_result_payload(ToolResultPayload(value=text)))
+    payload = ToolResultPayload(value=text, project_workflow_budget_stop=False)
+    return BackgroundOutcome("failed", text, encode_result_payload(payload))
 
 
-def _checked_workflow_outcome(run: WorkflowRun, checked: str | ToolOutcome) -> BackgroundOutcome:
-    status = cast('Literal["completed", "failed", "cancelled", "interrupted"]', run.state.value)
-    if isinstance(checked, ToolOutcome):
-        text = checked.content
-        if checked.is_error:
+def _preserves_budget_stop(raw_stop: BudgetStatus | None, checked: str | ToolOutcome) -> bool:
+    """Project headroom only when the result policy left the historical budget facts intact."""
+    if raw_stop is None or not isinstance(checked, str):
+        return False
+    try:
+        decoded = json.loads(checked)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(decoded, dict) and "run_id" in decoded and decoded.get("budget_stopped") == raw_stop
+
+
+@dataclass(slots=True)
+class _DetachedWorkflowDelivery:
+    context: DetachedToolRuntime
+    arguments: Mapping[str, Any]
+    terminal: tuple[WorkflowRun, str, BudgetStatus | None] | None = None
+
+    async def record(self, store: WorkflowRunStore, run: WorkflowRun) -> tuple[str, BudgetStatus | None]:
+        await receive_workflow_attempt_cost(store, run, nested=False)
+        raw_stop = None if run.budget_stop is None else binding_budget_facts(run.budget_stop)
+        text = await run_blocking_until_complete(partial(workflow_delivery, store, run, stop=raw_stop))
+        if run.state in TERMINAL_RUN_STATES:
+            self.terminal = run, text, raw_stop
+        return text, raw_stop
+
+    async def checked(self, run: WorkflowRun, text: str, raw_stop: BudgetStatus | None) -> BackgroundOutcome:
+        context = self.context
+        # An external interrupt can start the drain outside the originating send's hook context.
+        with tool_execution_scope(context):
+            checked = await check_external_tool_result(
+                execution_identity=context.execution_identity,
+                config=context.config,
+                runtime_paths=context.runtime_paths,
+                tool_name="workflow_write",
+                arguments=dict(self.arguments),
+                result=text,
+            )
+        status = cast('Literal["completed", "failed", "cancelled", "interrupted"]', run.state.value)
+        text = checked.content if isinstance(checked, ToolOutcome) else checked
+        if isinstance(checked, ToolOutcome) and checked.is_error:
             status = "failed"
-    else:
-        text = checked
-    return BackgroundOutcome(status, text, encode_result_payload(ToolResultPayload(value=text)))
+        payload = ToolResultPayload(value=text, project_workflow_budget_stop=_preserves_budget_stop(raw_stop, checked))
+        return BackgroundOutcome(status, text, encode_result_payload(payload))
+
+    async def cancelled(self, job: BackgroundJob) -> BackgroundOutcome | None:
+        if self.terminal is None or job.adapter.get("workflow") != self.terminal[0].run_id:
+            return None
+        try:
+            return await self.checked(*self.terminal)
+        except Exception as error:
+            mask = await given_secret_masker(self.context.execution_identity, self.context.runtime_paths)
+            return _failed_workflow_outcome(mask(failure_text(error)))
 
 
-def prepare_workflow_job(  # noqa: C901 - The operation and cancel callback share one job-local delivery.
+def prepare_workflow_job(
     context: DetachedToolRuntime,
     arguments: Mapping[str, Any],
     limits: WorkflowLimits,
@@ -591,36 +636,7 @@ def prepare_workflow_job(  # noqa: C901 - The operation and cancel callback shar
 ) -> JobSpec:
     """Describe the exact call without reserving a run or opening any execution resources."""
     fingerprint = hashlib.sha256(json.dumps(dict(arguments), sort_keys=True).encode()).hexdigest()
-    terminal_delivery: tuple[WorkflowRun, str] | None = None
-
-    async def record_delivery(store: WorkflowRunStore, run: WorkflowRun) -> str:
-        nonlocal terminal_delivery
-        await receive_workflow_attempt_cost(store, run, nested=False)
-        stop = received_workflow_budget_stop(context.config, run.budget_stop)
-        text = await run_blocking_until_complete(partial(workflow_delivery, store, run, stop=stop))
-        if run.state in TERMINAL_RUN_STATES:
-            terminal_delivery = run, text
-        return text
-
-    async def checked_outcome(run: WorkflowRun, text: str) -> BackgroundOutcome:
-        checked = await check_external_tool_result(
-            execution_identity=context.execution_identity,
-            config=context.config,
-            runtime_paths=context.runtime_paths,
-            tool_name="workflow_write",
-            arguments=dict(arguments),
-            result=text,
-        )
-        return _checked_workflow_outcome(run, checked)
-
-    async def cancelled_outcome(job: BackgroundJob) -> BackgroundOutcome | None:
-        if terminal_delivery is None or job.adapter.get("workflow") != terminal_delivery[0].run_id:
-            return None
-        try:
-            return await checked_outcome(*terminal_delivery)
-        except Exception as error:
-            mask = await given_secret_masker(context.execution_identity, context.runtime_paths)
-            return _failed_workflow_outcome(mask(failure_text(error)))
+    delivery = _DetachedWorkflowDelivery(context, arguments)
 
     async def admitted(mask: Callable[[str], str], run: WorkflowRun, baseline: int) -> None:
         title = arguments.get("title") if resume is None else None
@@ -642,7 +658,7 @@ def prepare_workflow_job(  # noqa: C901 - The operation and cancel callback shar
         reporting = _JobReporting(
             partial(admitted, mask),
             partial(runtime.publish_progress_revision, job_id),
-            record_delivery,
+            delivery.record,
         )
         try:
             async with execute_workflow(
@@ -655,8 +671,8 @@ def prepare_workflow_job(  # noqa: C901 - The operation and cancel callback shar
                 resume=resume,
                 job_reporting=reporting,
             ) as (run, store):
-                text = await record_delivery(store, run)
-            outcome = await checked_outcome(run, text)
+                text, raw_stop = await delivery.record(store, run)
+            outcome = await delivery.checked(run, text, raw_stop)
         except asyncio.CancelledError:
             await after(error=asyncio.CancelledError())
             raise
@@ -685,7 +701,7 @@ def prepare_workflow_job(  # noqa: C901 - The operation and cancel callback shar
         toolkit_name="workflow",
         adapter={DETACHED_WORKFLOW_ADMISSION: fingerprint},
         operation=operation,
-        cancel=cancelled_outcome,
+        cancel=delivery.cancelled,
         handle=handle,
     )
 
