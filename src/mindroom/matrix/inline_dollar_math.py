@@ -1,0 +1,109 @@
+"""Inline dollar math boundaries shared with the MindRoom Chat renderer."""
+
+import re
+
+__all__ = ["match_inline_dollar"]
+
+_ASCII_WHITESPACE = " \t\n\r\f\v"
+_ASCII_WORD = re.compile(r"[A-Za-z]+")
+_CURRENCY_AMOUNT = r"(?:[0-9]{1,3}(?:[.,][0-9]{3})+|[0-9]+)(?:[.,][0-9]+)?"
+_CURRENCY_AMOUNT_START = re.compile(_CURRENCY_AMOUNT)
+_CURRENCY_UNIT = re.compile(
+    r"(?:(?:USD|EUR|GBP|CAD|AUD|JPY|CHF|CNY|INR|BRL|MXN)\b|(?:bucks?|cents?|dollars?)\b|/[A-Za-z][A-Za-z0-9-]*$)",
+    re.IGNORECASE | re.ASCII,
+)
+# JavaScript's \s, used for the range in MindRoom Chat, differs from Python's on a few code points.
+_RANGE_WHITESPACE = r"[ \t\n\r\f\v\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]"
+_CURRENCY_RANGE = re.compile(rf"[-\u2013]{_RANGE_WHITESPACE}*\\?\$?{_CURRENCY_AMOUNT}")
+
+
+def _is_ascii_alphanumeric(char: str) -> bool:
+    return char.isascii() and char.isalnum()
+
+
+def _is_backslash_escaped(source: str, pos: int) -> bool:
+    before = pos - 1
+    while before >= 0 and source[before] == "\\":
+        before -= 1
+    return (pos - 1 - before) % 2 == 1
+
+
+def _has_loose_prose_word(text: str) -> bool:
+    depth = 0
+    pos = 0
+    while pos < len(text):
+        char = text[pos]
+        if char == "\\":
+            control_word = _ASCII_WORD.match(text, pos + 1)
+            pos = control_word.end() if control_word else pos + 2
+            continue
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth = max(0, depth - 1)
+        elif depth == 0 and char in _ASCII_WHITESPACE:
+            while pos < len(text) and text[pos] in _ASCII_WHITESPACE:
+                pos += 1
+            word = _ASCII_WORD.match(text, pos)
+            if word:
+                if word.end() - pos >= 2 and not text.startswith(("(", "_", "^"), word.end()):
+                    return True
+                pos = word.end()
+            continue
+        pos += 1
+    return False
+
+
+def _is_currency_like_inline_math(content: str, source: str, start: int) -> bool:
+    """Veto price-like numeric spans without excluding math that starts with a number."""
+    amount = _CURRENCY_AMOUNT_START.match(content)
+    if amount is None:
+        return False
+
+    after_amount = content[amount.end() :]
+    # Do not re-interpret a strong marker as single emphasis if it fails this check.
+    for marker in ("**", "__", "~~", "*", "_"):
+        if source.endswith(marker, 0, start):
+            following = after_amount[len(marker) : len(marker) + 1]
+            if after_amount.startswith(marker) and following != marker[0] and not _is_ascii_alphanumeric(following):
+                return True
+            break
+
+    trimmed = after_amount.strip(_ASCII_WHITESPACE)
+    if not trimmed or _CURRENCY_UNIT.match(trimmed) or _CURRENCY_RANGE.fullmatch(trimmed):
+        return True
+    if content[-1] in "/([{" and not _is_backslash_escaped(content, len(content) - 1):
+        return True
+    return _has_loose_prose_word(after_amount)
+
+
+def match_inline_dollar(source: str, start: int, limit: int) -> tuple[int, str] | None:
+    """Match a single-dollar span within the inline parser's current range, as in MindRoom Chat."""
+    limit = min(limit, len(source))
+    if not 0 <= start < limit - 1 or source[start] != "$":
+        return None
+    if start > 0 and (source[start - 1] == "$" or _is_ascii_alphanumeric(source[start - 1])):
+        return None
+    if source[start + 1] in "$" + _ASCII_WHITESPACE or _is_backslash_escaped(source, start):
+        return None
+
+    pos = start + 1
+    while pos < limit:
+        char = source[pos]
+        if char in "\n\r`":
+            return None
+        if char == "$":
+            break  # Decide at the first unescaped dollar, even when it cannot close math.
+        if char == "\\" and pos + 1 < limit and source[pos + 1] not in "\n\r":
+            pos += 2
+        else:
+            pos += 1
+    end = pos + 1
+    if (
+        pos == limit
+        or source[pos - 1] in _ASCII_WHITESPACE
+        or (end < limit and (source[end] == "$" or _is_ascii_alphanumeric(source[end])))
+    ):
+        return None
+    content = source[start + 1 : pos]
+    return None if _is_currency_like_inline_math(content, source, start) else (end, content)

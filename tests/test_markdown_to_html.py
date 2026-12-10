@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from mindroom.matrix.inline_dollar_math import match_inline_dollar
 from mindroom.matrix.message_builder import markdown_to_html
 from mindroom.tool_system.events import ensure_visible_tool_marker_spacing
 from tests.cpu_budget_helpers import cpu_budget
@@ -180,6 +181,126 @@ def test_non_math_markdown_escaping_behavior_is_unchanged() -> None:
     """Escapes outside math should keep current markdown semantics."""
     html = markdown_to_html(r"outside \_ math")
     assert "<p>outside _ math</p>" in html
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        r"e^{i\pi}+1=0",
+        "x^2",
+        "2sin(x)",
+        "2 sin(x)",
+        r"2 \sin x",
+        r"2 \text{ meters}",
+        "2_{x {loose words} more words}",
+        "2 log_2 x",
+        "2 sin^2 x",
+        "1 - 2 = -1",
+        "10 x + 5",
+        "a + b",
+        r"a \$ b",
+        r"x\$",
+        r"x\\",
+        r"a \` b",
+        r"5 \/",
+        "5-\x8510",
+    ],
+)
+def test_inline_dollar_match_preserves_math_content(content: str) -> None:
+    """Valid math, including numeric-leading math, is captured without unescaping it."""
+    source = f"${content}$"
+    assert match_inline_dollar(source, 0, len(source)) == (len(source), content)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "$1234$",
+        "$1,000.00$",
+        "$1.000,00$",
+        "$5 USD$",
+        "$5usd!$",
+        "$5 dollars$",
+        "$19.99/mo$",
+        "$5-10$",
+        "$5\u201310$",
+        "$5-\ufeff10$",
+        "$5-$10$",
+        r"$5-\$10$",
+        "$10 /$",
+        "$10 ($",
+        "$10[$",
+        "$10{$",
+        r"$5 \\/$",
+        "$10 for each$",
+        "$10 per item$",
+        r"$5 \{ for each}$",
+        "$5_{x} per item$",
+    ],
+)
+def test_inline_dollar_match_rejects_currency_like_spans(source: str) -> None:
+    """Price notation and numeric-leading prose are left to regular Markdown parsing."""
+    assert match_inline_dollar(source, 0, len(source)) is None
+
+
+@pytest.mark.parametrize(
+    ("source", "start"),
+    [
+        ("$", 0),
+        ("$\tx$", 0),
+        ("$x\t$", 0),
+        ("a$x^2$", 1),
+        ("$$x$$", 0),
+        ("$$x$", 1),
+        ("$x$$", 0),
+        (r"\$x^2$", 1),
+        (r"\$5\$", 1),
+        ("$a$b + c$", 0),
+        ("$a $+ c$", 0),
+        ("$a `b` c$", 0),
+        (r"$a \\`b` c$", 0),
+        ("$a\nb$", 0),
+        ("$a\rb$", 0),
+        ("$a\\\nb$", 0),
+        ("$a\\\rb$", 0),
+    ],
+)
+def test_inline_dollar_match_stops_at_invalid_boundaries(source: str, start: int) -> None:
+    """Invalid delimiters cannot be bypassed to reach a later dollar."""
+    assert match_inline_dollar(source, start, len(source)) is None
+
+
+def test_inline_dollar_match_respects_the_parser_range() -> None:
+    """Do not read delimiters or their neighbors past the inline parser's limit."""
+    source = r"\\$x^2$tail"
+    assert match_inline_dollar(source, 2, 6) is None
+    assert match_inline_dollar(source, 2, 7) == (7, "x^2")
+    assert match_inline_dollar(source, -1, 7) is None
+    assert match_inline_dollar(source, 7, 7) is None
+    assert match_inline_dollar("$x$", 0, 99) == (3, "x")
+
+
+@pytest.mark.parametrize(
+    ("marker", "tag"),
+    [("**", "strong"), ("__", "strong"), ("~~", "s"), ("*", "em"), ("_", "em")],
+)
+def test_completed_formatted_price_cannot_open_math(marker: str, tag: str) -> None:
+    """A formatted price followed by a non-math dollar keeps its formatting."""
+    assert markdown_to_html(f"{marker}$5{marker} +$)") == f"<p><{tag}>$5</{tag}> +$)</p>\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "html"),
+    [
+        ("*$2*3$*", "<p><em>$2*3$</em></p>\n"),
+        (r"\$5\$ and $a \$ b$", "<p>$5$ and $a \\$ b$</p>\n"),
+        ("[math $a ] b$](https://example.org)", '<p><a href="https://example.org">math $a ] b$</a></p>\n'),
+        ("Text $$x$$\n\n$$\nx^2\n$$", "<p>Text $$x$$</p>\n<div>$$\nx^2\n$$</div>\n"),
+    ],
+)
+def test_dollar_math_preserves_wire_format_inside_markdown(source: str, html: str) -> None:
+    """Preserve math and escapes alongside Markdown, including link-label lookahead and display math."""
+    assert markdown_to_html(source) == html
 
 
 # --- Links, images, lists, blockquotes ---

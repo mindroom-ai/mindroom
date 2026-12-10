@@ -111,6 +111,26 @@
       "name": "title tag inside block html",
       "md": "<p>a <title> b</p>",
       "html": "<p>a &lt;title&gt; b</p>"
+    },
+    {
+      "name": "bold currency followed by per-dollar suffix",
+      "md": "Bundle **30%** for **$10.00** vs **$40.00** — **4x lower** (`-75%`) at **90%** (**2.5x** items/$), done.",
+      "html": "<p>Bundle <strong>30%</strong> for <strong>$10.00</strong> vs <strong>$40.00</strong> — <strong>4x lower</strong> (<code>-75%</code>) at <strong>90%</strong> (<strong>2.5x</strong> items/$), done.</p>\n"
+    },
+    {
+      "name": "bold currency followed by unit-per-dollar",
+      "md": "Price dropped from **$10** to **$5** ($/unit).",
+      "html": "<p>Price dropped from <strong>$10</strong> to <strong>$5</strong> ($/unit).</p>\n"
+    },
+    {
+      "name": "currency before inline code containing dollar",
+      "md": "Spent $12.50 on `$HOME/app` and **bold**.",
+      "html": "<p>Spent $12.50 on <code>$HOME/app</code> and <strong>bold</strong>.</p>\n"
+    },
+    {
+      "name": "currency does not pair across newline",
+      "md": "Line 1 **$40.00**\nLine 2 **bold** items/$",
+      "html": "<p>Line 1 <strong>$40.00</strong><br>\nLine 2 <strong>bold</strong> items/$</p>\n"
     }
   ]
 }

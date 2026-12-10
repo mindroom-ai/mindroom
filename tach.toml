@@ -20105,7 +20105,12 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.matrix.message_builder"
-depends_on = ["mindroom.constants", "mindroom.matrix.event_info", "mindroom.matrix.identity"]
+depends_on = ["mindroom.constants", "mindroom.matrix.event_info", "mindroom.matrix.identity", "mindroom.matrix.inline_dollar_math"]
+
+[[modules]]
+path = "mindroom.matrix.inline_dollar_math"
+depends_on = []
+visibility = ["mindroom.matrix.message_builder"]
 
 [[modules]]
 path = "mindroom.matrix.personal_room_store"
