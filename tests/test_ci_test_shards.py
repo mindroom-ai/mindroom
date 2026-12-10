@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import argparse
+import ast
 import gzip
 import json
 import os
@@ -133,6 +135,7 @@ def test_real_full_plan_is_a_disjoint_partition(tmp_path: Path) -> None:
     assert outputs["mode"] == "full"
     assert outputs["run_314"] == "true"
     assert outputs["shard_total"] == "6"
+    assert {row["tier"] for row in matrix} == {"16vcpu"}
     assert len(selected) == len(inventory) > 1_000
     assert set(selected) == inventory
     assert "tests/test_helpers.py" not in selected
@@ -150,14 +153,16 @@ def test_plan_stdout_matches_output_mode(
     test = "tests/test_example.py"
     _write(tmp_path, test, "def test_ok(): pass\n")
     matrix = {"include": [{"shard": "1/1", "shard_index": 1, "tier": "4vcpu", "files": [test]}]}
-    monkeypatch.setattr(pytest_plan, "pack_shards", lambda *_: (matrix, 61.24, 8))
+    monkeypatch.setattr(pytest_plan, "pack_shards", lambda *_: (matrix, 61.24, 4.08))
     output = tmp_path / "outputs"
+    summary = tmp_path / "summary.md"
     args = [str(PLAN), "--event", "workflow_dispatch", "--repo-root", str(tmp_path)]
-    monkeypatch.setattr(sys, "argv", [*args, "--output-github", str(output)])
+    monkeypatch.setattr(sys, "argv", [*args, "--output-github", str(output), "--summary-file", str(summary)])
     pytest_plan.main()
     assert capsys.readouterr().out == (
-        "Pytest plan: mode=full files=1/1 shards=1 (4vcpu) wall=61.2s cost=8vcpu-min reason=Full suite requested\n"
+        "Pytest plan: mode=full files=1/1 shards=1 (4vcpu) wall=61.2s cost=4.1vcpu-min reason=Full suite requested\n"
     )
+    assert "wall-clock on AWS Spot: **61.2 s**\n- Estimated cost: **4.1 vCPU-min**" in summary.read_text()
 
     monkeypatch.setattr(sys, "argv", args)
     pytest_plan.main()
@@ -808,6 +813,7 @@ def test_314_runs_for_selected_or_missing_guarded_tests(tmp_path: Path, case: st
         ("src/mindroom/desktop/browser_extension/manifest.json", "tests/test_desktop_extension_cdp_relay.py"),
         ("tests/fixtures/agno_parity/summary.json", "tests/test_compaction_summary_golden.py"),
         ("tests/fixtures/unclassified.json", None),
+        ("tests/live_frames/fixtures/unclassified.json", None),
         ("skills/unclassified/SKILL.md", None),
         ("cluster/k8s/cert-manager/cluster-issuer-prod.yaml", None),
         ("scripts/unclassified.py", None),
@@ -815,10 +821,45 @@ def test_314_runs_for_selected_or_missing_guarded_tests(tmp_path: Path, case: st
 )
 def test_audited_rules_or_fail_closed(path: str, consumer: str | None) -> None:
     """Tests reading an audited path are selected; unknown paths can't silently skip the suite."""
-    files = {name: _row() for name in (consumer, "tests/test_irrelevant.py") if name}
+    owners = {consumer} if consumer else set()
+    if targets := pytest_plan._PATH_RULES.get(path):
+        owners.update(set(targets.split()) & pytest_plan.discover_tests(ROOT))
+    files = {name: _row() for name in owners | {"tests/test_irrelevant.py"}}
     selected, reason = pytest_plan._select(ROOT, {path}, set(files), files)
-    assert selected == ({consumer} if consumer else set(files))
+    assert selected == (owners if consumer else set(files))
     assert ("No audited rule" in reason) == (consumer is None)
+
+
+@pytest.mark.parametrize(
+    ("path", "owners"),
+    [
+        ("tests/live_frames/fixtures/live-markdown-parity-v1.json", {"tests/live_frames/test_markdown_parity.py"}),
+        ("tests/fixtures/helper_usage_rows.json", {"tests/test_helper_usage_rows.py"}),
+        (
+            "local/instances/deploy/Dockerfile.mindroom",
+            {
+                "tests/test_mindroom_dockerfiles.py",
+                "tests/test_worker_browser_proxy.py",
+                "tests/test_local_instance_deploy.py",
+                "tests/test_kind_build_load_images.py",
+            },
+        ),
+    ],
+)
+def test_exact_audited_rules_require_all_owners(path: str, owners: set[str]) -> None:
+    """Exact rules add to observed edges but cannot silently drop any declared owner."""
+    reader, watcher, unrelated = (f"tests/test_{name}.py" for name in ("reader", "watcher", "unrelated"))
+    files = dict.fromkeys(owners, _row()) | {
+        reader: _row(opened=(path,)),
+        watcher: _row(dirs=(Path(path).parent.as_posix(),)),
+        unrelated: _row(),
+    }
+    assert pytest_plan._select(ROOT, {path}, set(files), files)[0] == owners | {reader, watcher}
+
+    del files[min(owners)]
+    selected, reason = pytest_plan._select(ROOT, {path}, set(files), files)
+    assert selected == files.keys()
+    assert min(owners) in reason
 
 
 def test_shards_minimize_cost_using_actual_loads() -> None:
@@ -826,11 +867,11 @@ def test_shards_minimize_cost_using_actual_loads() -> None:
     paths = [f"tests/test_{i:03}.py" for i in range(100)]
     small, wall, cost = pytest_plan.pack_shards({paths[0]}, set(paths), {})
     assert small["include"][0]["tier"] == "4vcpu"
-    assert wall == pytest.approx(55.85)
+    assert wall == pytest.approx(57.75)
     assert cost == 4
     medium, _, cost = pytest_plan.pack_shards(set(paths[:7]), set(paths), {})
     assert [entry["tier"] for entry in medium["include"]] == ["4vcpu", "4vcpu"]
-    assert cost == 16
+    assert cost == pytest.approx(16.95)
 
     weights = {path: _row(seconds=i % 9 + 1) for i, path in enumerate(paths)}
     full, wall, cost = pytest_plan.pack_shards(set(paths), set(paths), weights)
@@ -840,15 +881,25 @@ def test_shards_minimize_cost_using_actual_loads() -> None:
     assert {shard["tier"] for shard in shards} == {"16vcpu"}
     loads = [sum(weights[path]["duration_s"] for path in shard["files"]) for shard in shards]
     assert max(loads) - min(loads) <= 1
-    assert wall <= 178
-    assert cost == 6 * 16 * 3
+    assert wall <= 220.0
+    assert cost == pytest.approx(344.0)
 
-    # When no plan meets the wall clock, keep six shards but sum their individual billing buckets.
-    skewed = {path: _row(seconds=weight) for path, weight in zip(paths[:6], (85, 3, 3, 3, 3, 3), strict=True)}
+    # When no plan meets the wall clock, bill the slow shard by the second and apply the minimum to the short ones.
+    skewed = {path: _row(seconds=weight) for path, weight in zip(paths[:6], (90, 2, 2, 2, 2, 2), strict=True)}
     fallback, wall, cost = pytest_plan.pack_shards(set(skewed), set(skewed), skewed)
     assert len(fallback["include"]) == 6
-    assert wall == pytest.approx(743.9)
-    assert cost == (13 + 5 * 2) * 16
+    assert wall == pytest.approx(1029.0)
+    assert cost == pytest.approx(354.4)
+
+
+@pytest.mark.parametrize(("percent", "count", "tier"), [(40, 6, "4vcpu"), (60, 6, "8vcpu"), (80, 5, "16vcpu")])
+def test_shards_scale_down_for_partial_selections(percent: int, count: int, tier: str) -> None:
+    """Partial selections spend less than a full six-shard 16-vCPU plan without missing the target."""
+    paths = [f"tests/test_{index}.py" for index in range(1500)]
+    matrix, wall, cost = pytest_plan.pack_shards(set(paths[: len(paths) * percent // 100]), set(paths), {})
+    assert [shard["tier"] for shard in matrix["include"]] == [tier] * count
+    assert wall <= 220.0
+    assert cost < 344.0
 
 
 @pytest.mark.parametrize("seconds", [1e308, 5e-324], ids=["overflowing-sum", "subnormal"])
@@ -1005,6 +1056,78 @@ def test_fixture_plugin_directory_is_a_global_invalidator(tmp_path: Path, path: 
     assert set(_selected(outputs)) == tests
 
 
+@pytest.mark.skipif(sys.version_info[:2] != (3, 13), reason="TIA digests use Python 3.13 ASTs")
+@pytest.mark.parametrize("path", sorted(pytest_plan._SCOPED_SUBDIR_CONFTESTS))
+def test_checked_in_scoped_subdir_conftest(path: str) -> None:
+    """The audited digests match real conftests without requiring Git history."""
+    tree = ast.parse((ROOT / path).read_bytes(), filename=path)
+    assert not any(pytest_plan._may_define_pytest_global(node) for node in ast.walk(tree))
+    assert pytest_plan._conftest_init_digest(tree) == pytest_plan._SCOPED_SUBDIR_CONFTESTS[path]
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["edit", "hook", "plugins", "mutate-env", "existing-env-mutation", "unknown", "delete", "rename", "remove-hook"],
+)
+def test_scoped_subdir_conftest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
+    """Only known fixture-local initialization may scope; fixture body edits still select every consumer."""
+    repo = _init_repo(tmp_path)
+    path = "tests/api/conftest.py"
+    subtree = {"tests/api/test_example.py", "tests/api/nested/test_example.py"}
+    importer = "tests/test_credentials_api.py"
+    runtime, spawner, skipped, unrelated = (f"tests/test_{name}.py" for name in ("dynamic", "spawn", "skip", "other"))
+    runnable = "def test_ok(): pass\n"
+    fixture = "import os\nimport pytest\n@pytest.fixture\ndef setting(): return 1\n"
+    audit = pytest_plan._conftest_init_digest(ast.parse(fixture))
+    monkeypatch.setitem(pytest_plan._SCOPED_SUBDIR_CONFTESTS, path, audit)
+    hook = "\ndef pytest_configure(config): pass\n"
+    env_mutation = 'os.environ["TIA_TEST_SETTING"] = "1"\n'
+    base_extra = {"remove-hook": hook, "existing-env-mutation": env_mutation}.get(change, "")
+    files = dict.fromkeys(subtree | {unrelated, importer}, _row()) | {
+        runtime: _row(path),
+        spawner: _row(spawns_subprocess=True),
+        skipped: _row() | {"skipped": True},
+    }
+    base = _commit(
+        repo,
+        dict.fromkeys(files, runnable)
+        | {
+            importer: "from tests.api.conftest import setting\n" + runnable,
+            path: fixture + base_extra,
+        },
+    )
+    data = {"sha": base, "files": files, "static_analysis": pytest_plan.build_static_analysis(repo)}
+    _git(repo, "switch", "-qc", "branch")
+    unknown = "tests/api/nested/conftest.py"
+    match change:
+        case "delete":
+            _git(repo, "rm", path)
+        case "rename":
+            _git(repo, "mv", path, unknown)
+        case "unknown":
+            _write(repo, unknown, fixture)
+        case _:
+            extra = {
+                "hook": hook,
+                "plugins": 'pytest_plugins = ("pkg.plugin",)\n',
+                "mutate-env": env_mutation,
+                "existing-env-mutation": env_mutation,
+            }.get(change, "")
+            _write(repo, path, fixture.replace("return 1", "return 2") + extra)
+    _commit(repo, {})
+    _merge_into_main(repo, "branch")
+
+    args = argparse.Namespace(event="pull_request", before="", head="HEAD", force_full=False)
+    mode, reason, selected = pytest_plan._selection(repo, args, set(files), data)
+    if change == "edit":
+        assert mode == "tia"
+        assert selected == set(files) - {unrelated}
+    else:
+        assert mode == "full"
+        assert reason.startswith("Global invalidator ")
+        assert selected == files.keys()
+
+
 @pytest.mark.parametrize(
     ("source", "eager"),
     [
@@ -1133,6 +1256,26 @@ def test_root_conftest_worker_hook_dependencies_select_non_fixture_users(tmp_pat
     )
     files = {"tests/test_uses_postgres.py": _row(target), "tests/test_other.py": _row()}
     assert pytest_plan._select(tmp_path, {target}, set(files), files)[0] == set(files)
+
+
+def test_file_lock_change_does_not_select_unrelated_tests_through_root_conftest(tmp_path: Path) -> None:
+    """A cold image pull still depends on file locks, but xdist controller setup does not."""
+    postgres, docker = "tests/test_event_journal_store.py", "tests/test_pytest_docker_images.py"
+    harness = "tests/support/postgres.py"
+    _write_sources(tmp_path, {path: (ROOT / path).read_text() for path in ("tests/conftest.py", harness, docker)})
+    files = {
+        postgres: _row(harness),
+        docker: _row(),
+        "tests/test_unrelated.py": _row(),
+    }
+    assert pytest_plan._select(tmp_path, {"src/mindroom/file_locks.py"}, set(files), files)[0] == {postgres, docker}
+
+    # The controller hook imports the harness outside module initialization, so selection alone misses this.
+    module = "mindroom.file_locks"
+    assert not any(
+        eager and (name == module or name.startswith(f"{module}."))
+        for name, _, _, eager in pytest_plan._live_facts(tmp_path, harness)["imports"]
+    ), "The Postgres harness must defer importing file locks"
 
 
 def test_ignore_harness_spawns_is_reentrant_and_context_local(tmp_path: Path) -> None:

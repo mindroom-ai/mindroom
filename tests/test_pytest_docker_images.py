@@ -12,7 +12,8 @@ from unittest.mock import call
 
 import pytest
 
-from mindroom.file_locks import advisory_file_lock, file_lock_is_held
+from mindroom import file_locks
+from mindroom.file_locks import advisory_file_lock
 from tests.support import postgres
 
 if TYPE_CHECKING:
@@ -58,7 +59,7 @@ def test_cached_image_needs_no_lock_or_pull(docker: tuple[Mock, Mock], mocker: M
     """A warm fallback also bypasses the lock and registry."""
     inspect, pull = docker
     inspect.side_effect = lambda image: _OK if image == cached else _MISS
-    lock = mocker.patch.object(postgres, "advisory_file_lock")
+    lock = mocker.patch.object(file_locks, "advisory_file_lock")
 
     assert postgres.ensure_docker_library_image("docker", _IMAGE) == cached
     lock.assert_not_called()
@@ -73,7 +74,7 @@ def test_contending_workers_recheck_cache_and_share_one_pull(docker: tuple[Mock,
     @contextmanager
     def observe_lock(path: Path, *, exclusive: bool) -> Iterator[None]:
         if pulling.is_set():
-            assert file_lock_is_held(path)
+            assert file_locks.file_lock_is_held(path)
             contending.set()
         with advisory_file_lock(path, exclusive=exclusive):
             yield
@@ -84,7 +85,7 @@ def test_contending_workers_recheck_cache_and_share_one_pull(docker: tuple[Mock,
         inspect.return_value = _OK
         return _OK
 
-    mocker.patch.object(postgres, "advisory_file_lock", side_effect=observe_lock)
+    mocker.patch.object(file_locks, "advisory_file_lock", side_effect=observe_lock)
     pull.side_effect = pull_image
     with ThreadPoolExecutor(2) as pool:
         first = pool.submit(postgres.ensure_docker_library_image, "docker", _IMAGE)
