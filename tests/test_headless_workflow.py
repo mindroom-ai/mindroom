@@ -117,6 +117,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.hooks.context import ToolResultTransformContext
+    from mindroom.tool_jobs.runtime import JobSpec
     from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.runtime_context import DetachedRequesterContext
     from mindroom.workflow_runs.engine import ResumeAccess
@@ -434,11 +435,11 @@ async def test_headless_workflow_tool_receives_the_active_send_correlation(
     """Workflow execution gets the current send's correlation through its detached owner context."""
     correlations: list[tuple[str | None, object]] = []
 
-    async def execute(context: DetachedToolRuntime, *_args: object, **_kwargs: object) -> str:
+    def prepare(context: DetachedToolRuntime, *args: Any, **kwargs: Any) -> JobSpec:  # noqa: ANN401 - Test spy.
         correlations.append((context.correlation_id, current_llm_request_log_context().get("correlation_id")))
-        return "Workflow started"
+        return _headless_workflow.prepare_workflow_job(context, *args, **kwargs)
 
-    monkeypatch.setattr(headless, "execute_tool_workflow", execute)
+    monkeypatch.setattr(headless, "prepare_workflow_job", prepare)
     scripted = ScriptedModel(
         [calls(tool_call("workflow_write", "start", action="start", source="pass")), answer("Done")],
     )
@@ -467,7 +468,15 @@ async def test_headless_workflow_tool_uses_postgres_only_with_explicit_storage(
     config = _config("workflow") | {"workflow_runs": {"backend": "postgres", "postgres_schema": target.schema}}
     model = ScriptedModel(
         [
-            calls(tool_call("workflow_write", "start", action="start", source="def main(args): return 42")),
+            calls(
+                tool_call(
+                    "workflow_write",
+                    "start",
+                    action="start",
+                    source="def main(args): return 42",
+                    background_after=30,
+                ),
+            ),
             answer("Done"),
         ],
     )
@@ -1254,7 +1263,9 @@ async def test_inline_workflow_protects_live_owners_and_reclaims_dead_slots(
     arguments = {"source": "def main(args): return 42"}
     if action == "resume":
         arguments["run_id"] = owned.run_id
-    model = ScriptedModel([calls(tool_call("workflow_write", action, action=action, **arguments)), answer("Done")])
+    model = ScriptedModel(
+        [calls(tool_call("workflow_write", action, action=action, background_after=30, **arguments)), answer("Done")],
+    )
     install_model_providers(monkeypatch, {"default": model})
     with advisory_file_lock(lock) if live else nullcontext():
         if action == "start":
@@ -1326,7 +1337,7 @@ async def _restarted_workflow_action(
 ) -> str:
     arguments = {} if action == "list" else {"run_id": run.run_id}
     if action == "resume":
-        arguments["source"] = "def main(args): return 'resumed'"
+        arguments.update(source="def main(args): return 'resumed'", background_after=30)
     function = "workflow_read" if action in {"get", "list"} else "workflow_write"
     model = ScriptedModel([calls(tool_call(function, "recover", action=action, **arguments)), answer("Done")])
     config = _config_with_one_workflow()
@@ -1565,6 +1576,7 @@ async def test_narrowed_subagent_workflow_node_inherits_persona_without_workflow
                     tools=["workflow", *kept],
                 ),
             ),
+            calls(tool_call("workflow_write", "rejected", action="start", source=source, background_after=0)),
             calls(tool_call("workflow_write", "start", action="start", source=source)),
             answer("node report"),
             answer("copy done"),
@@ -1575,7 +1587,15 @@ async def test_narrowed_subagent_workflow_node_inherits_persona_without_workflow
     config = _config("workflow", "file", "calculator", delegate_to=["coder"])
     async with HeadlessSession(config, agent="coder", storage=tmp_path) as session:
         assert (await session.send("Audit this")).text == "Done"
-    lead, child, node, child_after, _ = model.requests
+    lead, child, refused, node, child_after, _ = model.requests
+    assert "background_after" in _last_tool_result(refused)
+    for request in (child, node):
+        assert not any(
+            tool.name == "job" or "background_after" in tool.parameters.get("properties", {}) for tool in request.tools
+        )
+    assert "background_after" not in next(
+        tool.parameters["properties"] for tool in lead.tools if tool.name == "run_subagent"
+    )
     assert "workflow_write" in {tool.name for tool in child.tools}
     assert any(message.role == "system" and system in str(message.content) for message in node.messages)
     names = {tool.name for tool in node.tools}
@@ -1605,7 +1625,16 @@ async def test_cancelling_a_send_drains_its_workflow_and_keeps_the_session_usabl
     )
     model = ScriptedModel(
         [
-            calls(tool_call("workflow_write", "start", action="start", source=source, args={"ready": str(marker)})),
+            calls(
+                tool_call(
+                    "workflow_write",
+                    "start",
+                    action="start",
+                    source=source,
+                    args={"ready": str(marker)},
+                    background_after=30,
+                ),
+            ),
             [Await(block_node)],
             answer("Still here"),
         ],
@@ -1937,7 +1966,14 @@ async def test_inline_workflow_tighter_live_cap_survives_rpc_and_resume(
     lead = ScriptedModel(
         [
             calls(
-                tool_call("workflow_write", "start", action="start", source=_BUDGET_SCHEMA_SOURCE, max_cost_usd=0.10),
+                tool_call(
+                    "workflow_write",
+                    "start",
+                    action="start",
+                    source=_BUDGET_SCHEMA_SOURCE,
+                    max_cost_usd=0.10,
+                    background_after=30,
+                ),
             ),
             answer("Final synthesis"),
         ],
@@ -1978,6 +2014,7 @@ async def test_inline_workflow_tighter_live_cap_survives_rpc_and_resume(
                         run_id=run_id,
                         max_cost_usd=0.15,
                         rerun=["n1"],
+                        background_after=30,
                     ),
                 ),
                 answer("Resumed synthesis"),
@@ -2044,7 +2081,19 @@ def main(args):
     return agent("Second", model="worker")
 """
     lead = ScriptedModel(
-        [calls(tool_call("workflow_write", "wf", action="start", source=source, max_cost_usd=0.10)), answer("Done")],
+        [
+            calls(
+                tool_call(
+                    "workflow_write",
+                    "wf",
+                    action="start",
+                    source=source,
+                    max_cost_usd=0.10,
+                    background_after=30,
+                ),
+            ),
+            answer("Done"),
+        ],
     )
     worker = ScriptedModel(
         [answer("Finding", usage(100_000, 0))],
@@ -2106,6 +2155,7 @@ def main(args):
                     source=source,
                     args={"done": str(done)},
                     max_concurrent=2,
+                    background_after=30,
                 ),
             ),
             answer("Done"),
@@ -2155,7 +2205,12 @@ def main(args):
 """
     config = _config("workflow", "shell", delegate_to=["coder"])
     config["models"]["worker"] = priced_model("worker")
-    lead = ScriptedModel([calls(tool_call("workflow_write", "start", action="start", source=source)), answer("Done")])
+    lead = ScriptedModel(
+        [
+            calls(tool_call("workflow_write", "start", action="start", source=source, background_after=30)),
+            answer("Done"),
+        ],
+    )
     worker = ScriptedModel(
         [calls(tool_call("run_shell_command", "work", args="echo 2"), metrics=usage(92_000, 0)), answer("Two")],
         identity=ModelIdentity(id="worker", provider="OpenAI"),
@@ -2175,6 +2230,7 @@ def main(args):
                         action="resume",
                         run_id=report["run_id"],
                         source="def main(args): return 'clean'",
+                        background_after=30,
                     ),
                 ),
                 answer("Resumed"),

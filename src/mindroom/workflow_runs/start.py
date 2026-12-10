@@ -20,7 +20,7 @@ from mindroom.delegation.workers import resource_profiles_available
 from mindroom.script_runs.manager import workflow_placement
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled, toolkit_is_background_excluded
 from mindroom.tool_system.agent_tools import room_turn_offers
-from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from mindroom.tool_system.settings import resolve_tool_settings
 from mindroom.tool_system.tool_hooks import dispatch_external_tool_hooks
 from mindroom.tool_system.worker_routing import durable_conversation_scope, serialize_tool_execution_identity
@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
+    from mindroom.tool_system.runtime_context import ToolExecutionContext
     from mindroom.workflow_runs.engine import WorkflowEngine
 
 __all__ = [
@@ -86,7 +86,7 @@ async def authorize_direct_start(
 
 
 async def start_workflow_hooks(
-    context: ToolRuntimeContext,
+    context: ToolExecutionContext,
     arguments: dict[str, Any],
     *,
     hidden: bool = False,
@@ -94,7 +94,11 @@ async def start_workflow_hooks(
     """Return the after hook, or close the hook pair before rejecting the call."""
 
     async def hooks(**kwargs: Any) -> str | None:  # noqa: ANN401 - forward the phase's hook arguments
-        with tool_runtime_context(replace(context, tool_calls_shown=False)) if hidden else nullcontext():
+        with (
+            tool_runtime_context(replace(context, tool_calls_shown=False))
+            if hidden and isinstance(context, ToolRuntimeContext)
+            else nullcontext()
+        ):
             return await dispatch_external_tool_hooks(
                 execution_identity=context.execution_identity,
                 config=context.current_config if hidden else context.config,

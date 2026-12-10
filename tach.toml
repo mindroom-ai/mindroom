@@ -698,6 +698,7 @@ visibility = [
     "mindroom.tool_jobs.client_cancel",
     "mindroom.tool_jobs.publication",
     "mindroom.workflow_runs.agent_nodes",
+    "mindroom.tool_jobs.detached",
 ]
 
 [[modules]]
@@ -4630,6 +4631,7 @@ depends_on = [
     "mindroom.tool_jobs.instances",
     "mindroom.budgets.run_budget",
     "mindroom.tool_system.tool_schema",
+    "mindroom.tool_jobs.detached",
 ]
 
 [[modules]]
@@ -9845,6 +9847,8 @@ visibility = [
     "mindroom.tools.approved_egress",
     "mindroom.tools.mem0",
     "mindroom.knowledge.index_reader",
+    "mindroom.tool_jobs.detached",
+    "mindroom.tool_jobs.settings",
 ]
 
 [[modules]]
@@ -14407,6 +14411,7 @@ visibility = [
     "mindroom._headless_workflow",
     "mindroom.headless",
     "mindroom.workflow_runs.start",
+    "mindroom.tool_jobs.detached",
 ]
 
 [[modules]]
@@ -15290,6 +15295,7 @@ visibility = [
     "mindroom.orchestration.workflow_runtime",
     "mindroom.workflow_runs.agent_nodes",
     "mindroom._headless_workflow",
+    "mindroom.tool_jobs.detached",
 ]
 
 [[modules]]
@@ -15346,6 +15352,7 @@ visibility = [
     "mindroom.shell.policy",
     "mindroom.tools.shell",
     "mindroom.custom_tools.egress_credentials",
+    "mindroom.tool_jobs.detached",
 ]
 
 [[modules]]
@@ -15491,6 +15498,25 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.tool_jobs.detached"
+depends_on = [
+    "mindroom.background_tasks",
+    "mindroom.delegation.lifecycle",
+    "mindroom.event_journal",
+    "mindroom.tool_jobs.control",
+    "mindroom.tool_jobs.runtime",
+    "mindroom.tool_system.agent_tool_calls",
+    "mindroom.tool_system.context_scope",
+]
+visibility = [
+    "mindroom.custom_tools.job",
+    "mindroom.custom_tools.workflow",
+    "mindroom.headless",
+    "mindroom.tool_jobs.conversation",
+    "mindroom.tool_jobs.execution",
+]
+
+[[modules]]
 path = "mindroom.tool_jobs.execution"
 depends_on = [
     "mindroom.delegation.state",
@@ -15529,6 +15555,7 @@ depends_on = [
     "mindroom.tool_jobs.instances",
     "mindroom.tool_system.context_scope",
     "mindroom.tool_system.runtime_context",
+    "mindroom.tool_jobs.detached",
 ]
 visibility = [
     # Agent assembly admits the calls of agents and team leaders as jobs, and the loop hooks offer their wait budget.
@@ -15635,6 +15662,7 @@ visibility = [
     "mindroom.delegation.background",
     "mindroom.tool_jobs.execution",
     "mindroom.tool_jobs.consumption",
+    "mindroom._headless_workflow",
 ]
 
 [[modules]]
@@ -15839,6 +15867,7 @@ depends_on = [
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.tool_function",
     "mindroom.tool_jobs.instances",
+    "mindroom.tool_jobs.detached",
 ]
 
 visibility = [
@@ -15987,6 +16016,7 @@ depends_on = [
     "mindroom.turn_restrictions",
     "mindroom.tool_system.context_scope",
     "mindroom.tool_jobs.instances",
+    "mindroom.tool_jobs.detached",
 ]
 
 visibility = [
@@ -16888,7 +16918,7 @@ visibility = ["mindroom.cli.config"]
 
 [[modules]]
 path = "mindroom.tool_jobs.settings"
-depends_on = ["mindroom.tool_jobs.instances"]
+depends_on = ["mindroom.tool_jobs.instances", "mindroom.tool_system.context_scope"]
 visibility = [
     "mindroom.agents",
     "mindroom.ai",
@@ -20788,6 +20818,8 @@ depends_on = [
     "mindroom.workflow_runs.start",
     "mindroom.workflow_runs.store",
     "mindroom.workflow_runs.structured",
+    "mindroom.tool_jobs.detached",
+    "mindroom.hooks.enrichment",
 ]
 
 [[modules]]
@@ -21478,6 +21510,8 @@ depends_on = [
     "mindroom.workflow_runs.peer_delivery",
     "mindroom.workflow_runs.start",
     "mindroom.workflow_runs.store",
+    "mindroom.tool_jobs.results",
+    "mindroom.logging_config",
 ]
 visibility = ["mindroom._headless_config", "mindroom.headless"]
 

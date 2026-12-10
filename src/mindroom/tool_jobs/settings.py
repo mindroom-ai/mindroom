@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from mindroom.tool_jobs.instances import tool_job_instance
+from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 
 if TYPE_CHECKING:
     from mindroom.config.main import Config
@@ -25,6 +26,9 @@ def toolkit_is_background_excluded(name: str, config: Config, runtime_paths: Run
 
 
 def _effective_settings(config: Config, runtime_paths: RuntimePaths) -> BackgroundToolJobsConfig:
+    detached = get_detached_requester_context()
+    if detached is not None and detached.runtime_paths == runtime_paths and get_tool_runtime_context() is None:
+        return detached.config.background_tool_jobs
     instance = tool_job_instance(runtime_paths)
     return instance.settings if instance is not None else config.background_tool_jobs
 

@@ -1421,11 +1421,29 @@ class WorkflowEngine:
         except SupersededAttemptError:
             raise WorkflowRunStoreError(_TAKEN.format(run_id=run_id)) from None
 
+    def settlement_observer(
+        self,
+        publish: Callable[[int], Awaitable[None]],
+    ) -> Callable[[WorkflowRun], Awaitable[None]]:
+        """Count newly observed node settlements, including later generations of the same node."""
+        seen: set[tuple[str, int, WorkflowNodeState]] = set()
+
+        async def observe(run: WorkflowRun) -> None:
+            nodes = await run_blocking_until_complete(partial(self.store.nodes, run.run_id, light=True))
+            settled = {(node.key, node.generation, node.state) for node in nodes if node.state not in LIVE_NODE_STATES}
+            if settled - seen:
+                seen.update(settled)
+                await publish(len(seen))
+
+        return observe
+
     async def wait(
         self,
         run_id: str,
         launch: Callable[[], Awaitable[WorkflowRun]] | None = None,
         owner: str | None = None,
+        *,
+        observe: Callable[[WorkflowRun], Awaitable[None]] | None = None,
     ) -> WorkflowRun:
         """Return the run once it has ended.
 
@@ -1441,6 +1459,8 @@ class WorkflowEngine:
                     run = await run_blocking_until_complete(self.store.get_run, run_id)
                     if owner not in (None, run.owner):
                         raise WorkflowRunStoreError(_TAKEN.format(run_id=run_id))
+                    if observe is not None:
+                        await observe(run)
                     if run.state in TERMINAL_RUN_STATES or (launch and run.state is WorkflowRunState.STARTING):
                         break
                     # The saved run decides: a wake only shortens the wait, since a writer cancelled at its commit

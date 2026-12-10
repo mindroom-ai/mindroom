@@ -30,13 +30,13 @@ from mindroom.delegation.state import child_execution_identity
 from mindroom.matrix.event_types import WORKFLOW_ANSWER_EVENT_TYPE
 from mindroom.matrix.state import resolve_room_aliases
 from mindroom.tool_jobs.control import job_stopped_by_shutdown
+from mindroom.tool_jobs.detached import ManagedWorkflowToolkit, current_detached_job_turn
 from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload
 from mindroom.tool_jobs.runtime import (
     JOB_TURN_RESTRICTIONS_KEY,
     BackgroundOutcome,
     JobSpec,
-    ManagedJobToolkit,
     call_job_id,
     workflow_job_standing,
 )
@@ -125,6 +125,7 @@ Run durable Python. `start` with one of `source`, `path`, or saved `name` (optio
         return spawn("editor", system_prompt="Edit the report").ask(str([notes, checks]))
 
 agent(task, *, agent_name=None, title=None, name=None, model=None, system_prompt=None, schema=None, minimal=False, output_path=None, ...): fresh copy by default; title only labels, name addresses peers. shell(cmd) -> .ok, .exit_code, .output. tool("kit.fn", **kwargs) calls tools. status(text) updates live run progress. Return text or JSON; MindRoom calls main(args). Resume replays Python and reuses saved calls: write via shell/tool/agent; check indeterminate effects before rerun.
+Managed root starts/resumes default to a 0s immediate job handle. Use background_after=N to return the result if ready within N seconds, otherwise a handle. Nested calls stay inline; omit background_after. Headless jobs are cancelled and drained when the send ends: wait or collect before answering.
 Call workflow_read(action="help") for advanced features (peers, shared state, schemas), saved workflows, and available agents and models.
 """
 _WORKFLOW_SDK_GUIDE = """\
@@ -140,7 +141,7 @@ Advanced workflow reference
 - Unsandboxed children have send_peer_message(to, text), read_peer_messages(wait_seconds=0), list_peers(), get_shared_state(key=None), set_shared_state(key, value, expected_version=None), and ask_user(question, options=None). Name peers in prompts; use "*" for unfinished agents or "script" for the parent. Mail to unstarted peers queues. Reads return unread {messages: [{from, text, sent_at}], note?}; waits free a lane until mail or timeout. Use bounded loops of short waits (10-30s).
 - In scripts, use send(to, text), inbox(wait_seconds=0), state.get(key, default=None) for the value, or state.get_versioned(key) for {found, value, version}, as in get_shared_state(key) (which also returns key; omit key for the full dict). Pass JSON values directly to state.set(key, value, expected_version=...). Omit expected_version for last-write-wins (state.set returns None), use 0 to create only if absent, or use the read version to update only on a match. On conflict the write returns {key, saved: false, conflict: true, version}; read again with state.get_versioned(key) or get_shared_state(key) before retrying. ask_user(question, options=None) waits without blocking other lanes. Headless runs cannot request input or tool approval.
 - phase(title) labels calls (also a context manager); log(text) appends a progress line. status(text) replaces live run progress; status(None) or status("") clears it. now() and random() are remembered across resumes (UTC datetime and float in [0, 1)). tool and shell accept cached=False to repeat external checks on resume.
-- Resume reuses results until a changed call (unchanged fan-out branches are retained). Only proven-unstarted effects auto-retry; indeterminate calls may have written. Inspect workflow_read(action="node") and verify effects before authorizing rerun=["n4"]. workflow_read(action="get") shows status, usage and logs. At max_cost_usd, active calls finish and a script whose calls all settled successfully may still return its report; any further work or blocking wait is refused and interrupts the run once idle. Resume with a higher cap to do more work. Top-level room starts normally return jobs; nested/headless calls wait for the report. Room approvals pause the waiting lane.
+- Resume reuses results until a changed call (unchanged fan-out branches are retained). Only proven-unstarted effects auto-retry; indeterminate calls may have written. Inspect workflow_read(action="node") and verify effects before authorizing rerun=["n4"]. workflow_read(action="get") shows status, usage and logs. At max_cost_usd, active calls finish and a script whose calls all settled successfully may still return its report; any further work or blocking wait is refused and interrupts the run once idle. Resume with a higher cap to do more work. Managed root starts and resumes return jobs; nested calls wait for the report. Room approvals pause the waiting lane.
 - Pass mindroom_output_path="..." to workflow_read(action="node") to save the full node detail as JSON.
 - Save by run_id and name (1-64 chars, [a-z0-9][a-z0-9_-]{0,63}); document with module docstring and ARGS mapping. Start a saved name, or use run(name, args=None) within a script. Use short 3-6 word titles. For model=, use a listed name or name@level, not the ID in parentheses.
 """
@@ -221,7 +222,7 @@ def _validate_workflow_params(
     return action
 
 
-class WorkflowTools(Toolkit, ManagedJobToolkit):
+class WorkflowTools(Toolkit, ManagedWorkflowToolkit):
     """Start, inspect, cancel, resume, list, and save workflow runs for one agent and requester."""
 
     def __init__(
@@ -353,6 +354,13 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         if budget is not None and budget.children_exhausted:
             raise WorkflowRunStoreError(budget.child_refusal())
         if (context := _headless_context()) is not None:
+            if (
+                (turn := context.authority.job_host) is not None
+                and context.execution_identity == turn.lead
+                and (turn.frozen or not workflow_jobs_enabled(context.config, context.runtime_paths))
+            ):
+                msg = "This turn cannot start or resume managed workflows."
+                raise WorkflowRunStoreError(msg)
             host = context.authority.workflow_host
             assert host is not None
             resume = partial(self._reopen_headless, arguments) if action == "resume" else None
@@ -537,8 +545,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             async with _detached_store(detached) as store:
                 run = await _current_owned_run(store, detached, run_id)
                 if run.state not in TERMINAL_RUN_STATES:
-                    msg = "Cancel the awaiting tool call or headless send to stop a live workflow."
-                    raise WorkflowRunStoreError(msg)
+                    run = await _cancel_detached_workflow(detached, store, run)
                 return json.dumps({"run_id": run.run_id, "status": run.state.value})
         engine, context = _runtime()
         run = await asyncio.to_thread(_owned, engine.store, context, run_id)
@@ -637,7 +644,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             raise WorkflowRunStoreError(str(exc)) from exc
         return json.dumps({"name": name, "path": f"workflows/{name}.py"})
 
-    async def managed_job(
+    async def managed_job(  # noqa: PLR0911 - The two hosts prepare distinct kinds of admission.
         self,
         function_name: str,
         arguments: dict[str, Any],
@@ -662,6 +669,14 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
                 action,
                 {k: v for k, v in arguments.items() if k != "action"},
             )
+            if (detached := _headless_context()) is not None:
+                turn = current_detached_job_turn(detached.runtime_paths, detached.execution_identity, depth=0)
+                if turn is None or turn.session.runtime is not runtime:
+                    return "This call does not own detached workflow admission."
+                host = detached.authority.workflow_host
+                assert host is not None
+                resume = partial(self._reopen_headless, arguments) if action == "resume" else None
+                return host.prepare_job(detached, arguments, self.limits, resume, job_id, runtime)
             engine, context = _runtime()
             after = await start_workflow_hooks(context, arguments)
             if action == "resume":
@@ -675,7 +690,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
                 return deleted
         except ValueError as exc:
             return str(exc)
-        return _run_job(engine, run, job_id, context, self.limits, after=after, refused=refused)
+        return _run_job(engine, run, job_id, context, self.limits, after=after, refused=refused, runtime=runtime)
 
     async def _continue_child(
         self,
@@ -834,7 +849,7 @@ async def _resume_job(
     known = runtime.retained_job(job_id)
     accepted = known.adapter.get("resume") if known is not None else None
     run, request = await _resumption(engine, context, arguments, limits, accepted, owner=job_id)
-    return _run_job(engine, run, job_id, context, limits, after=after, resume=request)
+    return _run_job(engine, run, job_id, context, limits, after=after, resume=request, runtime=runtime)
 
 
 async def _resumption(
@@ -962,6 +977,7 @@ def _run_job(
     after: Callable[..., Awaitable[object]] | None = None,
     refused: Callable[[], Awaitable[object]] | None = None,
     resume: dict[str, Any] | None = None,
+    runtime: ToolJobRuntime | None = None,
 ) -> JobSpec:
     """Return the job of *run*: it starts each attempt the run waits for, and ends as the run ends.
 
@@ -979,7 +995,10 @@ def _run_job(
         try:
             if resume is not None:
                 await engine.reopen(run_id, context, limits=limits, owner=job_id, job_id=job_id, **resume)
-            outcome = await _workflow_job_outcome(engine, await engine.wait(run_id, launch, job_id))
+            observe = (
+                engine.settlement_observer(partial(runtime.publish_progress_revision, job_id)) if runtime else None
+            )
+            outcome = await _workflow_job_outcome(engine, await engine.wait(run_id, launch, job_id, observe=observe))
         except WorkflowRunStoreError as exc:
             # Another call took the run: this job owns nothing of it, waits for none of its reports, and says so.
             return BackgroundOutcome("failed", str(exc), encode_result_payload(ToolResultPayload(value=str(exc))))
@@ -988,7 +1007,15 @@ def _run_job(
         return outcome
 
     def handle(job: BackgroundJob) -> str:
-        return json.dumps({"job_id": job.job_id, "run_id": run_id, "status": job.status, "title": run.title})
+        return json.dumps(
+            {
+                "job_id": job.job_id,
+                "run_id": run_id,
+                "status": job.status,
+                "title": run.title,
+                "progress_revision": job.progress_revision,
+            },
+        )
 
     adapter = {"workflow_job": job_id, "workflow": run_id} | ({"resume": resume} if resume is not None else {})
     if (policy := context.turn_restrictions.to_dict()) is not None:
@@ -1046,7 +1073,15 @@ async def continued_workflow_job(job: BackgroundJob) -> JobSpec | BackgroundOutc
         return await _workflow_job_outcome(engine, run)
     await engine.ensure_run_budget(run)
     limits = workflow_limits(context, run.agent_name)
-    return _run_job(engine, run, job.job_id, context, limits, resume=job.adapter.get("resume"))
+    return _run_job(
+        engine,
+        run,
+        job.job_id,
+        context,
+        limits,
+        resume=job.adapter.get("resume"),
+        runtime=get_background_runtime(context.runtime_paths),
+    )
 
 
 async def _workflow_job_outcome(engine: WorkflowEngine, run: WorkflowRun) -> BackgroundOutcome:
@@ -1193,6 +1228,32 @@ async def _current_owned_run(store: WorkflowRunStore, context: ToolExecutionCont
         assert host is not None
         (run,) = await host.recover(context, store, [run])
     return run
+
+
+async def _cancel_detached_workflow(
+    context: DetachedToolRuntime,
+    store: WorkflowRunStore,
+    run: WorkflowRun,
+) -> WorkflowRun:
+    turn = current_detached_job_turn(context.runtime_paths, context.execution_identity, depth=0)
+    if turn is not None:
+        session = turn.session
+        for job in session.runtime.retained_jobs():
+            if job.owner == turn.lead and (job.adapter.get("workflow"), job.adapter.get("workflow_owner")) == (
+                run.run_id,
+                run.owner,
+            ):
+                reserved = session.reserve_notices((job,))
+                delivered = False
+                try:
+                    await session.runtime.cancel(job.job_id, owner=turn.lead, depth=0, drain=True)
+                    ended = await run_blocking_until_complete(_owned, store, context, run.run_id)
+                    delivered = True
+                    return ended
+                finally:
+                    session.finish_notices(reserved, delivered=delivered)
+    msg = "Cancel the awaiting tool call or headless send that owns this live workflow."
+    raise WorkflowRunStoreError(msg)
 
 
 def _outer_call() -> tuple[str, str, int] | None:

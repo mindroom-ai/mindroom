@@ -11,6 +11,7 @@ from mindroom.reply_lifecycle import SOURCES_PENDING_OUTCOMES, ReplyState
 from mindroom.reply_scope import current_span
 from mindroom.tool_jobs.control import job_owns_execution
 from mindroom.tool_jobs.conversation_key import ConversationKey
+from mindroom.tool_jobs.detached import current_detached_job_turn
 from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_jobs.legacy_source_turn import legacy_source_turn
 from mindroom.tool_jobs.runtime import (
@@ -20,8 +21,8 @@ from mindroom.tool_jobs.runtime import (
     job_visible_to_current_follow_up,
     validate_source_turn,
 )
-from mindroom.tool_system.context_scope import get_tool_runtime_context
-from mindroom.tool_system.runtime_context import with_derived_turn_restrictions
+from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
+from mindroom.tool_system.runtime_context import current_execution_identity, with_derived_turn_restrictions
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_restrictions import UNATTENDED_TURN_RESTRICTIONS, TurnRestrictions
 
@@ -133,6 +134,10 @@ async def unheld_jobs(
 
 async def current_ended_jobs() -> tuple[BackgroundJob, ...]:
     """Return ended jobs this turn can announce or batch-collect, including its own."""
+    if (authority := get_detached_requester_context()) is not None and (
+        turn := current_detached_job_turn(authority.runtime_paths, current_execution_identity(), depth=0)
+    ) is not None:
+        return await turn.session.runtime.ended_for_owner(turn.lead)
     context = get_tool_runtime_context()
     current = current_conversation()
     if context is None or current is None:

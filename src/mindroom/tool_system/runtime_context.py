@@ -58,6 +58,8 @@ if TYPE_CHECKING:
     from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
     from mindroom.response_turn import PausedAttempt
     from mindroom.runtime_protocols import OrchestratorRuntime
+    from mindroom.tool_jobs.detached import DetachedJobTurn
+    from mindroom.tool_jobs.runtime import JobSpec, ToolJobRuntime
     from mindroom.tool_system.invocation import ToolCall
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
@@ -126,6 +128,17 @@ class HeadlessWorkflowHost:
     correlation_id: str
     execute: Callable[[DetachedToolRuntime, Mapping[str, Any], WorkflowLimits, WorkflowResume | None], Awaitable[str]]
     recover: Callable[[DetachedToolRuntime, WorkflowRunStore, Sequence[WorkflowRun]], Awaitable[list[WorkflowRun]]]
+    prepare_job: Callable[
+        [
+            DetachedToolRuntime,
+            Mapping[str, Any],
+            WorkflowLimits,
+            WorkflowResume | None,
+            str,
+            ToolJobRuntime,
+        ],
+        JobSpec,
+    ]
 
 
 @dataclass(frozen=True)
@@ -142,6 +155,7 @@ class DetachedRequesterContext:
     plugins: ConfigPlugins | None = None
     hooks: HookBindings | None = None
     workflow_host: HeadlessWorkflowHost | None = None
+    job_host: DetachedJobTurn | None = None
 
 
 @dataclass(frozen=True)
@@ -1060,7 +1074,10 @@ def tool_runtime_context(context: ToolRuntimeContext | None) -> Iterator[None]:
 @contextmanager
 def detached_tool_scope(identity: ToolExecutionIdentity | None) -> Iterator[None]:
     """Run as ``identity`` without inheriting a Matrix context or a custom-event emission scope."""
-    with tool_runtime_context(None), bind_detached_execution_identity(identity):
+    authority = get_detached_requester_context()
+    if authority is not None and authority.job_host is not None and identity != authority.job_host.lead:
+        authority = replace(authority, job_host=None)
+    with detached_requester_context(authority), tool_runtime_context(None), bind_detached_execution_identity(identity):
         # Batch hooks can run here before a new tool call replaces the enclosing call frame.
         token = _CUSTOM_EVENT_SCOPE.set(None)
         try:
