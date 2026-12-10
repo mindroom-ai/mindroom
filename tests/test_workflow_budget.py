@@ -600,9 +600,13 @@ async def test_continued_node_binds_budget_before_managed_workflow_replay(
 @pytest.mark.parametrize("outer", [False, True], ids=["standalone", "live-caller"])
 @pytest.mark.asyncio
 async def test_recovered_continuation_refuses_at_already_settled_cap(stack: WorkflowStack, *, outer: bool) -> None:
-    """Historical spend rules out relaunch without being billed to an enclosing live caller."""
+    """Historical spend survives a redelivered start without being billed to an enclosing caller."""
     stack.continues = lambda job: job.kind == "delegation"
-    run = await stack.start(max_cost_usd=1.0)
+    args = {"max_cost_usd": 1.0, "source": "def main(args): return 'done'"}
+    origin = "inline:repeat-start"
+    run = await reserve_workflow(WorkflowLimits(), stack.engine, stack.context, origin, args)
+    run = await stack.engine.launch(run.run_id)
+    stack.run_id = run.run_id
     model = stack.child_script(
         calls(tool_call("text", "checkpoint", size=1), metrics=_usd(0)),
         [Await(asyncio.Event().wait), *answer("Never")],
@@ -624,6 +628,8 @@ async def test_recovered_continuation_refuses_at_already_settled_cap(stack: Work
     if caller is not None:
         caller.record_spend("caller", 0.4, is_child=False)
     with run_cost_budget_scope(caller):
+        redelivered = await reserve_workflow(WorkflowLimits(), stack.engine, stack.context, origin, args)
+        assert redelivered.run_id == run.run_id
         await stack.continue_agents()
     stop = stack.store.get_run(run.run_id).budget_stop
     assert stop is not None

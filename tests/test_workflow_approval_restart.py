@@ -17,20 +17,28 @@ import pytest_asyncio
 
 from mindroom.approval import manager as approval_manager
 from mindroom.budgets.run_budget import BudgetLimit, RunCostBudget, binding_budget_facts, lookup_workflow_budget_binding
-from mindroom.config.models import ModelPricing
+from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.delegation import continuation, recovery
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.recovery import read_child_run
-from mindroom.delegation.state import APPROVAL_TOOLKITS_KEY, child_card_id
+from mindroom.delegation.state import (
+    APPROVAL_TOOLKITS_KEY,
+    RESTART_INTERRUPTION_REASON,
+    child_card_id,
+    child_execution_identity,
+    child_scope,
+)
+from mindroom.delegation.storage import open_child_storage
 from mindroom.event_journal.approval_calls import CallKey, tool_job_run_id
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.event_journal.opening import _event_journal_sqlite_path
+from mindroom.history.storage import new_scope_session
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs.agent_nodes import settle_agent
 from mindroom.workflow_runs.limits import run_usage
-from mindroom.workflow_runs.models import WorkflowNodeState
-from tests.fakes.scripted_model import answer, calls, tool_call, usage
+from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
+from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
 from tests.tool_job_helpers import (
     _JOB_CARD_PRINCIPAL,
     FakeApprovalTransport,
@@ -441,6 +449,125 @@ async def test_restarted_approval_prices_own_and_received_spend(  # noqa: PLR091
             gated.child_script(answer("healthy sibling"))
             assert await gated.result("@1", "agent", _PROMPT) == "healthy sibling"
     assert run_usage(gated.store, gated.run_id)["cost_usd"] == pytest.approx(0.65 if case == "within-budget" else 1.05)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_cap", [2.0, None], ids=["shared", "private-node-cap"])
+async def test_restarted_approval_counts_nested_workflow_against_its_invoking_node(
+    gated: WorkflowStack,
+    workflow_cap: float | None,
+) -> None:
+    """Nested inline delivery has no receipt; the nested ledger still consumes the invoking node's cap."""
+    parent = gated.store.get_run(gated.run_id)
+    gated.store.update_run(parent.run_id, parent.epoch, max_cost_usd=workflow_cap)
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    nested = tool_call("workflow_write", "nested", action="start", source="def main(args): return 'nested'")
+    gated.child_script(
+        calls(nested, metrics=usage(50_000, 0)),
+        answer("inside", usage(350_000, 0)),
+        calls(tool_call("append", "held", line="never written"), metrics=usage(650_000, 0)),
+    )
+    await gated.submit("@0", "agent", _PROMPT | {"max_cost_usd": 1.0})
+    await gated.until(lambda: any(r.state is WorkflowRunState.RUNNING for r in gated.store.child_runs(parent.run_id)))
+    [child] = gated.store.child_runs(parent.run_id)
+    gated.run_id = child.run_id
+    assert await gated.result("@0", "agent", _PROMPT) == "inside"
+    await gated.finish_attempt(result="nested report")
+
+    gated.run_id = parent.run_id
+    await gated.until(lambda: cards.asked == ["held"])
+    await gated.kill()
+    await gated.continue_agents()
+    assert cards.asked == ["held"]
+    assert await cards.decision("held") == "denied"
+    assert gated.node_job("@0").status == "cancelled"
+    facts = delegation_child(gated.node_job("@0")).budget_status
+    assert facts is not None
+    assert (facts["binding_spend_usd"], facts["binding_cap_usd"]) == pytest.approx((1.05, 1.0))
+    if workflow_cap is not None:
+        assert (binding := lookup_workflow_budget_binding(parent.run_id)) is not None
+        assert binding.budget.total_spend_usd == pytest.approx(1.05)
+
+
+@pytest.mark.asyncio
+async def test_sibling_admission_prices_the_latest_attempt_after_a_model_switch(
+    gated: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A paused turn's saved job can name the pre-switch run even though its latest run owns the approval."""
+    run = gated.store.get_run(gated.run_id)
+    gated.store.update_run(run.run_id, run.epoch, max_cost_usd=1.0)
+    config = gated.context.config
+    config.agents["watcher"].tools = [*config.agents["watcher"].tools, "thread_model"]
+    config.agents["watcher"].allowed_subagent_models = ["default", "alternate"]
+    config.models["alternate"] = ModelConfig(provider="openai", id="alternate", pricing=ModelPricing(input=1, output=2))
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    sibling = gated.child_script(
+        calls(tool_call("text", "checkpoint", size=1), metrics=usage(500_000, 0)),
+        [Await(asyncio.Event().wait)],
+        agent="helper",
+    )
+    await gated.submit("@1", "agent", _PROMPT | {"agent": "helper"})
+    await gated.until(lambda: len(sibling.requests) == 2)
+    gated.child_script(
+        calls(tool_call("thread_model", "switch", action="switch", model_name="alternate", when="after-toolcall")),
+        calls(tool_call("append", "held", line="never written"), metrics=usage(600_000, 0)),
+    )
+    await gated.submit("@0", "agent", _PROMPT)
+    await gated.until(lambda: cards.asked == ["held"])
+    await gated.kill()
+    switched_job = gated.node_job("@0")
+    held = gated.jobs.awaiting_continuation
+    assert {job.job_id for job in held()} == {gated.node_job("@1").job_id, switched_job.job_id}
+    # The defect only matters if the other sibling is considered before the paused turn.
+    monkeypatch.setattr(
+        gated.jobs,
+        "awaiting_continuation",
+        lambda: tuple(sorted(held(), key=lambda job: job.job_id == switched_job.job_id)),
+    )
+    child = delegation_child(switched_job)
+    paused = await recovery.paused_for_approval(child, config, gated.context.runtime_paths)
+    assert paused is not None
+    assert paused.run_id != child.run_id
+
+    forbidden = gated.child_script(answer("must not resume"), agent="helper")
+    await gated.continue_agents()
+    assert not forbidden.requests
+    assert gated.node_job("@1").status == "interrupted"
+    assert (binding := lookup_workflow_budget_binding(run.run_id)) is not None
+    assert binding.budget.total_spend_usd == pytest.approx(1.10)
+
+
+@pytest.mark.asyncio
+async def test_restart_of_external_execution_retains_possible_mutation(gated: WorkflowStack) -> None:
+    """The restart diagnostic does not prove a call never ran after its external wait flag is gone."""
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    gated.child_script(calls(tool_call("append", "held", line="external")))
+    await gated.submit("@0", "agent", _PROMPT)
+    await gated.until(lambda: cards.asked == ["held"])
+    child = delegation_child(gated.node_job("@0"))
+    paused = await _paused_run(gated)
+    assert paused is not None
+    assert paused.tools is not None
+    paused.tools[0] = replace(paused.tools[0], requires_confirmation=False, external_execution_required=True)
+    config, paths = gated.context.config, gated.context.runtime_paths
+    storage = open_child_storage(config, paths, child_execution_identity(child))
+    scope = new_scope_session(session_id=child.session_id, scope=child_scope(child))
+    await asyncio.to_thread(storage.save_run, scope, paused, record_usage=False)
+
+    await gated.kill()
+    await gated.continue_agents()
+    stopped = await _paused_run(gated)
+    assert stopped is not None
+    assert stopped.tools is not None
+    assert not stopped.requirements
+    assert stopped.tools[0].result == RESTART_INTERRUPTION_REASON
+    assert not stopped.tools[0].never_started
+    run = gated.store.get_run(gated.run_id)
+    await settle_agent(gated.engine, run, _node(gated), run.epoch, block=False)
+    assert _node(gated).state is WorkflowNodeState.INDETERMINATE
+    [usage_entry] = gated.tree_usage_entries()
+    assert usage_entry["mutating_tool_calls"] == 1
 
 
 @pytest.mark.asyncio

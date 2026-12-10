@@ -128,7 +128,7 @@ def workflow_resource_profiles_available(config: Config, paths: RuntimePaths) ->
     return workflow_placement(config, paths) == "worker" and resource_profiles_available(paths)
 
 
-async def reserve_workflow(
+async def reserve_workflow(  # noqa: C901 - check and reserve the same intent for both first and repeated delivery
     limits: WorkflowLimits,
     engine: WorkflowEngine,
     context: ToolExecutionContext,
@@ -220,9 +220,12 @@ async def reserve_workflow(
     # wrote; the engine keeps an inline caller's cancellation away from here and ends the run itself.
     reserve = partial(store.reserve_run, intent, max_active=limits.max_concurrent_runs)
     run, created = await run_blocking_or_compensate(reserve, take_back)
-    if outer is not None and created:
-        await engine.nest(run)
-    engine.bind_run_budget(run, budget, prior_spend_usd=0.0, standalone=standalone)
+    if created:
+        if outer is not None:
+            await engine.nest(run)
+        engine.bind_run_budget(run, budget, prior_spend_usd=0.0, standalone=standalone)
+    else:
+        await engine.ensure_run_budget(run, budget=budget, standalone=standalone)
     return run
 
 

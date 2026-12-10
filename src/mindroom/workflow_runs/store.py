@@ -355,6 +355,18 @@ class WorkflowRunStore:
                 budget_stop=_copy_decoded_json(run.budget_stop),
             )
 
+    def owner_chain(self, run: WorkflowRun) -> list[WorkflowRun] | None:
+        """Return the current nested owners from nearest to root, or None for a cycle."""
+        owners = []
+        seen = {run.run_id}
+        while (parent := nested_owner_parent(run.owner, run.parent_run_id)) is not None:
+            if parent in seen:
+                return None
+            seen.add(parent)
+            run = self.get_run(parent)
+            owners.append(run)
+        return owners
+
     def run_at_origin(self, origin: str) -> WorkflowRun | None:
         """Read the reservation for a durable invocation without checking its source or arguments again."""
         return next(iter(self._select_runs("origin_job_id = ?", (origin,), limit=1)), None)

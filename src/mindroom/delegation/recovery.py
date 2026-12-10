@@ -60,6 +60,7 @@ __all__ = [
     "load_settled_subagent",
     "paused_for_approval",
     "read_child_run",
+    "retained_child_attempt",
     "settled_subagent",
 ]
 
@@ -179,9 +180,14 @@ async def read_child_run(
         return None
 
 
+async def retained_child_attempt(child: DelegationChild, paths: RuntimePaths) -> DelegationChild:
+    """Resolve the current attempt of this exact delegation, not a later turn of the same subagent."""
+    return await load_retained_subagent_turn(child, paths) or child
+
+
 async def paused_for_approval(child: DelegationChild, config: Config, paths: RuntimePaths) -> RunRecord | None:
     """Return the run of ``child``'s current turn when it is paused on calls that wait for an approval, and on no other."""
-    turn = await load_retained_subagent_turn(child, paths) or child
+    turn = await retained_child_attempt(child, paths)
     run = await read_child_run(turn, config, paths)
     waits = [tool for tool in (run.tools or ()) if tool.is_paused] if run is not None else []
     paused = run is not None and run.status == RunStatus.paused and bool(waits)
@@ -277,6 +283,16 @@ async def interrupt_child(  # noqa: C901 - recover and persist the exact child t
         def persist(storage: ConversationStore) -> None:
             # The run exists; this rewrites its row through a stand-in session.
             stand_in = new_scope_session(session_id=child.session_id, scope=child_scope(child))
+            # Recovery may clear the wait flags too; preserve proof before either write path does so.
+            for tool in response.tools or ():
+                if not tool.external_execution_required and (
+                    (tool.requires_confirmation and tool.confirmed is None)
+                    or (
+                        (tool.requires_confirmation or tool.result is None)
+                        and tool.tool_call_id in undispatched_call_ids
+                    )
+                ):
+                    tool.never_started = True
             # A run a restart or a stop cut short keeps its work as a turn the child's follow-ups replay.
             if budget_stop is None and recover_interrupted_run(storage, stand_in, response):
                 return
@@ -294,16 +310,7 @@ async def interrupt_child(  # noqa: C901 - recover and persist the exact child t
                     },
                 }
             for tool in response.tools or ():
-                undispatched = not tool.external_execution_required and (
-                    (tool.requires_confirmation and tool.confirmed is None)
-                    or (
-                        (tool.requires_confirmation or tool.result is None)
-                        and tool.tool_call_id in undispatched_call_ids
-                    )
-                )
-                if undispatched:
-                    tool.never_started = True
-                if tool.is_paused or undispatched:
+                if tool.is_paused or (tool.never_started and tool.result is None):
                     tool.result = reason
                     tool.is_error = True
                 tool.requires_confirmation = False

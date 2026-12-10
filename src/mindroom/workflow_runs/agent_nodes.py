@@ -38,10 +38,9 @@ from mindroom.delegation.lifecycle import (
     reload_stopped_child_result,
     reported_context_peak,
 )
-from mindroom.delegation.recovery import read_child_run
+from mindroom.delegation.recovery import read_child_run, retained_child_attempt
 from mindroom.delegation.state import (
     CONTINUE_SUBAGENT,
-    RESTART_INTERRUPTION_REASON,
     RUN_SUBAGENT,
     SPENT_RUNS_KEY,
     DelegationChild,
@@ -221,8 +220,7 @@ class _BudgetCheckpoint:
         scope_key: str | None,
         posted: set[str],
     ) -> None:
-        if self.own_key in posted and self.receipt_key in posted:
-            return
+        # Nested workflows can still need this turn's ancestry even if both postings already settled.
         budget.register_child(
             self.key,
             parent,
@@ -265,8 +263,7 @@ class AgentRuntime:
         if job.kind != "delegation" or job.adapter.get(DELEGATION_VETOED_KEY) is True:
             return []
         turns = _job_turns(job)
-        if paused is not None:
-            turns[-1] = paused[0]
+        turns[-1] = paused[0] if paused is not None else await retained_child_attempt(turns[-1], self.paths)
         checkpoints = []
         for turn in turns:
             final = turn is turns[-1]
@@ -1162,16 +1159,11 @@ async def _spent(
 
 
 def _never_started(tool: ToolExecution) -> bool:
-    """Return whether a call of a child's run still waited for a decision, or did when a restart ended its turn."""
+    """Return whether a call is proven not to have run, even after recovery cleared its wait flags."""
     return (
         tool.never_started
         or tool.confirmed is False
-        or (tool.requires_confirmation and tool.confirmed is None and not tool.external_execution_required)
-        or (
-            tool.confirmed is not True
-            and not tool.external_execution_required
-            and tool.result == RESTART_INTERRUPTION_REASON
-        )
+        or (tool.requires_confirmation is True and tool.confirmed is None and not tool.external_execution_required)
     )
 
 

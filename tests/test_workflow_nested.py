@@ -42,6 +42,7 @@ from mindroom.workflow_runs.replay import CALLING_NODE, RUN_ENDED
 from mindroom.workflow_runs.store import WorkflowRunStoreError
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.tool_job_helpers import wait_for_status
 from tests.workflow_helpers import NodeFailed, WorkflowStack, set_run, tool_args, workflow_stack
 
 if TYPE_CHECKING:
@@ -152,7 +153,11 @@ async def test_agent_starts_a_nested_run_inline_and_gets_its_report(stack: Workf
         "group",
         "@0",
         _RUNNING,
-        {"child_run_id": child.run_id, "parent_generation": "1"},
+        {
+            "child_run_id": child.run_id,
+            "parent_generation": "1",
+            "parent_delegation_id": delegation_child(stack.node_job("@0")).delegation_id,
+        },
     )
     assert group.handle is not None
     assert (group.handle.kind, group.handle.ref) == ("run", child.run_id)
@@ -1157,6 +1162,39 @@ async def test_recovery_does_not_restart_the_inline_child_of_an_ending_parent(
         assert saved_parent.error.startswith("Stopped resuming after ")
     assert recovered == []
     assert stack.scripts.launched == launched
+
+
+@pytest.mark.asyncio
+async def test_held_agent_of_script_resumed_root_respects_its_stopped_owner(stack: WorkflowStack) -> None:
+    """A nested-caller owner fences continuation even when the agent's run has no historical parent."""
+    target = await stack.start(_SOURCE)
+    await stack.finish_attempt(result="original report")
+    stack.continues = lambda job: job.kind in ("workflow", "delegation")
+    handle = json.loads(await stack.call("workflow_write", action="start", source=_SOURCE))
+    stack.run_id = handle["run_id"]
+    await stack.until(lambda: stack.store.get_run(handle["run_id"]).state is WorkflowRunState.RUNNING)
+    resume = tool_args("workflow", "workflow_write", action="resume", run_id=target.run_id)
+    await stack.submit("@0", "tool", resume)
+    await stack.until(lambda: stack.store.get_run(target.run_id).attempt == 2)
+    stack.run_id = target.run_id
+    model = stack.child_script(calls(tool_call("text", "checkpoint", size=1)), [Await(asyncio.Event().wait)])
+    await stack.submit("@0", "agent", _PROMPT)
+    await stack.until(lambda: len(model.requests) == 2)
+
+    await stack.kill()
+    await stack.jobs.cancel(handle["job_id"], owner=stack.context.execution_identity, depth=0)
+    await wait_for_status(stack.jobs, handle["job_id"], "cancelled")
+    resumed = stack.store.get_run(target.run_id)
+    assert resumed.parent_run_id is None
+    assert resumed.owner is not None
+    assert resumed.owner.startswith(f"nested-caller:{handle['run_id']}:")
+    assert resumed.state is WorkflowRunState.RUNNING
+    assert any(job.kind == "delegation" for job in stack.jobs.awaiting_continuation())
+
+    forbidden = stack.child_script(answer("must not resume"))
+    await stack.continue_agents()
+    assert stack.node_job("@0").status == "interrupted"
+    assert not forbidden.requests
 
 
 @pytest.mark.asyncio
