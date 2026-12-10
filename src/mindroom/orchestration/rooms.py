@@ -129,13 +129,16 @@ async def invite_configured_user_to_managed_rooms(
 
 
 def warn_about_foreign_homeserver_authorities(config: Config, runtime_paths: RuntimePaths) -> None:
-    """Warn when administrators or managed-room invitees and admins live on another homeserver."""
+    """Warn about foreign platform administrators, room invitees and admins, and root Space admins."""
     server_name = config.get_domain(runtime_paths)
     room_policies = [resolve_room_policy(config, room_key) for room_key in config.managed_room_keys()]
     user_ids = [
         *config.administrators,
         *(user_id for policy in room_policies for user_id in (*policy.invite_users, *policy.admins)),
     ]
+    if config.matrix_space.enabled and room_policies:
+        # Per-room overrides do not change the root Space's admin roster.
+        user_ids.extend(config.room_defaults.admins)
     concrete_user_ids, _ = split_concrete_matrix_user_ids(user_ids)
     foreign_user_ids = sorted(
         user_id for user_id in concrete_user_ids if user_id.split(":", 1)[1].lower() != server_name.lower()
