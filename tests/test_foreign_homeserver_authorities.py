@@ -77,6 +77,31 @@ def test_warns_about_foreign_administrators_invitees_and_room_admins(tmp_path: P
     ]
 
 
+@pytest.mark.parametrize(
+    ("space_enabled", "has_managed_room", "expect_warning"),
+    [(True, True, True), (False, True, False), (True, False, False)],
+    ids=["active-space", "disabled-space", "no-managed-rooms"],
+)
+def test_warns_about_foreign_admins_granted_power_only_in_root_space(
+    tmp_path: Path,
+    space_enabled: bool,
+    has_managed_room: bool,
+    expect_warning: bool,
+) -> None:
+    """A per-room override does not hide a foreign admin's root Space grant."""
+    admin = "@admin:remote.example"
+    config = Config(
+        rooms={"project": {"admins": []}} if has_managed_room else {},
+        room_defaults={"admins": [admin, OWNER_MATRIX_USER_ID_PLACEHOLDER]},
+        matrix_space={"enabled": space_enabled},
+        server_emoji={"enabled": False},
+    )
+
+    warnings = _foreign_warnings(config, _runtime_paths(tmp_path))
+
+    assert [warning["user_ids"] for warning in warnings] == ([[admin]] if expect_warning else [])
+
+
 def test_matrix_server_name_defines_the_local_homeserver(tmp_path: Path) -> None:
     """The configured server name, not the homeserver URL host, decides what is local."""
     config = Config.model_validate(

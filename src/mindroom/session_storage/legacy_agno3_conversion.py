@@ -5,9 +5,9 @@ the current layout, and the startup sweep hands it every such database under the
 one write transaction, after the byte-for-byte backup beside it (``legacy_conversion_backup``), so a crash or an error
 leaves the file as it was and the next open converts it again.
 
-Worker code can write session directories, so every database is untrusted input: the conversion follows no link to the
-file, reads text that is not UTF-8 with replacement characters, decodes each run row on its own, and leaves out a row it
-cannot read, which the backup keeps.
+Legacy databases from earlier releases are untrusted input. Startup discovery follows no links to sessions directories
+or database files. Conversion reads non-UTF-8 text with replacement characters, decodes each run row on its own, and
+leaves out rows it cannot read, which the backup keeps.
 """
 
 from __future__ import annotations
@@ -72,8 +72,8 @@ from mindroom.session_storage.schema import (
     table_names,
 )
 from mindroom.session_storage.store import (
-    connect_by_name,
-    connect_read_only_by_name,
+    connect_conversation_database,
+    connect_read_only_conversation_database,
     database_owner,
     flag_folded,
     set_visible_messages,
@@ -127,7 +127,7 @@ def convert_conversation_database(
         # the converted file would replace the original's backup.
         if is_current_layout(connection, names):
             return
-        # SQLite keeps whatever bytes worker code stores as text; the conversion's own connection reads them.
+        # SQLite can store invalid UTF-8 as text; the conversion's own connection reads it.
         connection.text_factory = _TEXT_WITH_REPLACEMENT_CHARACTERS
         held_sessions = names.sessions in table_names(connection)
         _convert(connection, AgnoTableNames(names.storage_name), path, descriptors, owner)
@@ -209,6 +209,23 @@ def _path_mode(path: Path) -> int:
         return 0
 
 
+def _is_startup_database(path: Path) -> bool:
+    """Check for a regular database without following links; malformed paths block the stamp."""
+    parent_mode = _path_mode(path.parent)
+    if not parent_mode:
+        return False
+    if not stat.S_ISDIR(parent_mode):
+        msg = f"Refusing to open non-directory sessions path: {path.parent}"
+        raise ValueError(msg)
+    mode = _path_mode(path)
+    if not mode:
+        return False
+    if not stat.S_ISREG(mode):
+        msg = f"Refusing to open non-regular conversation database: {path}"
+        raise ValueError(msg)
+    return True
+
+
 # LEGACY_COMPAT: Released conversation DBs whose names or owners the directory sweep cannot infer.
 # Legacy format and last releases: Agno 3 until v2026.10.608 and older owned layouts through v2026.10.725.
 # Handling: After config loads, resolve each verified agent instance's or configured team's canonical DB path.
@@ -226,7 +243,7 @@ def _migrate_configured_databases(
     for agent, identity in agent_execution_instances(config, runtime_paths, config.agents):
         try:
             path = database_path(agent, config, runtime_paths, identity)
-            if stat.S_ISDIR(_path_mode(path.parent)) and stat.S_ISREG(_path_mode(path)):
+            if _is_startup_database(path):
                 _prepare_at_startup(
                     path,
                     TableNames(agent),
@@ -247,7 +264,7 @@ def _migrate_configured_databases(
                 runtime_paths,
             )
             path = names.database_path(state_root)
-            if stat.S_ISDIR(_path_mode(path.parent)) and stat.S_ISREG(_path_mode(path)):
+            if _is_startup_database(path):
                 _prepare_at_startup(path, names, scope, blockers, defer=defer)
         except Exception as exc:
             if blockers is not None:
@@ -283,7 +300,7 @@ def _migrate_databases(runtime_paths: RuntimePaths, blockers: list[str] | None, 
         path = names.database_path(directory)
         try:
             # A store that never wrote has no database to convert; its first open creates one.
-            if _path_mode(path):
+            if _is_startup_database(path):
                 _prepare_at_startup(path, names, owner, blockers, defer=defer)
         except Exception as error:
             # An unreadable, locked, or malformed store should fail on its own, not stop all of startup.
@@ -299,7 +316,7 @@ def _shared_agent_databases(directory: Path, blockers: list[str] | None) -> list
     try:
         if stat.S_ISDIR(_path_mode(sessions)):
             for candidate in sessions.iterdir():
-                if not (candidate.suffix == ".db" and stat.S_ISREG(_path_mode(candidate))):
+                if candidate.suffix != ".db":
                     continue
                 name = TableNames.of_database(candidate).storage_name
                 if AGENT_NAME_PATTERN.fullmatch(name) and normalize_worker_dir_part(name) == directory.name:
@@ -321,9 +338,9 @@ def _prepare_at_startup(
 ) -> None:
     """Convert a discovered database when it needs converting, or record why the stamp must wait."""
     connection = (
-        connect_read_only_by_name(path, timeout=_STARTUP_LOCK_TIMEOUT_SECONDS)
+        connect_read_only_conversation_database(path, timeout=_STARTUP_LOCK_TIMEOUT_SECONDS)
         if defer
-        else connect_by_name(path, timeout=_STARTUP_LOCK_TIMEOUT_SECONDS, create=False)
+        else connect_conversation_database(path, timeout=_STARTUP_LOCK_TIMEOUT_SECONDS, create=False)
     )
     if connection is None:
         return
@@ -365,7 +382,7 @@ def _directories(root: Path, blockers: list[str] | None) -> list[Path]:
         return []
 
 
-# Decodes text that is not UTF-8, which worker code can store, with replacement characters instead of failing the read.
+# Decodes non-UTF-8 text from legacy databases with replacement characters instead of failing the read.
 _TEXT_WITH_REPLACEMENT_CHARACTERS = partial(str, encoding="utf-8", errors="replace")
 
 

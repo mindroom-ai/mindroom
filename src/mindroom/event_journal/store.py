@@ -388,6 +388,10 @@ class ToolJobStore:
         """Return only active, unconsumed, workflow, or workflow-node jobs."""
         return await self._backend.read(tool_jobs.load_startup)
 
+    async def load_cold_ids(self, *, length: int) -> set[str]:
+        """Return cold job IDs of the requested length without their snapshots."""
+        return await self._backend.read(partial(tool_jobs.load_cold_ids, length=length))
+
     async def load_ended_rooms(self) -> frozenset[tuple[str, str]]:
         """Return distinct ``(recipient, room_id)`` pairs retaining cold terminal jobs."""
         return await self._backend.read(tool_jobs.load_ended_rooms)

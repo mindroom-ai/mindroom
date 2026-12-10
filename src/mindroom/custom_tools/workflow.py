@@ -32,10 +32,11 @@ from mindroom.tool_jobs.detached import ManagedWorkflowToolkit, current_detached
 from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload
 from mindroom.tool_jobs.runtime import (
+    JOB_ID_LENGTH,
     JOB_TURN_RESTRICTIONS_KEY,
     BackgroundOutcome,
     JobSpec,
-    call_job_id,
+    legacy_call_job_id,
     workflow_job_standing,
 )
 from mindroom.tool_system.authoring import Toolkit, tool
@@ -659,6 +660,26 @@ class WorkflowTools(Toolkit, ManagedWorkflowToolkit):
             raise WorkflowRunStoreError(str(exc)) from exc
         return json.dumps({"name": name, "path": f"workflows/{name}.py"})
 
+    async def has_job_reservation(self, function_name: str, arguments: Mapping[str, Any], *, job_id: str) -> bool:
+        """A room workflow can keep an intent before job admission or a claim after job expiry."""
+        # Detached workflows have a private job journal and use separate inline workflow owners.
+        if get_tool_runtime_context() is None:
+            return False
+        action = arguments.get("action")
+        if function_name != _WORKFLOW_WRITE or action not in ("start", "resume"):
+            return False
+        engine, context = _runtime()
+        if action == "start":
+            return await asyncio.to_thread(engine.store.run_at_origin, job_id) is not None
+        run_id = arguments.get("run_id")
+        if not isinstance(run_id, str) or not run_id.strip():
+            return False
+        try:
+            run = await asyncio.to_thread(_owned, engine.store, context, run_id)
+        except WorkflowRunNotFoundError:
+            return False  # Leave validation and its error reporting to managed_job().
+        return job_id == run.owner or job_id in run.claims
+
     async def managed_job(  # noqa: C901, PLR0911 - The two hosts prepare distinct kinds of admission.
         self,
         function_name: str,
@@ -968,10 +989,17 @@ async def _handle_workflow_control(
         ):
             return False
         limits = await asyncio.to_thread(workflow_limits, context, run.agent_name)
-        job_id = hashlib.sha256(f"workflow_control:{event.event_id}".encode()).hexdigest()
-        if job_id in (run.owner, *run.claims):
+        # LEGACY_COMPAT: Full-digest workflow control jobs.
+        # Legacy format: workflow control events had 64-hex job IDs.
+        # Last legacy release: v2026.12.351; this branch uses 16-hex IDs for new control events.
+        # Handling: check both keys against durable claims and retained jobs to prevent a second resume.
+        # Coverage: tests/test_workflow_control.py::test_resume_control_delivered_again_after_its_job_is_gone_starts_nothing.
+        legacy_job_id = hashlib.sha256(f"workflow_control:{event.event_id}".encode()).hexdigest()
+        job_id = legacy_job_id[:JOB_ID_LENGTH]
+        if {job_id, legacy_job_id}.intersection((run.owner, *run.claims)):
             # The event took the run before, and its job is no longer kept: delivered again, it starts nothing.
             return False
+        job_id = jobs.admission_job_id(job_id, legacy_id=legacy_job_id)
         async with jobs.admission(job_id):
             max_cost = content.get("max_cost_usd")
             if max_cost is None and run.max_cost_usd is not None:
@@ -1321,4 +1349,4 @@ def _inline_origin(context: ToolRuntimeContext) -> str:
     call = current_tool_call()
     if call is None or not call.context.run_id or not call.context.call_id:
         return f"inline:{uuid4().hex}"
-    return "inline:" + call_job_id(context.execution_identity, call.context.run_id, call.context.call_id)
+    return "inline:" + legacy_call_job_id(context.execution_identity, call.context.run_id, call.context.call_id)

@@ -14,13 +14,7 @@ concurrency:
 
 jobs:
   check:
-    runs-on: >-
-      ${{
-        github.repository == 'mindroom-ai/mindroom'
-        && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        && 'blacksmith-2vcpu-ubuntu-2404'
-        || 'ubuntu-latest'
-      }}
+    runs-on: ubuntu-latest
 
     steps:
       # Full history without file contents, so the base branch and every pull request commit are available to git log.

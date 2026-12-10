@@ -999,9 +999,9 @@ class AgentBot:
         """Protect this bot's client from replacement, including for work already draining."""
         return self._runtime_view.admission_fence()
 
-    def new_work_admission_fence(self) -> AbstractAsyncContextManager[None]:
+    def new_work_admission_fence(self, *, wait: bool = True) -> AbstractAsyncContextManager[None]:
         """Protect this bot's client from replacement and refuse work if it no longer accepts new work."""
-        return self._runtime_view.new_work_admission_fence()
+        return self._runtime_view.new_work_admission_fence(wait=wait)
 
     @property
     def _accepting_work(self) -> bool:

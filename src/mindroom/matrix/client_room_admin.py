@@ -429,17 +429,21 @@ def _with_room_admin_power_levels(
 ) -> dict[str, Any]:
     """Return power-level content with users promoted to room admin, never lowering anyone.
 
-    Privileged creators already have unlimited power, and listing them would be rejected.
+    Use effective power so admins who inherit it need no override. Privileged creators
+    already have unlimited power, and listing them would be rejected.
     """
-    next_content = dict(power_levels_content)
+    promotions = {
+        user_id: ROOM_ADMIN_POWER_LEVEL
+        for user_id in sorted(set(user_ids))
+        if user_power_level(power_levels_content, user_id, creators) < ROOM_ADMIN_POWER_LEVEL
+    }
+    if not promotions:
+        return power_levels_content
     existing_users = power_levels_content.get("users")
-    next_users = dict(existing_users) if isinstance(existing_users, dict) else {}
-    for user_id in sorted(set(user_ids) - creators):
-        current_level = next_users.get(user_id)
-        if not isinstance(current_level, int) or current_level < ROOM_ADMIN_POWER_LEVEL:
-            next_users[user_id] = ROOM_ADMIN_POWER_LEVEL
-    next_content["users"] = next_users
-    return next_content
+    return {
+        **power_levels_content,
+        "users": {**(existing_users if isinstance(existing_users, dict) else {}), **promotions},
+    }
 
 
 async def room_admin_power_user(  # noqa: PLR0911 - each unsafe Matrix state is a separate fail-closed exit

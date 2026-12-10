@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from mindroom.turn_restrictions import TurnRestrictions
 
 __all__ = [
+    "EVENT_SOURCE_NOTICE_KEY",
     "REACTIVE_TRIGGER_DEDUPE_KEY",
     "REACTIVE_TRIGGER_ID_KEY",
     "is_human_room_trigger_actor",
@@ -43,15 +44,18 @@ logger = get_logger(__name__)
 
 REACTIVE_TRIGGER_ID_KEY = "io.mindroom.reactive_trigger.id"
 REACTIVE_TRIGGER_DEDUPE_KEY = "io.mindroom.reactive_trigger.dedupe_key"
+EVENT_SOURCE_NOTICE_KEY = "io.mindroom.event_source.notice"
 _EXTERNAL_TRIGGER_ID_KEY = "io.mindroom.external_trigger.id"
 _MAX_PATTERN_SEARCH_CHARS = 4_096
 _PATTERN_SEARCH_TIMEOUT_SECONDS = 0.05
 
 
 def is_reactive_trigger_event_content(content: Mapping[str, object]) -> bool:
-    """Return whether Matrix event content originated from a reactive or external trigger."""
+    """Recognize trigger output and EventSource notices that room watches must not act on."""
     if content.get(SOURCE_KIND_KEY) in (REACTIVE_TRIGGER_SOURCE_KIND, EXTERNAL_TRIGGER_SOURCE_KIND):
         return True
+    if content.get("msgtype") == "m.notice" and content.get(EVENT_SOURCE_NOTICE_KEY) is True:
+        return True  # Like the trigger markers, this opt-out grants no authority to its sender.
     return REACTIVE_TRIGGER_ID_KEY in content or _EXTERNAL_TRIGGER_ID_KEY in content
 
 

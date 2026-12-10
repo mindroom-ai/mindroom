@@ -52,6 +52,7 @@ from mindroom.reactive_triggers.models import (
     ThreadTagSourceSpec,
     TriggerEvent,
 )
+from mindroom.reactive_triggers.notices import EventSourceNoticeLock, EventSourceNotices
 from mindroom.reactive_triggers.script_check_poller import ScriptCheckPoller, ScriptCheckTickRunner
 from mindroom.reactive_triggers.store import FIRING_RETENTION_SECONDS, ReactiveTriggerStore, ReactiveTriggerStoreError
 from mindroom.reactive_triggers.triage import evaluate_triage
@@ -84,6 +85,7 @@ if TYPE_CHECKING:
     from mindroom.hooks.context import HookBindings
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.reactive_triggers.models import TriggerHealthNoticeRecord
+    from mindroom.reactive_triggers.store import EventSourceNoticeKey
 
 __all__ = ["ReactiveTriggerService"]
 
@@ -279,10 +281,22 @@ class ReactiveTriggerService:
 
         self._in_flight_firing_ids: set[int] = set()
         self._in_flight_trigger_ids: set[str] = set()
+        self._notice_locks: WeakValueDictionary[EventSourceNoticeKey, EventSourceNoticeLock] = WeakValueDictionary()
+        self._next_opportunistic_prune_at = 0.0
+        notices = EventSourceNotices(
+            store=self._store,
+            config_provider=self.config_provider,
+            runtime_paths=self.runtime_paths,
+            bots=self.bots,
+            locks=self._notice_locks,
+            prune_if_idle=self._prune_notices_if_idle,
+        )
         self.event_sources = EventSourceRegistry(
             config_provider=self.config_provider,
             emit_handler=self._emit_event,
             receipt_handler=self._lookup_delivery_receipts,
+            notice_handler=notices.deliver,
+            notice_receipt_handler=notices.receipt,
         )
 
     @property
@@ -634,6 +648,12 @@ class ReactiveTriggerService:
             self._github_pr_poll_task = None
             poll_task.cancel()
             await asyncio.gather(poll_task, return_exceptions=True)
+
+    async def _prune_notices_if_idle(self) -> None:
+        now = time.monotonic()
+        if not self._loop.running and now >= self._next_opportunistic_prune_at:
+            self._next_opportunistic_prune_at = now + _PRUNE_INTERVAL_SECONDS
+            await self._run_guarded(self._prune_old_firings, "Event source notice opportunistic prune failed")
 
     async def _prune_old_firings(self) -> int:
         """Prune finished firing ledger rows older than retention."""

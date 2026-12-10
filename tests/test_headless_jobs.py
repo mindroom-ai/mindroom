@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from ast import literal_eval
 from collections.abc import Sequence
 from contextlib import closing
@@ -1131,11 +1132,13 @@ async def test_steering_releases_an_unbounded_prebinding_wait(tmp_path: Path, mo
         assert sending.result().text == "Done"
 
 
+@pytest.mark.parametrize("id_length", [16, 64], ids=["current", "legacy"])
 async def test_resume_binds_the_saved_revision_and_survives_progress_write_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    id_length: int,
 ) -> None:
-    """Binding carries the existing settlement; failure to publish a new one is nonfatal."""
+    """Both job ID formats carry the saved revision and deliver the report despite a failed progress write."""
     finish_work = asyncio.Event()
     revisions: set[int] = set()
     seed = "from mindroom.workflow import agent\ndef main(args):\n    return agent('First', model='worker')"
@@ -1151,6 +1154,8 @@ async def test_resume_binds_the_saved_revision_and_survives_progress_write_failu
         report = json.loads(_result(request, "seed"))
         assert report["report"] == "seeded"
         monkeypatch.setattr(ToolJobRuntime, "publish_progress_revision", publish)
+        if id_length == 64:
+            monkeypatch.setattr(execution, "JOB_ID_LENGTH", 64)  # Use the pre-upgrade ID for this admission.
         return calls(tool_call("workflow_write", "resume", action="resume", run_id=report["run_id"], source=extended))
 
     async def wait_for_resume(request: ModelRequest) -> Sequence[ScriptStep]:
@@ -1159,8 +1164,9 @@ async def test_resume_binds_the_saved_revision_and_survives_progress_write_failu
         handle = json.loads(rendered)
         assert handle["run_id"] == json.loads(_result(request, "seed"))["run_id"]
         assert handle["progress_revision"] == 1
+        assert re.fullmatch(rf"[0-9a-f]{{{id_length}}}", handle["job_id"])
         finish_work.set()
-        return calls(_job("wait", "wait", job_id=handle["job_id"]))
+        return calls(_job("wait", "wait", job_id=handle["job_id"][:12]))
 
     lead = _Lead(calls(_start("seed", seed, background_after=30)), resume, wait_for_resume, answer("Done"))
     install_model_providers(

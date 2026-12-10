@@ -110,5 +110,5 @@ class RoomDefaultsConfig(BaseModel):
     )
     admins: OwnerPlaceholderUserIds = Field(
         default_factory=list,
-        description="Matrix users granted administrator power in every managed room",
+        description="Matrix users granted administrator power in every managed room, the root Space, and the server emoji room",
     )

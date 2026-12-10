@@ -16,13 +16,7 @@ concurrency:
 
 jobs:
   markdown-code-runner:
-    runs-on: >-
-      ${{
-        github.repository == 'mindroom-ai/mindroom'
-        && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        && 'blacksmith-4vcpu-ubuntu-2404'
-        || 'ubuntu-latest'
-      }}
+    runs-on: ubuntu-latest
     steps:
       - name: Check out repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

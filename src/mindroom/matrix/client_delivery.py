@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import enum
 import stat
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -18,12 +19,14 @@ from nio.exceptions import OlmTrustError
 from mindroom.constants import EDIT_REPLACEMENT_ONLY_CONTENT_KEYS
 from mindroom.llm.media import named_mime_type
 from mindroom.logging_config import get_logger
+from mindroom.matrix.client_session import MatrixRoomSendAbortedError, MindRoomAsyncClient
 from mindroom.matrix.guarded_rooms import send_refused
 from mindroom.matrix.inline_media import attach_inline_media
 from mindroom.matrix.large_messages import (
     MatrixEventTooLargeError,
     MatrixSidecarUploadError,
     fit_reasoning_to_ordinary_event,
+    fits_one_event,
     prepare_large_message,
 )
 from mindroom.matrix.media import (
@@ -224,6 +227,8 @@ async def _send_prepared_room_message(
             ignore_unverified_devices=True,
             **({"tx_id": transaction_id} if transaction_id is not None else {}),
         )
+    except MatrixRoomSendAbortedError:
+        pass
     except Exception as error:
         _log_matrix_delivery_exception(
             client,
@@ -232,7 +237,7 @@ async def _send_prepared_room_message(
             operation=operation,
             cache_bypass=cache_bypass,
         )
-        return None
+    return None
 
 
 def cached_room(client: nio.AsyncClient, room_id: str) -> nio.MatrixRoom | None:
@@ -277,10 +282,11 @@ async def resolve_room_encryption_outcome(
     room_id: str,
     *,
     operation: str,
+    verify_plaintext: bool = False,
 ) -> bool | MatrixDeliveryFailure:
     """Return room encryption state or one typed preparation failure."""
     room = cached_room(client, room_id)
-    if room is not None:
+    if room is not None and (room.encrypted or not verify_plaintext):
         room_encrypted = bool(room.encrypted)
     else:
         encryption_state = await client.room_get_state_event(room_id, "m.room.encryption")
@@ -296,11 +302,13 @@ async def resolve_room_encryption_outcome(
                 "matrix_delivery_requires_known_encryption_state",
                 room_id=room_id,
                 operation=operation,
-                hint="Unable to determine whether the room is encrypted while nio's room cache is empty.",
+                hint="Unable to verify whether the room is encrypted.",
             )
             return MatrixDeliveryFailure(
                 MatrixDeliveryFailureKind.UNKNOWN_ENCRYPTION_STATE,
-                "room encryption state unknown without a synced room cache",
+                "room encryption state could not be verified"
+                if room is not None
+                else "room encryption state unknown without a synced room cache",
             )
 
     if room_encrypted and not _has_encrypted_delivery_support(
@@ -396,16 +404,20 @@ async def prepare_message_content(
     content: dict[str, Any],
     *,
     provenance: OutboundProvenance,
+    inline_only: bool = False,
+    room_encrypted: bool | None = None,
 ) -> FrozenContent | MatrixDeliveryFailure:
-    """Freeze content safe for delivery even if room encryption later turns on."""
-    encryption_outcome = await resolve_room_encryption_outcome(
-        client,
-        room_id,
-        operation="prepare_message",
-    )
+    """Freeze content, sizing it for encrypted replay unless inline-only delivery was requested."""
+    encryption_outcome = room_encrypted
+    if encryption_outcome is None:
+        encryption_outcome = await resolve_room_encryption_outcome(client, room_id, operation="prepare_message")
     if isinstance(encryption_outcome, MatrixDeliveryFailure):
         return encryption_outcome
     attached = attach_inline_media(stamped(content, provenance), room_id, room_encrypted=encryption_outcome)
+    if inline_only:
+        if not fits_one_event(client, room_id, attached, room_encrypted=encryption_outcome):
+            return MatrixDeliveryFailure(MatrixDeliveryFailureKind.PAYLOAD_TOO_LARGE, "Payload does not fit inline")
+        return FrozenContent(attached)
     try:
         prepared = await prepare_large_message(
             client,
@@ -461,12 +473,25 @@ async def send_frozen_outcome(
     message_type: str = "m.room.message",
     operation: str = "send_message",
     transaction_id: str | None = None,
+    wire_event_type: str | None = None,
+    write_allowed: Callable[[], bool] | None = None,
     transient_failure_recoverable: bool = False,
 ) -> MatrixSendOutcome:
     """Replay a durable payload as frozen, with only the usual wire encoding of tool markers."""
-    room_encrypted = await resolve_room_encryption_outcome(client, room_id, operation=operation)
+    room_encrypted = await resolve_room_encryption_outcome(
+        client,
+        room_id,
+        operation=operation,
+        verify_plaintext=wire_event_type == "m.room.message",
+    )
     if isinstance(room_encrypted, MatrixDeliveryFailure):
         return room_encrypted
+    current_event_type = "m.room.encrypted" if room_encrypted and message_type != "m.reaction" else message_type
+    if wire_event_type is not None and current_event_type != wire_event_type:
+        return MatrixDeliveryFailure(
+            MatrixDeliveryFailureKind.ENCRYPTION_GUARD,
+            "Room encryption changed the event type of the reserved transaction",
+        )
     cache_bypass = client.rooms.get(room_id) is None and not room_encrypted
     return await _deliver_prepared_message(
         client,
@@ -476,7 +501,8 @@ async def send_frozen_outcome(
         message_type=message_type,
         operation=operation,
         transaction_id=transaction_id,
-        write_allowed=None,
+        wire_event_type=wire_event_type,
+        write_allowed=write_allowed,
         transient_failure_recoverable=transient_failure_recoverable,
     )
 
@@ -542,6 +568,7 @@ async def _deliver_prepared_message(
     transaction_id: str | None,
     write_allowed: Callable[[], bool] | None,
     transient_failure_recoverable: bool,
+    wire_event_type: str | None = None,
 ) -> MatrixSendOutcome:
     content_sent = prepared.content
     cache_bypass = prepared.cache_bypass
@@ -552,16 +579,22 @@ async def _deliver_prepared_message(
         message_type=message_type,
         cache_bypass=cache_bypass,
     )
-    response = await _send_prepared_room_message(
-        client,
-        room_id,
-        content_sent,
-        message_type=message_type,
-        cache_bypass=cache_bypass,
-        operation=operation,
-        transaction_id=transaction_id,
-        write_allowed=write_allowed,
-    )
+    if (write_allowed is not None or wire_event_type is not None) and isinstance(client, MindRoomAsyncClient):
+        transaction_id = transaction_id or str(uuid4())
+        scope = client.scoped_room_send(room_id, transaction_id, write_allowed, wire_event_type=wire_event_type)
+    else:
+        scope = nullcontext()
+    with scope:
+        response = await _send_prepared_room_message(
+            client,
+            room_id,
+            content_sent,
+            message_type=message_type,
+            cache_bypass=cache_bypass,
+            operation=operation,
+            transaction_id=transaction_id,
+            write_allowed=write_allowed,
+        )
     if response is None:
         emit_timing_event(
             "Matrix send timing",

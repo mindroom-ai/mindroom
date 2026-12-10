@@ -41,6 +41,7 @@ from mindroom.hooks.sender import send_matrix_message
 from mindroom.matrix import _owned_session, client_session
 from mindroom.matrix.client_delivery import send_frozen_outcome, send_message_result, send_room_event_result
 from mindroom.matrix.client_session import (
+    MatrixRoomSendAbortedError,
     MindRoomAsyncClient,
     PermanentMatrixStartupError,
     _MatrixTransportShutdownError,
@@ -169,6 +170,22 @@ async def test_frozen_send_replays_original_provenance_inside_a_different_tool_t
         tx_id="tx",
         ignore_unverified_devices=True,
     )
+
+
+@pytest.mark.asyncio
+async def test_scoped_room_send_refuses_a_wire_type_change_at_transport() -> None:
+    """A transaction pinned to plaintext must not start a PUT if nio instead prepared encrypted content."""
+    room_id = "!room:example.org"
+    client = MindRoomAsyncClient("https://example.org", "@mindroom_agent:example.org")
+    request = AsyncMock()
+    client.client_session = Mock(spec=aiohttp.ClientSession, request=request)
+    method, path, data = nio.Api.room_send("", room_id, "m.room.encrypted", {}, "tx")
+    with (
+        client.scoped_room_send(room_id, "tx", lambda: True, wire_event_type="m.room.message"),
+        pytest.raises(MatrixRoomSendAbortedError),
+    ):
+        await client.send(method, path, data)
+    request.assert_not_awaited()
 
 
 @pytest.mark.asyncio
