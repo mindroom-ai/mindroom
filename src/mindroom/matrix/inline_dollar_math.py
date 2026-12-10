@@ -6,11 +6,7 @@ from string import punctuation
 __all__ = ["match_inline_dollar"]
 
 _ASCII_WHITESPACE = " \t\n\r\f\v"
-_PRICE_SEPARATORS = _ASCII_WHITESPACE + "\u2014\u2013,:;+.-"
-_ASCII_WHITESPACE_RUN = re.compile(r"[ \t\n\r\f\v]+")
-_TEX_SPACING_SYMBOLS = ",:;! "
-_ARITHMETIC_OPERATORS = frozenset("+-*/=")
-_ASCII_WORD = re.compile(r"[A-Za-z]+")
+_ASCII_LETTER = re.compile(r"[A-Za-z]")
 _CURRENCY_AMOUNT = r"(?:\.[0-9]+|(?:[0-9]{1,3}(?:[.,][0-9]{3})+|[0-9]+)(?:[.,][0-9]+)?)"
 _CURRENCY_AMOUNT_START = re.compile(_CURRENCY_AMOUNT)
 _RATE_SUFFIX = re.compile(r"/[A-Za-z][A-Za-z0-9-]*")
@@ -83,96 +79,44 @@ def _completed_formatted_price(source: str, start: int, rest: str) -> bool:
     return False
 
 
-def _skip_price_layout(rest: str, *, allow_markers: bool) -> int:
-    pos = 0
-    while pos < len(rest):
-        if rest[pos] in _PRICE_SEPARATORS:
-            pos += 1
-        elif rest.startswith("\\\\", pos):
-            pos += 2
-        else:
-            marker_end = _marker_end(rest, pos) if allow_markers else pos
-            if marker_end == pos:
-                break
-            pos = marker_end
-    return pos
+def _closing_dollar_is_currency_symbol(content: str, source: str, end: int, limit: int) -> bool:
+    idx = len(content)
+    if content[-1] == "/" and not _is_backslash_escaped(content, idx - 1):
+        return True
 
+    # Read an optional region and one whole emphasis run before the dollar.
+    while idx > 0 and len(content) - idx < 3 and "A" <= content[idx - 1] <= "Z":
+        idx -= 1
+    region_len = len(content) - idx
+    marker = ""
+    if idx > 0 and (char := content[idx - 1]) in "*_~":
+        raw_start = idx - 1
+        while raw_start > 0 and content[raw_start - 1] == char:
+            raw_start -= 1
+        marker_start = raw_start + 1 if _is_backslash_escaped(content, raw_start) else raw_start
+        size = idx - marker_start
+        valid = size == 2 if char == "~" else 1 <= size <= 3
+        if valid and (marker_start == 0 or content[marker_start - 1] != char):
+            marker = content[marker_start:idx]
+            idx = marker_start
 
-def _price_to_symbol_bridge(rest: str, source: str, end: int, limit: int) -> bool:
-    # A bracket may introduce a currency symbol, with optional emphasis and region.
-    pos = _skip_price_layout(rest, allow_markers=True)
-    if pos < len(rest) and rest[pos] in "([{":
-        pos = _marker_end(rest, pos + 1)
-        if pos == len(rest) or (len(rest) - pos <= 3 and _ASCII_WORD.fullmatch(rest, pos)):
-            return True
-
-    # Without a bracket, require both a separator and evidence after the dollar.
-    pos = _skip_price_layout(rest, allow_markers=False)
-    marker_end = _marker_end(rest, pos)
-    if not pos or marker_end == pos or len(rest) - marker_end > 3:
+    if idx == 0:
         return False
-    if not all("A" <= char <= "Z" for char in rest[marker_end:]):
+    before = content[idx - 1]
+    bracket = "([{".find(before) if not _is_backslash_escaped(content, idx - 1) else -1
+    non_math_separators = "\u2014\u2013,:;"
+    before_is_sep = before in _ASCII_WHITESPACE + non_math_separators + "-"
+    if end + 1 < limit and source[end] == "/" and _ASCII_LETTER.match(source, end + 1):
+        return bracket >= 0 or (
+            before_is_sep and (bool(marker) or region_len >= 2 or (region_len >= 1 and before in non_math_separators))
+        )
+
+    # A standalone symbol needs its matching brackets or emphasis on the right.
+    if bracket >= 0:
+        marker += ")]}"[bracket]
+    elif not before_is_sep:
         return False
-    return (end + 1 < limit and source[end] == "/" and _ASCII_WORD.fullmatch(source, end + 1, end + 2) is not None) or (
-        source.startswith(rest[pos:marker_end], end, limit)
-    )
-
-
-def _has_loose_prose_word(text: str) -> bool:
-    coeff_paren_depth = 1 if text.startswith("(") else 0
-    pos = coeff_paren_depth
-    last_non_ws = "(" if coeff_paren_depth else ""
-    depth = 0
-    has_prose = False
-    after_tex_space = False
-    factor_has_script = False
-    while pos < len(text):
-        char = text[pos]
-        if char == "\\":
-            control_word = _ASCII_WORD.match(text, pos + 1)
-            if control_word and control_word.end() - pos > 2:
-                return False  # Explicit TeX overrides loose prose, even inside braces.
-            if depth == 0:
-                after_tex_space = pos + 1 < len(text) and text[pos + 1] in _TEX_SPACING_SYMBOLS
-                last_non_ws = ""
-            pos += 2
-            continue
-        if char in "{}":
-            depth = depth + 1 if char == "{" else max(0, depth - 1)
-            after_tex_space = False
-            pos += 1
-            continue
-        if depth > 0:
-            pos += 1
-            continue
-
-        if coeff_paren_depth and char in "()":
-            coeff_paren_depth += 1 if char == "(" else -1
-        whitespace = _ASCII_WHITESPACE_RUN.match(text, pos)
-        if whitespace:
-            prev_factor_has_script = factor_has_script
-            factor_has_script = False
-            pos = whitespace.end()
-            word = _ASCII_WORD.match(text, pos)
-            if word:
-                word_end = word.end()
-                licensed_coeff = coeff_paren_depth > 0 and last_non_ws in _ARITHMETIC_OPERATORS
-                is_diff = word_end - pos == 2 and text[pos] == "d" and "a" <= text[pos + 1] <= "z"
-                licensed_diff = is_diff and (after_tex_space or (word_end == len(text) and prev_factor_has_script))
-                has_prose = has_prose or (
-                    word_end - pos >= 2
-                    and not text.startswith(("(", "_", "^"), word_end)
-                    and not (licensed_coeff or licensed_diff)
-                )
-                after_tex_space = False
-                last_non_ws = text[word_end - 1]
-                pos = word_end
-            continue
-        factor_has_script = factor_has_script or char in "^_"
-        after_tex_space = False
-        last_non_ws = char
-        pos += 1
-    return has_prose
+    return bool(marker) and source.startswith(marker, end, limit)
 
 
 def _is_currency_like_inline_math(content: str, source: str, start: int, end: int, limit: int) -> bool:
@@ -190,11 +134,9 @@ def _is_currency_like_inline_math(content: str, source: str, start: int, end: in
     h_end = range_tail.end() if range_tail else 0
     rate_suffix = _RATE_SUFFIX.match(after_amount, h_end)
     rest = after_amount[rate_suffix.end() if rate_suffix else h_end :]
-    if _completed_formatted_price(source, start, rest) or _price_to_symbol_bridge(rest, source, end, limit):
+    if _completed_formatted_price(source, start, rest):
         return True
-    if content[-1] in "/{" and not _is_backslash_escaped(content, len(content) - 1):
-        return True
-    return _has_loose_prose_word(after_amount)
+    return _closing_dollar_is_currency_symbol(content, source, end, limit)
 
 
 def match_inline_dollar(source: str, start: int, limit: int) -> tuple[int, str] | None:

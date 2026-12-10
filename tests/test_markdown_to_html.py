@@ -214,6 +214,12 @@ def test_non_math_markdown_escaping_behavior_is_unchanged() -> None:
         r"2 \oint_C z^2\, dz",
         ".99x^2",
         "1 - 2 = -1",
+        "1 + 2 = 3",
+        "0 < x < 1",
+        r"100\text{ USD}",
+        r"2\sin(x)",
+        r"2x\, dx + dy = 0",
+        "2y dx + 3x dy = 0",
         r"2y \, dx + 3x \, dy = 0",
         r"2 x^2\, dx",
         "2 e^{x + 1} dx",
@@ -249,6 +255,7 @@ def test_inline_dollar_match_preserves_math_content(content: str) -> None:
         "$1,000.00$",
         "$1.000,00$",
         "$.99$",
+        "$.50$",
         "$5 USD$",
         "$5usd!$",
         "$5 dollars$",
@@ -260,36 +267,30 @@ def test_inline_dollar_match_preserves_math_content(content: str) -> None:
         "$5-$10$",
         r"$5-\$10$",
         "$10 /$",
-        "$10 ($",
-        "$10[$",
-        "$10{$",
+        "$10 ($)",
+        "$10 [$]",
+        "$10 {$}",
         "$10 [__CA$/unit__]",
         "$10 (~~ABC$~~)",
         "$5, **$/unit**",
         "$5-10/seat (**CA$/seat**)",
-        r"$5 + \\(x$",
         r"$5 \\/$",
-        r"$5 \\ per item$",
-        r"$5 \n per item$",
-        r"$5 \, per item$",
-        "$5(for example)$",
-        "$10 for each$",
-        "$10 (tax + fees)$",
-        "$10(2 + 1) per item$",
-        "$10 per item$",
-        "$10 for e^x dx$",
-        "$10 + 5 per item$",
-        "$10 do$",
-        "$10 dx$",
-        r"$2 \\int_0^1 x dx$",
-        "$10 e^x dx + 1$",
-        "$10 e^x + dx$",
-        r"$5 \{ for each}$",
-        "$5_{x} per item$",
+        "$5/$",
+        "$5+$10$",
+        "$12.50 on `$HOME/app` and $4.00.",
+        "$5 \u2014 CA$/unit",
+        "$5 - CA$/unit",
+        "$5:C$/unit",
+        "$5 to **$/unit**",
+        "$5 on ($/unit)",
+        "$5 on items/$",
+        "$5 per item (**CA$**)",
+        "$5 per item (US$)",
+        "$5 ($)",
     ],
 )
 def test_inline_dollar_match_rejects_currency_like_spans(source: str) -> None:
-    """Price notation and numeric-leading prose are left to regular Markdown parsing."""
+    """Positive currency evidence leaves the candidate to regular Markdown parsing."""
     assert match_inline_dollar(source, 0, len(source)) is None
 
 
@@ -343,6 +344,15 @@ def test_inline_dollar_match_respects_the_parser_range() -> None:
         ("foo_bar $5_$", "5_"),
         ("$10^6$/s", "10^6"),
         ("$2 + 2$/unit", "2 + 2"),
+        ("$5 + C$/s", "5 + C"),
+        ("$2x$/s", "2x"),
+        ("$5 - C$/s", "5 - C"),
+        ("$5 [$/", "5 ["),
+        ("$5 [CA$)", "5 [CA"),
+        ("$5 (****CA$/unit", "5 (****CA"),
+        (r"$5 \(CA$/unit", r"5 \(CA"),
+        ("$2x [$", "2x ["),
+        ("$2x {$", "2x {"),
         ("$5 — **CA$", "5 — **CA"),
     ],
 )
@@ -352,12 +362,17 @@ def test_inline_dollar_match_keeps_math_near_formatting_and_units(source: str, c
     assert match_inline_dollar(source, start, len(source)) == (start + len(content) + 2, content)
 
 
-def test_formatted_currency_bridge_respects_the_parser_range() -> None:
-    """A formatted currency bridge only uses suffixes inside the exclusive limit."""
+def test_closing_currency_symbol_respects_the_parser_range() -> None:
+    """A closing currency symbol only uses suffixes inside the exclusive limit."""
     source = "$5 — **CA$/unit**"
     end = source.index("/")
     assert match_inline_dollar(source, 0, end + 1) == (end, "5 — **CA")
     assert match_inline_dollar(source, 0, end + 2) is None
+
+    source = "$5 (**CA$**)"
+    end = source.index("$", 1) + 1
+    assert match_inline_dollar(source, 0, end + 2) == (end, "5 (**CA")
+    assert match_inline_dollar(source, 0, end + 3) is None
 
 
 @pytest.mark.parametrize("price", ["$5", "$5/mo", "$5/month", "$5/unit"])

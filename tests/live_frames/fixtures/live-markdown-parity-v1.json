@@ -53,6 +53,16 @@
       "html": "<p>$2y \\, dx + 3x \\, dy = 0$</p>\n"
     },
     {
+      "name": "inline differentials with mixed spacing",
+      "md": "$2x\\, dx + dy = 0$",
+      "html": "<p>$2x\\, dx + dy = 0$</p>\n"
+    },
+    {
+      "name": "inline differentials without TeX spacing",
+      "md": "$2y dx + 3x dy = 0$",
+      "html": "<p>$2y dx + 3x dy = 0$</p>\n"
+    },
+    {
       "name": "inline open interval with TeX spacing",
       "md": "$2x \\in ]0,\\,1[$",
       "html": "<p>$2x \\in ]0,\\,1[$</p>\n"
@@ -236,6 +246,41 @@
       "name": "bold price label with an earlier emphasis run",
       "md": "**Item A** — **Price: *about* $5** ($/unit)",
       "html": "<p><strong>Item A</strong> — <strong>Price: <em>about</em> $5</strong> ($/unit)</p>\n"
+    },
+    {
+      "name": "price followed by a regional dollar rate",
+      "md": "Price: $5 — CA$/unit",
+      "html": "<p>Price: $5 — CA$/unit</p>\n"
+    },
+    {
+      "name": "price and a separated dollar rate with intervening prose",
+      "md": "From $5 to **$/unit**",
+      "html": "<p>From $5 to <strong>$/unit</strong></p>\n"
+    },
+    {
+      "name": "price and a bracketed dollar rate with intervening prose",
+      "md": "Spent $5 on ($/unit)",
+      "html": "<p>Spent $5 on ($/unit)</p>\n"
+    },
+    {
+      "name": "price and a trailing per-dollar symbol",
+      "md": "Spent $5 on items/$",
+      "html": "<p>Spent $5 on items/$</p>\n"
+    },
+    {
+      "name": "price and a bracketed bold regional dollar sign",
+      "md": "Costs $5 per item (**CA$**)",
+      "html": "<p>Costs $5 per item (<strong>CA$</strong>)</p>\n"
+    },
+    {
+      "name": "price and a bracketed regional dollar sign",
+      "md": "Costs $5 per item (US$)",
+      "html": "<p>Costs $5 per item (US$)</p>\n"
+    },
+    {
+      "name": "price and a bracketed dollar sign",
+      "md": "Price: $5 ($)",
+      "html": "<p>Price: $5 ($)</p>\n"
     },
     {
       "name": "nonbreaking space after dollar leaves emphasis intact",
