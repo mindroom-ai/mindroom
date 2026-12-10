@@ -640,6 +640,18 @@ class _TurnControl:
             )
         return self.budget_stopped
 
+    @staticmethod
+    def _stage(state: LoopState, message: Message) -> tuple[LoopState, str]:
+        state.staged_message_ids.add(message.id)
+        state.messages.append(message)
+        return state, message.id
+
+    @staticmethod
+    def _unstage(state: LoopState, message_id: str, *, keep_message: bool = False) -> None:
+        if not keep_message:
+            state.messages[:] = [message for message in state.messages if message.id != message_id]
+        state.staged_message_ids.remove(message_id)
+
     async def before_compaction(self, state: LoopState) -> SendRequest | EndRun:
         if self.record_spend(state.record):
             return EndRun("interrupted")
@@ -650,9 +662,7 @@ class _TurnControl:
                 content=f"[Steering update]\n{update}",
                 meta=MessageMeta(parent_steering=True),
             )
-            self.staged = state, message.id, len(notes)
-            state.staged_message_ids.add(message.id)
-            state.messages.append(message)
+            self.staged = (*self._stage(state, message), len(notes))
         if self.jobs is not None and (runtime := self.jobs.session.runtime) is not None:
             session = self.jobs.session
             if ended := session.reserve_notices(await runtime.ended_for_owner(session.lead)):
@@ -662,19 +672,17 @@ class _TurnControl:
                     f'Background jobs ended:\n{text}\nUse job(action="collect") or job(action="wait") to read results.',
                     event="handoff",
                 )
-                self.staged_notice = state, message.id, ended
-                state.staged_message_ids.add(message.id)
-                state.messages.append(message)
+                self.staged_notice = (*self._stage(state, message), ended)
         return SendRequest()
 
     def request_started(self) -> None:
         self._finish_notice(delivered=True)
         if self.staged is not None:
             state, message_id, count = self.staged
-            state.staged_message_ids.remove(message_id)
+            self._unstage(state, message_id, keep_message=True)
             self.steering.drain(count)
             self.staged = None
-        if self.jobs is not None and not self.jobs.frozen and not self.steering.peek():
+        if self.jobs is not None and not self.jobs.frozen and not self.steering.has_pending:
             self.jobs.released.clear()
             self.jobs.binding_released.clear()
 
@@ -682,16 +690,14 @@ class _TurnControl:
         self._finish_notice(delivered=False)
         if self.staged is not None:
             state, message_id, _count = self.staged
-            state.messages[:] = [message for message in state.messages if message.id != message_id]
-            state.staged_message_ids.remove(message_id)
+            self._unstage(state, message_id)
             self.staged = None
 
     def _finish_notice(self, *, delivered: bool) -> None:
         if self.staged_notice is not None:
             assert self.jobs is not None
             state, message_id, ended = self.staged_notice
-            state.messages[:] = [message for message in state.messages if message.id != message_id]
-            state.staged_message_ids.remove(message_id)
+            self._unstage(state, message_id)
             self.jobs.session.finish_notices(ended, delivered=delivered)
             self.staged_notice = None
 
@@ -1268,25 +1274,21 @@ class HeadlessSession:
             if not workflow_problems(config, paths):
                 if opened.jobs is not None:
                     control.jobs = DetachedJobTurn(opened.jobs, turn.correlation_id)
+                bind_workflow = partial(
+                    partial,
+                    workdir=opened.workdir,
+                    mcp=opened.mcp,
+                    headers=partial(_headers_scope, agent, effective_headers),
+                )
                 authority = replace(
                     authority,
                     job_host=control.jobs,
                     workflow_host=HeadlessWorkflowHost(
                         lead=identity,
                         correlation_id=turn.correlation_id,
-                        execute=partial(
-                            execute_tool_workflow,
-                            workdir=opened.workdir,
-                            mcp=opened.mcp,
-                            headers=partial(_headers_scope, agent, effective_headers),
-                        ),
+                        execute=bind_workflow(execute_tool_workflow),
                         recover=recover_tool_workflows,
-                        prepare_job=partial(
-                            prepare_workflow_job,
-                            workdir=opened.workdir,
-                            mcp=opened.mcp,
-                            headers=partial(_headers_scope, agent, effective_headers),
-                        ),
+                        prepare_job=bind_workflow(prepare_workflow_job),
                     ),
                 )
             observer = None if on_event is None else _Events(on_event, include_reasoning).emit

@@ -138,7 +138,7 @@ async def current_ended_jobs() -> tuple[BackgroundJob, ...]:
         turn := current_detached_job_turn(authority.runtime_paths, current_execution_identity(), depth=0)
     ) is not None:
         runtime = turn.session.runtime
-        return () if runtime is None else await runtime.ended_for_owner(turn.lead)
+        return () if runtime is None else await runtime.ended_for_owner(turn.session.lead)
     context = get_tool_runtime_context()
     current = current_conversation()
     if context is None or current is None:

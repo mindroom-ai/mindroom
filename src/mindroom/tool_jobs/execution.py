@@ -55,7 +55,7 @@ from mindroom.tool_jobs.provenance import function_provenance
 from mindroom.tool_jobs.resources import current_execution_resources
 from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload, encode_tool_result
 from mindroom.tool_jobs.runtime import BackgroundOutcome, JobSpec, ManagedJobToolkit, call_job_id
-from mindroom.tool_jobs.settings import toolkit_is_background_excluded
+from mindroom.tool_jobs.settings import background_tool_jobs_enabled, toolkit_is_background_excluded
 from mindroom.tool_system.agent_tool_calls import cli_dispatch_active
 from mindroom.tool_system.call_record import record_call
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
@@ -90,7 +90,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.authoring import Toolkit
     from mindroom.tool_system.dynamic_toolkits import DefinitionProjector
     from mindroom.tool_system.invocation import CallResult, ToolCall, ToolMiddleware, ToolNext
-    from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.tool_system.runtime_context import DetachedRequesterContext, ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -301,26 +301,23 @@ def offered_definitions(actor: JobActor, definitions: Sequence[ToolSpec]) -> tup
     return _definition_projector(actor)(definitions)
 
 
-def _detached_turn(actor: JobActor) -> DetachedJobTurn | None:
-    authority = get_detached_requester_context()
-    if authority is None or actor.inline_only or actor.team:
+def _detached_turn(actor: JobActor, authority: DetachedRequesterContext) -> DetachedJobTurn | None:
+    if actor.inline_only or actor.team:
         return None
     return current_detached_job_turn(authority.runtime_paths, current_execution_identity(), depth=actor.depth)
 
 
-def _detached_workflow(tool: JobTool) -> bool:
-    if (tool.function.registered_toolkit, tool.function.name) != ("workflow", "workflow_write"):
-        return False
-    authority = get_detached_requester_context()
+def _detached_workflow(authority: DetachedRequesterContext, tool: JobTool) -> bool:
+    function = tool.function
     return (
-        isinstance(tool.toolkit, ManagedWorkflowToolkit)
-        and tool.function.offer_background_after
-        and tool.function.gate != ToolGate.JOB
-        and not tool.function.require_explicit_approval
+        (function.registered_toolkit, function.name) == ("workflow", "workflow_write")
+        and isinstance(tool.toolkit, ManagedWorkflowToolkit)
+        and function.offer_background_after
+        and function.gate != ToolGate.JOB
+        and not function.require_explicit_approval
         and not tool.sandboxed
-        and authority is not None
-        and authority.config.background_tool_jobs.enabled
-        and "workflow" not in authority.config.background_tool_jobs.exclude_toolkits
+        and background_tool_jobs_enabled(authority.config, authority.runtime_paths)
+        and not toolkit_is_background_excluded("workflow", authority.config, authority.runtime_paths)
     )
 
 
@@ -328,14 +325,14 @@ def _definition_projector(actor: JobActor) -> DefinitionProjector:
     """Capture the caller's policy now, before a tool runs in a job of its own."""
     scope = _job_scope()
     if scope is None:
-        turn = _detached_turn(actor)
-        if turn is not None and not turn.frozen and any(map(_detached_workflow, actor.tools.values())):
-            return partial(
-                _project_definitions,
-                managed={"workflow_write": None},
-                managed_descriptions={},
-                service_tools=set(),
-            )
+        authority = get_detached_requester_context()
+        if (
+            authority is not None
+            and (turn := _detached_turn(actor, authority)) is not None
+            and not turn.frozen
+            and any(_detached_workflow(authority, tool) for tool in actor.tools.values())
+        ):
+            return partial(_project_definitions, managed={"workflow_write": None})
         return tuple
     if actor.inline_only:
         return tuple
@@ -421,14 +418,14 @@ async def _admit(actor: JobActor, inner: Sequence[ToolMiddleware], call: ToolCal
     service = read_service(call.function, call.arguments)
     # A call that asks for its approval as its job never runs without becoming one.
     job_approval = call.function.gate is ToolGate.JOB
-    authority = get_detached_requester_context()
-    if scope is None and authority is not None and authority.job_host is not None:
-        return await _admit_detached(actor, inner, call, call_next, job_call, service=service)
     if scope is None or job_call is None:
         if service:
             raise ValueError(SERVICE_REQUIRES_MANAGED_CALL)
         if job_approval:
             raise ValueError(_UNASKABLE)
+        authority = get_detached_requester_context()
+        if scope is None and authority is not None and authority.job_host is not None:
+            return await _admit_detached(actor, authority, inner, call, call_next, job_call)
         job_checkpoint()
         check_current_execution_authority()
         return await _run_here(call_next, call.arguments, unassembled=job_call is None)
@@ -465,26 +462,19 @@ async def _admit(actor: JobActor, inner: Sequence[ToolMiddleware], call: ToolCal
 
 async def _admit_detached(
     actor: JobActor,
+    authority: DetachedRequesterContext,
     inner: Sequence[ToolMiddleware],
     call: ToolCall,
     call_next: ToolNext,
     job_call: JobCall | None,
-    *,
-    service: bool,
 ) -> object:
-    if service:
-        raise ValueError(SERVICE_REQUIRES_MANAGED_CALL)
-    if call.function.gate is ToolGate.JOB:
-        raise ValueError(_UNASKABLE)
-    authority = get_detached_requester_context()
-    assert authority is not None
-    owner, turn = current_execution_identity(), _detached_turn(actor)
+    owner, turn = current_execution_identity(), _detached_turn(actor, authority)
     application_wait = _declares_background_after(call.function.parameters)
     managed = (
         not application_wait
         and turn is not None
         and job_call is not None
-        and _detached_workflow(job_call.tool)
+        and _detached_workflow(authority, job_call.tool)
         and call.arguments.get("action") in ("start", "resume")
     )
     background_after = None if application_wait else read_background_after(call.arguments, owned_execution=False)
@@ -531,20 +521,20 @@ async def _admit_detached(
     )
 
 
-def _wait_budget(call: ToolCall, *, mode: ToolWaitMode, depth: int, inline_only: bool = False) -> float | None:
+def _wait_budget(call: ToolCall, *, mode: ToolWaitMode, depth: int, inline_only: bool) -> float | None:
     """Return how long the caller waits for this call's job, or raise ValueError for an unusable budget."""
-    background_after = None
-    if mode != "native":
-        if _declares_background_after(call.function.parameters):
-            msg = (
-                f"Tool {call.function.name!r} declares its own {BACKGROUND_AFTER} parameter. "
-                "Rename it or add its toolkit to background_tool_jobs.exclude_toolkits."
-            )
-            raise ValueError(msg)
-        background_after = read_background_after(
-            call.arguments,
-            owned_execution=inline_only or job_owns_execution() or depth > 0,
+    if mode == "native":
+        return None
+    if _declares_background_after(call.function.parameters):
+        msg = (
+            f"Tool {call.function.name!r} declares its own {BACKGROUND_AFTER} parameter. "
+            "Rename it or add its toolkit to background_tool_jobs.exclude_toolkits."
         )
+        raise ValueError(msg)
+    background_after = read_background_after(
+        call.arguments,
+        owned_execution=inline_only or job_owns_execution() or depth > 0,
+    )
     if call.function.require_explicit_approval and background_after is not None:
         msg = f"{BACKGROUND_AFTER} is not supported for tools that require explicit approval"
         raise ValueError(msg)
@@ -589,7 +579,7 @@ async def _call_job(
     function: ToolFunction,
     job_call: JobCall,
     detached: JobCall,
-    scope: _JobScope | DetachedJobTurn,
+    context: ToolRuntimeContext | None,
     runtime: ToolJobRuntime,
     owner: ToolExecutionIdentity,
     *,
@@ -613,7 +603,7 @@ async def _call_job(
             raise _JobCallError(job)
         if job is not None:
             return job
-    if not isinstance(scope, _JobScope):
+    if context is None:
         msg = "This detached call cannot become a background job."
         raise _JobCallError(msg)
     # The job's state changes are read against the copy it starts from, so a key a sibling adds to the live state
@@ -625,16 +615,16 @@ async def _call_job(
     async def ask_approval() -> ToolJobApproval:
         # The policy and approver current when the job asks decide, as for a paused reply.
         decision = await ask_tool_call_approval(
-            scope.runtime,
+            runtime,
             job_id,
             detached,
             owner=owner,
-            config=scope.context.current_config,
-            runtime_paths=scope.context.runtime_paths,
+            config=context.current_config,
+            runtime_paths=context.runtime_paths,
             response_event_id=response_event_id,
         )
         if decision.approved:
-            scope.runtime.finish_pre_execution_approval(job_id)
+            runtime.finish_pre_execution_approval(job_id)
         return decision
 
     approval = ask_approval if function.gate is ToolGate.JOB else None
@@ -669,11 +659,14 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
     ``function`` is the function the loop called, which a tool's job runs; a subagent call's job runs the child its
     toolkit prepares (``_call_job``). ``job_call`` holds the call's grant.
     """
-    turn = None if isinstance(scope, _JobScope) else scope
     if isinstance(scope, _JobScope):
+        turn = None
         context, runtime, resources = scope.context, scope.runtime, scope.resources
+        source_event_id, source_kind, silent = context.membership_turn_id, context.source_kind, context.silent
     else:
-        context, runtime, resources = None, scope.session.runtime, current_execution_resources()
+        turn = scope
+        context, runtime, resources = None, turn.session.runtime, current_execution_resources()
+        source_event_id, source_kind, silent = turn.correlation_id, None, False
         if resources is None:
             msg = "Managed tool execution requires a live response resource scope"
             raise ValueError(msg)
@@ -709,7 +702,7 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
                     function,
                     job_call,
                     detached,
-                    scope,
+                    context,
                     runtime,
                     owner,
                     job_id=job_id,
@@ -727,13 +720,9 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
                         depth=depth,
                         kind=job.kind,
                         toolkit_name=job.toolkit_name,
-                        source_event_id=context.membership_turn_id
-                        if context is not None
-                        else None
-                        if turn is None
-                        else turn.correlation_id,
-                        source_kind=None if context is None else context.source_kind,
-                        silent=False if context is None else context.silent,
+                        source_event_id=source_event_id,
+                        source_kind=source_kind,
+                        silent=silent,
                         adapter=job.adapter,
                         owner=owner,
                         operation=partial(_releasing, reference, job.operation, function.name),
@@ -771,7 +760,7 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
                 job_id,
                 owner=owner,
                 depth=depth,
-                timeout=background_after if turn is None or deadline is None else max(0.0, deadline - clock()),
+                timeout=background_after if deadline is None else max(0.0, deadline - clock()),
                 claim=claim,
                 approval_timeout=current_approval_wait_timeout(),
                 work_timeout=_default_wait(function, job_kind=job.kind, service=service)

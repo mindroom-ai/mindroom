@@ -1427,9 +1427,9 @@ class WorkflowEngine:
         run_id: str,
         publish: Callable[[int], Awaitable[None]],
         *,
-        revision: int = 0,
+        revision: int,
     ) -> AsyncIterator[None]:
-        """Publish only committed settlements, batching adjacent commits without polling or reading node rows."""
+        """Batch committed settlements without polling node rows, and flush the latest cursor on exit."""
         loop = asyncio.get_running_loop()
         changed = asyncio.Event()
         stop = False
@@ -1456,12 +1456,9 @@ class WorkflowEngine:
                 if stop and revision == current:
                     return
 
-        def wake() -> None:
-            loop.call_soon_threadsafe(settled)
-
         task = asyncio.create_task(forward(), name=f"workflow-progress:{run_id}")
         try:
-            with self.store.observe_node_settlements(run_id, wake):
+            with self.store.observe_node_settlements(run_id, partial(loop.call_soon_threadsafe, settled)):
                 yield
         finally:
             stop = True

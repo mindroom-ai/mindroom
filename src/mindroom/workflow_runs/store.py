@@ -107,6 +107,9 @@ _RUN_UPDATE_FIELDS = frozenset(field.name for field in fields(WorkflowRun)) - {
     *_OWNER_COLUMNS,
 }
 _ENDED_NODE_STATES = frozenset(WorkflowNodeState) - LIVE_NODE_STATES
+type _SettlementListener = Callable[[], object]
+
+_NOT_FAN_OUT = "members_json = 'null'"
 # What a stamp may change on a node: never its identity, its generation, or its outcome.
 _NODE_STAMP_FIELDS = frozenset(
     {"state", "waiting_on", "handle", "attempt", "stale", "label", "name", "phase", "members"}
@@ -200,7 +203,7 @@ class WorkflowRunStore:
         # Told the run of each write that changed what the run shows, after the write is saved, on the writer's thread.
         self.on_change: Callable[[str], None] | None = None
         self._settlement_lock = Lock()
-        self._settlement_listeners: dict[str, Callable[[], None]] = {}
+        self._settlement_listeners: dict[str, _SettlementListener] = {}
         # On the writer's thread, just before committing a new reservation or change of owner.
         self.before_admission_commit: Callable[[], None] | None = None
         self._local = _ThreadConnection()
@@ -490,7 +493,7 @@ class WorkflowRunStore:
             ]
 
     @contextmanager
-    def observe_node_settlements(self, run_id: str, settled: Callable[[], None]) -> Iterator[None]:
+    def observe_node_settlements(self, run_id: str, settled: _SettlementListener) -> Iterator[None]:
         """Observe commits for an owned run. A resumed run may take over before its old job finishes delivery."""
         with self._settlement_lock:
             self._settlement_listeners[run_id] = settled
@@ -501,9 +504,20 @@ class WorkflowRunStore:
                 if self._settlement_listeners.get(run_id) is settled:
                     del self._settlement_listeners[run_id]
 
-    def _settlement_listener(self, run_id: str) -> Callable[[], None] | None:
+    def _settlement_listener(self, run_id: str) -> _SettlementListener | None:
         with self._settlement_lock:
             return self._settlement_listeners.get(run_id)
+
+    def _write_notifying[T](
+        self,
+        run_id: str,
+        write: Callable[[WorkflowConnection], tuple[T, _SettlementListener | None]],
+    ) -> T:
+        """Fire the listener captured by the fenced write only after commit."""
+        result, settled = self.write(write, run_id=run_id, changed=run_id)
+        if settled is not None:
+            settled()
+        return result
 
     def put_node(self, node: WorkflowNode, epoch: int, *, dirty_after: bool = False) -> WorkflowNode:
         """Claim a new key, or the next generation of a saved one, for the holder of *epoch*; return the node as stored.
@@ -514,7 +528,7 @@ class WorkflowRunStore:
         settled, the same write makes what earlier attempts left after the node run again (`_forget_after`).
         """
 
-        def save(connection: WorkflowConnection) -> tuple[WorkflowNode, Callable[[], None] | None]:
+        def save(connection: WorkflowConnection) -> tuple[WorkflowNode, _SettlementListener | None]:
             _fenced(connection, node.run_id, epoch)
             saved = connection.execute(
                 "SELECT seq, generation FROM workflow_nodes WHERE run_id = ? AND key = ?",
@@ -552,10 +566,7 @@ class WorkflowRunStore:
             )
             return stored, settled
 
-        stored, settled = self.write(save, run_id=node.run_id, changed=node.run_id)
-        if settled is not None:
-            settled()
-        return stored
+        return self._write_notifying(node.run_id, save)
 
     def save_dispatched(self, node: WorkflowNode, epoch: int, *, dirty_after: bool = True) -> WorkflowNode | None:
         """Persist a dispatched *node*: insert when unsaved (`seq == 0`), or update an already-saved generation."""
@@ -655,8 +666,8 @@ class WorkflowRunStore:
         """Count actual settled work in a run, excluding already-complete structural fan-out rows."""
         with self.read_connection() as connection:
             row = connection.execute(
-                "SELECT count(*) AS count FROM workflow_nodes WHERE run_id = ? AND stale = 0 "
-                "AND members_json = 'null' AND state NOT IN (?, ?, ?)",
+                "SELECT count(*) AS count FROM workflow_nodes WHERE run_id = ? AND stale = 0 "  # noqa: S608
+                f"AND {_NOT_FAN_OUT} AND state NOT IN (?, ?, ?)",
                 (run_id, *sorted(LIVE_NODE_STATES)),
             ).fetchone()
             assert row is not None
@@ -712,13 +723,12 @@ class WorkflowRunStore:
             msg = f"A node settles into an ended state, not {state}."
             raise WorkflowRunStoreError(msg)
 
-        def settle(connection: WorkflowConnection) -> tuple[bool, Callable[[], None] | None]:
+        def settle(connection: WorkflowConnection) -> tuple[bool, _SettlementListener | None]:
             _fenced(connection, run_id, epoch)
             pg = isinstance(connection, PostgresConnection)
             saved = connection.execute(
-                "SELECT seq, state, result_file, attempt, links_json, members_json = 'null' AS counts_settlement "
-                "FROM workflow_nodes "
-                "WHERE run_id = ? AND key = ? AND generation = ?",
+                f"SELECT seq, state, result_file, attempt, links_json, {_NOT_FAN_OUT} AS counts_settlement "  # noqa: S608
+                "FROM workflow_nodes WHERE run_id = ? AND key = ? AND generation = ?",
                 (run_id, key, generation),
             ).fetchone()
             if saved is None or saved["result_file"] is not None:
@@ -753,10 +763,7 @@ class WorkflowRunStore:
             # Capture the listener while fenced, not later when a new job could already own this run.
             return True, self._settlement_listener(run_id) if saved["counts_settlement"] else None
 
-        changed, on_commit = self.write(settle, run_id=run_id, changed=run_id)
-        if changed and on_commit is not None:
-            on_commit()
-        return changed
+        return self._write_notifying(run_id, settle)
 
     def result_size(self, node: WorkflowNode) -> int:
         """Return the encoded result size without opening or fetching a spill body."""

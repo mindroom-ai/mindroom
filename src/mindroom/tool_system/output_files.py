@@ -705,25 +705,27 @@ def with_output_files(function: ToolFunction, policy: ToolOutputFilePolicy) -> T
     argument itself, by its entrypoint or its schema, stays as it is too. So does a function that can stop the run
     (``controls_run``): its result answers the run, and a saved one would be a receipt that no longer stops it.
     """
-    parameters = inspect.signature(function.entrypoint).parameters
+    entry_parameters = inspect.signature(function.entrypoint).parameters
     properties = function.parameters.get("properties")
     if function.strict or function.controls_run:
         return function
-    if OUTPUT_PATH_ARGUMENT in parameters or (isinstance(properties, Mapping) and OUTPUT_PATH_ARGUMENT in properties):
+    if OUTPUT_PATH_ARGUMENT in entry_parameters or (
+        isinstance(properties, Mapping) and OUTPUT_PATH_ARGUMENT in properties
+    ):
         logger.debug(
             "tool_output_path_argument_collision",
             function_name=function.name,
             argument_name=OUTPUT_PATH_ARGUMENT,
         )
         return function
-    entrypoint = _handling_output_files(function.entrypoint, policy, tool_name=function.name)
-    if not function.offer_output_path:
-        return replace(function, strict=False, entrypoint=entrypoint, output_file_policy=policy)
+    parameters = function.parameters
+    if function.offer_output_path:
+        parameters = with_optional_output_path(parameters, tools_use_workdir=policy.tools_use_workdir)
     return replace(
         function,
-        parameters=with_optional_output_path(function.parameters, tools_use_workdir=policy.tools_use_workdir),
+        parameters=parameters,
         strict=False,
-        entrypoint=entrypoint,
+        entrypoint=_handling_output_files(function.entrypoint, policy, tool_name=function.name),
         output_file_policy=policy,
     )
 

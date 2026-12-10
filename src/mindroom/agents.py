@@ -1543,7 +1543,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
         enabled=not sandboxed
         and narrowed_tools is None
         and background_tool_jobs_enabled(config, runtime_paths)
-        and (not headless_workflow or (calls_as_jobs and tool_function_filter is None and persona_tools is None)),
+        and (not headless_workflow or (calls_as_jobs and tool_function_filter is None)),
         output_file_policy=output_file_policy,
     )
     if controls is not None:
@@ -2743,7 +2743,6 @@ def create_agent(
                 or agent_mode == "minimal"
                 or narrowed_tools is not None
                 or tool_function_filter is not None
-                or (persona is not None and persona.tools is not None)
             ),
         )
         if background_tool_jobs_enabled(config, runtime_paths)

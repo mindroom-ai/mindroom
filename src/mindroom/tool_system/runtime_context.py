@@ -1074,8 +1074,16 @@ def tool_runtime_context(context: ToolRuntimeContext | None) -> Iterator[None]:
 @contextmanager
 def detached_tool_scope(identity: ToolExecutionIdentity | None) -> Iterator[None]:
     """Run as ``identity`` without inheriting a Matrix context or a custom-event emission scope."""
-    authority = get_detached_requester_context()
-    if authority is not None and authority.job_host is not None and identity != authority.job_host.lead:
+    with _detached_tool_scope(identity, get_detached_requester_context()):
+        yield
+
+
+@contextmanager
+def _detached_tool_scope(
+    identity: ToolExecutionIdentity | None,
+    authority: DetachedRequesterContext | None,
+) -> Iterator[None]:
+    if authority is not None and authority.job_host is not None and identity != authority.job_host.session.lead:
         authority = replace(authority, job_host=None)
     with detached_requester_context(authority), tool_runtime_context(None), bind_detached_execution_identity(identity):
         # Batch hooks can run here before a new tool call replaces the enclosing call frame.
@@ -1092,7 +1100,7 @@ def detached_authority_scope(
     execution_identity: ToolExecutionIdentity,
 ) -> Iterator[None]:
     """Rebind a detached requester's authority for its prepared tools without inheriting an enclosing room."""
-    with detached_requester_context(context), detached_tool_scope(execution_identity):
+    with _detached_tool_scope(execution_identity, context):
         yield
 
 

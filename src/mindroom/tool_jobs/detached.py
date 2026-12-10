@@ -13,7 +13,14 @@ from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.delegation.lifecycle import running_child_run
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.tool_jobs.control import job_owns_execution
-from mindroom.tool_jobs.runtime import DETACHED_WORKFLOW_ADMISSION, JobAccessError, ManagedJobToolkit, ToolJobRuntime
+from mindroom.tool_jobs.runtime import (
+    CLOSED_DETACHED_ADMISSION,
+    DETACHED_WORKFLOW_ADMISSION,
+    JobAccessError,
+    ManagedJobToolkit,
+    ToolJobRuntime,
+    no_retained_cleanup,
+)
 from mindroom.tool_system.agent_tool_calls import cli_dispatch_active
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 
@@ -26,10 +33,6 @@ if TYPE_CHECKING:
 
 
 __all__ = ["DetachedJobTurn", "DetachedSessionJobs", "ManagedWorkflowToolkit", "current_detached_job_turn"]
-
-
-async def _no_retained_cleanup(_job: BackgroundJob) -> None:
-    """The operation owns its workflow and finishes tearing it down before settling."""
 
 
 def _deny_execution(*_: object) -> None:
@@ -73,7 +76,7 @@ class DetachedSessionJobs:
                         store,
                         grant=self._grant,
                         authorize_execution=_deny_execution,
-                        cancel=_no_retained_cleanup,
+                        cancel=no_retained_cleanup,
                     )
                     allocation.push_async_callback(runtime.shutdown)
                     self._stack.push_async_callback(allocation.pop_all().aclose)
@@ -146,17 +149,11 @@ class DetachedJobTurn:
         self._idle = asyncio.Event()
         self._idle.set()
 
-    @property
-    def lead(self) -> ToolExecutionIdentity:
-        """Return the session's canonical execution identity."""
-        return self.session.lead
-
     @contextmanager
     def admission(self) -> Iterator[None]:
         """Register in-flight preparation until durable acceptance has registered or unwound."""
         if self.frozen:
-            msg = "This headless send no longer accepts background jobs."
-            raise JobAccessError(msg)
+            raise JobAccessError(CLOSED_DETACHED_ADMISSION)
         self._admissions += 1
         self._idle.clear()
         try:
@@ -195,7 +192,7 @@ class DetachedJobTurn:
         try:
             await self._idle.wait()
             if self.session.runtime is not None:
-                await self.session.runtime.cancel_and_drain_owned(owner=self.lead, depth=0)
+                await self.session.runtime.cancel_and_drain_owned(owner=self.session.lead)
         finally:
             self.closed = True
 
@@ -214,7 +211,7 @@ def current_detached_job_turn(
         or turn.closed
         or owner is None
         or owner.channel != "headless"
-        or owner != turn.lead
+        or owner != turn.session.lead
         or paths != authority.runtime_paths
         or get_tool_runtime_context() is not None
         or depth != 0

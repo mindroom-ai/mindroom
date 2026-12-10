@@ -185,10 +185,6 @@ _ALLOWED_BY_FUNCTION: dict[str, dict[str, frozenset[str]]] = {
     _WORKFLOW_READ: _READ_ALLOWED,
     _WORKFLOW_WRITE: _WRITE_ALLOWED,
 }
-_SIBLING_BY_FUNCTION: dict[str, tuple[str, dict[str, frozenset[str]]]] = {
-    _WORKFLOW_READ: (_WORKFLOW_WRITE, _WRITE_ALLOWED),
-    _WORKFLOW_WRITE: (_WORKFLOW_READ, _READ_ALLOWED),
-}
 _REQUIRED_PARAMS: dict[str, tuple[str, ...]] = {
     "get": ("run_id",),
     "node": ("run_id", "node_id"),
@@ -198,19 +194,16 @@ _REQUIRED_PARAMS: dict[str, tuple[str, ...]] = {
 }
 
 
-def _validate_workflow_params(
-    function_name: str,
-    action: object,
-    arguments: Mapping[str, Any],
-) -> str:
+def _validate_workflow_params(function_name: str, action: object, arguments: Mapping[str, Any]) -> None:
     """Validate workflow action and action-specific parameters, or raise WorkflowRunStoreError."""
+    sibling = _WORKFLOW_WRITE if function_name == _WORKFLOW_READ else _WORKFLOW_READ
     if (
         error := validate_action_params(
             function_name,
             action,
             _ALLOWED_BY_FUNCTION[function_name],
             arguments,
-            sibling=_SIBLING_BY_FUNCTION[function_name],
+            sibling=(sibling, _ALLOWED_BY_FUNCTION[sibling]),
         )
     ) is not None:
         raise WorkflowRunStoreError(error)
@@ -220,7 +213,6 @@ def _validate_workflow_params(
         if not isinstance(value, str) or not value.strip():
             msg = f"`{key}` is required for action={action!r}."
             raise WorkflowRunStoreError(msg)
-    return action
 
 
 class WorkflowTools(Toolkit, ManagedWorkflowToolkit):
@@ -300,15 +292,15 @@ class WorkflowTools(Toolkit, ManagedWorkflowToolkit):
         - `node`: request and result or error for one call (`run_id`, `node_id` such as `n4`).
         """
         params = {key: value for key, value in locals().items() if key not in {"self", "action"}}
-        validated = _validate_workflow_params(_WORKFLOW_READ, action, params)
-        if validated == "help":
+        _validate_workflow_params(_WORKFLOW_READ, action, params)
+        if action == "help":
             return await self._help()
         async with _storage() as (store, context):
-            if validated == "list":
+            if action == "list":
                 return await self._list(store, context)
             assert run_id is not None
             run = await _current_owned_run(store, context, run_id)
-            if validated == "node":
+            if action == "node":
                 assert node_id is not None
                 return await self._node(store, run, node_id)
             return await self._get(
@@ -337,11 +329,11 @@ class WorkflowTools(Toolkit, ManagedWorkflowToolkit):
     ) -> str:
         """Start, cancel, resume, or save durable background Python workflows."""
         arguments: dict[str, Any] = {k: v for k, v in locals().items() if k not in {"self", "action"}}
-        validated = _validate_workflow_params(_WORKFLOW_WRITE, action, arguments)
-        if validated in ("start", "resume"):
+        _validate_workflow_params(_WORKFLOW_WRITE, action, arguments)
+        if action in ("start", "resume"):
             with workflow_budget_reporting():
-                return await self._run_write(validated, arguments)
-        if validated == "cancel":
+                return await self._run_write(action, arguments)
+        if action == "cancel":
             assert run_id is not None
             return await self._cancel(run_id)
         assert run_id is not None
@@ -362,7 +354,7 @@ class WorkflowTools(Toolkit, ManagedWorkflowToolkit):
         if (context := _headless_context()) is not None:
             if (
                 (turn := context.authority.job_host) is not None
-                and context.execution_identity == turn.lead
+                and context.execution_identity == turn.session.lead
                 and (turn.frozen or not workflow_jobs_enabled(context.config, context.runtime_paths))
             ):
                 msg = "This turn cannot start or resume managed workflows."
@@ -658,11 +650,9 @@ class WorkflowTools(Toolkit, ManagedWorkflowToolkit):
         job_id: str,
         runtime: ToolJobRuntime,
     ) -> JobSpec | str | None:
-        """Return the job of the run a managed `workflow_write(action="start"|"resume")` call starts, or why not.
+        """Prepare a managed start or resume, return a refusal, or leave other actions inline.
 
-        Nothing runs here: a start writes its intent, a resume is only checked, and the job's operation, which runs
-        only once the runtime admitted the job, takes a resumed run and launches every attempt. Other actions run
-        as any tool's call does (None).
+        Room starts reserve an intent here; headless starts and all resumes take ownership in the job operation.
         """
         if function_name != _WORKFLOW_WRITE:
             return None
@@ -991,7 +981,7 @@ def _run_job(
     after: Callable[..., Awaitable[object]] | None = None,
     refused: Callable[[], Awaitable[object]] | None = None,
     resume: dict[str, Any] | None = None,
-    runtime: ToolJobRuntime | None = None,
+    runtime: ToolJobRuntime | None,
 ) -> JobSpec:
     """Return the job of *run*: it starts each attempt the run waits for, and ends as the run ends.
 
@@ -1258,23 +1248,25 @@ async def _cancel_detached_workflow(
     run: WorkflowRun,
 ) -> WorkflowRun:
     turn = current_detached_job_turn(context.runtime_paths, context.execution_identity, depth=0)
-    if turn is not None and (runtime := turn.session.runtime) is not None:
-        session = turn.session
-        for job in runtime.retained_jobs():
-            if job.owner == turn.lead and (job.adapter.get("workflow"), job.adapter.get("workflow_owner")) == (
-                run.run_id,
-                run.owner,
-            ):
-                reserved = session.reserve_notices((job,))
-                delivered = False
-                try:
-                    await runtime.cancel(job.job_id, owner=turn.lead, depth=0, drain=True)
-                    ended = await run_blocking_until_complete(_owned, store, context, run.run_id)
-                    delivered = True
-                    return ended
-                finally:
-                    session.finish_notices(reserved, delivered=delivered)
     msg = "Cancel the awaiting tool call or headless send that owns this live workflow."
+    if turn is None or (runtime := turn.session.runtime) is None:
+        raise WorkflowRunStoreError(msg)
+    session = turn.session
+    for job in runtime.retained_jobs():
+        if job.owner != session.lead or (job.adapter.get("workflow"), job.adapter.get("workflow_owner")) != (
+            run.run_id,
+            run.owner,
+        ):
+            continue
+        reserved = session.reserve_notices((job,))
+        try:
+            await runtime.cancel(job.job_id, owner=session.lead, depth=0, drain=True)
+            ended = await run_blocking_until_complete(_owned, store, context, run.run_id)
+        except BaseException:
+            session.finish_notices(reserved, delivered=False)
+            raise
+        session.finish_notices(reserved, delivered=True)
+        return ended
     raise WorkflowRunStoreError(msg)
 
 

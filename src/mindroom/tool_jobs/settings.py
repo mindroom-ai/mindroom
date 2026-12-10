@@ -26,6 +26,7 @@ def toolkit_is_background_excluded(name: str, config: Config, runtime_paths: Run
 
 
 def _effective_settings(config: Config, runtime_paths: RuntimePaths) -> BackgroundToolJobsConfig:
+    """Use the active headless job host's settings, otherwise the instance or authored settings."""
     detached = get_detached_requester_context()
     if (
         detached is not None

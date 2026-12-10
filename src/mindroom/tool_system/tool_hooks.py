@@ -564,13 +564,7 @@ def _checked_results(
     arguments: dict[str, Any],
     tool_name: str,
 ) -> Callable[..., Awaitable[_ToolHookResult]]:
-    """Return ``func`` with each returned result (including failed tool outcomes) checked by result-transform hooks.
-
-    The call's record then gets only the checked result. A ``ToolValue`` keeps its media and flags, but any
-    hook that checks its text invalidates the separate, unchecked JSON. A rewrite also drops stale saved output.
-    A control result, an OAuth connection prompt or an outcome that stops the run, is read after the call, so a hook
-    can keep or withhold it but not rewrite it.
-    """
+    """Wrap a call so its record only receives the checked result."""
 
     async def checked(**kwargs: Any) -> _ToolHookResult:  # noqa: ANN401 - the tool's own arguments
         return await _transform_result(await func(**kwargs), resolved_context, arguments, tool_name)
@@ -584,6 +578,13 @@ async def _transform_result(
     arguments: dict[str, Any],
     tool_name: str,
 ) -> _ToolHookResult:
+    """Apply the result-transform hooks to any return value, including a failed tool outcome.
+
+    A ``ToolValue`` keeps its media and flags, but any hook that checks its text invalidates the separate, unchecked
+    JSON. A rewrite also drops stale saved output.
+    A control result, an OAuth connection prompt or an outcome that stops the run, is read after the call, so a hook
+    can keep or withhold it but not rewrite it.
+    """
     if isinstance(result, ToolOutcome) and result.refused_by == "turn_restrictions":
         return result
     text = result.content if isinstance(result, ToolValue) else str(result)
@@ -1187,6 +1188,20 @@ def _without_given_secrets(
     return without_given_secrets
 
 
+def _resolve_external_tool_context(
+    execution_identity: ToolExecutionIdentity,
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> _ResolvedToolContext:
+    return _resolve_tool_context(
+        execution_identity,
+        detached_hooks=lambda: HookBindings(registry=current_plugins(config, runtime_paths).hooks),
+        config=config,
+        runtime_paths=runtime_paths,
+        origin=None,
+    )
+
+
 async def check_external_tool_result(
     *,
     execution_identity: ToolExecutionIdentity,
@@ -1194,23 +1209,18 @@ async def check_external_tool_result(
     runtime_paths: RuntimePaths,
     tool_name: str,
     arguments: dict[str, Any],
-    result: str | ToolOutcome,
+    result: str,
 ) -> str | ToolOutcome:
     """Apply a durable external tool's ordinary result policy before its result can enter the journal."""
-    resolved = _resolve_tool_context(
-        execution_identity,
-        detached_hooks=lambda: HookBindings(registry=current_plugins(config, runtime_paths).hooks),
-        config=config,
-        runtime_paths=runtime_paths,
-        origin=None,
-    )
-    given = await _given_secrets(execution_identity, runtime_paths)
-    masked = _mask_tool_result(result, _given_secret_masker(given), mask_structured=bool(given))
-    if resolved.hooks.registry.has_hooks(EVENT_TOOL_RESULT_TRANSFORM):
-        with custom_event_scope(resolved.hooks, resolved.custom_event_context_kwargs):
-            masked = await _transform_result(masked, resolved, deepcopy(arguments), tool_name)
-    assert isinstance(masked, (str, ToolOutcome))
-    return masked
+    resolved = _resolve_external_tool_context(execution_identity, config, runtime_paths)
+    masker = await given_secret_masker(execution_identity, runtime_paths)
+    masked = masker(result)
+    if not resolved.hooks.registry.has_hooks(EVENT_TOOL_RESULT_TRANSFORM):
+        return masked
+    with custom_event_scope(resolved.hooks, resolved.custom_event_context_kwargs):
+        checked = await _transform_result(masked, resolved, deepcopy(arguments), tool_name)
+    assert isinstance(checked, (str, ToolOutcome))
+    return checked
 
 
 async def dispatch_external_tool_hooks(
@@ -1234,13 +1244,7 @@ async def dispatch_external_tool_hooks(
     names its ``registered_toolkit`` also asks the environment hooks, which may decline the call as before-call hooks
     may; what they set is not used.
     """
-    resolved = _resolve_tool_context(
-        execution_identity,
-        detached_hooks=lambda: HookBindings(registry=current_plugins(config, runtime_paths).hooks),
-        config=config,
-        runtime_paths=runtime_paths,
-        origin=None,
-    )
+    resolved = _resolve_external_tool_context(execution_identity, config, runtime_paths)
     hook_registry = resolved.hooks.registry
     with custom_event_scope(resolved.hooks, resolved.custom_event_context_kwargs):
         if before:
