@@ -208,6 +208,21 @@ def test_only_personal_summary_room_check_is_deferred(tmp_path: Path) -> None:
         validate_config(data, agent="research", storage=tmp_path / "storage")
 
 
+def test_summary_room_alias_is_validated_with_personal_agents(tmp_path: Path) -> None:
+    """Summary model keys may name a personal agent, a managed alias, or a room ID, but not an outside alias."""
+    summaries = {"mind_alice": "default", "#lobby:localhost": "default", "!outside:example.org": "default"}
+    data = _config() | {
+        "rooms": {"lobby": {}},
+        "room_thread_summary_models": summaries | {"#ideas:example.org": "default"},
+    }
+    with pytest.raises(ValidationError, match=r"room_thread_summary_models -> #ideas:example\.org"):
+        validate_config(data, agent="research", storage=tmp_path / "storage")
+
+    data["room_thread_summary_models"] = summaries
+    config = validate_config(data, agent="research", storage=tmp_path / "storage")
+    assert config.room_thread_summary_models == summaries
+
+
 def test_private_member_of_unrelated_team_is_rejected(tmp_path: Path) -> None:
     """Deferring absent members must not hide a concrete private member of a configured team."""
     data = _config() | {"teams": {"support_team": _TEAM | {"agents": ["mind_alice", "private_research"]}}}

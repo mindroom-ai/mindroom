@@ -1177,12 +1177,14 @@ class Config(BaseModel):
         ]
         references += [("room_models", room) for room in self.room_models]
         # A summary model may also be keyed by the responding agent or team, for rooms without a configured key.
-        if not (self.personal_agents and _allows_unexpanded_personal_agents(info)):
-            references += [
-                ("room_thread_summary_models", room)
-                for room in self.room_thread_summary_models
-                if room not in self.agents and room not in self.teams
-            ]
+        allow_unexpanded = bool(self.personal_agents) and _allows_unexpanded_personal_agents(info)
+        references += [
+            ("room_thread_summary_models", key)
+            for key in self.room_thread_summary_models
+            if key not in self.agents
+            and key not in self.teams
+            and not (allow_unexpanded and AGENT_NAME_PATTERN.fullmatch(key))
+        ]
         unknown_rooms = sorted(
             f"{location} -> {room}"
             for location, room in references
