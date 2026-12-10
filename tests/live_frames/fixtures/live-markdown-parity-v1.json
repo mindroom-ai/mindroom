@@ -166,6 +166,16 @@
       "name": "bare currency amounts and rates remain literal",
       "md": "Prices: $1234$, $1,000.00$, $.50$, $5 USD$, $5-10$, $19.99/mo$.",
       "html": "<p>Prices: $1234$, $1,000.00$, $.50$, $5 USD$, $5-10$, $19.99/mo$.</p>\n"
+    },
+    {
+      "name": "bold currency range followed by parenthesized regional currency",
+      "md": "**Tickets: $15–25** (US$).",
+      "html": "<p><strong>Tickets: $15–25</strong> (US$).</p>\n"
+    },
+    {
+      "name": "algebraic numeric inline math preserved",
+      "md": "Surface area $2(ab + bc + ca)\\,\\mathrm{cm}^2$, bounds $1 \\le xyz \\le 8$, interval $2x \\in ]0,\\,1[$, and $1 ft = 30.48 cm$.",
+      "html": "<p>Surface area $2(ab + bc + ca)\\,\\mathrm{cm}^2$, bounds $1 \\le xyz \\le 8$, interval $2x \\in ]0,\\,1[$, and $1 ft = 30.48 cm$.</p>\n"
     }
   ]
 }

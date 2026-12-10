@@ -1,10 +1,9 @@
 """Unit tests for the inline dollar math matcher shared with MindRoom Chat."""
 
-from time import process_time
-
 import pytest
 
 from mindroom.matrix.inline_dollar_math import match_inline_dollar
+from tests.cpu_budget_helpers import cpu_budget
 
 
 @pytest.mark.parametrize(
@@ -83,7 +82,7 @@ def test_completed_formatted_price_is_literal(source: str) -> None:
     assert match_inline_dollar(source, source.index("$"), len(source)) is None
 
 
-@pytest.mark.parametrize("punctuation", ["/", "(", "[", "{"])
+@pytest.mark.parametrize("punctuation", ["/", "(", "{"])
 def test_unfinished_rate_or_group_is_literal(punctuation: str) -> None:
     """A numeric price cannot pair with a dollar inside unfinished punctuation."""
     source = f"$5 + {punctuation}$"
@@ -92,10 +91,19 @@ def test_unfinished_rate_or_group_is_literal(punctuation: str) -> None:
     assert match_inline_dollar(f"${escaped}$", 0, len(escaped) + 2) == (len(escaped) + 2, escaped)
 
 
-@pytest.mark.parametrize("content", ["5 for 2", "5 in US", "5\u2009items", r"5 \{ items \}", "5 } items"])
-def test_loose_prose_is_literal(content: str) -> None:
-    """Count prose only outside actual (not escaped) TeX groups."""
-    source = f"${content}$"
+@pytest.mark.parametrize(
+    "source",
+    ["**Tickets: $15\u201325** (US$).", "Budget: **up to $5** (US$/seat).", "$5 in US$", "$5 (CAD$)"],
+)
+def test_regional_dollar_does_not_close_math(source: str) -> None:
+    """A regional currency prefix can introduce a dollar sign, not a closer."""
+    assert match_inline_dollar(source, source.index("$"), len(source)) is None
+
+
+@pytest.mark.parametrize("space", [" ", "\u00a0"])
+def test_whitespace_before_left_bracket_keeps_currency_literal(space: str) -> None:
+    """A detached opening bracket can introduce another dollar, unlike an interval endpoint."""
+    source = f"$5{space}[$/unit]"
     assert match_inline_dollar(source, 0, len(source)) is None
 
 
@@ -110,6 +118,14 @@ def test_loose_prose_is_literal(content: str) -> None:
         r"2 \int_0^1 \int_0^1 xy\, dx\, dy",
         "1 + 2 xy",
         r"10 \text{{ sample words} in braces}",
+        r"2(ab + bc + ca)\,\mathrm{cm}^2",
+        r"1 \le xyz \le 8",
+        "1 ft = 30.48 cm",
+        r"2 \cdot AB \cdot CD",
+        "2 sin x",
+        r"2x \in ]0,\,1[",
+        r"2 \in \left[0;\,3\right[",
+        "2 + us",
         "2 sin(x) + log_2 x + abc^2",
     ],
 )
@@ -133,6 +149,5 @@ def test_long_whitespace_and_group_runs() -> None:
     """Price recognition and prose scanning stay linear on long non-price inputs."""
     content = "5-" + " " * 50_000 + "1" + ",000" * 10_000 + r" + \text{ some words }" * 2_000
     source = f"${content}$"
-    start = process_time()
-    assert match_inline_dollar(source, 0, len(source)) == (len(source), content)
-    assert process_time() - start < 0.5
+    with cpu_budget(0.5):
+        assert match_inline_dollar(source, 0, len(source)) == (len(source), content)

@@ -9,7 +9,6 @@ _DOLLAR_WHITESPACE = (
     " \t\n\r\f\v\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
     "\u2028\u2029\u202f\u205f\u3000\ufeff"
 )
-_ASCII_WORD = re.compile(r"[A-Za-z]+")
 _CURRENCY_AMOUNT = r"(?:\.[0-9]{2,}|(?:[0-9]{1,3}(?:[.,][0-9]{3})+|[0-9]+)(?:[.,][0-9]+)?)"
 _CURRENCY_AMOUNT_START = re.compile(_CURRENCY_AMOUNT)
 _RATE_SUFFIX = re.compile(r"/[A-Za-z]{2}[A-Za-z0-9-]*")
@@ -18,6 +17,9 @@ _CURRENCY_UNIT = re.compile(rf"(?:{_CURRENCY_WORD}|{_RATE_SUFFIX.pattern})", re.
 _CURRENCY_RANGE_START = re.compile(rf"[-\u2013][{_DOLLAR_WHITESPACE}]*\\?\$?{_CURRENCY_AMOUNT}")
 _CURRENCY_RANGE = re.compile(rf"{_CURRENCY_RANGE_START.pattern}(?:{_RATE_SUFFIX.pattern})?")
 _FORMATTED_CURRENCY_WORD = re.compile(rf"[{_DOLLAR_WHITESPACE}]+{_CURRENCY_WORD}\b", re.IGNORECASE | re.ASCII)
+_REGIONAL_DOLLAR_PREFIX = re.compile(
+    r"(?:^|[^A-Za-z\\{])(?:US|CA|AU|NZ|HK|SG|MX|NT|TW|USD|CAD|AUD|NZD|HKD|SGD|MXN)$",
+)
 
 
 def _is_ascii_alnum(char: str) -> bool:
@@ -53,34 +55,6 @@ def _completed_formatted_price(source: str, start: int, rest: str) -> bool:
     return open_size == 2 if marker == "~" else close_size <= open_size <= 3
 
 
-def _has_loose_prose_words(text: str) -> bool:
-    depth = pos = two_letter_words = 0
-    while pos < len(text):
-        char = text[pos]
-        if char == "\\":
-            word = _ASCII_WORD.match(text, pos + 1)
-            pos = word.end() if word else pos + 2
-            continue
-        if char == "{":
-            depth += 1
-        elif char == "}":
-            depth = max(0, depth - 1)
-        elif depth == 0 and char in _DOLLAR_WHITESPACE:
-            while pos < len(text) and text[pos] in _DOLLAR_WHITESPACE:
-                pos += 1
-            if word := _ASCII_WORD.match(text, pos):
-                word_start, pos = pos, word.end()
-                size = pos - word_start
-                if pos == len(text) or text[pos] not in "(_^":
-                    is_differential = size == 2 and text[word_start] == "d" and "a" <= text[word_start + 1] <= "z"
-                    two_letter_words += size == 2 and not is_differential
-                    if size >= 3 or two_letter_words >= 2:
-                        return True
-            continue
-        pos += 1
-    return False
-
-
 def _is_currency_like_inline_math(content: str, source: str, start: int) -> bool:
     if (amount := _CURRENCY_AMOUNT_START.match(content)) is None:
         return False
@@ -88,10 +62,12 @@ def _is_currency_like_inline_math(content: str, source: str, start: int) -> bool
     trimmed = after_amount.strip(_DOLLAR_WHITESPACE)
     if not trimmed or _CURRENCY_UNIT.fullmatch(trimmed) or _CURRENCY_RANGE.fullmatch(trimmed):
         return True
+    last = content[-1]
     return (
         _completed_formatted_price(source, start, after_amount)
-        or (content[-1] in "/([{" and not _is_backslash_escaped(content, len(content) - 1))
-        or _has_loose_prose_words(after_amount)
+        or (last in "/({" and not _is_backslash_escaped(content, len(content) - 1))
+        or (last == "[" and len(content) >= 2 and content[-2] in _DOLLAR_WHITESPACE)
+        or _REGIONAL_DOLLAR_PREFIX.search(content) is not None
     )
 
 
