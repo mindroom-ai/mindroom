@@ -181,6 +181,11 @@
       "name": "currency word followed by bold rate",
       "md": "It costs $5 USD; rate in **$/unit**.",
       "html": "<p>It costs $5 USD; rate in <strong>$/unit</strong>.</p>\n"
+    },
+    {
+      "name": "price range followed by bold rate",
+      "md": "It costs $5-10 per seat; rate in **$/unit**.",
+      "html": "<p>It costs $5-10 per seat; rate in <strong>$/unit</strong>.</p>\n"
     }
   ]
 }

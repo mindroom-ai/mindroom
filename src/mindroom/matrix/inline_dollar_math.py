@@ -20,6 +20,9 @@ _CURRENCY_WORD_START = re.compile(
 _REGIONAL_DOLLAR_PREFIX = re.compile(
     r"(?:^|[^A-Za-z\\{])(?:US|CA|AU|NZ|HK|SG|MX|NT|TW|USD|CAD|AUD|NZD|HKD|SGD|MXN)$",
 )
+_TRAILING_OPENER_BEFORE_DOLLAR = re.compile(
+    rf"[{_DOLLAR_WHITESPACE}(\[\{{\u2014\u2013](?:\*{{1,3}}|_{{1,3}}|~{{1,2}}|[\"'\u201c\u2018])$",
+)
 
 
 def _is_ascii_alnum(char: str) -> bool:
@@ -75,6 +78,7 @@ def _is_currency_like_inline_math(content: str, source: str, start: int) -> bool
         or (last in "/({" and not _is_backslash_escaped(content, len(content) - 1))
         or (last == "[" and len(content) >= 2 and content[-2] in _DOLLAR_WHITESPACE)
         or _REGIONAL_DOLLAR_PREFIX.search(content) is not None
+        or _TRAILING_OPENER_BEFORE_DOLLAR.search(content) is not None
     )
 
 

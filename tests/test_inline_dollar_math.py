@@ -81,6 +81,30 @@ def test_currency_word_does_not_pair_with_a_later_rate(amount: str) -> None:
 
 
 @pytest.mark.parametrize(
+    ("source", "following_math"),
+    [
+        ("It costs $5-10 per seat; rate in **$/unit**.", None),
+        ("Tickets are $15\u201325 each; see **$/seat** pricing.", None),
+        ("Plans run $10-20/mo, i.e. **$/month**.", None),
+        ("Budget $5-10k per month; rate **$/unit**.", None),
+        (r"Price is $5 and **$\frac{1}{2}$**", r"\frac{1}{2}"),
+        (r"Price is $5 and *$\pi$*", r"\pi"),
+        ('Price is $5 and "$/unit"', None),
+    ],
+)
+def test_price_does_not_consume_dollar_after_inline_opener(source: str, following_math: str | None) -> None:
+    """A later dollar after a formatting or quote opener must not close a price."""
+    start = source.index("$")
+    assert match_inline_dollar(source, start, len(source)) is None
+    if following_math is not None:
+        next_start = source.index("$", start + 1)
+        assert match_inline_dollar(source, next_start, len(source)) == (
+            next_start + len(following_math) + 2,
+            following_math,
+        )
+
+
+@pytest.mark.parametrize(
     "source",
     ["**$5-10/mo** —$", "***$5 USD**,$", "___$5__,$", "~~$5~~/$", r"\****$5*** +$"],
 )
@@ -118,6 +142,14 @@ def test_whitespace_before_left_bracket_keeps_currency_literal(space: str) -> No
     "content",
     [
         "1 - 2 = -1",
+        "10 - 5 = 5",
+        "2^*",
+        "1 + x^*",
+        "2 * 3",
+        '10"',
+        "10'",
+        r"1 + \*",
+        r"0 \to \ast",
         "1/xy + 1",
         r"5\text{ USD}",
         "5-10/x",
