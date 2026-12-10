@@ -1764,6 +1764,7 @@ Retry with the same text, thread and extra content. A delivered key returns its 
 This recovers an acceptance lost before the local receipt was written, without a second visible notice while the homeserver still recognizes the transaction ID.
 If that sender or device is unavailable, delivery fails closed rather than switching accounts or devices.
 If the room becomes encrypted while a plaintext delivery is pending, retrying fails closed and the receipt stays pending rather than risking a duplicate.
+If the homeserver accepts a notice but the owner leaves the room before the receipt is recorded, retrying raises `owner_not_joined` (`retry=False`) and the receipt stays `pending`.
 
 `await emitter.notice_receipt(owner_user_id=..., room_id=..., event_id=...)` reads one payload-free `EventSourceNoticeReceipt`: `pending` (delivery not yet confirmed), `delivered` (with the Matrix event ID), or `unknown` (no retained row, not proof that no notice was sent).
 Delivered receipts become eligible for pruning 30 days after confirmation (`retention_seconds`). Pending rows survive pruning, but the homeserver's transaction replay window can be shorter; reconcile promptly rather than assuming an indefinite exactly-once guarantee.
@@ -1771,7 +1772,10 @@ Delivered receipts become eligible for pruning 30 days after confirmation (`rete
 Both methods raise `ValueError` for invalid arguments and `EventSourceInactiveError` if the emitter was revoked. An unreadable receipt ledger raises `EventSourceReceiptReadError`, not `unknown`.
 Delivery refusals raise `EventSourceNoticeError` with `retry=False` and reason `owner_not_human`, `owner_not_joined`, or `payload_conflict`.
 Operational failures use the same exception with `retry=True` and reason `poster_unavailable`, `pinned_sender_unavailable`, `room_state_unreadable`, `store_unavailable`, or `send_failed`. Retry using the original key and payload.
-If a replacement plugin lifespan gets `send_failed`, it can finish starting and retry once admission reopens or the previous emitter's send settles.
+
+On cold startup, plugin lifespans start before bots are created, and startup and reload holds close admission to new work.
+A lifespan can read `notice_receipt(...)` before `yield` to reconcile, but should defer `deliver_notice(...)` to background work that retries once a poster is available and admission is open.
+During reload, an in-flight send from the previous emitter can also cause `send_failed` until it settles.
 
 ## Worker services
 

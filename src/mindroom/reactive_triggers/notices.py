@@ -68,6 +68,7 @@ class EventSourceNoticeLock(asyncio.Lock):
     @asynccontextmanager
     async def for_emitter(self, emitter: EventSourceEmitter) -> AsyncIterator[None]:
         """Queue same-registration callers, but let a replacement lifespan yield and retry later."""
+        emitter._require_active()
         if self.locked() and self._holder_token != emitter.token:
             raise EventSourceNoticeError("send_failed", retry=True)
         async with self:

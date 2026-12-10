@@ -99,6 +99,7 @@ from mindroom.reactive_triggers.models import (
     TriggerEvent,
     TriggerTargetSpec,
 )
+from mindroom.reactive_triggers.notices import EventSourceNoticeLock
 from mindroom.reactive_triggers.service import ReactiveTriggerService
 from mindroom.reactive_triggers.store import FIRING_RETENTION_SECONDS, ReactiveTriggerStore
 from mindroom.reactive_triggers.triage import TriageOutcome
@@ -2494,6 +2495,18 @@ def notice_world(tmp_path: Path) -> _NoticeWorld:
 
     poster.client.room_send.side_effect = room_send
     return _NoticeWorld(config, paths, {ROUTER_AGENT_NAME: poster}, poster, joined, accepted)
+
+
+@pytest.mark.asyncio
+async def test_notice_lock_rejects_revoked_emitter_before_reporting_contention(notice_world: _NoticeWorld) -> None:
+    """A held notice key does not make revocation retryable."""
+    service, revoked = notice_world.service()
+    replacement = service.event_sources.register(_SimpleSource(), owner_plugin="acme")
+    lock = EventSourceNoticeLock()
+    async with lock.for_emitter(replacement):
+        with pytest.raises(EventSourceInactiveError):
+            async with lock.for_emitter(revoked):
+                pytest.fail("Revoked emitter acquired the notice lock")
 
 
 @pytest.mark.asyncio
