@@ -111,7 +111,8 @@ jobs:
 
 
           def main():
-              repo_path = f"/repos/{os.environ['REPO']}"
+              repo = os.environ["REPO"]
+              repo_path = f"/repos/{repo}"
               run_id = os.environ["RUN_ID"]
               run_path = f"{repo_path}/actions/runs/{run_id}"
               head_branch = os.environ["HEAD_BRANCH"]
@@ -120,7 +121,13 @@ jobs:
                   created_at = os.environ["CREATED_AT"]
                   query = urlencode({"branch": head_branch, "event": "pull_request", "per_page": 10})
                   runs = api_request(f"{repo_path}/actions/workflows/{workflow_id}/runs?{query}")["workflow_runs"]
-                  if any(str(run["id"]) != run_id and run["created_at"] > created_at for run in runs):
+                  # Branch names are not unique across forks.
+                  if any(
+                      (run.get("head_repository") or {}).get("full_name") == repo
+                      and str(run["id"]) != run_id
+                      and run["created_at"] > created_at
+                      for run in runs
+                  ):
                       print("Not retrying: a newer run already supersedes this pull request run.")
                       return
 

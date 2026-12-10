@@ -20,7 +20,10 @@ jobs:
       ${{
         github.repository == 'mindroom-ai/mindroom'
         && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        && (github.run_attempt == '1' && 'aws-8vcpu-spot' || 'aws-8vcpu')
+        && (
+          github.run_attempt == '1' && fromJSON('["self-hosted", "linux", "x64", "aws-8vcpu-spot"]')
+          || fromJSON('["self-hosted", "linux", "x64", "aws-8vcpu"]')
+        )
         || 'ubuntu-24.04'
       }}
     timeout-minutes: 25
