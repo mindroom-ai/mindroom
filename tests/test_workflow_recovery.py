@@ -180,6 +180,25 @@ async def test_crash_after_the_write_and_its_receipt_copies_the_result_and_write
     receipt = await stack.submit("@0", "tool", _A)
 
     assert (receipt.state, receipt.result, receipt.cached) == ("completed", "appended", True)
+    running, release = asyncio.Event(), asyncio.Event()
+
+    async def pause_second() -> None:
+        running.set()
+        await release.wait()
+
+    stack.counting_tool.after_effect = pause_second
+    try:
+        second = await stack.submit("@1", "tool", _B)
+        await stack.until(running.is_set)
+        waited = await stack.call("job", action="wait", job_id=handle["job_id"], after_revision=0, wait_timeout=2)
+        wake = json.loads(waited)
+        assert (wake["wake_reason"], wake["progress_revision"]) == ("progress", 1), wake
+        node = stack.store.get_node(stack.run_id, "@1")
+        assert node is not None
+        assert node.state is WorkflowNodeState.RUNNING
+    finally:
+        release.set()
+    assert (await stack.settled(second)).result == "appended"
     await stack.finish_attempt(result="report")
     await wait_for_status(stack.jobs, handle["job_id"], "completed")
     run = stack.store.get_run(stack.run_id)
@@ -203,7 +222,7 @@ async def test_crash_after_the_write_and_its_receipt_copies_the_result_and_write
 
     assert [job.job_id for job in stack.jobs.retained_jobs()] == [handle["job_id"]]
     assert (stack.store.get_run(stack.run_id).attempt, len(stack.script_store.list_runs())) == (2, 2)
-    assert stack.counting_tool.lines == ["a"]
+    assert stack.counting_tool.lines == ["a", "b"]
 
 
 @pytest.mark.asyncio
@@ -937,8 +956,15 @@ async def test_rerun_names_a_call_for_one_attempt_only(stack: WorkflowStack) -> 
     await stack.result("@0", "tool", _A)
     node = stack.store.get_node(stack.run_id, "@0")
     assert node is not None
-    await _resumed_by_a_person(stack, rerun=[f"n{node.seq}"])
+    resumed = await _resumed_by_a_person(stack, rerun=[f"n{node.seq}"])
+    assert resumed["progress_revision"] == 1
     await stack.result("@0", "tool", _A)
+    rerun = stack.store.get_node(stack.run_id, "@0")
+    assert rerun is not None
+    assert rerun.generation == 2
+    wake = await _woken(stack, resumed["job_id"], after_revision=1)
+    assert (wake.wake_reason, wake.job.progress_revision) == ("progress", 2)
+    assert stack.store.settled_node_count(stack.run_id) == 2
     await _interrupt(stack, PLUGIN_TOOLS_CHANGED)
 
     await _next_attempt(stack)
@@ -947,13 +973,14 @@ async def test_rerun_names_a_call_for_one_attempt_only(stack: WorkflowStack) -> 
     assert stack.counting_tool.lines == ["a", "a"]
 
 
-async def _resumed_by_a_person(stack: WorkflowStack, **arguments: object) -> None:
+async def _resumed_by_a_person(stack: WorkflowStack, **arguments: object) -> dict[str, Any]:
     """End the attempt with a report and, once its job delivered it, resume the run as its owner's call does."""
     await stack.finish_attempt(result="the report")
     await _ended_job(stack, str(stack.store.get_run(stack.run_id).job_id))
     attempt = stack.store.get_run(stack.run_id).attempt
-    await stack.call("workflow_write", action="resume", run_id=stack.run_id, **arguments)
+    handle = json.loads(await stack.call("workflow_write", action="resume", run_id=stack.run_id, **arguments))
     await stack.until(lambda: stack.store.get_run(stack.run_id).attempt == attempt + 1)
+    return handle
 
 
 async def _interrupted_and_resumed(stack: WorkflowStack) -> None:

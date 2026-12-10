@@ -1580,6 +1580,49 @@ async def test_cancellation_does_not_recheck_a_workflow_result(
     assert json.loads(original)["report"] == raw_report
 
 
+async def test_workflow_cancel_drains_a_terminal_runs_live_result_check(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancel by run ID drains the owning job even after the durable run finishes."""
+    checking, drained = asyncio.Event(), asyncio.Event()
+    handle: dict[str, str] = {}
+
+    @hook("tool:result_transform")
+    async def pause(ctx: ToolResultTransformContext) -> None:
+        if ctx.tool_name == "workflow_write" and ctx.arguments["action"] == "start":
+            assert json.loads(ctx.result)["status"] == "completed"
+            checking.set()
+            try:
+                await _never()
+            finally:
+                drained.set()
+
+    async def cancel(request: ModelRequest) -> Sequence[ScriptStep]:
+        handle.update(json.loads(_result(request, "start")))
+        await checking.wait()
+        return calls(tool_call("workflow_write", "cancel", action="cancel", run_id=handle["run_id"]))
+
+    async def cancel_again(request: ModelRequest) -> Sequence[ScriptStep]:
+        [listed] = json.loads(_result(request, "list"))
+        assert (listed["job_id"], listed["status"]) == (handle["job_id"], "cancelled")
+        assert drained.is_set()
+        return calls(tool_call("workflow_write", "cancel-again", action="cancel", run_id=handle["run_id"]))
+
+    lead = _Lead(
+        calls(_start("start", "def main(args): return 42")),
+        cancel,
+        calls(_job("list", "list")),
+        cancel_again,
+        answer("Done"),
+    )
+    install_model_providers(monkeypatch, {"default": lead})
+    async with HeadlessSession(_config("workflow"), agent="coder", storage=tmp_path, hooks=[pause]) as session:
+        assert (await session.send("Cancel the workflow by run ID twice")).text == "Done"
+    for call_id in ("cancel", "cancel-again"):
+        assert json.loads(_result(lead.requests[-1], call_id)) == {"run_id": handle["run_id"], "status": "completed"}
+
+
 async def test_cancellation_drains_the_script_when_workflow_store_is_unavailable(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

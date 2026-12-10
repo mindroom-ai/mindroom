@@ -742,6 +742,7 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
                         span_stopped=stopped if turn is not None else None if span is None else span.stopped,
                         # Only the service default has no work allowance in which to evaluate the approval policy.
                         pre_execution_approval=service and background_after is None and job.pre_execution_approval,
+                        progress_revision=job.progress_revision,
                     )
                 except BaseException:
                     if job.refused is not None:

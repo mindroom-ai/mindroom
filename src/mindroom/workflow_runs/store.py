@@ -689,12 +689,13 @@ class WorkflowRunStore:
             return [_copy_node(node) for node in cached]
 
     def settled_node_count(self, run_id: str) -> int:
-        """Count actual settled work in a run, excluding already-complete structural fan-out rows."""
+        """Count settled generations, including stale nodes but not structural fan-out rows."""
         with self.read_connection() as connection:
             row = connection.execute(
-                "SELECT count(*) AS count FROM workflow_nodes WHERE run_id = ? AND stale = 0 "  # noqa: S608
-                f"AND {_NOT_FAN_OUT} AND state NOT IN (?, ?, ?)",
-                (run_id, *sorted(LIVE_NODE_STATES)),
+                "SELECT coalesce(sum(CASE WHEN state NOT IN (?, ?, ?) "  # noqa: S608
+                "THEN generation ELSE generation - 1 END), 0) AS count "
+                f"FROM workflow_nodes WHERE run_id = ? AND {_NOT_FAN_OUT}",
+                (*sorted(LIVE_NODE_STATES), run_id),
             ).fetchone()
             assert row is not None
             return int(row["count"])

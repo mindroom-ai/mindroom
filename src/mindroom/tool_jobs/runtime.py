@@ -229,6 +229,7 @@ class JobSpec:
     runtime's cleanup for its kind. ``refused`` undoes what preparing the job wrote when the runtime refuses the job
     and holds none with its ID, and ``handle`` words what a call that stops waiting for the job returns, the job's
     summary when None. ``pre_execution_approval`` identifies an operation that checks approval before doing work.
+    ``progress_revision`` is the workflow cursor at admission, before the job starts.
     """
 
     tool_name: str
@@ -240,6 +241,7 @@ class JobSpec:
     refused: Callable[[], Awaitable[object]] | None = None
     handle: Callable[[BackgroundJob], str] | None = None
     pre_execution_approval: bool = False
+    progress_revision: int | None = None
 
 
 class ManagedJobToolkit:
@@ -1519,6 +1521,7 @@ class ToolJobRuntime:
             operation=spec.operation,
             cancel=spec.cancel,
             pre_execution_approval=spec.pre_execution_approval,
+            progress_revision=spec.progress_revision,
         )
 
     def _reattach_entry(
@@ -1553,6 +1556,7 @@ class ToolJobRuntime:
         reply_stop_order: int | None = None,
         span_stopped: Callable[[], bool] | None = None,
         pre_execution_approval: bool = False,
+        progress_revision: int | None = None,
     ) -> tuple[BackgroundJob, JobClaim | None]:
         """Durably accept exact operation ownership before spawning execution, claiming its outcome for the caller.
 
@@ -1575,6 +1579,7 @@ class ToolJobRuntime:
                 adapter=adapter,
                 reply_id=reply_id,
                 reply_stop_order=reply_stop_order,
+                progress_revision=progress_revision,
             )
             readable = True
             existing = self._entries.get(job_id)

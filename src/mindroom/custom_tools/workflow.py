@@ -546,8 +546,7 @@ class WorkflowTools(Toolkit, ManagedWorkflowToolkit):
         if (detached := _headless_context()) is not None:
             async with _detached_store(detached) as store:
                 run = await _current_owned_run(store, detached, run_id)
-                if run.state not in TERMINAL_RUN_STATES:
-                    run = await _cancel_detached_workflow(detached, store, run)
+                run = await _cancel_detached_workflow(detached, store, run)
                 return json.dumps({"run_id": run.run_id, "status": run.state.value})
         engine, context = _runtime()
         run = await asyncio.to_thread(_owned, engine.store, context, run_id)
@@ -872,7 +871,9 @@ async def _resume_job(
     known = runtime.retained_job(job_id)
     accepted = known.adapter.get("resume") if known is not None else None
     run, request = await _resumption(engine, context, arguments, limits, accepted, owner=job_id)
-    return _run_job(engine, run, job_id, context, limits, after=after, resume=request, runtime=runtime)
+    baseline = await asyncio.to_thread(engine.store.settled_node_count, run.run_id) if known is None else None
+    spec = _run_job(engine, run, job_id, context, limits, after=after, resume=request, runtime=runtime)
+    return replace(spec, progress_revision=baseline)
 
 
 async def _resumption(
@@ -1276,25 +1277,27 @@ async def _cancel_detached_workflow(
     run: WorkflowRun,
 ) -> WorkflowRun:
     turn = current_detached_job_turn(context.runtime_paths, context.execution_identity, depth=0)
+    if turn is not None and (runtime := turn.session.runtime) is not None:
+        session = turn.session
+        for job in runtime.retained_jobs():
+            if (
+                job.is_terminal
+                or job.owner != session.lead
+                or (job.adapter.get("workflow"), job.adapter.get("workflow_owner")) != (run.run_id, run.owner)
+            ):
+                continue
+            reserved = session.reserve_notices((job,))
+            try:
+                await runtime.cancel(job.job_id, owner=session.lead, depth=0, drain=True)
+                ended = await run_blocking_until_complete(_owned, store, context, run.run_id)
+            except BaseException:
+                session.finish_notices(reserved, delivered=False)
+                raise
+            session.finish_notices(reserved, delivered=True)
+            return ended
+    if run.state in TERMINAL_RUN_STATES:
+        return run
     msg = "Cancel the awaiting tool call or headless send that owns this live workflow."
-    if turn is None or (runtime := turn.session.runtime) is None:
-        raise WorkflowRunStoreError(msg)
-    session = turn.session
-    for job in runtime.retained_jobs():
-        if job.owner != session.lead or (job.adapter.get("workflow"), job.adapter.get("workflow_owner")) != (
-            run.run_id,
-            run.owner,
-        ):
-            continue
-        reserved = session.reserve_notices((job,))
-        try:
-            await runtime.cancel(job.job_id, owner=session.lead, depth=0, drain=True)
-            ended = await run_blocking_until_complete(_owned, store, context, run.run_id)
-        except BaseException:
-            session.finish_notices(reserved, delivered=False)
-            raise
-        session.finish_notices(reserved, delivered=True)
-        return ended
     raise WorkflowRunStoreError(msg)
 
 

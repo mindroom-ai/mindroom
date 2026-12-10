@@ -721,6 +721,7 @@ async def _run_root(  # noqa: PLR0915 - Keep root launch and owner-bound teardow
                 for script_run_id in tuple(engine.launched):
                     with suppress(Exception):
                         await engine.scripts.revoke(script_run_id, reason=reason)
+                    with suppress(Exception):
                         await engine.scripts.reconcile_durable(run_id=script_run_id)
                 raise
             else:
