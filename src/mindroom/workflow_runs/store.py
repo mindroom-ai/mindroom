@@ -10,7 +10,7 @@ from collections import OrderedDict, defaultdict
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime
-from threading import Condition, local
+from threading import Condition, Lock, local
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.database_runtime import effective_store_database
@@ -199,6 +199,8 @@ class WorkflowRunStore:
         self._is_postgres = postgres is not None
         # Told the run of each write that changed what the run shows, after the write is saved, on the writer's thread.
         self.on_change: Callable[[str], None] | None = None
+        self._settlement_lock = Lock()
+        self._settlement_listeners: dict[str, Callable[[], None]] = {}
         # On the writer's thread, just before committing a new reservation or change of owner.
         self.before_admission_commit: Callable[[], None] | None = None
         self._local = _ThreadConnection()
@@ -487,6 +489,22 @@ class WorkflowRunStore:
                 if (owner := row["owner"]) is not None and nested_owner_parent(owner, row["parent_run_id"]) == run_id
             ]
 
+    @contextmanager
+    def observe_node_settlements(self, run_id: str, settled: Callable[[], None]) -> Iterator[None]:
+        """Observe commits for an owned run. A resumed run may take over before its old job finishes delivery."""
+        with self._settlement_lock:
+            self._settlement_listeners[run_id] = settled
+        try:
+            yield
+        finally:
+            with self._settlement_lock:
+                if self._settlement_listeners.get(run_id) is settled:
+                    del self._settlement_listeners[run_id]
+
+    def _settlement_listener(self, run_id: str) -> Callable[[], None] | None:
+        with self._settlement_lock:
+            return self._settlement_listeners.get(run_id)
+
     def put_node(self, node: WorkflowNode, epoch: int, *, dirty_after: bool = False) -> WorkflowNode:
         """Claim a new key, or the next generation of a saved one, for the holder of *epoch*; return the node as stored.
 
@@ -496,7 +514,7 @@ class WorkflowRunStore:
         settled, the same write makes what earlier attempts left after the node run again (`_forget_after`).
         """
 
-        def save(connection: WorkflowConnection) -> WorkflowNode:
+        def save(connection: WorkflowConnection) -> tuple[WorkflowNode, Callable[[], None] | None]:
             _fenced(connection, node.run_id, epoch)
             saved = connection.execute(
                 "SELECT seq, generation FROM workflow_nodes WHERE run_id = ? AND key = ?",
@@ -527,9 +545,13 @@ class WorkflowRunStore:
             _count_progress(connection, node.run_id, node.state)
             if dirty_after:
                 _forget_after(connection, node.run_id, node.key, node.attempt)
-            return stored
+            settled = self._settlement_listener(node.run_id) if node.state in _ENDED_NODE_STATES else None
+            return stored, settled
 
-        return self.write(save, run_id=node.run_id, changed=node.run_id)
+        stored, settled = self.write(save, run_id=node.run_id, changed=node.run_id)
+        if settled is not None:
+            settled()
+        return stored
 
     def save_dispatched(self, node: WorkflowNode, epoch: int, *, dirty_after: bool = True) -> WorkflowNode | None:
         """Persist a dispatched *node*: insert when unsaved (`seq == 0`), or update an already-saved generation."""
@@ -675,7 +697,7 @@ class WorkflowRunStore:
             msg = f"A node settles into an ended state, not {state}."
             raise WorkflowRunStoreError(msg)
 
-        def settle(connection: WorkflowConnection) -> bool:
+        def settle(connection: WorkflowConnection) -> tuple[bool, Callable[[], None] | None]:
             _fenced(connection, run_id, epoch)
             pg = isinstance(connection, PostgresConnection)
             saved = connection.execute(
@@ -684,10 +706,10 @@ class WorkflowRunStore:
                 (run_id, key, generation),
             ).fetchone()
             if saved is None or saved["result_file"] is not None:
-                return False
+                return False, None
             proven = saved["state"] == WorkflowNodeState.INDETERMINATE and state is not WorkflowNodeState.INDETERMINATE
             if saved["state"] in _ENDED_NODE_STATES and not proven:
-                return False
+                return False, None
             preview, result_file, spill = self._prepare_result(run_id, saved["seq"], generation, result)
             projection = ""
             if pg:
@@ -712,9 +734,13 @@ class WorkflowRunStore:
             _count_progress(connection, run_id, state)
             if dirty_after:
                 _forget_after(connection, run_id, key, saved["attempt"])
-            return True
+            # Capture the listener while fenced, not later when a new job could already own this run.
+            return True, self._settlement_listener(run_id)
 
-        return self.write(settle, run_id=run_id, changed=run_id)
+        changed, on_commit = self.write(settle, run_id=run_id, changed=run_id)
+        if changed and on_commit is not None:
+            on_commit()
+        return changed
 
     def result_size(self, node: WorkflowNode) -> int:
         """Return the encoded result size without opening or fetching a spill body."""

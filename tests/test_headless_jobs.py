@@ -7,6 +7,8 @@ import json
 from collections.abc import Sequence
 from contextlib import AsyncExitStack, closing
 from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -15,8 +17,9 @@ import pytest
 from mindroom import agents, headless
 from mindroom.event_journal.store import EventJournalStore, ToolJobStore
 from mindroom.headless import HeadlessSession
+from mindroom.hooks.decorators import hook
 from mindroom.shell.supervisor import background_script_supervision_supported
-from mindroom.tool_jobs import execution
+from mindroom.tool_jobs import detached, execution
 from mindroom.tool_jobs.detached import DetachedJobTurn
 from mindroom.tool_jobs.instances import (
     get_background_runtime,
@@ -26,7 +29,7 @@ from mindroom.tool_jobs.instances import (
 )
 from mindroom.tool_jobs.resources import ExecutionResources
 from mindroom.tool_jobs.runtime import DETACHED_WORKFLOW_ADMISSION, ToolJobRuntime
-from mindroom.tool_system import output_files
+from mindroom.tool_system import output_files, tool_hooks
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.tool_function import ToolGate
 from mindroom.workflow_runs.engine import WorkflowEngine
@@ -37,11 +40,12 @@ from tests.listener_helpers import record_listener_sockets
 from tests.support.turn_mocks import install_model_providers
 from tests.test_headless_mcp_minimal import _config
 from tests.test_headless_workflow import _READY_SOURCE, _assert_stopped, _assert_workflow_teardown
+from tests.tool_job_helpers import tool_job_runtime
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
-    from pathlib import Path
 
+    from mindroom.hooks.context import ToolAfterCallContext, ToolBeforeCallContext, ToolResultTransformContext
     from mindroom.llm.provider import ModelRequest, StreamEvent
     from mindroom.tool_jobs.resources import ExecutionResourceReference
     from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, _Entry
@@ -155,10 +159,13 @@ def main(args):
         assert (first["wake_reason"], first["status"]) == ("progress", "running")
         assert (revision := first["progress_revision"]) > 0
         assert not gates["slow"].is_set()
-        return calls(tool_call("calculate", "independent", expression="2+2"))
+        return calls(tool_call("calculate", "independent", expression="2+2"), _job("list-progress", "list"))
 
     async def poll(request: ModelRequest) -> Sequence[ScriptStep]:
         assert "4" in _result(request, "independent")
+        [listed] = json.loads(_result(request, "list-progress"))
+        assert listed["progress_revision"] == revision
+        assert listed["run_id"] == json.loads(_result(request, "start"))["run_id"]
         return calls(_job("poll", "wait", job_id=job_id, after_revision=revision, wait_timeout=0.05))
 
     async def more_progress(request: ModelRequest) -> Sequence[ScriptStep]:
@@ -227,7 +234,7 @@ def main(args):
     assert _result(lead.requests[-1], "collect") == "No ended background jobs."
 
 
-@pytest.mark.parametrize("stop", ["workflow", "job", "final", "steer", "interrupt", "close"])
+@pytest.mark.parametrize("stop", ["workflow", "withheld-workflow", "job", "final", "steer", "interrupt", "close"])
 async def test_turn_drains_live_jobs_and_shares_only_terminal_records(  # noqa: C901, PLR0915 - Compare all teardown paths.
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -264,7 +271,7 @@ def main(args):
     async def next_action(request: ModelRequest) -> Sequence[ScriptStep]:
         handle.update(json.loads(_result(request, "start")))
         await running.wait()
-        if stop == "workflow":
+        if stop in ("workflow", "withheld-workflow"):
             return calls(tool_call("workflow_write", "cancel", action="cancel", run_id=handle["run_id"]))
         if stop == "job":
             return calls(_job("cancel", "cancel", job_id=handle["job_id"][:12]))
@@ -277,14 +284,28 @@ def main(args):
             assert json.loads(_result(request, "wait"))["wake_reason"] == "released"
             assert any("Change course" in str(message.content) for message in request.messages)
         else:
-            assert json.loads(_result(request, "cancel"))["status"] == "cancelled"
+            if stop == "withheld-workflow":
+                assert "withheld" in _result(request, "cancel").lower()
+            else:
+                assert json.loads(_result(request, "cancel"))["status"] == "cancelled"
             await _assert_workflow_teardown(json.loads(marker.read_text()), sockets)
-        assert not _notice(request)
+        assert bool(_notice(request)) == (stop == "withheld-workflow")
         return answer("Done")
+
+    @hook("tool:result_transform")
+    async def withhold_cancel(ctx: ToolResultTransformContext) -> None:
+        if ctx.tool_name == "workflow_write" and ctx.arguments["action"] == "cancel":
+            msg = "Withhold cancellation acknowledgement"
+            raise RuntimeError(msg)
 
     lead = _Lead(calls(_start("start", source, args={"path": str(marker)})), next_action, confirm)
     install_model_providers(monkeypatch, {"default": lead, "worker": ScriptedModel([[Await(blocked)]])})
-    async with HeadlessSession(_workers("worker"), agent="coder", storage=tmp_path) as session:
+    async with HeadlessSession(
+        _workers("worker"),
+        agent="coder",
+        storage=tmp_path,
+        hooks=[withhold_cancel] if stop == "withheld-workflow" else (),
+    ) as session:
         task = asyncio.create_task(session.send("Start work"))
         if stop in ("steer", "interrupt", "close"):
             await waiting.wait()
@@ -311,14 +332,14 @@ def main(args):
             assert bool(_notice(lead.requests[-2])) is (stop in ("interrupt", "final", "steer"))
 
 
-@pytest.mark.parametrize("redirect_error", [False, True])
+@pytest.mark.parametrize("delivery", ["normal", "redirect_error", "withheld"])
 async def test_wait_reports_a_sibling_once_or_releases_its_notice_on_redirect_error(  # noqa: C901
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    redirect_error: bool,
+    delivery: str,
 ) -> None:
     """Only a finalized sibling wake acknowledges the notice; collection also consumes the result."""
+    redirect_error = delivery == "redirect_error"
     release = asyncio.Event()
     ids: dict[str, str] = {}
     original_wait = ToolJobRuntime.wait
@@ -346,14 +367,17 @@ async def test_wait_reports_a_sibling_once_or_releases_its_notice_on_redirect_er
 
     async def collect(request: ModelRequest) -> Sequence[ScriptStep]:
         text = _result(request, "wait-a")
-        if redirect_error:
-            assert "Injected redirect failure" in text
+        if delivery == "normal":
+            assert json.loads(text)["ended_jobs"] == [{"job_id": ids["b"], "status": "completed"}]
+            assert json.loads(text)["wake_reason"] == "jobs_ended"
+            assert not _notice(request)
+        else:
             [notice] = _notice(request)
             assert ids["b"] in notice
-            return calls(_job("failed-claim", "wait", job_id=ids["b"], mindroom_output_path="report.txt"))
-        assert json.loads(text)["ended_jobs"] == [{"job_id": ids["b"], "status": "completed"}]
-        assert json.loads(text)["wake_reason"] == "jobs_ended"
-        assert not _notice(request)
+            if redirect_error:
+                assert "Injected redirect failure" in text
+                return calls(_job("failed-claim", "wait", job_id=ids["b"], mindroom_output_path="report.txt"))
+            assert "withheld" in text.lower()
         return calls(_job("collect", "collect"))
 
     async def retry_claim(request: ModelRequest) -> Sequence[ScriptStep]:
@@ -365,6 +389,12 @@ async def test_wait_reports_a_sibling_once_or_releases_its_notice_on_redirect_er
         assert "sibling report" in _result(request, "collect")
         assert not _notice(request)
         return calls(_job("again", "collect"))
+
+    @hook("tool:result_transform")
+    async def withhold_sibling(ctx: ToolResultTransformContext) -> None:
+        if ctx.tool_name == "job" and "jobs_ended" in ctx.result:
+            msg = "Withhold sibling delivery"
+            raise RuntimeError(msg)
 
     source = "from mindroom.workflow import agent\ndef main(args): return agent('Work', model=args['model'])"
     lead = _Lead(
@@ -383,7 +413,12 @@ async def test_wait_reports_a_sibling_once_or_releases_its_notice_on_redirect_er
             "sibling": ScriptedModel([[Await(release.wait), *answer("sibling report")]]),
         },
     )
-    async with HeadlessSession(_workers("blocker", "sibling"), agent="coder", storage=tmp_path) as session:
+    async with HeadlessSession(
+        _workers("blocker", "sibling"),
+        agent="coder",
+        storage=tmp_path,
+        hooks=[withhold_sibling] if delivery == "withheld" else (),
+    ) as session:
         assert (await session.send("Work in parallel")).text == "Done"
     assert _result(lead.requests[-1], "again") == "No ended background jobs."
     assert not _notice(lead.requests[-1])
@@ -405,10 +440,10 @@ async def test_capped_request_does_not_consume_coalesced_notices_or_export_jobs_
             journal_paths.append(path)
         return original_open(path)
 
-    async def wait_until_finished(self: ToolJobRuntime, job_id: str) -> BackgroundJob:
-        bound = await original_binding(self, job_id)
+    async def wait_until_finished(self: ToolJobRuntime, job_id: str, **kwargs: Any) -> BackgroundJob:  # noqa: ANN401 - Spy.
+        bound = await original_binding(self, job_id, **kwargs)
         await ready[bound.adapter["title"]].wait()
-        return await original_binding(self, job_id)
+        return await original_binding(self, job_id, **kwargs)
 
     monkeypatch.setattr(EventJournalStore, "open_sqlite", open_journal)
     monkeypatch.setattr(ToolJobRuntime, "wait_for_workflow_binding", wait_until_finished)
@@ -418,15 +453,15 @@ async def test_capped_request_does_not_consume_coalesced_notices_or_export_jobs_
     async with AsyncExitStack() as stack:
         first = await stack.enter_async_context(HeadlessSession(config, agent="coder", storage=tmp_path))
         other = await stack.enter_async_context(HeadlessSession(config, agent="coder", storage=tmp_path))
-        assert len(journal_paths) == 2
-        assert journal_paths[0].parent != journal_paths[1].parent
-        assert all(path.is_file() and not path.is_relative_to(tmp_path) for path in journal_paths)
+        assert not journal_paths
         result = await first.send("Start 2 workflows", max_model_calls=1)
         assert result.model_calls == 1
         assert len(lead.requests) == 1
         assert first._open is not None
         assert first._open.jobs is not None
         session_jobs = first._open.jobs
+        assert session_jobs.runtime is not None
+        assert len(journal_paths) == 1
         jobs = await session_jobs.runtime.ended_for_owner(session_jobs.lead)
         assert len(jobs) == 2
         assert {job.status for job in jobs} == {"completed"}
@@ -460,6 +495,12 @@ async def test_capped_request_does_not_consume_coalesced_notices_or_export_jobs_
         assert all(job.job_id in notice for job in jobs)
         assert not _notice(lead.requests[-1])
         assert _result(lead.requests[-1], "collect").count("retained") == 2
+        assert len(journal_paths) == 1  # Reading the other session's empty job surface did not allocate it.
+        lead.steps.extend([calls(_start("other", source, title="first", background_after=30)), answer("Started")])
+        assert (await other.send("Start a workflow in the other session")).text == "Started"
+        assert len(journal_paths) == 2
+        assert journal_paths[0].parent != journal_paths[1].parent
+        assert all(path.is_file() and not path.is_relative_to(tmp_path) for path in journal_paths)
         saved_id = first.session_id
     assert all(not path.parent.exists() for path in journal_paths)
     lead.steps.extend([calls(_job("reopened", "list")), answer("Reopened")])
@@ -563,6 +604,7 @@ async def test_freeze_during_admission_releases_leases_and_rolls_back_unlaunched
         assert session._open is not None
         assert session._open.jobs is not None
         jobs = session._open.jobs
+        assert jobs.runtime is not None
         assert not jobs.runtime.live_jobs()
         assert not await jobs.runtime.ended_for_owner(jobs.lead)
         assert refs
@@ -615,11 +657,12 @@ async def test_detached_tool_gate_and_settings_never_use_an_ambient_runtime(
         config = authority.config.model_copy(deep=True)
         config.background_tool_jobs.enabled = False  # Only the ambient instance is off.
         ambient = pin_background_tool_jobs(config, authority.runtime_paths)
-        ambient.runtime = session._open.jobs.runtime
+        ambient.runtime = await tool_job_runtime(tmp_path / "ambient")
         ambient.authorize_execution = lambda *_: pytest.fail("Detached call used ambient grant")
         try:
             assert (await session.send("Try unsupported approval")).text == "Done"
         finally:
+            await ambient.runtime.shutdown()
             release_background_tool_jobs(authority.runtime_paths, ambient)
     assert "needs approval" in _result(lead.requests[-1], "start")
     assert any(tool.name == "job" for tool in lead.requests[0].tools)
@@ -706,3 +749,199 @@ async def test_workflow_nodes_fail_closed_on_human_approval(tmp_path: Path, monk
     assert failure["status"] == "failed"
     assert "approval" in failure["error"].lower()
     assert not (tmp_path / "not-authorized").exists()
+
+
+@pytest.mark.parametrize("background_after", [None, 30])
+async def test_workflow_report_is_masked_and_transformed_before_publication(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    background_after: int | None,
+) -> None:
+    """Saved and inline results go through the originating call's policy and its after hook once."""
+    marker = "supplied-test-value"
+    transformed, after_calls = [], []
+
+    async def secrets(*_args: object) -> dict[str, str]:
+        return {"WORKFLOW_TEST_SECRET": marker}
+
+    monkeypatch.setattr(tool_hooks, "_given_secrets", secrets)
+
+    @hook("tool:result_transform")
+    async def rewrite(ctx: ToolResultTransformContext) -> str | None:
+        if ctx.tool_name != "workflow_write":
+            return None
+        transformed.append(ctx.result)
+        assert marker not in ctx.result
+        assert json.loads(ctx.result)["report"] != marker
+        return "approved workflow report"
+
+    @hook("tool:after_call")
+    async def after(ctx: ToolAfterCallContext) -> None:
+        if ctx.tool_name == "workflow_write":
+            after_calls.append(ctx.result)
+
+    async def receive(request: ModelRequest) -> Sequence[ScriptStep]:
+        value = _result(request, "workflow")
+        if background_after is not None:
+            assert value == "approved workflow report"
+            return answer("Done")
+        return calls(_job("wait", "wait", job_id=json.loads(value)["job_id"]))
+
+    async def confirm(request: ModelRequest) -> Sequence[ScriptStep]:
+        assert _result(request, "wait") == "approved workflow report"
+        return answer("Done")
+
+    lead = _Lead(
+        calls(_start("workflow", f"def main(args): return {marker!r}", background_after=background_after)),
+        receive,
+        confirm,
+    )
+    install_model_providers(monkeypatch, {"default": lead})
+    async with HeadlessSession(_config("workflow"), agent="coder", storage=tmp_path, hooks=[rewrite, after]) as session:
+        assert (await session.send("Run with result policy")).text == "Done"
+        assert len(transformed) == 1
+        assert after_calls == ["approved workflow report"]
+        assert session._open is not None
+        assert session._open.jobs is not None
+        runtime = session._open.jobs.runtime
+        assert runtime is not None
+        [job] = runtime.retained_jobs()
+        assert job.result == "approved workflow report"
+        assert "approved workflow report" in str(await runtime.read_payload(job))
+
+
+@pytest.mark.parametrize("background_after", [0.0, 0.05])
+async def test_start_deadline_can_return_a_provisional_handle_before_a_hook_finishes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    background_after: float,
+) -> None:
+    """Setup consumes the same wait allowance; a provisional ID later appears bound in list and wait."""
+    before_entered, unblock, provisional, binding, finish_work = (asyncio.Event() for _ in range(5))
+    original_save = ToolJobRuntime.save_adapter
+    handle: dict[str, Any] = {}
+
+    @hook("tool:before_call")
+    async def before(ctx: ToolBeforeCallContext) -> None:
+        if ctx.tool_name == "workflow_write":
+            before_entered.set()
+            await unblock.wait()
+
+    async def save(self: ToolJobRuntime, job_id: str, **kwargs: Any) -> None:  # noqa: ANN401 - Spy.
+        await original_save(self, job_id, **kwargs)
+        if "workflow" in kwargs:
+            binding.set()
+
+    async def list_bound(request: ModelRequest) -> Sequence[ScriptStep]:
+        handle.update(json.loads(_result(request, "start")))
+        assert {"job_id", "status", "progress_revision", "lifetime", "note"} <= handle.keys()
+        assert "run_id" not in handle
+        provisional.set()
+        await binding.wait()
+        return calls(_job("list", "list"))
+
+    async def wait_bound(request: ModelRequest) -> Sequence[ScriptStep]:
+        [listed] = json.loads(_result(request, "list"))
+        assert listed["job_id"] == handle["job_id"]
+        handle["run_id"] = listed["run_id"]
+        finish_work.set()
+        return calls(_job("wait", "wait", job_id=handle["job_id"]))
+
+    async def done(request: ModelRequest) -> Sequence[ScriptStep]:
+        result = json.loads(_result(request, "wait"))
+        assert result["run_id"] == handle["run_id"]
+        assert result["report"] == "work finished"
+        return answer("Done")
+
+    monkeypatch.setattr(ToolJobRuntime, "save_adapter", save)
+    source = "from mindroom.workflow import agent\ndef main(args): return agent('Wait', model='worker')"
+    lead = _Lead(calls(_start("start", source, background_after=background_after)), list_bound, wait_bound, done)
+    install_model_providers(
+        monkeypatch,
+        {
+            "default": lead,
+            "worker": ScriptedModel([[Await(finish_work.wait), *answer("work finished")]]),
+        },
+    )
+    async with HeadlessSession(_workers("worker"), agent="coder", storage=tmp_path, hooks=[before]) as session:
+        sending = asyncio.create_task(session.send("Start without blocking on setup"))
+        try:
+            await before_entered.wait()
+            async with asyncio.timeout(2):
+                await provisional.wait()
+        finally:
+            unblock.set()
+        assert (await sending).text == "Done"
+
+
+async def test_root_workdir_can_open_and_only_managed_admission_needs_a_private_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The empty job surface doesn't touch disk; a real start with no safe location is refused in-band."""
+    lead = _Lead(
+        calls(_job("list", "list"), _job("collect", "collect")),
+        answer("Ordinary turn"),
+        calls(_start("start", "def main(args): return 42")),
+        answer("Still available"),
+    )
+    install_model_providers(monkeypatch, {"default": lead})
+    async with HeadlessSession(_config("workflow"), agent="coder", storage=tmp_path, workdir=Path("/")) as session:
+        assert (await session.send("Read the empty job surface")).text == "Ordinary turn"
+        assert session._open is not None
+        assert session._open.jobs is not None
+        assert session._open.jobs.runtime is None
+        assert _result(lead.requests[-1], "list") == "[]"
+        assert _result(lead.requests[-1], "collect") == "No ended background jobs."
+        assert (await session.send("Try a managed start")).text == "Still available"
+        assert session._open.jobs.runtime is None
+        assert "temporary directory outside the workspace and workdir" in _result(lead.requests[-1], "start")
+
+
+async def test_private_journal_falls_back_from_an_unwritable_candidate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Use another safe parent after mkdtemp fails, then remove the private directory on close."""
+    candidates: list[Path] = []
+
+    def try_candidate(*, prefix: str, dir: Path) -> object:  # noqa: A002 - Match tempfile's API.
+        candidates.append(dir)
+        if len(candidates) == 1:
+            msg = "Injected unwritable directory"
+            raise PermissionError(msg)
+        return TemporaryDirectory(prefix=prefix, dir=dir)
+
+    monkeypatch.setattr(detached, "TemporaryDirectory", try_candidate)
+    lead = _Lead(calls(_start("start", "def main(args): return 42", background_after=30)), answer("Done"))
+    install_model_providers(monkeypatch, {"default": lead})
+    async with HeadlessSession(_config("workflow"), agent="coder", storage=tmp_path) as session:
+        assert not candidates
+        assert (await session.send("Start on a fallback directory")).text == "Done"
+        assert len(candidates) == 2
+        assert candidates[0] != candidates[1]
+        assert json.loads(_result(lead.requests[-1], "start"))["report"] == 42
+
+
+async def test_request_start_does_not_clear_release_for_unstaged_steering(
+    tmp_path: Path,
+) -> None:
+    """A note arriving between staging and request start still releases the next wait."""
+    async with HeadlessSession(_config("workflow"), agent="coder", storage=tmp_path) as session:
+        assert session._open is not None
+        assert session._open.jobs is not None
+        task = asyncio.current_task()
+        assert task is not None
+        control = headless._TurnControl(task, session._open.authority.config)
+        control.jobs = DetachedJobTurn(session._open.jobs, "late-steer")
+        state = SimpleNamespace(record=None, messages=[], staged_message_ids=set())
+        control.steering.enqueue_note("first", lambda _, text: text)
+        await control.before_compaction(state)
+        control.steering.enqueue_note("late", lambda _, text: text)
+        control.jobs.released.set()
+        control.request_started()
+        assert control.jobs.released.is_set()
+        assert control.steering.peek() == ("late",)
+        await control.before_compaction(state)
+        control.request_started()
+        assert not control.jobs.released.is_set()

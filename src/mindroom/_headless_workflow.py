@@ -51,6 +51,7 @@ from mindroom.script_runs.manager import ScriptRunManager, workflow_placement
 from mindroom.script_runs.store import ScriptRunStore
 from mindroom.script_runs.worker_client import ScriptWorkerClient
 from mindroom.shell.supervisor import background_script_supervision_supported
+from mindroom.tool_jobs.execution_authority import without_tool_call_authority
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload
 from mindroom.tool_jobs.runtime import (
@@ -67,10 +68,12 @@ from mindroom.tool_system.runtime_context import (
     tool_execution_scope,
     with_derived_turn_restrictions,
 )
+from mindroom.tool_system.tool_function import ToolOutcome
+from mindroom.tool_system.tool_hooks import check_external_tool_result
 from mindroom.workflow_runs.agent_nodes import AgentRuntime
 from mindroom.workflow_runs.engine import WorkflowEngine
 from mindroom.workflow_runs.limits import receive_workflow_attempt_cost
-from mindroom.workflow_runs.models import TERMINAL_RUN_STATES, WorkflowRunState
+from mindroom.workflow_runs.models import LIVE_NODE_STATES, TERMINAL_RUN_STATES, WorkflowRunState
 from mindroom.workflow_runs.peer_delivery import workflow_peer_engine_scope
 from mindroom.workflow_runs.start import reserve_workflow, start_workflow_hooks, workflow_limits
 from mindroom.workflow_runs.store import (
@@ -352,11 +355,7 @@ async def recover_tool_workflows(
     )
 
 
-async def _reconcile(
-    engine: WorkflowEngine,
-    owned: WorkflowRun,
-    observe: Callable[[WorkflowRun], Awaitable[None]] | None,
-) -> WorkflowRun:
+async def _reconcile(engine: WorkflowEngine, owned: WorkflowRun) -> WorkflowRun:
     run_id = owned.run_id
     condition = engine.condition(run_id)
     while True:
@@ -365,9 +364,6 @@ async def _reconcile(
             msg = f"Run {run_id} was resumed by another call."
             raise WorkflowRunStoreError(msg)
         if run.state in TERMINAL_RUN_STATES:
-            if observe is not None:
-                async with condition:
-                    await observe(run)
             return run
         if run.script_run_id is not None:
             await engine.scripts.reconcile_durable(run_id=run.script_run_id)
@@ -376,8 +372,6 @@ async def _reconcile(
                 await engine.settle(current)
         async with condition:
             current = await run_blocking_until_complete(engine.store.get_run, run_id)
-            if observe is not None:
-                await observe(current)
             if current.state not in TERMINAL_RUN_STATES:
                 await engine.wait_for_change(condition)
 
@@ -386,7 +380,6 @@ async def _run(
     engine: WorkflowEngine,
     run: WorkflowRun,
     wall_deadline: float | None,
-    observe: Callable[[WorkflowRun], Awaitable[None]] | None,
 ) -> WorkflowRun:
     remaining = None if wall_deadline is None else wall_deadline - monotonic()
     if remaining is None or remaining > 0:
@@ -394,7 +387,7 @@ async def _run(
         try:
             async with deadline:
                 await engine.launch(run.run_id, owner=run.owner, epoch=run.epoch)
-                return await _reconcile(engine, run, observe)
+                return await _reconcile(engine, run)
         except TimeoutError:
             if not deadline.expired():
                 raise
@@ -477,8 +470,17 @@ async def execute_workflow(  # noqa: PLR0915 - Own the listener, reservation, an
                         engine.cancel(owner.run_id, owner=owner_id, reason="Headless workflow caller stopped."),
                     )
                 raise
-        observe = None if publish_revision is None else engine.settlement_observer(publish_revision)
-        run = await _run_root(stack, owner, engine, run, store.directory, bind, wall_deadline, on_admitted, observe)
+        run = await _run_root(
+            stack,
+            owner,
+            engine,
+            run,
+            store.directory,
+            bind,
+            wall_deadline,
+            on_admitted,
+            publish_revision,
+        )
         settled = True
         yield run, store
     finally:
@@ -522,6 +524,7 @@ async def _open_gateway(
     def bind(run: WorkflowRun | None = None, node: WorkflowNode | None = None) -> Iterator[None]:
         runtime = engine.agents()
         with (
+            without_tool_call_authority(),
             bind_child_run(initiating_child),
             wall_time_budget_scope(wall_budget),
             tool_execution_scope(context),
@@ -615,18 +618,29 @@ def prepare_workflow_job(
                     if budget is not None and workflow_budget_stopped(run.run_id):
                         payload["budget_stopped"] = budget.format_budget_status(stopped=True)
                     text = json.dumps(payload, ensure_ascii=False)
+                checked = await check_external_tool_result(
+                    execution_identity=context.execution_identity,
+                    config=context.config,
+                    runtime_paths=context.runtime_paths,
+                    tool_name="workflow_write",
+                    arguments=dict(arguments),
+                    result=text,
+                )
             except (Exception, asyncio.CancelledError) as error:
                 await after(error=error)
                 raise
+            text = checked.content if isinstance(checked, ToolOutcome) else checked
             await after(result=text)
             status = cast('Literal["completed", "failed", "cancelled", "interrupted"]', run.state.value)
+            if isinstance(checked, ToolOutcome) and checked.is_error:
+                status = "failed"
             return BackgroundOutcome(status, text, encode_result_payload(ToolResultPayload(value=text)))
 
     def handle(job: BackgroundJob) -> str:
         return json.dumps(
             {
                 "job_id": job.job_id,
-                "run_id": job.adapter["workflow"],
+                **({"run_id": run_id} if (run_id := job.adapter.get("workflow")) is not None else {}),
                 "status": job.status,
                 "progress_revision": job.progress_revision,
                 **({"title": title} if (title := job.adapter.get("title")) is not None else {}),
@@ -654,7 +668,7 @@ async def _run_root(
     bind: _NodeScope,
     wall_deadline: float | None,
     on_admitted: Callable[[WorkflowRun], Awaitable[None]] | None,
-    observe: Callable[[WorkflowRun], Awaitable[None]] | None,
+    publish_revision: Callable[[int], Awaitable[None]] | None,
 ) -> WorkflowRun:
     ran = False
 
@@ -678,8 +692,11 @@ async def _run_root(
                         )
 
     try:
-        if observe is not None:
-            await observe(run)
+        if publish_revision is not None:
+            nodes = await run_blocking_until_complete(partial(engine.store.nodes, run.run_id, light=True))
+            baseline = sum(node.state not in LIVE_NODE_STATES for node in nodes)
+            await publish_revision(baseline)
+            await stack.enter_async_context(engine.publish_settlements(run.run_id, publish_revision, revision=baseline))
         if on_admitted is not None:
             await on_admitted(run)
         journal = EventJournalStore.open_sqlite(directory / "jobs" / f"{run.run_id}.sqlite3")
@@ -697,7 +714,7 @@ async def _run_root(
         engine.agents = lambda: AgentRuntime(jobs, context.config, context.runtime_paths, bind)
         engine.broker.open_call_admission()
         with bind(None, None):
-            ended = await _run(engine, run, wall_deadline, observe)
+            ended = await _run(engine, run, wall_deadline)
         ran = True
         return ended
     finally:

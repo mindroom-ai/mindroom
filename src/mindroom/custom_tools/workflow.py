@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 import json
 from collections import Counter
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -54,6 +54,7 @@ from mindroom.tool_system.runtime_context import (
     tool_runtime_context,
     with_derived_turn_restrictions,
 )
+from mindroom.tool_system.tool_hooks import on_tool_result_delivery
 from mindroom.tool_system.tool_schema import closed_parameters
 from mindroom.tool_system.worker_routing import durable_conversation_scope
 from mindroom.tools.native_helpers import validate_action_params
@@ -125,7 +126,7 @@ Run durable Python. `start` with one of `source`, `path`, or saved `name` (optio
         return spawn("editor", system_prompt="Edit the report").ask(str([notes, checks]))
 
 agent(task, *, agent_name=None, title=None, name=None, model=None, system_prompt=None, schema=None, minimal=False, output_path=None, ...): fresh copy by default; title only labels, name addresses peers. shell(cmd) -> .ok, .exit_code, .output. tool("kit.fn", **kwargs) calls tools. status(text) updates live run progress. Return text or JSON; MindRoom calls main(args). Resume replays Python and reuses saved calls: write via shell/tool/agent; check indeterminate effects before rerun.
-Managed root starts/resumes default to a 0s immediate job handle. Use background_after=N to return the result if ready within N seconds, otherwise a handle. Nested calls stay inline; omit background_after. Headless jobs are cancelled and drained when the send ends: wait or collect before answering.
+Managed root starts/resumes return a job handle by default (headless waits for reservation). Use background_after=N to wait up to N seconds for the result, including headless setup; 0 returns a handle immediately. A headless handle omits run_id while setup is pending. Nested calls stay inline; omit background_after. Headless jobs are cancelled and drained when the send ends: wait or collect before answering.
 Call workflow_read(action="help") for advanced features (peers, shared state, schemas), saved workflows, and available agents and models.
 """
 _WORKFLOW_SDK_GUIDE = """\
@@ -995,10 +996,18 @@ def _run_job(
         try:
             if resume is not None:
                 await engine.reopen(run_id, context, limits=limits, owner=job_id, job_id=job_id, **resume)
-            observe = (
-                engine.settlement_observer(partial(runtime.publish_progress_revision, job_id)) if runtime else None
+            progress = (
+                nullcontext()
+                if runtime is None
+                else engine.publish_settlements(
+                    run_id,
+                    partial(runtime.publish_progress_revision, job_id),
+                    revision=runtime.workflow_progress_revision(job_id),
+                )
             )
-            outcome = await _workflow_job_outcome(engine, await engine.wait(run_id, launch, job_id, observe=observe))
+            async with progress:
+                ended = await engine.wait(run_id, launch, job_id)
+            outcome = await _workflow_job_outcome(engine, ended)
         except WorkflowRunStoreError as exc:
             # Another call took the run: this job owns nothing of it, waits for none of its reports, and says so.
             return BackgroundOutcome("failed", str(exc), encode_result_payload(ToolResultPayload(value=str(exc))))
@@ -1236,9 +1245,9 @@ async def _cancel_detached_workflow(
     run: WorkflowRun,
 ) -> WorkflowRun:
     turn = current_detached_job_turn(context.runtime_paths, context.execution_identity, depth=0)
-    if turn is not None:
+    if turn is not None and (runtime := turn.session.runtime) is not None:
         session = turn.session
-        for job in session.runtime.retained_jobs():
+        for job in runtime.retained_jobs():
             if job.owner == turn.lead and (job.adapter.get("workflow"), job.adapter.get("workflow_owner")) == (
                 run.run_id,
                 run.owner,
@@ -1246,12 +1255,14 @@ async def _cancel_detached_workflow(
                 reserved = session.reserve_notices((job,))
                 delivered = False
                 try:
-                    await session.runtime.cancel(job.job_id, owner=turn.lead, depth=0, drain=True)
+                    await runtime.cancel(job.job_id, owner=turn.lead, depth=0, drain=True)
                     ended = await run_blocking_until_complete(_owned, store, context, run.run_id)
+                    on_tool_result_delivery(lambda sent, batch=reserved: session.finish_notices(batch, delivered=sent))
                     delivered = True
                     return ended
                 finally:
-                    session.finish_notices(reserved, delivered=delivered)
+                    if not delivered:
+                        session.finish_notices(reserved, delivered=False)
     msg = "Cancel the awaiting tool call or headless send that owns this live workflow."
     raise WorkflowRunStoreError(msg)
 

@@ -331,7 +331,7 @@ def _definition_projector(actor: JobActor) -> DefinitionProjector:
         if turn is not None and not turn.frozen and any(map(_detached_workflow, actor.tools.values())):
             return partial(
                 _project_definitions,
-                managed={"workflow_write": 0.0},
+                managed={"workflow_write": None},
                 managed_descriptions={},
                 service_tools=set(),
             )
@@ -490,7 +490,10 @@ async def _admit_detached(
     job_checkpoint()
     with (
         authorized_tool_call(owner, job_call)
-        if turn is not None and owner is not None and job_call is not None
+        if turn is not None
+        and owner is not None
+        and job_call is not None
+        and isinstance(job_call.tool.toolkit, JobTools)
         else nullcontext()
     ):
         check_current_execution_authority()
@@ -677,6 +680,8 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
     # The reply records the call before its job starts, as an inline call's hooks do; the job body runs unrecorded.
     record_return = await record_call(function.name, dict(detached.arguments))
     admitter = asyncio.current_task()
+    clock = asyncio.get_running_loop().time
+    deadline = None if turn is None or background_after is None else clock() + background_after
     claim = None
     retained = False
     job: JobSpec | None = None
@@ -689,6 +694,9 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
     try:
         # Deliveries of one call take turns from preparing the job to the runtime's answer.
         with turn.admission() if turn is not None else nullcontext():
+            if runtime is None:
+                assert turn is not None
+                runtime = await turn.session.runtime_for_admission()
             async with runtime.admission(job_id):
                 job = await _call_job(
                     inner,
@@ -739,9 +747,13 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
                         # checks and takes it back inside one shielded task, holding the lock until it is gone.
                         await run_coroutine_until_complete(_undo_refused_job(runtime, job_id, job.refused))
                     raise
-        binding = None if turn is None else await runtime.wait_for_workflow_binding(job_id)
-        if binding is not None and "workflow" in binding.adapter and not background_after:
-            # Default/zero always hands off a real run, even if it finished during admission.
+        binding = None if turn is None else await runtime.wait_for_workflow_binding(job_id, deadline=deadline)
+        if binding is not None and (
+            ("workflow" in binding.adapter and not background_after)
+            or ("workflow" not in binding.adapter and not binding.is_terminal)
+        ):
+            # Omitted/zero hands off any bound run, even if it finished during admission. A deadline
+            # before binding hands off only the job ID; no run is promised yet.
             assert job.handle is not None
             result = job.handle(binding)
         else:
@@ -749,7 +761,7 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
                 job_id,
                 owner=owner,
                 depth=depth,
-                timeout=background_after,
+                timeout=background_after if turn is None or deadline is None else max(0.0, deadline - clock()),
                 claim=claim,
                 approval_timeout=current_approval_wait_timeout(),
                 work_timeout=_default_wait(function, job_kind=job.kind, service=service)
@@ -784,9 +796,9 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
         await record_return(ToolOutcome(content=failure_text(failure), is_error=True))
         raise
     finally:
-        admitted = job is not None and runtime.owns_execution(job_id, job.adapter)
+        admitted = job is not None and runtime is not None and runtime.owns_execution(job_id, job.adapter)
         try:
-            if not retained:
+            if not retained and runtime is not None:
                 await runtime.release_wait(job_id, claim)
         finally:
             if reference is not None and not admitted:

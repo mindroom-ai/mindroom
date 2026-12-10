@@ -1563,6 +1563,8 @@ async def test_narrowed_subagent_workflow_node_inherits_persona_without_workflow
     """A workflow's default agent copy keeps the authored prompt and all allowed tools except workflow."""
     system = "Answer as the audit copy."
     source = 'from mindroom.workflow import agent\ndef main(args): return agent("Answer")'
+    (tmp_path / "proof.txt").write_text("Read by the workflow node")
+    node_tool = [calls(tool_call("read_file", "proof", path="proof.txt"))] if kept else []
     model = ScriptedModel(
         [
             calls(
@@ -1578,6 +1580,7 @@ async def test_narrowed_subagent_workflow_node_inherits_persona_without_workflow
             ),
             calls(tool_call("workflow_write", "rejected", action="start", source=source, background_after=0)),
             calls(tool_call("workflow_write", "start", action="start", source=source)),
+            *node_tool,
             answer("node report"),
             answer("copy done"),
             answer("Done"),
@@ -1585,9 +1588,12 @@ async def test_narrowed_subagent_workflow_node_inherits_persona_without_workflow
     )
     install_model_providers(monkeypatch, {"default": model})
     config = _config("workflow", "file", "calculator", delegate_to=["coder"])
-    async with HeadlessSession(config, agent="coder", storage=tmp_path) as session:
+    async with HeadlessSession(config, agent="coder", storage=tmp_path, workdir=tmp_path) as session:
         assert (await session.send("Audit this")).text == "Done"
-    lead, child, refused, node, child_after, _ = model.requests
+    lead, child, refused, node, *node_after, child_after, _ = model.requests
+    if kept:
+        [proof] = node_after
+        assert "Read by the workflow node" in _last_tool_result(proof)
     assert "background_after" in _last_tool_result(refused)
     for request in (child, node):
         assert not any(

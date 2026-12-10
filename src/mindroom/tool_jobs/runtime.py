@@ -290,7 +290,13 @@ class BackgroundJob:
     reply_stop_order: int | None = None
     # The latest progress its running tool reported, as of this snapshot; live state that is never saved.
     progress: str | None = None
+    # Workflow settlement cursor; persisted so recovery continues from the last issued revision.
     progress_revision: int | None = None
+
+    @property
+    def is_terminal(self) -> bool:
+        """Whether the job has reached an ended state."""
+        return self.status in TERMINAL_STATUSES
 
     # LEGACY_COMPAT: Silent schedule jobs encoded quiet delivery in the source kind.
     # Legacy format: `source_kind="silent_scheduled"` without `silent` (Last legacy release: v2026.12.166).
@@ -429,6 +435,7 @@ def _redacted_job(job: BackgroundJob) -> BackgroundJob:
     """Hide the result and live updates of a job whose access is still pending."""
     adapter = job.adapter.copy()
     adapter.pop(PARENT_CHANNEL_KEY, None)
+    adapter.pop("workflow", None)
     return replace(job, adapter=adapter, result=None, summary_truncated=False, progress=None, progress_revision=None)
 
 
@@ -448,6 +455,7 @@ def _parse_saved_job(saved: SavedToolJob) -> BackgroundJob:
         or not isinstance(job.adapter, dict)
         or not all(isinstance(value, str | None) for value in sources)
         or not isinstance(payload.get("silent", False), bool)
+        or (job.progress_revision is not None and (type(job.progress_revision) is not int or job.progress_revision < 0))
     ):
         raise ValueError(msg)
     if SOURCE_TURN_KEY in job.adapter:
@@ -471,7 +479,8 @@ def _parse_saved_jobs(saved_jobs: Sequence[SavedToolJob], *, skip_invalid: bool 
 
 def _encoded(job: BackgroundJob, payload: EncodedResultPayload | None) -> tuple[str, str | None]:
     fields = asdict(job)
-    fields.pop("progress_revision")  # Live cursor, not part of the durable journal format.
+    if job.progress_revision is None:
+        fields.pop("progress_revision")
     return json.dumps(fields), None if payload is None else json.dumps(payload)
 
 
@@ -546,8 +555,9 @@ def job_summary(job: BackgroundJob) -> dict[str, Any]:
             ]
         if ids := grant_parent_attachments(state.attachment_ids):
             summary["attachment_ids"] = list(ids)
-    if job.kind == "workflow" and job.progress_revision is not None:
-        summary["progress_revision"] = job.progress_revision
+    if job.kind == "workflow":
+        if job.progress_revision is not None:
+            summary["progress_revision"] = job.progress_revision
         if (run_id := job.adapter.get("workflow")) is not None:
             summary["run_id"] = run_id
     if job.progress is not None and job.status not in TERMINAL_STATUSES:
@@ -651,7 +661,7 @@ class _Entry:
     drain: asyncio.Task[BackgroundJob] | None = None
     # The running tool's latest bounded raw report; snapshots redact it and terminal outcomes discard it.
     progress: LatestProgress | None = None
-    progress_revision: int = 0
+    provisional_handle: bool = False
     # The caller opted in to waiting for the operation's initial approval gate. This is not a saved job status.
     pre_execution_approval_pending: bool = False
     # Whether the job's approval cards wait for decisions (`set_awaiting_approval`), and how many other human decisions
@@ -665,6 +675,11 @@ class _Entry:
     def __post_init__(self) -> None:
         """Give the job's control its ID, which a call running in the job reads (`current_job_id`)."""
         self.control = JobControl(job_id=self.job.job_id)
+
+    @property
+    def progress_revision(self) -> int:
+        """Old journal rows did not persist workflow cursors."""
+        return self.job.progress_revision or 0
 
     def notify_changed(self) -> None:
         """Wake existing state waiters while keeping the next wait fresh."""
@@ -1795,23 +1810,36 @@ class ToolJobRuntime:
             if entry.job.status not in TERMINAL_STATUSES:
                 await self._publish(entry, _updated(entry.job), adapter_patch=changes)
 
+    def workflow_progress_revision(self, job_id: str) -> int:
+        """Read the starting cursor for an owned workflow operation, including after recovery."""
+        return self._entries[job_id].progress_revision
+
     async def publish_progress_revision(self, job_id: str, revision: int) -> None:
-        """Publish a workflow settlement cursor without persisting transient progress."""
+        """Persist a workflow settlement cursor so it remains monotonic across room runtime restarts."""
         async with self._lock:
             entry = self._entries[job_id]
-            if entry.job.status not in TERMINAL_STATUSES and revision > entry.progress_revision:
-                entry.progress_revision = revision
-                entry.notify_changed()
+            if not entry.job.is_terminal and revision > entry.progress_revision:
+                await self._publish(entry, replace(entry.job, progress_revision=revision))
 
-    async def wait_for_workflow_binding(self, job_id: str) -> BackgroundJob:
-        """Rendezvous with an admitted detached job before applying its modeled work wait."""
+    async def wait_for_workflow_binding(
+        self,
+        job_id: str,
+        *,
+        deadline: float | None = None,
+    ) -> BackgroundJob:
+        """Rendezvous with a binding or terminal outcome, or make the job available provisionally."""
+        clock = asyncio.get_running_loop().time
         while True:
             async with self._lock:
                 entry = self._entries[job_id]
-                if entry.job.adapter.get("workflow") is not None or entry.job.status in TERMINAL_STATUSES:
+                if entry.job.adapter.get("workflow") is not None or entry.job.is_terminal:
+                    return await self._snapshot(entry)
+                remaining = None if deadline is None else deadline - clock()
+                if remaining is not None and remaining <= 0:
+                    entry.provisional_handle = True
                     return await self._snapshot(entry)
                 changed = entry.changed
-            await changed.wait()
+            await _changed_or_released(changed, None, timeout=remaining)
 
     async def _run(self, entry: _Entry, operation: _Operation) -> None:
         slot = entry.progress = LatestProgress()
@@ -1865,16 +1893,19 @@ class ToolJobRuntime:
                 entry.stopped_outcome = outcome
 
     @staticmethod
-    async def _snapshot(entry: _Entry) -> BackgroundJob:
-        """Copy a job's metadata, with its latest redacted progress while it runs."""
-        job, slot = entry.job, entry.progress
-        raw_progress = None if slot is None else slot.read()
-        snapshot = replace(
+    def _snapshot_fields(entry: _Entry) -> BackgroundJob:
+        job = entry.job
+        # Adapter patches replace top-level keys. Deep-copy only the snapshot the caller will see.
+        return replace(
             job,
             adapter=job.adapter.copy(),
             progress_revision=entry.progress_revision if job.kind == "workflow" else None,
         )
-        return await run_blocking_until_complete(_copy_display_job, snapshot, raw_progress)
+
+    async def _snapshot(self, entry: _Entry) -> BackgroundJob:
+        """Copy a job's metadata, with its latest redacted progress while it runs."""
+        raw_progress = None if entry.progress is None else entry.progress.read()
+        return await run_blocking_until_complete(_copy_display_job, self._snapshot_fields(entry), raw_progress)
 
     async def _unclaimed_wait(self, entry: _Entry, *, readable: bool) -> _JobWait:
         job = await self._snapshot(entry)
@@ -1950,8 +1981,7 @@ class ToolJobRuntime:
                 if _returned_inline(entry) or is_workflow_node_job(entry.job) or not self._visible(entry, owner, depth):
                     continue
                 job = entry.job
-                # Adapter patches replace top-level keys; copy those now and deep-copy only the final page.
-                snapshot = replace(job, adapter=job.adapter.copy())
+                snapshot = self._snapshot_fields(entry)
                 if job.status in TERMINAL_STATUSES:
                     hot_terminal.append(snapshot)
                 else:
@@ -2016,8 +2046,11 @@ class ToolJobRuntime:
                 if entry.job.kind != "workflow":
                     msg = "after_revision is only supported for workflow jobs."
                     raise ValueError(msg)
-                if after_revision > entry.progress_revision:
-                    msg = f"after_revision is ahead of the workflow job's current progress_revision ({entry.progress_revision})."
+                if not entry.job.is_terminal and after_revision > entry.progress_revision:
+                    msg = (
+                        f"after_revision is ahead of the workflow job's current progress_revision ({entry.progress_revision}). "
+                        "Retry with the current revision."
+                    )
                     raise ValueError(msg)
             claim = self._claim_waited_entry(entry, readable=readable, claim=claim)
             if claim is None:
@@ -2360,7 +2393,7 @@ class ToolJobRuntime:
         exclude: str | None = None,
     ) -> tuple[BackgroundJob, ...]:
         ended = (
-            replace(job, adapter=job.adapter.copy(), progress_revision=entry.progress_revision)
+            self._snapshot_fields(entry)
             for entry in self._entries.values()
             if (job := entry.job).job_id != exclude
             and job.owner == owner
@@ -2372,7 +2405,9 @@ class ToolJobRuntime:
             and not job.is_service
             and not is_workflow_node_job(job)
             and self._grant(job) == "allowed"
-            and (DETACHED_WORKFLOW_ADMISSION not in job.adapter or "workflow" in job.adapter)
+            and (
+                DETACHED_WORKFLOW_ADMISSION not in job.adapter or "workflow" in job.adapter or entry.provisional_handle
+            )
         )
         return tuple(sorted(ended, key=lambda job: (job.created_at, job.job_id)))
 

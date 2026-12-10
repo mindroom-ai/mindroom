@@ -4632,6 +4632,7 @@ depends_on = [
     "mindroom.budgets.run_budget",
     "mindroom.tool_system.tool_schema",
     "mindroom.tool_jobs.detached",
+    "mindroom.tool_system.tool_hooks",
 ]
 
 [[modules]]
@@ -12792,6 +12793,16 @@ expose = ["build_tool_hook_middleware", "dispatch_external_tool_hooks", "owned_s
 from = ["mindroom.tool_system.tool_hooks"]
 
 [[interfaces]]
+expose = ["check_external_tool_result"]
+from = ["mindroom.tool_system.tool_hooks"]
+visibility = ["mindroom._headless_workflow"]
+
+[[interfaces]]
+expose = ["on_tool_result_delivery"]
+from = ["mindroom.tool_system.tool_hooks"]
+visibility = ["mindroom.custom_tools.job", "mindroom.custom_tools.workflow"]
+
+[[interfaces]]
 expose = ["resolve_tool_batch_hooks"]
 from = ["mindroom.tool_system.tool_hooks"]
 visibility = ["mindroom.loop_hooks"]
@@ -15621,6 +15632,7 @@ visibility = [
     "mindroom.tool_jobs.consumption",
     "mindroom.tool_system.tool_hooks",
     "mindroom.tool_jobs.approvals",
+    "mindroom._headless_workflow",
 ]
 
 [[modules]]
@@ -15868,6 +15880,7 @@ depends_on = [
     "mindroom.tool_system.tool_function",
     "mindroom.tool_jobs.instances",
     "mindroom.tool_jobs.detached",
+    "mindroom.tool_system.tool_hooks",
 ]
 
 visibility = [
@@ -21512,6 +21525,9 @@ depends_on = [
     "mindroom.workflow_runs.store",
     "mindroom.tool_jobs.results",
     "mindroom.logging_config",
+    "mindroom.tool_jobs.execution_authority",
+    "mindroom.tool_system.tool_function",
+    "mindroom.tool_system.tool_hooks",
 ]
 visibility = ["mindroom._headless_config", "mindroom.headless"]
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
+from contextlib import AsyncExitStack, contextmanager, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory, gettempdir
 from typing import TYPE_CHECKING
@@ -18,8 +18,7 @@ from mindroom.tool_system.agent_tool_calls import cli_dispatch_active
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
-    from contextlib import AsyncExitStack
+    from collections.abc import Callable, Iterable, Iterator
 
     from mindroom.constants import RuntimePaths
     from mindroom.tool_jobs.runtime import BackgroundJob, JobGrant
@@ -45,42 +44,56 @@ class ManagedWorkflowToolkit(ManagedJobToolkit):
 class DetachedSessionJobs:
     """One open session's journal and notice ledger, shared by its sequential sends."""
 
-    def __init__(self, lead: ToolExecutionIdentity) -> None:
-        self.lead = lead
-        self.runtime: ToolJobRuntime
-        self.noticed: set[str] = set()
-        self.reserved: set[str] = set()
-
-    @classmethod
-    async def open(
-        cls,
+    def __init__(
+        self,
         stack: AsyncExitStack,
         lead: ToolExecutionIdentity,
         *,
-        outside: tuple[Path, ...],
-    ) -> DetachedSessionJobs:
-        """Own an isolated journal and register its reverse-order teardown on the session stack."""
-        session = cls(lead)
-        for candidate in (Path(gettempdir()), Path("/var/tmp"), Path.home()):  # noqa: S108 - mkdtemp uses mode 0700.
-            parent = candidate.resolve()
-            if all(not parent.is_relative_to(root) for root in outside) and parent.is_dir():
-                directory = stack.enter_context(TemporaryDirectory(prefix="mindroom-headless-jobs-", dir=parent))
-                break
-        else:
-            msg = "Headless workflow jobs require a temporary directory outside the workspace and workdir."
-            raise ValueError(msg)
-        journal = EventJournalStore.open_sqlite(Path(directory) / "jobs.sqlite3")
-        stack.push_async_callback(journal.close)
-        store = journal.tool_jobs(uuid4().hex)
-        await store.take_ownership()
-        session.runtime = ToolJobRuntime(
-            store,
-            grant=session._grant,
-            authorize_execution=_deny_execution,
-            cancel=_no_retained_cleanup,
-        )
-        stack.push_async_callback(session.runtime.shutdown)
-        return session
+        outside: Callable[[], tuple[Path, ...]],
+    ) -> None:
+        self.lead = lead
+        self.runtime: ToolJobRuntime | None = None
+        self._stack = stack
+        self._outside = outside
+        self._allocation = asyncio.Lock()
+        self.noticed: set[str] = set()
+        self.reserved: set[str] = set()
+
+    async def runtime_for_admission(self) -> ToolJobRuntime:
+        """Allocate the private journal once, only when a managed call actually needs it."""
+        async with self._allocation:
+            if self.runtime is None:
+                async with AsyncExitStack() as allocation:
+                    directory = self._private_directory(allocation)
+                    journal = EventJournalStore.open_sqlite(directory / "jobs.sqlite3")
+                    allocation.push_async_callback(journal.close)
+                    store = journal.tool_jobs(uuid4().hex)
+                    await store.take_ownership()
+                    runtime = ToolJobRuntime(
+                        store,
+                        grant=self._grant,
+                        authorize_execution=_deny_execution,
+                        cancel=_no_retained_cleanup,
+                    )
+                    allocation.push_async_callback(runtime.shutdown)
+                    self._stack.push_async_callback(allocation.pop_all().aclose)
+                    self.runtime = runtime
+            return self.runtime
+
+    def _private_directory(self, stack: AsyncExitStack) -> Path:
+        outside = self._outside()
+        candidates = [Path("/var/tmp"), Path.home()]  # noqa: S108 - mkdtemp uses mode 0700.
+        with suppress(OSError):
+            candidates.insert(0, Path(gettempdir()))
+        for candidate in dict.fromkeys(candidates):
+            try:
+                parent = candidate.resolve()
+                if all(not parent.is_relative_to(root) for root in outside):
+                    return Path(stack.enter_context(TemporaryDirectory(prefix="mindroom-headless-jobs-", dir=parent)))
+            except OSError:
+                continue
+        msg = "Headless workflow jobs require a writable temporary directory outside the workspace and workdir."
+        raise JobAccessError(msg)
 
     def _grant(self, job: BackgroundJob) -> JobGrant:
         # This is also a read grant; never tie it to a particular send's admission gate.
@@ -107,7 +120,7 @@ class DetachedSessionJobs:
         if delivered:
             self.noticed.update(ids)
         self.reserved.difference_update(ids)
-        if ids and not delivered:
+        if ids and not delivered and self.runtime is not None:
             self.runtime.signal_endings()
 
 
@@ -165,7 +178,8 @@ class DetachedJobTurn:
     async def _close_turn(self) -> None:
         try:
             await self._idle.wait()
-            await self.session.runtime.cancel_and_drain_owned(owner=self.lead, depth=0)
+            if self.session.runtime is not None:
+                await self.session.runtime.cancel_and_drain_owned(owner=self.lead, depth=0)
         finally:
             self.closed = True
 

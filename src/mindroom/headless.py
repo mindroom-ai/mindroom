@@ -653,9 +653,9 @@ class _TurnControl:
             self.staged = state, message.id, len(notes)
             state.staged_message_ids.add(message.id)
             state.messages.append(message)
-        if self.jobs is not None:
+        if self.jobs is not None and (runtime := self.jobs.session.runtime) is not None:
             session = self.jobs.session
-            if ended := session.reserve_notices(await session.runtime.ended_for_owner(session.lead)):
+            if ended := session.reserve_notices(await runtime.ended_for_owner(session.lead)):
                 text = "\n".join(f"- {job.job_id}: {job.status}" for job in ended)
                 message = runtime_enrichment_message(
                     "background_jobs",
@@ -668,14 +668,14 @@ class _TurnControl:
         return SendRequest()
 
     def request_started(self) -> None:
-        if self.jobs is not None and not self.jobs.frozen:
-            self.jobs.released.clear()
         self._finish_notice(delivered=True)
         if self.staged is not None:
             state, message_id, count = self.staged
             state.staged_message_ids.remove(message_id)
             self.steering.drain(count)
             self.staged = None
+        if self.jobs is not None and not self.jobs.frozen and not self.steering.peek():
+            self.jobs.released.clear()
 
     def discard_unsent(self) -> None:
         self._finish_notice(delivered=False)
@@ -831,6 +831,11 @@ async def _open_session(
         await stack.enter_async_context(_headless_http_connections())
         if storage is None:
             await stack.enter_async_context(temporary_storage_live_sessions(paths.storage_root))
+
+        def private_of() -> tuple[Path, ...]:
+            workspace = DetachedToolRuntime(authority, identity).agent_workspace_root(create=False).resolve()
+            return (paths.storage_root.resolve(), workspace, *(() if workdir is None else (workdir,)))
+
         jobs = None
         if (
             scope.kind == "agent"
@@ -838,9 +843,8 @@ async def _open_session(
             and not workflow_problems(config, paths)
             and "workflow" in resolve_agent_tools(config, name, tools).tool_names
         ):
-            workspace = DetachedToolRuntime(authority, identity).agent_workspace_root(create=False).resolve()
-            outside = (paths.storage_root.resolve(), workspace, *(() if workdir is None else (workdir,)))
-            jobs = await DetachedSessionJobs.open(stack, identity, outside=outside)
+            job_stack = await stack.enter_async_context(AsyncExitStack())
+            jobs = DetachedSessionJobs(job_stack, identity, outside=private_of)
         return _OpenSession(stack.pop_all(), authority, identity, workdir, tools, mcp, reachable, jobs)
 
 

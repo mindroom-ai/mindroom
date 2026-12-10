@@ -794,6 +794,23 @@ def test_settle_records_the_end_of_the_current_generation(open_backend_store: Op
     assert not store.settle_node(node.run_id, "@9", 1, 0, state=WorkflowNodeState.COMPLETED)
 
 
+def test_settlement_observer_follows_commits_and_allows_an_owner_handoff(open_store: OpenStore, tmp_path: Path) -> None:
+    """Only committed settlements notify, and an old observer cannot remove its replacement."""
+    store, node = _store_with_node(open_store, tmp_path)
+    received: list[str] = []
+    with ExitStack() as old, ExitStack() as current:
+        old.enter_context(store.observe_node_settlements(node.run_id, lambda: received.append("old")))
+        assert store.update_node(node.run_id, node.key, node.generation, 0, state=WorkflowNodeState.WAITING)
+        assert not received
+        assert store.settle_node(node.run_id, node.key, node.generation, 0, state=WorkflowNodeState.COMPLETED)
+        current.enter_context(store.observe_node_settlements(node.run_id, lambda: received.append("current")))
+        old.close()
+        assert not store.settle_node(node.run_id, node.key, node.generation, 0, state=WorkflowNodeState.COMPLETED)
+        retry = store.put_node(replace(node, generation=node.generation + 1), 0)
+        assert store.settle_node(retry.run_id, retry.key, retry.generation, 0, state=WorkflowNodeState.FAILED)
+        assert received == ["old", "current"]
+
+
 def _two_stores(open_store: OpenStore, tmp_path: Path) -> tuple[WorkflowRunStore, WorkflowRunStore]:
     """Two writers on one database, as an engine and a late callback are."""
     path = tmp_path / "w.sqlite3"

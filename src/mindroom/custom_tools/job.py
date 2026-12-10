@@ -28,6 +28,7 @@ from mindroom.tool_system.output_files import (
 )
 from mindroom.tool_system.runtime_context import current_execution_identity
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
+from mindroom.tool_system.tool_hooks import on_tool_result_delivery
 from mindroom.tool_system.toolkits import configure_toolkit_functions
 
 if TYPE_CHECKING:
@@ -191,8 +192,11 @@ async def _wait_or_cancel(
 
     delivered = False
 
-    def mark_delivered() -> None:
+    def schedule_delivery() -> None:
         nonlocal delivered
+        assert session is not None
+        batch = reserved
+        on_tool_result_delivery(lambda sent: session.finish_notices(batch, delivered=sent))
         delivered = True
 
     try:
@@ -223,11 +227,32 @@ async def _wait_or_cancel(
                 ),
             )
         if reserved:
-            return await _finish_staged_result(StagedConsumptions(), result, delivered=mark_delivered)
+            return await _finish_staged_result(StagedConsumptions(), result, delivered=schedule_delivery)
         return result
     finally:
-        if session is not None:
-            session.finish_notices(reserved, delivered=delivered)
+        if session is not None and not delivered:
+            session.finish_notices(reserved, delivered=False)
+
+
+def _validate_progress_cursor(action: str, revision: int | None) -> None:
+    if revision is None:
+        return
+    if action != "wait":
+        msg = 'after_revision is only valid for action="wait".'
+        raise ValueError(msg)
+    if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
+        msg = "after_revision must be a nonnegative integer."
+        raise ValueError(msg)
+
+
+def _empty_job_result(action: str, job_id: str | None, limit: int, offset: int) -> str:
+    if action == "list":
+        if not 1 <= limit <= 100 or offset < 0:
+            return "Job listing requires a limit from 1 to 100 and a non-negative offset."
+        return "[]"
+    if action == "collect":
+        return "No ended background jobs."
+    return "job_id is required for this action." if job_id is None else _UNAVAILABLE
 
 
 class JobTools(Toolkit):
@@ -262,7 +287,7 @@ class JobTools(Toolkit):
         ``offered`` names the functions the caller's other toolkits offer, none of which may be ``job``.
         """
         runtime, turn = _job_runtime(runtime_paths, owner, depth=depth)
-        if not enabled or depth != 0 or runtime is None:
+        if not enabled or depth != 0 or (runtime is None and turn is None):
             return None
         if "job" in offered:
             msg = "Tool function name job is reserved for managed job controls"
@@ -303,15 +328,13 @@ class JobTools(Toolkit):
         # The jobs the running call's caller started in its conversation, as its identity names them.
         owner = current_execution_identity()
         runtime, turn = _job_runtime(self._runtime_paths, owner)
-        if runtime is None or owner is None:
+        if owner is None or (runtime is None and turn is None):
             return "Job controls require a managed conversation."
         # Job controls exist only for the top-level caller, so every job they reach has depth 0.
         try:
-            if after_revision is not None:
-                if action != "wait":
-                    return 'after_revision is only valid for action="wait".'
-                if isinstance(after_revision, bool) or not isinstance(after_revision, int) or after_revision < 0:
-                    return "after_revision must be a nonnegative integer."
+            _validate_progress_cursor(action, after_revision)
+            if runtime is None:
+                return _empty_job_result(action, job_id, limit, offset)
             if action == "list":
                 return json.dumps(
                     [

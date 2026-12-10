@@ -1421,29 +1421,50 @@ class WorkflowEngine:
         except SupersededAttemptError:
             raise WorkflowRunStoreError(_TAKEN.format(run_id=run_id)) from None
 
-    def settlement_observer(
+    @asynccontextmanager
+    async def publish_settlements(
         self,
+        run_id: str,
         publish: Callable[[int], Awaitable[None]],
-    ) -> Callable[[WorkflowRun], Awaitable[None]]:
-        """Count newly observed node settlements, including later generations of the same node."""
-        seen: set[tuple[str, int, WorkflowNodeState]] = set()
+        *,
+        revision: int = 0,
+    ) -> AsyncIterator[None]:
+        """Publish only committed settlements, batching adjacent commits without polling or reading node rows."""
+        loop = asyncio.get_running_loop()
+        changed = asyncio.Event()
+        stop = False
 
-        async def observe(run: WorkflowRun) -> None:
-            nodes = await run_blocking_until_complete(partial(self.store.nodes, run.run_id, light=True))
-            settled = {(node.key, node.generation, node.state) for node in nodes if node.state not in LIVE_NODE_STATES}
-            if settled - seen:
-                seen.update(settled)
-                await publish(len(seen))
+        def settled() -> None:
+            nonlocal revision
+            revision += 1
+            changed.set()
 
-        return observe
+        async def forward() -> None:
+            while True:
+                await changed.wait()
+                changed.clear()
+                current = revision
+                await publish(current)
+                if stop and revision == current:
+                    return
+
+        def wake() -> None:
+            loop.call_soon_threadsafe(settled)
+
+        task = asyncio.create_task(forward(), name=f"workflow-progress:{run_id}")
+        try:
+            with self.store.observe_node_settlements(run_id, wake):
+                yield
+        finally:
+            stop = True
+            changed.set()
+            await wait_for_future_until_complete(task)
 
     async def wait(
         self,
         run_id: str,
         launch: Callable[[], Awaitable[WorkflowRun]] | None = None,
         owner: str | None = None,
-        *,
-        observe: Callable[[WorkflowRun], Awaitable[None]] | None = None,
     ) -> WorkflowRun:
         """Return the run once it has ended.
 
@@ -1459,8 +1480,6 @@ class WorkflowEngine:
                     run = await run_blocking_until_complete(self.store.get_run, run_id)
                     if owner not in (None, run.owner):
                         raise WorkflowRunStoreError(_TAKEN.format(run_id=run_id))
-                    if observe is not None:
-                        await observe(run)
                     if run.state in TERMINAL_RUN_STATES or (launch and run.state is WorkflowRunState.STARTING):
                         break
                     # The saved run decides: a wake only shortens the wait, since a writer cancelled at its commit
