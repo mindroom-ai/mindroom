@@ -149,8 +149,8 @@ jobs:
             && format('type=registry,ref={0}/{1}/{2}:buildcache-{3}', env.REGISTRY, env.OWNER, matrix.target.image_name, matrix.platform_suffix)
             || ''
           }}
-        # AMD64 releases refresh the cache used by Smoke Stacks, even on Blacksmith.
-        # Otherwise keep exporting on GitHub-hosted runners only when the token can write to GHCR.
+        # AMD64 releases always export :buildcache-amd64 for Smoke Stacks, even on Blacksmith.
+        # Otherwise only GitHub-hosted runners export; fork PRs are excluded because their tokens are read-only.
         cache-to: >-
           ${{
             (

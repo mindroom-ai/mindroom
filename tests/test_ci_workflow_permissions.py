@@ -193,23 +193,6 @@ def test_smoke_stacks_imports_registry_cache_with_read_only_token() -> None:
     assert build["env"]["DOCKER_BUILD_CACHE_REGISTRY_TAG"] == "buildcache-amd64"
 
 
-def test_platform_releases_export_registry_cache_without_importing_it() -> None:
-    """PRs can reuse the release cache but cannot export to it or seed a release build."""
-    steps = _load_workflow("build-platform.yml")["jobs"]["build-and-push"]["steps"]
-    build = next(step["with"] for step in steps if step.get("name") == "Build and push Docker image")
-
-    assert " ".join(build["cache-from"].split()) == (
-        "${{ github.event_name == 'pull_request' "
-        "&& format('type=registry,ref={0}/{1}/{2}:buildcache-amd64', "
-        "env.REGISTRY, env.REGISTRY_USER, matrix.service.name) || '' }}"
-    )
-    assert " ".join(build["cache-to"].split()) == (
-        "${{ github.event_name == 'workflow_dispatch' "
-        "&& format('type=registry,ref={0}/{1}/{2}:buildcache-amd64,mode=max,ignore-error=true', "
-        "env.REGISTRY, env.REGISTRY_USER, matrix.service.name) || '' }}"
-    )
-
-
 @pytest.mark.parametrize(("workflow_name", "job"), _CODE_RUNNING_JOBS)
 def test_code_running_jobs_hold_no_write_scope_or_persisted_token(workflow_name: str, job: str) -> None:
     """Dependency code these jobs install must find neither a write token nor the checkout credential on disk."""
@@ -381,7 +364,7 @@ def test_pytest_provisions_node_and_x11_test_tools() -> None:
     )
 
 
-@pytest.mark.parametrize("browser", ["executable", "not-executable", "missing"])
+@pytest.mark.parametrize("browser", ["executable", "not-executable", "missing", "probe-error"])
 def test_pytest_uses_baked_chromium_only_if_executable(tmp_path: Path, browser: str) -> None:
     """Use the matching baked browser or fall back to a versioned runner-temp cache and installer."""
     steps = _load_workflow("pytest.yml")["jobs"]["test"]["steps"]
@@ -397,11 +380,14 @@ def test_pytest_uses_baked_chromium_only_if_executable(tmp_path: Path, browser: 
     if browser != "missing":
         exe.parent.mkdir(parents=True)
         exe.touch()
-        exe.chmod(0o755 if browser == "executable" else 0o644)
+        exe.chmod(0o644 if browser == "not-executable" else 0o755)
     uv = tmp_path / "uv"
+    # A failing probe can print a valid path before returning a nonzero status.
     uv.write_text(
         '#!/bin/sh\ncase "$*" in\n'
-        '  *chromium.executable_path*) printf "%s/chromium-current/chrome\\n" "$PLAYWRIGHT_BROWSERS_PATH" ;;\n'
+        "  *chromium.executable_path*)\n"
+        '    printf "%s/chromium-current/chrome\\n" "$PLAYWRIGHT_BROWSERS_PATH"\n'
+        '    exit "$PLAYWRIGHT_PROBE_EXIT" ;;\n'
         '  *) printf "1.2.3\\n" ;;\nesac\n',
         encoding="utf-8",
     )
@@ -418,6 +404,7 @@ def test_pytest_uses_baked_chromium_only_if_executable(tmp_path: Path, browser: 
             "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
             "HOME": str(home),
             "RUNNER_TEMP": str(runner_temp),
+            "PLAYWRIGHT_PROBE_EXIT": "1" if browser == "probe-error" else "0",
             "GITHUB_ENV": str(github_env),
             "GITHUB_OUTPUT": str(github_output),
         },

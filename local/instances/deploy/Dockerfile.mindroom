@@ -60,9 +60,6 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 # Final production stage
 FROM mirror.gcr.io/library/python:3.13-slim AS final
-# Copy uv for runtime
-COPY --from=uv /uv /uvx /bin/
-
 WORKDIR /app
 
 # Install runtime dependencies:
@@ -79,6 +76,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends bash bubblewrap
     && rm -f /etc/ssh/ssh_host_* \
     && printf 'set-option -g exit-empty off\n' > /etc/tmux.conf \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# Copy uv for runtime after apt so uv updates don't invalidate the package layer.
+COPY --from=uv /uv /uvx /bin/
 
 # Root-owned MCP package and init hook stay outside agent-writable workspaces.
 COPY --from=browser-mcp /opt/mindroom-browser-mcp /opt/mindroom-browser-mcp

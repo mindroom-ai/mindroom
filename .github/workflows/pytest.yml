@@ -252,10 +252,9 @@ jobs:
         # Keep the installer and pytest on the same path even when tests isolate HOME or uv replaces .venv.
         run: |
           baked_dir="$HOME/.cache/ms-playwright"
-          baked_exe="$(PLAYWRIGHT_BROWSERS_PATH="$baked_dir" uv run --no-sync python -c 'from playwright.sync_api import sync_playwright
+          if baked_exe="$(PLAYWRIGHT_BROWSERS_PATH="$baked_dir" uv run --no-sync python -c 'from playwright.sync_api import sync_playwright
           with sync_playwright() as p:
-              print(p.chromium.executable_path)')"
-          if [[ -n "$baked_exe" && -x "$baked_exe" ]]; then
+              print(p.chromium.executable_path)')" && [[ -n "$baked_exe" && -x "$baked_exe" ]]; then
             printf 'PLAYWRIGHT_BROWSERS_PATH=%s\n' "$baked_dir" >> "$GITHUB_ENV"
             printf 'baked=true\n' >> "$GITHUB_OUTPUT"
             exit 0
