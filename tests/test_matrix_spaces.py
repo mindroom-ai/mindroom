@@ -11,7 +11,7 @@ import yaml
 
 from mindroom import constants
 from mindroom.config.main import Config
-from mindroom.constants import ROUTER_AGENT_NAME, resolve_avatar_path
+from mindroom.constants import OWNER_MATRIX_USER_ID_PLACEHOLDER, ROUTER_AGENT_NAME, resolve_avatar_path
 from mindroom.matrix import client_room_admin
 from mindroom.matrix import rooms as matrix_rooms
 from mindroom.matrix.client_room_admin import RoomJoinOutcome
@@ -714,6 +714,106 @@ async def test_orchestrator_ensure_root_space_invites_authorized_user_without_in
         "!space:localhost",
         "@owner:example.com",
     )
+
+
+@pytest.mark.asyncio
+async def test_root_space_admins_and_invitees_use_separate_rosters(tmp_path: Path) -> None:
+    """Only concrete default admins get Space power, and only room invitees get Space invitations."""
+    owner = "@owner:localhost"
+    config = Config(
+        administrators=[owner, "@platform-admin:localhost"],
+        room_defaults={
+            "invite_users": [owner],
+            "admins": [owner, "@admin-only:localhost", OWNER_MATRIX_USER_ID_PLACEHOLDER],
+        },
+        rooms={
+            "lobby": {"admins": ["@room-admin:localhost"]},
+            "project": {"invite_users": ["@collaborator:localhost"]},
+        },
+    )
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=orchestrator_runtime_paths(tmp_path), config=config)
+    client = AsyncMock(spec=nio.AsyncClient)
+    client.room_get_state.return_value = _space_member_state({})
+    client.room_invite.return_value = nio.RoomInviteResponse()
+    orchestrator.fleet.add(ROUTER_AGENT_NAME, MagicMock(running=True, client=client))
+    room_ids = {"lobby": "!lobby:localhost", "project": "!project:localhost"}
+
+    with patch(
+        "mindroom.orchestration.rooms.ensure_root_space",
+        new=AsyncMock(return_value="!space:localhost"),
+    ) as space:
+        await orchestrator._rooms.link_root_space(room_ids)
+
+    space.assert_awaited_once()
+    assert space.await_args.kwargs["admin_user_ids"] == {owner, "@admin-only:localhost"}
+    assert {invite.args for invite in client.room_invite.await_args_list} == {
+        ("!space:localhost", owner),
+        ("!space:localhost", "@collaborator:localhost"),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner_joined", [False, True], ids=["new-space", "existing-space"])
+async def test_root_space_reconciles_admin_power_before_inviting_owner(tmp_path: Path, owner_joined: bool) -> None:
+    """Promote a new invitee before inviting, or upgrade an existing member without inviting again."""
+    owner, router = "@owner:localhost", "@router:localhost"
+    space_id = "!space:localhost"
+    config = Config(rooms={"lobby": {}}, room_defaults={"invite_users": [owner], "admins": [owner, router]})
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=orchestrator_runtime_paths(tmp_path), config=config)
+
+    client = AsyncMock(spec=nio.AsyncClient, homeserver="http://localhost:8008", user_id=router, rooms={})
+    orchestrator.fleet.add(ROUTER_AGENT_NAME, MagicMock(running=True, client=client))
+    client.joined_rooms.return_value = nio.JoinedRoomsResponse([space_id] if owner_joined else [])
+    client.room_resolve_alias.return_value = nio.RoomResolveAliasError("not found", status_code="M_NOT_FOUND")
+    client.room_create.return_value = nio.RoomCreateResponse(space_id)
+    if owner_joined:
+        save_matrix_state(MatrixState(space_room_id=space_id), orchestrator.runtime_paths)
+
+    memberships = {router: "join", **({owner: "join"} if owner_joined else {})}
+    users = {owner: 0, "@existing-admin:localhost": 150} if owner_joined else {}
+    levels = {"users": users, "users_default": 0}
+    state = _space_member_state(memberships)
+    state.events.extend(
+        [
+            {
+                "type": "m.room.create",
+                "state_key": "",
+                "sender": router,
+                "content": {"room_version": "12", "type": "m.space"},
+            },
+            {"type": "m.room.name", "state_key": "", "content": {"name": config.matrix_space.name}},
+            {"type": "m.room.power_levels", "state_key": "", "content": levels},
+        ],
+    )
+    client.room_get_state.return_value = state
+
+    async def get_state_event(room_id: str, event_type: str, state_key: str = "") -> nio.RoomGetStateEventResponse:
+        content = {"m.room.power_levels": levels, "m.room.avatar": {"url": "mxc://localhost/space"}}[event_type]
+        return nio.RoomGetStateEventResponse(content, event_type, state_key, room_id)
+
+    client.room_get_state_event.side_effect = get_state_event
+    client.room_put_state.return_value = nio.RoomPutStateResponse("$state", space_id)
+    client.room_invite.return_value = nio.RoomInviteResponse()
+
+    await orchestrator._rooms.link_root_space({"lobby": "!lobby:localhost"})
+
+    power_write = call(
+        room_id=space_id,
+        event_type="m.room.power_levels",
+        content={**levels, "users": {**users, owner: 100}},
+    )
+    assert [
+        write for write in client.room_put_state.await_args_list if write.kwargs["event_type"] == "m.room.power_levels"
+    ] == [power_write]
+    if owner_joined:
+        client.room_create.assert_not_awaited()
+        client.room_invite.assert_not_awaited()
+    else:
+        client.room_create.assert_awaited_once()
+        client.room_invite.assert_awaited_once_with(space_id, owner)
+        assert client.mock_calls.index(call.room_put_state(**power_write.kwargs)) < client.mock_calls.index(
+            call.room_invite(space_id, owner),
+        )
 
 
 @pytest.mark.asyncio

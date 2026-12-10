@@ -43,7 +43,7 @@ logger = get_logger(__name__)
 
 
 def _filter_concrete_matrix_user_ids(user_ids: set[str], *, warning_message: str) -> set[str]:
-    """Return inviteable Matrix user IDs and log skipped wildcard or placeholder entries."""
+    """Return concrete Matrix user IDs and log skipped wildcard or placeholder entries."""
     concrete_user_ids, skipped = split_concrete_matrix_user_ids(user_ids)
     if skipped:
         logger.warning(warning_message, user_ids=skipped)
@@ -82,6 +82,14 @@ def _root_space_user_ids_to_invite(config: Config) -> set[str]:
     return _filter_concrete_matrix_user_ids(
         user_ids,
         warning_message="Skipping non-concrete membership root-space invite user IDs",
+    )
+
+
+def _root_space_admin_user_ids(config: Config) -> set[str]:
+    """Return the default room admins eligible for power in the root Space."""
+    return _filter_concrete_matrix_user_ids(
+        set(config.room_defaults.admins),
+        warning_message="Skipping non-concrete membership root-space admin user IDs",
     )
 
 
@@ -220,12 +228,18 @@ class RoomSetup:
         return room_ids
 
     async def link_root_space(self, room_ids: dict[str, str]) -> None:
-        """Ensure the optional root Matrix Space exists and link the current managed rooms."""
+        """Reconcile the optional root Space's child links, admins, and invitations."""
         client = self.owner_client()
         config = self.config_provider()
         if client is None or not config.matrix_space.enabled or not room_ids:
             return
-        root_space_id = await ensure_root_space(client, config, self.runtime_paths, room_ids, admin_user_ids=set())
+        root_space_id = await ensure_root_space(
+            client,
+            config,
+            self.runtime_paths,
+            room_ids,
+            admin_user_ids=_root_space_admin_user_ids(config),
+        )
         invite_user_ids = _root_space_user_ids_to_invite(config)
         if root_space_id is None or not invite_user_ids:
             return
