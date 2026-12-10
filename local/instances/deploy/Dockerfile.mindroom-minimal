@@ -52,10 +52,6 @@ FROM mirror.gcr.io/library/python:3.13-slim AS final
 # Copy uv for runtime (needed for auto-installing tool extras)
 COPY --from=uv /uv /uvx /bin/
 
-# Set version for setuptools-scm at runtime (no .git in container)
-ARG VERSION=0.0.0
-ENV SETUPTOOLS_SCM_PRETEND_VERSION=${VERSION}
-
 WORKDIR /app
 
 # Install runtime dependencies:
@@ -84,6 +80,10 @@ COPY --chown=1000:1000 scripts /app/scripts/
 RUN chmod +x /app/run-sandbox-runner.sh \
     && mkdir -p /app/logs /app/mindroom_data /app/.cache/uv \
     && chown 1000:1000 /app /app/logs /app/mindroom_data /app/.cache /app/.cache/uv
+
+# Set version for setuptools-scm at runtime without invalidating earlier layers.
+ARG VERSION=0.0.0
+ENV SETUPTOOLS_SCM_PRETEND_VERSION=${VERSION}
 
 # Set environment variable to indicate Docker mode
 ENV DOCKER_CONTAINER=1

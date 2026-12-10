@@ -96,11 +96,34 @@ else:
 """
 
 
+def _expected_image_jobs(mode: str) -> list[list[str]]:
+    load = ["--load", "--platform", "linux/arm64"]
+    buildx = ["buildx", "build", *load]
+    build = {
+        "buildx": buildx,
+        "cancel-build": buildx,
+        "buildx-cache": buildx,
+        "cache": ["buildx", "build", "--builder", "default", *load],
+    }.get(mode, ["build"])
+    jobs = []
+    for name, image in _IMAGES.items():
+        if mode == "pull" or name not in _DOCKERFILES:
+            jobs.append(["pull", image])
+            continue
+        cache = []
+        if mode in {"cache", "buildx-cache"}:
+            cache = ["--cache-from", f"type=registry,ref=ghcr.io/mindroom-ai/{name}:buildcache-test"]
+        jobs.append([*build, *cache, "-t", image, "-f", _DOCKERFILES[name], "."])
+    return jobs
+
+
 @pytest.mark.parametrize(
     ("mode", "cancel_signal"),
     [
         ("build", None),
         ("buildx", None),
+        ("cache", None),
+        ("buildx-cache", None),
         ("pull", None),
         ("failure", None),
         ("cancel-build", signal.SIGTERM),
@@ -130,11 +153,16 @@ def test_build_load_images(
     monkeypatch.setenv("BUILD_PLATFORM_IMAGES", "0" if mode == "pull" else "1")
     monkeypatch.setenv("BUILD_MINDROOM_IMAGES", "0" if mode == "pull" else "1")
     monkeypatch.delenv("USE_DOCKER_BUILDX", raising=False)
-    use_buildx = mode in {"buildx", "cancel-build"}
-    if use_buildx:
-        monkeypatch.setenv("USE_DOCKER_BUILDX", "1")
+    if mode in {"buildx", "cache", "buildx-cache", "cancel-build"}:
+        monkeypatch.setenv("USE_DOCKER_BUILDX", "0" if mode == "cache" else "1")
+    if mode in {"cache", "buildx-cache"}:
+        monkeypatch.setenv("DOCKER_BUILD_CACHE_REGISTRY_TAG", "buildcache-test")
+    else:
+        monkeypatch.delenv("DOCKER_BUILD_CACHE_REGISTRY_TAG", raising=False)
+    expected_status = 17 if mode == "failure" else 0
     if cancel_signal is not None:
         monkeypatch.setenv("SMOKE_TEST_SIGNAL", str(int(cancel_signal)))
+        expected_status = 128 + cancel_signal
 
     result = subprocess.run(
         ["bash", "cluster/k8s/kind/build_load_images.sh"],
@@ -144,9 +172,6 @@ def test_build_load_images(
         check=False,
         timeout=20,
     )
-    expected_status = 17 if mode == "failure" else 0
-    if cancel_signal is not None:
-        expected_status = 128 + cancel_signal
     assert result.returncode == expected_status, result.stdout + result.stderr
     assert not list(scratch.iterdir()), "The temporary logs and archive must be cleaned up"
     stopped = {path.stem for path in tmp_path.glob("*.stopped")}
@@ -160,14 +185,7 @@ def test_build_load_images(
 
     calls = [json.loads(line) for line in (tmp_path / "calls.jsonl").read_text().splitlines()]
     assert calls[0] == ["version", "--format", "{{.Server.Os}}/{{.Server.Arch}}"]
-    build = ["buildx", "build", "--load", "--platform", "linux/arm64"] if use_buildx else ["build"]
-    expected_jobs = [
-        [*build, "-t", image, "-f", _DOCKERFILES[name], "."]
-        if mode != "pull" and name in _DOCKERFILES
-        else ["pull", image]
-        for name, image in _IMAGES.items()
-    ]
-    assert sorted(calls[1:6]) == sorted(expected_jobs)
+    assert sorted(calls[1:6]) == sorted(_expected_image_jobs(mode))
 
     if mode == "failure":
         assert "synthetic build failure" in result.stdout

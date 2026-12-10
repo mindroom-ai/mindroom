@@ -141,19 +141,23 @@ jobs:
           ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ matrix.target.image_name }}:${{ steps.vars.outputs.timestamp }}-${{ matrix.platform_suffix }}
         build-args: |
           VERSION=${{ steps.vars.outputs.version }}
-        # Blacksmith persists the builder cache without registry transfers.
+        # Blacksmith persists the builder cache locally; releases never import registry cache.
         cache-from: >-
           ${{
             runner.environment != 'self-hosted'
+            && github.event_name == 'pull_request'
             && format('type=registry,ref={0}/{1}/{2}:buildcache-{3}', env.REGISTRY, env.OWNER, matrix.target.image_name, matrix.platform_suffix)
             || ''
           }}
-        # Fork PRs get a read-only GITHUB_TOKEN and cannot write the ghcr build cache.
+        # AMD64 releases refresh the cache used by Smoke Stacks, even on Blacksmith.
+        # Otherwise keep exporting on GitHub-hosted runners only when the token can write to GHCR.
         cache-to: >-
           ${{
-            runner.environment != 'self-hosted'
-            && (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork)
-            && format('type=registry,ref={0}/{1}/{2}:buildcache-{3},mode=max', env.REGISTRY, env.OWNER, matrix.target.image_name, matrix.platform_suffix)
+            (
+              (github.event_name == 'workflow_dispatch' && matrix.platform_suffix == 'amd64')
+              || (runner.environment != 'self-hosted' && (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork))
+            )
+            && format('type=registry,ref={0}/{1}/{2}:buildcache-{3},mode=max,ignore-error=true', env.REGISTRY, env.OWNER, matrix.target.image_name, matrix.platform_suffix)
             || ''
           }}
         provenance: false

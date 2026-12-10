@@ -184,6 +184,32 @@ def test_smoke_stacks_builds_images_locally() -> None:
     assert cleanup["if"] == "runner.environment != 'self-hosted'"
 
 
+def test_smoke_stacks_imports_registry_cache_with_read_only_token() -> None:
+    """Smoke imports the release cache without a GHCR write token."""
+    workflow = _load_workflow("smoke-stacks.yml")
+    build = next(step for step in workflow["jobs"]["smoke"]["steps"] if step.get("name") == "Build and load images")
+
+    assert _job_permissions(workflow, "smoke") == {"contents": "read", "packages": "read"}
+    assert build["env"]["DOCKER_BUILD_CACHE_REGISTRY_TAG"] == "buildcache-amd64"
+
+
+def test_platform_releases_export_registry_cache_without_importing_it() -> None:
+    """PRs can reuse the release cache but cannot export to it or seed a release build."""
+    steps = _load_workflow("build-platform.yml")["jobs"]["build-and-push"]["steps"]
+    build = next(step["with"] for step in steps if step.get("name") == "Build and push Docker image")
+
+    assert " ".join(build["cache-from"].split()) == (
+        "${{ github.event_name == 'pull_request' "
+        "&& format('type=registry,ref={0}/{1}/{2}:buildcache-amd64', "
+        "env.REGISTRY, env.REGISTRY_USER, matrix.service.name) || '' }}"
+    )
+    assert " ".join(build["cache-to"].split()) == (
+        "${{ github.event_name == 'workflow_dispatch' "
+        "&& format('type=registry,ref={0}/{1}/{2}:buildcache-amd64,mode=max,ignore-error=true', "
+        "env.REGISTRY, env.REGISTRY_USER, matrix.service.name) || '' }}"
+    )
+
+
 @pytest.mark.parametrize(("workflow_name", "job"), _CODE_RUNNING_JOBS)
 def test_code_running_jobs_hold_no_write_scope_or_persisted_token(workflow_name: str, job: str) -> None:
     """Dependency code these jobs install must find neither a write token nor the checkout credential on disk."""
@@ -353,6 +379,63 @@ def test_pytest_provisions_node_and_x11_test_tools() -> None:
     assert "x11-xkb-utils) command -v xkbcomp >/dev/null && command -v setxkbmap >/dev/null || return 1" in " ".join(
         install.split(),
     )
+
+
+@pytest.mark.parametrize("browser", ["executable", "not-executable", "missing"])
+def test_pytest_uses_baked_chromium_only_if_executable(tmp_path: Path, browser: str) -> None:
+    """Use the matching baked browser or fall back to a versioned runner-temp cache and installer."""
+    steps = _load_workflow("pytest.yml")["jobs"]["test"]["steps"]
+    config = next(step for step in steps if step.get("id") == "playwright_config")
+    cache = next(step for step in steps if step.get("id") == "playwright_cache")
+    install = next(
+        step for step in steps if step.get("name") == "Install Playwright Chromium for unpacked extension tests"
+    )
+    home = tmp_path / "runner home"
+    runner_temp = tmp_path / "runner-temp"
+    baked_dir = home / ".cache" / "ms-playwright"
+    exe = baked_dir / "chromium-current" / "chrome"
+    if browser != "missing":
+        exe.parent.mkdir(parents=True)
+        exe.touch()
+        exe.chmod(0o755 if browser == "executable" else 0o644)
+    uv = tmp_path / "uv"
+    uv.write_text(
+        '#!/bin/sh\ncase "$*" in\n'
+        '  *chromium.executable_path*) printf "%s/chromium-current/chrome\\n" "$PLAYWRIGHT_BROWSERS_PATH" ;;\n'
+        '  *) printf "1.2.3\\n" ;;\nesac\n',
+        encoding="utf-8",
+    )
+    uv.chmod(0o755)
+    github_env = tmp_path / "github-env"
+    github_output = tmp_path / "github-output"
+    bash = shutil.which("bash")
+    assert bash is not None
+
+    subprocess.run(
+        [bash, "-e", "-o", "pipefail", "-c", config["run"]],
+        env={
+            **os.environ,
+            "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+            "HOME": str(home),
+            "RUNNER_TEMP": str(runner_temp),
+            "GITHUB_ENV": str(github_env),
+            "GITHUB_OUTPUT": str(github_output),
+        },
+        check=True,
+        timeout=10,
+    )
+
+    if browser == "executable":
+        assert github_env.read_text() == f"PLAYWRIGHT_BROWSERS_PATH={baked_dir}\n"
+        assert github_output.read_text().splitlines() == ["baked=true"]
+    else:
+        assert github_env.read_text() == f"PLAYWRIGHT_BROWSERS_PATH={runner_temp}/playwright-browsers\n"
+        assert github_output.read_text().splitlines() == ["baked=false", "version=1.2.3"]
+    unbaked = "steps.playwright_config.outputs.baked != 'true'"
+    assert cache["if"] == unbaked
+    assert cache["with"]["path"] == "${{ env.PLAYWRIGHT_BROWSERS_PATH }}"
+    assert cache["with"]["key"].endswith("-${{ steps.playwright_config.outputs.version }}")
+    assert install["if"] == f"{unbaked} && steps.playwright_cache.outputs.cache-hit != 'true'"
 
 
 @pytest.mark.parametrize("name", sorted(_OWN_CONCURRENCY_POLICY))

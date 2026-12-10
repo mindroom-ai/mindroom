@@ -31,9 +31,10 @@ ENV UV_COMPILE_BYTECODE=1
 # Copy project files
 COPY pyproject.toml uv.lock README.md hatch_build.py /app/
 
-# Install dependencies
+# Keep the sentence_transformers extra runtime-only so the full image doesn't
+# pull torch and CUDA wheels into the smoke-stack build.
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --locked --no-install-project --no-dev
+    uv sync --locked --no-install-project --no-dev --all-extras --no-extra sentence_transformers
 
 # Copy source code
 COPY src /app/src
@@ -47,8 +48,6 @@ COPY assets/logo/logo-mark-animated.svgz /app/assets/logo/logo-mark-animated.svg
 # `/app/frontend/dist` without carrying Bun into the runtime stage.
 ENV MINDROOM_BUILD_FRONTEND=1
 ENV PUPPETEER_SKIP_DOWNLOAD=true
-# Keep the sentence_transformers extra runtime-only so the full image doesn't
-# pull torch and CUDA wheels into the smoke-stack build.
 # Set pretend version for setuptools-scm (no .git in container)
 ARG VERSION=0.0.0
 ENV SETUPTOOLS_SCM_PRETEND_VERSION=${VERSION}
@@ -63,10 +62,6 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 FROM mirror.gcr.io/library/python:3.13-slim AS final
 # Copy uv for runtime
 COPY --from=uv /uv /uvx /bin/
-
-# Set version for setuptools-scm at runtime (no .git in container)
-ARG VERSION=0.0.0
-ENV SETUPTOOLS_SCM_PRETEND_VERSION=${VERSION}
 
 WORKDIR /app
 
@@ -104,6 +99,10 @@ COPY --chown=1000:1000 scripts /app/scripts/
 RUN chmod +x /app/run-sandbox-runner.sh \
     && mkdir -p /app/logs /app/mindroom_data /app/.cache/uv \
     && chown 1000:1000 /app /app/logs /app/mindroom_data /app/.cache /app/.cache/uv
+
+# Set version for setuptools-scm at runtime without invalidating earlier layers.
+ARG VERSION=0.0.0
+ENV SETUPTOOLS_SCM_PRETEND_VERSION=${VERSION}
 
 # Set environment variable to indicate Docker mode
 ENV DOCKER_CONTAINER=1
