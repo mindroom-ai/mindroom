@@ -18,13 +18,12 @@ _CURRENCY_UNIT = re.compile(
 )
 # Spell out JavaScript's \s so the two renderers agree at delimiters and inside currency ranges.
 _DOLLAR_WHITESPACE = re.compile(r"[ \t\n\r\f\v\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]")
-# A generic rate needs a parenthetical currency prefix before the candidate's closing dollar.
 _CURRENCY_RANGE = re.compile(
     rf"[-\u2013]{_DOLLAR_WHITESPACE.pattern}*\\?\$?{_CURRENCY_AMOUNT}"
-    rf"(?:(?:/(?:hr|hour|day|wk|week|mo|month|yr|year))?$"
-    rf"|{_RATE_SUFFIX.pattern}{_DOLLAR_WHITESPACE.pattern}+\([*_~]*[A-Za-z]{{1,3}}$)",
+    r"(?:/(?:hr|hour|day|wk|week|mo|month|yr|year))?$",
     re.IGNORECASE | re.ASCII,
 )
+_TRAILING_CURRENCY_OPENER = re.compile(r"[(\[](?:\*{1,3}|_{1,3}|~~)?[A-Za-z]{0,3}$")
 
 
 def _is_ascii_alphanumeric(char: str) -> bool:
@@ -108,7 +107,11 @@ def _is_currency_like_inline_math(content: str, source: str, start: int) -> bool
     trimmed = after_amount.strip(_ASCII_WHITESPACE)
     if not trimmed or _CURRENCY_UNIT.match(trimmed) or _CURRENCY_RANGE.match(trimmed):
         return True
-    if content[-1] in "/([{" and not _is_backslash_escaped(content, len(content) - 1):
+    if content[-1] in "/{" and not _is_backslash_escaped(content, len(content) - 1):
+        return True
+    # The candidate's closing dollar can start a currency annotation instead.
+    opener = _TRAILING_CURRENCY_OPENER.search(content)
+    if opener and not _is_backslash_escaped(content, opener.start()):
         return True
     return _has_loose_prose_word(after_amount)
 

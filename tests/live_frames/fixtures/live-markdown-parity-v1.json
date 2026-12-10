@@ -168,6 +168,16 @@
       "html": "<p>Rates: $5-10/kg (<strong>US$/kg</strong>).</p>\n"
     },
     {
+      "name": "billing range followed by bold currency rate",
+      "md": "Plans: $5-10/mo (**$/user**).",
+      "html": "<p>Plans: $5-10/mo (<strong>$/user</strong>).</p>\n"
+    },
+    {
+      "name": "single billing price followed by bold regional currency",
+      "md": "Pay $5/mo (**US$/mo**).",
+      "html": "<p>Pay $5/mo (<strong>US$/mo</strong>).</p>\n"
+    },
+    {
       "name": "nonbreaking space after dollar leaves emphasis intact",
       "md": "Only $\u00a05 — **half off** (items/$).",
       "html": "<p>Only $\u00a05 — <strong>half off</strong> (items/$).</p>\n"
