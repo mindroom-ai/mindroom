@@ -1429,7 +1429,7 @@ class WorkflowEngine:
         *,
         revision: int,
     ) -> AsyncIterator[None]:
-        """Batch committed settlements without polling node rows, and flush the latest cursor on exit."""
+        """Batch and retry progress writes without polling node rows, and flush the latest cursor on exit."""
         loop = asyncio.get_running_loop()
         changed = asyncio.Event()
         stop = False
@@ -1439,10 +1439,13 @@ class WorkflowEngine:
             revision += 1
             changed.set()
 
-        async def forward() -> None:
-            while True:
-                await changed.wait()
+        async def forward(published: int) -> None:
+            delay = _STOP_POLL_SECONDS
+            while not stop or revision > published:
                 changed.clear()
+                if revision == published:
+                    await changed.wait()
+                    continue
                 current = revision
                 try:
                     await publish(current)
@@ -1453,16 +1456,27 @@ class WorkflowEngine:
                         revision=current,
                         exc_info=True,
                     )
-                if stop and revision == current:
-                    return
+                    if stop:
+                        return
+                    with suppress(TimeoutError):
+                        async with asyncio.timeout(delay):
+                            await changed.wait()
+                    delay = min(delay * 2, 1.0)
+                else:
+                    published, delay = current, _STOP_POLL_SECONDS
 
-        task = asyncio.create_task(forward(), name=f"workflow-progress:{run_id}")
+        def finish() -> None:
+            nonlocal stop
+            stop = True
+            changed.set()
+
+        task = asyncio.create_task(forward(revision), name=f"workflow-progress:{run_id}")
         try:
             with self.store.observe_node_settlements(run_id, partial(loop.call_soon_threadsafe, settled)):
                 yield
         finally:
-            stop = True
-            changed.set()
+            # Count settlements already queued on the loop before deciding what needs a final flush.
+            loop.call_soon(finish)
             await wait_for_future_until_complete(task)
 
     async def wait(

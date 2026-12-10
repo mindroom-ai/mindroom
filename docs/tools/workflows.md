@@ -59,9 +59,9 @@ Do not rely on an after-call hook running exactly once for a workflow call.
 
 ### Headless turns
 
-In a standard [headless turn](../headless.md#let-an-agent-run-a-workflow) with managed workflows enabled, `workflow_write(action="start")` and `action="resume"` create session-owned background jobs. By default, they return a handle as soon as the run binds. Use `job(action="list")` to see jobs, `job(action="wait", job_id=...)` to await one, or `job(action="collect")` to read ended results.
+In a standard [headless turn](../headless.md#let-an-agent-run-a-workflow) with managed workflows enabled, `workflow_write(action="start")` and `action="resume"` create session-owned background jobs. By default, they return a handle as soon as the run binds. If a positive `background_after` wait expires or steering releases the call before binding, the handle has a `job_id` but no `run_id` yet. Use `job(action="list")` to check the binding, `job(action="wait", job_id=...)` to await a result, or `job(action="collect")` to read ended results.
 
-`workflow_write(action="cancel", run_id=...)` cancels and drains just that run's job; `job(action="cancel", job_id=...)` does the same by job ID. Ending, interrupting, or cancelling the send cancels and drains **all** its active jobs. Ended jobs remain accessible in the same open session, so wait or collect before answering if you need an active job's result.
+`workflow_write(action="cancel", run_id=...)` cancels and drains just that run's job; `job(action="cancel", job_id=...)` does the same by job ID, even before binding. Ending, interrupting, or cancelling the send cancels and drains **all** its active jobs. Ended jobs remain accessible in the same open session, so wait or collect before answering if you need an active job's result.
 
 Minimal and nested headless calls stay inline: they wait for `{run_id, status, report}` (or `error`), and cancelling the task awaiting an inline call stops its live run. Headless workflows need local process supervision on Linux or macOS. Only the owning headless conversation can inspect, save, resume, or cancel its runs. Workflow nodes and Code Mode cannot call the workflow toolkit.
 

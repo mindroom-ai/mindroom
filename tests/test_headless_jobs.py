@@ -50,6 +50,7 @@ from tests.tool_job_helpers import tool_job_runtime
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
 
+    from mindroom.headless import HeadlessEvent
     from mindroom.hooks.context import ToolAfterCallContext, ToolBeforeCallContext, ToolResultTransformContext
     from mindroom.llm.provider import ModelRequest, StreamEvent
     from mindroom.tool_jobs.detached import DetachedSessionJobs
@@ -366,6 +367,55 @@ def main(args):
             [listed] = json.loads(_result(lead.requests[-1], "list"))
             assert (listed["job_id"], listed["status"]) == (handle["job_id"], "cancelled")
             assert bool(_notice(lead.requests[-2])) is (stop in ("interrupt", "final", "steer"))
+
+
+@pytest.mark.parametrize("exit_mode", ["normal", "observer_error", "cancelled"])
+async def test_send_seals_steering_and_preserves_its_error_during_job_drain(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exit_mode: str,
+) -> None:
+    """The drain cannot accept new control signals or replace an exception from the send."""
+    observing, draining, finish_drain = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    observer_error = ValueError("Observer failed")
+    drain_error = RuntimeError("Drain failed")
+    close_turn = DetachedJobTurn.close_turn
+
+    async def fail_drain(turn: DetachedJobTurn) -> None:
+        draining.set()
+        await finish_drain.wait()
+        await close_turn(turn)
+        raise drain_error
+
+    async def observe(_event: HeadlessEvent) -> None:
+        if exit_mode == "observer_error":
+            raise observer_error
+        if exit_mode == "cancelled":
+            observing.set()
+            await _never()
+
+    monkeypatch.setattr(DetachedJobTurn, "close_turn", fail_drain)
+    install_model_providers(monkeypatch, {"default": _Lead(answer("Done"))})
+    async with HeadlessSession(_config("workflow"), agent="coder", storage=tmp_path) as session:
+        sending = asyncio.create_task(session.send("Reply", on_event=observe))
+        try:
+            if exit_mode == "cancelled":
+                await observing.wait()
+                sending.cancel()
+            await draining.wait()
+            assert not session.interrupt()
+            with pytest.raises(RuntimeError, match="no longer accepts steering"):
+                session.steer("late")
+        finally:
+            finish_drain.set()
+            expected = {"normal": drain_error, "observer_error": observer_error}.get(exit_mode)
+            if expected is None:
+                with pytest.raises(asyncio.CancelledError):
+                    await sending
+            else:
+                with pytest.raises(type(expected)) as caught:
+                    await sending
+                assert caught.value is expected
 
 
 async def test_teardown_drains_workflow_when_cancellation_cannot_be_saved(
@@ -1137,23 +1187,27 @@ async def test_private_journal_falls_back_from_an_unwritable_candidate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Allocate lazily and try the next safe parent when the first candidate cannot be written."""
+    parent = tmp_path.resolve()
+    first, second = parent / "unwritable", parent / "fallback"
+    first.mkdir()
+    second.mkdir()
     candidates: list[Path] = []
 
     def try_candidate(*, prefix: str, dir: Path) -> object:  # noqa: A002 - Match tempfile's API.
         candidates.append(dir)
-        if len(candidates) == 1:
+        if dir == first:
             msg = "Injected unwritable directory"
             raise PermissionError(msg)
         return TemporaryDirectory(prefix=prefix, dir=dir)
 
+    monkeypatch.setattr(detached, "_journal_parents", lambda: [first, second])
     monkeypatch.setattr(detached, "TemporaryDirectory", try_candidate)
     lead = _Lead(calls(_start("start", "def main(args): return 42", background_after=30)), answer("Done"))
     install_model_providers(monkeypatch, {"default": lead})
-    async with HeadlessSession(_config("workflow"), agent="coder", storage=tmp_path) as session:
+    async with HeadlessSession(_config("workflow"), agent="coder", storage=tmp_path / "storage") as session:
         assert not candidates
         assert (await session.send("Start on a fallback directory")).text == "Done"
-        assert len(candidates) == 2
-        assert candidates[0] != candidates[1]
+        assert candidates == [first, second]
         assert json.loads(_result(lead.requests[-1], "start"))["report"] == 42
 
 
@@ -1204,35 +1258,46 @@ async def test_headless_job_host_preserves_application_wait_arguments(
     assert _result(lead.requests[-1], "null") == "application wait: None"
 
 
-async def test_prebinding_failure_masks_issued_token_in_hooks_and_journal(
+@pytest.mark.parametrize("before_refusal", [False, True], ids=["reserve-failure", "before-refusal"])
+async def test_prebinding_failure_preserves_full_masked_text(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    before_refusal: bool,
 ) -> None:
-    """An exception's issued capabilities are redacted before the after hook, storage, and delivery."""
+    """Only the journal summary is truncated, not the masked text at delivery or in the payload."""
     marker = "mrcli_" + "A" * 40
+    detail = "Preflight rejected capability " + "x" * 530 + " "
     after_errors: list[str] = []
 
     async def reject(*_args: object, **_kwargs: object) -> None:
-        msg = f"Preflight rejected capability {marker}"
-        raise RuntimeError(msg)
+        raise RuntimeError(detail + marker)
+
+    @hook("tool:before_call")
+    async def before(ctx: ToolBeforeCallContext) -> None:
+        if ctx.tool_name == "workflow_write":
+            ctx.decline(detail + marker)
 
     @hook("tool:after_call")
     async def after(ctx: ToolAfterCallContext) -> None:
         if ctx.tool_name == "workflow_write":
-            after_errors.append(str(ctx.error))
+            after_errors.append(str(ctx.result if ctx.blocked else ctx.error))
 
-    monkeypatch.setattr(_headless_workflow, "reserve_workflow", reject)
-    lead = _Lead(calls(_start("start", "def main(args): return 42")), answer("Done"))
+    hooks = [before, after] if before_refusal else [after]
+    if not before_refusal:
+        monkeypatch.setattr(_headless_workflow, "reserve_workflow", reject)
+    lead = _Lead(calls(_start("start", "def main(args): return 42", background_after=30)), answer("Done"))
     install_model_providers(monkeypatch, {"default": lead})
-    async with HeadlessSession(_config("workflow"), agent="coder", storage=tmp_path, hooks=[after]) as session:
+    async with HeadlessSession(_config("workflow"), agent="coder", storage=tmp_path, hooks=hooks) as session:
         assert (await session.send("Try the workflow")).text == "Done"
         runtime = _job_runtime(session)
-        [saved] = await runtime._store.load_all()
-        text = f"Preflight rejected capability {REDACTED}"
-        assert json.loads(saved.job_json)["result"] == text
-        assert marker not in saved.job_json
-        assert _result(lead.requests[-1], "start") == text
+        [job] = runtime.retained_jobs()
+        text = _result(lead.requests[-1], "start")
+        assert detail + REDACTED in text
         assert after_errors == [text]
+        assert job.summary_truncated
+        assert job.result == text[:500]
+        assert job.has_result_payload
+        assert (await read_result_payload(runtime, job)).value == text
 
 
 async def test_before_workflow_hook_reports_the_original_error_when_no_masking_is_needed(

@@ -40,6 +40,13 @@ def _deny_execution(*_: object) -> None:
     raise JobAccessError(msg)
 
 
+def _journal_parents() -> list[Path]:
+    candidates = [Path("/var/tmp"), Path.home()]  # noqa: S108 - mkdtemp uses mode 0700.
+    with suppress(OSError):
+        candidates.insert(0, Path(gettempdir()))
+    return candidates
+
+
 class ManagedWorkflowToolkit(ManagedJobToolkit):
     """Identify the framework's workflow adapter without importing the workflow engine into admission."""
 
@@ -85,10 +92,7 @@ class DetachedSessionJobs:
 
     def _private_directory(self, stack: AsyncExitStack) -> Path:
         outside = tuple(root.resolve() for root in self._outside())
-        candidates = [Path("/var/tmp"), Path.home()]  # noqa: S108 - mkdtemp uses mode 0700.
-        with suppress(OSError):
-            candidates.insert(0, Path(gettempdir()))
-        for candidate in dict.fromkeys(candidates):
+        for candidate in dict.fromkeys(_journal_parents()):
             try:
                 parent = candidate.resolve()
                 if all(not parent.is_relative_to(root) for root in outside):

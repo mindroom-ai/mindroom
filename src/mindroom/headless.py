@@ -704,17 +704,22 @@ class _TurnControl:
     @asynccontextmanager
     async def job_lifetime(self) -> AsyncIterator[None]:
         """Drain before making a result or leaving this send's budget and execution scopes."""
+        unwinding = False
         try:
             yield
+        except BaseException:
+            unwinding = True
+            raise
         finally:
             if self.jobs is not None:
+                self.settle()
                 self.jobs.freeze()
                 try:
                     await run_coroutine_until_complete(self.jobs.close_turn())
                 except Exception:
-                    if not self.task.cancelling():
+                    if not unwinding and not self.task.cancelling():
                         raise
-                    logger.exception("Headless background job teardown failed during cancellation")
+                    logger.exception("Headless background job teardown failed while unwinding")
 
     async def continue_after_text(self, state: LoopState, turn: TurnCompleted) -> TextContinuation:
         if self.record_spend(state.record):

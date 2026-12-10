@@ -567,6 +567,10 @@ async def execute_tool_workflow(
         return _run_report(run)
 
 
+def _failed_workflow_outcome(text: str) -> BackgroundOutcome:
+    return BackgroundOutcome("failed", text, encode_result_payload(ToolResultPayload(value=text)))
+
+
 def _checked_workflow_outcome(run: WorkflowRun, checked: str | ToolOutcome) -> BackgroundOutcome:
     status = cast('Literal["completed", "failed", "cancelled", "interrupted"]', run.state.value)
     if isinstance(checked, ToolOutcome):
@@ -604,7 +608,7 @@ def prepare_workflow_job(
             with workflow_budget_reporting():
                 return await execute(mask)
         except Exception as error:
-            return BackgroundOutcome("failed", mask(failure_text(error)))
+            return _failed_workflow_outcome(mask(failure_text(error)))
 
     async def execute(mask: Callable[[str], str]) -> BackgroundOutcome:
         budget = current_run_cost_budget()
@@ -643,7 +647,7 @@ def prepare_workflow_job(
         except Exception as error:
             text, report = masked_failure_error(error, mask)
             await after(error=report)
-            return BackgroundOutcome("failed", text)
+            return _failed_workflow_outcome(text)
         outcome = _checked_workflow_outcome(run, checked)
         await after(result=outcome.result)
         return outcome
