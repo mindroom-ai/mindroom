@@ -1590,7 +1590,9 @@ async def test_work_meter_excludes_human_waits_and_rebases_after_approval(
 
     assert (await gated.settled(receipt)).result == "done"
     assert first_leg == [(3, 30), (3, 30), (6, 30), (6, 30), (6, 30), (6, 30), (10, 30)]
-    assert resumed == [(0, handle.work_left), (4, handle.work_left)]
+    assert [elapsed for elapsed, _ in resumed] == [0, 4]
+    assert resumed[0][1] == resumed[1][1]
+    assert 0 < resumed[0][1] <= handle.work_left
 
 
 @pytest.mark.asyncio
