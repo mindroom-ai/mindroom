@@ -571,9 +571,7 @@ async def _run_managed_call(
     job: JobSpec | None = None
     reference: ExecutionResourceReference | None = None
     try:
-        # Reattach to retained legacy jobs without querying the journal on a new admission.
-        if runtime.retained_job(job_id) is None and runtime.retained_job(legacy_id) is not None:
-            job_id = legacy_id
+        job_id = runtime.admission_job_id(job_id, legacy_id=legacy_id)
         # Deliveries of one call take turns from preparing the job to the runtime's answer.
         async with runtime.admission(job_id):
             job = await _call_job(

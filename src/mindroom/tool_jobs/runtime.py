@@ -927,6 +927,7 @@ class ToolJobRuntime:
         self._ended_room_counts: dict[tuple[str, str], int] = {}
         # Refreshed after deletions; expire_ended is the sole delete path for cold rows.
         self._cold_ended_rooms: frozenset[tuple[str, str]] = frozenset()
+        self._cold_legacy_ids: set[str] = set()
         self._lock = asyncio.Lock()
         self._admissions: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._closed = False
@@ -1326,6 +1327,14 @@ class ToolJobRuntime:
             await self._store.require_ownership()
             self._cold_ended_rooms = await self._store.load_ended_rooms()
             pending = [saved for saved in await self._store.load_startup() if saved.job_id not in self._entries]
+            hot_ids = self._entries.keys() | {saved.job_id for saved in pending}
+            # LEGACY_COMPAT: v2026.12.347 used full digests. Index cold legacy keys at startup without parsing
+            # their snapshots, so a replay uses its saved key and fresh admissions need no point lookup.
+            self._cold_legacy_ids = {
+                row.job_id
+                for row in await self._store.load_all()
+                if len(row.job_id) == 64 and row.job_id not in hot_ids
+            }
             if not pending:
                 return
             for job in await asyncio.to_thread(_parse_saved_jobs, pending):
@@ -1583,6 +1592,12 @@ class ToolJobRuntime:
         if pre_execution_approval:
             # Also wake the waiter if the task is cancelled before its operation can signal.
             entry.task.add_done_callback(lambda _task: entry.finish_pre_execution_approval())
+
+    def admission_job_id(self, job_id: str, *, legacy_id: str) -> str:
+        """Keep an accepted legacy ID on replay, including one whose consumed snapshot stayed cold."""
+        if job_id not in self._entries and (legacy_id in self._entries or legacy_id in self._cold_legacy_ids):
+            return legacy_id
+        return job_id
 
     def admission(self, job_id: str) -> asyncio.Lock:
         """Return the lock one delivery of a call holds from preparing its job until the runtime answered its start.
@@ -2330,6 +2345,7 @@ class ToolJobRuntime:
 
                     async def delete_job(job_id: str = job.job_id) -> None:
                         await self._store.delete(job_id)
+                        self._cold_legacy_ids.discard(job_id)
                         if job_id in self._entries:
                             self._remove_entry(job_id)
 

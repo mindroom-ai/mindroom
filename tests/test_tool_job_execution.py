@@ -992,6 +992,57 @@ async def test_managed_review_reattaches_without_store_reads(
 
 
 @pytest.mark.asyncio
+async def test_managed_call_reattaches_to_consumed_legacy_job_after_restart(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Replaying a cold legacy call returns the saved result without executing the body a second time."""
+    executions = 0
+
+    async def count() -> str:
+        nonlocal executions
+        executions += 1
+        return f"execution {executions}"
+
+    context, runtime = await _managed_context(tmp_path)
+    owner = context.execution_identity
+    actor = job_actor(job_tool(count))
+    legacy_id = legacy_call_job_id(owner, "run", "call")
+    try:
+        async with execution_resources():
+            with tool_runtime_context(context), monkeypatch.context() as patch:
+                patch.setattr(execution, "JOB_ID_LENGTH", 64)
+                first = await call_job_tool(actor, "count")
+        assert first.content == "execution 1"
+        waited = await runtime.wait(legacy_id, owner=owner, depth=0)
+        await runtime.acknowledge_wait(legacy_id, waited.claim, returned_inline=True)
+    finally:
+        await runtime.shutdown()
+
+    restored = await tool_job_runtime(tmp_path)
+    register_background_runtime(context.runtime_paths, restored)
+    try:
+        await restored.recover()
+        assert restored.retained_job(legacy_id) is None
+        async with execution_resources():
+            with tool_runtime_context(context):
+                # Even with a cold legacy row in this conversation, a fresh call needs no point lookup.
+                load = AsyncMock(side_effect=AssertionError("Fresh admission must not read by ID"))
+                with monkeypatch.context() as patch:
+                    patch.setattr(type(restored._store), "load_by_id", load)
+                    fresh = await call_job_tool(actor, "count", call_id="new-call")
+                assert fresh.content == "execution 2"
+                load.assert_not_awaited()
+                assert restored.retained_job(legacy_id) is None
+                replay = await call_job_tool(actor, "count")
+        assert replay == first
+        assert executions == 2
+        assert set(await saved_jobs(tmp_path)) == {legacy_id, call_job_id(owner, "run", "new-call")}
+    finally:
+        await restored.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_a_reattached_call_reads_a_job_saved_failed_without_error_text_as_failed(tmp_path: Path) -> None:
     """A call that reattaches to a failed job older releases saved without error text fails with a text that says so."""
 
