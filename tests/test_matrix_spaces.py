@@ -300,11 +300,18 @@ async def test_ensure_room_admin_power_levels_promotes_missing_and_underpowered_
 
 
 @pytest.mark.asyncio
-async def test_ensure_room_admin_power_levels_is_idempotent_when_admins_already_powered() -> None:
+@pytest.mark.parametrize(
+    "levels",
+    [{"users": {"@owner:example.com": 100}}, {"users_default": 150}],
+    ids=["explicit", "inherited"],
+)
+async def test_ensure_room_admin_power_levels_is_idempotent_when_admins_already_powered(
+    levels: dict[str, object],
+) -> None:
     """No power-level write should happen when every target user is already an admin."""
     client = AsyncMock()
     client.room_get_state_event.return_value = nio.RoomGetStateEventResponse(
-        content={"users": {"@owner:example.com": 100}},
+        content=levels,
         event_type="m.room.power_levels",
         state_key="",
         room_id="!space:example.com",
@@ -755,10 +762,12 @@ async def test_root_space_admins_and_invitees_use_separate_rosters(tmp_path: Pat
 @pytest.mark.asyncio
 @pytest.mark.parametrize("owner_joined", [False, True], ids=["new-space", "existing-space"])
 async def test_root_space_reconciles_admin_power_before_inviting_owner(tmp_path: Path, owner_joined: bool) -> None:
-    """Promote a new invitee before inviting, or upgrade an existing member without inviting again."""
+    """Promote the owner before any invitation without lowering existing admins' power."""
     owner, router = "@owner:localhost", "@router:localhost"
+    inherited_admin = "@inherited-admin:localhost"
     space_id = "!space:localhost"
-    config = Config(rooms={"lobby": {}}, room_defaults={"invite_users": [owner], "admins": [owner, router]})
+    admins = [owner, router, inherited_admin] if owner_joined else [owner, router]
+    config = Config(rooms={"lobby": {}}, room_defaults={"invite_users": [owner], "admins": admins})
     orchestrator = _MultiAgentOrchestrator(runtime_paths=orchestrator_runtime_paths(tmp_path), config=config)
 
     client = AsyncMock(spec=nio.AsyncClient, homeserver="http://localhost:8008", user_id=router, rooms={})
@@ -769,9 +778,13 @@ async def test_root_space_reconciles_admin_power_before_inviting_owner(tmp_path:
     if owner_joined:
         save_matrix_state(MatrixState(space_room_id=space_id), orchestrator.runtime_paths)
 
-    memberships = {router: "join", **({owner: "join"} if owner_joined else {})}
-    users = {owner: 0, "@existing-admin:localhost": 150} if owner_joined else {}
-    levels = {"users": users, "users_default": 0}
+    memberships = {router: "join"}
+    users: dict[str, int] = {}
+    levels: dict[str, object] = {"users": users, "users_default": 0}
+    if owner_joined:
+        memberships.update({owner: "join", inherited_admin: "join"})
+        users.update({owner: 0, "@existing-admin:localhost": 150})
+        levels.update(users_default=150, events={"m.space.child": 150})
     state = _space_member_state(memberships)
     state.events.extend(
         [
