@@ -527,7 +527,7 @@ async def execute_tool_workflow(
         resume=resume,
     ) as (run, store):
         await receive_workflow_attempt_cost(store, run, nested=False)
-        stop = received_workflow_budget_stop(context.config, run.run_id)
+        stop = received_workflow_budget_stop(context.config, run)
         return await run_blocking_until_complete(partial(workflow_delivery, store, run, stop=stop))
 
 

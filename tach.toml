@@ -4639,7 +4639,6 @@ depends_on = [
     "mindroom.workflow_runs.start",
     "mindroom.tool_system.context_scope",
     "mindroom.tool_jobs.instances",
-    "mindroom.budgets.run_budget",
     "mindroom.tool_system.tool_schema",
 ]
 
@@ -16125,14 +16124,11 @@ expose = [
     "format_usd",
     "format_wall_time",
     "lookup_workflow_budget_binding",
-    "mark_workflow_budget_stopped",
     "register_workflow_budget",
     "run_cost_budget_scope",
     "unregister_workflow_budget",
     "validate_child_budget_fraction",
     "wall_time_budget_scope",
-    "workflow_budget_reporting",
-    "workflow_budget_status",
 ]
 
 [[modules]]
@@ -21249,6 +21245,7 @@ from = ["mindroom.postgres_utils"]
 expose = [
     "PostgresPoolRegistry",
     "PostgresPoolSettings",
+    "PostgresSchemaUpgradeRequiredError",
     "acquire_postgres_pool",
     "advisory_lock_key",
     "close_all_postgres_pools",

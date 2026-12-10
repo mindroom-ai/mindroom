@@ -949,14 +949,14 @@ def _read_child_end(
         kind == "failed"
         and not stopped
         and not unread
-        and reason == "output_limit"
         and "schema" in node.request
         and record is not None
+        and (record.loop_stop_reason or reason) == "output_limit"
         and record.status is RunStatus.completed
         and record.error is None
     ):
-        # A retained turn can correct its answer without replaying its settled writes. _settle_turn carries
-        # their mutation evidence into the correction and any terminal failure.
+        # The model cutoff still applies if the displayed runtime reason is the budget stop.
+        # Corrections and terminal failures both retain evidence of any settled writes.
         kind = "output_limit"
     if could_have_written and kind != "output_limit":
         # The delegation's restart advice does not apply once the workflow node is settled.
@@ -1087,6 +1087,7 @@ def _answer_outcome(
     made: bool,
     stopping: bool,
     budget_stopped: bool,
+    partial_diagnostic: str | None = None,
 ) -> Outcome | str:
     """Return how an agent's call ends on its answer, or what a further turn tells an agent that missed its schema.
 
@@ -1120,6 +1121,8 @@ def _answer_outcome(
         said = _BUDGET_SCHEMA_FAILURE
     else:
         return _CORRECTION.format(error=wrong)
+    if partial_diagnostic:
+        said = f"{said}\n\n{partial_diagnostic}"
     return unless_proven(node, made, (WorkflowNodeState.FAILED, None, {"kind": "schema", "message": said}), said)
 
 
@@ -1145,6 +1148,7 @@ def _turn_outcome(
             made=made,
             stopping=stopping,
             budget_stopped=outcome.budget_stopped,
+            partial_diagnostic=text if kind == "output_limit" else None,
         )
     if kind == "indeterminate" or node.links.get("made"):
         if kind == "interrupted":
@@ -1302,8 +1306,7 @@ async def _settle_turn(
                 further = outcome
             else:
                 state, result, error = outcome
-                budget_stop = BudgetLimit.from_facts(child_outcome.budget_status)
-                if budget_stop is not None:
+                if (budget_stop := child_outcome.budget_status) is not None:
                     await engine.note_node_budget_stop(run, budget_stop)
                 stop = (
                     "cost_limit" if child_outcome.budget_stopped else child_outcome.stop_reason or child_outcome.cause

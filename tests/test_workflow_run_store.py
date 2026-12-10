@@ -936,6 +936,37 @@ def test_unknown_price_marks_totals_unknown(open_store: OpenStore, tmp_path: Pat
     }
 
 
+@pytest.mark.parametrize("owner", [None, "inline:owner"], ids=["unowned", "owned"])
+def test_budget_stop_respects_attempt_owner_and_terminal_state(
+    open_backend_store: OpenStore,
+    tmp_path: Path,
+    owner: str | None,
+) -> None:
+    """First node stop wins; a terminal cutoff may replace it only on the same live attempt."""
+    store = open_backend_store(tmp_path / "w.sqlite3")
+    run, _ = store.reserve_run(_run(owner=owner))
+    first, terminal = {"limiting_scope": "explicit_cap"}, {"limiting_scope": "run_cap"}
+    store.note_budget_stop(run.run_id, run.epoch, owner, first, terminal=False)
+    store.note_budget_stop(run.run_id, run.epoch, owner, terminal, terminal=False)
+    assert store.get_run(run.run_id).budget_stop == first
+    store.note_budget_stop(run.run_id, run.epoch, "inline:other", terminal, terminal=True)
+    store.note_budget_stop(run.run_id, run.epoch + 1, owner, terminal, terminal=True)
+    assert store.get_run(run.run_id).budget_stop == first
+    store.note_budget_stop(run.run_id, run.epoch, owner, terminal, terminal=True)
+    ended = store.update_run(run.run_id, run.epoch, state=WorkflowRunState.FAILED)
+    store.note_budget_stop(ended.run_id, ended.epoch, owner, first, terminal=True)
+    assert store.get_run(run.run_id).budget_stop == terminal
+    reopened = store.update_run(
+        run.run_id,
+        ended.epoch,
+        when=TERMINAL_RUN_STATES,
+        state=WorkflowRunState.STARTING,
+        budget_stop=None,
+    )
+    store.note_budget_stop(run.run_id, run.epoch, owner, first, terminal=True)
+    assert store.get_run(reopened.run_id).budget_stop is None
+
+
 def test_legacy_spend_is_charged_only_to_the_sole_original_owner(open_backend_store: OpenStore, tmp_path: Path) -> None:
     """An existing store gains attribution on upgrade; legacy usage is withheld when ownership is ambiguous."""
     path = tmp_path / "w.sqlite3"

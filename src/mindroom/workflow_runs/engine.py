@@ -24,10 +24,10 @@ from mindroom.background_tasks import (
 )
 from mindroom.budgets.limits import limit_reached, remaining_cost_usd
 from mindroom.budgets.run_budget import (
+    BudgetLimit,
     RunCostBudget,
     current_run_cost_budget,
     lookup_workflow_budget_binding,
-    mark_workflow_budget_stopped,
     register_workflow_budget,
     unregister_workflow_budget,
 )
@@ -78,7 +78,7 @@ if TYPE_CHECKING:
 
     import nio
 
-    from mindroom.budgets.run_budget import BudgetLimit
+    from mindroom.budgets.run_budget import BudgetStatus
     from mindroom.script_runs.broker import ScriptToolBroker
     from mindroom.script_runs.manager import ScriptRunManager
     from mindroom.script_runs.models import ScriptRunRecord, ScriptToolGrant
@@ -283,13 +283,27 @@ class WorkflowEngine:
             has_outer_cap=has_outer_cap,
         )
 
-    async def note_node_budget_stop(self, run: WorkflowRun, stop: BudgetLimit, *, terminal: bool = False) -> None:
+    @staticmethod
+    def _budget_stop_facts(run: WorkflowRun, stop: BudgetLimit | BudgetStatus) -> BudgetStatus:
+        if isinstance(stop, BudgetLimit):
+            binding = lookup_workflow_budget_binding(run.run_id)
+            budget = current_run_cost_budget() if binding is None else binding.budget
+            stop = stop.facts() if budget is None else budget.format_budget_status(stop=stop)
+        # Decision-time spend is durable; admission headroom belongs to each receiver.
+        return {key: value for key, value in stop.items() if key not in ("child_remaining_usd", "can_admit_children")}
+
+    async def note_node_budget_stop(
+        self,
+        run: WorkflowRun,
+        stop: BudgetLimit | BudgetStatus,
+        *,
+        terminal: bool = False,
+    ) -> None:
         """Retain an admission or settled turn's budget stop for this invocation."""
-        mark_workflow_budget_stopped(run.run_id, stop, terminal=terminal)
-        if run.job_id is not None:
-            await run_blocking_until_complete(
-                partial(self.store.note_budget_stop, run.run_id, run.job_id, stop.facts(), terminal=terminal),
-            )
+        facts = self._budget_stop_facts(run, stop)
+        await run_blocking_until_complete(
+            partial(self.store.note_budget_stop, run.run_id, run.epoch, run.owner, facts, terminal=terminal),
+        )
 
     async def ensure_run_budget(self, run: WorkflowRun) -> None:
         """Rebuild missing live scopes from durable spend, starting at the outermost unbound run."""
@@ -1239,8 +1253,6 @@ class WorkflowEngine:
                 def forget(written: asyncio.Future[WorkflowRun]) -> None:
                     if not written.cancelled() and written.exception() is None:
                         self._clear_stop_intent(written.result())
-                        if budget_cutoff is not None:
-                            mark_workflow_budget_stopped(run.run_id, budget_cutoff.limit, terminal=True)
                         self.launched.pop(attempt, None)
                         self._wake_run_nodes(run.run_id)
                         if (
@@ -1249,6 +1261,7 @@ class WorkflowEngine:
                         ):
                             self.unbind_run_budget(run.run_id, settled_scope_key=written.result().budget_scope_key)
 
+                # A terminal cutoff supersedes the first node stop atomically with the run ending.
                 commit_end = partial(
                     self.store.update_run,
                     run.run_id,
@@ -1261,8 +1274,8 @@ class WorkflowEngine:
                         current.previous_source_digest if previous_source_digest is _UNSET else previous_source_digest
                     ),
                     **(
-                        {"budget_stop": budget_cutoff.limit.facts()}
-                        if budget_cutoff is not None and current.job_id
+                        {"budget_stop": self._budget_stop_facts(current, budget_cutoff.limit)}
+                        if budget_cutoff is not None
                         else {}
                     ),
                 )

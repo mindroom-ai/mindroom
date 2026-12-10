@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from contextlib import AsyncExitStack, suppress
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -14,8 +15,6 @@ from mindroom.budgets.run_budget import (
     RunCostBudget,
     lookup_workflow_budget_binding,
     run_cost_budget_scope,
-    workflow_budget_reporting,
-    workflow_budget_status,
 )
 from mindroom.config.models import ModelPricing
 from mindroom.delegation.background import delegation_child
@@ -28,6 +27,7 @@ from mindroom.delegation.lifecycle import (
     start_child_turn,
 )
 from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
+from mindroom.llm.provider import TurnCompleted
 from mindroom.matrix.event_types import WORKFLOW_QUESTION_CONTENT_KEY, WORKFLOW_RUN_CONTENT_KEY
 from mindroom.script_runs import manager as manager_module
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
@@ -405,17 +405,33 @@ async def test_managed_workflow_delivers_binding_budget_stop(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("action", ["collect", "wait"])
-async def test_uncapped_managed_workflow_delivers_node_only_budget_stop(stack: WorkflowStack, action: str) -> None:
-    """The node's own cap is durable even though neither the workflow nor its Matrix lead has a ledger."""
+@pytest.mark.parametrize("action", ["collect", "wait", "inline"])
+async def test_uncapped_workflow_delivers_node_only_budget_stop(stack: WorkflowStack, action: str) -> None:
+    """An uncapped Matrix caller receives the node's cap even when no workflow ledger is bound."""
     model = stack.child_script(calls(tool_call("text", "inspect", size=1), metrics=_usd(0.092)), _turn(0.005))
-    job_id = await _managed_budget_run(stack, cap=None)
-    assert lookup_workflow_budget_binding(stack.run_id) is None
-    assert await stack.result("@0", "agent", {"prompt": "Summarize", "max_cost_usd": 0.10}) == "done"
-    await stack.finish_attempt(result="Report")
-    await stack.until(lambda: (job := stack.jobs.retained_job(job_id)) is not None and job.status == "completed")
-    result = await stack.call("job", action=action, **({"job_id": job_id} if action == "wait" else {}))
-    report = json.loads(result.split("\n", 1)[1] if action == "collect" else result)
+    waiting = None
+    async with asyncio.TaskGroup() as tasks:
+        if action == "inline":
+            waiting = tasks.create_task(
+                stack.call("workflow_write", depth=1, action="start", source="def main(args): return 1"),
+            )
+            await stack.until(lambda: any(run.state is WorkflowRunState.RUNNING for run in stack.store.list_runs()))
+            (run,) = stack.store.list_runs()
+            stack.run_id, job_id = run.run_id, run.job_id
+            assert job_id is None
+        else:
+            job_id = await _managed_budget_run(stack, cap=None)
+        assert lookup_workflow_budget_binding(stack.run_id) is None
+        assert await stack.result("@0", "agent", {"prompt": "Summarize", "max_cost_usd": 0.10}) == "done"
+        await stack.finish_attempt(result="Report")
+
+    if waiting is not None:
+        report = json.loads(waiting.result())
+    else:
+        assert job_id is not None
+        await stack.until(lambda: (job := stack.jobs.retained_job(job_id)) is not None and job.status == "completed")
+        result = await stack.call("job", action=action, **({"job_id": job_id} if action == "wait" else {}))
+        report = json.loads(result.split("\n", 1)[1] if action == "collect" else result)
 
     assert not model.requests[-1].tools
     assert report["report"] == "Report"
@@ -427,6 +443,29 @@ async def test_uncapped_managed_workflow_delivers_node_only_budget_stop(stack: W
     )
     assert facts["child_remaining_usd"] is None
     assert facts["can_admit_children"] is True
+    assert ("run_spend_usd" in facts) is (action == "inline")
+
+
+@pytest.mark.asyncio
+async def test_budget_stopped_schema_cutoff_still_reports_partial_diagnostic(stack: WorkflowStack) -> None:
+    """The node cannot correct a budget wrap-up, but its caller can see the labeled draft."""
+    await stack.start()
+    fragment = '{"findings":'
+    *steps, completed = answer(fragment)
+    assert isinstance(completed, TurnCompleted)
+    model = stack.child_script(
+        calls(tool_call("text", "inspect", size=1), metrics=_usd(0.092)),
+        [*steps, replace(completed, stop_reason="output_limit")],
+    )
+    request = {"prompt": "Review", "max_cost_usd": 0.10, "schema": {"type": "object", "required": ["findings"]}}
+    with pytest.raises(NodeFailed, match="cost-limited agent's final answer") as failed:
+        await stack.result("@0", "agent", request)
+    assert failed.value.kind == "indeterminate"  # The already-settled tool must not be replayed.
+    assert f"Partial text (not a final answer):\n{fragment}" in str(failed.value)
+    assert len(model.requests) == 2
+    node = stack.store.get_node(stack.run_id, "@0")
+    assert node is not None
+    assert node.result is None
 
 
 @pytest.mark.asyncio
@@ -708,21 +747,20 @@ async def test_maintenance_settles_a_cancelled_budget_attempt_as_interrupted(
         await asyncio.Event().wait()  # Settlement cancels the engine's stop task.
         return attempt
 
-    with workflow_budget_reporting():
-        await stack.start(**_LIMIT)
-        stack.child_script(_turn(1.2))
-        assert await stack.result("@0", "agent", {"prompt": "Go over the cap"}) == "done"
-        monkeypatch.setattr(stack.scripts, "reconcile_durable", pause_after_reconcile)
-        assert await _agent(stack, 1) == "queued"
+    await stack.start(**_LIMIT)
+    stack.child_script(_turn(1.2))
+    assert await stack.result("@0", "agent", {"prompt": "Go over the cap"}) == "done"
+    monkeypatch.setattr(stack.scripts, "reconcile_durable", pause_after_reconcile)
+    assert await _agent(stack, 1) == "queued"
 
-        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
-            await reconciled.wait()
-            assert stack.attempt.state is ScriptRunState.CANCELLED
-            await stack.maintain()
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await reconciled.wait()
+        assert stack.attempt.state is ScriptRunState.CANCELLED
+        await stack.maintain()
 
-        done = stack.store.get_run(stack.run_id)
-        assert (done.state, workflow_budget_status(done.run_id) is not None) == (WorkflowRunState.INTERRUPTED, True)
-        assert done.error == "Stopped at the cost limit ($1.20 of $1.00)."
+    done = stack.store.get_run(stack.run_id)
+    assert (done.state, done.budget_stop is not None) == (WorkflowRunState.INTERRUPTED, True)
+    assert done.error == "Stopped at the cost limit ($1.20 of $1.00)."
 
 
 @pytest.mark.asyncio

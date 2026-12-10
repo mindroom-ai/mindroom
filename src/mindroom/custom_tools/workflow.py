@@ -14,7 +14,6 @@ from uuid import uuid4
 
 from mindroom.background_tasks import run_blocking_or_compensate, run_blocking_until_complete
 from mindroom.budgets.limits import limit_reached
-from mindroom.budgets.run_budget import workflow_budget_reporting
 from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
 from mindroom.constants import (
     WORKFLOW_SCOPE_RECEIPT_PREFIX,
@@ -342,8 +341,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         arguments: dict[str, Any] = {k: v for k, v in locals().items() if k not in {"self", "action"}}
         validated = _validate_workflow_params(_WORKFLOW_WRITE, action, arguments)
         if validated in ("start", "resume"):
-            with workflow_budget_reporting():
-                return await self._run_write(validated, arguments)
+            return await self._run_write(validated, arguments)
         if validated == "cancel":
             assert run_id is not None
             return await self._cancel(run_id)
@@ -764,7 +762,7 @@ async def _inline_delivery(engine: WorkflowEngine, run: WorkflowRun, config: Con
     report = await engine.delivery(run)
     await receive_workflow_attempt_cost(engine.store, run, nested=nested)
     outer = _outer_call()
-    stop = received_workflow_budget_stop(config, run.run_id, parent_workflow_id=outer[0] if outer else None)
+    stop = received_workflow_budget_stop(config, run, parent_workflow_id=outer[0] if outer else None)
     # A script invoking another workflow as a tool still passes the report value back to that script.
     if nested and running_child_run() is None and stop is None:
         return report

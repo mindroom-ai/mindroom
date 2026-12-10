@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 __all__ = [
     "PostgresPoolRegistry",
     "PostgresPoolSettings",
+    "PostgresSchemaUpgradeRequiredError",
     "acquire_postgres_pool",
     "advisory_lock_key",
     "close_all_postgres_pools",
@@ -132,7 +133,15 @@ def advisory_lock_key(namespace: str, *parts: str) -> int:
     return int.from_bytes(digest.digest(), "big", signed=True)
 
 
-def ensure_postgres_schema(  # noqa: C901 - Keep bootstrap and ordered metadata checks in one transaction.
+class PostgresSchemaUpgradeRequiredError(ValueError):
+    """A read-only probe found the expected store at an upgradeable version."""
+
+    def __init__(self, schema: str, version: int, label: str) -> None:
+        self.schema = schema
+        super().__init__(f"PostgreSQL {label} schema {version} needs a writable upgrade.")
+
+
+def ensure_postgres_schema(  # noqa: C901, PLR0912 - Keep bootstrap and ordered metadata checks in one transaction.
     raw: Connection[Any],
     *,
     schema: str | None,
@@ -144,11 +153,12 @@ def ensure_postgres_schema(  # noqa: C901 - Keep bootstrap and ordered metadata 
     label: str,
     error_type: type[ValueError],
     upgrade: Callable[[str, int], Iterable[str] | None] | None = None,
+    upgrade_pinned: bool = False,
 ) -> tuple[str, str] | None:
     """Check one store's metadata, optionally bootstrapping in a READ COMMITTED write transaction."""
     from psycopg.rows import tuple_row  # noqa: PLC0415 - optional postgres extra
 
-    write = initialize and expected is None
+    write = initialize and (expected is None or upgrade_pinned)
     with raw.cursor(row_factory=tuple_row) as cursor:
         if schema is None:
             (schema,) = cursor.execute("SELECT current_schema()").fetchone() or (None,)
@@ -178,10 +188,12 @@ def ensure_postgres_schema(  # noqa: C901 - Keep bootstrap and ordered metadata 
         if metadata is not None:
             version, generation = metadata
             if version != current_version:
-                statements = upgrade(schema, version) if write and upgrade is not None else None
+                statements = upgrade(schema, version) if initialize and upgrade is not None else None
                 if statements is None:
                     msg = f"Unsupported PostgreSQL {label} schema {version}."
                     raise error_type(msg)
+                if not write:
+                    raise PostgresSchemaUpgradeRequiredError(schema, version, label)
                 for statement in statements:
                     cursor.execute(cast("LiteralString", statement))
                 cursor.execute(

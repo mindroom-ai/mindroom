@@ -16,7 +16,6 @@ from mindroom.budgets.limits import limit_reached, validate_max_cost_usd
 from mindroom.budgets.run_budget import (
     BudgetLimit,
     lookup_workflow_budget_binding,
-    workflow_budget_status,
 )
 from mindroom.delegation.cost import receive_subagent_cost
 from mindroom.delegation.lifecycle import budget_for_child_admission, receiving_budget_status
@@ -404,10 +403,8 @@ def workflow_runtime_facts(
 ) -> dict[str, object]:
     """Select run facts, using current node evidence even after the originating invocation is gone."""
     facts = _runtime_facts(run.state.value, duration_seconds(run.created_at, run.finished_at), usage)
-    if (
-        run.budget_stop is not None
-        or workflow_budget_status(run.run_id) is not None
-        or any(node.attempt == run.attempt and node.links.get("stop_reason") == "cost_limit" for node in nodes)
+    if run.budget_stop is not None or any(
+        node.attempt == run.attempt and node.links.get("stop_reason") == "cost_limit" for node in nodes
     ):
         facts["stop_reason"] = "cost_limit"
     elif run.error:
@@ -417,15 +414,15 @@ def workflow_runtime_facts(
 
 def received_workflow_budget_stop(
     config: Config,
-    run_id: str,
+    run: WorkflowRun,
     *,
     parent_workflow_id: str | None = None,
 ) -> BudgetStatus | None:
     """Project an inline stop for the model or script receiving that result."""
-    if (facts := workflow_budget_status(run_id)) is None:
+    if run.budget_stop is None:
         return None
     budget, _, scope = budget_for_child_admission(config, parent_workflow_id=parent_workflow_id)
-    return receiving_budget_status(budget, workflow_scope=scope, captured=facts)
+    return receiving_budget_status(budget, workflow_scope=scope, captured=run.budget_stop)
 
 
 def workflow_delivery(
@@ -440,6 +437,7 @@ def workflow_delivery(
         outcome = {"report": run.result} if run.state is WorkflowRunState.COMPLETED else {"error": run.error}
     else:
         raw = run.outcome_text()
+        # "notices" is reserved for updates from other background jobs.
         outcome = {"report": raw, **({"notice": report.removesuffix(f"\n\n{raw}")} if report != raw else {})}
     nodes = [node for node in store.nodes(run.run_id, light=True) if not node.stale and node.kind != "group"]
     used = store.usage_summary(

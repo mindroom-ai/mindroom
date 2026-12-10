@@ -432,13 +432,22 @@ class WorkflowRunStore:
 
         return self.write(update, changed=run_id)
 
-    def note_budget_stop(self, run_id: str, owner: str, facts: BudgetStatus, *, terminal: bool) -> None:
+    def note_budget_stop(
+        self,
+        run_id: str,
+        epoch: int,
+        owner: str | None,
+        facts: BudgetStatus,
+        *,
+        terminal: bool,
+    ) -> None:
         """Keep the first node-level stop, or its superseding admission refusal, for this invocation only."""
         self.write(
             lambda connection: connection.execute(
-                f"UPDATE workflow_runs SET budget_stop_json = ? WHERE run_id = ? AND owner = ? "  # noqa: S608 - Fixed placeholders.
+                f"UPDATE workflow_runs SET budget_stop_json = ? WHERE run_id = ? AND epoch = ? "  # noqa: S608 - Fixed placeholders.
+                "AND (owner = ? OR (owner IS NULL AND CAST(? AS TEXT) IS NULL)) "
                 f"AND state NOT IN ({_TERMINAL_STATE_PLACEHOLDERS}) AND (? OR budget_stop_json = 'null')",
-                (_dumps(facts), run_id, owner, *_TERMINAL_STATE_VALUES, terminal),
+                (_dumps(facts), run_id, epoch, owner, owner, *_TERMINAL_STATE_VALUES, terminal),
             ),
             changed=run_id,
         )

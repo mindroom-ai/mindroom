@@ -5,11 +5,12 @@ from __future__ import annotations
 import re
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Any, LiteralString, cast
 from uuid import uuid4
 
 from mindroom.postgres_utils import (
+    PostgresSchemaUpgradeRequiredError,
     acquire_postgres_pool,
     advisory_lock_key,
     ensure_postgres_schema,
@@ -193,20 +194,30 @@ def _dict_connection(
 
 
 def _initialize(pool: ConnectionPool, schema: str | None, expected: UUID | None) -> PostgresBackend:
-    with _dict_connection(pool, write=expected is None) as raw:
-        target = ensure_postgres_schema(
-            raw,
-            schema=schema,
-            schema_table="workflow_schema",
-            current_version=_PG_SCHEMA_VERSION,
-            ddl=lambda name: (_render(name, statement) for statement in _SCHEMA),
-            expected=expected,
-            initialize=True,
-            label="workflow store",
-            error_type=PostgresSchemaError,
-            upgrade=_upgrade,
-        )
-        assert target is not None
+    from psycopg.errors import InsufficientPrivilege, ReadOnlySqlTransaction  # noqa: PLC0415 - optional postgres extra
+
+    check = partial(
+        ensure_postgres_schema,
+        schema_table="workflow_schema",
+        current_version=_PG_SCHEMA_VERSION,
+        ddl=lambda name: (_render(name, statement) for statement in _SCHEMA),
+        expected=expected,
+        initialize=True,
+        label="workflow store",
+        error_type=PostgresSchemaError,
+        upgrade=_upgrade,
+    )
+    try:
+        with _dict_connection(pool, write=expected is None) as raw:
+            target = check(raw, schema=schema)
+    except PostgresSchemaUpgradeRequiredError as upgrade:
+        try:
+            with _dict_connection(pool, write=True) as raw:
+                # Recheck the version and pin under the bootstrap lock before writing anything.
+                target = check(raw, schema=upgrade.schema, upgrade_pinned=True)
+        except (ReadOnlySqlTransaction, InsufficientPrivilege) as exc:
+            raise PostgresSchemaError(str(upgrade)) from exc
+    assert target is not None
     return PostgresBackend(pool, target[0])
 
 

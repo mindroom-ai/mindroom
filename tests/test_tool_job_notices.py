@@ -198,8 +198,9 @@ async def test_jobs_that_end_between_steps_are_reported_once_together(tmp_path: 
                 "report": '{"ok": true}',
                 "runtime": {"status": "completed"},
                 "nodes": [],
+                "notice": "1 call failed, handled by script (n1)",
             },
-            id="workflow",
+            id="workflow-with-caught-failure",
         ),
         pytest.param(
             "workflow_write",

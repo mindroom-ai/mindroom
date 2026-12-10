@@ -495,6 +495,10 @@ async def test_schema_correction_rejects_output_limited_text(stack: WorkflowStac
         with pytest.raises(NodeFailed, match="output limit cut off the answer") as failed:
             await stack.result("@0", "agent", request)
         assert failed.value.kind == "schema"
+        assert f"Partial text (not a final answer):\n{fragment}" in str(failed.value)
+        node = stack.store.get_node(stack.run_id, "@0")
+        assert node is not None
+        assert node.result is None
         assert len(model.requests) == SCHEMA_TURNS
     else:
         assert await stack.result("@0", "agent", request) == {"ok": True}

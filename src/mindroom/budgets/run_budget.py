@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 from sys import float_info
 from threading import Lock
 from time import monotonic
-from typing import TYPE_CHECKING, Literal, cast, get_args
+from typing import TYPE_CHECKING, Literal
 
 from mindroom.budgets.limits import limit_reached, remaining_cost_usd, validate_max_cost_usd
 
@@ -30,14 +30,11 @@ __all__ = [
     "format_usd",
     "format_wall_time",
     "lookup_workflow_budget_binding",
-    "mark_workflow_budget_stopped",
     "register_workflow_budget",
     "run_cost_budget_scope",
     "unregister_workflow_budget",
     "validate_child_budget_fraction",
     "wall_time_budget_scope",
-    "workflow_budget_reporting",
-    "workflow_budget_status",
 ]
 
 DEFAULT_CHILD_BUDGET_FRACTION = 0.75
@@ -48,7 +45,6 @@ type _RunScope = Literal["run_cap", "session_cap"]
 _LimitingScope = Literal["child_pool", "run_cap", "explicit_cap", "branch_share", "session_cap"]
 type _ChildDecision = Literal["allow", "wrap_up", "stop"]
 type BudgetStatus = dict[str, float | bool | str | None]
-type _WorkflowBudgetReport = dict[str, BudgetStatus]
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,16 +54,6 @@ class BudgetLimit:
     scope: _LimitingScope
     spent_usd: float
     cap_usd: float
-
-    @classmethod
-    def from_facts(cls, facts: BudgetStatus | None) -> BudgetLimit | None:
-        """Read binding evidence retained by a child turn, without its caller's live context."""
-        if facts is None or (scope := facts.get("limiting_scope")) not in get_args(_LimitingScope):
-            return None
-        spent, cap = facts.get("binding_spend_usd"), facts.get("binding_cap_usd")
-        if isinstance(spent, (int, float)) and isinstance(cap, (int, float)):
-            return cls(cast("_LimitingScope", scope), spent, cap)
-        return None
 
     @property
     def remaining_usd(self) -> float:
@@ -594,14 +580,12 @@ def wall_time_budget_scope(budget: WallTimeBudget | None) -> Iterator[None]:
 @dataclass(frozen=True, slots=True, eq=False)
 class _WorkflowBudgetRegistration:
     budget: RunCostBudget
-    report: _WorkflowBudgetReport | None
     parent_child_id: str | None = None
     scope_key: str | None = None
     has_outer_cap: bool = True
 
 
 _CURRENT: ContextVar[RunCostBudget | None] = ContextVar("run_cost_budget", default=None)
-_REPORT: ContextVar[_WorkflowBudgetReport | None] = ContextVar("workflow_budget_report", default=None)
 _WORKFLOWS: dict[str, _WorkflowBudgetRegistration] = {}
 _WORKFLOW_LOCK = Lock()
 
@@ -630,7 +614,7 @@ def register_workflow_budget(
     has_outer_cap: bool = True,
 ) -> object:
     """Bridge a workflow RPC to its caller's budget and return this registration's cleanup token."""
-    entry = _WorkflowBudgetRegistration(budget, _REPORT.get(), parent_child_id, scope_key, has_outer_cap)
+    entry = _WorkflowBudgetRegistration(budget, parent_child_id, scope_key, has_outer_cap)
     with _WORKFLOW_LOCK:
         _WORKFLOWS[run_id] = entry
     return entry
@@ -647,30 +631,3 @@ def unregister_workflow_budget(run_id: str, token: object) -> None:
     with _WORKFLOW_LOCK:
         if (entry := _WORKFLOWS.get(run_id)) is not None and entry is token:
             del _WORKFLOWS[run_id]
-
-
-@contextmanager
-def workflow_budget_reporting() -> Iterator[None]:
-    """Retain budget-stop notices for just this start or resume and its final delivery."""
-    token = _REPORT.set({})
-    try:
-        yield
-    finally:
-        _REPORT.reset(token)
-
-
-def mark_workflow_budget_stopped(run_id: str, stop: BudgetLimit, *, terminal: bool = False) -> None:
-    """Capture the stop across RPCs, preferring workflow cutoffs to individual node stops."""
-    with _WORKFLOW_LOCK:
-        entry = _WORKFLOWS.get(run_id)
-        report = _REPORT.get() if entry is None else entry.report
-        if report is not None and (terminal or run_id not in report):
-            budget = current_run_cost_budget() if entry is None else entry.budget
-            report[run_id] = stop.facts() if budget is None else budget.format_budget_status(stop=stop)
-
-
-def workflow_budget_status(run_id: str) -> BudgetStatus | None:
-    """Read the stop captured by this invocation without modifying it."""
-    with _WORKFLOW_LOCK:
-        report = _REPORT.get()
-        return None if report is None else report.get(run_id)

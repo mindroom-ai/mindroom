@@ -429,7 +429,13 @@ def _received_value(item: _StagedPayload, caller: BudgetStatus) -> Any:  # noqa:
         and "run_id" in result
         and isinstance(stop := result.get("budget_stopped"), dict)
     ):
-        result["budget_stopped"] = caller | stop
+        # The durable decision can include the origin's stop-time spend. A managed delivery uses the receiver's.
+        binding = {
+            key: value
+            for key, value in stop.items()
+            if key == "limiting_scope" or key.startswith(("binding_", "explicit_"))
+        }
+        result["budget_stopped"] = binding | caller
         return json.dumps(result, ensure_ascii=False)
     return value
 
