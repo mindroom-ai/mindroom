@@ -1741,9 +1741,11 @@ class ToolJobRuntime:
     ) -> None:
         """Publish the status and reason for a running job's human wait; the caller holds the lock."""
         waiting_on = _entry_waiting_on(entry)
-        status = "awaiting_approval" if waiting_on is not None else "running"
-        if entry.job.status not in _RUNNING_STATUSES:
+        running = entry.job.status in _RUNNING_STATUSES
+        entry.control.set_human_waiting(waiting_on is not None and running)
+        if not running:
             return
+        status = "awaiting_approval" if waiting_on is not None else "running"
         if entry.job.status != status or adapter_patch:
             await self._publish(entry, _updated(entry.job, status=status), adapter_patch=adapter_patch)
         elif prev_waiting_on != waiting_on:

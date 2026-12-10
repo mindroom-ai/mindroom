@@ -379,13 +379,19 @@ class RunCostBudget:
         )
 
     def child_cap_meter(self, key: str) -> tuple[BudgetLimit | None, bool]:
-        """Read the current attempt's own explicit cap and whether its subtree spend is partial."""
-        with self._lock:
-            if key not in self._explicit_caps:
-                return None, False
-            limit = next(self._explicit_limits(key))
-            partial = any(key in self._ancestors(source) for _, source in self._unknown_sources)
-            return limit, partial
+        """Read the tightest explicit cap covering this child and whether its subtree spend is partial."""
+        cap: BudgetLimit | None = None
+        partial = False
+        best_rank: tuple[float, bool, int] | None = None
+        for ledger, _ in self._ledgers():
+            with ledger._lock:
+                distances = {ancestor: distance for distance, ancestor in enumerate(ledger._ancestors(key))}
+                for ancestor, limit in ledger._explicit_cap_entries(key):
+                    unknown = any(ancestor in ledger._ancestors(source) for _, source in ledger._unknown_sources)
+                    rank = (limit.remaining_usd, not unknown, distances[ancestor])
+                    if best_rank is None or rank < best_rank:
+                        cap, partial, best_rank = limit, unknown, rank
+        return cap, partial
 
     def _ancestors(self, key: str | None) -> Iterator[str]:
         while key is not None:
@@ -405,6 +411,15 @@ class RunCostBudget:
         pending: Mapping[str, float] | None = None,
     ) -> Iterator[BudgetLimit]:
         """Yield known spend and each cap in the child's ancestry, with the lock held."""
+        for _, limit in self._explicit_cap_entries(key, pending):
+            yield limit
+
+    def _explicit_cap_entries(
+        self,
+        key: str | None,
+        pending: Mapping[str, float] | None = None,
+    ) -> Iterator[tuple[str, BudgetLimit]]:
+        """Yield each capped ancestor and its subtree spend, with the lock held."""
         for ancestor in self._ancestors(key):
             cap = self._explicit_caps.get(ancestor)
             if cap is not None:
@@ -414,7 +429,7 @@ class RunCostBudget:
                     for child, usd in (pending or {}).items()
                     if ancestor in self._ancestors(child if child in self._branch else key)
                 )
-                yield BudgetLimit("explicit_cap", spent, cap)
+                yield ancestor, BudgetLimit("explicit_cap", spent, cap)
 
     def _run_limit(self, scope: _RunScope) -> BudgetLimit:
         with self._lock:

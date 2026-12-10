@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from mindroom.budgets.run_budget import (
+    BudgetLimit,
     RunCostBudget,
     RunCostMeterSnapshot,
     WallTimeBudget,
@@ -229,7 +230,7 @@ def test_child_cap_meter_uses_only_the_current_attempt_and_its_descendants() -> 
     budget.record_spend("previous", 0.80, is_child=True, unknown=True)
     budget.register_child("continued", None, 0.20)
     budget.register_child("descendant", "continued", None)
-    assert budget.child_cap_meter("descendant") == (None, False)
+    assert budget.child_cap_meter("descendant") == (BudgetLimit("explicit_cap", 0, 0.20), False)
 
     budget.record_spend("continued", 0.01, is_child=True)
     budget.record_spend("descendant", 0.01, is_child=True)
@@ -240,6 +241,60 @@ def test_child_cap_meter_uses_only_the_current_attempt_and_its_descendants() -> 
 
     budget.record_spend("descendant", 0.01, is_child=True, unknown=True)
     assert budget.child_cap_meter("continued") == (cap, True)
+
+
+@pytest.mark.parametrize(
+    ("node_cap", "binding"),
+    [
+        (None, BudgetLimit("explicit_cap", 0.1875, 0.30)),
+        (0.25, BudgetLimit("explicit_cap", 0.1875, 0.30)),
+        (0.125, BudgetLimit("explicit_cap", 0.0625, 0.125)),
+    ],
+    ids=["no-node-cap", "workflow-tighter", "node-tighter"],
+)
+def test_child_cap_meter_uses_the_binding_workflow_or_node_cap(node_cap: float | None, binding: BudgetLimit) -> None:
+    """The workflow cap counts sibling spend; the node cap counts only its subtree."""
+    budget = RunCostBudget(2)
+    budget.register_workflow_scope("workflow", parent=None, explicit_cap_usd=0.30)
+    budget.register_child("node", None, node_cap, cap_parent="workflow")
+    budget.register_child("sibling", None, None, cap_parent="workflow")
+    budget.record_spend("node", 0.0625, is_child=True)
+    budget.record_spend("sibling", 0.125, is_child=True)
+
+    assert budget.child_cap_meter("node") == (binding, False)
+    assert budget.child_admission_limit("node") == binding
+
+
+def test_child_cap_meter_reads_the_session_ledger_and_its_spend_completeness() -> None:
+    """A session-only workflow cap sees sibling spend that never belonged to the current send."""
+    session = RunCostBudget(2)
+    budget = session.for_send(1, 0.75)
+    budget.register_child("node", None, 0.50, cap_parent="workflow")
+    session.register_workflow_scope("workflow", parent=None, explicit_cap_usd=0.30)
+    session.register_child("sibling", None, None, cap_parent="workflow")
+    budget.record_spend("node", 0.0625, is_child=True)
+    session.record_spend("sibling", 0.125, is_child=True, unknown=True)
+
+    assert budget.child_cap_meter("node") == (BudgetLimit("explicit_cap", 0.1875, 0.30), True)
+
+
+@pytest.mark.parametrize("sibling_partial", [False, True], ids=["closest", "partial"])
+def test_child_cap_meter_breaks_headroom_ties_by_completeness_then_distance(*, sibling_partial: bool) -> None:
+    """At equal headroom prefer the partial cap, otherwise the nearest cap even on an outer ledger."""
+    session = RunCostBudget(2)
+    budget = session.for_send(1, 0.75)
+    budget.register_workflow_scope("workflow", parent=None, explicit_cap_usd=0.375)
+    budget.register_child("node", None, None, cap_parent="workflow")
+    session.register_child("node", None, 0.25, cap_parent="workflow")
+    budget.register_child("sibling", None, None, cap_parent="workflow")
+    budget.record_spend("node", 0.0625, is_child=True)
+    budget.record_spend("sibling", 0.125, is_child=True, unknown=sibling_partial)
+
+    if sibling_partial:
+        expected = BudgetLimit("explicit_cap", 0.1875, 0.375)
+    else:
+        expected = BudgetLimit("explicit_cap", 0.0625, 0.25)
+    assert budget.child_cap_meter("node") == (expected, sibling_partial)
 
 
 def test_workflow_cap_spans_parallel_nodes_without_taking_a_branch_share() -> None:

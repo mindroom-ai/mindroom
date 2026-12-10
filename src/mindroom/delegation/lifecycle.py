@@ -86,7 +86,7 @@ from mindroom.redaction import REDACTION_FAILED, redact_sensitive_text
 from mindroom.requester_identity import is_access_checked_requester_id
 from mindroom.run_telemetry import prior_provider_calls
 from mindroom.shell.background_scope import shell_background_scope
-from mindroom.tool_jobs.control import job_stopped_by_shutdown
+from mindroom.tool_jobs.control import current_job_control, job_stopped_by_shutdown
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.output_files import finalize_tool_output_file_async
 from mindroom.tool_system.progress import append_bounded_text, report_tool_progress, structured_tool_result
@@ -120,6 +120,7 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.llm.usage import ProviderCall
     from mindroom.session_storage.store import ConversationStore
+    from mindroom.tool_jobs.control import JobControl
     from mindroom.tool_system.output_files import ToolOutputFileRequest
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -207,6 +208,21 @@ class ChildRunObservation:
     caller_budget_key: str | None = None
     # This working leg only, even when the resumed record's duration carries earlier legs.
     started_monotonic: float = field(default_factory=monotonic)
+    job_control: JobControl | None = field(default_factory=current_job_control)
+    work_paused_baseline: float = field(init=False, default=0.0)
+
+    def __post_init__(self) -> None:
+        """Snapshot the job's wait clock so earlier legs' waits do not reduce this leg's work."""
+        if self.job_control is not None:
+            self.work_paused_baseline = self.job_control.total_human_wait_seconds(now=self.started_monotonic)
+
+    def work_elapsed_seconds(self, *, now: float | None = None) -> float:
+        """Return the working time of this leg, excluding in-turn human decisions."""
+        current = monotonic() if now is None else now
+        elapsed = current - self.started_monotonic
+        if self.job_control is not None:
+            elapsed -= max(0.0, self.job_control.total_human_wait_seconds(now=current) - self.work_paused_baseline)
+        return max(0.0, elapsed)
 
     def restore_approval_spend(self, carried_cost: SubagentCost | None) -> None:
         """Charge settled descendants of this paused run, excluding receipts already deducted at restart."""

@@ -21,9 +21,11 @@ from uuid import uuid4
 import pytest
 import pytest_asyncio
 
+from mindroom import loop_hooks
 from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.approval import manager as approval_manager
 from mindroom.config.models import ModelConfig, ModelPricing
+from mindroom.delegation import lifecycle
 from mindroom.delegation.background import DELEGATION_VETOED_KEY, delegation_child
 from mindroom.delegation.lifecycle import running_child_run
 from mindroom.delegation.recovery import read_child_run
@@ -39,6 +41,7 @@ from mindroom.script_runs import manager as script_manager
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.script_runs.reasons import PLUGIN_TOOLS_CHANGED
+from mindroom.tool_jobs import control as job_control
 from mindroom.tool_jobs import runtime as tool_job_runtime
 from mindroom.tool_jobs.client_cancel import conversation_jobs
 from mindroom.tool_jobs.conversation_key import ConversationKey
@@ -1522,6 +1525,72 @@ async def test_timeout_counts_the_work_before_and_after_an_approval_and_not_the_
         receipt = await nodes_module.node_receipt(gated.engine, gated.attempt, receipt.id, wait=10)
 
     assert (receipt.error["kind"] if receipt.error else receipt.state) == kind
+
+
+@pytest.mark.asyncio
+async def test_work_meter_excludes_human_waits_and_rebases_after_approval(
+    gated: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The meter pauses for the union of in-turn waits and counts only new work in a resumed leg."""
+    cards: JobApprovalCards = gated.cards  # type: ignore[attr-defined]
+    now = 0.0
+
+    def monotonic() -> float:
+        return now
+
+    clock = SimpleNamespace(monotonic=monotonic)
+    monkeypatch.setattr(job_control, "time", clock)
+    monkeypatch.setattr(loop_hooks, "time", clock)
+    monkeypatch.setattr(lifecycle, "monotonic", monotonic)
+    first_leg: list[tuple[float, float]] = []
+    resumed: list[tuple[float, float]] = []
+
+    def sample(samples: list[tuple[float, float]], seconds: float = 0) -> None:
+        nonlocal now
+        now += seconds
+        observation = running_child_run()
+        assert observation is not None
+        assert observation.running is not None
+        meter = loop_hooks._child_meter_limits(observation.running)
+        assert meter is not None
+        assert meter.work_time is not None
+        samples.append(meter.work_time)
+
+    async def wait_in_turn() -> None:
+        job_id = job_control.current_job_id()
+        assert job_id is not None
+        sample(first_leg, 3)
+        async with gated.jobs.human_decision_wait(job_id, kind="user"):
+            sample(first_leg, 100)
+        sample(first_leg, 3)
+        async with gated.jobs.human_decision_wait(job_id, kind="desktop"):
+            sample(first_leg, 10)
+            async with gated.jobs.human_decision_wait(job_id, kind="secret"):
+                sample(first_leg, 10)
+            sample(first_leg, 10)
+        sample(first_leg, 4)
+
+    async def after_approval() -> None:
+        sample(resumed)
+        sample(resumed, 4)
+
+    gated.child_script(
+        [Await(wait_in_turn), *calls(tool_call("append", "c1", line="a"))],
+        [Await(after_approval), *answer("done")],
+    )
+    receipt = await gated.submit("@0", "agent", _PROMPT, {"timeout": 30.0})
+    await asyncio.wait_for(cards.posted.wait(), SETTLE_TIMEOUT_SECONDS)
+    await gated.until(lambda: _node(gated).waiting_on == "approval")
+    handle = _node(gated).handle
+    assert handle is not None
+    assert handle.work_left is not None
+    now += 200
+    cards.decision.set_result(BackgroundApprovalDecision("approved", None))
+
+    assert (await gated.settled(receipt)).result == "done"
+    assert first_leg == [(3, 30), (3, 30), (6, 30), (6, 30), (6, 30), (6, 30), (10, 30)]
+    assert resumed == [(0, handle.work_left), (4, handle.work_left)]
 
 
 @pytest.mark.asyncio

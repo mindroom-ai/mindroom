@@ -281,7 +281,7 @@ def _child_meter_limits(record: AnyRunRecord) -> ChildMeterLimits | None:
     workflow_node = child.workflow_run_id is not None
     work_time = None
     if workflow_node and (seconds := child.node_timeout_seconds) is not None:
-        work_time = (time.monotonic() - observation.started_monotonic, seconds)
+        work_time = (observation.work_elapsed_seconds(now=time.monotonic()), seconds)
     budget = current_run_cost_budget()
     cap, partial = budget.child_cap_meter(child.delegation_id) if budget is not None else (None, False)
     return ChildMeterLimits(
