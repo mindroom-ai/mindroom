@@ -595,8 +595,12 @@ class WorkflowRunStore:
         history = {}
         for row in rows:
             run = self.get_run(row["id"])
-            summary = root_summary if run.run_id == run_id and root_summary is not None else None
-            history[run.run_id] = (run, summary or self.usage_summary(run.run_id, attempt=run.attempt))
+            summary = (
+                root_summary
+                if run.run_id == run_id and root_summary is not None
+                else self.usage_summary(run.run_id, attempt=run.attempt)
+            )
+            history[run.run_id] = (run, summary)
         return history
 
     def budget_charges(self, history: Mapping[str, tuple[WorkflowRun, UsageSummary]]) -> Iterator[BudgetCharge]:
@@ -1053,11 +1057,10 @@ class WorkflowRunStore:
         for row in rows:
             used = json.loads(row["usage_json"])
             ancestry = used.get(_BUDGET_CALLERS)
-            # Earlier tagged rows had an owner and delegation, but no calling attempt.
             callers = (
                 None
                 if ancestry is None
-                else tuple((edge[0], edge[1], edge[2] if len(edge) > 2 else None) for edge in ancestry)
+                else tuple((caller, delegate, caller_attempt) for caller, delegate, caller_attempt in ancestry)
             )
             by_callers[callers].append(used)
             all_entries.append(used)
@@ -1490,6 +1493,7 @@ def _keep_budget_callers(connection: WorkflowConnection, deps: dict[str, set[str
     # Retain each intermediate link too, so a kept caller can still discover the source after pruning.
     if not deps:
         return
+    # The LIKE filter depends on _dumps' compact JSON: a nonempty path starts with '"_budget_callers":[['.
     for row in connection.execute(
         "SELECT run_id, usage_json FROM workflow_usage WHERE usage_json LIKE ?",
         (f'%"{_BUDGET_CALLERS}":[[%',),
@@ -1506,22 +1510,20 @@ def _usage_owner(connection: WorkflowConnection, run_id: str) -> tuple[tuple[str
     """Capture each live ownership edge on the way to the reporting owner."""
     seen: set[str] = set()
     callers = []
-    resume_edge = False
     while run_id not in seen:
         seen.add(run_id)
         sql = "SELECT owner, parent_run_id, parent_node_key, attempt FROM workflow_runs WHERE run_id = ?"
         row = connection.execute(sql, (run_id,)).fetchone()
         if row is None:
             break
-        if resume_edge:
+        if callers:
+            # Attribute this spend now, rather than infer the attempt from a group's later state.
             caller, delegate, _ = callers[-1]
             callers[-1] = (caller, delegate, row["attempt"])
         owner = row["owner"]
         if (parent := nested_owner_parent(owner, row["parent_run_id"])) is None:
             return ((run_id, owner) if owner is not None else None), tuple(callers)
         callers.append((parent, _caller_delegation(connection, run_id, owner, parent, row["parent_node_key"]), None))
-        # Explicit resumes need the caller's attempt: unlike a nested start, they need not have a group node.
-        resume_edge = owner is not None and owner.startswith(NESTED_CALLER_OWNER_PREFIX)
         run_id = parent
     return None, tuple(callers)
 

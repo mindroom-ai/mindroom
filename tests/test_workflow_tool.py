@@ -23,6 +23,12 @@ import pytest_asyncio
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.agents import _apply_tool_approval_capability
+from mindroom.budgets.run_budget import (
+    RunCostBudget,
+    lookup_workflow_budget_binding,
+    register_workflow_budget,
+    run_cost_budget_scope,
+)
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig, ModelConfig, ModelPricing
@@ -430,6 +436,31 @@ async def test_redelivered_call_reattaches_and_launches_once(stack: WorkflowStac
     assert first["job_id"] == second["job_id"]
     assert len(stack.scripts.launched) == 1
     assert len(stack.store.list_runs()) == 1
+
+
+@pytest.mark.asyncio
+async def test_redelivered_start_does_not_attach_its_budget_to_a_resumed_run(stack: WorkflowStack) -> None:
+    """The old start can find its run, but the resume owns the live ledger."""
+    reserve = partial(
+        reserve_workflow,
+        WorkflowLimits(),
+        stack.engine,
+        stack.context,
+        "original-start",
+        {"source": SCRIPT, "max_cost_usd": 1},
+    )
+    caller_budget = RunCostBudget(10)
+    with run_cost_budget_scope(caller_budget):
+        run = await reserve()
+    await stack.engine.end_run(run, WorkflowRunState.FAILED, "Stopped")
+    resumed = await stack.engine.reopen(run.run_id, stack.context, owner="resume")
+
+    with run_cost_budget_scope(caller_budget):
+        assert await reserve() == resumed
+
+    binding = lookup_workflow_budget_binding(run.run_id)
+    assert binding is not None
+    assert not binding.has_outer_cap
 
 
 @pytest.mark.asyncio
@@ -1107,6 +1138,42 @@ async def test_a_start_after_the_engine_stopped_launches_nothing_and_stays_admit
     assert stack.scripts.launched == []
 
 
+@pytest.mark.asyncio
+async def test_terminal_write_releases_a_budget_rebound_to_the_ending_epoch(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The terminal write releases the ledger even if recovery moved its registration during the write."""
+    run = await stack.start(SCRIPT, max_cost_usd=1)
+    original = lookup_workflow_budget_binding(run.run_id)
+    assert original is not None
+    writing, release = threading.Event(), threading.Event()
+    update_run = stack.store.update_run
+
+    def hold_end(*args: Any, **changes: Any) -> WorkflowRun:  # noqa: ANN401
+        if changes.get("state") is WorkflowRunState.FAILED:
+            writing.set()
+            assert release.wait(SETTLE_TIMEOUT_SECONDS)
+        return update_run(*args, **changes)
+
+    monkeypatch.setattr(stack.store, "update_run", hold_end)
+    async with asyncio.TaskGroup() as group:
+        group.create_task(stack.end_attempt(ScriptRunState.FAILED))
+        try:
+            await stack.until(writing.is_set)
+            # Simulate a replacement token installed just before the write. The engine must forget it too.
+            stack.engine._budgets.bindings[run.run_id] = register_workflow_budget(
+                run.run_id,
+                original.budget,
+                scope_key=run.budget_scope_key,
+            )
+        finally:
+            release.set()
+
+    assert stack.store.get_run(run.run_id).state is WorkflowRunState.FAILED
+    assert lookup_workflow_budget_binding(run.run_id) is None
+
+
 async def _failed(stack: WorkflowStack, **arguments: object) -> dict[str, str]:
     """Start a run as its job, let one call finish and the script fail, and return the handle once the job ended."""
     handle = await _started(stack, **arguments)
@@ -1336,7 +1403,7 @@ async def test_two_resume_calls_at_once_give_the_run_to_one_job(
             await loser_ready.wait()
         return await reopen(*args, **options)
 
-    async def held_resumable(*args: Any, **options: Any) -> tuple[frozenset[str], float]:  # noqa: ANN401
+    async def held_resumable(*args: Any, **options: Any) -> frozenset[str]:  # noqa: ANN401
         # Leave preflight alone. In the losing job, pause before its epoch check or before the atomic takeover.
         losing_job = admitted.is_set() and bool(args[2])
         if losing_job and loser_stage == "resumable":
@@ -1392,7 +1459,7 @@ async def test_resume_preflight_names_a_takeover_since_its_first_read(
     checking, taken = asyncio.Event(), asyncio.Event()
     resumable = stack.engine.resumable
 
-    async def hold_preflight(*args: Any, **options: Any) -> tuple[frozenset[str], float]:  # noqa: ANN401
+    async def hold_preflight(*args: Any, **options: Any) -> frozenset[str]:  # noqa: ANN401
         if args[2]:
             checking.set()
             await taken.wait()
@@ -1423,7 +1490,7 @@ async def test_resume_preflight_reports_a_run_that_finishes_starting_as_still_ru
     assert starting.state is WorkflowRunState.STARTING
     resumable = stack.engine.resumable
 
-    async def finish_launch(*args: Any, **options: Any) -> tuple[frozenset[str], float]:  # noqa: ANN401
+    async def finish_launch(*args: Any, **options: Any) -> frozenset[str]:  # noqa: ANN401
         launching.set()
         await stack.until(lambda: stack.store.get_run(run_id).state is WorkflowRunState.RUNNING)
         assert stack.store.get_run(run_id).epoch > starting.epoch

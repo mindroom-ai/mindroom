@@ -29,6 +29,7 @@ from uuid import uuid4
 
 import httpx
 import nio
+import pytest
 from fastapi import FastAPI
 from nio.api import Api
 
@@ -90,7 +91,7 @@ from mindroom.workflow_runs.view import RunViews
 from tests.access_schema_support import with_responder_access
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.delegation_helpers import ScriptedAgents
-from tests.fakes.scripted_model import ScriptedModel
+from tests.fakes.scripted_model import ScriptedModel, tool_call, usage
 from tests.identity_helpers import entity_ids
 from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
@@ -114,10 +115,9 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator, Mapping
     from pathlib import Path
 
-    import pytest
-
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
     from mindroom.llm.provider import ModelProvider
+    from mindroom.llm.usage import MessageMetrics
     from mindroom.script_runs.manager import ScriptRunLimits
     from mindroom.script_runs.models import ScriptToolGrant
     from mindroom.tool_jobs.runtime import BackgroundJob, JobGrant
@@ -127,6 +127,22 @@ if TYPE_CHECKING:
 
 SCRIPT_RUN_ID = "script-" + "a" * 32
 TOKEN = "invented-capability"  # noqa: S105 - an invented placeholder, not a credential.
+
+
+def nested_start_turn(call_id: str = "nested", *, source: str = "def main(args): return 'nested'") -> dict[str, Any]:
+    """The model's tool call that starts an inline nested workflow."""
+    return tool_call("workflow_write", call_id, action="start", source=source)
+
+
+def usd_usage(amount: float) -> MessageMetrics:
+    """Usage for the stack's model at one dollar per million input tokens."""
+    return usage(round(amount * 1_000_000), 0)
+
+
+def assert_budget_facts(facts: Mapping[str, object] | None, spend: float, cap: float) -> None:
+    """Assert the budget stop's binding figures, independent of the receiving ledger."""
+    assert facts is not None
+    assert (facts["binding_spend_usd"], facts["binding_cap_usd"]) == pytest.approx((spend, cap))
 
 
 def completed(result: object, **extra: object) -> dict[str, object]:
@@ -1124,6 +1140,26 @@ class WorkflowStack:
                     return decoded["report"]
         return result
 
+    async def running_child_run(self, parent: WorkflowRun) -> WorkflowRun:
+        """Wait for a nested start and return its sole child, without changing the active run."""
+        await self.until(lambda: any(r.state is WorkflowRunState.RUNNING for r in self.store.child_runs(parent.run_id)))
+        [child] = self.store.child_runs(parent.run_id)
+        return child
+
+    async def _stop_killed_engine(self) -> None:
+        # A dead process can neither start more work nor retain process-local budget registrations.
+        self.engine.closed = True
+        tasks = [
+            *self.broker._tasks.values(),
+            *self.engine._admissions,
+            *(task for st in self.engine._runs.values() for task in st.tasks),
+        ]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        for run_id in tuple(self.engine._budgets.bindings):
+            self.engine.unbind_run_budget(run_id)
+
     async def restart(self, *, kill: bool = False) -> WorkflowStack:
         """Stop the runtimes and reopen them on the same databases, as a primary restart does.
 
@@ -1132,16 +1168,7 @@ class WorkflowStack:
         it continues as they are saved, in both cases.
         """
         if kill:
-            # A dead process starts nothing more, whatever its stopping tasks would make room for.
-            self.engine.closed = True
-            tasks = [
-                *self.broker._tasks.values(),
-                *self.engine._admissions,
-                *(task for st in self.engine._runs.values() for task in st.tasks),
-            ]
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            await self._stop_killed_engine()
         else:
             await self.engine.close()
             await self._retire_attempts(RUNTIME_SHUTDOWN)
@@ -1167,18 +1194,7 @@ class WorkflowStack:
         saved = self.tmp_path / "killed"
         for path in durable:
             _copy_saved(path, saved / path.name)
-        self.engine.closed = True
-        # Budget registrations are process-local; a simulated kill must not carry them into the next primary.
-        for run_id in tuple(self.engine._budgets.bindings):
-            self.engine.unbind_run_budget(run_id)
-        tasks = [
-            *self.broker._tasks.values(),
-            *self.engine._admissions,
-            *(task for st in self.engine._runs.values() for task in st.tasks),
-        ]
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await self._stop_killed_engine()
         if self.has_jobs:
             with suppress(ExceptionGroup):
                 await self.jobs.quiesce()

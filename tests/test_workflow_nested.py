@@ -605,11 +605,55 @@ async def test_nested_run_cost_is_in_the_parent_total_once(stack: WorkflowStack)
     # The nested run is part of the attempt that started it: the next attempt of the outer run has spent nothing.
     await stack.end_attempt(ScriptRunState.FAILED)
     await stack.resume(parent)
+    replayed = await stack.submit("@0", "agent", _PROMPT)
+    assert (replayed.cached, replayed.result) == (True, "done")
     resumed = run_usage(stack.store, parent)
     assert (resumed["cost_usd"], resumed["attempt_cost_usd"]) == (pytest.approx(0.50), 0.0)
     # The run inside ended long ago for the retention pass, and its outer run lives: what it spent stays counted.
     assert stack.store.prune("9999-01-01T00:00:00Z") == 0
     assert run_usage(stack.store, parent)["cost_usd"] == pytest.approx(0.50)
+
+
+@pytest.mark.asyncio
+async def test_finished_parent_attempt_keeps_spend_after_nested_child_resumes_independently(
+    stack: WorkflowStack,
+) -> None:
+    """The parent's retry owns the spend of the nested run it reopened, even after that child moves on."""
+    parent = (await stack.start()).run_id
+    launch = tool_args("workflow", "workflow_write", action="start", source=_SOURCE)
+    stack.child_script(
+        answer("first", usage(100_000, 0)),
+        answer("reopened", usage(200_000, 0)),
+        answer("independent", usage(300_000, 0)),
+    )
+    started = await stack.submit("@0", "tool", launch)
+    child = (await _nested(stack, parent)).run_id
+    stack.run_id = child
+    assert await stack.result("@0", "agent", {"prompt": "First"}) == "first"
+    await stack.engine.cancel(child, reason="Interrupted.", state=WorkflowRunState.INTERRUPTED)
+    stack.run_id = parent
+    assert (await stack.settled(started)).state == "cancelled"
+    await stack.finish_attempt("First parent report")
+
+    await stack.resume(parent)
+    restarted = await stack.submit("@0", "tool", launch)
+    reopened = await _nested(stack, parent)
+    assert (reopened.run_id, reopened.attempt) == (child, 2)
+    stack.run_id = child
+    assert await stack.result("@1", "agent", {"prompt": "Reopened"}) == "reopened"
+    await stack.finish_attempt("Reopened child report")
+    stack.run_id = parent
+    assert (await stack.settled(restarted)).state == "completed"
+    await stack.finish_attempt("Final parent report")
+    before = run_usage(stack.store, parent)
+    assert (before["cost_usd"], before["attempt_cost_usd"]) == pytest.approx((0.30, 0.20))
+
+    await stack.call("workflow_write", action="resume", run_id=child)
+    await _nested(stack, parent)
+    stack.run_id = child
+    assert await stack.result("@2", "agent", {"prompt": "Independent"}) == "independent"
+    await stack.finish_attempt("Independent child report")
+    assert run_usage(stack.store, parent) == before
 
 
 @pytest.mark.asyncio

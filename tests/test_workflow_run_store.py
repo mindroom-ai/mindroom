@@ -1986,7 +1986,7 @@ def test_budget_charge_attribution(open_backend_store: OpenStore, tmp_path: Path
     assert set(store.usage_summary(child.run_id).by_budget_callers) == {
         None,
         (),
-        ((parent.run_id, "original", None),),
+        ((parent.run_id, "original", parent.attempt),),
         ((parent.run_id, None, parent.attempt),),
         ((parent.run_id, "delegate-b", parent.attempt),),
     }

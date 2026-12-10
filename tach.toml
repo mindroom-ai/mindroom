@@ -4396,6 +4396,7 @@ expose = [
     "node_runtime_facts",
     "receive_workflow_attempt_cost",
     "received_workflow_budget_stop",
+    "route_recovered_charges",
     "run_usage",
     "run_usage_with_breakdown",
     "usd",

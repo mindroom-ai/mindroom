@@ -1085,12 +1085,7 @@ def delegation_call_job(  # noqa: C901 - Native workflow file receipts and ordin
         else:
             result = text
         await after_delegation(hook_state, config=config, runtime_paths=runtime_paths, result=result)
-        delivery: str | dict[str, object] = (
-            {"error": result, "budget_stopped": child.budget_status}
-            if child.workflow_run_id is not None and status == "cancelled" and child.budget_stopped
-            else result
-        )
-        return delegation_outcome(status, summary, delivery=delivery)
+        return delegation_outcome(status, summary, delivery=result, child=child)
 
     job = delegation_job(
         child,

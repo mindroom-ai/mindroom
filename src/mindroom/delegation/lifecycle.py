@@ -33,6 +33,7 @@ from mindroom.budgets.run_budget import (
 )
 from mindroom.config.models import split_model_reference, unsupported_level_message
 from mindroom.constants import (
+    CONTINUED_RUNS_METADATA_KEY,
     LEGACY_COST_ID,
     MAX_DELEGATION_DEPTH,
     WORKFLOW_PEER_CONTINUED,
@@ -72,7 +73,7 @@ from mindroom.delegation.state import (
     child_execution_identity,
 )
 from mindroom.delegation.steering import format_steering_message
-from mindroom.delegation.storage import delegation_storage_config, freeze_delegation_storage, open_child_storage
+from mindroom.delegation.storage import delegation_storage_config, freeze_delegation_storage, probe_child_storage
 from mindroom.delegation.workers import child_placement
 from mindroom.failure_text import failure_text
 from mindroom.live_frames import subagents as subagent_frames
@@ -120,7 +121,6 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import TurnCompleted
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.llm.usage import ProviderCall
-    from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_jobs.control import JobControl
     from mindroom.tool_system.output_files import ToolOutputFileRequest
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
@@ -158,6 +158,7 @@ __all__ = [
     "price_child",
     "reauthorize_child",
     "receiving_budget_status",
+    "record_child_budget_stop",
     "reload_stopped_child_result",
     "report_child_approval_wait",
     "reported_context_peak",
@@ -531,16 +532,25 @@ def _restore_budget_outcome(child: DelegationChild, response: RunRecord) -> Lite
 
 def saved_child_budget_limit(response: RunRecord) -> BudgetLimit | None:
     """Read the binding pair of a previously persisted child stop."""
-    facts = _saved_budget_facts(response) or {}
-    scope, spend, cap = (facts.get(key) for key in ("limiting_scope", "binding_spend_usd", "binding_cap_usd"))
-    if (
-        isinstance(scope, str)
-        and scope in ("explicit_cap", "run_cap", "session_cap", "child_pool", "branch_share")
-        and isinstance(spend, (int, float))
-        and isinstance(cap, (int, float))
-    ):
-        return BudgetLimit(scope, spend, cap)
-    return None
+    return BudgetLimit.from_facts(_saved_budget_facts(response) or {})
+
+
+def record_child_budget_stop(
+    response: RunRecord,
+    decision: Literal["wrap_up", "stop"],
+    limit: BudgetLimit,
+    *,
+    workflow_scope: bool = False,
+) -> None:
+    """Attach the decision and its binding facts before saving the child run."""
+    response.metadata = {
+        **(response.metadata or {}),
+        CHILD_BUDGET_STOP: {
+            "decision": decision,
+            "facts": limit.facts(),
+            **({"workflow_scope": True} if workflow_scope else {}),
+        },
+    }
 
 
 def _saved_budget_facts(response: RunRecord) -> BudgetStatus | None:
@@ -655,15 +665,26 @@ async def retained_child_own_usage(
     paths: RuntimePaths,
 ) -> tuple[tuple[int, int] | None, float | None, bool]:
     """Price a retained turn with its predecessors' billed attempts, which can exceed the carried metrics."""
-
-    def storage() -> ConversationStore:
-        return open_child_storage(
+    continued = (record.metadata or {}).get(CONTINUED_RUNS_METADATA_KEY)
+    if not prior_usage_by_run(record.metadata).keys() - {LEGACY_COST_ID} and not (
+        isinstance(continued, list)
+        and any(isinstance(run_id, str) and run_id != LEGACY_COST_ID for run_id in continued)
+    ):
+        return child_own_usage(record, config)
+    try:
+        store = await asyncio.to_thread(
+            probe_child_storage,
             delegation_storage_config(config, child.storage_bindings),
             paths,
             child_execution_identity(child),
         )
+    except Exception:
+        logger.exception("prior_provider_calls_unavailable", session_id=child.session_id)
+        return child_own_usage(record, config)
+    if store is None:
+        return child_own_usage(record, config)
 
-    earlier_calls = await prior_provider_calls(storage, child.session_id, record.metadata, include_members=False)
+    earlier_calls = await prior_provider_calls(lambda: store, child.session_id, record.metadata, include_members=False)
     return child_own_usage(record, config, earlier_calls=earlier_calls)
 
 
@@ -769,15 +790,9 @@ def child_usage_hook(config: Config) -> BeforeRequestHook:
             return SendRequest()
         _record_child_spend(budget, child, record, config)
         decision, stop = budget.child_limit_decision(child.delegation_id, request_index=state.request_index)
-        if stop is None:
+        if stop is None or decision == "allow":
             return SendRequest()
-        record.metadata = {
-            **(record.metadata or {}),
-            CHILD_BUDGET_STOP: {
-                "decision": decision,
-                "facts": stop.facts(),
-            },
-        }
+        record_child_budget_stop(record, decision, stop)
         if decision == "stop":
             return EndRun("interrupted")
         state.no_tools = True

@@ -46,6 +46,7 @@ __all__ = [
     "node_runtime_facts",
     "receive_workflow_attempt_cost",
     "received_workflow_budget_stop",
+    "route_recovered_charges",
     "run_usage",
     "run_usage_with_breakdown",
     "usd",
@@ -140,9 +141,9 @@ def run_usage(
     *,
     root_summary: UsageSummary | None = None,
 ) -> dict[str, Any]:
-    """Return what a run used so far and what its current attempt cost, with the runs inside it, each once.
+    """Return lifetime usage and current-attempt cost, counting nested spend once.
 
-    A nested run is part of the attempt that started it.
+    Nested spend belongs to the caller's attempt when the spend was recorded, not to a later replay.
     """
     run = store.get_run(run_id)
     summary = root_summary or store.usage_summary(run_id, attempt=run.attempt)
@@ -170,6 +171,45 @@ async def receive_workflow_attempt_cost(
             receive_subagent_cost(key, usage["attempt_cost_usd"] or None, usage["cost_unknown"])
 
 
+def _charge_scope(
+    charge: BudgetCharge,
+    path: BudgetCallers,
+    tree: Mapping[str, tuple[WorkflowRun, BudgetCallers]],
+) -> tuple[str, str | None]:
+    # A reopened run can have charges from a different invocation. Use the nearest live scope
+    # whose path still matches that invocation, not the run's current caller for an old charge.
+    scope, delegate = charge.run_id, None
+    for index, (caller, invoker) in enumerate(path):
+        if scope in tree and tree[scope][1] == path[index:]:
+            break
+        scope, delegate = caller, invoker
+    return scope, delegate
+
+
+def route_recovered_charges(
+    root_id: str,
+    charges: list[BudgetCharge],
+    tree: Mapping[str, tuple[WorkflowRun, BudgetCallers]],
+    private_edge: tuple[str, str] | None,
+) -> tuple[dict[str, list[float]], list[tuple[str, str | None, BudgetCharge]]]:
+    """Route settled usage to its live scope or preserve it only against historical caps."""
+    postings = []
+    prior: defaultdict[str, list[float]] = defaultdict(list)
+    for charge in charges:
+        charged = set()
+        path = charge.within(root_id)
+        if path is not None and (private_edge is None or path[-1:] == (private_edge,)):
+            scope, delegate = _charge_scope(charge, path, tree)
+            postings.append((scope, delegate, charge))
+            if scope in tree:
+                charged = {scope, *(parent for parent, _ in tree[scope][1])}
+        # Earlier invocations count against a workflow's cap without charging its current caller.
+        for owner in (charge.run_id, *(parent for parent, _ in charge.callers)):
+            if owner in tree and owner not in charged:
+                prior[owner].append(float(charge.totals["cost_usd"]))
+    return prior, postings
+
+
 def node_generation_spend_usd(store: WorkflowRunStore, node: WorkflowNode) -> float:
     """Sum this generation's turns and the nested spend attributed to those turns."""
     run_id = node.run_id
@@ -186,11 +226,15 @@ def node_generation_spend_usd(store: WorkflowRunStore, node: WorkflowNode) -> fl
             costs.append(float(charge.totals["cost_usd"]))
         elif charge.legacy:
             # Only old untagged rows can rely on the group that originally started the workflow.
-            child_id = path[-2][0] if len(path) > 1 else charge.run_id
+            child_id = _direct_child(charge, path, len(path) - 1)
             group = store.get_node(run_id, f"{node.key}/{child_id}")
             if group is not None and group.links.get("parent_generation", "1") == str(node.generation):
                 costs.append(float(charge.totals["cost_usd"]))
     return math.fsum(costs)
+
+
+def _direct_child(charge: BudgetCharge, path: BudgetCallers, index: int) -> str:
+    return path[index - 1][0] if index else charge.run_id
 
 
 def _attempt_cost(
@@ -200,14 +244,14 @@ def _attempt_cost(
     group: Callable[[str, str], WorkflowNode | None],
 ) -> float:
     # Walk inwards, considering only the ancestry under which this usage was actually charged.
-    # A new group includes its entire subtree; a reopened group includes only its current attempt.
+    # For old rows, a new group includes its subtree; a reopened group includes only its current attempt.
     for index in range(len(path) - 1, -1, -1):
         parent = path[index][0]
         if parent not in history:
             return 0.0
         if charge.caller_attempts and (attempt := charge.caller_attempts[index]) is not None:
             return float(charge.totals["cost_usd"]) if attempt == history[parent][0].attempt else 0.0
-        child = path[index - 1][0] if index else charge.run_id
+        child = _direct_child(charge, path, index)
         node = group(parent, child)
         if node is None or node.attempt != history[parent][0].attempt:
             return 0.0
@@ -221,8 +265,7 @@ def _attempt_cost(
 def _child_usage(store: WorkflowRunStore, run_id: str, summary: UsageSummary) -> list[_ChildUsage]:
     # Keep the report's group layout, but price each group from the usage recorded under this owner.
     history = store.budget_history(run_id, root_summary=summary)
-    totals: defaultdict[str, list[UsageTotals]] = defaultdict(list)
-    attempts: defaultdict[str, list[float]] = defaultdict(list)
+    rows: defaultdict[str, list[_UsageRow]] = defaultdict(list)
 
     @cache
     def group(parent: str, child: str) -> WorkflowNode | None:
@@ -232,23 +275,22 @@ def _child_usage(store: WorkflowRunStore, run_id: str, summary: UsageSummary) ->
 
     for charge in store.budget_charges(history):
         if path := charge.within(run_id):
-            child_id = path[-2][0] if len(path) > 1 else charge.run_id
-            totals[child_id].append(charge.totals)
-            attempts[child_id].append(_attempt_cost(charge, path, history, group))
+            child_id = _direct_child(charge, path, len(path) - 1)
+            rows[child_id].append({**charge.totals, "attempt_cost_usd": _attempt_cost(charge, path, history, group)})
     return [
-        (child, {**sum_usage(totals[child_id]), "attempt_cost_usd": math.fsum(attempts[child_id])})
+        (child, _sum_usage_rows(rows.get(child_id, ())))
         for child_id, (child, _) in history.items()
-        if child.parent_run_id == run_id or child_id in totals
+        if child.parent_run_id == run_id or child_id in rows
     ]
 
 
+def _sum_usage_rows(rows: Sequence[_UsageRow]) -> _UsageRow:
+    return {**sum_usage(rows), "attempt_cost_usd": math.fsum(row["attempt_cost_usd"] for row in rows)}
+
+
 def _run_usage(summary: UsageSummary, children: Iterable[_ChildUsage]) -> _UsageRow:
-    entries = [summary.totals]
-    attempt_costs = [summary.attempt_cost_usd]
-    for _, inner in children:
-        entries.append(inner)
-        attempt_costs.append(inner["attempt_cost_usd"])
-    return {**sum_usage(entries), "attempt_cost_usd": math.fsum(attempt_costs)}
+    root = {**summary.totals, "attempt_cost_usd": summary.attempt_cost_usd}
+    return _sum_usage_rows([root, *(inner for _, inner in children)])
 
 
 def run_usage_with_breakdown(

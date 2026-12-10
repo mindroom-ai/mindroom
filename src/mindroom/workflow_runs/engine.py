@@ -234,11 +234,10 @@ class WorkflowEngine:
         run: WorkflowRun,
         budget: RunCostBudget | None,
         *,
-        prior_spend_usd: float,
         standalone: bool = False,
     ) -> None:
         """Make the owning call's ledger and the workflow's live cap available across RPC."""
-        self._budgets.bind(run, budget, prior_spend_usd=prior_spend_usd, standalone=standalone)
+        self._budgets.bind(run, budget, standalone=standalone)
 
     async def ensure_run_budget(
         self,
@@ -1212,14 +1211,16 @@ class WorkflowEngine:
 
                 def forget(written: asyncio.Future[WorkflowRun]) -> None:
                     if not written.cancelled() and written.exception() is None:
-                        self._clear_stop_intent(written.result())
+                        settled = written.result()
+                        self._clear_stop_intent(settled)
                         self.launched.pop(attempt, None)
                         self._wake_run_nodes(run.run_id)
-                        if (
-                            written.result().state in TERMINAL_RUN_STATES
-                            and self._budgets.bindings.get(run.run_id) is binding
+                        token = self._budgets.bindings.get(run.run_id)
+                        # A rebind can replace the token without advancing past this ending epoch.
+                        if settled.state in TERMINAL_RUN_STATES and (
+                            token is binding or getattr(token, "scope_key", None) == run.budget_scope_key
                         ):
-                            self.unbind_run_budget(run.run_id, settled_scope_key=written.result().budget_scope_key)
+                            self.unbind_run_budget(run.run_id, settled_scope_key=settled.budget_scope_key)
 
                 # A terminal cutoff supersedes the first node stop atomically with the run ending.
                 commit_end = partial(
@@ -1303,8 +1304,8 @@ class WorkflowEngine:
         *,
         max_cost_usd: float | None = None,
         epoch: int | None = None,
-    ) -> tuple[frozenset[str], float]:
-        """Check a resume, returning the rerun keys and the spend already counted against its cost limit.
+    ) -> frozenset[str]:
+        """Check a resume and return the rerun keys.
 
         A run that moved on from *epoch* or is still live is refused. An ID that names no call is refused by name,
         a run that reached its cost limit requires a higher `max_cost_usd`, and `admit` must allow a new attempt.
@@ -1316,7 +1317,6 @@ class WorkflowEngine:
             msg = f"Run {run_id} is still running. Cancel it first."
             raise WorkflowRunStoreError(msg)
         effective_limit = run.max_cost_usd if max_cost_usd is None else max_cost_usd
-        spent = 0.0
         if effective_limit is not None:
             spent = (await run_blocking_until_complete(run_usage, self.store, run_id))["cost_usd"]
             if limit_reached(spent, effective_limit):
@@ -1334,7 +1334,7 @@ class WorkflowEngine:
             raise WorkflowRunStoreError(str(exc)) from exc
         if not isinstance(admitted := self.admit(run, caller, limits), tuple):
             raise WorkflowRunStoreError(admitted or OWNER_NOT_READY)
-        return frozenset(keys), spent
+        return frozenset(keys)
 
     async def reopen(
         self,
@@ -1373,7 +1373,7 @@ class WorkflowEngine:
         while job_id is not None and self.admit(run, context, limits) is None:  # noqa: ASYNC110 - access has no event
             await asyncio.sleep(RECHECK_SECONDS)
         text = run.source if source is None else source
-        rerun_keys, _ = await self.resumable(
+        rerun_keys = await self.resumable(
             run_id,
             context,
             rerun,

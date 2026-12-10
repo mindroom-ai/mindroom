@@ -12,7 +12,12 @@ from mindroom.constants import LEGACY_COST_ID
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.hooks import after_delegation
-from mindroom.delegation.lifecycle import finish_child_turn, price_child, settle_child_response
+from mindroom.delegation.lifecycle import (
+    finish_child_turn,
+    price_child,
+    record_child_budget_stop,
+    settle_child_response,
+)
 from mindroom.delegation.sessions import (
     SUBAGENT_BUSY,
     SubagentSessionError,
@@ -36,7 +41,7 @@ from mindroom.history.run_checkpoint import checkpoint_has_settled_usage, is_rec
 from mindroom.history.session_context import create_scope_session_storage
 from mindroom.history.storage import new_scope_session
 from mindroom.history.types import HistoryScope
-from mindroom.llm.runs import CHILD_BUDGET_STOP, RunRecord, RunStatus
+from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.tool_jobs.control import job_stopped_by_shutdown
 from mindroom.tool_jobs.instances import get_background_runtime
@@ -301,14 +306,7 @@ async def interrupt_child(  # noqa: C901 - recover and persist the exact child t
             response.status = RunStatus.cancelled if status == "cancelled" else RunStatus.error
             response.error = reason
             if budget_stop is not None:
-                response.metadata = {
-                    **(response.metadata or {}),
-                    CHILD_BUDGET_STOP: {
-                        "decision": "stop",
-                        "facts": budget_stop.facts(),
-                        **({"workflow_scope": True} if workflow_budget_stop else {}),
-                    },
-                }
+                record_child_budget_stop(response, "stop", budget_stop, workflow_scope=workflow_budget_stop)
             for tool in response.tools or ():
                 if tool.is_paused or (tool.never_started and tool.result is None):
                     tool.result = reason

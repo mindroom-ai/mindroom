@@ -223,8 +223,8 @@ async def reserve_workflow(  # noqa: C901 - check and reserve the same intent fo
     if created:
         if outer is not None:
             await engine.nest(run)
-        engine.bind_run_budget(run, budget, prior_spend_usd=0.0, standalone=standalone)
-    else:
+        engine.bind_run_budget(run, budget, standalone=standalone)
+    elif run.owner == origin:
         await engine.ensure_run_budget(run, budget=budget, standalone=standalone)
     return run
 

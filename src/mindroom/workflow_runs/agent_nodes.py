@@ -205,14 +205,22 @@ class AgentNodeError(Exception):
 
 @dataclass(frozen=True, slots=True)
 class _BudgetCheckpoint:
-    key: str
     child: DelegationChild
     cost: float | None
     unknown: bool
     receipts: SubagentCost
-    cap: float | None
     own_key: str
     receipt_key: str
+
+    @property
+    def key(self) -> str:
+        """Return the checkpoint's child ledger key."""
+        return self.child.delegation_id
+
+    @property
+    def cap(self) -> float | None:
+        """Return the saved private cap for this turn."""
+        return self.child.max_cost_usd
 
     def restore(
         self,
@@ -274,13 +282,17 @@ class AgentRuntime:
         handle = node.handle
         if handle is None or handle.kind != "job" or (job := self.jobs.retained_job(handle.ref)) is None:
             return []
-        if job.kind != "delegation" or job.adapter.get(DELEGATION_VETOED_KEY) is True:
+        if job.kind != "delegation":
             return []
+        vetoed = job.adapter.get(DELEGATION_VETOED_KEY) is True
         turns = _job_turns(job)
-        turns[-1] = retained[0] if retained is not None else await retained_child_attempt(turns[-1], self.paths)
+        if not vetoed:
+            turns[-1] = retained[0] if retained is not None else await retained_child_attempt(turns[-1], self.paths)
         checkpoints = []
         for turn in turns:
             final = turn is turns[-1]
+            if final and vetoed:
+                continue
             record = (
                 retained[1] if final and retained is not None else await read_child_run(turn, self.config, self.paths)
             )
@@ -289,21 +301,9 @@ class AgentRuntime:
             own, sub = _usage_turn_keys(node, turn, final=final)
             _, cost, unknown = await retained_child_own_usage(turn, record, self.config, self.paths)
             receipts = SubagentCost.from_metadata(record.metadata)
-            key = turn.delegation_id
             if LEGACY_COST_ID in receipts.receipts:
-                receipts.receipts[f"{key}:{LEGACY_COST_ID}"] = receipts.receipts.pop(LEGACY_COST_ID)
-            checkpoints.append(
-                _BudgetCheckpoint(
-                    key,
-                    turn,
-                    cost,
-                    unknown,
-                    receipts,
-                    turn.max_cost_usd,
-                    str(own),
-                    sub,
-                ),
-            )
+                receipts.receipts[f"{turn.delegation_id}:{LEGACY_COST_ID}"] = receipts.receipts.pop(LEGACY_COST_ID)
+            checkpoints.append(_BudgetCheckpoint(turn, cost, unknown, receipts, str(own), sub))
         return checkpoints
 
 

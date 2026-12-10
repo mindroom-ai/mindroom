@@ -82,9 +82,13 @@ def delegation_outcome(
     text: str,
     *,
     delivery: str | dict[str, object] | None = None,
+    child: DelegationChild | None = None,
 ) -> BackgroundOutcome:
     """Keep the full delivery in the job payload and summarize its text separately."""
-    payload = encode_result_payload(ToolResultPayload(value=text if delivery is None else delivery))
+    value = text if delivery is None else delivery
+    if child is not None and child.workflow_run_id is not None and status == "cancelled" and child.budget_stopped:
+        value = {"error": value, "budget_stopped": child.budget_status}
+    payload = encode_result_payload(ToolResultPayload(value=value))
     return BackgroundOutcome(status, text, result_payload=payload)
 
 
@@ -110,9 +114,12 @@ async def _terminal(
                     error_type=type(exc).__name__,
                 )
         delivery = await child_tool_result(child, child.result, receipt, failed=child.status != "completed")
-    elif child.status == "cancelled" and child.budget_stopped:
-        delivery = {"error": child.result, "budget_stopped": child.budget_status}
-    outcome = delegation_outcome(cast("DelegationTerminalStatus", child.status), child.result, delivery=delivery)
+    outcome = delegation_outcome(
+        cast("DelegationTerminalStatus", child.status),
+        child.result,
+        delivery=delivery,
+        child=child,
+    )
     if interrupted_by_restart(child):
         # A turn a restart cut short interrupts its job, which the runtime may continue; any other end is the job's.
         outcome.status = "interrupted"

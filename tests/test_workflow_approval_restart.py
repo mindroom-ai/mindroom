@@ -24,7 +24,7 @@ from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.constants import WORKFLOW_PEER_ACK_SEQS
 from mindroom.delegation import continuation, recovery
 from mindroom.delegation.background import delegation_child
-from mindroom.delegation.lifecycle import NodeAdmissionRefusal
+from mindroom.delegation.lifecycle import NodeAdmission, NodeAdmissionRefusal
 from mindroom.delegation.recovery import read_child_run
 from mindroom.delegation.state import (
     APPROVAL_TOOLKITS_KEY,
@@ -44,7 +44,7 @@ from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs.agent_nodes import _never_started, settle_agent
 from mindroom.workflow_runs.limits import node_generation_spend_usd, run_usage
-from mindroom.workflow_runs.models import WorkflowNode, WorkflowNodeState, WorkflowRunState
+from mindroom.workflow_runs.models import WorkflowNode, WorkflowNodeState
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
 from tests.providers.golden_support import pipeline_provider
 from tests.tool_job_helpers import (
@@ -54,7 +54,14 @@ from tests.tool_job_helpers import (
     reserve_job_card,
     wait_for_status,
 )
-from tests.workflow_helpers import NodeFailed, WorkflowStack, tool_args, workflow_stack
+from tests.workflow_helpers import (
+    NodeFailed,
+    WorkflowStack,
+    assert_budget_facts,
+    nested_start_turn,
+    tool_args,
+    workflow_stack,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -474,7 +481,7 @@ async def test_approval_counts_nested_workflow_against_its_invoking_node(
     parent = gated.store.get_run(gated.run_id)
     gated.store.update_run(parent.run_id, parent.epoch, max_cost_usd=workflow_cap)
     cards: _Cards = gated.cards  # type: ignore[attr-defined]
-    nested = tool_call("workflow_write", "nested", action="start", source="def main(args): return 'nested'")
+    nested = nested_start_turn()
     gated.child_script(
         calls(nested, metrics=usage(50_000, 0)),
         answer("inside", usage(350_000, 0)),
@@ -482,8 +489,7 @@ async def test_approval_counts_nested_workflow_against_its_invoking_node(
         answer("must not resume"),
     )
     held = await gated.submit("@0", "agent", _PROMPT | {"max_cost_usd": 1.0})
-    await gated.until(lambda: any(r.state is WorkflowRunState.RUNNING for r in gated.store.child_runs(parent.run_id)))
-    [child] = gated.store.child_runs(parent.run_id)
+    child = await gated.running_child_run(parent)
     gated.run_id = child.run_id
     assert await gated.result("@0", "agent", _PROMPT) == "inside"
     await gated.finish_attempt(result="nested report")
@@ -505,8 +511,7 @@ async def test_approval_counts_nested_workflow_against_its_invoking_node(
     assert gated.counting_tool.lines == []
     assert gated.node_job("@0").status == "cancelled"
     facts = delegation_child(gated.node_job("@0")).budget_status
-    assert facts is not None
-    assert (facts["binding_spend_usd"], facts["binding_cap_usd"]) == pytest.approx((1.05, 1.0))
+    assert_budget_facts(facts, 1.05, 1.0)
     if workflow_cap is not None:
         assert (binding := lookup_workflow_budget_binding(parent.run_id)) is not None
         assert binding.budget.total_spend_usd == pytest.approx(0 if mode == "attach" else 1.05)
@@ -522,15 +527,14 @@ async def test_restarted_approval_charges_only_the_nested_resume_to_its_invoking
     parent = gated.store.get_run(gated.run_id)
     gated.store.update_run(parent.run_id, parent.epoch, max_cost_usd=workflow_cap)
     cards: _Cards = gated.cards  # type: ignore[attr-defined]
-    nested = tool_call("workflow_write", "start", action="start", source="def main(args): return 'nested'")
+    nested = nested_start_turn("start")
     gated.child_script(
         calls(nested, metrics=usage(50_000, 0)),
         answer("original nested turn", usage(250_000, 0)),
         answer("original caller", usage(30_000, 0)),
     )
     started = await gated.submit("@0", "agent", _PROMPT)
-    await gated.until(lambda: any(r.state is WorkflowRunState.RUNNING for r in gated.store.child_runs(parent.run_id)))
-    [child] = gated.store.child_runs(parent.run_id)
+    child = await gated.running_child_run(parent)
     gated.run_id = child.run_id
     assert await gated.result("@0", "agent", _PROMPT) == "original nested turn"
     await gated.finish_attempt(result="original nested report")
@@ -558,8 +562,7 @@ async def test_restarted_approval_charges_only_the_nested_resume_to_its_invoking
     assert cards.asked == ["held"]
     assert gated.counting_tool.lines == []
     facts = delegation_child(gated.node_job("@1")).budget_status
-    assert facts is not None
-    assert (facts["binding_spend_usd"], facts["binding_cap_usd"]) == pytest.approx((1.05, 1.0))
+    assert_budget_facts(facts, 1.05, 1.0)
     if workflow_cap is not None:
         assert (binding := lookup_workflow_budget_binding(parent.run_id)) is not None
         assert binding.budget.total_spend_usd == pytest.approx(1.38)
@@ -581,7 +584,7 @@ async def test_restarted_approval_does_not_bill_another_resume_to_the_original_a
     parent = gated.store.get_run(gated.run_id)
     gated.store.update_run(parent.run_id, parent.epoch, max_cost_usd=2.0)
     cards: _Cards = gated.cards  # type: ignore[attr-defined]
-    nested = tool_call("workflow_write", "start", action="start", source="def main(args): return 'nested'")
+    nested = nested_start_turn("start")
     gated.child_script(
         calls(nested, metrics=usage(50_000, 0)),
         answer("original nested turn", usage(350_000, 0)),
@@ -589,8 +592,7 @@ async def test_restarted_approval_does_not_bill_another_resume_to_the_original_a
     )
     args = _PROMPT | {"max_cost_usd": 1.0, "schema": {"type": "object"}}
     await gated.submit("@0", "agent", args)
-    await gated.until(lambda: any(r.state is WorkflowRunState.RUNNING for r in gated.store.child_runs(parent.run_id)))
-    [child] = gated.store.child_runs(parent.run_id)
+    child = await gated.running_child_run(parent)
     gated.run_id = child.run_id
     assert await gated.result("@0", "agent", _PROMPT) == "original nested turn"
     await gated.finish_attempt(result="original nested report")
@@ -631,6 +633,13 @@ async def test_restarted_approval_does_not_bill_another_resume_to_the_original_a
     assert run_usage(gated.store, parent.run_id)["cost_usd"] == pytest.approx(expected + 0.05)
 
 
+def _enable_model_switch(stack: WorkflowStack) -> None:
+    config = stack.context.config
+    config.agents["watcher"].tools = [*config.agents["watcher"].tools, "thread_model"]
+    config.agents["watcher"].allowed_subagent_models = ["default", "alternate"]
+    config.models["alternate"] = ModelConfig(provider="openai", id="alternate", pricing=ModelPricing(input=1, output=2))
+
+
 @pytest.mark.asyncio
 async def test_sibling_admission_prices_the_latest_attempt_after_a_model_switch(
     gated: WorkflowStack,
@@ -640,9 +649,7 @@ async def test_sibling_admission_prices_the_latest_attempt_after_a_model_switch(
     run = gated.store.get_run(gated.run_id)
     gated.store.update_run(run.run_id, run.epoch, max_cost_usd=1.0)
     config = gated.context.config
-    config.agents["watcher"].tools = [*config.agents["watcher"].tools, "thread_model"]
-    config.agents["watcher"].allowed_subagent_models = ["default", "alternate"]
-    config.models["alternate"] = ModelConfig(provider="openai", id="alternate", pricing=ModelPricing(input=1, output=2))
+    _enable_model_switch(gated)
     cards: _Cards = gated.cards  # type: ignore[attr-defined]
     sibling = gated.child_script(
         calls(tool_call("text", "checkpoint", size=1), metrics=usage(500_000, 0)),
@@ -691,9 +698,7 @@ async def test_approval_prices_billed_predecessor_after_a_model_switch(
     run = gated.store.get_run(gated.run_id)
     gated.store.update_run(run.run_id, run.epoch, max_cost_usd=1.0)
     config, paths = gated.context.config, gated.context.runtime_paths
-    config.agents["watcher"].tools = [*config.agents["watcher"].tools, "thread_model"]
-    config.agents["watcher"].allowed_subagent_models = ["default", "alternate"]
-    config.models["alternate"] = ModelConfig(provider="openai", id="alternate", pricing=ModelPricing(input=1, output=2))
+    _enable_model_switch(gated)
     cards: _Cards = gated.cards  # type: ignore[attr-defined]
     model = gated.child_script(
         calls(
@@ -747,8 +752,7 @@ async def test_approval_prices_billed_predecessor_after_a_model_switch(
     assert gated.counting_tool.lines == []
     assert len(model.requests) == 2
     facts = delegation_child(gated.node_job("@0")).budget_status
-    assert facts is not None
-    assert (facts["binding_spend_usd"], facts["binding_cap_usd"]) == pytest.approx((1.05, 1.0))
+    assert_budget_facts(facts, 1.05, 1.0)
 
 
 @pytest.mark.asyncio
@@ -848,8 +852,7 @@ async def test_sibling_can_exhaust_workflow_while_card_is_open(gated: WorkflowSt
     assert frame.tools is not None
     assert frame.tools[0].never_started
     facts = delegation_child(gated.node_job("@0")).budget_status
-    assert facts is not None
-    assert (facts["binding_spend_usd"], facts["binding_cap_usd"]) == pytest.approx((1.05, 1.0))
+    assert_budget_facts(facts, 1.05, 1.0)
 
 
 @pytest.mark.asyncio
@@ -861,7 +864,7 @@ async def test_post_approval_stop_supersedes_prior_node_stop_only_for_shared_sco
     """The caller's pool can be exhausted below the run cap; the saved stop must report the right bound."""
     run = gated.store.get_run(gated.run_id)
     budget = RunCostBudget(2.0, child_budget_fraction=0.5)
-    gated.engine.bind_run_budget(run, budget, prior_spend_usd=0)
+    gated.engine.bind_run_budget(run, budget)
     earlier = BudgetLimit("explicit_cap", 0.12, 0.10)
     await gated.engine.note_node_budget_stop(run, earlier)
     cards: _Cards = gated.cards  # type: ignore[attr-defined]
@@ -910,8 +913,9 @@ async def test_unresumable_held_approval_cancels_the_turn(gated: WorkflowStack) 
 
 
 @pytest.mark.asyncio
-async def test_live_ledger_attachment_does_not_rebill_a_saved_checkpoint(gated: WorkflowStack) -> None:
-    """Only a cold rebuild may seed work left unfinished by the previous process."""
+@pytest.mark.parametrize("posted", [False, True], ids=["only-checkpoint", "already-posted"])
+async def test_live_ledger_attachment_does_not_rebill_a_saved_checkpoint(gated: WorkflowStack, posted: bool) -> None:
+    """The attached caller is not billed for a saved turn, even if its usage was already posted."""
     parent = gated.store.get_run(gated.run_id)
     child = await gated.start(
         "def main(args): return 'nested'",
@@ -925,11 +929,20 @@ async def test_live_ledger_attachment_does_not_rebill_a_saved_checkpoint(gated: 
     await gated.until(lambda: cards.asked == ["held"])
     await gated.kill()
 
+    # Crash after the paused job's own turn posted but before its node settled.
+    if posted:
+        assert gated.store.add_usage(child.run_id, "@0", 1, 1, child.attempt, {"cost_usd": 0.60})
     caller = RunCostBudget(1.0)
-    gated.engine.bind_run_budget(parent, caller, prior_spend_usd=0)
-    await gated.engine.ensure_run_budget(child)
+    gated.engine.bind_run_budget(parent, caller)
+    job = gated.node_job("@0")
+    turn = delegation_child(job)
+    record = await recovery.paused_for_approval(turn, gated.context.config, gated.context.runtime_paths)
+    assert record is not None
+    admitted = await gated.engine.admit_node_turn(child.run_id, "@0", 1, job_id=job.job_id, retained=(turn, record))
+    assert isinstance(admitted, NodeAdmission)
     assert (binding := lookup_workflow_budget_binding(child.run_id)) is not None
     assert binding.budget is caller
+    assert caller.remaining_for_child(binding.scope_key) == pytest.approx(0.40)
     assert caller.total_spend_usd == 0
 
 

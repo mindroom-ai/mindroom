@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import json
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from math import inf
 from sys import float_info
 from threading import Lock
 from time import monotonic
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, cast, get_args
 
 from mindroom.budgets.limits import limit_reached, remaining_cost_usd, validate_max_cost_usd
 
@@ -59,6 +59,14 @@ class BudgetLimit:
     scope: _LimitingScope
     spent_usd: float
     cap_usd: float
+
+    @classmethod
+    def from_facts(cls, facts: Mapping[str, object]) -> BudgetLimit | None:
+        """Recover the binding figures of a persisted decision, if present."""
+        scope, spend, cap = (facts.get(key) for key in ("limiting_scope", "binding_spend_usd", "binding_cap_usd"))
+        if scope in get_args(_LimitingScope) and isinstance(spend, (int, float)) and isinstance(cap, (int, float)):
+            return cls(cast("_LimitingScope", scope), spend, cap)
+        return None
 
     @property
     def remaining_usd(self) -> float:
@@ -280,27 +288,29 @@ class RunCostBudget:
     ) -> None:
         """Join a recovered workflow to a live caller without billing work already in the recovery ledger."""
         ledgers = list(caller._ledgers())
-        with self._lock:
+        with ExitStack() as locks:
+            for ledger in sorted({self, *(ledger for ledger, _ in ledgers)}, key=id):
+                locks.enter_context(ledger._lock)
             if self._session is not None or any(ledger is self for ledger, _ in ledgers):
                 return
             for ledger, _ in ledgers:
-                with ledger._lock:
-                    ledger._parents.update(self._parents)
-                    if parent is not None:
-                        ledger._parents[scope] = parent
-                    ledger._explicit_caps.update(self._explicit_caps)
-                    ledger._workflow_scopes.update(self._workflow_scopes)
-                    ledger._workflow_scopes[scope] = standalone
-                    ledger._branch.update(
-                        (key, ledger._branch_owner(branch, parent)) for key, branch in self._branch.items()
-                    )
-                    if parent is None:
-                        ledger._active.update(self._active)
-                    ledger._unknown_sources.update(self._unknown_sources)
-                    for key, spent in self._child_spend.items():
-                        if key not in ledger._child_spend:
-                            ledger._child_spend[key] = spent
-                            ledger._carried_child_spend[key] = (spent, scope)
+                ledger._parents.update(self._parents)
+                ledger._explicit_caps.update(self._explicit_caps)
+                ledger._workflow_scopes.update(self._workflow_scopes)
+                ledger._workflow_scopes[scope] = standalone
+                ledger._branch.update(
+                    (key, ledger._branch_owner(branch, parent)) for key, branch in self._branch.items()
+                )
+                if parent is None:
+                    ledger._active.update(self._active)
+                else:
+                    ledger._parents[scope] = parent
+                    ledger._branch[scope] = ledger._branch_owner(scope, parent)
+                ledger._unknown_sources.update(self._unknown_sources)
+                for key, spent in self._child_spend.items():
+                    if key not in ledger._child_spend:
+                        ledger._child_spend[key] = spent
+                        ledger._carried_child_spend[key] = (spent, scope)
             self._session = caller
 
     def move_workflow_scope(self, old: str, new: str) -> None:
@@ -358,12 +368,7 @@ class RunCostBudget:
         return spent
 
     def _totals(self, pending_children: float = 0.0) -> tuple[float, float, float]:
-        charged = (
-            (self._child_charge(key, usd) for key, usd in self._child_spend.items())
-            if self._carried_child_spend
-            else self._child_spend.values()
-        )
-        children = sum(charged, pending_children)
+        children = sum((self._child_charge(key, usd) for key, usd in self._child_spend.items()), pending_children)
         own = sum(self._spend.values(), 0.0)
         return max(own + children, self._observed_total_usd or 0.0), children, own
 

@@ -15,8 +15,9 @@ from typing import TYPE_CHECKING, Any
 import pytest
 import pytest_asyncio
 
-from mindroom.budgets.run_budget import lookup_workflow_budget_binding
+from mindroom.budgets.run_budget import current_run_cost_budget, lookup_workflow_budget_binding
 from mindroom.config.models import ModelConfig, ModelPricing
+from mindroom.delegation.lifecycle import NodeAdmissionRefusal
 from mindroom.llm.provider import TextDelta
 from mindroom.providers.identity import model_identity
 from mindroom.script_runs.models import ScriptRunState
@@ -27,22 +28,26 @@ from mindroom.workflow_runs.models import WorkflowNode, WorkflowNodeState, Workf
 from mindroom.workflow_runs.store import SupersededAttemptError
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.tool_job_helpers import wait_for_status
-from tests.workflow_helpers import NodeFailed, WorkflowStack, tool_args, workflow_stack
+from tests.workflow_helpers import (
+    NodeFailed,
+    WorkflowStack,
+    assert_budget_facts,
+    nested_start_turn,
+    tool_args,
+    usd_usage,
+    workflow_stack,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
-    from mindroom.llm.usage import MessageMetrics
+    from mindroom.budgets.run_budget import RunCostBudget
+
 
 _PROMPT: dict[str, object] = {"prompt": "Look into it."}
 # The model costs 1 USD per million input tokens, so a request of 100,000 tokens costs ten cents.
 _PRICE = ModelPricing(input=1, output=2)
-
-
-def _usd(amount: float) -> MessageMetrics:
-    """Return the usage of one request that costs *amount* at `_PRICE`."""
-    return usage(round(amount * 1_000_000), 0)
 
 
 async def _opened(stack: WorkflowStack, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[WorkflowStack]:
@@ -90,7 +95,7 @@ def _ledger(stack: WorkflowStack) -> list[tuple[str, int, str]]:
 @pytest.mark.asyncio
 async def test_rerun_does_not_erase_what_the_first_generation_cost(stack: WorkflowStack) -> None:
     """A call that runs again is paid again, and the run still shows what its first generation cost."""
-    stack.child_script(answer("first", _usd(0.40)), answer("second", _usd(0.10)))
+    stack.child_script(answer("first", usd_usage(0.40)), answer("second", usd_usage(0.10)))
     assert await stack.result("@0", "agent", _PROMPT) == "first"
     await stack.end_attempt(ScriptRunState.FAILED)
     await stack.resume(stack.run_id, rerun=["n1"])
@@ -105,7 +110,7 @@ async def test_rerun_does_not_erase_what_the_first_generation_cost(stack: Workfl
 @pytest.mark.asyncio
 async def test_cache_hit_adds_nothing(stack: WorkflowStack) -> None:
     """A saved answer that a resume reuses costs nothing: the attempt's sum stays at zero and the run's as it was."""
-    stack.child_script(answer("first", _usd(0.40)))
+    stack.child_script(answer("first", usd_usage(0.40)))
     assert await stack.result("@0", "agent", _PROMPT) == "first"
     await stack.end_attempt(ScriptRunState.FAILED)
     await stack.resume(stack.run_id)
@@ -119,8 +124,8 @@ async def test_cache_hit_adds_nothing(stack: WorkflowStack) -> None:
 async def test_subagent_of_a_workflow_agent_is_counted_once(stack: WorkflowStack) -> None:
     """What an agent's own subagent cost is an entry beside the agent's own turn, so the run's sum holds it once."""
     delegated = tool_call("run_subagent", "c1", task="Help.", agent_name="helper")
-    stack.child_script(calls(delegated, metrics=_usd(0.10)), answer("done", _usd(0.10)))
-    stack.child_script(answer("helped", _usd(0.30)), agent="helper")
+    stack.child_script(calls(delegated, metrics=usd_usage(0.10)), answer("done", usd_usage(0.10)))
+    stack.child_script(answer("helped", usd_usage(0.30)), agent="helper")
 
     assert await stack.result("@0", "agent", _PROMPT) == "done"
 
@@ -136,7 +141,7 @@ async def test_agent_on_an_unpriced_model_with_a_priced_subagent_is_a_lower_boun
     delegated = tool_call("run_subagent", "c1", task="Help.", agent_name="helper")
     # A model the operator's configuration has no price for.
     stack.models["watcher"] = ScriptedModel([calls(delegated, metrics=usage(1_000, 0)), answer("done")])
-    stack.child_script(answer("helped", _usd(0.30)), agent="helper")
+    stack.child_script(answer("helped", usd_usage(0.30)), agent="helper")
 
     assert await stack.result("@0", "agent", _PROMPT) == "done"
 
@@ -153,7 +158,7 @@ async def test_zero_priced_agent_with_a_priced_subagent_is_exact_not_a_lower_bou
         [calls(delegated, metrics=usage(1_000, 0)), answer("done", usage(500, 0))],
         identity=model_identity(free),
     )
-    stack.child_script(answer("helped", _usd(0.30)), agent="helper")
+    stack.child_script(answer("helped", usd_usage(0.30)), agent="helper")
 
     assert await stack.result("@0", "agent", _PROMPT | {"model": "free"}) == "done"
 
@@ -164,7 +169,7 @@ async def test_zero_priced_agent_with_a_priced_subagent_is_exact_not_a_lower_bou
 async def test_priced_agent_with_a_subagent_on_an_unpriced_model_is_a_lower_bound(stack: WorkflowStack) -> None:
     """What the agent itself cost is known and what its subagent cost is not: the sum is no exact twenty cents."""
     delegated = tool_call("run_subagent", "c1", task="Help.", agent_name="helper")
-    stack.child_script(calls(delegated, metrics=_usd(0.10)), answer("done", _usd(0.10)))
+    stack.child_script(calls(delegated, metrics=usd_usage(0.10)), answer("done", usd_usage(0.10)))
     stack.models["helper"] = ScriptedModel([answer("helped", usage(1_000, 0))])
 
     assert await stack.result("@0", "agent", _PROMPT) == "done"
@@ -186,17 +191,17 @@ async def test_total_with_a_priced_and_an_unpriced_subagent_is_a_lower_bound_and
     def help_from(call_id: str, agent: str) -> dict[str, object]:
         return tool_call("run_subagent", call_id, task="Read.", agent_name=agent)
 
-    stack.child_script(answer("priced", _usd(0.30)), agent="helper")
+    stack.child_script(answer("priced", usd_usage(0.30)), agent="helper")
 
     async def unprice_helper() -> None:
         stack.models["helper"] = ScriptedModel([answer("unpriced", usage(1_000, 0))])
 
     stack.child_script(
-        calls(help_from("c1", "helper"), metrics=_usd(0.10)),
-        [Await(unprice_helper), *calls(help_from("c2", "helper"), metrics=_usd(0.10))],
-        answer("both", _usd(0.10)),
-        calls(help_from("c3", "nobody"), metrics=_usd(0.10)),
-        answer("declined", _usd(0.10)),
+        calls(help_from("c1", "helper"), metrics=usd_usage(0.10)),
+        [Await(unprice_helper), *calls(help_from("c2", "helper"), metrics=usd_usage(0.10))],
+        answer("both", usd_usage(0.10)),
+        calls(help_from("c3", "nobody"), metrics=usd_usage(0.10)),
+        answer("declined", usd_usage(0.10)),
     )
 
     assert await stack.result("@0", "agent", _PROMPT) == "both"
@@ -228,7 +233,7 @@ async def test_job_that_completed_before_a_restart_is_no_cost_of_the_attempt_tha
         await settle(engine, *args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(agent_nodes, "settle_agent", held)
-    stack.child_script(answer("done", _usd(0.20)))
+    stack.child_script(answer("done", usd_usage(0.20)))
     await stack.submit("@0", "agent", _PROMPT)
     await asyncio.wait_for(settling.wait(), 5)
     await stack.until(lambda: stack.node_job("@0").status == "completed")
@@ -255,7 +260,7 @@ async def test_unpriced_model_marks_the_total_unknown(unpriced: WorkflowStack) -
 @pytest.mark.asyncio
 async def test_get_workflow_shows_the_runs_cost_and_the_attempts(stack: WorkflowStack) -> None:
     """`workflow(action="get", ...)` reports both sums, so a resumed run shows what the resume itself cost."""
-    stack.child_script(answer("first", _usd(0.40)), answer("more", _usd(0.10)))
+    stack.child_script(answer("first", usd_usage(0.40)), answer("more", usd_usage(0.10)))
     assert await stack.result("@0", "agent", _PROMPT) == "first"
     await stack.end_attempt(ScriptRunState.FAILED)
     await stack.resume(stack.run_id)
@@ -378,7 +383,7 @@ async def test_breakdown_phase_includes_nested_usage_and_timing(stack: WorkflowS
     child = stack.reserve(parent_run_id=parent, parent_node_key="@1", owner="nested:phase")
     await stack.engine.nest(child)
     await stack.engine.launch(child.run_id, stack.context)
-    stack.child_script(answer("inside", _usd(0.30)))
+    stack.child_script(answer("inside", usd_usage(0.30)))
     assert await stack.result("@0", "agent", _PROMPT) == "inside"
     stack.run_id = parent
 
@@ -409,7 +414,11 @@ async def test_breakdown_phase_tracks_an_independent_nested_resume(stack: Workfl
     """A child resumed with edited source still belongs to its original caller's phase, even without a generation stamp."""
     parent = stack.run_id
     start_child = tool_call("workflow_write", "c1", action="start", source="def main(args): return 'nested'")
-    stack.child_script(calls(start_child, metrics=_usd(0)), answer("inside", _usd(0.30)), answer("outside", _usd(0)))
+    stack.child_script(
+        calls(start_child, metrics=usd_usage(0)),
+        answer("inside", usd_usage(0.30)),
+        answer("outside", usd_usage(0)),
+    )
     receipt = await stack.submit("@0", "agent", _PROMPT, {"phase": "Research"})
     await stack.until(lambda: [run.state for run in stack.store.child_runs(parent)] == [WorkflowRunState.RUNNING])
     [child] = stack.store.child_runs(parent)
@@ -474,8 +483,8 @@ async def test_breakdown_keeps_nested_and_stale_usage_after_edited_resume(stack:
     stack.child_script(
         calls(start, metrics=usage(100_000, 3)),
         answer("inside", usage(300_000, 7)),
-        answer("outside", _usd(0.10)),
-        answer("resumed", _usd(0.05)),
+        answer("outside", usd_usage(0.10)),
+        answer("resumed", usd_usage(0.05)),
     )
     receipt = await stack.submit("@0", "agent", _PROMPT, {"phase": "Original"})
     await stack.until(lambda: [run.state for run in stack.store.child_runs(parent)] == [WorkflowRunState.RUNNING])
@@ -524,7 +533,11 @@ async def test_breakdown_keeps_visible_child_out_of_replacement_phase(
     """An edited attempt can leave an old nested group visible under a replacement call or fan-out."""
     parent = stack.run_id
     start = tool_call("workflow_write", "c1", action="start", source="def main(args): return args", args={"n": 1})
-    stack.child_script(calls(start, metrics=_usd(0)), answer("inside", _usd(0.30)), answer("outside", _usd(0)))
+    stack.child_script(
+        calls(start, metrics=usd_usage(0)),
+        answer("inside", usd_usage(0.30)),
+        answer("outside", usd_usage(0)),
+    )
     receipt = await stack.submit("@0", "agent", _PROMPT, {"phase": "Research"})
     await stack.until(lambda: [run.state for run in stack.store.child_runs(parent)] == [WorkflowRunState.RUNNING])
     [child] = stack.store.child_runs(parent)
@@ -580,7 +593,7 @@ async def test_breakdown_keeps_visible_child_out_of_replacement_phase(
 @pytest.mark.asyncio
 async def test_breakdown_counts_ask_turns_but_not_spawn_session_as_model_calls(stack: WorkflowStack) -> None:
     """A session's model link is display metadata; only its turns count as model calls."""
-    stack.child_script(answer("first", _usd(0.10)), answer("second", _usd(0.20)))
+    stack.child_script(answer("first", usd_usage(0.10)), answer("second", usd_usage(0.20)))
     await stack.result("@0", "session", {"name": "dev"})
     assert (await _read(stack))["breakdown"]["by_model"] == []
     assert await stack.result("@1", "turn", {"session": "@0", "turn": 1, "message": "Step one"}) == "first"
@@ -601,12 +614,12 @@ async def test_breakdown_keeps_old_generation_spend_out_of_replacement_model(sta
     second = ModelConfig(provider="openai", id="replacement", pricing=_PRICE)
     stack.context.config.models["second"] = second
     delegated = tool_call("run_subagent", "c1", task="Help.", agent_name="helper")
-    stack.child_script(calls(delegated, metrics=_usd(0.30)), answer("first", _usd(0.10)))
+    stack.child_script(calls(delegated, metrics=usd_usage(0.30)), answer("first", usd_usage(0.10)))
     stack.models["helper"] = ScriptedModel([answer("helped", usage(1_000, 0))])
     assert await stack.result("@0", "agent", _PROMPT, {"phase": "Review"}) == "first"
     await stack.end_attempt(ScriptRunState.FAILED)
     await stack.resume(stack.run_id, rerun=["n1"])
-    stack.models["watcher"] = ScriptedModel([answer("second", _usd(0.10))], identity=model_identity(second))
+    stack.models["watcher"] = ScriptedModel([answer("second", usd_usage(0.10))], identity=model_identity(second))
     assert await stack.result("@0", "agent", _PROMPT | {"model": "second"}, {"phase": "Review"}) == "second"
 
     status = await _read(stack, "all")
@@ -638,7 +651,7 @@ async def test_breakdown_keeps_old_generation_spend_out_of_replacement_model(sta
 @pytest.mark.asyncio
 async def test_get_omits_usage_on_tool_that_replaced_an_agent(stack: WorkflowStack) -> None:
     """A tool at the same key has no usage of its own, but the run still accounts for the agent's spend."""
-    stack.child_script(answer("first", _usd(0.40)))
+    stack.child_script(answer("first", usd_usage(0.40)))
     assert await stack.result("@0", "agent", _PROMPT, {"phase": "Research"}) == "first"
     [agent] = (await _read(stack, "all"))["nodes"]
     assert (agent["kind"], agent["generation"], agent["usage"]["cost_usd"]) == ("agent", 1, 0.4)
@@ -755,7 +768,7 @@ async def test_failed_turn_without_a_model_request_writes_no_phantom_usage_row(s
     await wait_for_status(stack.jobs, stack.node_job("@0").job_id, "failed")
 
     await stack.restart()
-    stack.child_script(answer("second try", _usd(0.20)))
+    stack.child_script(answer("second try", usd_usage(0.20)))
     assert await stack.recover() == [stack.run_id]
     assert await stack.result("@0", "agent", _PROMPT) == "second try"
 
@@ -768,7 +781,7 @@ async def test_completed_turn_around_restart_stays_generation_one_with_one_ledge
     """A job that completed in attempt 1 before settlement keeps generation 1 and one attempt-1 ledger row on replay."""
     stack.continues = lambda job: job.kind == "delegation"
     gate = asyncio.Event()
-    stack.child_script([Await(gate.wait), *answer("done", _usd(0.20))])
+    stack.child_script([Await(gate.wait), *answer("done", usd_usage(0.20))])
     await stack.submit("@0", "agent", _PROMPT)
     await stack.engine.close()
     gate.set()
@@ -836,7 +849,7 @@ async def test_cut_short_stream_with_output_and_no_usage_report_keeps_cost_unkno
 
     await stack.restart()
     assert await stack.recover() == [stack.run_id]
-    stack.child_script(answer("continued", _usd(0.20)))
+    stack.child_script(answer("continued", usd_usage(0.20)))
     await stack.continue_agents()
     assert await stack.result("@0", "agent", _PROMPT) == "continued"
 
@@ -866,7 +879,7 @@ async def test_continuation_with_no_cut_usage_keeps_current_attempt_cost(
     await stack.restart()
     assert await stack.recover() == [stack.run_id]
     assert stack.store.get_run(stack.run_id).attempt == 2
-    stack.child_script(answer("continued", _usd(0.20)))
+    stack.child_script(answer("continued", usd_usage(0.20)))
     await stack.continue_agents()
     await stack.until(lambda: stack.node_job("@0").status == "completed")
     if unreadable:
@@ -901,13 +914,12 @@ async def test_nested_reopen_keeps_settled_spend_in_live_parent_ledger_once(stac
     await stack.engine.ensure_run_budget(parent)
     binding = lookup_workflow_budget_binding(parent.run_id)
     assert binding is not None
-    stack.child_script(answer("initial", _usd(0.60)), answer("resumed", _usd(0.15)))
+    stack.child_script(answer("initial", usd_usage(0.60)), answer("resumed", usd_usage(0.15)))
 
     source = "def main(args): return 'nested'"
     nested = tool_args("workflow", "workflow_write", action="start", source=source, max_cost_usd=0.85)
     start = await stack.submit("@0", "tool", nested)
-    await stack.until(lambda: any(r.state is WorkflowRunState.RUNNING for r in stack.store.child_runs(parent.run_id)))
-    [child] = stack.store.child_runs(parent.run_id)
+    child = await stack.running_child_run(parent)
     stack.run_id = child.run_id
     assert await stack.result("@0", "agent", _PROMPT) == "initial"
     await stack.finish_attempt(result="first report")
@@ -942,7 +954,7 @@ async def test_nested_reopen_keeps_settled_spend_in_live_parent_ledger_once(stac
 
     stack.run_id = child.run_id
     model = stack.child_script(
-        calls(tool_call("text", "inspect", size=1), metrics=_usd(0.12)),
+        calls(tool_call("text", "inspect", size=1), metrics=usd_usage(0.12)),
         answer("Must not start"),
     )
     await stack.settled(await stack.submit("@0", "agent", _PROMPT))
@@ -958,11 +970,10 @@ async def test_cold_nested_scope_binds_outer_cap_and_counts_terminal_descendant_
     stack.continues = lambda job: job.kind == "delegation"
     source = "def main(args):\n    return 'done'\n"
     nested = tool_args("workflow", "workflow_write", action="start", source=source)
-    stack.child_script(answer("outer", _usd(0.10)), answer("terminal nested", _usd(0.25)))
+    stack.child_script(answer("outer", usd_usage(0.10)), answer("terminal nested", usd_usage(0.25)))
     assert await stack.result("@0", "agent", _PROMPT) == "outer"
     await stack.submit("@1", "tool", nested)
-    await stack.until(lambda: any(r.state is WorkflowRunState.RUNNING for r in stack.store.child_runs(parent.run_id)))
-    [first] = stack.store.child_runs(parent.run_id)
+    first = await stack.running_child_run(parent)
     stack.run_id = first.run_id
     assert await stack.result("@0", "agent", _PROMPT) == "terminal nested"
     await stack.finish_attempt(result="finished")
@@ -973,15 +984,14 @@ async def test_cold_nested_scope_binds_outer_cap_and_counts_terminal_descendant_
     await stack.until(lambda: stack.store.get_run(inner.run_id).state is WorkflowRunState.RUNNING)
     stack.run_id = inner.run_id
     stack.counting_tool.after_effect = asyncio.Event().wait
-    stack.child_script(calls(tool_call("append", "charged", line="inner"), metrics=_usd(0.70)))
+    stack.child_script(calls(tool_call("append", "charged", line="inner"), metrics=usd_usage(0.70)))
     await stack.submit("@0", "agent", _PROMPT)
     await stack.until(lambda: stack.counting_tool.lines == ["inner"])
     await stack.kill()
     continued = stack.child_script(answer("must not continue"))
     await stack.continue_agents()
     stop = stack.store.get_run(inner.run_id).budget_stop
-    assert stop is not None
-    assert (stop["binding_spend_usd"], stop["binding_cap_usd"]) == pytest.approx((1.05, 1.0))
+    assert_budget_facts(stop, 1.05, 1.0)
     outer_binding = lookup_workflow_budget_binding(parent.run_id)
     inner_binding = lookup_workflow_budget_binding(inner.run_id)
     assert outer_binding is not None
@@ -992,37 +1002,77 @@ async def test_cold_nested_scope_binds_outer_cap_and_counts_terminal_descendant_
 
 
 @pytest.mark.asyncio
-async def test_cold_nested_workflow_recovers_uncapped_parents_private_invoker_ledger(stack: WorkflowStack) -> None:
-    """The nested workflow still shares the cap of the agent that called it, before either script recovers."""
+@pytest.mark.parametrize("inner_spend", [0.70, 0.30], ids=["exhausted", "headroom"])
+async def test_cold_nested_workflow_recovers_uncapped_parents_private_invoker_ledger(
+    stack: WorkflowStack,
+    inner_spend: float,
+) -> None:
+    """The nested workflow still shares the invoker's cap before either script recovers."""
     parent = stack.store.get_run(stack.run_id)
     assert parent.max_cost_usd is None
     stack.continues = lambda job: job.kind == "delegation"
-    nested = tool_call("workflow_write", "nested", action="start", source="def main(args): return 'done'")
-    stack.child_script(calls(nested, metrics=_usd(0.35)))
+    nested = nested_start_turn(source="def main(args): return 'done'")
+    stack.child_script(calls(nested, metrics=usd_usage(0.35)))
     await stack.submit("@0", "agent", _PROMPT | {"max_cost_usd": 1.0})
-    await stack.until(lambda: any(r.state is WorkflowRunState.RUNNING for r in stack.store.child_runs(parent.run_id)))
-    [inner] = stack.store.child_runs(parent.run_id)
+    inner = await stack.running_child_run(parent)
     assert inner.max_cost_usd is None
     invoker = stack.store.budget_caller(inner)
     assert invoker is not None
     assert invoker[1] is not None
     stack.run_id = inner.run_id
     stack.counting_tool.after_effect = asyncio.Event().wait
-    stack.child_script(calls(tool_call("append", "charged", line="inner"), metrics=_usd(0.70)), agent="helper")
+    stack.child_script(
+        calls(tool_call("append", "charged", line="inner"), metrics=usd_usage(inner_spend)),
+        agent="helper",
+    )
     await stack.submit("@0", "agent", _PROMPT | {"agent": "helper"})
     await stack.until(lambda: stack.counting_tool.lines == ["inner"])
+    inner_job = stack.node_job("@0").job_id
+    stack.run_id = parent.run_id
+    outer_job = stack.node_job("@0").job_id
     await stack.kill()
 
-    stack.child_script(answer("outer recovery"))
-    forbidden = stack.child_script(answer("must not continue"), agent="helper")
+    budgets: dict[str, RunCostBudget | None] = {}
+
+    async def capture(agent: str) -> None:
+        budgets[agent] = current_run_cost_budget()
+
+    outer = stack.child_script([Await(lambda: capture("watcher")), *answer("outer recovery", usd_usage(0.20))])
+    nested = stack.child_script(
+        [Await(lambda: capture("helper")), *answer("inner recovery", usd_usage(0.15))],
+        agent="helper",
+    )
+    if inner_spend == 0.30:
+        await stack.engine.ensure_run_budget(inner)  # Exercise the opposite order, reusing an existing private ledger.
     await stack.continue_agents()
-    assert not forbidden.requests
     assert lookup_workflow_budget_binding(parent.run_id) is None
     assert (binding := lookup_workflow_budget_binding(inner.run_id)) is not None
     assert binding.parent_child_id == invoker[1]
-    stop = stack.store.get_run(inner.run_id).budget_stop
-    assert stop is not None
-    assert (stop["binding_spend_usd"], stop["binding_cap_usd"]) == pytest.approx((1.05, 1.0))
+    if inner_spend == 0.70:
+        assert not outer.requests
+        assert not nested.requests
+        for run in (parent, inner):
+            assert_budget_facts(stack.store.get_run(run.run_id).budget_stop, 1.05, 1.0)
+    else:
+        for job_id in (outer_job, inner_job):
+            await stack.until(lambda job_id=job_id: stack.jobs.retained_job(job_id).status == "completed")
+        assert budgets == {"watcher": binding.budget, "helper": binding.budget}
+        assert binding.budget.total_spend_usd == pytest.approx(1.0)
+        next_node = WorkflowNode(
+            run_id=inner.run_id,
+            key="@1",
+            kind="agent",
+            lane="",
+            idx=1,
+            digest="next",
+            attempt=inner.attempt,
+            request=_PROMPT | {"agent": "helper"},
+            state=WorkflowNodeState.RUNNING,
+        )
+        refused = await stack.engine.admit_node_turn(inner.run_id, next_node.key, 1, new_node=next_node)
+        assert isinstance(refused, NodeAdmissionRefusal)
+        assert refused.limit is not None
+        assert refused.limit.remaining_usd == 0
 
 
 @pytest.mark.asyncio
@@ -1035,16 +1085,15 @@ async def test_interrupted_invoker_cannot_continue_over_its_node_cap(
     parent = stack.store.get_run(stack.run_id)
     stack.store.update_run(parent.run_id, parent.epoch, max_cost_usd=workflow_cap)
     stack.continues = lambda job: job.kind == "delegation"
-    nested = tool_call("workflow_write", "nested", action="start", source="def main(args): return 'nested'")
+    nested = nested_start_turn()
     stack.counting_tool.after_effect = asyncio.Event().wait
     stack.child_script(
-        calls(nested, metrics=_usd(0.05)),
-        answer("inside", _usd(0.35)),
-        calls(tool_call("append", "write", line="before restart"), metrics=_usd(0.65)),
+        calls(nested, metrics=usd_usage(0.05)),
+        answer("inside", usd_usage(0.35)),
+        calls(tool_call("append", "write", line="before restart"), metrics=usd_usage(0.65)),
     )
     await stack.submit("@0", "agent", _PROMPT | {"max_cost_usd": 1.0})
-    await stack.until(lambda: any(r.state is WorkflowRunState.RUNNING for r in stack.store.child_runs(parent.run_id)))
-    [inner] = stack.store.child_runs(parent.run_id)
+    inner = await stack.running_child_run(parent)
     stack.run_id = inner.run_id
     assert await stack.result("@0", "agent", _PROMPT) == "inside"
     await stack.finish_attempt(result="nested report")
@@ -1057,5 +1106,4 @@ async def test_interrupted_invoker_cannot_continue_over_its_node_cap(
     assert not forbidden.requests
     assert stack.node_job("@0").status in {"interrupted", "failed", "cancelled"}
     stop = stack.store.get_run(parent.run_id).budget_stop
-    assert stop is not None
-    assert (stop["binding_spend_usd"], stop["binding_cap_usd"]) == pytest.approx((1.05, 1.0))
+    assert_budget_facts(stop, 1.05, 1.0)

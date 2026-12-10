@@ -102,26 +102,28 @@ async def continued_subagent_job(  # noqa: C901, PLR0911, PLR0912 - one restart 
     if isinstance(child, str):
         return child
     sent, run = await _sent_or_resumed(job, child, config, runtime_paths)
-    resumed_budget = None
-    workflow_cap = None
-    refusal = None
-    if child.workflow_run_id is not None:
-        admission = await workflow_node_admission(child, job.job_id, record=run)
-        if isinstance(admission, NodeAdmissionRefusal):
-            refusal = admission
-        elif isinstance(sent, str) and child.status == "paused":
-            refusal = NodeAdmissionRefusal(sent)
-        else:
-            resumed_budget = admission.budget if isinstance(sent, tuple) and sent[1] is not None else None
-            workflow_cap = admission.continuation_cap
+    admission = (
+        await workflow_node_admission(child, job.job_id, record=run) if child.workflow_run_id is not None else None
+    )
+    if (
+        admission is not None
+        and not isinstance(admission, NodeAdmissionRefusal)
+        and isinstance(sent, str)
+        and child.status == "paused"
+    ):
+        admission = NodeAdmissionRefusal(sent)
     # Admission still goes first, but a refusal of new work cannot discard a saved peer acknowledgement.
     if run is not None and reconcile_run is not None:
         await reconcile_run(child, run)
-    if refusal is not None:
-        return await _refuse_continuation(job, child, refusal, config, runtime_paths)
+    if isinstance(admission, NodeAdmissionRefusal):
+        return await _refuse_continuation(job, child, admission, config, runtime_paths)
     if isinstance(sent, str):
         return sent
     prompt, paused = sent
+    # A fresh continuation and a still-live nested workflow must keep sharing the invoker's ledger.
+    resumed_budget = (
+        admission.budget if admission is not None and (paused is not None or admission.parent is None) else None
+    )
     authorized = _authorize_continuation(
         child,
         prompt,
@@ -132,11 +134,15 @@ async def continued_subagent_job(  # noqa: C901, PLR0911, PLR0912 - one restart 
     )
     if isinstance(authorized, str):
         return authorized
-    carried_cost = await _continued_cost(job, child, run, config, runtime)
+    carried_cost = None
+    if admission is None:
+        carried_cost = await _continued_cost(job, child, run, config, runtime)
+        cap = _remaining_restart_cap(job, child, carried_cost) if paused is None else None
+    else:
+        cap = admission.continuation_cap
     if paused is not None:
         follow_up = child
     else:
-        cap = workflow_cap if child.workflow_run_id is not None else _remaining_restart_cap(job, child, carried_cost)
         if cap == 0:
             return "its child already reached max_cost_usd before the restart"
         follow_up = prepare_child_turn(
@@ -228,7 +234,7 @@ async def _refuse_continuation(
 def _remaining_restart_cap(
     job: BackgroundJob,
     child: DelegationChild,
-    carried_cost: SubagentCost | None,
+    carried_cost: SubagentCost,
 ) -> float | None:
     """Deduct only the work since this job last saved its remaining cap."""
     saved = delegation_child(job)
@@ -237,8 +243,7 @@ def _remaining_restart_cap(
         # A continuation saved but never reserved its turn still has its full saved remainder.
         return cap
     previous = _retained_restart_cost(job).usd or 0.0
-    recovered = carried_cost.usd if carried_cost is not None else None
-    spent = max(0.0, max(child.cost_usd or 0.0, recovered or 0.0) - previous)
+    spent = max(0.0, max(child.cost_usd or 0.0, carried_cost.usd or 0.0) - previous)
     return remaining_cost_usd(spent, cap)
 
 
@@ -313,10 +318,8 @@ async def _continued_cost(
     run: RunRecord | None,
     config: Config,
     runtime: ToolJobRuntime,
-) -> SubagentCost | None:
-    """Return what a non-workflow continuation carries; workflow calls track spent runs by attempt."""
-    if child.workflow_run_id is not None:
-        return None
+) -> SubagentCost:
+    """Return what a non-workflow continuation carries from its earlier attempts."""
     cost = _retained_restart_cost(job)
     # A reserved turn cut short by restart may have dispatched work before its first checkpoint.
     own_unknown = child.own_cost_unknown or (run is None and interrupted_by_restart(child))
