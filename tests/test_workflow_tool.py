@@ -86,6 +86,7 @@ if TYPE_CHECKING:
 
 SCRIPT = "def main(args):\n    return 'counted'\n"
 _UNKNOWN = "No workflow run {} in your runs."
+_ROOM_HANDLE_KEYS = {"job_id", "run_id", "status", "title", "progress_revision"}
 
 
 @pytest.fixture(autouse=True)
@@ -153,7 +154,7 @@ async def test_start_returns_a_handle_and_its_job_delivers_the_whole_report(stac
     """The call returns at once with the run's ID, and the job ends with the report in full, not a summary."""
     handle = await _started(stack, title="Count things")
 
-    assert handle.keys() == {"job_id", "run_id", "status", "title", "progress_revision"}
+    assert handle.keys() == _ROOM_HANDLE_KEYS
     assert handle["run_id"].startswith("wf-")
     assert (handle["status"], handle["title"]) == ("running", "Count things")
     await stack.finish_attempt(result="x" * 20_000)
@@ -1178,7 +1179,7 @@ async def test_resume_registers_a_new_job_when_the_old_one_ended(stack: Workflow
     handle = json.loads(await stack.call("workflow_write", action="resume", run_id=first["run_id"]))
     await stack.until(lambda: stack.store.get_run(stack.run_id).attempt == 2)
 
-    assert handle.keys() == {"job_id", "run_id", "status", "title", "progress_revision"}
+    assert handle.keys() == _ROOM_HANDLE_KEYS
     assert (handle["run_id"], handle["status"], handle["title"]) == (first["run_id"], "running", "Count things")
     assert handle["job_id"] != first["job_id"]
     assert (await stack.submit("@0", "tool", tool_args("counter", "append", line="a"))).cached

@@ -1039,8 +1039,11 @@ async def test_room_workflow_progress_cursor_survives_recovery(tmp_path: Path, *
         await gate.wait()
         return BackgroundOutcome("completed", "workflow report")
 
+    def continues(job: BackgroundJob) -> bool:
+        return job.kind == "workflow"
+
     adapter = {"workflow": "workflow-run"}
-    rt = await tool_job_runtime(tmp_path, continues=lambda job: job.kind == "workflow")
+    rt = await tool_job_runtime(tmp_path, continues=continues)
     try:
         await _launch(rt, "workflow-job", owner, operation, kind="workflow", adapter=adapter)
         await rt.publish_progress_revision("workflow-job", 8)
@@ -1050,7 +1053,7 @@ async def test_room_workflow_progress_cursor_survives_recovery(tmp_path: Path, *
     finally:
         await rt.shutdown()
 
-    rt = await tool_job_runtime(tmp_path, continues=lambda job: job.kind == "workflow")
+    rt = await tool_job_runtime(tmp_path, continues=continues)
     try:
         await rt.recover()
         [listed] = await rt.list_jobs(owner=owner, depth=0)

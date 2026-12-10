@@ -31,6 +31,7 @@ from mindroom.tool_system.tool_function import ToolOutcome
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.support.turn_mocks import install_model_providers
 from tests.test_headless import _config, _last_tool_result, _sent
+from tests.test_headless_workflow import _inline_write
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -949,7 +950,7 @@ async def test_session_owns_model_started_workflows_across_sends(
     config["background_tool_jobs"] = {"enabled": True}
     model = ScriptedModel(
         [
-            calls(tool_call("workflow_write", "start", action="start", source=source, background_after=30)),
+            calls(_inline_write("start", "start", source=source)),
             answer("node report"),
             answer("Started"),
         ],
@@ -996,13 +997,11 @@ async def test_session_owns_model_started_workflows_across_sends(
         assert cancelled["status"] == "completed"
         [resumed] = await ask(
             session,
-            tool_call(
-                "workflow_write",
+            _inline_write(
                 "resume",
-                action="resume",
+                "resume",
                 run_id=run_id,
                 source="def main(args): return 42",
-                background_after=30,
             ),
         )
         assert json.loads(resumed) == {"run_id": run_id, "status": "completed", "report": 42}

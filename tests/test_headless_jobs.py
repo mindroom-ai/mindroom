@@ -6,7 +6,7 @@ import asyncio
 import json
 from ast import literal_eval
 from collections.abc import Sequence
-from contextlib import AsyncExitStack, closing
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -52,6 +52,7 @@ if TYPE_CHECKING:
 
     from mindroom.hooks.context import ToolAfterCallContext, ToolBeforeCallContext, ToolResultTransformContext
     from mindroom.llm.provider import ModelRequest, StreamEvent
+    from mindroom.tool_jobs.detached import DetachedSessionJobs
     from mindroom.tool_jobs.resources import ExecutionResourceReference
     from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, _Entry
     from mindroom.workflow_runs.models import WorkflowRun
@@ -79,6 +80,33 @@ class _Lead(ScriptedModel):
         self.turns.append(step if isinstance(step, Sequence) else await step(request))
         async for event in super().stream(request):
             yield event
+
+
+def _session_jobs(session: HeadlessSession) -> DetachedSessionJobs:
+    assert session._open is not None
+    assert session._open.jobs is not None
+    return session._open.jobs
+
+
+def _job_runtime(session: HeadlessSession) -> ToolJobRuntime:
+    runtime = _session_jobs(session).runtime
+    assert runtime is not None
+    return runtime
+
+
+def _turn_control(session: HeadlessSession, correlation_id: str) -> headless._TurnControl:
+    task = asyncio.current_task()
+    assert task is not None
+    assert session._open is not None
+    return headless._TurnControl(
+        task,
+        session._open.authority.config,
+        jobs=DetachedJobTurn(_session_jobs(session), correlation_id),
+    )
+
+
+async def _never() -> None:
+    await asyncio.Future()
 
 
 def _result(request: ModelRequest, call_id: str) -> str:
@@ -180,20 +208,22 @@ def main(args):
         await progress_ready.wait()
         return calls(_job("more", "wait", job_id=job_id, after_revision=revision))
 
-    async def bad_cursors(request: ModelRequest) -> Sequence[ScriptStep]:
+    bad_cursors = {"bool": True, "float": 1.5, "text": "0", "negative": -1, "ahead": 100}
+
+    async def try_bad_cursors(request: ModelRequest) -> Sequence[ScriptStep]:
         handle = json.loads(_result(request, "more"))
         assert handle["progress_revision"] >= revision + 2
         assert handle["wake_reason"] == "progress"
         return calls(
             *(
                 _job(key, "wait", job_id=job_id, after_revision=value, wait_timeout=0)
-                for key, value in {"bool": True, "float": 1.5, "text": "0", "negative": -1, "ahead": 100}.items()
+                for key, value in bad_cursors.items()
             ),
             _job("not-wait", "list", after_revision=0),
         )
 
     async def receive(request: ModelRequest) -> Sequence[ScriptStep]:
-        for key in ("bool", "float", "text", "negative", "ahead", "not-wait"):
+        for key in (*bad_cursors, "not-wait"):
             assert "after_revision" in _result(request, key)
         assert "ahead" in _result(request, "ahead")
         gates["slow"].set()
@@ -215,7 +245,7 @@ def main(args):
         independent_work,
         poll,
         more_progress,
-        bad_cursors,
+        try_bad_cursors,
         receive,
         final,
         answer("Done"),
@@ -325,8 +355,9 @@ def main(args):
                 await task
         else:
             await task
-        await _assert_workflow_teardown(json.loads(marker.read_text()), sockets)
-        assert _assert_stopped(tmp_path, json.loads(marker.read_text())["attempt"]) is WorkflowRunState.CANCELLED
+        ready = json.loads(marker.read_text())
+        await _assert_workflow_teardown(ready, sockets)
+        assert _assert_stopped(tmp_path, ready["attempt"]) is WorkflowRunState.CANCELLED
         assert not list((tmp_path / "control_state" / "workflow_runs" / "locks").iterdir())
         assert not any(t.get_name().startswith(("tool-job:", "tool-job-cancel:")) for t in asyncio.all_tasks())
         if stop != "close":
@@ -338,7 +369,7 @@ def main(args):
 
 
 @pytest.mark.parametrize("delivery", ["normal", "redirect_error", "rewritten"])
-async def test_sibling_ending_wakes_wait_and_notifies_once_outside_the_tool_result(  # noqa: C901, PLR0915
+async def test_sibling_ending_wakes_wait_and_notifies_once_outside_the_tool_result(  # noqa: C901
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     delivery: str,
@@ -361,9 +392,6 @@ async def test_sibling_ending_wakes_wait_and_notifies_once_outside_the_tool_resu
     monkeypatch.setattr(ToolJobRuntime, "wait", wait)
     if redirect_error:
         monkeypatch.setattr(output_files, "publish_output_stream", reject_write)
-
-    async def never() -> None:
-        await asyncio.Future()
 
     async def wait_a(request: ModelRequest) -> Sequence[ScriptStep]:
         ids.update({key: json.loads(_result(request, key))["job_id"] for key in ("a", "b")})
@@ -420,7 +448,7 @@ async def test_sibling_ending_wakes_wait_and_notifies_once_outside_the_tool_resu
         monkeypatch,
         {
             "default": lead,
-            "blocker": ScriptedModel([[Await(never)]]),
+            "blocker": ScriptedModel([[Await(_never)]]),
             "sibling": ScriptedModel([[Await(release.wait), *answer("sibling report")]]),
         },
     )
@@ -461,26 +489,23 @@ async def test_capped_request_does_not_consume_coalesced_notices_or_export_jobs_
     source = "def main(args): return 'retained'"
     lead = _Lead(calls(_start("first", source, title="first"), _start("second", source, title="second")))
     install_model_providers(monkeypatch, {"default": lead})
-    async with AsyncExitStack() as stack:
-        first = await stack.enter_async_context(HeadlessSession(config, agent="coder", storage=tmp_path))
-        other = await stack.enter_async_context(HeadlessSession(config, agent="coder", storage=tmp_path))
+    async with (
+        HeadlessSession(config, agent="coder", storage=tmp_path) as first,
+        HeadlessSession(config, agent="coder", storage=tmp_path) as other,
+    ):
         assert not journal_paths
         result = await first.send("Start 2 workflows", max_model_calls=1)
         assert result.model_calls == 1
         assert len(lead.requests) == 1
-        assert first._open is not None
-        assert first._open.jobs is not None
-        session_jobs = first._open.jobs
-        assert session_jobs.runtime is not None
+        session_jobs = _session_jobs(first)
         assert len(journal_paths) == 1
-        jobs = await session_jobs.runtime.ended_for_owner(session_jobs.lead)
+        jobs = await _job_runtime(first).ended_for_owner(session_jobs.lead)
         assert len(jobs) == 2
         assert {job.status for job in jobs} == {"completed"}
         assert not session_jobs.noticed
 
         # Directly exercise the skipped-request path too, even when the cap avoids staging entirely.
-        control = headless._TurnControl(asyncio.current_task(), first._open.authority.config)
-        control.jobs = DetachedJobTurn(session_jobs, "skipped")
+        control = _turn_control(first, "skipped")
         state = SimpleNamespace(record=None, messages=[], staged_message_ids=set())
         await control.before_compaction(state)
         assert len(state.messages) == 1
@@ -533,7 +558,7 @@ async def test_freeze_during_admission_releases_leases_and_rolls_back_unlaunched
     refs: list[ExecutionResourceReference] = []
     listeners = record_listener_sockets(monkeypatch)
     acquire, accept, original_run = ExecutionResources.acquire, ToolJobStore.accept, ToolJobRuntime._run
-    original_prepare = execution._call_job
+    call_job = execution._call_job
     reserve, reopen = WorkflowRunStore.reserve_run, WorkflowEngine.reopen
     request_cancel = ToolJobRuntime._request_cancel
 
@@ -541,21 +566,22 @@ async def test_freeze_during_admission_releases_leases_and_rolls_back_unlaunched
         refs.append(ref := acquire(self))
         return ref
 
-    async def before_accept(*args: Any, **kwargs: Any) -> object:  # noqa: ANN401 - Spy.
-        outcome = await original_prepare(*args, **kwargs)
+    async def pause_admission() -> None:
         reached.set()
         await proceed.wait()
+
+    async def before_accept(*args: Any, **kwargs: Any) -> object:  # noqa: ANN401 - Spy.
+        outcome = await call_job(*args, **kwargs)
+        await pause_admission()
         return outcome
 
     async def after_commit(self: ToolJobStore, job_id: str, job_json: str) -> None:
         await accept(self, job_id, job_json)
         assert DETACHED_WORKFLOW_ADMISSION in json.loads(job_json)["adapter"]
-        reached.set()
-        await proceed.wait()
+        await pause_admission()
 
     async def before_first(self: ToolJobRuntime, entry: _Entry, operation: Callable[..., Any]) -> None:
-        reached.set()
-        await proceed.wait()
+        await pause_admission()
         await original_run(self, entry, operation)
 
     async def cancel_requested(self: ToolJobRuntime, *args: Any, **kwargs: Any) -> asyncio.Task[BackgroundJob]:  # noqa: ANN401 - Spy.
@@ -563,19 +589,14 @@ async def test_freeze_during_admission_releases_leases_and_rolls_back_unlaunched
         cancelling.set()
         return drain
 
-    async def hold_writer() -> None:
-        reached.set()
-        await proceed.wait()
-
     def pause_reserve(self: WorkflowRunStore, *args: Any, **kwargs: Any) -> tuple[WorkflowRun, bool]:  # noqa: ANN401 - Spy.
         reserved = reserve(self, *args, **kwargs)
-        asyncio.run_coroutine_threadsafe(hold_writer(), loop).result(timeout=20)
+        asyncio.run_coroutine_threadsafe(pause_admission(), loop).result(timeout=20)
         return reserved
 
     async def pause_reopen(self: WorkflowEngine, *args: Any, **kwargs: Any) -> WorkflowRun:  # noqa: ANN401 - Spy.
         run = await reopen(self, *args, **kwargs)
-        reached.set()
-        await proceed.wait()
+        await pause_admission()
         return run
 
     source = "def main(args): return 'settled'"
@@ -612,12 +633,10 @@ async def test_freeze_during_admission_releases_leases_and_rolls_back_unlaunched
             await cancelling.wait()
             proceed.set()  # Cancellation must compensate an already committed reservation.
         await sending
-        assert session._open is not None
-        assert session._open.jobs is not None
-        jobs = session._open.jobs
-        assert jobs.runtime is not None
-        assert not jobs.runtime.live_jobs()
-        assert not await jobs.runtime.ended_for_owner(jobs.lead)
+        jobs = _session_jobs(session)
+        runtime = _job_runtime(session)
+        assert not runtime.live_jobs()
+        assert not await runtime.ended_for_owner(jobs.lead)
         assert refs
         assert all(ref.released for ref in refs)
         assert all(sock.fileno() == -1 for sock, _ in listeners)
@@ -663,7 +682,6 @@ async def test_detached_tool_gate_and_settings_never_use_an_ambient_runtime(
     install_model_providers(monkeypatch, {"default": lead})
     async with HeadlessSession(_config("workflow"), agent="coder", storage=tmp_path) as session:
         assert session._open is not None
-        assert session._open.jobs is not None
         authority = session._open.authority
         config = authority.config.model_copy(deep=True)
         config.background_tool_jobs.enabled = False  # Only the ambient instance is off.
@@ -704,9 +722,6 @@ async def test_fast_path_is_bounded_and_prebinding_failure_is_never_a_handle(
 ) -> None:
     """Only reserve successes hand off a job; a bounded wait can deliver the fast result directly."""
 
-    async def blocked() -> None:
-        await asyncio.Future()
-
     async def inspect(request: ModelRequest) -> Sequence[ScriptStep]:
         assert json.loads(_result(request, "fast"))["report"] == 42
         assert "syntax" in _result(request, "invalid").lower()
@@ -729,7 +744,7 @@ async def test_fast_path_is_bounded_and_prebinding_failure_is_never_a_handle(
         inspect,
         answer("Done"),
     )
-    install_model_providers(monkeypatch, {"default": lead, "worker": ScriptedModel([[Await(blocked)]])})
+    install_model_providers(monkeypatch, {"default": lead, "worker": ScriptedModel([[Await(_never)]])})
     async with HeadlessSession(_workers("worker"), agent="coder", storage=tmp_path) as session:
         assert (await session.send("Try three workflow starts")).text == "Done"
     [listed] = json.loads(_result(lead.requests[-1], "list"))
@@ -828,10 +843,7 @@ async def test_workflow_report_is_masked_and_transformed_before_publication(
         assert (await session.send("Run with result policy")).text == "Done"
         assert len(transformed) == 1
         assert after_calls == ["approved workflow report"]
-        assert session._open is not None
-        assert session._open.jobs is not None
-        runtime = session._open.jobs.runtime
-        assert runtime is not None
+        runtime = _job_runtime(session)
         [job] = runtime.retained_jobs()
         assert job.result == "approved workflow report"
         assert "approved workflow report" in str(await runtime.read_payload(job))
@@ -902,16 +914,20 @@ async def test_start_deadline_can_return_a_provisional_handle_before_a_hook_fini
 
 async def test_steering_releases_an_unbounded_prebinding_wait(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """An initiating call can hand off a provisional handle while setup is still blocked."""
-    entered, unblock, provisional = asyncio.Event(), asyncio.Event(), asyncio.Event()
-
-    reserve = workflow_start.reserve_workflow
+    entered, waiting, unblock, provisional = (asyncio.Event() for _ in range(4))
+    reserve, wait_for_binding = workflow_start.reserve_workflow, ToolJobRuntime.wait_for_workflow_binding
 
     async def pause_reserve(*args: Any, **kwargs: Any) -> WorkflowRun:  # noqa: ANN401 - Spy.
         entered.set()
         await unblock.wait()
         return await reserve(*args, **kwargs)
 
+    async def wait(self: ToolJobRuntime, job_id: str, **kwargs: Any) -> BackgroundJob:  # noqa: ANN401 - Spy.
+        waiting.set()
+        return await wait_for_binding(self, job_id, **kwargs)
+
     monkeypatch.setattr(_headless_workflow, "reserve_workflow", pause_reserve)
+    monkeypatch.setattr(ToolJobRuntime, "wait_for_workflow_binding", wait)
 
     async def inspect(request: ModelRequest) -> Sequence[ScriptStep]:
         handle = json.loads(_result(request, "start"))
@@ -929,6 +945,7 @@ async def test_steering_releases_an_unbounded_prebinding_wait(tmp_path: Path, mo
         sending = asyncio.create_task(session.send("Start a workflow"))
         try:
             await entered.wait()
+            await waiting.wait()
             session.steer("Keep going")
             async with asyncio.timeout(2):
                 await provisional.wait()
@@ -944,13 +961,13 @@ async def test_resume_binds_the_saved_revision_and_survives_progress_write_failu
 ) -> None:
     """Binding carries the existing settlement; failure to publish a new one is nonfatal."""
     finish_work = asyncio.Event()
-    revisions: list[int] = []
+    revisions: set[int] = set()
     seed = "from mindroom.workflow import agent\ndef main(args):\n    return agent('First', model='worker')"
     extended = seed.replace("return agent('First', model='worker')", "agent('First', model='worker')")
     extended += "\n    return agent('Next', model='worker')"
 
     async def publish(_runtime: ToolJobRuntime, _job_id: str, value: int) -> None:
-        revisions.append(value)
+        revisions.add(value)
         msg = "progress journal unavailable"
         raise OSError(msg)
 
@@ -977,7 +994,7 @@ async def test_resume_binds_the_saved_revision_and_survives_progress_write_failu
     async with HeadlessSession(_workers("worker"), agent="coder", storage=tmp_path) as session:
         assert (await session.send("Start and extend the workflow")).text == "Done"
     assert json.loads(_result(lead.requests[-1], "wait"))["report"] == "resumed"
-    assert set(revisions) == {2}
+    assert revisions == {2}
 
 
 async def test_root_workdir_can_open_and_only_managed_admission_needs_a_private_directory(
@@ -994,13 +1011,11 @@ async def test_root_workdir_can_open_and_only_managed_admission_needs_a_private_
     install_model_providers(monkeypatch, {"default": lead})
     async with HeadlessSession(_config("workflow"), agent="coder", storage=tmp_path, workdir=Path("/")) as session:
         assert (await session.send("Read the empty job surface")).text == "Ordinary turn"
-        assert session._open is not None
-        assert session._open.jobs is not None
-        assert session._open.jobs.runtime is None
+        assert _session_jobs(session).runtime is None
         assert _result(lead.requests[-1], "list") == "[]"
         assert _result(lead.requests[-1], "collect") == "No ended background jobs."
         assert (await session.send("Try a managed start")).text == "Still available"
-        assert session._open.jobs.runtime is None
+        assert _session_jobs(session).runtime is None
         assert "temporary directory outside the workspace and workdir" in _result(lead.requests[-1], "start")
 
 
@@ -1008,7 +1023,7 @@ async def test_private_journal_falls_back_from_an_unwritable_candidate(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Use another safe parent after mkdtemp fails, then remove the private directory on close."""
+    """Allocate lazily and try the next safe parent when the first candidate cannot be written."""
     candidates: list[Path] = []
 
     def try_candidate(*, prefix: str, dir: Path) -> object:  # noqa: A002 - Match tempfile's API.
@@ -1034,23 +1049,21 @@ async def test_request_start_does_not_clear_release_for_unstaged_steering(
 ) -> None:
     """A note arriving between staging and request start still releases the next wait."""
     async with HeadlessSession(_config("workflow"), agent="coder", storage=tmp_path) as session:
-        assert session._open is not None
-        assert session._open.jobs is not None
-        task = asyncio.current_task()
-        assert task is not None
-        control = headless._TurnControl(task, session._open.authority.config)
-        control.jobs = DetachedJobTurn(session._open.jobs, "late-steer")
+        control = _turn_control(session, "late-steer")
+        assert control.jobs is not None
         state = SimpleNamespace(record=None, messages=[], staged_message_ids=set())
         control.steering.enqueue_note("first", lambda _, text: text)
         await control.before_compaction(state)
         control.steering.enqueue_note("late", lambda _, text: text)
-        control.jobs.released.set()
+        control.jobs.release_for_steering()
         control.request_started()
         assert control.jobs.released.is_set()
+        assert control.jobs.binding_released.is_set()
         assert control.steering.peek() == ("late",)
         await control.before_compaction(state)
         control.request_started()
         assert not control.jobs.released.is_set()
+        assert not control.jobs.binding_released.is_set()
 
 
 async def test_headless_job_host_preserves_application_wait_arguments(
@@ -1073,9 +1086,7 @@ async def test_headless_job_host_preserves_application_wait_arguments(
             storage=tmp_path,
         ) as session:
             assert (await session.send("Echo the app parameter")).text == "Done"
-            assert session._open is not None
-            assert session._open.jobs is not None
-            assert session._open.jobs.runtime is None
+            assert _session_jobs(session).runtime is None
     assert _result(lead.requests[-1], "value") == "application wait: -2.5"
     assert _result(lead.requests[-1], "null") == "application wait: None"
 
@@ -1102,10 +1113,7 @@ async def test_prebinding_failure_masks_issued_token_in_hooks_and_journal(
     install_model_providers(monkeypatch, {"default": lead})
     async with HeadlessSession(_config("workflow"), agent="coder", storage=tmp_path, hooks=[after]) as session:
         assert (await session.send("Try the workflow")).text == "Done"
-        assert session._open is not None
-        assert session._open.jobs is not None
-        runtime = session._open.jobs.runtime
-        assert runtime is not None
+        runtime = _job_runtime(session)
         [saved] = await runtime._store.load_all()
         text = f"Preflight rejected capability {REDACTED}"
         assert json.loads(saved.job_json)["result"] == text
@@ -1160,10 +1168,7 @@ async def test_resume_masks_the_stored_title_in_its_handle_and_job_journal(
         handle = json.loads(rendered)
         assert handle["title"] == safe_title
         assert marker not in rendered
-        assert session._open is not None
-        assert session._open.jobs is not None
-        runtime = session._open.jobs.runtime
-        assert runtime is not None
+        runtime = _job_runtime(session)
         saved = await runtime._store.load_by_id(handle["job_id"])
         assert saved is not None
         assert json.loads(saved.job_json)["adapter"]["title"] == safe_title
@@ -1182,10 +1187,7 @@ async def test_detached_inline_autosave_preserves_the_retained_report(
     install_model_providers(monkeypatch, {"default": lead})
     async with HeadlessSession(config, agent="coder", storage=tmp_path, workdir=tmp_path) as session:
         assert (await session.send("Generate the report")).text == "Done"
-        assert session._open is not None
-        assert session._open.jobs is not None
-        runtime = session._open.jobs.runtime
-        assert runtime is not None
+        runtime = _job_runtime(session)
         [job] = runtime.retained_jobs()
         receipt = literal_eval(_result(lead.requests[-1], "start"))["mindroom_tool_output"]
         assert receipt["status"] == "saved_to_file"

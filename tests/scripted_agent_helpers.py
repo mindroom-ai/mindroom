@@ -15,7 +15,7 @@ from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.llm.provider import TextDelta
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.store import persist_to as store_persist_to
-from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.declarations import ToolCategory, ToolFileAccess
 from mindroom.tool_system.events import FailedReply
 from mindroom.tool_system.registration import register_tool_with_metadata
@@ -77,9 +77,9 @@ APPLICATION_WAIT_TOOL = "application_wait"
 class ApplicationWaitTools(Toolkit):
     """An application tool that owns the name of the framework's wait parameter."""
 
-    def __init__(self) -> None:
-        super().__init__(name=APPLICATION_WAIT_TOOL, tools=[self.echo_wait])
+    name = APPLICATION_WAIT_TOOL
 
+    @tool
     async def echo_wait(self, background_after: float | None) -> str:
         """Echo the explicitly supplied application argument (including null)."""
         return f"application wait: {background_after!r}"
@@ -243,7 +243,9 @@ def crash_after_first_terminal_store(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 __all__ = [
+    "APPLICATION_WAIT_TOOL",
     "PROBE_TOOL",
+    "ApplicationWaitTools",
     "ProbeTools",
     "ProcessCrash",
     "crash_after_first_terminal_store",
