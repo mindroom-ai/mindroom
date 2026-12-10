@@ -191,6 +191,11 @@
       "name": "bold price range followed by em-dash rate",
       "md": "Rates from **$5–10 per seat**—$/unit.",
       "html": "<p>Rates from <strong>$5–10 per seat</strong>—$/unit.</p>\n"
+    },
+    {
+      "name": "escaped dollar before inline math",
+      "md": "The price is \\$$a_1 + b_1$ per seat.",
+      "html": "<p>The price is $$a_1 + b_1$ per seat.</p>\n"
     }
   ]
 }

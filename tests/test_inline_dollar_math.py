@@ -17,6 +17,9 @@ from tests.cpu_budget_helpers import cpu_budget
         ("1$x$", 1),
         ("$$x$", 0),
         ("$$x$", 1),
+        (r"\\$$p_0$", 3),
+        ("$$p_0$$", 0),
+        ("$$p_0$$", 1),
         (r"\$x$", 1),
         ("$\u00a0x$", 0),
     ],
@@ -39,6 +42,8 @@ def test_invalid_closers(source: str) -> None:
     ("source", "start", "content"),
     [
         (r"\\$x$", 2, "x"),
+        (r"\$$p_0$", 2, "p_0"),
+        (r"\\\$$p_0$", 4, "p_0"),
         (r"$x\$+y$", 0, r"x\$+y"),
         (r"$x\`y$", 0, r"x\`y"),
         ("é$x$β", 1, "x"),

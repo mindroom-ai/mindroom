@@ -82,7 +82,10 @@ def match_inline_dollar(source: str, start: int, limit: int) -> tuple[int, str] 
     end_limit = min(limit, len(source))
     if not 0 <= start < end_limit - 1 or source[start] != "$" or _is_backslash_escaped(source, start):
         return None
-    if start > 0 and (source[start - 1] == "$" or _is_ascii_alnum(source[start - 1])):
+    if start > 0 and (
+        (source[start - 1] == "$" and not _is_backslash_escaped(source, start - 1))
+        or _is_ascii_alnum(source[start - 1])
+    ):
         return None
     if source[start + 1] in "$" + _DOLLAR_WHITESPACE:
         return None
