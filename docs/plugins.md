@@ -1757,13 +1757,15 @@ It uses the room's neutral MindRoom poster, including in encrypted rooms, and do
 It does not require a trigger subscription or enabled reactive triggers.
 Optional `content` adds strict JSON metadata under namespaced keys, subject to the same Matrix, MindRoom, and other-plugin key restrictions as `RoomMessenger.notice`.
 Metadata numbers must be integers from `-(2**53 - 1)` to `2**53 - 1`, including inside nested objects and arrays.
-The text and metadata must fit in one Matrix event; oversized notices raise `ValueError` rather than uploading an attachment or truncating the notice.
+The text and metadata must fit in one Matrix event, including any room encryption overhead.
+MindRoom does not upload an attachment or truncate an oversized notice.
 
 The plugin owns enrollment and authorization: authenticate the incoming event and resolve the owner and destination from trusted enrollment, not from untrusted request data.
 In a plugin route, obtain the emitter with `event_source_emitter(request, source_id)`.
 `deliver_notice` does not call `check_delivery_access` or any subscription hook. Before each send or pending replay, MindRoom checks that the owner is a human who is still joined to the room.
 
-Choose one stable `event_id` per logical notice. The key is scoped to the source, owner (including equivalent requester IDs), and resolved room.
+Choose one stable `event_id` per logical notice.
+The key is scoped to the source, its registering plugin (or built-in scope), the owner (including equivalent requester IDs), and the resolved room.
 Retry with the same text, thread and extra content. A delivered key returns its saved Matrix event ID without contacting Matrix. A pending key reuses the frozen payload and the same Matrix transaction ID, sender and device.
 This recovers an acceptance lost before the local receipt was written, without a second visible notice while the homeserver still recognizes the transaction ID.
 If that sender or device is unavailable, delivery fails closed rather than switching accounts or devices.
@@ -1774,7 +1776,7 @@ If the homeserver accepts a notice but the owner leaves the room before the rece
 Delivered receipts become eligible for pruning 30 days after confirmation (`retention_seconds`). Pending rows survive pruning, but the homeserver's transaction replay window can be shorter; reconcile promptly rather than assuming an indefinite exactly-once guarantee.
 
 Both methods raise `ValueError` for invalid arguments and `EventSourceInactiveError` if the emitter was revoked. An unreadable receipt ledger raises `EventSourceReceiptReadError`, not `unknown`.
-Delivery refusals raise `EventSourceNoticeError` with `retry=False` and reason `owner_not_human`, `owner_not_joined`, or `payload_conflict`.
+Delivery refusals raise `EventSourceNoticeError` with `retry=False` and reason `owner_not_human`, `owner_not_joined`, `payload_conflict`, or `payload_too_large`.
 Operational failures use the same exception with `retry=True` and reason `poster_unavailable`, `pinned_sender_unavailable`, `room_state_unreadable`, `store_unavailable`, or `send_failed`. Retry using the original key and payload.
 
 On cold startup, plugin lifespans start before bots are created, and startup and reload holds close admission to new work.

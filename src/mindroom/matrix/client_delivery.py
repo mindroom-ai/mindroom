@@ -405,18 +405,17 @@ async def prepare_message_content(
     *,
     provenance: OutboundProvenance,
     inline_only: bool = False,
+    room_encrypted: bool | None = None,
 ) -> FrozenContent | MatrixDeliveryFailure:
-    """Freeze content safe for delivery even if room encryption later turns on."""
-    encryption_outcome = await resolve_room_encryption_outcome(
-        client,
-        room_id,
-        operation="prepare_message",
-    )
+    """Freeze content, sizing it for encrypted replay unless inline-only delivery was requested."""
+    encryption_outcome = room_encrypted
+    if encryption_outcome is None:
+        encryption_outcome = await resolve_room_encryption_outcome(client, room_id, operation="prepare_message")
     if isinstance(encryption_outcome, MatrixDeliveryFailure):
         return encryption_outcome
     attached = attach_inline_media(stamped(content, provenance), room_id, room_encrypted=encryption_outcome)
     if inline_only:
-        if not fits_one_event(client, room_id, attached, room_encrypted=True):
+        if not fits_one_event(client, room_id, attached, room_encrypted=encryption_outcome):
             return MatrixDeliveryFailure(MatrixDeliveryFailureKind.PAYLOAD_TOO_LARGE, "Payload does not fit inline")
         return FrozenContent(attached)
     try:

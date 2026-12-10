@@ -2940,6 +2940,41 @@ async def test_notice_thread_journal_failure_is_retryable(notice_world: _NoticeW
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("encrypted", [False, True], ids=["plaintext", "encrypted"])
+async def test_notice_inline_size_uses_room_encryption(notice_world: _NoticeWorld, *, encrypted: bool) -> None:
+    """A 50 kB body fits in plaintext, but Megolm's base64 envelope pushes it past the event limit."""
+    _, emitter = notice_world.service()
+    client = notice_world.poster.client
+    client.rooms[_PRIVATE_ROOM].encrypted = encrypted
+    text = "x" * 50_000
+
+    if encrypted:
+        with pytest.raises(EventSourceNoticeError) as error:
+            await emitter.deliver_notice(**_NOTICE_SCOPE, text=text)
+        assert (error.value.reason, error.value.retry) == ("payload_too_large", False)
+        client.room_send.assert_not_awaited()
+    else:
+        assert await emitter.deliver_notice(**_NOTICE_SCOPE, text=text)
+        (content,) = notice_world.accepted.values()
+        assert content["body"] == text
+
+
+@pytest.mark.asyncio
+async def test_notice_homeserver_payload_too_large_is_not_retryable(notice_world: _NoticeWorld) -> None:
+    """A server size rejection is permanent even when the payload passes local sizing."""
+    _, emitter = notice_world.service()
+    client = notice_world.poster.client
+    with (
+        patch.object(client, "room_send", return_value=nio.RoomSendError("Event too large", "M_TOO_LARGE")) as send,
+        pytest.raises(EventSourceNoticeError) as error,
+    ):
+        await emitter.deliver_notice(**_NOTICE_SCOPE, text="Notice")
+    assert (error.value.reason, error.value.retry) == ("payload_too_large", False)
+    send.assert_awaited_once()
+    assert (await emitter.notice_receipt(**_NOTICE_SCOPE)).state == "pending"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("oversize", ["text", "metadata"])
 async def test_notice_rejects_oversized_content_without_upload_or_reservation(
     notice_world: _NoticeWorld,
@@ -2950,13 +2985,14 @@ async def test_notice_rejects_oversized_content_without_upload_or_reservation(
     oversized = "x" * 70_000
     with (
         patch("mindroom.matrix.large_messages.upload_json_sidecar", return_value=(None, None)) as upload,
-        pytest.raises(ValueError, match="must fit in a single Matrix event"),
+        pytest.raises(EventSourceNoticeError) as error,
     ):
         await emitter.deliver_notice(
             **_NOTICE_SCOPE,
             text=oversized if oversize == "text" else "Notice",
             content={"com.acme.card": oversized} if oversize == "metadata" else None,
         )
+    assert (error.value.reason, error.value.retry) == ("payload_too_large", False)
     upload.assert_not_awaited()
     notice_world.poster.client.room_send.assert_not_awaited()
     assert (await emitter.notice_receipt(**_NOTICE_SCOPE)).state == "unknown"

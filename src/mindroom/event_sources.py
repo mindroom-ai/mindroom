@@ -70,6 +70,7 @@ EventSourceNoticeErrorReason = Literal[
     "owner_not_human",
     "owner_not_joined",
     "payload_conflict",
+    "payload_too_large",
     "poster_unavailable",
     "pinned_sender_unavailable",
     "room_state_unreadable",

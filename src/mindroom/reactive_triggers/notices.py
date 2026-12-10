@@ -163,7 +163,6 @@ class EventSourceNotices:
                     return row["matrix_event_id"]
                 async with self._admitted_poster(emitter, owner, room, config, row) as (poster, client, sender):
                     if row is None:
-                        frozen = await _freeze_notice(emitter, poster, client, room, text, thread_id, extra)
                         encrypted = await resolve_room_encryption_outcome(
                             client,
                             room,
@@ -173,6 +172,16 @@ class EventSourceNotices:
                         emitter._require_active()
                         if isinstance(encrypted, MatrixDeliveryFailure):
                             raise EventSourceNoticeError("send_failed", retry=True)
+                        frozen = await _freeze_notice(
+                            emitter,
+                            poster,
+                            client,
+                            room,
+                            text,
+                            thread_id,
+                            extra,
+                            room_encrypted=encrypted,
+                        )
                         # Some homeservers key room-send transactions by the actual (possibly encrypted) event type.
                         wire_event_type = "m.room.encrypted" if encrypted else "m.room.message"
                         row, reserved = await run_blocking_until_complete(
@@ -307,6 +316,8 @@ async def _freeze_notice(
     text: str,
     thread_id: str | None,
     extra: dict[str, object],
+    *,
+    room_encrypted: bool,
 ) -> FrozenContent:
     latest = None
     if thread_id is not None:
@@ -336,12 +347,18 @@ async def _freeze_notice(
     provenance = TurnOutput(
         TurnRestrictions(denied=frozenset({AUTOMATION_WRITE_CAPABILITY, *source.denied_capabilities})),
     )
-    frozen = await prepare_message_content(client, room, content, provenance=provenance, inline_only=True)
+    frozen = await prepare_message_content(
+        client,
+        room,
+        content,
+        provenance=provenance,
+        inline_only=True,
+        room_encrypted=room_encrypted,
+    )
     emitter._require_active()
     if isinstance(frozen, MatrixDeliveryFailure):
         if frozen.kind is MatrixDeliveryFailureKind.PAYLOAD_TOO_LARGE:
-            msg = "Notice text and content must fit in a single Matrix event"
-            raise ValueError(msg)
+            raise EventSourceNoticeError("payload_too_large", retry=False)
         raise EventSourceNoticeError("send_failed", retry=True)
     return frozen
 
@@ -368,6 +385,8 @@ async def _send_notice(
     if isinstance(outcome, DeliveredMatrixEvent) and outcome.event_id:
         return outcome.event_id
     emitter._require_active()
+    if isinstance(outcome, MatrixDeliveryFailure) and outcome.kind is MatrixDeliveryFailureKind.PAYLOAD_TOO_LARGE:
+        raise EventSourceNoticeError("payload_too_large", retry=False)
     raise EventSourceNoticeError("send_failed", retry=True)
 
 

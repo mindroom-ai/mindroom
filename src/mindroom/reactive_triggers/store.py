@@ -224,7 +224,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         owner_user_id TEXT NOT NULL,
         room_id TEXT NOT NULL,
         event_id TEXT NOT NULL,
-        owner_plugin TEXT,
+        owner_plugin TEXT NOT NULL DEFAULT '',
         status TEXT NOT NULL,
         payload_digest TEXT NOT NULL,
         sender_user_id TEXT NOT NULL,
@@ -234,7 +234,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         matrix_event_id TEXT,
         created_at REAL NOT NULL,
         updated_at REAL NOT NULL,
-        PRIMARY KEY (source_id, owner_user_id, room_id, event_id),
+        PRIMARY KEY (source_id, owner_plugin, owner_user_id, room_id, event_id),
         CHECK (
             (status = 'pending' AND frozen_content_json IS NOT NULL AND matrix_event_id IS NULL)
             OR (status = 'delivered' AND frozen_content_json IS NULL AND matrix_event_id IS NOT NULL)
@@ -1347,7 +1347,7 @@ class ReactiveTriggerStore:
                 """,
                 (
                     *key,
-                    owner_plugin,
+                    _owner_plugin_scope(owner_plugin),
                     payload_digest,
                     sender_user_id,
                     device_id,
@@ -1374,9 +1374,16 @@ class ReactiveTriggerStore:
                 UPDATE event_source_notices SET status = 'delivered', matrix_event_id = ?, frozen_content_json = NULL,
                     updated_at = CASE WHEN status = 'pending' THEN ? ELSE updated_at END
                 WHERE source_id = ? AND owner_user_id = ? AND room_id = ? AND event_id = ?
-                    AND owner_plugin IS ? AND transaction_id = ? AND (status = 'pending' OR matrix_event_id = ?)
+                    AND owner_plugin = ? AND transaction_id = ? AND (status = 'pending' OR matrix_event_id = ?)
                 """,
-                (matrix_event_id, time.time(), *key, owner_plugin, transaction_id, matrix_event_id),
+                (
+                    matrix_event_id,
+                    time.time(),
+                    *key,
+                    _owner_plugin_scope(owner_plugin),
+                    transaction_id,
+                    matrix_event_id,
+                ),
             )
             if cursor.rowcount != 1:
                 msg = "Event source notice no longer matches its reserved delivery"
@@ -1981,6 +1988,11 @@ def _connect(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
+def _owner_plugin_scope(owner_plugin: str | None) -> str:
+    """Use the empty string, which the registry disallows for plugins, for built-in sources."""
+    return "" if owner_plugin is None else owner_plugin
+
+
 def _find_event_source_notice(
     conn: sqlite3.Connection,
     key: EventSourceNoticeKey,
@@ -1995,8 +2007,8 @@ def _find_event_source_notice(
     columns = "status, matrix_event_id, created_at, updated_at" if receipt_only else "*"
     rows = conn.execute(
         f"SELECT {columns} FROM event_source_notices WHERE source_id = ? AND room_id = ? AND event_id = ? "  # noqa: S608
-        f"AND owner_plugin IS ? AND owner_user_id IN ({placeholders}) LIMIT 2",
-        (source_id, room_id, event_id, owner_plugin, *owners),
+        f"AND owner_plugin = ? AND owner_user_id IN ({placeholders}) LIMIT 2",
+        (source_id, room_id, event_id, _owner_plugin_scope(owner_plugin), *owners),
     ).fetchall()
     if len(rows) > 1:
         msg = "Ambiguous event source notice across equivalent owner IDs"

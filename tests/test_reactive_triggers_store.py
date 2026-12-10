@@ -1767,6 +1767,37 @@ def test_pr_closed_and_expired_watches_do_not_consume_owner_quotas(tmp_path: Pat
     store.create_trigger(fresh_pr, max_github_pr_per_owner=1)
 
 
+def test_event_source_notices_are_isolated_by_plugin_owner(tmp_path: Path) -> None:
+    """A reused source ID does not share reservations or receipts with its previous owner."""
+    store = ReactiveTriggerStore(_runtime_paths(tmp_path))
+    key = ("foo_bar", _OWNER, _ROOM_A, "enrolled")
+    owners = (_OWNER,)
+    scopes = (("foo", "foo"), ("foo_bar", "foo_bar"), (None, "builtin"))
+    for plugin, label in scopes:
+        _, reserved = store.reserve_event_source_notice(
+            key,
+            owners,
+            plugin,
+            payload_digest=label,
+            sender_user_id="@poster:example.org",
+            device_id="device",
+            transaction_id="same-transaction",
+            frozen_content_json="{}",
+        )
+        assert reserved
+
+    for plugin, label in scopes:
+        row = store.get_event_source_notice(key, owners, plugin)
+        assert row is not None
+        assert (row["status"], row["payload_digest"]) == ("pending", label)
+        store.mark_event_source_notice_delivered(key, plugin, "same-transaction", f"${label}")
+
+    for plugin, label in scopes:
+        receipt = store.get_event_source_notice(key, owners, plugin, receipt_only=True)
+        assert receipt is not None
+        assert (receipt["status"], receipt["matrix_event_id"]) == ("delivered", f"${label}")
+
+
 def test_event_source_notice_alias_reservation_and_pruning(tmp_path: Path) -> None:
     """The winning intent is immutable and pending rows outlive delivered receipts."""
     store = ReactiveTriggerStore(_runtime_paths(tmp_path))
