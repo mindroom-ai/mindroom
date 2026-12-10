@@ -785,7 +785,7 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
             else:
                 output = None
                 if turn is not None and (policy := function.output_file_policy) is not None:
-                    output = ToolOutputFileRequest(policy, function.name, path=None, report_auto_save_failure=True)
+                    output = ToolOutputFileRequest(policy, function.name, path=None)
                 result, retained = await _deliver_inline_outcome(runtime, waited.job, waited.claim, job_call, output)
         # A released wait's call returned its job handle, which names the job a restart's account points to. A
         # failed call is recorded as failed, with the text the model reads.

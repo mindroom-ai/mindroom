@@ -943,13 +943,20 @@ async def test_workflow_report_is_masked_and_transformed_before_publication(
 
 
 async def test_immediate_workflow_handles_wait_for_binding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The default and explicit zero both return the bound run, not a provisional handle."""
+    """Omitted, explicit null, and zero all return bound runs, not provisional handles."""
     source = "def main(args): return 42"
-    lead = _Lead(calls(_start("default", source), _start("zero", source, background_after=0)), answer("Done"))
+    lead = _Lead(
+        calls(
+            _start("default", source),
+            _start("null", source, background_after=None),
+            _start("zero", source, background_after=0),
+        ),
+        answer("Done"),
+    )
     install_model_providers(monkeypatch, {"default": lead})
     async with HeadlessSession(_config("workflow"), agent="coder", storage=tmp_path) as session:
-        assert (await session.send("Start two workflows")).text == "Done"
-    for call_id in ("default", "zero"):
+        assert (await session.send("Start three workflows")).text == "Done"
+    for call_id in ("default", "null", "zero"):
         handle = json.loads(_result(lead.requests[-1], call_id))
         assert {"job_id", "run_id", "status", "progress_revision"} <= handle.keys()
         assert handle["job_id"]
@@ -1304,33 +1311,68 @@ async def test_detached_inline_autosave_preserves_the_retained_report(
         assert json.loads((await read_result_payload(runtime, job)).value)["report"] == report
 
 
-async def test_failed_detached_inline_autosave_leaves_report_collectible(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """When the initiating call only delivers a save error, the full report still belongs to the job."""
-    config = _config("workflow")
-    config["defaults"]["tool_output_auto_save_threshold_bytes"] = 1024
-    report = "Report: " + "x" * 1030
+def _fail_output_writes(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
+    """Fail underneath the publisher so its real error-receipt path runs."""
+    attempts: list[bool] = []
 
-    def reject_write(*_args: object, **_kwargs: object) -> None:
+    def reject_write(*_args: object, auto_save: bool = False, **_kwargs: object) -> None:
+        attempts.append(auto_save)
         msg = "Output directory is not writable"
         raise PermissionError(msg)
 
-    monkeypatch.setattr(output_files, "publish_output_stream", reject_write)
+    monkeypatch.setattr(output_files, "_write_atomic", reject_write)
+    return attempts
+
+
+async def test_failed_detached_inline_autosave_delivers_the_full_report(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The fast path still delivers and consumes the report if implicit publication fails."""
+    config = _config("workflow")
+    config["defaults"]["tool_output_auto_save_threshold_bytes"] = 1024
+    report = "Report: " + "x" * 1030
+    writes = _fail_output_writes(monkeypatch)
+    lead = _Lead(calls(_start("start", f"def main(args): return {report!r}", background_after=30)), answer("Done"))
+    install_model_providers(monkeypatch, {"default": lead})
+    async with HeadlessSession(config, agent="coder", storage=tmp_path, workdir=tmp_path) as session:
+        assert (await session.send("Generate the report")).text == "Done"
+        [job] = _job_runtime(session).retained_jobs()
+        assert job.consumed
+        assert job.returned_inline
+    assert writes == [True]
+    assert json.loads(_result(lead.requests[-1], "start"))["report"] == report
+
+
+async def test_failed_detached_collect_redirect_leaves_report_collectible_inline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An explicit error releases the claim; a retry delivers even if implicit publication also fails."""
+    config = _config("workflow")
+    config["defaults"]["tool_output_auto_save_threshold_bytes"] = 1024
+    report = "Report: " + "x" * 1030
+    ended = asyncio.Event()
+    _watch_endings(monkeypatch, {"report": ended})
+    writes = _fail_output_writes(monkeypatch)
+
+    async def redirect(_request: ModelRequest) -> Sequence[ScriptStep]:
+        await ended.wait()
+        return calls(_job("redirect", "collect", mindroom_output_path="report.txt"))
+
     lead = _Lead(
-        calls(_start("start", f"def main(args): return {report!r}", background_after=30)),
-        calls(_job("list", "list")),
+        calls(_start("start", f"def main(args): return {report!r}", title="report")),
+        redirect,
         calls(_job("collect", "collect")),
+        calls(_job("again", "collect")),
         answer("Done"),
     )
     install_model_providers(monkeypatch, {"default": lead})
     async with HeadlessSession(config, agent="coder", storage=tmp_path, workdir=tmp_path) as session:
-        assert (await session.send("Generate and recover the report")).text == "Done"
-        [job] = _job_runtime(session).retained_jobs()
+        assert (await session.send("Generate and collect the report")).text == "Done"
     request = lead.requests[-1]
-    receipt = literal_eval(_result(request, "start")).get("mindroom_tool_output", {})
-    assert receipt.get("status") == "error"
-    [listed] = json.loads(_result(request, "list"))
-    assert (listed["job_id"], listed["status"]) == (job.job_id, "completed")
+    assert writes == [False, True]
+    receipt = literal_eval(_result(request, "redirect"))["mindroom_tool_output"]
+    assert receipt["status"] == "error"
     assert report in _result(request, "collect")
+    assert _result(request, "again") == "No ended background jobs."

@@ -478,10 +478,10 @@ async def test_wait_media_redirect_error_keeps_claim_and_state_for_same_turn_ret
     assert (await lookup(case.runtime, conflict_id, owner=case.owner, depth=0)).consumed
 
 
-async def test_collect_auto_save_error_releases_claims_immediately_and_keeps_jobs_unconsumed(
+async def test_collect_auto_save_write_failure_delivers_inline_and_consumes_jobs(
     output_agent: _OutputAgent,
 ) -> None:
-    """An auto-save output error without mindroom_output_path releases claims immediately and leaves jobs unconsumed."""
+    """A blocked auto-save directory does not prevent delivery or committing job state."""
     case = output_agent
     large_id = await case.save_payload_job(
         "f" * 64,
@@ -501,22 +501,18 @@ async def test_collect_auto_save_error_releases_claims_immediately_and_keeps_job
 
     turn, state_after, _ = await case.owned_turn(
         calls(tool_call("job", "collect-auto-err", action="collect")),
-        calls(tool_call("job", "wait-small", action="wait", job_id=small_id)),
+        calls(tool_call("job", "collect-again", action="collect")),
         answer("recovered"),
         session_state={"k": "before"},
-        run_id="collect-auto-err-run",
+        run_id="collect-auto-fallback-run",
     )
     assert len(turn.tools or ()) == 2
-    receipt = literal_eval(str(turn.tools[0].result))["mindroom_tool_output"]
-    assert receipt["status"] == "error"
-    # Immediate release let the same-turn wait claim and consume the small job while large_id stays unconsumed.
-    assert str(turn.tools[1].result) == "small-ok"
-    assert state_after == {"k": "before"}
+    assert _LARGE_RESULT in str(turn.tools[0].result)
+    assert "small-ok" in str(turn.tools[0].result)
+    assert str(turn.tools[1].result) == "No ended background jobs."
+    assert state_after == {"k": "after"}
     assert (await lookup(case.runtime, small_id, owner=case.owner, depth=0)).consumed
-    assert not (await lookup(case.runtime, large_id, owner=case.owner, depth=0)).consumed
-    reclaimed = await case.runtime.wait(large_id, owner=case.owner, depth=0, timeout=0)
-    assert reclaimed.claim is not None
-    await case.runtime.release_wait(large_id, reclaimed.claim)
+    assert (await lookup(case.runtime, large_id, owner=case.owner, depth=0)).consumed
 
 
 @pytest.mark.parametrize("has_delta", [False, True])

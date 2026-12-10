@@ -171,7 +171,6 @@ class ToolOutputFileRequest:
     policy: ToolOutputFilePolicy
     tool_name: str
     path: _ValidatedOutputPath | None
-    report_auto_save_failure: bool = False
 
 
 @dataclass(frozen=True)
@@ -613,8 +612,11 @@ def _publish_serialized(
     *,
     tail_preview: str | None = None,
 ) -> object:
+    # Enforce the size limit before attempting a write: a policy refusal is not a publication failure.
+    if request.path is None and (size := len(serialized.payload)) > request.policy.max_bytes:
+        return output_error_receipt(_output_size_error(size, request.policy.max_bytes, auto_save=True))
     try:
-        return publish_output_stream(
+        published = publish_output_stream(
             request.policy,
             request.tool_name,
             serialized.payload,
@@ -627,9 +629,11 @@ def _publish_serialized(
         if request.path is not None:
             raise
         logger.warning("tool_output_auto_save_write_failed", error_type=type(exc).__name__)
-        if request.report_auto_save_failure:
-            return output_error_receipt("Could not auto-save the tool output.")
-        return original
+    else:
+        if request.path is not None or saved_output_envelope(published) is not None:
+            return published
+        logger.warning("tool_output_auto_save_write_failed", error_type="ErrorReceipt")
+    return original
 
 
 def prepare_tool_output_file(
