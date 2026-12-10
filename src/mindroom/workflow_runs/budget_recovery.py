@@ -27,7 +27,7 @@ from mindroom.delegation.lifecycle import (
     running_child_id,
     saved_child_budget_limit,
 )
-from mindroom.workflow_runs.limits import budget_exceeded, run_usage
+from mindroom.workflow_runs.limits import budget_exceeded
 from mindroom.workflow_runs.models import LIVE_NODE_STATES, TERMINAL_RUN_STATES, nested_owner_parent
 from mindroom.workflow_runs.replay import RUN_ENDED
 from mindroom.workflow_runs.store import WorkflowRunNotFoundError
@@ -39,7 +39,7 @@ if TYPE_CHECKING:
     from mindroom.workflow_runs.agent_nodes import _BudgetCheckpoint
     from mindroom.workflow_runs.engine import WorkflowEngine
     from mindroom.workflow_runs.models import WorkflowNode, WorkflowRun
-    from mindroom.workflow_runs.store import BudgetCallers, BudgetCharge, UsageTotals, WorkflowRunStore
+    from mindroom.workflow_runs.store import BudgetCallers, BudgetCharge, UsageSummary, UsageTotals, WorkflowRunStore
 
 __all__ = ["BudgetRecovery"]
 
@@ -124,7 +124,7 @@ class BudgetRecovery:
             self.bindings[run.run_id] = token
             return None  # An epoch move is not a new binding to roll back.
         if outer is None:
-            parent = scope_parent = running_child_id() if budget is not None else None
+            parent = scope_parent = (caller[1] if caller is not None else running_child_id()) if budget else None
             has_outer_cap = budget is not None
         else:
             budget, has_outer_cap = outer.budget, outer.has_outer_cap
@@ -186,11 +186,19 @@ class BudgetRecovery:
                 if existing is not None and (outer is None or existing.budget is outer.budget):
                     self._bind(target, inherited, edge, 0)
                     outer = lookup_workflow_budget_binding(target.run_id)
-                elif outer is not None or inherited is not None or target.max_cost_usd is not None:
+                elif outer is not None or inherited is not None:
                     tree = await asyncio.to_thread(_live_tree, self.store, target)
-                    if outer is None and inherited is None:
-                        return await self._rebuild_standalone(tree)
                     return await self._attach_live(tree, inherited, edge, standalone=standalone and target == current)
+                else:
+                    if (
+                        edge is not None
+                        and (delegate := edge[1]) is not None
+                        and (bound := await self._rebuild_private(target, edge[0], delegate))
+                    ):
+                        return bound
+                    if target.max_cost_usd is not None:
+                        tree = await asyncio.to_thread(_live_tree, self.store, target)
+                        return await self._rebuild_standalone(tree)
             return {}
 
     async def _attach_live(
@@ -201,53 +209,109 @@ class BudgetRecovery:
         *,
         standalone: bool,
     ) -> dict[str, object]:
-        # Earlier spend shrinks the workflow's remaining cap. Neither settled spend nor checkpoint
-        # spend from before the attachment is a new charge on an already live caller ledger.
-        prior = {
-            run_id: (await asyncio.to_thread(run_usage, self.store, run_id))["cost_usd"]
-            for run_id, (run, _) in tree.items()
-            if run.max_cost_usd is not None
-        }
-        return self._bind_tree(tree, prior, caller, edge, standalone=standalone)
+        root_id = next(iter(tree))
+        checkpoints = await self._checkpoints(tree)
+        history = await asyncio.to_thread(self.store.budget_history, root_id)
+        prior: defaultdict[str, list[float]] = defaultdict(list)
+        for charge in await asyncio.to_thread(lambda: list(self.store.budget_charges(history))):
+            for run_id in (charge.run_id, *(parent for parent, _ in charge.callers)):
+                if run_id in tree:
+                    prior[run_id].append(float(charge.totals["cost_usd"]))
+        bound = self._bind_tree(
+            tree,
+            {run_id: math.fsum(costs) for run_id, costs in prior.items()},
+            caller,
+            edge,
+            standalone=standalone,
+        )
+        if root_id in bound and (root := lookup_workflow_budget_binding(root_id)) is not None:
+            # Pre-attachment checkpoints count at their original scopes. Only new spend hits the live caller.
+            self._restore_checkpoints(checkpoints, history, bound, recovered_under=root.scope_key)
+        return bound
 
-    async def _rebuild_standalone(self, tree: _LiveTree) -> dict[str, object]:
-        """Seed a fresh ledger from settled usage and unsettled retained agent turns, once."""
+    async def _rebuild_private(self, target: WorkflowRun, run_id: str, delegate: str) -> dict[str, object]:
+        """An uncapped workflow can own a nested tree under one capped agent turn, but not share that turn's ledger."""
+        parent = await asyncio.to_thread(self.store.get_run, run_id)
+        checkpoints = await self._checkpoints({run_id: (parent, ())})
+        invoker = next((turn for _, turn in checkpoints if turn.key == delegate and turn.cap is not None), None)
+        if invoker is None:
+            return {}
+        owned = await asyncio.to_thread(_live_tree, self.store, parent)
+        tree = {run_id: entry for run_id, entry in owned.items() if entry[1][-1:] == ((parent.run_id, delegate),)}
+        if target.run_id not in tree:
+            return {}
+        return await self._rebuild_standalone(tree, root_id=parent.run_id, invoker=invoker)
+
+    async def _rebuild_standalone(
+        self,
+        tree: _LiveTree,
+        *,
+        root_id: str | None = None,
+        invoker: _BudgetCheckpoint | None = None,
+    ) -> dict[str, object]:
+        """Seed a fresh workflow or private invoker ledger from settled and unsettled spend, once."""
         checkpoints = await self._checkpoints(tree)
         # Direct totals and posting keys must come from the same read, even if a job just settled.
-        root_id = next(iter(tree))
+        root_id = root_id or next(iter(tree))
         history = await asyncio.to_thread(self.store.budget_history, root_id)
         charges = await asyncio.to_thread(lambda: list(self.store.budget_charges(history)))
         postings = []
         prior: defaultdict[str, list[float]] = defaultdict(list)
         for charge in charges:
             charged = set()
-            if (path := charge.within(root_id)) is not None:
+            path = charge.within(root_id)
+            if path is not None and (invoker is None or path[-1:] == ((root_id, invoker.key),)):
                 scope, delegate = _charge_scope(charge, path, tree)
                 postings.append((scope, delegate, charge))
-                charged = {scope, *(parent for parent, _ in tree[scope][1])}
+                if scope in tree:
+                    charged = {scope, *(parent for parent, _ in tree[scope][1])}
             # Spend under an earlier invocation consumes a nested workflow's durable cap, without
             # debiting its live caller. Count only usage not already posted beneath that scope.
             for owner in (charge.run_id, *(parent for parent, _ in charge.callers)):
                 if owner in tree and owner not in charged:
                     prior[owner].append(float(charge.totals["cost_usd"]))
         # Publish and seed without yielding. No admission can observe half a rebuild.
-        bound = self._bind_tree(tree, {run_id: math.fsum(costs) for run_id, costs in prior.items()})
-        invokers = set()
-        for node, checkpoint in checkpoints:
-            if (binding := lookup_workflow_budget_binding(node.run_id)) is not None:
-                posted = history[node.run_id][1].turn_keys.get((node.key, node.generation), set())
-                checkpoint.restore(binding.budget, binding.parent_child_id, binding.scope_key, posted)
-                invokers.add((node.run_id, checkpoint.key))
+        private = None
+        if invoker is not None and invoker.cap is not None:
+            private = RunCostBudget(invoker.cap, child_budget_fraction=1)
+            invoker.restore(private, None, None, set())
+        bound = self._bind_tree(tree, {run_id: math.fsum(costs) for run_id, costs in prior.items()}, private)
+        invokers = self._restore_checkpoints(checkpoints, history, bound)
         for index, (scope, delegate, charge) in enumerate(postings):
-            if (binding := lookup_workflow_budget_binding(scope)) is not None:
-                binding.budget.record_spend(
+            binding = lookup_workflow_budget_binding(scope)
+            budget = binding.budget if binding is not None else private
+            if budget is not None:
+                parent = delegate if binding is None or (scope, delegate) in invokers else binding.scope_key
+                budget.record_spend(
                     f"settled:{charge.run_id}:{index}",
                     charge.totals["cost_usd"],
                     is_child=True,
                     unknown=bool(charge.totals["cost_unknown"]),
-                    parent=delegate if (scope, delegate) in invokers else binding.scope_key,
+                    parent=parent,
                 )
         return bound
+
+    def _restore_checkpoints(
+        self,
+        checkpoints: list[tuple[WorkflowNode, _BudgetCheckpoint]],
+        history: dict[str, tuple[WorkflowRun, UsageSummary]],
+        bound: dict[str, object],
+        *,
+        recovered_under: str | None = None,
+    ) -> set[tuple[str, str]]:
+        invokers = set()
+        for node, checkpoint in checkpoints:
+            if node.run_id in bound and (binding := lookup_workflow_budget_binding(node.run_id)) is not None:
+                posted = history[node.run_id][1].turn_keys.get((node.key, node.generation), set())
+                checkpoint.restore(
+                    binding.budget,
+                    binding.parent_child_id,
+                    binding.scope_key,
+                    posted,
+                    recovered_under=recovered_under,
+                )
+                invokers.add((node.run_id, checkpoint.key))
+        return invokers
 
     async def _checkpoints(self, tree: _LiveTree) -> list[tuple[WorkflowNode, _BudgetCheckpoint]]:
         checkpoints = []
@@ -277,7 +341,7 @@ class BudgetRecovery:
         for run_id, (run, path) in tree.items():
             token = self._bind(
                 run,
-                None if path else caller,
+                caller if not path or path[0][0] not in tree else None,
                 path[0] if path else edge,
                 prior.get(run_id, 0),
                 standalone=standalone and not path,

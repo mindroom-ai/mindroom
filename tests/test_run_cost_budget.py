@@ -372,6 +372,28 @@ def test_explicit_cap_stops_even_when_outer_run_has_headroom(spend: float, expec
     assert send.child_limit_decision("child", request_index=1)[0] == expected
 
 
+def test_attached_checkpoint_charges_only_new_spend_to_the_caller() -> None:
+    """Cumulative node spend and receipts already consumed local headroom when the live caller attached."""
+    budget = RunCostBudget(4, child_budget_fraction=1)
+    budget.register_child("caller", None, 2.0)
+    budget.register_workflow_scope("scope", parent="caller", explicit_cap_usd=1.0)
+    budget.register_child("node", "caller", 0.8, cap_parent="scope")
+    budget.record_spend("node", 0.3, is_child=True, recovered_under="scope")
+    budget.restore_child_receipts("node", {"delegate": 0.2}, unknown=False, recovered_under="scope")
+    budget.move_workflow_scope("scope", "next")
+
+    assert budget.total_spend_usd == 0
+    assert budget.remaining_for_child("caller") == 2.0
+    assert budget.remaining_for_child("next") == pytest.approx(0.5)
+    assert budget.remaining_for_child("node") == pytest.approx(0.3)
+    budget.record_spend("node", 0.4, is_child=True)
+    budget.restore_child_receipts("node", {"delegate": 0.2}, unknown=False)
+    assert budget.total_spend_usd == pytest.approx(0.1)
+    assert budget.remaining_for_child("caller") == pytest.approx(1.9)
+    assert budget.remaining_for_child("next") == pytest.approx(0.4)
+    assert budget.remaining_for_child("node") == pytest.approx(0.2)
+
+
 def test_explicit_wrap_reports_the_cap_that_triggered_it() -> None:
     """The soft stop is not caused by a smaller cap with less headroom but no spend yet."""
     session = RunCostBudget(1)

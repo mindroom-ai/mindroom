@@ -40,7 +40,7 @@ from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs.agent_nodes import _never_started, settle_agent
-from mindroom.workflow_runs.limits import run_usage
+from mindroom.workflow_runs.limits import node_generation_spend_usd, run_usage
 from mindroom.workflow_runs.models import WorkflowNode, WorkflowNodeState, WorkflowRunState
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
 from tests.tool_job_helpers import (
@@ -560,6 +560,7 @@ async def test_restarted_approval_charges_only_the_nested_resume_to_its_invoking
     assert node is not None
     await settle_agent(gated.engine, run, node, run.epoch, block=False)
     assert run_usage(gated.store, parent.run_id)["cost_usd"] == pytest.approx(1.38)
+    assert node_generation_spend_usd(gated.store, node) == pytest.approx(1.05)
 
 
 @pytest.mark.asyncio
@@ -568,7 +569,7 @@ async def test_restarted_approval_does_not_bill_another_resume_to_the_original_a
     gated: WorkflowStack,
     independent: bool,
 ) -> None:
-    """Neither a script nor an independent resume should charge the original paused agent."""
+    """Neither kind of resume charges the original agent, including when it needs a schema correction."""
     parent = gated.store.get_run(gated.run_id)
     gated.store.update_run(parent.run_id, parent.epoch, max_cost_usd=2.0)
     cards: _Cards = gated.cards  # type: ignore[attr-defined]
@@ -578,7 +579,7 @@ async def test_restarted_approval_does_not_bill_another_resume_to_the_original_a
         answer("original nested turn", usage(350_000, 0)),
         calls(tool_call("append", "held", line="approved"), metrics=usage(450_000, 0)),
     )
-    args = _PROMPT | {"max_cost_usd": 1.0}
+    args = _PROMPT | {"max_cost_usd": 1.0, "schema": {"type": "object"}}
     await gated.submit("@0", "agent", args)
     await gated.until(lambda: any(r.state is WorkflowRunState.RUNNING for r in gated.store.child_runs(parent.run_id)))
     [child] = gated.store.child_runs(parent.run_id)
@@ -615,9 +616,9 @@ async def test_restarted_approval_does_not_bill_another_resume_to_the_original_a
     assert rebuilt.budget.total_spend_usd == pytest.approx(expected)
     assert rebuilt.budget.remaining_for_child(delegate) == pytest.approx(0.15)
     assert await gated.recover() == [parent.run_id]
-    gated.child_script(answer("sent", usage(50_000, 0)))
+    gated.child_script(answer("not JSON", usage(20_000, 0)), answer('{"sent": true}', usage(30_000, 0)))
     await cards.decide("held")
-    assert await gated.result("@0", "agent", args) == "sent"
+    assert await gated.result("@0", "agent", args) == {"sent": True}
     assert gated.counting_tool.lines == ["approved"]
     assert run_usage(gated.store, parent.run_id)["cost_usd"] == pytest.approx(expected + 0.05)
 

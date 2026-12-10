@@ -43,6 +43,7 @@ from mindroom.delegation.state import (
     CONTINUE_SUBAGENT,
     RUN_SUBAGENT,
     SPENT_RUNS_KEY,
+    SPENT_WORKFLOW_TURNS_KEY,
     DelegationChild,
     DelegationState,
     SubagentPersona,
@@ -67,7 +68,7 @@ from mindroom.tool_system.runtime_context import DetachedToolRuntime, ToolRuntim
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT
 from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload
 from mindroom.workflow_runs.graph import redacted_title
-from mindroom.workflow_runs.limits import run_usage
+from mindroom.workflow_runs.limits import node_generation_spend_usd
 from mindroom.workflow_runs.models import (
     LIVE_NODE_STATES,
     RECHECK_SECONDS,
@@ -219,6 +220,8 @@ class _BudgetCheckpoint:
         parent: str | None,
         scope_key: str | None,
         posted: set[str],
+        *,
+        recovered_under: str | None = None,
     ) -> None:
         # Nested workflows can still need this turn's ancestry even if both postings already settled.
         budget.register_child(
@@ -229,9 +232,20 @@ class _BudgetCheckpoint:
             cap_parent=scope_key,
         )
         if self.own_key not in posted:
-            budget.record_spend(self.key, self.cost, is_child=True, unknown=self.unknown)
+            budget.record_spend(
+                self.key,
+                self.cost,
+                is_child=True,
+                unknown=self.unknown,
+                recovered_under=recovered_under,
+            )
         if self.receipt_key not in posted:
-            budget.restore_child_receipts(self.key, self.receipts.receipts, unknown=self.receipts.unknown)
+            budget.restore_child_receipts(
+                self.key,
+                self.receipts.receipts,
+                unknown=self.receipts.unknown,
+                recovered_under=recovered_under,
+            )
         # Checkpoints belong to stopped attempts, not the live fair-share cohort.
         budget.unregister_child(self.key)
 
@@ -273,7 +287,7 @@ class AgentRuntime:
             own, sub = _usage_turn_keys(node, turn, final=final)
             _, cost, unknown = child_own_usage(record, self.config)
             receipts = SubagentCost.from_metadata(record.metadata)
-            key = turn.delegation_id if final else f"run:{turn.run_id}"
+            key = turn.delegation_id
             if LEGACY_COST_ID in receipts.receipts:
                 receipts.receipts[f"{key}:{LEGACY_COST_ID}"] = receipts.receipts.pop(LEGACY_COST_ID)
             checkpoints.append(
@@ -283,7 +297,7 @@ class AgentRuntime:
                     cost,
                     unknown,
                     receipts,
-                    turn.max_cost_usd if final else None,
+                    turn.max_cost_usd,
                     str(own),
                     sub,
                 ),
@@ -867,7 +881,13 @@ async def write_turn_usage(store: WorkflowRunStore, node: WorkflowNode, epoch: i
 
 def _job_turns(job: BackgroundJob) -> list[DelegationChild]:
     child = delegation_child(job)
-    return [*(replace(child, run_id=run_id) for run_id in job.adapter.get(SPENT_RUNS_KEY, ())), child]
+    spent = job.adapter.get(SPENT_WORKFLOW_TURNS_KEY, {})
+    turns = []
+    for run_id in job.adapter.get(SPENT_RUNS_KEY, ()):
+        # Older adapters knew the run ID, but not its delegation or cap.
+        delegate, cap = spent.get(run_id, (f"run:{run_id}", None))
+        turns.append(replace(child, run_id=run_id, delegation_id=delegate, max_cost_usd=cap))
+    return [*turns, child]
 
 
 def _usage_turn_keys(node: WorkflowNode, turn: DelegationChild, *, final: bool) -> tuple[int | str, str]:
@@ -950,7 +970,13 @@ async def _job_outcome(
                 # Only the final run is the one the retained child snapshot actually describes.
                 cost = child.cost_usd if is_final else None
                 mutation = {} if is_final else {"mutation_unknown": True}
-                usage.append((key, attempt, {"cost_usd": cost, "cost_unknown": True, **mutation}))
+                usage.append(
+                    (
+                        key,
+                        attempt,
+                        {"cost_usd": cost, "cost_unknown": True, "delegation_id": turn.delegation_id, **mutation},
+                    ),
+                )
             continue
         prior = prior_usage_by_run(rec.metadata)
         used = turn_usage(tuple(prior.values()), rec.metrics)
@@ -971,11 +997,11 @@ async def _job_outcome(
                 entry["steps"] = rec.model_calls
             if (peak := reported_context_peak(rec)) is not None:
                 entry["ctx_peak_tokens"] = peak
-            usage.append((key, attempt, entry))
+            usage.append((key, attempt, entry | {"delegation_id": turn.delegation_id}))
         theirs = child.subagents_cost_usd if is_final else SubagentCost(stored_receipts(rec.metadata)).usd
         if theirs is not None:
             # An entry of its own: a turn without a price keeps what its subagents are known to have cost.
-            usage.append((sub_key, attempt, {"cost_usd": theirs}))
+            usage.append((sub_key, attempt, {"cost_usd": theirs, "delegation_id": turn.delegation_id}))
         if is_final and child.subagents_cost_unknown:
             # A subagent turn it received whose cost nobody knows makes the sum a lower bound, as an unpriced turn
             # does. A delegation that was refused ran no turn, and changes nothing.
@@ -1443,18 +1469,6 @@ async def _settle_turn(
     return further
 
 
-def _node_generation_spend_usd(store: WorkflowRunStore, run_id: str, node: WorkflowNode) -> float:
-    """Include nested workflows started by this node generation, which have their own usage rows."""
-    summary = store.usage_summary(run_id)
-    spent = summary.by_generation.get((node.key, node.generation), {}).get("cost_usd", 0.0)
-    for child in store.child_runs(run_id):
-        if child.parent_node_key != node.key or (group := store.get_node(run_id, f"{node.key}/{child.run_id}")) is None:
-            continue
-        if group.links.get("parent_generation", "1") == str(node.generation):
-            spent += run_usage(store, child.run_id)["cost_usd"]
-    return spent
-
-
 async def _correct(
     engine: WorkflowEngine,
     run: WorkflowRun,
@@ -1480,7 +1494,7 @@ async def _correct(
     source = session.request if session is not None else node.request
     cap = validate_max_cost_usd(source.get("max_cost_usd"))
     if cap is not None:
-        spent = await asyncio.to_thread(_node_generation_spend_usd, engine.store, run.run_id, node)
+        spent = await asyncio.to_thread(node_generation_spend_usd, engine.store, node)
         limit = BudgetLimit("explicit_cap", spent, cap)
         cap = limit.remaining_usd
         if cap <= 0:

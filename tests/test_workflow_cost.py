@@ -970,3 +970,37 @@ async def test_cold_nested_scope_binds_outer_cap_and_counts_terminal_descendant_
     assert outer_binding.budget is inner_binding.budget
     assert not continued.requests
     assert run_usage(stack.store, parent.run_id)["cost_usd"] == pytest.approx(0.35)
+
+
+@pytest.mark.asyncio
+async def test_cold_nested_workflow_recovers_uncapped_parents_private_invoker_ledger(stack: WorkflowStack) -> None:
+    """The nested workflow still shares the cap of the agent that called it, before either script recovers."""
+    parent = stack.store.get_run(stack.run_id)
+    assert parent.max_cost_usd is None
+    stack.continues = lambda job: job.kind == "delegation"
+    nested = tool_call("workflow_write", "nested", action="start", source="def main(args): return 'done'")
+    stack.child_script(calls(nested, metrics=_usd(0.35)))
+    await stack.submit("@0", "agent", _PROMPT | {"max_cost_usd": 1.0})
+    await stack.until(lambda: any(r.state is WorkflowRunState.RUNNING for r in stack.store.child_runs(parent.run_id)))
+    [inner] = stack.store.child_runs(parent.run_id)
+    assert inner.max_cost_usd is None
+    invoker = stack.store.budget_caller(inner)
+    assert invoker is not None
+    assert invoker[1] is not None
+    stack.run_id = inner.run_id
+    stack.counting_tool.after_effect = asyncio.Event().wait
+    stack.child_script(calls(tool_call("append", "charged", line="inner"), metrics=_usd(0.70)), agent="helper")
+    await stack.submit("@0", "agent", _PROMPT | {"agent": "helper"})
+    await stack.until(lambda: stack.counting_tool.lines == ["inner"])
+    await stack.kill()
+
+    stack.child_script(answer("outer recovery"))
+    forbidden = stack.child_script(answer("must not continue"), agent="helper")
+    await stack.continue_agents()
+    assert not forbidden.requests
+    assert lookup_workflow_budget_binding(parent.run_id) is None
+    assert (binding := lookup_workflow_budget_binding(inner.run_id)) is not None
+    assert binding.parent_child_id == invoker[1]
+    stop = stack.store.get_run(inner.run_id).budget_stop
+    assert stop is not None
+    assert (stop["binding_spend_usd"], stop["binding_cap_usd"]) == pytest.approx((1.05, 1.0))

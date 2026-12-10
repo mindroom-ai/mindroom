@@ -33,6 +33,7 @@ __all__ = [
     "RESTART_INTERRUPTION_REASON",
     "RUN_SUBAGENT",
     "SPENT_RUNS_KEY",
+    "SPENT_WORKFLOW_TURNS_KEY",
     "STEER_SUBAGENT",
     "TERMINAL_CHILD_STATUSES",
     "ChildResponseRunner",
@@ -68,6 +69,8 @@ RUN_SUBAGENT = "run_subagent"
 CONTINUE_SUBAGENT = "continue_subagent"
 # Where the job of a workflow run's agent keeps the runs that restarts cut short before its current one, in its adapter.
 SPENT_RUNS_KEY = "spent_runs"
+# The delegation and cap associated with each cut-short workflow turn.
+SPENT_WORKFLOW_TURNS_KEY = "spent_workflow_turns"
 # Under this key the job of a workflow run's agent keeps which toolkit owns each call its paused turn asks about, so
 # the start that resumes the turn after a restart can ask again before it builds the agent.
 APPROVAL_TOOLKITS_KEY = "approval_toolkits"

@@ -7,6 +7,7 @@ import math
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
+from functools import cache
 from itertools import chain
 from operator import itemgetter
 from typing import TYPE_CHECKING, Any
@@ -32,7 +33,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.tool_system.runtime_context import ToolExecutionContext
     from mindroom.workflow_runs.models import WorkflowNode, WorkflowRun
-    from mindroom.workflow_runs.store import UsageSummary, UsageTotals, WorkflowRunStore
+    from mindroom.workflow_runs.store import BudgetCallers, BudgetCharge, UsageSummary, UsageTotals, WorkflowRunStore
 
 __all__ = [
     "WorkflowBudgetCutoff",
@@ -41,6 +42,7 @@ __all__ = [
     "ceiling",
     "duration_seconds",
     "fits_ceiling",
+    "node_generation_spend_usd",
     "node_runtime_facts",
     "receive_workflow_attempt_cost",
     "received_workflow_budget_stop",
@@ -168,17 +170,61 @@ async def receive_workflow_attempt_cost(
             receive_subagent_cost(key, usage["attempt_cost_usd"] or None, usage["cost_unknown"])
 
 
+def node_generation_spend_usd(store: WorkflowRunStore, node: WorkflowNode) -> float:
+    """Sum this generation's turns and the nested spend attributed to those turns."""
+    run_id = node.run_id
+    history = store.budget_history(run_id)
+    summary = history[run_id][1]
+    generation = (node.key, node.generation)
+    delegates = summary.delegations.get(generation, set()) | {node.links.get("delegation_id")}
+    costs = [float(summary.by_generation.get(generation, {}).get("cost_usd", 0.0))]
+    for charge in store.budget_charges(history):
+        if not (path := charge.within(run_id)):
+            continue
+        delegate = path[-1][1]
+        if delegate is not None and delegate in delegates:
+            costs.append(float(charge.totals["cost_usd"]))
+        elif charge.legacy:
+            # Only old untagged rows can rely on the group that originally started the workflow.
+            child_id = path[-2][0] if len(path) > 1 else charge.run_id
+            group = store.get_node(run_id, f"{node.key}/{child_id}")
+            if group is not None and group.links.get("parent_generation", "1") == str(node.generation):
+                costs.append(float(charge.totals["cost_usd"]))
+    return math.fsum(costs)
+
+
 def _child_usage(store: WorkflowRunStore, run_id: str, summary: UsageSummary) -> list[_ChildUsage]:
     # Keep the report's group layout, but price each group from the usage recorded under this owner.
     history = store.budget_history(run_id, root_summary=summary)
     totals: defaultdict[str, list[UsageTotals]] = defaultdict(list)
     attempts: defaultdict[str, list[float]] = defaultdict(list)
+
+    @cache
+    def group(parent: str, child: str) -> WorkflowNode | None:
+        if (entry := history.get(child)) is None:
+            return None
+        return store.get_node(parent, f"{entry[0].parent_node_key}/{child}")
+
+    def attempt_cost(charge: BudgetCharge, path: BudgetCallers) -> float:
+        # Walk inwards, considering only the ancestry under which this usage was actually charged.
+        # A new group includes its entire subtree; a reopened group includes only its current attempt.
+        for index in range(len(path) - 2, -1, -1):
+            parent = path[index][0]
+            child = path[index - 1][0] if index else charge.run_id
+            node = group(parent, child)
+            if node is None or node.attempt != history[parent][0].attempt:
+                return 0.0
+            if node.generation == 1:
+                return float(charge.totals["cost_usd"])
+            if history[child][0].state is WorkflowRunState.STARTING:
+                return 0.0
+        return charge.attempt_cost_usd
+
     for charge in store.budget_charges(history):
         if path := charge.within(run_id):
             child_id = path[-2][0] if len(path) > 1 else charge.run_id
             totals[child_id].append(charge.totals)
-            if child_id == charge.run_id:
-                attempts[child_id].append(charge.attempt_cost_usd)
+            attempts[child_id].append(attempt_cost(charge, path))
     return [
         (child, {**sum_usage(totals[child_id]), "attempt_cost_usd": math.fsum(attempts[child_id])})
         for child_id, (child, _) in history.items()

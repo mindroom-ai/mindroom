@@ -359,12 +359,15 @@ async def test_failed_node_reruns_on_resume_as_a_new_job(
         with pytest.raises(NodeFailed, match=diagnostic) as failed:
             await stack.result("@0", "agent", _PROMPT)
     first = stack.node_job("@0")
-    record = await read_child_run(delegation_child(first), stack.context.config, stack.context.runtime_paths)
+    child = delegation_child(first)
+    record = await read_child_run(child, stack.context.config, stack.context.runtime_paths)
     assert (record is None) == before_run
     if before_run:
         assert not model.requests
         assert DELEGATION_VETOED_KEY not in first.adapter
-        assert stack.tree_usage_entries() == [{"cost_usd": None, "cost_unknown": True, "_budget_callers": []}]
+        assert stack.tree_usage_entries() == [
+            {"cost_usd": None, "cost_unknown": True, "delegation_id": child.delegation_id, "_budget_callers": []},
+        ]
     await stack.end_attempt(ScriptRunState.FAILED)
     await stack.resume(stack.run_id)
     stack.child_script(answer("ok"))
@@ -731,7 +734,14 @@ async def test_agent_whose_record_cannot_be_read_after_it_wrote_is_not_run_again
     waited = await stack.jobs.wait(stack.node_job("@0").job_id, owner=stack.context.execution_identity, depth=0)
     assert (waited.claim is not None, waited.job.consumed) == (True, read == "finds nothing")
     await stack.jobs.release_wait(waited.job.job_id, waited.claim)
-    unknown_spend = [{"cost_usd": 0.000014, "cost_unknown": True, "_budget_callers": []}]
+    unknown_spend = [
+        {
+            "cost_usd": 0.000014,
+            "cost_unknown": True,
+            "_budget_callers": [],
+            **({"delegation_id": delegation_child(waited.job).delegation_id} if read == "finds nothing" else {}),
+        },
+    ]
     assert stack.tree_usage_entries() == unknown_spend
     await stack.end_attempt(ScriptRunState.FAILED)
     await stack.resume(stack.run_id)
@@ -758,7 +768,8 @@ async def test_continued_agent_with_missing_spent_run_is_not_safe_to_replay(
     await stack.submit("@0", "agent", request)
     await stack.until(lambda: len(first.requests) == 2)
     before = stack.node_job("@0")
-    spent = delegation_child(before).run_id
+    original = delegation_child(before)
+    spent = original.run_id
     await stack.restart()
     continued = stack.child_script(*(answer("true" if valid else "no JSON") for _ in range(SCHEMA_TURNS)))
 
@@ -776,7 +787,13 @@ async def test_continued_agent_with_missing_spent_run_is_not_safe_to_replay(
     (job,) = _node_jobs(stack)
     assert (job.job_id, job.adapter[SPENT_RUNS_KEY]) == (before.job_id, [spent])
     assert await stack.recover() == [stack.run_id]
-    unknown_spent = {"cost_usd": None, "cost_unknown": True, "mutation_unknown": True, "_budget_callers": []}
+    unknown_spent = {
+        "cost_usd": None,
+        "cost_unknown": True,
+        "mutation_unknown": True,
+        "delegation_id": original.delegation_id,
+        "_budget_callers": [],
+    }
     if valid:
         assert await stack.result("@0", "agent", request) is True
         assert _node(stack).state is WorkflowNodeState.COMPLETED

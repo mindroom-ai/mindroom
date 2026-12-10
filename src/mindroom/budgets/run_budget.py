@@ -180,6 +180,8 @@ class RunCostBudget:
         self._lock = Lock()
         self._spend: dict[str, float] = {}
         self._child_spend: dict[str, float] = {}
+        # Recovered charges count towards caps inside their workflow, not towards its live caller.
+        self._carried_child_spend: dict[str, tuple[float, str]] = {}
         self._branch: dict[str, _BranchKey] = {}
         self._parents: dict[str, str] = {}
         self._explicit_caps: dict[str, float] = {}
@@ -205,8 +207,9 @@ class RunCostBudget:
         is_child: bool,
         unknown: bool = False,
         parent: str | None = None,
+        recovered_under: str | None = None,
     ) -> None:
-        """Record a cumulative cost, associating a new receipt with the child who received it if given."""
+        """Record a cumulative cost, optionally retaining pre-attachment spend only inside a workflow."""
         for budget, _ in self._ledgers():
             with budget._lock:
                 if is_child and key in budget._workflow_scopes:
@@ -217,6 +220,8 @@ class RunCostBudget:
                     if parent is not None and key not in budget._branch:
                         budget._parents[key] = parent
                         budget._branch[key] = budget._branch_owner(key, parent)
+                    if is_child and recovered_under is not None and key not in ledger:
+                        budget._carried_child_spend[key] = (cost_usd, recovered_under)
                     ledger[key] = cost_usd
 
     def record_observed_total_usd(self, total_usd: float) -> None:
@@ -275,10 +280,20 @@ class RunCostBudget:
                 for key, parent in tuple(budget._parents.items()):
                     if parent == old:
                         budget._parents[key] = new
+                for key, (spent, scope) in budget._carried_child_spend.items():
+                    if scope == old:
+                        budget._carried_child_spend[key] = (spent, new)
                 if (parent := budget._parents.pop(old, None)) is not None:
                     budget._parents[new] = parent
 
-    def restore_child_receipts(self, parent: str, receipts: Mapping[str, float], *, unknown: bool) -> None:
+    def restore_child_receipts(
+        self,
+        parent: str,
+        receipts: Mapping[str, float],
+        *,
+        unknown: bool,
+        recovered_under: str | None = None,
+    ) -> None:
         """Restore inclusive receipts only for settled subtrees not already represented in the ledger."""
         for budget, _ in self._ledgers():
             with budget._lock:
@@ -293,6 +308,8 @@ class RunCostBudget:
                     budget._parents[key] = parent
                     budget._branch[key] = budget._branch[parent]
                     budget._child_spend[key] = usd
+                    if recovered_under is not None:
+                        budget._carried_child_spend[key] = (usd, recovered_under)
 
     def unregister_child(self, key: str) -> None:
         """Release an attempt's slot while retaining charges already attributed to its branch."""
@@ -300,8 +317,20 @@ class RunCostBudget:
             with budget._lock:
                 budget._active.discard(key)
 
+    def _child_charge(self, key: str, spent: float, ancestor: str | None = None) -> float:
+        if (carried := self._carried_child_spend.get(key)) is not None:
+            prior, scope = carried
+            if scope not in self._ancestors(ancestor):
+                return spent - prior
+        return spent
+
     def _totals(self, pending_children: float = 0.0) -> tuple[float, float, float]:
-        children = sum(self._child_spend.values(), pending_children)
+        charged = (
+            (self._child_charge(key, usd) for key, usd in self._child_spend.items())
+            if self._carried_child_spend
+            else self._child_spend.values()
+        )
+        children = sum(charged, pending_children)
         own = sum(self._spend.values(), 0.0)
         return max(own + children, self._observed_total_usd or 0.0), children, own
 
@@ -436,7 +465,11 @@ class RunCostBudget:
         for ancestor in self._ancestors(key):
             cap = self._explicit_caps.get(ancestor)
             if cap is not None:
-                spent = sum(usd for child, usd in self._child_spend.items() if ancestor in self._ancestors(child))
+                spent = sum(
+                    self._child_charge(child, usd, ancestor)
+                    for child, usd in self._child_spend.items()
+                    if ancestor in self._ancestors(child)
+                )
                 spent += sum(
                     usd
                     for child, usd in (pending or {}).items()
@@ -511,7 +544,8 @@ class RunCostBudget:
         """Price the share with the branch in the active cohort, including before admission."""
         active = {self._branch[key] for key in self._active} | {branch}
         branch_spend, active_spend = 0.0, 0.0
-        for child, spent in self._child_spend.items():
+        for child, gross in self._child_spend.items():
+            spent = self._child_charge(child, gross)
             owner = self._branch.get(child, child)
             if owner == branch:
                 branch_spend += spent

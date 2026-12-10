@@ -155,6 +155,7 @@ class UsageSummary:
     turn_costs: list[float]
     turn_keys: dict[tuple[str, int], set[str]]
     by_budget_callers: dict[BudgetCallers | None, tuple[UsageTotals, float]]
+    delegations: dict[tuple[str, int], set[str]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,6 +166,7 @@ class BudgetCharge:
     callers: BudgetCallers
     totals: UsageTotals
     attempt_cost_usd: float
+    legacy: bool
 
     def within(self, run_id: str) -> BudgetCallers | None:
         """Return the path to *run_id*, or None if that workflow did not incur this spend."""
@@ -605,7 +607,7 @@ class WorkflowRunStore:
                 # Handling: retain historical totals and the original invoking delegation where known.
                 # Coverage: tests/test_workflow_run_store.py::test_budget_charge_attribution.
                 callers = self._original_budget_callers(run, history) if saved_callers is None else saved_callers
-                yield BudgetCharge(run.run_id, callers, used, attempt)
+                yield BudgetCharge(run.run_id, callers, used, attempt, legacy=saved_callers is None)
 
     def _original_budget_callers(
         self,
@@ -1029,6 +1031,7 @@ class WorkflowRunStore:
         by_caller_attempt: dict[BudgetCallers | None, list[float]] = defaultdict(list)
         turn_costs: list[float] = []
         turn_keys: dict[tuple[str, int], set[str]] = {}
+        delegations: dict[tuple[str, int], set[str]] = defaultdict(set)
         for row in rows:
             used = json.loads(row["usage_json"])
             ancestry = used.get(_BUDGET_CALLERS)
@@ -1043,6 +1046,8 @@ class WorkflowRunStore:
             generation = (row["key"], row["generation"])
             by_generation.setdefault(generation, []).append(used)
             turn_keys.setdefault(generation, set()).add(str(row["turn"]))
+            if (delegate := used.get("delegation_id")) is not None:
+                delegations[generation].add(delegate)
             if "sub:" not in str(row["turn"]) and (cost := used.get("cost_usd")) is not None:
                 turn_costs.append(cost)
         totals = sum_usage(all_entries)
@@ -1054,6 +1059,7 @@ class WorkflowRunStore:
             by_generation={key: sum_usage(entries) for key, entries in by_generation.items()},
             turn_costs=turn_costs,
             turn_keys=turn_keys,
+            delegations=dict(delegations),
             by_budget_callers={
                 callers: (sum_usage(entries), math.fsum(by_caller_attempt[callers]))
                 for callers, entries in by_callers.items()

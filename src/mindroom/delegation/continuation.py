@@ -32,6 +32,7 @@ from mindroom.delegation.state import (
     APPROVAL_TOOLKITS_KEY,
     CONTINUE_SUBAGENT,
     SPENT_RUNS_KEY,
+    SPENT_WORKFLOW_TURNS_KEY,
     interrupted_by_restart,
 )
 from mindroom.delegation.workers import validate_sandbox_child
@@ -291,6 +292,10 @@ async def _record_continuation_adapter(
     if carried_cost is None:
         # The job stays the call of its workflow run, which reads what each run of the call used and did.
         spec.adapter[SPENT_RUNS_KEY] = [*dict.fromkeys([*job.adapter.get(SPENT_RUNS_KEY, ()), child.run_id])]
+        spec.adapter[SPENT_WORKFLOW_TURNS_KEY] = {
+            **job.adapter.get(SPENT_WORKFLOW_TURNS_KEY, {}),
+            child.run_id: [child.delegation_id, child.max_cost_usd],
+        }
         # The run keeps the call's prompt, so the job, whose every snapshot repeats its adapter, keeps a mark
         # in its place.
         asked = await workflow_call_prompt(child) or _CALL_PROMPT_MARK

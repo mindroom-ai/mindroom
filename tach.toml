@@ -4392,6 +4392,7 @@ expose = [
     "ceiling",
     "duration_seconds",
     "fits_ceiling",
+    "node_generation_spend_usd",
     "node_runtime_facts",
     "receive_workflow_attempt_cost",
     "received_workflow_budget_stop",
