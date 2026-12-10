@@ -252,6 +252,10 @@ class ManagedJobToolkit:
     to name `managed_job` opts nothing in.
     """
 
+    async def has_job_reservation(self, function_name: str, arguments: Mapping[str, Any], *, job_id: str) -> bool:  # noqa: ARG002 - Most toolkits do not reserve work before admission.
+        """Whether the toolkit has saved a reservation for this call under *job_id*."""
+        return False
+
     async def managed_job(
         self,
         function_name: str,

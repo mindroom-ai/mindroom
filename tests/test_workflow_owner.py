@@ -18,7 +18,7 @@ from mindroom.orchestration import tool_job_runtime as coordinator_module
 from mindroom.script_runs import manager as manager_module
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.script_runs.reasons import RUNTIME_RESTARTED
-from mindroom.tool_jobs.runtime import call_job_id
+from mindroom.tool_jobs.runtime import call_job_id, legacy_call_job_id
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs.limits import WorkflowLimits
 from mindroom.workflow_runs.models import WorkflowRunState
@@ -226,9 +226,11 @@ async def test_start_call_delivered_again_after_a_job_took_its_run_neither_stops
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True], ids=["current", "legacy"])
 async def test_pass_deletes_no_intent_whose_start_is_being_admitted_again(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
+    legacy: bool,
 ) -> None:
     """An intent that an earlier primary left is its job's again once the start is delivered again.
 
@@ -242,7 +244,8 @@ async def test_pass_deletes_no_intent_whose_start_is_being_admitted_again(
         await accept(store, job_id, job_json)
 
     start = {"call_id": "one-start", "source": SCRIPT}
-    job_id = call_job_id(stack.context.execution_identity, "run", "one-start")
+    digest = legacy_call_job_id if legacy else call_job_id
+    job_id = digest(stack.context.execution_identity, "run", "one-start")
     # As a kill between the two writes left it: the intent is saved, and no job with its ID is.
     intent = stack.reserve(SCRIPT, origin_job_id=job_id, job_id=job_id)
     await stack.restart(kill=True)
@@ -253,7 +256,8 @@ async def test_pass_deletes_no_intent_whose_start_is_being_admitted_again(
     assert await stack.maintain() == []
     accepted.set()
 
-    assert json.loads(await again)["run_id"] == intent.run_id
+    handle = json.loads(await again)
+    assert (handle["job_id"], handle["run_id"]) == (job_id, intent.run_id)
     await stack.until(lambda: stack.store.get_run(intent.run_id).state is WorkflowRunState.RUNNING)
     assert len(stack.scripts.launched) == 1
 

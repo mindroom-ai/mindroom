@@ -10,7 +10,7 @@ MindRoom agent's included, keeps the synchronous leaves it starts owned by the j
 from __future__ import annotations
 
 import asyncio
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
@@ -74,7 +74,7 @@ from mindroom.tool_system.tool_hooks import owned_sync_tool_completion
 from mindroom.tool_system.toolkits import requires_connect
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.agent_loop.model_loop import BeforeRequestHook, LoopState
@@ -540,6 +540,27 @@ async def _call_job(
     )
 
 
+@asynccontextmanager
+async def _managed_admission(
+    runtime: ToolJobRuntime,
+    call: JobCall,
+    job_id: str,
+    legacy_id: str,
+) -> AsyncIterator[str]:
+    """Hold the selected ID's admission lock from job preparation through the runtime's answer."""
+    job_id = runtime.admission_job_id(job_id, legacy_id=legacy_id)
+    toolkit = call.tool.toolkit
+    if isinstance(toolkit, ManagedJobToolkit) and job_id != legacy_id and runtime.retained_job(job_id) is None:
+        # LEGACY_COMPAT: A v2026.12.347 workflow start could save a full-digest reservation before saving its job.
+        # Look for it under the same lock recovery uses to delete unadmitted intents (tests/test_workflow_owner.py).
+        async with runtime.admission(legacy_id):
+            if await toolkit.has_job_reservation(call.tool.function.name, call.arguments, job_id=legacy_id):
+                yield legacy_id
+                return
+    async with runtime.admission(job_id):
+        yield job_id
+
+
 async def _run_managed_call(
     inner: Sequence[ToolMiddleware],
     function: ToolFunction,
@@ -571,9 +592,7 @@ async def _run_managed_call(
     job: JobSpec | None = None
     reference: ExecutionResourceReference | None = None
     try:
-        job_id = runtime.admission_job_id(job_id, legacy_id=legacy_id)
-        # Deliveries of one call take turns from preparing the job to the runtime's answer.
-        async with runtime.admission(job_id):
+        async with _managed_admission(runtime, detached, job_id, legacy_id) as job_id:
             job = await _call_job(
                 inner,
                 function,

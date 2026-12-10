@@ -638,6 +638,13 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             raise WorkflowRunStoreError(str(exc)) from exc
         return json.dumps({"name": name, "path": f"workflows/{name}.py"})
 
+    async def has_job_reservation(self, function_name: str, arguments: Mapping[str, Any], *, job_id: str) -> bool:
+        """A managed workflow start can reserve its run before the job row is written."""
+        if function_name != _WORKFLOW_WRITE or arguments.get("action") != "start":
+            return False
+        engine, _ = _runtime()
+        return await asyncio.to_thread(engine.store.run_at_origin, job_id) is not None
+
     async def managed_job(
         self,
         function_name: str,
