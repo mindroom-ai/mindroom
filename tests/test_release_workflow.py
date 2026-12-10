@@ -169,8 +169,11 @@ def test_release_publishers_restore_no_actions_cache(release_workflow: str) -> N
 def test_platform_images_keep_separate_build_caches() -> None:
     """Only releases export, and each service writes to its own GHCR cache tag."""
     platform_job = yaml.safe_load(BUILD_PLATFORM_WORKFLOW.read_text(encoding="utf-8"))["jobs"]["build-and-push"]
+    checkout = next(step for step in platform_job["steps"] if step.get("uses", "").startswith("actions/checkout@"))
     image_build = next(step for step in platform_job["steps"] if "cache-to" in step.get("with", {}))
 
+    # Smoke Stacks builds from hydrated assets, so release cache layers must too.
+    assert checkout["with"].get("lfs") is True
     assert " ".join(image_build["with"]["cache-to"].split()) == (
         "${{ github.event_name == 'workflow_dispatch' "
         "&& format('type=registry,ref={0}/{1}/{2}:buildcache-amd64,mode=max,ignore-error=true', "
