@@ -52,7 +52,11 @@ from mindroom.message_target import MessageTarget
 from mindroom.orchestration.external_trigger_runtime import ExternalTriggerRuntimeCoordinator
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.reactive_triggers.dispatch import DispatchResult, _build_dispatch_content
-from mindroom.reactive_triggers.matching import REACTIVE_TRIGGER_DEDUPE_KEY, REACTIVE_TRIGGER_ID_KEY
+from mindroom.reactive_triggers.matching import (
+    EVENT_SOURCE_NOTICE_KEY,
+    REACTIVE_TRIGGER_DEDUPE_KEY,
+    REACTIVE_TRIGGER_ID_KEY,
+)
 from mindroom.reactive_triggers.models import (
     ExternalEventSourceSpec,
     FiringRecord,
@@ -1048,14 +1052,27 @@ async def test_room_message_poll_loop_guard_and_bot_filtering(tmp_path: Path) ->
             created_ts=20_100,
             content_extra={AGENT_AUTHORED_KEY: True},
         ),
-        _visible_message("$m_bot_acc", sender=_BOT_ACC, body="bot says hi", created_ts=20_200),
+        _visible_message(
+            "$m_bot_acc",
+            sender=_BOT_ACC,
+            body="bot says hi",
+            created_ts=20_200,
+            content_extra={"msgtype": "m.notice"},
+        ),
         _visible_message("$m_human", sender=_OTHER, body="human says hi", created_ts=20_300),
+        _visible_message(
+            "$m_event_source_notice",
+            sender=_BOT_ACC,
+            body="EventSource says hi",
+            created_ts=20_400,
+            content_extra={"msgtype": "m.notice", EVENT_SOURCE_NOTICE_KEY: True},
+        ),
     )
     page = RoomPage(
         messages=msgs,
         refresh_pending=(),
         more=False,
-        last_cursor=ConversationCursor(created_ts=20_300, logical_event_id="$m_human"),
+        last_cursor=ConversationCursor(created_ts=20_400, logical_event_id="$m_event_source_notice"),
         stopped_at=None,
     )
     reader = _FakeConversationReader(pages=[page, page])
@@ -1088,11 +1105,11 @@ async def test_room_message_poll_loop_guard_and_bot_filtering(tmp_path: Path) ->
 
     # tr_no_bots sees ONLY the human message
     assert by_trigger["tr_no_bots"] == ["$m_human"]
-    # tr_with_bots skips $m_loop and $m_agent_marker (ALWAYS history-only to prevent personal-agent self-loops),
-    # and sees bot accounts and humans
+    # tr_with_bots sees the ordinary bot notice, but not trigger output, agent-authored human messages,
+    # or the EventSource notice. Both watches still advance past that notice.
     assert by_trigger["tr_with_bots"] == ["$m_bot_acc", "$m_human"]
-    assert store.get_room_cursor("tr_no_bots") == RoomCursor(created_ts=20_300, logical_event_id="$m_human")
-    assert store.get_room_cursor("tr_with_bots") == RoomCursor(created_ts=20_300, logical_event_id="$m_human")
+    final_cursor = RoomCursor(created_ts=20_400, logical_event_id="$m_event_source_notice")
+    assert store.get_room_cursor("tr_no_bots") == store.get_room_cursor("tr_with_bots") == final_cursor
 
 
 @pytest.mark.asyncio

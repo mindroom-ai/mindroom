@@ -28,6 +28,7 @@ from mindroom.event_sources import (
 from mindroom.matrix.client_delivery import (
     DeliveredMatrixEvent,
     MatrixDeliveryFailure,
+    MatrixDeliveryFailureKind,
     prepare_message_content,
     send_frozen_outcome,
 )
@@ -36,6 +37,7 @@ from mindroom.matrix.provenance import FrozenContent
 from mindroom.matrix.reserved_content import MINDROOM_RESERVED_PREFIXES, validate_plugin_content_keys
 from mindroom.matrix.source_provenance import TurnSource
 from mindroom.matrix.state import resolve_room_id
+from mindroom.reactive_triggers.matching import EVENT_SOURCE_NOTICE_KEY
 from mindroom.reactive_triggers.script_check import read_owner_joined
 from mindroom.reactive_triggers.store import FIRING_RETENTION_SECONDS, ReactiveTriggerStoreError
 from mindroom.requester_identity import equivalent_requester_ids, is_human_requester_id, resolve_human_requester_alias
@@ -80,6 +82,35 @@ class EventSourceNotices:
         content: Mapping[str, object],
     ) -> str:
         """Reserve and deliver one notice, or reconcile a prior attempt without changing its payload."""
+        try:
+            await self.prune_if_idle()
+            while True:
+                outcome = await self._deliver_for_current_config(
+                    emitter,
+                    owner_user_id=owner_user_id,
+                    room_id=room_id,
+                    event_id=event_id,
+                    text=text,
+                    thread_id=thread_id,
+                    content=content,
+                )
+                if outcome is not None:
+                    return outcome
+        except _STORE_ERRORS as exc:
+            raise EventSourceNoticeError("store_unavailable", retry=True) from exc
+
+    async def _deliver_for_current_config(
+        self,
+        emitter: EventSourceEmitter,
+        *,
+        owner_user_id: str,
+        room_id: str,
+        event_id: str,
+        text: str,
+        thread_id: str | None,
+        content: Mapping[str, object],
+    ) -> str | None:
+        """Return None when a reload requires looking up the key again under a new alias scope."""
         registration = emitter._require_active()
         config = self.config_provider()
         key = self._key(emitter.source_id, owner_user_id, room_id, event_id, config)
@@ -102,50 +133,50 @@ class EventSourceNotices:
             raise EventSourceNoticeError("store_unavailable", retry=True)
 
         _, owner, room, event = key
-        try:
-            async with self.locks.setdefault(key, asyncio.Lock()):
+        async with self.locks.setdefault(key, asyncio.Lock()):
+            emitter._require_active()
+            row = await asyncio.to_thread(store.get_event_source_notice, key, owners, owner_plugin)
+            while config is self.config_provider():
                 emitter._require_active()
-                await self.prune_if_idle()
-                row = await asyncio.to_thread(store.get_event_source_notice, key, owners, owner_plugin)
-                while True:
-                    emitter._require_active()
-                    if row is not None and row["payload_digest"] != digest:
-                        raise EventSourceNoticeError("payload_conflict", retry=False)
-                    if row is not None and row["status"] == "delivered":
-                        return row["matrix_event_id"]
-                    async with self._admitted_poster(emitter, owner, room, config, row) as (poster, client, sender):
-                        if row is None:
-                            frozen = await _freeze_notice(emitter, poster, client, room, text, thread_id, extra)
-                            row, reserved = await run_blocking_until_complete(
-                                partial(
-                                    store.reserve_event_source_notice,
-                                    key,
-                                    owners,
-                                    owner_plugin,
-                                    payload_digest=digest,
-                                    sender_user_id=sender[0],
-                                    device_id=sender[1],
-                                    transaction_id=f"es_notice_{uuid4().hex}",
-                                    frozen_content_json=json.dumps(frozen, allow_nan=False),
-                                ),
-                            )
-                            if not reserved:
-                                # Release this poster's fence and re-enter with the winning row's sender.
-                                continue
-                        else:
-                            frozen = _decode_frozen(row["frozen_content_json"])
-                        outcome = await _send_notice(emitter, client, room, frozen, row["transaction_id"])
-                        # Finish the receipt even if cancelled or revoked after Matrix accepts the send.
-                        await run_blocking_until_complete(
-                            store.mark_event_source_notice_delivered,
-                            (key[0], row["owner_user_id"], room, event),
-                            owner_plugin,
-                            row["transaction_id"],
-                            outcome,
+                if row is not None and row["payload_digest"] != digest:
+                    raise EventSourceNoticeError("payload_conflict", retry=False)
+                if row is not None and row["status"] == "delivered":
+                    return row["matrix_event_id"]
+                async with self._admitted_poster(emitter, owner, room, config, row) as admitted:
+                    if admitted is None:
+                        break
+                    poster, client, sender = admitted
+                    if row is None:
+                        frozen = await _freeze_notice(emitter, poster, client, room, text, thread_id, extra)
+                        row, reserved = await run_blocking_until_complete(
+                            partial(
+                                store.reserve_event_source_notice,
+                                key,
+                                owners,
+                                owner_plugin,
+                                payload_digest=digest,
+                                sender_user_id=sender[0],
+                                device_id=sender[1],
+                                transaction_id=f"es_notice_{uuid4().hex}",
+                                frozen_content_json=json.dumps(frozen, allow_nan=False),
+                            ),
                         )
-                        return outcome
-        except _STORE_ERRORS as exc:
-            raise EventSourceNoticeError("store_unavailable", retry=True) from exc
+                        if not reserved:
+                            # Release this poster's fence and re-enter with the winning row's sender.
+                            continue
+                    else:
+                        frozen = _decode_frozen(row["frozen_content_json"])
+                    outcome = await _send_notice(emitter, client, room, frozen, row["transaction_id"])
+                    # Finish the receipt even if cancelled or revoked after Matrix accepts the send.
+                    await run_blocking_until_complete(
+                        store.mark_event_source_notice_delivered,
+                        (key[0], row["owner_user_id"], room, event),
+                        owner_plugin,
+                        row["transaction_id"],
+                        outcome,
+                    )
+                    return outcome
+        return None
 
     @asynccontextmanager
     async def _admitted_poster(
@@ -155,7 +186,7 @@ class EventSourceNotices:
         room: str,
         config: Config,
         row: sqlite3.Row | None,
-    ) -> AsyncIterator[tuple[AgentBot, nio.AsyncClient, tuple[str, str]]]:
+    ) -> AsyncIterator[tuple[AgentBot, nio.AsyncClient, tuple[str, str]] | None]:
         if not is_human_requester_id(owner, config, self.runtime_paths):
             raise EventSourceNoticeError("owner_not_human", retry=False)
         sender = None if row is None else (row["sender_user_id"], row["device_id"])
@@ -166,6 +197,10 @@ class EventSourceNotices:
         try:
             async with poster.new_work_admission_fence():
                 emitter._require_active()
+                if config is not self.config_provider():
+                    # Admission can wait for reload. Drop the old lock and row, not just the membership snapshot.
+                    yield None
+                    return
                 client = poster.client
                 if (
                     client is None
@@ -257,6 +292,7 @@ async def _freeze_notice(
             **extra,
             "msgtype": "m.notice",
             "m.mentions": {},
+            EVENT_SOURCE_NOTICE_KEY: True,
             SKIP_MENTIONS_KEY: True,
             EXACT_MENTIONS_KEY: True,
             HOOK_SOURCE_KEY: event_source_hook_source(emitter.source_id),
@@ -266,9 +302,12 @@ async def _freeze_notice(
     provenance = TurnSource(
         TurnRestrictions(denied=frozenset({AUTOMATION_WRITE_CAPABILITY, *source.denied_capabilities})),
     )
-    frozen = await prepare_message_content(client, room, content, provenance=provenance)
+    frozen = await prepare_message_content(client, room, content, provenance=provenance, inline_only=True)
     emitter._require_active()
     if isinstance(frozen, MatrixDeliveryFailure):
+        if frozen.kind is MatrixDeliveryFailureKind.PAYLOAD_TOO_LARGE:
+            msg = "Notice text and content must fit in a single Matrix event"
+            raise ValueError(msg)
         raise EventSourceNoticeError("send_failed", retry=True)
     return frozen
 

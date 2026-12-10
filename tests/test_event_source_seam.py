@@ -18,6 +18,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import nio
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
@@ -86,7 +88,7 @@ from mindroom.reactive_triggers.dispatch import (
     dispatch_reactive_trigger,
 )
 from mindroom.reactive_triggers.external_sources import check_external_event_source_access, fan_out_external_event
-from mindroom.reactive_triggers.matching import matches_external_event
+from mindroom.reactive_triggers.matching import EVENT_SOURCE_NOTICE_KEY, matches_external_event
 from mindroom.reactive_triggers.models import (
     ExternalEventSourceSpec,
     FiringRecord,
@@ -125,6 +127,7 @@ from tests.runtime_fixture_helpers import (
     runtime_paths_for,
     test_runtime_paths,
 )
+from tests.support.delivery import legacy_default_store_client
 from tests.support.plugins import _TEST_PROBE_PREFIX, publish_test_plugins
 
 if TYPE_CHECKING:
@@ -2415,11 +2418,16 @@ def _notice_poster(user: str, device: str, joined: set[str]) -> SimpleNamespace:
     client.rooms = {_PRIVATE_ROOM: nio.MatrixRoom(_PRIVATE_ROOM, user, encrypted=True)}
     client.room_get_state_event.side_effect = functools.partial(joined_member_state_response, joined_users=joined)
     gate = ResponseAdmissionGate()
+
+    async def wait_for_admission() -> bool:
+        await gate.wait_until_open()
+        return True
+
     return SimpleNamespace(
         running=True,
         client=client,
         latest_thread_event_id_if_needed=AsyncMock(return_value="$latest"),
-        new_work_admission_fence=functools.partial(admitted_response_decision, gate, AsyncMock(return_value=False)),
+        new_work_admission_fence=functools.partial(admitted_response_decision, gate, wait_for_admission),
         gate=gate,
     )
 
@@ -2491,6 +2499,7 @@ async def test_notice_is_neutral_and_identical_concurrent_calls_share_one_delive
     assert (content["msgtype"], content["body"], content["m.mentions"]) == ("m.notice", text, {})
     assert {"format", "formatted_body"}.isdisjoint(content)
     assert content[SKIP_MENTIONS_KEY] is content[EXACT_MENTIONS_KEY] is True
+    assert content[EVENT_SOURCE_NOTICE_KEY] is True
     assert content[HOOK_SOURCE_KEY] == "event_source:acme_builds"
     assert content[HOOK_MESSAGE_RECEIVED_DEPTH_KEY] == 1
     assert content["m.relates_to"]["m.in_reply_to"]["event_id"] == "$latest"
@@ -2569,6 +2578,36 @@ async def test_notice_crash_replay_pins_payload_and_sender_and_rechecks_owner(no
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("pending", [False, True], ids=["fresh", "pending"])
+async def test_notice_rechecks_aliases_after_waiting_for_reload(notice_world: _NoticeWorld, *, pending: bool) -> None:
+    """Removing the owner's only joined alias while admission is closed denies both new sends and replays."""
+    _, emitter = notice_world.service()
+    poster = notice_world.poster
+    send = functools.partial(emitter.deliver_notice, **_NOTICE_SCOPE, text="Notice")
+    if pending:
+        with (
+            patch.object(poster.client, "room_send", return_value=nio.RoomSendError("unavailable")),
+            pytest.raises(EventSourceNoticeError, match="send_failed"),
+        ):
+            await send()
+    deferred = asyncio.Event()
+    gate = poster.gate
+    poster.new_work_admission_fence = functools.partial(poster.new_work_admission_fence, on_deferred=deferred.set)
+    gate.close()
+    task = asyncio.create_task(send())
+    try:
+        await deferred.wait()
+        notice_world.config = notice_world.config.model_copy(update={"authorization": AuthorizationConfig()})
+    finally:
+        gate.reopen()
+    with pytest.raises(EventSourceNoticeError) as error:
+        await task
+    assert (error.value.reason, error.value.retry) == ("owner_not_joined", False)
+    poster.client.room_send.assert_not_awaited()
+    assert (await emitter.notice_receipt(**_NOTICE_SCOPE)).state == ("pending" if pending else "unknown")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("revoke_before_write", [True, False])
 async def test_notice_revocation_fences_write_but_not_receipt_commit(
     notice_world: _NoticeWorld,
@@ -2606,6 +2645,56 @@ async def test_notice_revocation_fences_write_but_not_receipt_commit(
     assert len(notice_world.accepted) == (0 if revoke_before_write else 1)
     with pytest.raises(EventSourceInactiveError):
         await emitter.notice_receipt(**_NOTICE_SCOPE)
+
+
+@pytest.mark.asyncio
+async def test_notice_revocation_during_key_sharing_refuses_room_event_put(notice_world: _NoticeWorld) -> None:
+    """Revocation inside nio's room_send must stop the PUT, but let the replacement replay the pending notice."""
+    service, emitter = notice_world.service()
+    registry = service.event_sources
+    puts: list[str] = []
+
+    async def accept(request: web.Request) -> web.Response:
+        puts.append(request.path)
+        return web.json_response({"event_id": "$accepted"})
+
+    async def revoke_during_share(*_args: object, **_kwargs: object) -> None:
+        await asyncio.sleep(0)
+        assert registry.unregister(emitter.source_id, emitter.token)
+
+    app = web.Application()
+    app.router.add_put("/_matrix/client/v3/rooms/{room_id}/send/m.room.encrypted/{tx_id}", accept)
+    async with TestServer(app) as server:
+        poster = notice_world.poster
+        old_client = poster.client
+        client = legacy_default_store_client(
+            str(server.make_url("")),
+            old_client.user_id,
+            old_client.device_id,
+            "fixture",
+            notice_world.paths,
+        )
+        poster.client = client
+        client.rooms = old_client.rooms
+        client.rooms[_PRIVATE_ROOM].members_synced = True
+        assert client.olm is not None
+        try:
+            with (
+                patch.object(client, "room_get_state_event", old_client.room_get_state_event),
+                patch.object(client.olm, "should_share_group_session", side_effect=[True, False, False]),
+                patch.object(client, "share_group_session", side_effect=revoke_during_share) as share,
+                patch.object(client, "encrypt", return_value=("m.room.encrypted", {"ciphertext": "test"})),
+            ):
+                with pytest.raises(EventSourceInactiveError):
+                    await emitter.deliver_notice(**_NOTICE_SCOPE, text="Notice")
+                share.assert_awaited_once()
+                assert not puts
+                new = registry.register(_SimpleSource(), owner_plugin="acme")
+                assert (await new.notice_receipt(**_NOTICE_SCOPE)).state == "pending"
+                assert await new.deliver_notice(**_NOTICE_SCOPE, text="Notice") == "$accepted"
+                assert len(puts) == 1
+        finally:
+            await client.close()
 
 
 @pytest.mark.asyncio
@@ -2654,6 +2743,29 @@ async def test_notice_rejects_invalid_arguments_before_matrix(
         await emitter.deliver_notice(**({**_NOTICE_SCOPE, "text": "Notice"} | overrides))
     notice_world.poster.client.room_get_state_event.assert_not_awaited()
     assert not notice_world.accepted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("oversize", ["text", "metadata"])
+async def test_notice_rejects_oversized_content_without_upload_or_reservation(
+    notice_world: _NoticeWorld,
+    oversize: str,
+) -> None:
+    """A notice must deliver every byte inline; no sidecar or preview may stand in for the requested payload."""
+    _, emitter = notice_world.service()
+    oversized = "x" * 70_000
+    with (
+        patch("mindroom.matrix.large_messages.upload_json_sidecar", return_value=(None, None)) as upload,
+        pytest.raises(ValueError, match="must fit in a single Matrix event"),
+    ):
+        await emitter.deliver_notice(
+            **_NOTICE_SCOPE,
+            text=oversized if oversize == "text" else "Notice",
+            content={"com.acme.card": oversized} if oversize == "metadata" else None,
+        )
+    upload.assert_not_awaited()
+    notice_world.poster.client.room_send.assert_not_awaited()
+    assert (await emitter.notice_receipt(**_NOTICE_SCOPE)).state == "unknown"
 
 
 @pytest.mark.asyncio

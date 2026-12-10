@@ -22594,6 +22594,7 @@ An inactive emitter raises `EventSourceInactiveError`, and an unavailable ledger
 It uses the room's neutral MindRoom poster, including in encrypted rooms, and does not mention anyone or wake an agent.
 It does not require a trigger subscription or enabled reactive triggers.
 Optional `content` adds strict JSON metadata under namespaced keys, subject to the same Matrix, MindRoom, and other-plugin key restrictions as `RoomMessenger.notice`.
+The text and metadata must fit in one Matrix event; oversized notices raise `ValueError` rather than uploading an attachment or truncating the notice.
 
 The plugin owns enrollment and authorization: authenticate the incoming event and resolve the owner and destination from trusted enrollment, not from untrusted request data.
 In a plugin route, obtain the emitter with `event_source_emitter(request, source_id)`.
