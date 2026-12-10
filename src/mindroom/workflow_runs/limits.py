@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field, replace
@@ -12,8 +13,13 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.budgets.limits import limit_reached, validate_max_cost_usd
-from mindroom.budgets.run_budget import lookup_workflow_budget_binding
+from mindroom.budgets.run_budget import (
+    BudgetLimit,
+    binding_budget_facts,
+    lookup_workflow_budget_binding,
+)
 from mindroom.delegation.cost import receive_subagent_cost
+from mindroom.delegation.lifecycle import budget_for_child_admission, receiving_budget_status
 from mindroom.delegation.state import SubagentPersona
 from mindroom.workflow_runs.graph import AGENT_KINDS, redacted_title
 from mindroom.workflow_runs.models import LIVE_NODE_STATES, TERMINAL_RUN_STATES, WorkflowRunState
@@ -22,26 +28,35 @@ from mindroom.workflow_runs.store import WorkflowRunStoreError, sum_usage
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Mapping, Sequence
 
+    from mindroom.budgets.run_budget import BudgetStatus
+    from mindroom.config.main import Config
     from mindroom.tool_system.runtime_context import ToolExecutionContext
     from mindroom.workflow_runs.models import WorkflowNode, WorkflowRun
     from mindroom.workflow_runs.store import UsageSummary, UsageTotals, WorkflowRunStore
 
 __all__ = [
+    "WorkflowBudgetCutoff",
     "WorkflowLimits",
     "budget_exceeded",
     "ceiling",
     "duration_seconds",
     "fits_ceiling",
+    "node_runtime_facts",
     "receive_workflow_attempt_cost",
+    "received_workflow_budget_stop",
     "run_usage",
     "run_usage_with_breakdown",
     "usd",
     "workflow_cost_limit",
+    "workflow_delivery",
+    "workflow_delivery_envelope",
+    "workflow_runtime_facts",
 ]
 
 _OVER_BUDGET = "Stopped at the cost limit (${spent} of ${limit})."
 _FILTERED_TURN = "A turn that is limited to some of its agent's tools cannot start or resume a workflow."
 _USAGE_COUNTS = ("input_tokens", "output_tokens", "tool_calls")
+_RESULT_NODES = 10
 _EARLIER = "earlier attempts"
 _BUCKET_LIMIT = 20
 type _UsageRow = dict[str, Any]
@@ -367,6 +382,98 @@ def duration_seconds(started_at: str | None, ended_at: str | None) -> float | No
     return round(max(0.0, (end - start).total_seconds()), 3)
 
 
+def _runtime_facts(status: str, elapsed: float | None, usage: Mapping[str, Any]) -> dict[str, object]:
+    """Select the scalar facts shown beside a tool result."""
+    return {
+        "status": status,
+        **({"elapsed_seconds": elapsed} if elapsed is not None else {}),
+        **{key: usage[key] for key in ("steps", "cost_usd", "cost_unknown", "ctx_peak_tokens") if key in usage},
+    }
+
+
+def node_runtime_facts(node: WorkflowNode, usage: Mapping[str, Any]) -> dict[str, object]:
+    """Summarize a node without reading its output or preview."""
+    facts = _runtime_facts(node.state.value, duration_seconds(node.started_at, node.ended_at), usage)
+    stop = node.links.get("stop_reason") or (node.error or {}).get("cause") or (node.error or {}).get("kind")
+    return facts | ({"stop_reason": stop} if isinstance(stop, str) else {})
+
+
+def workflow_runtime_facts(run: WorkflowRun, usage: Mapping[str, Any]) -> dict[str, object]:
+    """Report what ended the run, independently of any node's advisory budget stop."""
+    facts = _runtime_facts(run.state.value, duration_seconds(run.created_at, run.finished_at), usage)
+    if run.error:
+        stop = run.budget_stop or {}
+        spent, cap = stop.get("binding_spend_usd"), stop.get("binding_cap_usd")
+        # A workflow cutoff saves this reason alongside the binding figures, unlike a node wrap-up.
+        cutoff = (
+            run.state is WorkflowRunState.INTERRUPTED
+            and isinstance(spent, (int, float))
+            and isinstance(cap, (int, float))
+            and run.error == _cost_limit_reason(spent, cap)
+        )
+        facts["stop_reason"] = "cost_limit" if cutoff else run.error[:160]
+    return facts
+
+
+def received_workflow_budget_stop(
+    config: Config,
+    facts: BudgetStatus | None,
+    *,
+    parent_workflow_id: str | None = None,
+) -> BudgetStatus | None:
+    """Project an inline stop for the model or script receiving that result."""
+    if facts is None:
+        return None
+    budget, _, scope = budget_for_child_admission(config, parent_workflow_id=parent_workflow_id)
+    return binding_budget_facts(facts) | receiving_budget_status(budget, scope_key=scope)
+
+
+def workflow_delivery(
+    store: WorkflowRunStore,
+    run: WorkflowRun,
+    *,
+    report: str | None = None,
+    stop: BudgetStatus | None = None,
+) -> str:
+    """Serialize the result envelope for tool delivery."""
+    return json.dumps(workflow_delivery_envelope(store, run, report=report, stop=stop), ensure_ascii=False)
+
+
+def workflow_delivery_envelope(
+    store: WorkflowRunStore,
+    run: WorkflowRun,
+    *,
+    report: str | None = None,
+    stop: BudgetStatus | None = None,
+) -> dict[str, object]:
+    """Build the delivery facts, with a display report for inline tools or a separate error for headless."""
+    if report is None:
+        outcome = {"report": run.result} if run.state is WorkflowRunState.COMPLETED else {"error": run.error}
+    else:
+        raw = run.outcome_text()
+        # "notices" is reserved for updates from other background jobs.
+        outcome = {"report": raw, **({"notice": report.removesuffix(f"\n\n{raw}")} if report != raw else {})}
+    nodes = [node for node in store.nodes(run.run_id, light=True) if not node.stale and node.kind != "group"]
+    used = store.usage_summary(
+        run.run_id,
+        attempt=run.attempt,
+        current_generations={node.key: node.generation for node in nodes},
+    )
+    return {
+        "run_id": run.run_id,
+        "status": run.state.value,
+        **outcome,
+        "runtime": workflow_runtime_facts(run, run_usage(store, run.run_id, root_summary=used)),
+        "nodes": [
+            {"id": f"n{node.seq}", "kind": node.kind, **node_runtime_facts(node, used.by_node.get(node.key, {}))}
+            for node in nodes[:_RESULT_NODES]
+        ],
+        "node_count": len(nodes),
+        "details": 'Use workflow_read(action="get", nodes="all") or workflow_read(action="node") with this run_id.',
+        **({"budget_stopped": stop} if stop is not None else {}),
+    }
+
+
 def workflow_cost_limit(value: object) -> float | None:
     """Validate a workflow cap, reporting invalid input as a workflow error."""
     try:
@@ -375,19 +482,37 @@ def workflow_cost_limit(value: object) -> float | None:
         raise WorkflowRunStoreError(str(exc)) from exc
 
 
-def budget_exceeded(store: WorkflowRunStore, run: WorkflowRun) -> str | None:
-    """Return the stop reason when the run, an ancestor, or a bound ledger has reached its cap."""
+def _cost_limit_reason(spent: float, cap: float) -> str:
+    return _OVER_BUDGET.format(spent=usd(spent), limit=usd(cap))
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowBudgetCutoff:
+    """The evidence for a workflow cutoff, including durable spend from earlier attempts."""
+
+    limit: BudgetLimit
+
+    @property
+    def reason(self) -> str:
+        """Keep the human-readable error paired with the spend and cap that caused it."""
+        return _cost_limit_reason(self.limit.spent_usd, self.limit.cap_usd)
+
+
+def budget_exceeded(store: WorkflowRunStore, run: WorkflowRun) -> WorkflowBudgetCutoff | None:
+    """Return the reached cap of the run, an ancestor, or a bound ledger."""
     current: WorkflowRun | None = run
     while current is not None:
         if current.max_cost_usd is not None:
             spent = run_usage(store, current.run_id)["cost_usd"]
             if limit_reached(spent, current.max_cost_usd):
-                return _OVER_BUDGET.format(spent=usd(spent), limit=usd(current.max_cost_usd))
+                return WorkflowBudgetCutoff(BudgetLimit("explicit_cap", spent, current.max_cost_usd))
         # A ledger created for the workflow's own durable ceiling is not an additional cap.
-        if (binding := lookup_workflow_budget_binding(current.run_id)) is not None and binding.has_outer_cap:
-            meter = binding.budget.meter_snapshot()
-            if meter.spent_usd is not None and limit_reached(meter.spent_usd, meter.limit_usd):
-                return _OVER_BUDGET.format(spent=usd(meter.spent_usd), limit=usd(meter.limit_usd))
+        if (
+            (binding := lookup_workflow_budget_binding(current.run_id)) is not None
+            and binding.has_outer_cap
+            and (stop := binding.budget.exhausted_run_limit()) is not None
+        ):
+            return WorkflowBudgetCutoff(stop)
         current = store.get_run(current.parent_run_id) if current.parent_run_id is not None else None
     return None
 

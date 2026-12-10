@@ -29,14 +29,8 @@ from mindroom.background_tasks import (
     run_blocking_until_complete,
     run_coroutine_until_complete,
 )
-from mindroom.budgets.run_budget import (
-    current_run_cost_budget,
-    current_wall_time_budget,
-    wall_time_budget_scope,
-    workflow_budget_reporting,
-    workflow_budget_stopped,
-)
-from mindroom.delegation.lifecycle import bind_child_run, running_child_run
+from mindroom.budgets.run_budget import current_wall_time_budget, wall_time_budget_scope
+from mindroom.delegation.lifecycle import bind_child_run, budget_for_child_admission, running_child_run
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.failure_text import failure_text
 from mindroom.file_locks import wait_for_exclusive_lock
@@ -74,7 +68,11 @@ from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.tool_hooks import check_external_tool_result, given_secret_masker
 from mindroom.workflow_runs.agent_nodes import AgentRuntime
 from mindroom.workflow_runs.engine import WorkflowEngine
-from mindroom.workflow_runs.limits import receive_workflow_attempt_cost
+from mindroom.workflow_runs.limits import (
+    receive_workflow_attempt_cost,
+    received_workflow_budget_stop,
+    workflow_delivery,
+)
 from mindroom.workflow_runs.models import TERMINAL_RUN_STATES, WorkflowRunState
 from mindroom.workflow_runs.peer_delivery import workflow_peer_engine_scope
 from mindroom.workflow_runs.start import masked_failure_error, reserve_workflow, start_workflow_hooks, workflow_limits
@@ -538,11 +536,6 @@ async def _open_gateway(
     return bind
 
 
-def _run_report(run: WorkflowRun, **extra: object) -> str:
-    outcome = {"report": run.result} if run.state is WorkflowRunState.COMPLETED else {"error": run.error}
-    return json.dumps({"run_id": run.run_id, "status": run.state.value, **outcome, **extra}, ensure_ascii=False)
-
-
 async def execute_tool_workflow(
     context: DetachedToolRuntime,
     arguments: Mapping[str, Any],
@@ -564,7 +557,8 @@ async def execute_tool_workflow(
         resume=resume,
     ) as (run, store):
         await receive_workflow_attempt_cost(store, run, nested=False)
-        return _run_report(run)
+        stop = received_workflow_budget_stop(context.config, run.budget_stop)
+        return await run_blocking_until_complete(partial(workflow_delivery, store, run, stop=stop))
 
 
 def _failed_workflow_outcome(text: str) -> BackgroundOutcome:
@@ -605,15 +599,14 @@ def prepare_workflow_job(
     async def operation() -> BackgroundOutcome:
         mask = await given_secret_masker(context.execution_identity, context.runtime_paths)
         try:
-            with workflow_budget_reporting():
-                return await execute(mask)
+            return await execute(mask)
         except Exception as error:
             return _failed_workflow_outcome(mask(failure_text(error)))
 
     async def execute(mask: Callable[[str], str]) -> BackgroundOutcome:
-        budget = current_run_cost_budget()
-        if budget is not None and budget.children_exhausted:
-            raise WorkflowRunStoreError(budget.child_refusal())
+        budget, remaining, scope_key = budget_for_child_admission(context.config)
+        if budget is not None and remaining <= 0:
+            raise WorkflowRunStoreError(budget.child_refusal(scope_key))
         after = await start_workflow_hooks(context, dict(arguments), mask_failure=mask)
         reporting = _JobReporting(partial(admitted, mask), partial(runtime.publish_progress_revision, job_id))
         try:
@@ -628,11 +621,9 @@ def prepare_workflow_job(
                 job_reporting=reporting,
             ) as (run, store):
                 await receive_workflow_attempt_cost(store, run, nested=False)
-                text = (
-                    _run_report(run, budget_stopped=budget.format_budget_status(stopped=True))
-                    if budget is not None and workflow_budget_stopped(run.run_id)
-                    else _run_report(run)
-                )
+                # The originating turn owns the live spend and receipt. Consumption adds the receiving turn's
+                # budget headroom to the persisted binding facts, without charging this workflow a second time.
+                text = await run_blocking_until_complete(partial(workflow_delivery, store, run, stop=run.budget_stop))
             checked = await check_external_tool_result(
                 execution_identity=context.execution_identity,
                 config=context.config,

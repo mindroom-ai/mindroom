@@ -19,7 +19,7 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.database_runtime import clear_pinned_database_settings, pin_database_settings
 from mindroom.postgres_utils import PostgresPoolSettings
 from mindroom.session_storage.postgres_backend import PostgresBackend as SessionPostgresBackend
-from mindroom.workflow_runs import peers
+from mindroom.workflow_runs import peers, postgres_backend
 from mindroom.workflow_runs.models import WorkflowNodeState
 from mindroom.workflow_runs.postgres_backend import PostgresBackend, PostgresConnection
 from mindroom.workflow_runs.store import WorkflowRunStore, WorkflowRunStoreError, open_workflow_run_store
@@ -91,7 +91,7 @@ def test_generation_guard_is_readonly_and_rejects_future_schema(tmp_path: Path, 
             list(workers.map(bootstrap, range(4)))
         row = raw.execute(sql.SQL("SELECT version, generation FROM {} WHERE singleton = 1").format(meta)).fetchone()
         assert row is not None
-        assert row[0] == 1
+        assert row[0] == 2
         generation = UUID(row[1])
         assert generation.version == 4
         with pytest.raises(WorkflowRunStoreError, match="generation is missing or does not match"):
@@ -104,6 +104,51 @@ def test_generation_guard_is_readonly_and_rejects_future_schema(tmp_path: Path, 
             with pytest.raises(WorkflowRunStoreError, match="newer MindRoom"):
                 WorkflowRunStore.from_database(opening, sqlite_path=path)
     assert not path.exists()
+
+
+@pytest.mark.parametrize("pinned_open", [True, False], ids=["pinned", "unpinned"])
+def test_workflow_store_upgrades_v1_and_preserves_generation(
+    tmp_path: Path,
+    postgres_journal_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    pinned_open: bool,
+) -> None:
+    """Only a matching pin can upgrade; v2 works even with a read-only pin."""
+    from psycopg import connect, sql  # noqa: PLC0415 - optional postgres extra
+    from psycopg.conninfo import make_conninfo  # noqa: PLC0415
+
+    target = postgres_schema_target(postgres_journal_url, prefix="workflow_upgrade")
+    settings, path = target.store_database(), tmp_path / "unused.sqlite3"
+    meta = sql.Identifier(target.schema, "workflow_schema")
+    with closing(WorkflowRunStore.from_database(settings, sqlite_path=path)) as store:
+        run, _ = store.reserve_run(_run())
+    with connect(target.database_url) as raw:
+        raw.execute(
+            sql.SQL("ALTER TABLE {} DROP budget_stop_json").format(sql.Identifier(target.schema, "workflow_runs")),
+        )
+        old = raw.execute(sql.SQL("UPDATE {} SET version = 1 RETURNING generation").format(meta)).fetchone()
+    assert old is not None
+    pinned = replace(settings, expected_generation=UUID(old[0]))
+    read_only_url = make_conninfo(target.database_url, options="-c default_transaction_read_only=on")
+    read_only = replace(pinned, database_url=read_only_url)
+    with pytest.raises(WorkflowRunStoreError, match="generation is missing or does not match"):
+        WorkflowRunStore.from_database(replace(read_only, expected_generation=uuid4()), sqlite_path=path)
+    with pytest.raises(WorkflowRunStoreError, match="schema 1 needs a writable upgrade"):
+        WorkflowRunStore.from_database(read_only, sqlite_path=path)
+    with connect(target.database_url) as raw:
+        assert raw.execute(sql.SQL("SELECT version, generation FROM {}").format(meta)).fetchone() == (1, old[0])
+
+    with closing(WorkflowRunStore.from_database(pinned if pinned_open else settings, sqlite_path=path)) as reopened:
+        assert reopened.get_run(run.run_id) == run
+        reopened.note_budget_stop(run.run_id, run.epoch, run.owner, {"binding_cap_usd": 1.0}, terminal=False)
+    with connect(target.database_url) as raw:
+        assert raw.execute(sql.SQL("SELECT version, generation FROM {}").format(meta)).fetchone() == (2, old[0])
+    with closing(WorkflowRunStore.from_database(read_only, sqlite_path=path)) as guard:
+        assert guard.get_run(run.run_id).budget_stop == {"binding_cap_usd": 1.0}
+    monkeypatch.setattr(postgres_backend, "_PG_SCHEMA_VERSION", 1)
+    with pytest.raises(WorkflowRunStoreError, match=r"is from a newer MindRoom \(schema 2\)\."):
+        WorkflowRunStore.from_database(settings, sqlite_path=path)
 
 
 def test_both_stores_can_bootstrap_the_same_absent_schema(tmp_path: Path, postgres_journal_url: str) -> None:

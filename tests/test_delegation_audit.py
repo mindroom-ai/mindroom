@@ -33,9 +33,10 @@ from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT, is_recovere
 from mindroom.history.storage import new_scope_session
 from mindroom.history.types import HistoryScope
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import TextDelta
-from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
+from mindroom.llm.runs import CHILD_BUDGET_STOP, CHILD_CONTEXT_PEAK, RunRecord, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import MessageMetrics, RunMetrics, TokenCounts
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -50,6 +51,8 @@ from tests.support.sessions import record_store_threads
 
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
+
+_CHILD_MODEL = MessageMeta(model=ModelProvenance("test-model", "test-provider"))
 
 
 def _config() -> Config:
@@ -312,7 +315,10 @@ async def test_a_child_recovery_stops_keeps_its_text_and_stores_why_it_stopped_a
         "Half of the report is inspected.",
         "Restarted",
     )
-    assert (child.status, child.result) == (status, "Restarted")
+    assert (child.status, child.result) == (
+        status,
+        "Restarted\n\nPartial text (not a final answer):\nHalf of the report is inspected.",
+    )
     # A settlement that reads the stored row reports why the child stopped, as the recovery did.
     assert stored.handover_content == "Restarted"
 
@@ -336,6 +342,7 @@ async def test_a_child_recovery_settles_a_completed_run_with_the_usage_its_turn_
         agent_id="child",
         status=RunStatus.completed,
         content="Report written.",
+        messages=[Message(role="assistant", content="Report written.", meta=_CHILD_MODEL)],
         metrics=RunMetrics(tokens=TokenCounts(input_tokens=120, output_tokens=9)),
         metadata=with_prior_usage(None, {"run-1": RunMetrics(tokens=TokenCounts(input_tokens=100, output_tokens=5))}),
     )
@@ -381,9 +388,9 @@ async def test_a_child_recovery_reads_and_rewrites_its_run_in_the_database_s_lan
 @pytest.mark.parametrize(
     ("status", "result"),
     [
-        (RunStatus.completed, ("completed", "Agent completed the task but returned no content.")),
-        (RunStatus.cancelled, ("cancelled", "Delegation cancelled.")),
-        (RunStatus.error, ("failed", "Delegation failed.")),
+        (RunStatus.completed, ("failed", "Agent returned no terminal answer.")),
+        (RunStatus.cancelled, ("cancelled", "Run ended with status cancelled.")),
+        (RunStatus.error, ("failed", "Run ended with status error.")),
     ],
 )
 async def test_a_child_run_that_ends_without_text_settles_with_a_note_for_how_it_ended(
@@ -405,6 +412,46 @@ async def test_a_child_run_that_ends_without_text_settles_with_a_note_for_how_it
     )
 
     assert (child.status, child.result) == result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision", ["wrap_up", "stop"])
+async def test_restart_recovers_a_budget_decision_from_the_run_before_child_settlement(
+    tmp_path: Path,
+    decision: Literal["wrap_up", "stop"],
+) -> None:
+    """A stored run must not depend on the handle being updated after the last request."""
+    config, paths, child = _config(), test_runtime_paths(tmp_path), _child()
+    await _start(child, config, paths)
+    storage = create_session_storage("child", config, paths, _identity("child", "child-session"))
+    session = new_scope_session(session_id=child.session_id, scope=HistoryScope(kind="agent", scope_id="child"))
+    facts = {"limiting_scope": "explicit_cap", "explicit_cap_usd": 0.10}
+    wrapped = decision == "wrap_up"
+    response = RunRecord(
+        run_id=child.run_id,
+        session_id=child.session_id,
+        user_id="@alice:localhost",
+        agent_id="child",
+        status=RunStatus.completed,
+        messages=[Message(role="assistant", content='{"ok": true}', meta=_CHILD_MODEL)] if wrapped else [],
+        metadata={
+            CHILD_BUDGET_STOP: {"decision": decision, "facts": facts | {"child_remaining_usd": 0.5}},
+            CHILD_CONTEXT_PEAK: 28479,
+        },
+    )
+    assert storage.save_run(session, response, record_usage=False) == "written"
+    assert child.status == "running"
+    assert not child.budget_stopped
+
+    await interrupt_child(child, config=config, runtime_paths=paths, reason="Restarted")
+
+    assert child.budget_stopped
+    assert child.budget_status == facts | {"child_remaining_usd": None, "can_admit_children": True}
+    assert child.runtime_facts["stop_reason"] == "cost_limit"
+    assert child.runtime_facts["ctx_peak_tokens"] == 28479
+    assert (child.status, child.result) == (
+        ("completed", '{"ok": true}') if wrapped else ("failed", "Child stopped at its cost limit.")
+    )
 
 
 # The rows v2026.10.633's recovery stored when it cancelled or failed a paused child that had written text, generated
@@ -486,6 +533,7 @@ async def test_record_child_response_orders_tools_approval_output_usage_and_fini
         session_id=child.session_id,
         status=RunStatus.completed,
         content="final response",
+        messages=[Message(role="assistant", content="final response", meta=_CHILD_MODEL)],
         tools=[completed_tool, resumed_tool],
         metrics=RunMetrics(tokens=TokenCounts(input_tokens=8, output_tokens=4)),
     )
@@ -567,6 +615,7 @@ async def test_a_childs_record_keeps_each_decision_its_resume_answered_with_the_
         session_id=child.session_id,
         status=RunStatus.completed,
         content="final response",
+        messages=[Message(role="assistant", content="final response", meta=_CHILD_MODEL)],
     )
 
     await settle_child_response(
@@ -619,6 +668,7 @@ async def test_a_childs_usage_is_recorded_as_its_reply_would_publish_it(tmp_path
         session_id=child.session_id,
         status=RunStatus.completed,
         content="final response",
+        messages=[Message(role="assistant", content="final response", meta=_CHILD_MODEL)],
         model="claude-test",
         model_provider="VertexAI",
         metrics=metrics,
@@ -674,6 +724,7 @@ async def test_settlement_finishes_a_full_record_with_its_reserved_terminal_even
         session_id=child.session_id,
         status=status,
         content="final response",
+        messages=[Message(role="assistant", content="final response", meta=_CHILD_MODEL)],
         tools=[ToolExecution(tool_call_id="lookup-call", tool_name="lookup", tool_args={}, result="found")],
         metrics=RunMetrics(tokens=TokenCounts(input_tokens=8, output_tokens=4)),
     )
@@ -710,7 +761,13 @@ async def test_a_child_that_edits_its_exported_log_still_settles(tmp_path: Path)
 
     await settle_child_response(
         child,
-        RunRecord(run_id=child.run_id, session_id=child.session_id, status=RunStatus.completed, content="done"),
+        RunRecord(
+            run_id=child.run_id,
+            session_id=child.session_id,
+            status=RunStatus.completed,
+            content="done",
+            messages=[Message(role="assistant", content="done", meta=_CHILD_MODEL)],
+        ),
         config=config,
         runtime_paths=runtime_paths,
     )
@@ -859,7 +916,13 @@ async def test_a_child_whose_last_buffered_output_fails_to_record_still_settles(
         await append_event(owner, handle, event)
 
     monkeypatch.setattr(DelegationRecordOwner, "append_event", refuse_stream_output)
-    finished = RunRecord(run_id=child.run_id, session_id=child.session_id, status=RunStatus.completed, content="done")
+    finished = RunRecord(
+        run_id=child.run_id,
+        session_id=child.session_id,
+        status=RunStatus.completed,
+        content="done",
+        messages=[Message(role="assistant", content="done", meta=_CHILD_MODEL)],
+    )
 
     async def run_child() -> None:
         async with child_run_context(child, config=config, runtime_paths=runtime_paths):
@@ -891,7 +954,13 @@ async def test_a_child_context_ends_even_when_its_settlement_fails(
         raise OSError(msg)
 
     monkeypatch.setattr(DelegationRecordOwner, "finish", refuse_finish)
-    finished = RunRecord(run_id=child.run_id, session_id=child.session_id, status=RunStatus.completed, content="done")
+    finished = RunRecord(
+        run_id=child.run_id,
+        session_id=child.session_id,
+        status=RunStatus.completed,
+        content="done",
+        messages=[Message(role="assistant", content="done", meta=_CHILD_MODEL)],
+    )
 
     async def run_child() -> None:
         async with child_run_context(child, config=config, runtime_paths=runtime_paths):

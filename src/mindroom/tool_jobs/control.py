@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
@@ -15,6 +16,7 @@ __all__ = [
     "JobControl",
     "ReplyToolCalls",
     "counted_tool_call",
+    "current_job_control",
     "current_job_id",
     "current_pending_human_messages",
     "job_checkpoint",
@@ -50,7 +52,7 @@ class ReplyToolCalls:
 
 @dataclass
 class JobControl:
-    """Prevent future tool entry after explicit cancellation."""
+    """Track a job's cancellation and time spent waiting for human decisions."""
 
     cancelled: bool = False
     shutdown: bool = False
@@ -58,6 +60,24 @@ class JobControl:
     reply_stopped: bool = False
     # The managed job this control belongs to; a worker's run-as-job control belongs to none.
     job_id: str | None = None
+    human_wait_seconds: float = 0.0
+    _human_wait_started: float | None = field(default=None, init=False)
+
+    def set_human_waiting(self, waiting: bool, *, now: float | None = None) -> None:
+        """Track the interval during which at least one human decision is pending."""
+        if waiting:
+            if self._human_wait_started is None:
+                self._human_wait_started = time.monotonic() if now is None else now
+        elif self._human_wait_started is not None:
+            self.human_wait_seconds = self.total_human_wait_seconds(now=now)
+            self._human_wait_started = None
+
+    def total_human_wait_seconds(self, *, now: float | None = None) -> float:
+        """Read completed and ongoing human-wait time without changing the clock."""
+        if self._human_wait_started is None:
+            return self.human_wait_seconds
+        current = time.monotonic() if now is None else now
+        return self.human_wait_seconds + max(0.0, current - self._human_wait_started)
 
     def cancel(self, *, shutdown: bool = False) -> None:
         """Prevent tool entry even when the operation catches task cancellation; the first cause stands."""
@@ -140,6 +160,11 @@ def job_checkpoint(*, approval: bool = False) -> None:
     control = _control.get()
     if control is not None:
         control.checkpoint(approval=approval)
+
+
+def current_job_control() -> JobControl | None:
+    """Return the control bound to the current job, if any."""
+    return _control.get()
 
 
 def current_job_id() -> str | None:

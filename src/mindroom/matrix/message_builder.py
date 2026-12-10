@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 from markdown_it import MarkdownIt
 from markdown_it.rules_block import StateBlock, heading, html_block, reference
+from markdown_it.rules_inline import StateInline
 from markdown_it.token import Token
 from mdit_py_plugins.dollarmath import dollarmath_plugin
 from mdit_py_plugins.footnote import footnote_plugin
@@ -27,6 +28,7 @@ from mindroom.constants import (
 )
 from mindroom.matrix.event_info import UNQUOTED_REPLY_RELATION_KEY
 from mindroom.matrix.identity import valid_matrix_server_name
+from mindroom.matrix.inline_dollar_math import match_inline_dollar
 
 __all__ = [
     "DRAFT_ONLY_WAKE_INSTRUCTION",
@@ -508,6 +510,19 @@ def _highlight(code: str, lang: str, _attrs: str) -> str:
     return highlight(code, lexer, _HIGHLIGHT_FORMATTER)
 
 
+def _parse_math_inline(state: StateInline, silent: bool) -> bool:
+    match = match_inline_dollar(state.src, state.pos, state.posMax)
+    if match is None:
+        return False
+    end, content = match
+    if not silent:
+        token = state.push("math_inline", "math", 0)
+        token.content = content
+        token.markup = "$"
+    state.pos = end
+    return True
+
+
 def _render_preserved_math_inline(
     _self: object,
     tokens: list[Token],
@@ -595,6 +610,7 @@ def _build_markdown_renderer(*, enable_footnotes: bool = True) -> MarkdownIt:
         allow_space=False,
         allow_digits=False,
     )
+    renderer.inline.ruler.at("math_inline", _parse_math_inline)
     renderer.add_render_rule("math_inline", _render_preserved_math_inline)
     renderer.add_render_rule("math_block", _render_preserved_math_block)
     if enable_footnotes:

@@ -1,53 +1,81 @@
 """The native goal tools and prompt text for a goal turn."""
 
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, Literal, cast, get_args
+
+from mindroom.constants import OWNER_RUN_METADATA_KEY
 from mindroom.tool_system.owner_tools import OwnerToolOffer
 from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction, ToolGate, ToolOutcome
 from mindroom.tool_system.tool_schema import closed_parameters
 
+if TYPE_CHECKING:
+    from mindroom.llm.runs import AnyRunRecord
+
 __all__ = [
     "GOAL_CONTINUATION_NOTICE_TEXT",
     "GOAL_INSTRUCTIONS",
-    "GOAL_TOOL_OFFER",
+    "GOAL_STATUSES",
     "START_GOAL_TOOL_OFFER",
+    "GoalStatus",
     "is_goal_start",
+    "observed_goal_owner",
+    "persist_goal_outcome",
+    "recorded_goal_status",
+    "stamp_goal_owner",
 ]
 
-_COMPLETE_GOAL_TOOL_NAME = "complete_goal"
+GoalStatus = Literal["achieved", "partial", "blocked"]
+GOAL_STATUSES = get_args(GoalStatus)
 GOAL_INSTRUCTIONS = (
-    "Goal mode is active. Keep working until you achieve the goal. Call `complete_goal` before your final response. "
-    "Only call `complete_goal` early if you are genuinely blocked and cannot make further progress, "
-    "and explain why in your response."
+    "Goal mode is active. Keep working while you can make progress. Before your final response, call "
+    "`complete_goal` with the honest status: `achieved`, `partial`, or `blocked`."
 )
 GOAL_CONTINUATION_NOTICE_TEXT = (
-    "Goal mode is still active. Keep working on the task, or call `complete_goal` if done or blocked."
+    "Goal mode is still active. Keep working on the task, or call `complete_goal` with its status."
 )
 
 
-def _complete_goal() -> str:
-    """Mark the current goal complete before the final response."""
-    return "Goal marked complete. You may now send your final response to the user."
+def recorded_goal_status(value: object) -> GoalStatus | None:
+    """Read only recognized agent-reported outcomes from durable metadata or tool arguments."""
+    return cast("GoalStatus", value) if isinstance(value, str) and value in GOAL_STATUSES else None
 
 
-GOAL_TOOL_OFFER = OwnerToolOffer(
-    toolkit=AdaptedToolkit(
-        name="goal",
-        functions=(
-            ToolFunction(
-                name=_COMPLETE_GOAL_TOOL_NAME,
-                description=_complete_goal.__doc__,
-                parameters=closed_parameters(_complete_goal, {"type": "object", "properties": {}}),
-                entrypoint=_complete_goal,
-                direct_only=True,
-                owner_run_option="goal",
-                offer_background_after=False,
-                offer_output_path=False,
-                allow_output_files=False,
-            ),
-        ),
-        instructions=None,
-    ),
-    minimal_wire_policy="always",
-)
+def observed_goal_owner(record: AnyRunRecord) -> Mapping[str, Any] | None:
+    """Read a valid owner marker, folding in any new native completion without losing other fields."""
+    owner = (record.metadata or {}).get(OWNER_RUN_METADATA_KEY)
+    if (
+        record.parent_run_id is not None
+        or not isinstance(owner, Mapping)
+        or owner.get("option") != "goal"
+        or not isinstance(invocation := owner.get("invocation"), str)
+        or not invocation
+    ):
+        return None
+    if owner.get("fulfilled") is not True:
+        for tool in reversed(record.tools or ()):
+            if tool.owner_run_option == "goal" and tool.is_error is False:
+                status = recorded_goal_status((tool.tool_args or {}).get("status"))
+                return {**owner, "fulfilled": True, "goal_status": status}
+    return owner
+
+
+def stamp_goal_owner(metadata: Mapping[str, Any] | None, owner: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Set or clear the owner marker without altering the input metadata."""
+    result = dict(metadata or {})
+    if owner is None:
+        result.pop(OWNER_RUN_METADATA_KEY, None)
+    else:
+        result[OWNER_RUN_METADATA_KEY] = dict(owner)
+    return result
+
+
+def persist_goal_outcome(record: AnyRunRecord) -> None:
+    """Keep the outcome even if a later fold removes the completion call from the transcript."""
+    saved = (record.metadata or {}).get(OWNER_RUN_METADATA_KEY)
+    if (owner := observed_goal_owner(record)) is not None and owner is not saved:
+        record.metadata = stamp_goal_owner(record.metadata, owner)
 
 
 def _start_goal(goal: str) -> ToolOutcome:

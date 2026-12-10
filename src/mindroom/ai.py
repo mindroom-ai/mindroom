@@ -36,6 +36,7 @@ from mindroom.constants import CLAUDE_CODE_PARKED_TTL_SECONDS, GOAL_START_INVOCA
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.execution import delegation_call_job, drive_delegation_stream
 from mindroom.delegation.lifecycle import (
+    child_terminal_answer,
     child_tool_runtime_context,
     note_child_run_id,
     observe_child_event,
@@ -866,6 +867,7 @@ def _turn_system_messages(build: AgentBuild, ctx: ResponseTurnContext, session_p
         build,
         session_preamble,
         _render_system_enrichment_context(ctx.system_enrichment_items) if ctx.system_enrichment_items else "",
+        meter_enabled=True,
     )
 
 
@@ -1488,8 +1490,10 @@ async def run_delegated_child_response(
         elif result.failed is not None:
             observation.fail_current(redact_sensitive_text(failure_text(result.failed.reply.error)))
     record = None if observation is None else observation.current_record()
-    # A child a config reload stopped hands its caller what its settlement records, not its unfinished text.
-    return (reload_stopped_child_result(child, record) if record is not None else None) or result.text
+    if record is None:
+        return result.text
+    stopped = reload_stopped_child_result(child, record)
+    return (child_terminal_answer(record) if stopped is None else None) or record.unfinished_handoff(stopped)
 
 
 def _with_background_tool_jobs(

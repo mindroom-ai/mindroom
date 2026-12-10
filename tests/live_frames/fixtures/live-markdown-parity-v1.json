@@ -111,6 +111,91 @@
       "name": "title tag inside block html",
       "md": "<p>a <title> b</p>",
       "html": "<p>a &lt;title&gt; b</p>"
+    },
+    {
+      "name": "bold currency followed by per-dollar suffix",
+      "md": "Bundle **30%** for **$10.00** vs **$40.00** — **4x lower** (`-75%`) at **90%** (**2.5x** items/$), done.",
+      "html": "<p>Bundle <strong>30%</strong> for <strong>$10.00</strong> vs <strong>$40.00</strong> — <strong>4x lower</strong> (<code>-75%</code>) at <strong>90%</strong> (<strong>2.5x</strong> items/$), done.</p>\n"
+    },
+    {
+      "name": "bold currency followed by unit-per-dollar",
+      "md": "Price dropped from **$10** to **$5** ($/unit).",
+      "html": "<p>Price dropped from <strong>$10</strong> to <strong>$5</strong> ($/unit).</p>\n"
+    },
+    {
+      "name": "currency before inline code containing dollar",
+      "md": "Spent $12.50 on `$HOME/app` and $3.00 on `$PATH`.",
+      "html": "<p>Spent $12.50 on <code>$HOME/app</code> and $3.00 on <code>$PATH</code>.</p>\n"
+    },
+    {
+      "name": "currency does not pair across newline",
+      "md": "Total is $10\nand $20.",
+      "html": "<p>Total is $10<br>\nand $20.</p>\n"
+    },
+    {
+      "name": "bold currency range followed by regional currency",
+      "md": "**Price: $5-10** depending on **US$ exchange rates**.",
+      "html": "<p><strong>Price: $5-10</strong> depending on <strong>US$ exchange rates</strong>.</p>\n"
+    },
+    {
+      "name": "bold price followed by parenthesized regional currency",
+      "md": "**Price: $5** (all prices in **US$ per seat**).",
+      "html": "<p><strong>Price: $5</strong> (all prices in <strong>US$ per seat</strong>).</p>\n"
+    },
+    {
+      "name": "bold rate followed by bold regional currency",
+      "md": "Total: **$5/mo** — **US$** only.",
+      "html": "<p>Total: <strong>$5/mo</strong> — <strong>US$</strong> only.</p>\n"
+    },
+    {
+      "name": "currency before bold inline math",
+      "md": "Pay $5 for **$x$** units.",
+      "html": "<p>Pay $5 for <strong>$x$</strong> units.</p>\n"
+    },
+    {
+      "name": "numeric inline math preserved",
+      "md": "Compute $1 + 2 = 3$, $2x + 3y$, $2 dx$, and $10 \\text{ km}$.",
+      "html": "<p>Compute $1 + 2 = 3$, $2x + 3y$, $2 dx$, and $10 \\text{ km}$.</p>\n"
+    },
+    {
+      "name": "italicized numeric multiplication preserved",
+      "md": "See *$2* (x+1)$* and $2\\sin(x)$.",
+      "html": "<p>See <em>$2* (x+1)$</em> and $2\\sin(x)$.</p>\n"
+    },
+    {
+      "name": "bare currency amounts and rates remain literal",
+      "md": "Prices: $1234$, $1,000.00$, $.50$, $5 USD$, $5-10$, $19.99/mo$.",
+      "html": "<p>Prices: $1234$, $1,000.00$, $.50$, $5 USD$, $5-10$, $19.99/mo$.</p>\n"
+    },
+    {
+      "name": "bold currency range followed by parenthesized regional currency",
+      "md": "**Tickets: $15–25** (US$).",
+      "html": "<p><strong>Tickets: $15–25</strong> (US$).</p>\n"
+    },
+    {
+      "name": "algebraic numeric inline math preserved",
+      "md": "Surface area $2(ab + bc + ca)\\,\\mathrm{cm}^2$, bounds $1 \\le xyz \\le 8$, interval $2x \\in ]0,\\,1[$, and $1 ft = 30.48 cm$.",
+      "html": "<p>Surface area $2(ab + bc + ca)\\,\\mathrm{cm}^2$, bounds $1 \\le xyz \\le 8$, interval $2x \\in ]0,\\,1[$, and $1 ft = 30.48 cm$.</p>\n"
+    },
+    {
+      "name": "currency word followed by bold rate",
+      "md": "It costs $5 USD; rate in **$/unit**.",
+      "html": "<p>It costs $5 USD; rate in <strong>$/unit</strong>.</p>\n"
+    },
+    {
+      "name": "price range followed by bold rate",
+      "md": "It costs $5-10 per seat; rate in **$/unit**.",
+      "html": "<p>It costs $5-10 per seat; rate in <strong>$/unit</strong>.</p>\n"
+    },
+    {
+      "name": "bold price range followed by em-dash rate",
+      "md": "Rates from **$5–10 per seat**—$/unit.",
+      "html": "<p>Rates from <strong>$5–10 per seat</strong>—$/unit.</p>\n"
+    },
+    {
+      "name": "escaped dollar before inline math",
+      "md": "The price is \\$$a_1 + b_1$ per seat.",
+      "html": "<p>The price is $$a_1 + b_1$ per seat.</p>\n"
     }
   ]
 }

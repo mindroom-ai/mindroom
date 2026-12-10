@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from mindroom.config.main import Config
+from mindroom.delegation import background as delegation_background
 from mindroom.delegation.background import (
     delegation_child,
     delegation_outcome,
@@ -563,10 +565,17 @@ async def test_shutdown_keeps_native_result_committed_before_outcome_publication
 
 
 @pytest.mark.asyncio
-async def test_restart_adopts_native_completion_found_by_reconciliation(tmp_path: Path) -> None:
+@pytest.mark.parametrize("receipt_unavailable", [False, True], ids=["no-record", "record-unavailable"])
+async def test_restart_adopts_native_completion_found_by_reconciliation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    receipt_unavailable: bool,
+) -> None:
     """Startup reconciliation is authoritative when native storage proves completion."""
     runtime = await tool_job_runtime(tmp_path)
     child = job_child()
+    raw = '{"ok": true}'
 
     async def operation() -> BackgroundOutcome:
         await asyncio.Event().wait()
@@ -579,14 +588,27 @@ async def test_restart_adopts_native_completion_found_by_reconciliation(tmp_path
 
     async def reconcile(retained: DelegationChild) -> None:
         retained.status = "completed"
-        retained.result = "Exact durable completed answer"
+        retained.result = raw
 
-    restored = await tool_job_runtime(tmp_path, cancel=partial(reconcile_delegation, cleanup=reconcile))
+    recovery = partial(reconcile_delegation, cleanup=reconcile)
+    if receipt_unavailable:
+
+        async def unreadable_receipt(*_args: object, **_kwargs: object) -> str:
+            msg = "The optional audit record is missing."
+            raise FileNotFoundError(msg)
+
+        monkeypatch.setattr(delegation_background, "child_record_receipt", unreadable_receipt)
+        recovery = partial(recovery, config=Config(), runtime_paths=test_runtime_paths(tmp_path))
+    restored = await tool_job_runtime(tmp_path, cancel=recovery)
     try:
         await restored.recover()
         job = await lookup(restored, child.delegation_id, owner=job_owner(), depth=0)
         assert job.status == "completed"
-        assert job.result == "Exact durable completed answer"
+        assert job.result == raw
+        delivery = json.loads(str((await read_result_payload(restored, job)).value))
+        assert delivery["result"] == raw
+        assert delivery["runtime"]["status"] == "completed"
+        assert delivery["receipt"] == f"Subagent ID: {child.subagent_id}"
     finally:
         await restored.shutdown()
 

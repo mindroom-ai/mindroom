@@ -294,9 +294,9 @@ async def test_a_released_wait_answers_with_a_handle_that_names_the_subagent(
             calls(tool_call("job", "wait", action="wait", job_id=handle["job_id"])),
             answer("Read"),
         )
-        result = str(answer_of(read, "wait").content)
-        assert "Exact child result" in result
-        assert f"Subagent ID: {handle['subagent_id']}" in result
+        delivery = json.loads(str(answer_of(read, "wait").content))
+        assert delivery["result"] == "Exact child result"
+        assert f"Subagent ID: {handle['subagent_id']}" in delivery["receipt"]
     finally:
         release.set()
         await conversation.runtime.shutdown()
@@ -311,13 +311,14 @@ async def test_a_waiting_parent_reads_the_childs_answer_and_a_follow_up_continue
     conversation = _Conversation(tmp_path, monkeypatch)
     await conversation.open(answer("First answer"), answer("Second answer"))
     try:
-        first = str(answer_of(await conversation.reply(_delegate("first"), answer("Done")), "first").content)
-        assert first.startswith("First answer")
-        subagent_id = first.rsplit("Subagent ID: ", 1)[1].strip()
+        reply = await conversation.reply(_delegate("first"), answer("Done"))
+        first = json.loads(str(answer_of(reply, "first").content))
+        assert first["result"] == "First answer"
+        subagent_id = first["receipt"].rsplit("Subagent ID: ", 1)[1].strip()
         follow_up = calls(tool_call("continue_subagent", "again", subagent_id=subagent_id, message="And now?"))
-        second = str(answer_of(await conversation.reply(follow_up, answer("Done")), "again").content)
-        assert second.startswith("Second answer")
-        assert second.endswith(f"Subagent ID: {subagent_id}")
+        second = json.loads(str(answer_of(await conversation.reply(follow_up, answer("Done")), "again").content))
+        assert second["result"] == "Second answer"
+        assert second["receipt"].endswith(f"Subagent ID: {subagent_id}")
         (_, resumed) = conversation.agents.models["code"].requests
         assert [message.content for message in resumed.messages if message.role == "assistant"][-1] == "First answer"
         jobs = conversation.runtime.retained_jobs()
@@ -477,9 +478,9 @@ async def test_a_subagent_a_restart_stopped_continues_from_its_own_calls_and_its
                 calls(tool_call("job", "wait", action="wait", job_id=handle["job_id"])),
                 answer("Read"),
             )
-            result = str(answer_of(read, "wait").content)
-            assert result.startswith("Continued")
-            assert f"Subagent ID: {handle['subagent_id']}" in result
+            delivery = json.loads(str(answer_of(read, "wait").content))
+            assert delivery["result"] == "Continued"
+            assert f"Subagent ID: {handle['subagent_id']}" in delivery["receipt"]
         finally:
             await conversation.close()
 
@@ -1960,7 +1961,7 @@ async def test_subagent_calls_of_one_step_run_together(
             ),
             answer("Both done"),
         )
-        assert {str(answer_of(record, call_id).content).split("\n")[0] for call_id in ("first", "second")} == {
+        assert {json.loads(str(answer_of(record, call_id).content))["result"] for call_id in ("first", "second")} == {
             "One",
             "Two",
         }
@@ -2004,8 +2005,9 @@ async def test_two_follow_ups_to_one_subagent_in_one_step_run_once(
     conversation = _Conversation(tmp_path, monkeypatch)
     await conversation.open(answer("First answer"), [Await(release.wait), *answer("Follow-up answer")], answer("Never"))
     try:
-        first = str(answer_of(await conversation.reply(_delegate("first"), answer("Done")), "first").content)
-        subagent_id = first.rsplit("Subagent ID: ", 1)[1].strip()
+        reply = await conversation.reply(_delegate("first"), answer("Done"))
+        first = json.loads(str(answer_of(reply, "first").content))
+        subagent_id = first["receipt"].rsplit("Subagent ID: ", 1)[1].strip()
         monkeypatch.setattr(delegate_tools, "resolve_follow_up_target", resolve_together)
         monkeypatch.setattr(delegation_execution, "reserve_child_turn", reserve_new)
         record = await conversation.reply(
@@ -2015,8 +2017,8 @@ async def test_two_follow_ups_to_one_subagent_in_one_step_run_once(
             ),
             answer("Done"),
         )
-        answers = [str(answer_of(record, "again").content), str(answer_of(record, "twice").content)]
-        assert sum(answer.startswith("Follow-up answer") for answer in answers) == 1
+        answers = [json.loads(str(answer_of(record, call_id).content))["result"] for call_id in ("again", "twice")]
+        assert answers.count("Follow-up answer") == 1
         assert sum(answer.startswith(f"Delegation to 'code' failed: {SUBAGENT_BUSY}") for answer in answers) == 1
         assert len(conversation.agents.models["code"].requests) == 2
     finally:
@@ -2035,7 +2037,7 @@ async def test_a_copied_subagent_call_never_starts_a_second_child(
     try:
         record = await conversation.reply(_delegate("same"), _delegate("same"), answer("Done"))
         answered = [str(message.content) for message in record.messages or () if message.tool_call_id == "same"]
-        assert answered[0].startswith("Only answer")
+        assert json.loads(answered[0])["result"] == "Only answer"
         assert answered[1] == "Tool job is not available in this conversation."
         assert len(conversation.agents.models["code"].requests) == 1
         assert len(conversation.runtime.retained_jobs()) == 1

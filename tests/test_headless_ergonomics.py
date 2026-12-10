@@ -425,6 +425,39 @@ async def test_standalone_goal_parses_the_final_block_after_progress(monkeypatch
     assert result.text == f"Checking.\n\n{final}"
 
 
+async def test_headless_first_goal_tool_reports_first_request_spend(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first tool receipt includes usage from the request that issued it."""
+    config = _config(tools=[])
+    config["models"]["default"].update(id="lead-scripted", pricing={"input": 10, "output": 20})
+    model = ScriptedModel(
+        [calls(tool_call("complete_goal", "finish"), metrics=usage(1_000, 2_000)), answer("Done.")],
+        identity=ModelIdentity(id="lead-scripted", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    result = await run_turn(config, agent="coder", prompt="Check the items", goal=True, max_cost_usd=1)
+
+    assert result.completed
+    assert ", $0.05/$1.00 ($0.95 left)" in _sent(model.requests[-1], "tool")
+
+
+async def test_headless_nested_delegate_offer_has_no_matrix_wording(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A real headless child eligible to delegate sees an inline, channel-appropriate schema."""
+    config = _config(delegate_to=["helper"])
+    config["agents"]["helper"] = {"display_name": "Helper", "model": "helper", "delegate_to": ["helper"]}
+    config["models"]["helper"] = {"provider": "openai", "id": "helper"}
+    lead = ScriptedModel(
+        [calls(tool_call("run_subagent", "delegate", agent_name="helper", task="Review")), answer("Done.")],
+    )
+    child = ScriptedModel([answer("Reviewed.")])
+    install_model_providers(monkeypatch, {"default": lead, "helper": child})
+    result = await run_turn(config, agent="coder", prompt="Check the items")
+
+    assert result.completed
+    [delegate] = [tool for tool in child.requests[0].tools if tool.name == "run_subagent"]
+    assert "Waits inline." in delegate.description
+    assert "Matrix" not in delegate.description
+
+
 async def test_minimal_goal_offers_completion_next_to_bash(monkeypatch: pytest.MonkeyPatch) -> None:
     """An empty agent tool list still gets the native goal tool next to the inherited Bash entry point."""
     model = ScriptedModel(_goal_steps("finish", "Done."))

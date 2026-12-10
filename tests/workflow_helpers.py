@@ -44,6 +44,7 @@ from mindroom.config.main import Config
 from mindroom.config.memory import MemoryConfig
 from mindroom.config.models import DefaultsConfig, ModelConfig, ModelPricing
 from mindroom.constants import RuntimePaths
+from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.workflow import WorkflowTools
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
@@ -1069,7 +1070,7 @@ class WorkflowStack:
         call_id: str | None = None,
         **arguments: object,
     ) -> str:
-        """Make one model call of the `workflow` toolkit through job admission, as a turn in *context* does.
+        """Make one model call of `workflow` or its job controls through admission, as a turn in *context* does.
 
         A call that fails raises `CallFailed` with the text the model would read.
 
@@ -1080,7 +1081,11 @@ class WorkflowStack:
         context = context or self.context
         toolkit = WorkflowTools(context.config)
         toolkit.tool_construction = ToolConstruction("workflow", None)
-        tools = toolkit_job_tools(toolkit, authored_name="workflow").values()
+        tools = toolkit_job_tools(toolkit, authored_name="workflow")
+        if name == "job":
+            controls = JobTools.build((), context.runtime_paths, context.execution_identity, depth=depth, enabled=True)
+            assert controls is not None
+            tools.update(toolkit_job_tools(controls, authored_name="job"))
         returned = asyncio.Event()
         held = _CALL_RETURNED.set(
             returned
@@ -1091,7 +1096,7 @@ class WorkflowStack:
             async with execution_resources():
                 with tool_runtime_context(context):
                     outcome = await call_job_tool(
-                        job_actor(*tools, name=context.agent_name, depth=depth),
+                        job_actor(*tools.values(), name=context.agent_name, depth=depth),
                         name,
                         arguments,
                         call_id=call_id or uuid4().hex,
@@ -1109,9 +1114,15 @@ class WorkflowStack:
         await nodes_module.finish(self.engine, self.attempt, result=result, error=error)
         await self.end_attempt(ScriptRunState.EXITED if error is None else ScriptRunState.FAILED)
 
-    async def collect(self, job: BackgroundJob) -> object:
-        """Return the whole result an ended job delivers to the conversation that started it."""
-        return (await read_result_payload(self.jobs, job)).value
+    async def collect(self, job: BackgroundJob, *, envelope: bool = False) -> object:
+        """Read the delivered report, or the full result envelope when requested."""
+        result = (await read_result_payload(self.jobs, job)).value
+        if not envelope and job.kind == "workflow" and isinstance(result, str):
+            with suppress(json.JSONDecodeError):
+                decoded = json.loads(result)
+                if isinstance(decoded, dict) and "runtime" in decoded:
+                    return decoded["report"]
+        return result
 
     async def restart(self, *, kill: bool = False) -> WorkflowStack:
         """Stop the runtimes and reopen them on the same databases, as a primary restart does.

@@ -390,6 +390,7 @@ class ToolJobRuntimeCoordinator:
         config = self.config_provider()
         return await reconcile_delegation(
             job,
+            config=config,
             cleanup=partial(
                 interrupt_stopped_child,
                 config=config,

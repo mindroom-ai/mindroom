@@ -16,9 +16,11 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from mindroom import _headless_workflow, agents, headless
+from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.event_journal.store import EventJournalStore, ToolJobStore
 from mindroom.headless import HeadlessSession
 from mindroom.hooks.decorators import hook
+from mindroom.llm.provider import ModelIdentity
 from mindroom.redaction import REDACTED
 from mindroom.shell.supervisor import background_script_supervision_supported
 from mindroom.tool_jobs import detached, execution
@@ -39,7 +41,8 @@ from mindroom.workflow_runs import start as workflow_start
 from mindroom.workflow_runs.engine import WorkflowEngine
 from mindroom.workflow_runs.models import WorkflowRunState
 from mindroom.workflow_runs.store import WorkflowRunStore
-from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
+from tests.budget_helpers import priced_model
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.listener_helpers import record_listener_sockets
 from tests.scripted_agent_helpers import APPLICATION_WAIT_TOOL, ApplicationWaitTools, registered_toolkit
 from tests.support.turn_mocks import install_model_providers
@@ -1369,6 +1372,66 @@ async def test_resume_keeps_the_stored_title_behind_workflow_read_policy(
         assert json.loads(saved.job_json)["adapter"]["title"] is None
         assert private_title not in saved.job_json
         assert marker not in saved.job_json
+
+
+@pytest.mark.parametrize("delivery", ["inline", "wait", "collect"])
+async def test_managed_workflow_budget_stop_and_receipt_match_each_delivery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    delivery: str,
+) -> None:
+    """The saved binding facts and receiving ledger agree without charging workflow spend twice."""
+    config = _config("workflow")
+    config["models"]["worker"] = priced_model("worker")
+    finished = asyncio.Event()
+    _watch_endings(monkeypatch, {"Budgeted": finished})
+    source = """\
+from mindroom.workflow import agent
+
+def main(args):
+    agent("First", model="worker")
+    return agent("Second", model="worker")
+"""
+
+    async def receive(request: ModelRequest) -> Sequence[ScriptStep]:
+        if delivery == "wait":
+            handle = json.loads(_result(request, "start"))
+            return calls(_job("wait", "wait", job_id=handle["job_id"]))
+        await finished.wait()
+        return calls(_job("collect", "collect"))
+
+    start = _start(
+        "start",
+        source,
+        title="Budgeted",
+        background_after=30 if delivery == "inline" else 0,
+        max_cost_usd=0.1,
+    )
+    steps = [answer("Done")] if delivery == "inline" else [receive, answer("Done")]
+    lead = _Lead(calls(start), *steps)
+    worker = ScriptedModel(
+        [answer("Finding", usage(100_000, 0))],
+        identity=ModelIdentity(id="worker", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": lead, "worker": worker})
+    async with HeadlessSession(config, agent="coder", storage=tmp_path, max_cost_usd=1) as session:
+        result = await session.send("Run a bounded workflow")
+        assert result.text == "Done"
+        [job] = _job_runtime(session).retained_jobs()
+        persisted = json.loads((await read_result_payload(_job_runtime(session), job)).value)
+    assert len(worker.requests) == 1
+    text = _result(lead.requests[-1], "start" if delivery == "inline" else delivery)
+    report = json.loads(text.split("\n", 1)[1] if delivery == "collect" else text)
+    assert report["status"] == report["runtime"]["status"] == "interrupted"
+    assert report["node_count"] >= 1
+    stop = report["budget_stopped"]
+    assert stop["limiting_scope"] == "explicit_cap"
+    assert stop["binding_spend_usd"] == pytest.approx(0.1)
+    assert stop["child_spend_usd"] == pytest.approx(0.1)
+    assert stop["run_remaining_usd"] == pytest.approx(0.9)
+    assert "run_remaining_usd" not in persisted["budget_stopped"]
+    assert result.run_metadata["run_cost_budget"]["child_spend_usd"] == pytest.approx(0.1)
+    assert float(result.run_metadata[AI_RUN_METADATA_KEY]["cost"]["workflows_usd"]) == pytest.approx(0.1)
 
 
 async def test_detached_inline_autosave_preserves_the_retained_report(

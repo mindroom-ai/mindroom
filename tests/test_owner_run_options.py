@@ -140,7 +140,14 @@ def test_native_only_tools_are_excluded_from_both_nested_surfaces() -> None:
     assert not direct.offer_output_path
     assert not direct.allow_output_files
     assert completion.minimal_wire_policy == "always"
-    assert direct.parameters == {"type": "object", "properties": {}, "required": [], "additionalProperties": False}
+    assert direct.parameters == {
+        "type": "object",
+        "properties": {
+            "status": {"anyOf": [{"type": "string", "enum": ["achieved", "partial", "blocked"]}, {"type": "null"}]},
+        },
+        "required": [],
+        "additionalProperties": False,
+    }
     [instruction] = effects.enrichment
     assert instruction.text == GOAL_INSTRUCTIONS
     assert "complete_goal" in instruction.text
@@ -161,7 +168,13 @@ def test_only_a_successful_native_owner_call_discharges_the_obligation() -> None
     """Prose, a same-named configured call, a failed or unfinished call, and a member receipt cannot count."""
     metadata = owner_run_metadata({"other": 1}, _OWNER)
     plain = ToolExecution(tool_call_id="same-name", tool_name="complete_goal", is_error=False)
-    failed = replace(plain, tool_call_id="failed", owner_run_option="goal", is_error=True)
+    failed = replace(
+        plain,
+        tool_call_id="failed",
+        owner_run_option="goal",
+        is_error=True,
+        tool_args={"status": "achieved"},
+    )
     pending = replace(failed, tool_call_id="pending", is_error=None)
     receipt = replace(plain, tool_call_id="native", owner_run_option="goal")
     member = RunRecord(run_id="member", parent_run_id="leader", metadata=metadata, tools=[receipt])
@@ -176,10 +189,10 @@ def test_only_a_successful_native_owner_call_discharges_the_obligation() -> None
     assert restore_owner_run(member) is None
     assert restore_owner_run(record) == _OWNER
     assert resolve_owner_run(record=record).owner_tool_offers
-    record = replace(record, tools=[plain, failed, pending, receipt])
+    latest = replace(receipt, tool_call_id="latest", tool_args={"status": "blocked"})
+    record = replace(record, tools=[receipt, latest, plain, failed, pending])
     restored = restore_owner_run(TeamRunRecord.from_dict(record.to_dict()))
-    assert restored is not None
-    assert restored.fulfilled
+    assert restored == replace(_OWNER, fulfilled=True, goal_status="blocked")
     assert not resolve_owner_run(restored).owner_tool_offers
     assert owner_run_metadata(metadata, None) == {"other": 1}
     assert restore_owner_run(replace(record, metadata={OWNER_RUN_METADATA_KEY: {"option": "plugin"}})) is None

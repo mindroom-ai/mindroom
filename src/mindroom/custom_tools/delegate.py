@@ -18,7 +18,7 @@ from mindroom.delegation.direct import run_direct_child_turn
 from mindroom.delegation.lifecycle import (
     authorize_delegation,
     budget_for_child_admission,
-    child_budget_result,
+    child_tool_result,
     delegation_cost_limit,
     prepare_child_turn,
 )
@@ -45,6 +45,11 @@ from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_jobs.runtime import ManagedJobToolkit
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.context_scope import current_budget_monitor, current_tool_call, get_tool_runtime_context
+from mindroom.tool_system.output_files import (
+    ToolOutputFileHandled,
+    active_tool_output_file_request,
+    saved_output_envelope,
+)
 from mindroom.tool_system.runtime_context import current_execution_identity, live_plugins
 from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.tool_schema import closed_parameters
@@ -142,9 +147,14 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         }
         description = self._build_run_subagent_description()
         properties = {name: value for name, value in function.parameters["properties"].items() if name not in hidden}
-        caller = self._config.get_agent(self._agent_name)
-        default = caller.default_subagent_model
-        catalog = format_model_catalog(self._config.models, allowed=caller.allowed_subagent_models)
+        default = self._config.get_agent(self._agent_name).default_subagent_model
+        catalog = format_model_catalog(
+            self._config,
+            self._agent_name,
+            self._runtime_paths,
+            execution_identity=self._execution_identity or current_execution_identity(),
+            self_copy=self._authoring,
+        )
         note = (
             f"Omit model on self-copies to use {default} unless the profile sets it."
             if self._authoring and default is not None
@@ -212,11 +222,14 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
     def _build_run_subagent_description(self) -> str:
         """Build the model-facing function description with this caller's allowlist."""
         available_targets = ", ".join(self._delegate_to)
-        thread = "No new Matrix thread." if self._background_jobs_available() else "Waits inline; no new Matrix thread."
+        matrix = self._execution_identity is None or self._execution_identity.channel == "matrix"
+        mode = "" if self._background_jobs_available() else "Waits inline. "
+        if matrix:
+            mode = "No new Matrix thread. " if not mode else "Waits inline; no new Matrix thread. "
         return (
             f"Fresh child; allowed: {available_targets}. Keeps configured tools/workspace/memory, not this conversation. "
-            f"{thread} Returns answer, stable subagent ID and audit ref. Continue with continue_subagent; "
-            "model/mode/prompt persist. Matrix approvals pause the child."
+            f"{mode}Returns answer, stable subagent ID and audit ref. Continue with continue_subagent; "
+            "model/mode/prompt persist." + (" Matrix approvals pause the child." if matrix else "")
         )
 
     async def run_subagent(
@@ -238,7 +251,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         *,
         title: str | None = None,
         max_cost_usd: float | None = None,
-    ) -> str | ToolOutcome:
+    ) -> str | ToolOutcome | ToolOutputFileHandled:
         """Run a fresh subagent and return its response.
 
         Args:
@@ -291,7 +304,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             raise RuntimeError(msg)
         return identity
 
-    async def continue_subagent(self, subagent_id: str, message: str) -> str | ToolOutcome:
+    async def continue_subagent(self, subagent_id: str, message: str) -> str | ToolOutcome | ToolOutputFileHandled:
         """Send a follow-up to an existing subagent and wait for its answer.
 
         Reuses history, tools, workspace, and memory; `subagent_id` belongs to this caller and conversation and persists across restarts (wait for prior turn/approvals first; current permissions apply). Returns answer, same subagent ID, and new audit ref.
@@ -473,9 +486,9 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         arguments: Mapping[str, object],
     ) -> tuple[DelegationChild, Config, str | None] | str:
         """Resolve and authorize one call's child and prepare its turn: the child, its live config, and parent run."""
-        budget, remaining = budget_for_child_admission(self._config)
+        budget, remaining, scope_key = budget_for_child_admission(self._config)
         if budget is not None and remaining <= 0:
-            return budget.child_refusal()
+            return budget.child_refusal(scope_key)
         try:
             max_cost_usd = delegation_cost_limit(arguments.get("max_cost_usd"), remaining_usd=remaining)
         except ValueError as exc:
@@ -540,7 +553,11 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         )
         return child, config, parent.context.run_id if parent is not None else None
 
-    async def _run_direct(self, function_name: str, arguments: Mapping[str, object]) -> str | ToolOutcome:
+    async def _run_direct(
+        self,
+        function_name: str,
+        arguments: Mapping[str, object],
+    ) -> str | ToolOutcome | ToolOutputFileHandled:
         """Run one call's child inside this call, settled by the shared lifecycle owner."""
         prepared = await self._prepare(function_name, arguments)
         if isinstance(prepared, str):
@@ -565,6 +582,25 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         # The turn that made this call receives what the settled child cost.
         direct = child if self._delegation_depth else None
         receive_subagent_cost(child.delegation_id, child.cost_usd, unknown=child.cost_unknown, direct=direct)
-        # The stable child record reference follows the child's answer.
-        text = child_budget_result(child, result.text, result.receipt)
-        return text if result.completed else ToolOutcome(content=text, is_error=True)
+        request = active_tool_output_file_request()
+        # An inherited request belongs to the wrapper's tool, not an in-process call from another toolkit.
+        if request is not None and request.tool_name != function_name:
+            request = None
+        formatted = await child_tool_result(
+            child,
+            result.text,
+            result.receipt,
+            failed=not result.completed,
+            request=request,
+            handoff=result.handoff,
+        )
+        value = (
+            formatted
+            if result.completed
+            else ToolOutcome(
+                content=formatted if isinstance(formatted, str) else json.dumps(formatted),
+                is_error=True,
+                saved_output=saved_output_envelope(formatted),
+            )
+        )
+        return ToolOutputFileHandled(value) if request is not None or isinstance(value, dict) else value

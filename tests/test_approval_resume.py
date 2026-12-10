@@ -8,6 +8,7 @@ each resume publishes.
 
 from __future__ import annotations
 
+import json
 from copy import deepcopy
 from dataclasses import replace
 from functools import partial
@@ -19,7 +20,7 @@ from mindroom.constants import AI_RUN_METADATA_KEY, RECEIVED_DELEGATIONS_KEY
 from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState, child_execution_identity
 from mindroom.event_journal.approval_calls import approval_arguments_digest
 from mindroom.llm.provider import TurnCompleted
-from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
+from mindroom.llm.runs import CHILD_CONTEXT_PEAK, RunRecord, RunStatus, ToolExecution
 from mindroom.response_turn import CompletedApprovalRun
 from mindroom.session_storage.agent_storage import create_session_storage
 from tests.approval_continuation_helpers import receipt_call_ids
@@ -61,6 +62,26 @@ async def _setup_case(case: AgentResume, tmp_path: Path, monkeypatch: pytest.Mon
     run = await setup_case(case, tmp_path, monkeypatch)
     run.config.background_tool_jobs.enabled = False
     return run
+
+
+def _resumed_child_handoff(record: RunRecord) -> str:
+    """Use the settled child's elapsed time while checking the fixed facts in the handoff."""
+    [child] = DelegationState.from_metadata(record.metadata).children
+    facts = child.runtime_facts
+    elapsed = facts["elapsed_seconds"]
+    assert isinstance(elapsed, (float, int))
+    assert elapsed >= 0
+    assert facts["steps"] == 2
+    return json.dumps(
+        {
+            "result": "42",
+            "runtime": {"status": "completed", **facts, "cost_unknown": True},
+            "receipt": (
+                f"Delegation {child.delegation_id} record: helper:.mindroom/delegations/2027-01-15/{child.delegation_id}"
+                f"\nSubagent ID: {child.subagent_id}"
+            ),
+        },
+    )
 
 
 def _without_published_metadata(record: RunRecord, *keys: str) -> dict[str, object]:
@@ -143,7 +164,11 @@ async def test_a_paused_delegation_resumes_its_child_and_then_the_parent(
     # Each resumed run stores the receipt its request sent, after the decided call's result.
     child_receipt = run.helper.requests[-1].messages[-1]
     assert receipt_call_ids(run.helper.requests[-1]) == [child_call["id"]]
-    assert settled(child_record) == settled(
+    child_metadata = dict(child_record.metadata or {})
+    context_peak = child_metadata.pop(CHILD_CONTEXT_PEAK, None)
+    assert type(context_peak) is int
+    assert context_peak > 0
+    assert settled(replace(child_record, metadata=child_metadata)) == settled(
         as_stored(
             resumed(
                 paused_child,
@@ -155,10 +180,8 @@ async def test_a_paused_delegation_resumes_its_child_and_then_the_parent(
         ),
     )
     # The parent's delegation is answered with the child's answer and its record, as an externally executed result.
-    handed_over = (
-        f"42\n\nDelegation {child.delegation_id} record: helper:.mindroom/delegations/2027-01-15/{child.delegation_id}"
-        f"\nSubagent ID: {child.subagent_id}"
-    )
+    stored = run.stored()
+    handed_over = _resumed_child_handoff(stored)
     call, waiting = waiting_call(run.paused)
     [request] = run.code.requests
     expected = as_stored(
@@ -170,14 +193,21 @@ async def test_a_paused_delegation_resumes_its_child_and_then_the_parent(
             model_calls=2,
         ),
     )
-    stored = run.stored()
     assert settled(replace(stored, metadata=None)) == settled(replace(expected, metadata=None))
     # The parent's delegation state settles the child with its answer, ran its after-call hook, and waits on nothing;
     # the rest of its run metadata stays.
     paused_state = DelegationState.from_metadata(run.paused.metadata)
     assert DelegationState.from_metadata(stored.metadata) == replace(
         paused_state,
-        children=[replace(child, status="completed", result="42", own_cost_unknown=True)],
+        children=[
+            replace(
+                child,
+                status="completed",
+                result="42",
+                own_cost_unknown=True,
+                runtime_facts=DelegationState.from_metadata(stored.metadata).children[0].runtime_facts,
+            ),
+        ],
         hooks={call_id: replace(hook, after_called=True) for call_id, hook in paused_state.hooks.items()},
         pending_tools=[],
         pending_tool_sources={},
@@ -191,7 +221,7 @@ async def test_a_paused_delegation_resumes_its_child_and_then_the_parent(
     # The parent reads the child's answer where it read the pause, on its own stored request, then the receipt.
     assert [message.role for message in request.messages] == ["system", "user", "assistant", "tool", "user"]
     assert request.messages[-2].tool_call_id == "call-delegate-approved"
-    assert str(request.messages[-2].content).startswith("42")
+    assert request.messages[-2].content == handed_over
     # The parent holds no such call, so it reads the card's id for the child's approved call.
     assert receipt_call_ids(request) == [call.tool_call_id for call in run.calls()]
 
@@ -263,10 +293,7 @@ async def test_a_resume_sends_each_model_its_stored_request_then_its_decided_res
         }
     else:
         [child] = children
-        handed_over = (
-            f"42\n\nDelegation {child.delegation_id} record: helper:.mindroom/delegations/2027-01-15/"
-            f"{child.delegation_id}\nSubagent ID: {child.subagent_id}"
-        )
+        handed_over = _resumed_child_handoff(run.stored())
         expected = {
             "helper-model": [
                 ("tool", "call-helper-multiply-approved", _PRODUCT_RESULT, False),

@@ -64,7 +64,7 @@ from mindroom.llm.provider import (
     commits_attempt,
 )
 from mindroom.llm.request_identity import request_prefixes
-from mindroom.llm.runs import RunRecord, RunRequirement, joined_texts
+from mindroom.llm.runs import RUN_LOOP_STOP_DETAIL, RUN_LOOP_STOP_REASON, RunRecord, RunRequirement, joined_texts
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.context_scope import turn_disallows_tools
@@ -483,6 +483,17 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
         if not await _accept_response(state, progress, tracker, hooks, request, message, steer):
             break
         if not message.tool_calls:
+            if isinstance(record, RunRecord):
+                if turn.stop_reason in ("output_limit", "incomplete", "content_filter", "refusal"):
+                    record.metadata = {**(record.metadata or {}), RUN_LOOP_STOP_REASON: turn.stop_reason}
+                elif (
+                    turn.stop_reason in (None, "end")
+                    and record.metadata is not None
+                    and message.meta.cut_off_text is None
+                    and message.authored_text().strip()
+                ):
+                    record.metadata.pop(RUN_LOOP_STOP_REASON, None)
+                    record.metadata.pop(RUN_LOOP_STOP_DETAIL, None)
             if (continuation := await _continue_after_text(hooks, state, turn)) is None:
                 break
             continue
@@ -554,6 +565,8 @@ def _end_for_failing_tool(tool_name: str, state: LoopState, progress: _Progress)
     tool = state.record.failing_tools[tool_name]
     logger.warning("failing_tool_ended_run", entity=_entity(state.record), tool_name=tool_name)
     text = failing_tool_stop_text(tool_name, tool)
+    if isinstance(record := state.record, RunRecord):
+        record.metadata = {**(record.metadata or {}), RUN_LOOP_STOP_REASON: "failing_tool", RUN_LOOP_STOP_DETAIL: text}
     _add_text(text, state, progress)
     return TextDelta(text)
 

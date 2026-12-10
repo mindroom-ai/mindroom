@@ -970,7 +970,8 @@ async def test_session_owns_model_started_workflows_across_sends(
         assert (await session.send("Start a workflow")).text == "Started"
         start = json.loads(_last_tool_result(model.requests[-1]))
         run_id = start["run_id"]
-        assert start == {"run_id": run_id, "status": "completed", "report": "node report"}
+        assert (start["status"], start["report"], start["node_count"]) == ("completed", "node report", 1)
+        assert "error" not in start
         assert "background_after" in next(
             spec.parameters["properties"] for spec in model.requests[0].tools if spec.name == "workflow_write"
         )
@@ -1004,7 +1005,9 @@ async def test_session_owns_model_started_workflows_across_sends(
                 source="def main(args): return 42",
             ),
         )
-        assert json.loads(resumed) == {"run_id": run_id, "status": "completed", "report": 42}
+        resumed = json.loads(resumed)
+        assert (resumed["run_id"], resumed["status"], resumed["report"]) == (run_id, "completed", 42)
+        assert "error" not in resumed
         [blocked] = await ask(
             session,
             tool_call("code_mode", "monty", code="print(tool('workflow.workflow_read', action='help'))"),

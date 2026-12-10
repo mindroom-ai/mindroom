@@ -561,7 +561,6 @@ def _warn_if_unpriced(config: Config, model_name: str, budget: RunCostBudget) ->
     if is_priced_model(config, model_name):
         return
     logger.warning("headless_cost_budget_unpriced_model", model=model_name, max_cost_usd=budget.max_cost_usd)
-    budget.record_spend("", None, is_child=False, unknown=True)
 
 
 def _validate_goal(goal: object, *, allow_none: bool = False) -> None:
@@ -623,13 +622,21 @@ class _TurnControl:
         if budget is None or record is None:
             return False
         self.record = record
-        cost, unknown, _ = price_run_usage(
+        prices = model_prices(self.config)
+        cost, unknown, priced = price_run_usage(
             record.metrics,
             record.provider_calls,
             model_provider=record.model_provider,
             model_id=record.model,
-            prices=model_prices(self.config),
+            prices=prices,
         )
+        if (
+            not cost
+            and record.model_calls
+            and (record.model_provider, record.model) not in prices
+            and all(call.cost_usd is None for call in priced)
+        ):
+            cost, unknown = None, True
         budget.record_spend(record.run_id, cost, is_child=False, unknown=unknown)
         if not self.budget_stopped and budget.remaining_run_usd <= 0:
             self.budget_stopped = True
@@ -1739,6 +1746,10 @@ def _workflow_arguments(
 
 def _workflow_result(run: WorkflowRun, store: WorkflowRunStore) -> HeadlessWorkflowResult:
     nodes = store.nodes(run.run_id, light=True)
+    usage = run_usage(store, run.run_id)
+    # These facts are part of tool-result receipts, not the existing Python API usage shape.
+    usage.pop("steps", None)
+    usage.pop("ctx_peak_tokens", None)
     return HeadlessWorkflowResult(
         run.run_id,
         run.state,
@@ -1748,7 +1759,7 @@ def _workflow_result(run: WorkflowRun, store: WorkflowRunStore) -> HeadlessWorkf
             HeadlessWorkflowNode(f"n{n.seq}", n.key, n.kind, n.label, n.name, n.state, n.generation, n.cached)
             for n in nodes
         ),
-        HeadlessWorkflowUsage(**run_usage(store, run.run_id)),
+        HeadlessWorkflowUsage(**usage),
     )
 
 

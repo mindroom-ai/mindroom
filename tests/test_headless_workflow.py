@@ -31,9 +31,10 @@ from mindroom.budgets.run_budget import (
     run_cost_budget_scope,
 )
 from mindroom.config.models import TOOL_PRESETS
-from mindroom.constants import resolve_runtime_paths
+from mindroom.constants import resolve_runtime_paths, workflow_agent_scratch_dir
 from mindroom.custom_tools import workflow as workflow_tools
 from mindroom.custom_tools.workflow import _detached_store, _resumption
+from mindroom.delegation.lifecycle import running_child_id
 from mindroom.file_locks import advisory_file_lock
 from mindroom.headless import (
     HeadlessConfigError,
@@ -48,6 +49,7 @@ from mindroom.headless import (
 )
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.types import EVENT_TOOL_RESULT_TRANSFORM
+from mindroom.llm.messages import is_context_gauge_message
 from mindroom.llm.provider import ModelIdentity
 from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.providers import model_http_client
@@ -586,6 +588,69 @@ def main(args):
     assert result.usage.input_tokens > 0
     assert result.usage.output_tokens > 0
     assert result.usage.cost_unknown
+
+
+@pytest.mark.asyncio
+async def test_workflow_agent_shell_scratch_is_private_and_reused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Parallel nodes get separate scratch, while two asks of one spawned session share it."""
+    config = _config("workflow", "shell")
+    config["models"] = _header_config("chat")["models"]
+    source = """
+from mindroom.workflow import agent, parallel, spawn
+
+def main(args):
+    session = spawn("session")
+    parallel([lambda: session.ask("Write cobalt"), lambda: agent("Write amber", name="sibling")])
+    return session.ask("Read the marker")
+"""
+    prompts: dict[str, list[str]] = {"session": [], "sibling": []}
+
+    def respond(request: httpx2.Request) -> _Reply:
+        messages = json.loads(request.content)["messages"]
+        name = request.headers["x-name"]
+        last = messages[-1]
+        task = [message["content"] for message in messages if message["role"] == "user"][-1]
+        if last["role"] == "tool":
+            if "Read the marker" in task:
+                assert "cobalt" in str(last["content"])
+                return "read cobalt"
+            return "done"
+        prompts[name].append("\n".join(m["content"] for m in messages if m["role"] == "system"))
+        if "Read the marker" in task:
+            return ("run_shell_command", {"args": 'cat "$TMPDIR/marker"'})
+        word = "cobalt" if name == "session" else "amber"
+        return ("run_shell_command", {"args": f'printf %s {word} >"$TMPDIR/marker"'})
+
+    wire = _provider(monkeypatch, respond)
+    async with wire.client:
+        result = await run_workflow(
+            config,
+            agent="coder",
+            storage=tmp_path,
+            source=source,
+            request_headers=_lineage,
+            max_wall_seconds=15,
+        )
+    assert (result.state, result.error) == (WorkflowRunState.COMPLETED, None), result
+    assert result.result == "read cobalt"
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
+    with closing(open_workflow_run_store(paths, require_existing=True)) as store:
+        root = workflow_agent_scratch_dir(store.directory, result.run_id)
+        scratch = {marker.read_text(): marker.parent for marker in root.glob("*/marker")}
+        assert scratch.keys() == {"cobalt", "amber"}
+        for name, word in (("session", "cobalt"), ("sibling", "amber")):
+            assert scratch[word].stat().st_mode & 0o777 == 0o700
+            assert len(prompts[name]) == (2 if name == "session" else 1)
+            for prompt in prompts[name]:
+                assert "Return your result in your final answer." in prompt
+                assert "inherited Matrix conversation" not in prompt
+                lifetime = "it survives continuations and is pruned with the workflow run."
+                assert prompt.count(f"`TMPDIR` `{scratch[word]}`; {lifetime}") == 1
+        assert store.prune("2999-01-01T00:00:00Z") == 1
+        assert not root.exists()
 
 
 @pytest.mark.asyncio
@@ -2011,7 +2076,7 @@ async def test_headless_workflow_tighter_live_cap_survives_rpc_and_resume(
         run_id = report["run_id"]
         assert (report["status"], report["report"]) == ("completed", {"count": 2})
         assert report["budget_stopped"]["child_spend_usd"] == pytest.approx(0.092)
-        assert "synthesize now" in report["budget_stopped"]["guidance"]
+        assert report["budget_stopped"]["limiting_scope"] == "explicit_cap"
         assert lookup_workflow_budget_binding(run_id) is None
         lead.turns.extend(
             [
@@ -2077,7 +2142,7 @@ async def test_headless_workflow_reports_budget_stop_between_nodes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """One final answer spends the cap; the refused second node still gives the caller budget guidance."""
+    """One final answer spends the cap; the refused second node reports which cap was reached."""
     config = _config("workflow")
     config["models"]["worker"] = priced_model("worker")
     source = """\
@@ -2111,7 +2176,7 @@ def main(args):
     report = json.loads(_last_tool_result(lead.requests[-1]))
     assert report["status"] == "interrupted"
     assert report["budget_stopped"]["child_spend_usd"] == pytest.approx(0.10)
-    assert "synthesize now" in report["budget_stopped"]["guidance"]
+    assert report["budget_stopped"]["limiting_scope"] == "explicit_cap"
 
 
 @pytest.mark.asyncio
@@ -2191,13 +2256,19 @@ def main(args):
     assert result.text == "Done"
     report = json.loads(_last_tool_result(lead.requests[-1]))
     assert (report["status"], report["report"]) == ("completed", ["count stopped", "Sibling findings"])
-    assert report["budget_stopped"]["child_spend_usd"] == pytest.approx(0.74)
+    stop = report["budget_stopped"]
+    assert stop["limiting_scope"] == "branch_share"
+    assert stop["binding_spend_usd"] == pytest.approx(0.42)
+    assert stop["child_spend_usd"] == pytest.approx(0.74)
+    assert stop["child_remaining_usd"] == pytest.approx(0.01)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("caller_cap", [1, None], ids=["capped-caller", "uncapped-caller"])
 async def test_workflow_delegate_tool_preserves_explicit_child_cap(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caller_cap: float | None,
 ) -> None:
     """A delegate tool call converted to an agent node wraps up below its own cap, below the shared pool."""
     source = """\
@@ -2219,11 +2290,22 @@ def main(args):
         identity=ModelIdentity(id="worker", provider="OpenAI"),
     )
     install_model_providers(monkeypatch, {"default": lead, "worker": worker})
-    async with HeadlessSession(config, agent="coder", storage=tmp_path, max_cost_usd=1) as session:
+    async with HeadlessSession(config, agent="coder", storage=tmp_path, max_cost_usd=caller_cap) as session:
         await session.send("Run workflow")
         report = json.loads(_last_tool_result(lead.requests[-1]))
         assert (report["status"], report["report"]) == ("completed", "Two"), report
-        assert report["budget_stopped"]["child_spend_usd"] == pytest.approx(0.092)
+        stop = report["budget_stopped"]
+        assert stop["binding_cap_usd"] == pytest.approx(0.10)
+        assert stop["binding_spend_usd"] == pytest.approx(0.092)
+        if caller_cap is None:
+            assert not {"run_cap_usd", "child_spend_usd"} & stop.keys()
+            assert stop["child_remaining_usd"] is None
+        else:
+            assert stop["run_cap_usd"] == caller_cap
+            assert stop["child_spend_usd"] == pytest.approx(0.092)
+        assert "stop_reason" not in report["runtime"]
+        [node] = report["nodes"]
+        assert (node["status"], node["stop_reason"], node["steps"]) == ("completed", "cost_limit", 2)
         lead.turns.extend(
             [
                 calls(
@@ -2242,7 +2324,9 @@ def main(args):
     assert len(worker.requests) == 2
     assert not worker.requests[-1].tools
     resumed = json.loads(_last_tool_result(lead.requests[-1]))
-    assert resumed == {"run_id": report["run_id"], "status": "completed", "report": "clean"}
+    assert (resumed["run_id"], resumed["status"], resumed["report"]) == (report["run_id"], "completed", "clean")
+    assert resumed["runtime"]["status"] == "completed"
+    assert "stop_reason" not in resumed["runtime"]
 
 
 @pytest.mark.asyncio
@@ -2288,6 +2372,50 @@ async def test_standalone_workflow_uses_the_host_ledger_without_charging_its_spe
     else:
         assert (result.state, result.result) == (WorkflowRunState.COMPLETED, "Done")
         assert outer.total_spend_usd == pytest.approx(0.72)
+
+
+@pytest.mark.asyncio
+async def test_standalone_workflow_node_meter_matches_host_ledger_admission(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The host's child reserve does not apply inside a standalone workflow."""
+    config = _config("workflow", "calculator", default_subagent_model="worker")
+    config["models"]["worker"] = priced_model("worker") | {"pricing": {"input": 1_000, "output": 1}}
+    budget = RunCostBudget(10)
+
+    async def check_admission() -> None:
+        scope = running_child_id()
+        assert scope is not None
+        limit = budget.child_admission_limit(scope)
+        assert (limit.spent_usd, limit.cap_usd, limit.remaining_usd) == (8, 10, 2)
+        assert budget.children_exhausted  # In contrast, unscoped callers do use the reserve.
+
+    model = ScriptedModel(
+        [
+            calls(tool_call("calculate", "first", action="add", a=1, b=2)),
+            calls(tool_call("calculate", "second", action="add", a=2, b=3)),
+            calls(tool_call("calculate", "third", action="add", a=3, b=4), metrics=usage(8_000, 0)),
+            [Await(check_admission), *answer("Done")],
+        ],
+        identity=ModelIdentity(id="worker", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"worker": model})
+    result = await run_workflow(
+        config,
+        agent="coder",
+        storage=tmp_path,
+        cost_budget=budget,
+        source='from mindroom.workflow import agent\ndef main(args): return agent("Count")',
+    )
+
+    assert (result.state, result.result) == (WorkflowRunState.COMPLETED, "Done")
+    [meter] = [
+        message.get_content_string() for message in model.requests[-1].messages if is_context_gauge_message(message)
+    ]
+    assert "cost $8.00/$10.0 80% ($2.00 left;" in meter
+    assert "child pool" not in meter
+    assert "$0.000 left" not in meter
 
 
 @pytest.mark.asyncio

@@ -130,7 +130,7 @@ async def test_lane_that_failed_in_its_own_code_goes_on_from_there_after_the_fix
 
 @pytest.mark.asyncio
 async def test_completed_run_with_caught_failures_says_so_in_the_delivery(stack: WorkflowStack) -> None:
-    """A run whose script caught failures completes, and its report opens with the calls that failed."""
+    """A run whose script caught failures completes, with a notice naming the calls that failed."""
     handle = json.loads(await stack.call("workflow_write", action="start", source=_SOURCE))
     stack.run_id = handle["run_id"]
     await stack.until(lambda: stack.store.get_run(stack.run_id).state is WorkflowRunState.RUNNING)
@@ -144,11 +144,11 @@ async def test_completed_run_with_caught_failures_says_so_in_the_delivery(stack:
     await wait_for_status(stack.jobs, handle["job_id"], "completed")
 
     [job] = [job for job in stack.jobs.retained_jobs() if job.job_id == handle["job_id"]]
-    first, _, report = str(await stack.collect(job)).partition("\n\n")
-    assert first == (
+    delivery = json.loads(str(await stack.collect(job, envelope=True)))
+    assert delivery["notice"] == (
         '2 calls failed, handled by script (n3, n4); workflow_read(action="get", run_id=..., nodes="failed") shows them.'
     )
-    assert (report, stack.store.get_run(stack.run_id).result) == ("the report", "the report")
+    assert (delivery["report"], stack.store.get_run(stack.run_id).result) == ("the report", "the report")
     # The run's own record keeps the report as the script returned it.
     assert json.loads(await stack.call("workflow_read", action="get", run_id=stack.run_id))["result"] == "the report"
 

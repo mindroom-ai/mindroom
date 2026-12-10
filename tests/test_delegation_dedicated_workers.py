@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import asdict, replace
 from typing import TYPE_CHECKING, ClassVar
 from unittest.mock import MagicMock
@@ -472,7 +473,7 @@ async def test_a_direct_child_runs_placed_in_its_own_worker(tmp_path: Path) -> N
             dedicated_worker=True,
         )
 
-    assert direct_failure_text(result).startswith("done")
+    assert "Partial text (not a final answer):\ndone" in json.loads(direct_failure_text(result))["result"]
     [placement] = seen
     assert placement is not None
     assert placement.resource_profile is None

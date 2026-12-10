@@ -19,14 +19,17 @@ from mindroom.runtime_env_policy import KUBERNETES_POD_LIMIT_ENV_NAMES
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Mapping
+    from pathlib import Path
 
 __all__ = [
     "ToolEnvironment",
     "collected_primary_shell_broker_environment",
     "collected_tool_environment",
     "current_primary_shell_broker_environment",
+    "current_shell_scratch",
     "current_tool_environment",
     "git_config_env",
+    "shell_scratch_scope",
 ]
 
 
@@ -103,6 +106,22 @@ def git_config_env(env: Mapping[str, str], entries: Iterable[tuple[str, str]]) -
 
 _PRIMARY_BROKER: ContextVar[ToolEnvironment | None] = ContextVar("primary_shell_broker", default=None)
 _COLLECTED: ContextVar[ToolEnvironment | None] = ContextVar("mindroom_tool_environment", default=None)
+_SHELL_SCRATCH: ContextVar[Path | None] = ContextVar("mindroom_shell_scratch", default=None)
+
+
+@contextmanager
+def shell_scratch_scope(path: Path | None) -> Iterator[None]:
+    """Select a child's host-shell scratch path separately from the per-call worker environment."""
+    token = _SHELL_SCRATCH.set(path)
+    try:
+        yield
+    finally:
+        _SHELL_SCRATCH.reset(token)
+
+
+def current_shell_scratch() -> Path | None:
+    """Return the scratch path for local unsandboxed commands in this child turn, if any."""
+    return _SHELL_SCRATCH.get()
 
 
 @contextmanager

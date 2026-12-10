@@ -13,6 +13,7 @@ from datetime import datetime
 from threading import Condition, Lock, local
 from typing import TYPE_CHECKING, Any, cast
 
+from mindroom.constants import workflow_agent_scratch_dir, workflow_runs_dir
 from mindroom.database_runtime import effective_store_database
 from mindroom.durable_write import create_directory_durable, write_json_file_durable
 from mindroom.postgres_utils import release_postgres_pool, run_with_retry
@@ -46,6 +47,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
     from pathlib import Path
 
+    from mindroom.budgets.run_budget import BudgetStatus
     from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -85,6 +87,7 @@ _MAX_PREVIEW_JSON_BYTES = 16 * 1024
 _PREVIEW_CHARS = 200
 # The longest report a run keeps for the call it was taken from; a longer one is not kept.
 _MAX_KEPT_REPORT_CHARS = 64 * 1024
+_MAX_KEPT_DELIVERY_METADATA_CHARS = 64 * 1024
 # Cap cached serialized sizes because decoded JSON can be much larger.
 _MAX_CACHED_RUNS = 16
 _MAX_CACHED_RUN_CHARS = 64 * 1024
@@ -94,7 +97,9 @@ _MAX_CACHED_NODE_LISTS = 16
 _MAX_CACHED_NODE_LIST_CHARS = 256 * 1024
 # Arbitrary text sent by a script can contain NUL, which PostgreSQL TEXT cannot store.
 _RUN_UTF8_FIELDS = ("status_text", "error")
-_RUN_JSON_FIELDS = frozenset({"execution_identity", "persona", "args", "result", "claims", "turn_restrictions"})
+_RUN_JSON_FIELDS = frozenset(
+    {"execution_identity", "persona", "args", "result", "claims", "turn_restrictions", "budget_stop"},
+)
 _NODE_JSON_FIELDS = frozenset({"request", "handle", "members", "result", "error", "links"})
 # A run keeps the owner and the origin key it was reserved with; a redelivered start is checked against both.
 _OWNER_COLUMNS = ("agent_name", "owner_user_id", "room_id", "thread_root_event_id")
@@ -351,6 +356,7 @@ class WorkflowRunStore:
                 args=_copy_decoded_json(run.args),
                 claims=_copy_decoded_json(run.claims),
                 result=_copy_decoded_json(run.result),
+                budget_stop=_copy_decoded_json(run.budget_stop),
             )
 
     def run_at_origin(self, origin: str) -> WorkflowRun | None:
@@ -366,6 +372,7 @@ class WorkflowRunStore:
         rerun: Iterable[str] = (),
         max_active: int | None = None,
         turn_restrictions: TurnRestrictions | None = None,
+        kept_delivery: dict[str, object] | None = None,
         **changes: object,
     ) -> WorkflowRun:
         """Write the named fields of one run for the holder of *epoch*, and return the stored run.
@@ -411,8 +418,7 @@ class WorkflowRunStore:
                 # The owner it is taken from is remembered too: a run from before runs kept their takers names
                 # nobody else. If that owner waited for the run itself, no job keeps its report, so the run does,
                 # for that one owner and while the report is small: the run's own result is the next attempt's.
-                report = None if run.job_id else run.outcome_text()
-                kept = report if report is not None and len(report) <= _MAX_KEPT_REPORT_CHARS else None
+                kept = None if run.job_id else _retained_claim(kept_delivery or run.outcome_text())
                 edits["claims"] = dict.fromkeys(run.claims) | {run.owner: kept, taker: None}
             _require_slot(connection, run, max_active)
             if rerun_keys:
@@ -431,6 +437,26 @@ class WorkflowRunStore:
             return self._committing_admission(updated, changed_owner=taker is not None)
 
         return self.write(update, changed=run_id)
+
+    def note_budget_stop(
+        self,
+        run_id: str,
+        epoch: int,
+        owner: str | None,
+        facts: BudgetStatus,
+        *,
+        terminal: bool,
+    ) -> None:
+        """Keep the first node-level stop, or its superseding admission refusal, for this invocation only."""
+        self.write(
+            lambda connection: connection.execute(
+                f"UPDATE workflow_runs SET budget_stop_json = ? WHERE run_id = ? AND epoch = ? "  # noqa: S608 - Fixed placeholders.
+                "AND (owner = ? OR (owner IS NULL AND CAST(? AS TEXT) IS NULL)) "
+                f"AND state NOT IN ({_TERMINAL_STATE_PLACEHOLDERS}) AND (? OR budget_stop_json = 'null')",
+                (_dumps(facts), run_id, epoch, owner, owner, *_TERMINAL_STATE_VALUES, terminal),
+            ),
+            changed=run_id,
+        )
 
     def _committing_admission[T](self, result: T, *, changed_owner: bool = True) -> T:
         """Notify the owner before the transaction commits, not on a definite pre-commit refusal."""
@@ -911,6 +937,15 @@ class WorkflowRunStore:
         )
         return InvocationCost(math.fsum(costs) if costs else None, unknown)
 
+    def node_usage(self, run_id: str, key: str, generation: int) -> dict[str, Any]:
+        """Sum the recorded usage of just this node generation's turns."""
+        with self.read_connection() as connection:
+            rows = connection.execute(
+                "SELECT usage_json FROM workflow_usage WHERE run_id = ? AND key = ? AND generation = ? ORDER BY turn",
+                (run_id, key, generation),
+            ).fetchall()
+        return sum_usage([json.loads(row["usage_json"]) for row in rows]) if rows else {}
+
     def usage_summary(
         self,
         run_id: str,
@@ -1139,8 +1174,9 @@ class WorkflowRunStore:
             return run_ids
 
         run_ids = self.write(delete)
-        if not self.is_postgres:
-            for run_id in run_ids:
+        for run_id in run_ids:
+            shutil.rmtree(workflow_agent_scratch_dir(self.directory, run_id), ignore_errors=True)
+            if not self.is_postgres:
                 shutil.rmtree(self.directory / "results" / run_id, ignore_errors=True)
         return len(run_ids)
 
@@ -1338,9 +1374,7 @@ def open_workflow_run_store(
 ) -> WorkflowRunStore:
     """Use in-force settings if pinned, otherwise resolve the standalone config (defaulting to SQLite)."""
     settings = effective_store_database(runtime_paths, "workflow_runs", config)
-    root = runtime_paths.control_state_root
-    assert root is not None
-    sqlite_path = root / "workflow_runs" / "workflow_runs.sqlite3"
+    sqlite_path = workflow_runs_dir(runtime_paths) / "workflow_runs.sqlite3"
     if require_existing and settings.backend == "sqlite" and not sqlite_path.is_file():
         raise FileNotFoundError(sqlite_path)
     return WorkflowRunStore.from_database(settings, sqlite_path=sqlite_path)
@@ -1403,6 +1437,20 @@ def _read_cache_stamp(connection: WorkflowConnection) -> tuple[sqlite3.Connectio
 
 def _row_chars(row: WorkflowRow) -> int:
     return sum(len(value) for column in row.keys() if isinstance(value := row[column], (str, bytes)))  # noqa: SIM118
+
+
+def _retained_claim(claim: str | dict[str, object]) -> str | dict[str, object] | None:
+    """Bound envelope metadata independently of the original report character allowance."""
+    report = claim["report"] if isinstance(claim, dict) else claim
+    assert isinstance(report, str)
+    if len(report) > _MAX_KEPT_REPORT_CHARS:
+        return None
+    if isinstance(claim, dict):
+        metadata = {key: value for key, value in claim.items() if key != "report"}
+        if len(_dumps(metadata)) <= _MAX_KEPT_DELIVERY_METADATA_CHARS:
+            return claim
+    # Even oversized metadata must not evict a report that fits.
+    return report
 
 
 def _dumps(value: object) -> str:
@@ -1761,6 +1809,10 @@ def sum_usage(entries: Iterable[dict[str, Any]]) -> UsageTotals:
     for entry in entries:
         for name in ("input_tokens", "output_tokens", "tool_calls"):
             totals[name] += entry.get(name) or 0
+        if (steps := entry.get("steps")) is not None:
+            totals["steps"] = totals.get("steps", 0) + steps
+        if (peak := entry.get("ctx_peak_tokens")) is not None:
+            totals["ctx_peak_tokens"] = max(totals.get("ctx_peak_tokens", 0), peak)
         if (cost := entry.get("cost_usd")) is not None:
             costs.append(cost)
         cost_unknown |= cost is None or entry.get("cost_unknown") is True
@@ -1792,7 +1844,7 @@ _SCHEMA_STATEMENTS = (
         max_concurrent INTEGER NOT NULL, max_cost_usd REAL, large INTEGER NOT NULL, resource_profile TEXT,
         runtime_seconds_left REAL, state TEXT NOT NULL, attempt INTEGER NOT NULL, idle_resumes INTEGER NOT NULL,
         script_run_id TEXT, job_id TEXT, card_event_id TEXT, card_epoch INTEGER, result_json TEXT NOT NULL, error TEXT,
-        created_at TEXT NOT NULL, finished_at TEXT, turn_restrictions_json TEXT
+        created_at TEXT NOT NULL, finished_at TEXT, turn_restrictions_json TEXT, budget_stop_json TEXT NOT NULL DEFAULT 'null'
     )
     """,
     "CREATE INDEX IF NOT EXISTS workflow_runs_script_run_idx ON workflow_runs(script_run_id)",
@@ -2031,6 +2083,12 @@ def _add_state_version(connection: sqlite3.Connection) -> None:
         connection.execute("ALTER TABLE workflow_state ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
 
 
+def _add_run_budget_stop(connection: sqlite3.Connection) -> None:
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(workflow_runs)")}
+    if "budget_stop_json" not in columns:
+        connection.execute("ALTER TABLE workflow_runs ADD COLUMN budget_stop_json TEXT NOT NULL DEFAULT 'null'")
+
+
 # Each entry upgrades the database by one schema version; the stored version is how many have run.
 _MIGRATIONS: tuple[Callable[[sqlite3.Connection], None] | None, ...] = (
     _create_schema,
@@ -2039,5 +2097,6 @@ _MIGRATIONS: tuple[Callable[[sqlite3.Connection], None] | None, ...] = (
     _add_run_turn_restrictions,
     _add_run_description_and_status,
     _add_state_version,
+    _add_run_budget_stop,
 )
 SCHEMA_VERSION = len(_MIGRATIONS)

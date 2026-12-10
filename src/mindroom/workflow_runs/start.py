@@ -181,13 +181,13 @@ async def reserve_workflow(
         # The host ledger governs this root directly; its spend and headroom aren't durable workflow usage.
         budget = current_run_cost_budget()
     else:
-        budget, remaining = budget_for_child_admission(
+        budget, remaining, scope_key = budget_for_child_admission(
             context.config,
             parent_workflow_id=outer[0] if outer is not None else None,
         )
         if budget is not None:
             if remaining <= 0:
-                raise WorkflowRunStoreError(budget.child_refusal())
+                raise WorkflowRunStoreError(budget.child_refusal(scope_key))
             if outer is None:
                 max_cost = remaining if max_cost is None else min(max_cost, remaining)
     raw = await resolve_source(engine, context, arguments) if source is None else source
