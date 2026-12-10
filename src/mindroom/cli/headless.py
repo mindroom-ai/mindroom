@@ -49,7 +49,9 @@ class _RunFormat(StrEnum):
 _Storage = Annotated[Path | None, typer.Option("--storage-path", "-s", help="Headless-only storage root.")]
 _InspectFormat = Annotated[_Format, typer.Option("--format", "-f", help="Output format.")]
 _Timeout = Annotated[float | None, typer.Option("--timeout", help="Timeout in seconds (positive).")]
-_SessionID = Annotated[str, typer.Argument(help="Session ID returned by a persistent run.")]
+_SESSION_SELECTOR = "Session ID, unique prefix of at least 8 lowercase hex digits, or 'latest'."
+_SessionID = Annotated[str, typer.Argument(help=_SESSION_SELECTOR)]
+_Resume = Annotated[str | None, typer.Option("--resume", "-r", help=f"Continue a session. {_SESSION_SELECTOR}")]
 
 
 @contextmanager
@@ -244,7 +246,7 @@ def _run(  # noqa: C901 - flat flag validation followed by one dispatch.
         typer.Option("--tools", "-T", help="Ad-hoc tools; repeat or comma-separate."),
     ] = None,
     instructions: Annotated[str | None, typer.Option("--instructions", help="Ad-hoc agent instructions.")] = None,
-    resume: Annotated[str | None, typer.Option("--resume", "-r", help="Continue a persistent session.")] = None,
+    resume: _Resume = None,
     detach: Annotated[bool, typer.Option("--detach", "-d", help="Run in the background on POSIX.")] = False,
     ephemeral: Annotated[bool, typer.Option("--ephemeral", help="Discard the session on exit.")] = False,
     workdir: Annotated[Path | None, typer.Option("--workdir", "-C", help="Working directory for tools.")] = None,
@@ -345,6 +347,32 @@ def _run(  # noqa: C901 - flat flag validation followed by one dispatch.
             )
         _emit(output, format_, state)
         raise typer.Exit(code)
+
+
+@app.command("list")
+def _list(
+    *,
+    limit: Annotated[int, typer.Option("--limit", "-n", help="Maximum number of sessions to show.")] = 20,
+    storage_path: _Storage = None,
+    format_: _InspectFormat = _Format.json,
+) -> None:
+    """List persistent sessions, newest turn first."""
+    with _command(format_) as output:
+        _positive(limit, "--limit")
+        items = runs.list_sessions(runs.storage_root(storage_path), limit=limit)
+        if format_ == _Format.json:
+            _write(output, {"schema": "mindroom.headless/v1", "sessions": items})
+        elif not items:
+            typer.echo("No headless sessions found.", err=True)
+        else:
+            for run in items:
+                target = run.get("target")
+                label = f"{target['kind']}:{target['name']}" if target else "-"
+                line = (
+                    f"{run['session_id']} {run['status']} turn={run['turn']} {label} "
+                    f"{run.get('model') or '-'} {run.get('started_at') or '-'}"
+                )
+                print(" ".join(line.splitlines()), file=output, flush=True)
 
 
 @app.command("status")

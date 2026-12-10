@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING
@@ -89,7 +91,7 @@ from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.timing import timed
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable, Callable, Iterator, Sequence
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -113,10 +115,22 @@ __all__ = [
     "prepare_scope_history",
     "run_scope_compaction_with_lifecycle",
     "scope_fork_from_warm_frame",
+    "suppress_missing_window_compaction_warning",
     "try_tier1_prune",
 ]
 
 logger = get_logger(__name__)
+_QUIET_MISSING_WINDOW_MODELS: ContextVar[frozenset[str]] = ContextVar("quiet_missing_window", default=frozenset())
+
+
+@contextmanager
+def suppress_missing_window_compaction_warning(model_name: str) -> Iterator[None]:
+    """Silence the implicit missing-window warning for this model without changing compaction policy."""
+    token = _QUIET_MISSING_WINDOW_MODELS.set(_QUIET_MISSING_WINDOW_MODELS.get() | {model_name})
+    try:
+        yield
+    finally:
+        _QUIET_MISSING_WINDOW_MODELS.reset(token)
 
 
 def _remember_scope_frame(
@@ -1089,7 +1103,16 @@ def finalize_history_preparation(
     resolved_inputs = prepared_scope_history.resolved_inputs
     history_settings = resolved_inputs.history_settings
     execution_plan = resolved_inputs.execution_plan
-    if execution_plan.automatic_compaction and execution_plan.unavailable_reason is not None:
+    quiet_missing_window = (
+        execution_plan.unavailable_reason == "no_context_window"
+        and not execution_plan.explicit_compaction_model
+        and execution_plan.compaction_model_name in _QUIET_MISSING_WINDOW_MODELS.get()
+    )
+    if (
+        execution_plan.automatic_compaction
+        and execution_plan.unavailable_reason is not None
+        and not quiet_missing_window
+    ):
         logger.warning(
             "Compaction unavailable for this run",
             compaction_model=execution_plan.compaction_model_name,
