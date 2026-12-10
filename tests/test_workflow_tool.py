@@ -1951,7 +1951,7 @@ async def test_node_timing_agrees_in_list_and_detail_views(stack: WorkflowStack)
     read = partial(stack.call, "workflow_read", run_id=stack.run_id)
 
     try:
-        await stack.until(lambda: stack.store.get_node(stack.run_id, "@2").state is WorkflowNodeState.RUNNING)
+        await stack.until(lambda: stack.counting_tool.lines == ["waiting"])
         settled, immediate, active = json.loads(await read(action="get", nodes="all"))["nodes"]
         [listed_active] = json.loads(await read(action="get", nodes="active"))["nodes"]
         [listed_failed] = json.loads(await read(action="get", nodes="failed"))["nodes"]
@@ -1970,6 +1970,7 @@ async def test_node_timing_agrees_in_list_and_detail_views(stack: WorkflowStack)
         assert settled["duration_seconds"] >= 0.0
         assert immediate["started_at"] == immediate["ended_at"]
         assert immediate["duration_seconds"] == 0.0
+        assert active["runtime"]["status"] == "running"
         assert active["started_at"] is not None
         assert active["ended_at"] is None
         assert active["duration_seconds"] is None
