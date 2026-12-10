@@ -6,6 +6,7 @@ __all__ = ["match_inline_dollar"]
 
 _ASCII_WHITESPACE = " \t\n\r\f\v"
 _ASCII_WORD = re.compile(r"[A-Za-z]+")
+_INTEGRAL_COMMANDS = frozenset({"int", "iint", "iiint", "oint", "oiint", "oiiint"})
 _SCRIPTED_VARIABLE = re.compile(r"[A-Za-z](?:[\^_](?:[A-Za-z0-9]|\{[^{}]+\}))+")
 _CURRENCY_AMOUNT = r"(?:\.[0-9]+|(?:[0-9]{1,3}(?:[.,][0-9]{3})+|[0-9]+)(?:[.,][0-9]+)?)"
 _CURRENCY_AMOUNT_START = re.compile(_CURRENCY_AMOUNT)
@@ -15,7 +16,11 @@ _CURRENCY_UNIT = re.compile(
 )
 # Spell out JavaScript's \s so the two renderers agree at delimiters and inside currency ranges.
 _DOLLAR_WHITESPACE = re.compile(r"[ \t\n\r\f\v\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]")
-_CURRENCY_RANGE = re.compile(rf"[-\u2013]{_DOLLAR_WHITESPACE.pattern}*\\?\$?{_CURRENCY_AMOUNT}")
+_CURRENCY_RANGE = re.compile(
+    rf"[-\u2013]{_DOLLAR_WHITESPACE.pattern}*\\?\$?{_CURRENCY_AMOUNT}"
+    rf"(?:$|/(?:hr|hour|day|wk|week|mo|month|yr|year)(?=$|{_DOLLAR_WHITESPACE.pattern}))",
+    re.IGNORECASE | re.ASCII,
+)
 
 
 def _is_ascii_alphanumeric(char: str) -> bool:
@@ -29,9 +34,11 @@ def _is_backslash_escaped(source: str, pos: int) -> bool:
     return (pos - 1 - before) % 2 == 1
 
 
-def _is_terminal_differential(text: str, pos: int, word_end: int, ws_start: int) -> bool:
+def _is_terminal_differential(text: str, pos: int, word_end: int, ws_start: int, *, has_integral: bool) -> bool:
     if word_end != len(text) or word_end - pos != 2 or text[pos] != "d" or not "a" <= text[pos + 1] <= "z":
         return False
+    if has_integral:
+        return True
     token_start = ws_start
     while token_start > 0 and text[token_start - 1] not in _ASCII_WHITESPACE:
         token_start -= 1
@@ -45,11 +52,14 @@ def _is_terminal_differential(text: str, pos: int, word_end: int, ws_start: int)
 
 def _has_loose_prose_word(text: str) -> bool:
     depth = 0
+    has_integral = False
     pos = 0
     while pos < len(text):
         char = text[pos]
         if char == "\\":
             control_word = _ASCII_WORD.match(text, pos + 1)
+            if depth == 0 and control_word and control_word.group() in _INTEGRAL_COMMANDS:
+                has_integral = True
             pos = control_word.end() if control_word else pos + 2
             continue
         if char == "{":
@@ -64,8 +74,8 @@ def _has_loose_prose_word(text: str) -> bool:
             if word:
                 word_end = word.end()
                 if word_end - pos >= 2 and not text.startswith(("(", "_", "^"), word_end):
-                    # A terminal differential is math only after a scripted variable.
-                    return not _is_terminal_differential(text, pos, word_end, ws_start)
+                    # A terminal differential needs an integral command or a preceding scripted variable.
+                    return not _is_terminal_differential(text, pos, word_end, ws_start, has_integral=has_integral)
                 pos = word_end
             continue
         pos += 1
@@ -88,7 +98,7 @@ def _is_currency_like_inline_math(content: str, source: str, start: int) -> bool
             break
 
     trimmed = after_amount.strip(_ASCII_WHITESPACE)
-    if not trimmed or _CURRENCY_UNIT.match(trimmed) or _CURRENCY_RANGE.fullmatch(trimmed):
+    if not trimmed or _CURRENCY_UNIT.match(trimmed) or _CURRENCY_RANGE.match(trimmed):
         return True
     if content[-1] in "/([{" and not _is_backslash_escaped(content, len(content) - 1):
         return True
