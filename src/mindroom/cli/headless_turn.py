@@ -98,27 +98,13 @@ def _add_synthetic_model(models: Run, model: Run) -> str:
     return alias
 
 
-def _disable_implicit_compaction(raw: Run, agent: Run) -> None:
-    defaults = raw.get("defaults", {})
-    if not isinstance(defaults, dict):
-        return
-    default = defaults.get("compaction", {})
-    override = agent.get("compaction")
-    if default is None and override is None:
-        return
-    # A null agent block inherits defaults, but model: null clears the inherited summary model.
-    default = {} if default is None else default
-    override = {} if override is None else override
-    if isinstance(default, dict) and isinstance(override, dict) and override.get("model", default.get("model")) is None:
-        agent["compaction"] = {**override, "enabled": False}
-
-
-def _turn_config(launch: Launch, raw: Run) -> Run:
+def _turn_config(launch: Launch, raw: Run) -> tuple[Run, str | None]:
     from mindroom._headless_config import build_ad_hoc_agent_config  # noqa: PLC0415
     from mindroom.config.models import split_model_reference  # noqa: PLC0415
     from mindroom.config.tool_aliases import canonical_tool_names  # noqa: PLC0415
 
     tools = canonical_tool_names(list(launch.tools))
+    synthetic_alias: str | None = None
     if launch.kind == "ad_hoc" or launch.model is not None:
         models = _section(raw, "models")
         reference = "default" if launch.model is None else launch.model
@@ -134,7 +120,6 @@ def _turn_config(launch: Launch, raw: Run) -> Run:
         else:
             msg = "Specify --model as an exact config alias or provider:id (for example ollama:llama3:8b)."
             raise RunError(msg, "model_error")
-        unwindowed_override = launch.kind == "agent" and alias is None
         if launch.kind == "ad_hoc":
             policy = {key: raw[key] for key in ("ai_policy",) if key in raw}
             raw = build_ad_hoc_agent_config(model, "", launch.instructions, tools, requester_id=None)
@@ -142,18 +127,15 @@ def _turn_config(launch: Launch, raw: Run) -> Run:
             if alias is not None:
                 raw["models"] = models
                 raw["router"] = {"model": name}
-        elif alias is None:
-            alias = _add_synthetic_model(models, model)
+        elif launch.kind == "agent" and alias is None:
+            synthetic_alias = alias = _add_synthetic_model(models, model)
         if alias is not None and launch.name in (agents := _section(raw, "agents")):
-            agent = _section(agents, launch.name)
-            agent["model"] = alias
-            if unwindowed_override:
-                _disable_implicit_compaction(raw, agent)
+            _section(agents, launch.name)["model"] = alias
     raw.pop("session_storage", None)
     raw.pop("workflow_runs", None)
     if launch.local_tools or "shell" in tools:
         _enable_local_tools(raw)
-    return raw
+    return raw, synthetic_alias
 
 
 def _enable_local_tools(raw: Run) -> None:
@@ -310,6 +292,7 @@ async def execute_turn(  # noqa: C901, PLR0915 - keep startup, notification and 
             try:
                 from mindroom import headless as sdk  # noqa: PLC0415
                 from mindroom._headless_gateway import bind_turn_readiness, bind_turn_result  # noqa: PLC0415
+                from mindroom.history.runtime import suppress_missing_window_compaction_warning  # noqa: PLC0415
 
                 # Let the loop read the signal wakeup pipe and run its callback before starting the turn.
                 await asyncio.sleep(0.001)
@@ -335,7 +318,7 @@ async def execute_turn(  # noqa: C901, PLR0915 - keep startup, notification and 
                 raw, digest = load_config(config_path) if config_path else ({}, None)
                 if digest != launch.config_digest:
                     run["warnings"].append("Config has changed; using the current config for this turn.")
-                config = _turn_config(launch, raw)
+                config, synthetic_alias = _turn_config(launch, raw)
                 store = directory / "store"
                 options = _SessionOptions(
                     storage=store,
@@ -349,7 +332,12 @@ async def execute_turn(  # noqa: C901, PLR0915 - keep startup, notification and 
                     goal=request.goal,
                     max_model_calls=request.max_model_calls,
                 )
-                with bind_turn_readiness(running), bind_turn_result(remember_result):
+                quiet = (
+                    suppress_missing_window_compaction_warning(synthetic_alias)
+                    if synthetic_alias is not None
+                    else nullcontext()
+                )
+                with bind_turn_readiness(running), bind_turn_result(remember_result), quiet:
                     async with _session_storage(store):
                         if launch.kind == "team":
                             result = await sdk.run_team(config, team=name, prompt=request.prompt, **options, **turn)

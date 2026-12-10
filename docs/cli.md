@@ -1553,7 +1553,7 @@ See [Headless Runs](headless.md#terminal-and-ci) for feature limits.
 | --- | --- |
 | `0` | Turn completed, detached launch accepted, `list` succeeded, or `status` found the session (even if failed or lost). |
 | `1` | Turn failed, reached a limit, or the worker was lost. |
-| `2` | Usage or preflight rejection, unsupported platform, or session not found. |
+| `2` | Usage or preflight rejection, unsupported platform, session not found, or ambiguous session prefix. |
 | `3` | Session busy on resume, `wait --timeout` expired, or the turn is still active after `cancel`'s bounded wait. |
 | `130` | Turn interrupted by a signal, cancellation, or `run --timeout`. |
 

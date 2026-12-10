@@ -11,19 +11,22 @@ import subprocess
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import pytest
 from pydantic import TypeAdapter
 
-from mindroom import _headless_gateway
+from mindroom import _headless_gateway, execution_preparation
 from mindroom import headless as sdk
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.cli import headless_runs, headless_worker
 from mindroom.cli.headless_turn import _result_fields
-from mindroom.config.resolution import resolve_scope
+from mindroom.config.main import Config
 from mindroom.constants import AI_RUN_METADATA_KEY
+from mindroom.history.runtime import finalize_history_preparation
 from mindroom.providers import registry
+from mindroom.providers.openai.responses import ResponsesAdapter
 from mindroom.runtime_env_policy import CONTROL_STATE_PATH_ENV
 from tests.budget_helpers import priced_model
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
@@ -38,9 +41,11 @@ if TYPE_CHECKING:
     from starlette.types import ASGIApp
 
     from mindroom._headless_config import ValidatedConfig
-    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from tests.headless_cli_helpers import Cli
+
+
+_COMPACTION_WARNING = "Compaction unavailable for this run"
 
 
 def test_missing_explicit_env_config_does_not_fall_back(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -62,64 +67,60 @@ def test_ad_hoc_provider_id_skips_unrelated_config(cli: Cli, monkeypatch: pytest
     ScriptedProvider(["standalone"]).install(monkeypatch)
     result = cli.invoke("run", "hello", "-m", "openai:scripted")
     run = run_state(result)
-    assert run["text"] == "standalone"
-    assert (run["model_calls"], run["cost_usd"], run["cost_unknown"]) == (1, None, True)
-    assert "Compaction unavailable for this run" not in result.stderr
+    assert (run["text"], run["model_calls"], run["cost_usd"], run["cost_unknown"]) == ("standalone", 1, None, True)
+    assert _COMPACTION_WARNING not in result.stderr
     assert json.loads((cli.directory(run) / "session.json").read_bytes())["config_path"] is None
 
 
-@pytest.mark.parametrize(
-    ("target", "model_ref", "settings", "enabled"),
-    [
-        ("agent", "default", {}, True),
-        ("coder", "openai:scripted", {}, False),
-        ("coder", "openai:scripted", {"defaults": {"compaction": None}}, False),
-        (
-            "coder",
-            "openai:scripted",
-            {"defaults": {"compaction": None}, "agent": {"compaction": {"enabled": True}}},
-            False,
-        ),
-        (
-            "coder",
-            "openai:scripted",
-            {"defaults": {"compaction": {"enabled": True}}, "agent": {"compaction": None}},
-            False,
-        ),
-        ("coder", "openai:scripted", {"defaults": {"compaction": {"model": "default"}}}, True),
-        ("coder", "openai:scripted", {"agent": {"compaction": {"model": "default"}}}, True),
-        (
-            "coder",
-            "openai:scripted",
-            {"defaults": {"compaction": {"model": "default"}}, "agent": {"compaction": {"model": None}}},
-            False,
-        ),
-    ],
-)
-def test_compaction_for_model_override(
-    cli: Cli,
-    monkeypatch: pytest.MonkeyPatch,
-    target: str,
-    model_ref: str,
-    settings: dict[str, Any],
-    *,
-    enabled: bool,
-) -> None:
-    """Only implicit compaction without a window is suppressed for a model override."""
-    data = configured_agent(**settings.get("agent", {})) | {"defaults": settings.get("defaults", {})}
-    data["models"]["default"]["context_window"] = 64_000
-    cli.config(data)
-
-    def model(config: Config, _paths: RuntimePaths, _name: str, **_kwargs: object) -> ScriptedModel:
-        history = resolve_scope(config, target).history_settings
-        assert history.automatic_compaction is enabled
-        return ScriptedModel([answer("done")])
-
-    monkeypatch.setattr(registry, "build_model_provider", model)
-    options = () if target == "agent" else ("-a", target)
-    result = cli.invoke("run", "hello", "--ephemeral", "-m", model_ref, *options)
+def test_provider_override_keeps_native_compaction(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An authored replay window still drives native compaction on unwindowed OpenAI Responses."""
+    cli.config(configured_agent() | {"defaults": {"compaction": {"replay_window_tokens": 200_000}}})
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
+    model = ScriptedModel([answer("done")])
+    monkeypatch.setattr(ResponsesAdapter, "stream", lambda _adapter, request: model.stream(request))
+    result = cli.invoke("run", "hello", "--ephemeral", "-a", "coder", "-m", "openai:gpt-6-astra")
     assert run_state(result)["text"] == "done"
-    assert "Compaction unavailable for this run" not in result.stderr
+    (request,) = model.requests
+    assert request.native_compaction is not None
+    assert request.native_compaction.threshold == 160_000
+    assert _COMPACTION_WARNING not in result.stderr
+
+
+def test_provider_override_keeps_self_copy_compaction(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A self-copy uses its windowed default model and inherits normal compaction."""
+    data = configured_agent(delegate_to=["coder"], default_subagent_model="default", tools=["delegate"])
+    data["models"]["default"]["context_window"] = 200_000
+    cli.config(data)
+    parent = ScriptedModel([calls(tool_call("run_subagent", "copy", task="Check it")), answer("done")])
+    child = ScriptedModel([answer("checked")])
+    install_model_providers(monkeypatch, {"headless_cli": parent, "default": child})
+    finalize = Mock(wraps=finalize_history_preparation)
+    monkeypatch.setattr(execution_preparation, "finalize_history_preparation", finalize)
+    result = cli.invoke("run", "hello", "--ephemeral", "-a", "coder", "-m", "openai:gpt-5-mini")
+    assert run_state(result)["text"] == "done"
+    histories = [call.kwargs["prepared_scope_history"] for call in finalize.call_args_list]
+    (plan,) = [history.resolved_inputs.execution_plan for history in histories if history.model is child]
+    assert plan.automatic_compaction
+    assert plan.text_compaction_available
+    assert plan.active_context_window == plan.compaction_context_window == 200_000
+    assert _COMPACTION_WARNING not in result.stderr
+
+
+@pytest.mark.parametrize("model_ref", ["headless_cli", "openai:gpt-5-mini"], ids=["configured", "explicit-summary"])
+def test_override_keeps_compaction_warnings(cli: Cli, monkeypatch: pytest.MonkeyPatch, model_ref: str) -> None:
+    """Warn for a configured alias or an explicit summary model, even with the synthetic alias's name."""
+    data = configured_agent()
+    if model_ref == "headless_cli":
+        data["models"]["headless_cli"] = priced_model()
+    else:
+        # Static validation rejects unwindowed summary models; exercise the runtime guard independently.
+        monkeypatch.setattr(Config, "_explicit_compaction_model_references", lambda _config: [])
+        data["agents"]["coder"]["compaction"] = {"model": "headless_cli"}
+    cli.config(data)
+    install_model_providers(monkeypatch, {"headless_cli": ScriptedModel([answer("done")])})
+    result = cli.invoke("run", "hello", "--ephemeral", "-a", "coder", "-m", model_ref)
+    assert run_state(result)["text"] == "done"
+    assert _COMPACTION_WARNING in result.stderr
 
 
 @pytest.mark.parametrize("model", ["default", "openai:scripted"])

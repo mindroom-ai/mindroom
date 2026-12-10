@@ -9365,6 +9365,7 @@ depends_on = [
     "mindroom.config.yaml_includes",
     "mindroom.constants",
     "mindroom.headless",
+    "mindroom.history.runtime",
     "mindroom.mcp.errors",
     "mindroom.providers.live_sessions",
     "mindroom.providers.names",

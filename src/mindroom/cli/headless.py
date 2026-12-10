@@ -352,7 +352,7 @@ def _run(  # noqa: C901 - flat flag validation followed by one dispatch.
 @app.command("list")
 def _list(
     *,
-    limit: Annotated[int | None, typer.Option("--limit", "-n", help="Maximum number of sessions to show.")] = 20,
+    limit: Annotated[int, typer.Option("--limit", "-n", help="Maximum number of sessions to show.")] = 20,
     storage_path: _Storage = None,
     format_: _InspectFormat = _Format.json,
 ) -> None:
