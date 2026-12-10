@@ -676,6 +676,7 @@ class _TurnControl:
             self.staged = None
         if self.jobs is not None and not self.jobs.frozen and not self.steering.peek():
             self.jobs.released.clear()
+            self.jobs.binding_released.clear()
 
     def discard_unsent(self) -> None:
         self._finish_notice(delivered=False)
@@ -1379,7 +1380,7 @@ class HeadlessSession:
             msg = "The active send's steering limit was exceeded"
             raise ValueError(msg)
         if control.jobs is not None:
-            control.jobs.released.set()
+            control.jobs.release_for_steering()
 
     def interrupt(self) -> bool:
         """Signal the active send to stop at a safe boundary; return false when idle or closed."""

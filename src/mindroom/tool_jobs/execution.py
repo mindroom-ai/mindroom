@@ -753,13 +753,17 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
                         # checks and takes it back inside one shielded task, holding the lock until it is gone.
                         await run_coroutine_until_complete(_undo_refused_job(runtime, job_id, job.refused))
                     raise
-        binding = None if turn is None else await runtime.wait_for_workflow_binding(job_id, deadline=deadline)
+        binding = (
+            None
+            if turn is None
+            else await runtime.wait_for_workflow_binding(job_id, deadline=deadline, release=turn.binding_released)
+        )
         if binding is not None and (
             ("workflow" in binding.adapter and not background_after)
             or ("workflow" not in binding.adapter and not binding.is_terminal)
         ):
             # Omitted/zero hands off any bound run, even if it finished during admission. A deadline
-            # before binding hands off only the job ID; no run is promised yet.
+            # or steering before binding hands off only the job ID; no run is promised yet.
             assert job.handle is not None
             result = job.handle(binding)
         else:

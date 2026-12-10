@@ -140,6 +140,7 @@ class DetachedJobTurn:
         self.frozen = False
         self.closed = False
         self.released = asyncio.Event()
+        self.binding_released = asyncio.Event()
         self._drain: asyncio.Task[None] | None = None
         self._admissions = 0
         self._idle = asyncio.Event()
@@ -165,9 +166,17 @@ class DetachedJobTurn:
             if not self._admissions:
                 self._idle.set()
 
+    def release_for_steering(self) -> None:
+        """Let a live send move on from setup as well as any ordinary job wait."""
+        if not self.frozen:
+            self.binding_released.set()
+        self.released.set()
+
     def freeze(self) -> None:
         """Stop admitting work and release all the send's waiters immediately."""
         self.frozen = True
+        # An interrupted send does not hand off an unbound ID; cancellation settles the binding wait.
+        self.binding_released.clear()
         self.released.set()
 
     def stop(self) -> None:

@@ -8,7 +8,7 @@ import json
 from collections import Counter
 from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import replace
-from functools import partial
+from functools import partial, wraps
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
@@ -54,7 +54,7 @@ from mindroom.tool_system.runtime_context import (
     tool_runtime_context,
     with_derived_turn_restrictions,
 )
-from mindroom.tool_system.tool_schema import closed_parameters
+from mindroom.tool_system.tool_schema import closed_parameters, validated_entrypoint
 from mindroom.tool_system.worker_routing import durable_conversation_scope
 from mindroom.tools.native_helpers import validate_action_params
 from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - the tool schema reads it at runtime.
@@ -86,6 +86,7 @@ from mindroom.workflow_runs.start import (
     preflight_source,
     reserve_workflow,
     start_workflow_hooks,
+    validate_max_concurrent,
     workflow_jobs_enabled,
     workflow_limits,
     workflow_resource_profiles_available,
@@ -348,6 +349,11 @@ class WorkflowTools(Toolkit, ManagedWorkflowToolkit):
         async with _storage() as (store, owner):
             run = await run_blocking_until_complete(_owned, store, owner, run_id)
             return await self._save(owner, run, name, description)
+
+    @validated_entrypoint
+    @wraps(workflow_write, updated=())  # Share the signature, not the @tool mark.
+    def _write_arguments(self, **arguments: Any) -> dict[str, Any]:  # noqa: ANN401 - The signature above supplies types.
+        return arguments
 
     async def _run_write(self, action: str, arguments: dict[str, Any]) -> str:
         budget = current_run_cost_budget()
@@ -644,7 +650,7 @@ class WorkflowTools(Toolkit, ManagedWorkflowToolkit):
             raise WorkflowRunStoreError(str(exc)) from exc
         return json.dumps({"name": name, "path": f"workflows/{name}.py"})
 
-    async def managed_job(  # noqa: PLR0911 - The two hosts prepare distinct kinds of admission.
+    async def managed_job(  # noqa: C901, PLR0911 - The two hosts prepare distinct kinds of admission.
         self,
         function_name: str,
         arguments: dict[str, Any],
@@ -669,7 +675,15 @@ class WorkflowTools(Toolkit, ManagedWorkflowToolkit):
                 action,
                 {k: v for k, v in arguments.items() if k != "action"},
             )
-            if (detached := _headless_context()) is not None:
+            detached = _headless_context()
+            if detached is None:
+                # Room admission already has stricter numeric limits and its own diagnostics for these fields.
+                workflow_cost_limit(arguments.get("max_cost_usd"))
+                if (concurrency := arguments.get("max_concurrent")) is not None:
+                    validate_max_concurrent(concurrency)
+            validated = self._write_arguments(**arguments)
+            arguments = {key: validated[key] for key in arguments}
+            if detached is not None:
                 turn = current_detached_job_turn(detached.runtime_paths, detached.execution_identity, depth=0)
                 if turn is None or turn.session.runtime is not runtime:
                     return "This call does not own detached workflow admission."

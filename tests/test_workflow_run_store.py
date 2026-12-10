@@ -797,18 +797,23 @@ def test_settle_records_the_end_of_the_current_generation(open_backend_store: Op
 def test_settlement_observer_follows_commits_and_allows_an_owner_handoff(open_store: OpenStore, tmp_path: Path) -> None:
     """Only committed settlements notify, and an old observer cannot remove its replacement."""
     store, node = _store_with_node(open_store, tmp_path)
-    received: list[str] = []
+    reader = open_store(tmp_path / "w.sqlite3")
+    received: list[tuple[str, WorkflowNodeState]] = []
+
+    def observe(label: str) -> None:
+        received.append((label, _saved(reader, node.key, node.run_id).state))
+
     with ExitStack() as old, ExitStack() as current:
-        old.enter_context(store.observe_node_settlements(node.run_id, lambda: received.append("old")))
+        old.enter_context(store.observe_node_settlements(node.run_id, lambda: observe("old")))
         assert store.update_node(node.run_id, node.key, node.generation, 0, state=WorkflowNodeState.WAITING)
         assert not received
         assert store.settle_node(node.run_id, node.key, node.generation, 0, state=WorkflowNodeState.COMPLETED)
-        current.enter_context(store.observe_node_settlements(node.run_id, lambda: received.append("current")))
+        current.enter_context(store.observe_node_settlements(node.run_id, lambda: observe("current")))
         old.close()
         assert not store.settle_node(node.run_id, node.key, node.generation, 0, state=WorkflowNodeState.COMPLETED)
         retry = store.put_node(replace(node, generation=node.generation + 1), 0)
         assert store.settle_node(retry.run_id, retry.key, retry.generation, 0, state=WorkflowNodeState.FAILED)
-        assert received == ["old", "current"]
+        assert received == [("old", WorkflowNodeState.COMPLETED), ("current", WorkflowNodeState.FAILED)]
 
 
 def _two_stores(open_store: OpenStore, tmp_path: Path) -> tuple[WorkflowRunStore, WorkflowRunStore]:

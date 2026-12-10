@@ -35,6 +35,7 @@ from mindroom.tool_jobs.runtime import DETACHED_WORKFLOW_ADMISSION, ToolJobRunti
 from mindroom.tool_system import output_files, tool_hooks
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.tool_function import ToolGate
+from mindroom.workflow_runs import start as workflow_start
 from mindroom.workflow_runs.engine import WorkflowEngine
 from mindroom.workflow_runs.models import WorkflowRunState
 from mindroom.workflow_runs.store import WorkflowRunStore
@@ -736,6 +737,22 @@ async def test_fast_path_is_bounded_and_prebinding_failure_is_never_a_handle(
     assert not _notice(lead.requests[-1])
 
 
+async def test_managed_start_validates_argument_types_before_reserving_a_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A non-mapping args value is rejected before it can become durable run input."""
+    lead = _Lead(calls(_start("start", "def main(args): return args", args=[1])), answer("Done"))
+    install_model_providers(monkeypatch, {"default": lead})
+    async with HeadlessSession(_config("workflow"), agent="coder", storage=tmp_path) as session:
+        assert (await session.send("Try the invalid input")).text == "Done"
+    result = _result(lead.requests[-1], "start")
+    assert "validation error for WorkflowTools.workflow_write" in result
+    assert "args" in result
+    assert "Input should be a valid dictionary" in result
+    assert not (tmp_path / "control_state/workflow_runs/workflow_runs.sqlite3").exists()
+
+
 async def test_workflow_nodes_fail_closed_on_human_approval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Foreground approval authority is not inherited by a background workflow's script tool call."""
     config = _config("workflow", "shell")
@@ -828,7 +845,7 @@ async def test_start_deadline_can_return_a_provisional_handle_before_a_hook_fini
 ) -> None:
     """Setup consumes the same wait allowance; a provisional ID later appears bound in list and wait."""
     before_entered, unblock, provisional, binding, finish_work = (asyncio.Event() for _ in range(5))
-    original_save = ToolJobRuntime.save_adapter
+    original_bind = ToolJobRuntime.bind_workflow_run
     handle: dict[str, Any] = {}
 
     @hook("tool:before_call")
@@ -837,10 +854,9 @@ async def test_start_deadline_can_return_a_provisional_handle_before_a_hook_fini
             before_entered.set()
             await unblock.wait()
 
-    async def save(self: ToolJobRuntime, job_id: str, **kwargs: Any) -> None:  # noqa: ANN401 - Spy.
-        await original_save(self, job_id, **kwargs)
-        if "workflow" in kwargs:
-            binding.set()
+    async def bind(self: ToolJobRuntime, *args: Any, **kwargs: Any) -> None:  # noqa: ANN401 - Spy.
+        await original_bind(self, *args, **kwargs)
+        binding.set()
 
     async def list_bound(request: ModelRequest) -> Sequence[ScriptStep]:
         handle.update(json.loads(_result(request, "start")))
@@ -863,7 +879,7 @@ async def test_start_deadline_can_return_a_provisional_handle_before_a_hook_fini
         assert result["report"] == "work finished"
         return answer("Done")
 
-    monkeypatch.setattr(ToolJobRuntime, "save_adapter", save)
+    monkeypatch.setattr(ToolJobRuntime, "bind_workflow_run", bind)
     source = "from mindroom.workflow import agent\ndef main(args): return agent('Wait', model='worker')"
     lead = _Lead(calls(_start("start", source, background_after=background_after)), list_bound, wait_bound, done)
     install_model_providers(
@@ -882,6 +898,86 @@ async def test_start_deadline_can_return_a_provisional_handle_before_a_hook_fini
         finally:
             unblock.set()
         assert (await sending).text == "Done"
+
+
+async def test_steering_releases_an_unbounded_prebinding_wait(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An initiating call can hand off a provisional handle while setup is still blocked."""
+    entered, unblock, provisional = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    reserve = workflow_start.reserve_workflow
+
+    async def pause_reserve(*args: Any, **kwargs: Any) -> WorkflowRun:  # noqa: ANN401 - Spy.
+        entered.set()
+        await unblock.wait()
+        return await reserve(*args, **kwargs)
+
+    monkeypatch.setattr(_headless_workflow, "reserve_workflow", pause_reserve)
+
+    async def inspect(request: ModelRequest) -> Sequence[ScriptStep]:
+        handle = json.loads(_result(request, "start"))
+        assert handle["job_id"]
+        assert handle["status"] == "running"
+        assert "run_id" not in handle
+        assert any("Keep going" in str(message.content) for message in request.messages)
+        provisional.set()
+        await unblock.wait()
+        return answer("Done")
+
+    lead = _Lead(calls(_start("start", "def main(args): return 42")), inspect)
+    install_model_providers(monkeypatch, {"default": lead})
+    async with HeadlessSession(_config("workflow"), agent="coder", storage=tmp_path) as session:
+        sending = asyncio.create_task(session.send("Start a workflow"))
+        try:
+            await entered.wait()
+            session.steer("Keep going")
+            async with asyncio.timeout(2):
+                await provisional.wait()
+        finally:
+            unblock.set()
+            await sending
+        assert sending.result().text == "Done"
+
+
+async def test_resume_binds_the_saved_revision_and_survives_progress_write_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Binding carries the existing settlement; failure to publish a new one is nonfatal."""
+    finish_work = asyncio.Event()
+    revisions: list[int] = []
+    seed = "from mindroom.workflow import agent\ndef main(args):\n    return agent('First', model='worker')"
+    extended = seed.replace("return agent('First', model='worker')", "agent('First', model='worker')")
+    extended += "\n    return agent('Next', model='worker')"
+
+    async def publish(_runtime: ToolJobRuntime, _job_id: str, value: int) -> None:
+        revisions.append(value)
+        msg = "progress journal unavailable"
+        raise OSError(msg)
+
+    async def resume(request: ModelRequest) -> Sequence[ScriptStep]:
+        report = json.loads(_result(request, "seed"))
+        assert report["report"] == "seeded"
+        monkeypatch.setattr(ToolJobRuntime, "publish_progress_revision", publish)
+        return calls(tool_call("workflow_write", "resume", action="resume", run_id=report["run_id"], source=extended))
+
+    async def wait_for_resume(request: ModelRequest) -> Sequence[ScriptStep]:
+        rendered = _result(request, "resume")
+        assert rendered.startswith("{"), rendered
+        handle = json.loads(rendered)
+        assert handle["run_id"] == json.loads(_result(request, "seed"))["run_id"]
+        assert handle["progress_revision"] == 1
+        finish_work.set()
+        return calls(_job("wait", "wait", job_id=handle["job_id"]))
+
+    lead = _Lead(calls(_start("seed", seed, background_after=30)), resume, wait_for_resume, answer("Done"))
+    install_model_providers(
+        monkeypatch,
+        {"default": lead, "worker": ScriptedModel([answer("seeded"), [Await(finish_work.wait), *answer("resumed")]])},
+    )
+    async with HeadlessSession(_workers("worker"), agent="coder", storage=tmp_path) as session:
+        assert (await session.send("Start and extend the workflow")).text == "Done"
+    assert json.loads(_result(lead.requests[-1], "wait"))["report"] == "resumed"
+    assert set(revisions) == {2}
 
 
 async def test_root_workdir_can_open_and_only_managed_admission_needs_a_private_directory(
@@ -1016,6 +1112,30 @@ async def test_prebinding_failure_masks_issued_token_in_hooks_and_journal(
         assert marker not in saved.job_json
         assert _result(lead.requests[-1], "start") == text
         assert after_errors == [text]
+
+
+async def test_before_workflow_hook_reports_the_original_error_when_no_masking_is_needed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The paired after hook keeps the original exception when its text is already safe."""
+    failure = RuntimeError("Before hook failed")
+    errors: list[BaseException | None] = []
+    dispatch = tool_hooks.dispatch_external_tool_hooks
+
+    async def reject(**kwargs: Any) -> str | None:  # noqa: ANN401 - Spy.
+        if kwargs.get("before"):
+            raise failure
+        errors.append(kwargs.get("error"))
+        return await dispatch(**kwargs)
+
+    monkeypatch.setattr(workflow_start, "dispatch_external_tool_hooks", reject)
+    lead = _Lead(calls(_start("start", "def main(args): return 42")), answer("Done"))
+    install_model_providers(monkeypatch, {"default": lead})
+    async with HeadlessSession(_config("workflow"), agent="coder", storage=tmp_path) as session:
+        assert (await session.send("Try the workflow")).text == "Done"
+    assert _result(lead.requests[-1], "start") == str(failure)
+    assert errors == [failure]
 
 
 async def test_resume_masks_the_stored_title_in_its_handle_and_job_journal(

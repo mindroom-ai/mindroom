@@ -76,7 +76,7 @@ from mindroom.workflow_runs.engine import WorkflowEngine
 from mindroom.workflow_runs.limits import receive_workflow_attempt_cost
 from mindroom.workflow_runs.models import TERMINAL_RUN_STATES, WorkflowRunState
 from mindroom.workflow_runs.peer_delivery import workflow_peer_engine_scope
-from mindroom.workflow_runs.start import reserve_workflow, start_workflow_hooks, workflow_limits
+from mindroom.workflow_runs.start import masked_failure_error, reserve_workflow, start_workflow_hooks, workflow_limits
 from mindroom.workflow_runs.store import (
     SupersededAttemptError,
     WorkflowRunNotFoundError,
@@ -412,7 +412,7 @@ async def execute_workflow(  # noqa: PLR0915 - Own the listener, reservation, an
     limits: WorkflowLimits | None = None,
     resume: WorkflowResume | None = None,
     standalone: bool = False,
-    on_admitted: Callable[[WorkflowRun], Awaitable[None]] | None = None,
+    on_admitted: Callable[[WorkflowRun, int], Awaitable[None]] | None = None,
     publish_revision: Callable[[int], Awaitable[None]] | None = None,
 ) -> AsyncIterator[tuple[WorkflowRun, WorkflowRunStore]]:
     """Reserve or reopen an inline root, then launch, settle and yield it while the store is still open."""
@@ -601,9 +601,9 @@ def prepare_workflow_job(
     """Describe the exact call without reserving a run or opening any execution resources."""
     fingerprint = hashlib.sha256(json.dumps(dict(arguments), sort_keys=True).encode()).hexdigest()
 
-    async def admitted(mask: Callable[[str], str], run: WorkflowRun) -> None:
+    async def admitted(mask: Callable[[str], str], run: WorkflowRun, baseline: int) -> None:
         title = None if run.title is None else mask(run.title)
-        await runtime.save_adapter(job_id, workflow=run.run_id, workflow_owner=run.owner, title=title)
+        await runtime.bind_workflow_run(job_id, run.run_id, run.owner, title, progress_revision=baseline)
 
     async def operation() -> BackgroundOutcome:
         mask = await given_secret_masker(context.execution_identity, context.runtime_paths)
@@ -650,8 +650,8 @@ def prepare_workflow_job(
             await after(error=asyncio.CancelledError())
             raise
         except Exception as error:
-            text = mask(failure_text(error))
-            await after(error=error if text == failure_text(error) else WorkflowRunStoreError(text))
+            text, report = masked_failure_error(error, mask)
+            await after(error=report)
             return BackgroundOutcome("failed", text)
         outcome = _checked_workflow_outcome(run, checked)
         await after(result=outcome.result)
@@ -688,7 +688,7 @@ async def _run_root(
     directory: Path,
     bind: _NodeScope,
     wall_deadline: float | None,
-    on_admitted: Callable[[WorkflowRun], Awaitable[None]] | None,
+    on_admitted: Callable[[WorkflowRun, int], Awaitable[None]] | None,
     publish_revision: Callable[[int], Awaitable[None]] | None,
 ) -> WorkflowRun:
     ran = False
@@ -713,12 +713,11 @@ async def _run_root(
                         )
 
     try:
-        if publish_revision is not None:
-            baseline = await run_blocking_until_complete(engine.store.settled_node_count, run.run_id)
-            await publish_revision(baseline)
-            await stack.enter_async_context(engine.publish_settlements(run.run_id, publish_revision, revision=baseline))
         if on_admitted is not None:
-            await on_admitted(run)
+            baseline = await run_blocking_until_complete(engine.store.settled_node_count, run.run_id)
+            await on_admitted(run, baseline)
+            assert publish_revision is not None
+            await stack.enter_async_context(engine.publish_settlements(run.run_id, publish_revision, revision=baseline))
         journal = EventJournalStore.open_sqlite(directory / "jobs" / f"{run.run_id}.sqlite3")
         stack.push_async_callback(journal.close)
         job_store = journal.tool_jobs(run.run_id)

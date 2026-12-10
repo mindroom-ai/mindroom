@@ -42,6 +42,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "authorize_direct_start",
+    "masked_failure_error",
     "preflight_source",
     "require_workflow_placement",
     "reserve_workflow",
@@ -86,6 +87,13 @@ async def authorize_direct_start(
     return await start_workflow_hooks(context, call, hidden=True)
 
 
+def masked_failure_error(error: BaseException, mask: Callable[[str], str]) -> tuple[str, BaseException]:
+    """Redact a failure for display without replacing an exception whose text is already safe."""
+    raw = failure_text(error)
+    text = mask(raw)
+    return text, error if text == raw else WorkflowRunStoreError(text)
+
+
 async def start_workflow_hooks(
     context: ToolExecutionContext,
     arguments: dict[str, Any],
@@ -115,7 +123,7 @@ async def start_workflow_hooks(
         declined = await hooks(before=True, registered_toolkit="workflow")
     except (Exception, asyncio.CancelledError) as error:
         with suppress(Exception, asyncio.CancelledError):
-            report = error if mask_failure is None else WorkflowRunStoreError(mask_failure(failure_text(error)))
+            report = error if mask_failure is None else masked_failure_error(error, mask_failure)[1]
             await after(error=report)
         raise
     if declined is not None:

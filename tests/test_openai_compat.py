@@ -1617,11 +1617,24 @@ def _post_to_a_real_turn(
 def test_openai_compat_preserves_application_wait_arguments(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A detached authority without a job host uses ordinary native tool arguments."""
     config = Config(
-        agents={"general": AgentConfig(display_name="General", tools=[APPLICATION_WAIT_TOOL])},
+        agents={
+            "general": AgentConfig(
+                display_name="General",
+                tools=[APPLICATION_WAIT_TOOL],
+                access=ResponderAccessConfig(users=["@alice:localhost"]),
+            ),
+        },
         models={"default": ModelConfig(provider="ollama", id="test-model")},
     )
     config.memory.backend = "none"
-    runtime_paths = replace(test_runtime_paths(tmp_path), process_env={"OPENAI_COMPAT_ALLOW_UNAUTHENTICATED": "true"})
+    runtime_paths = replace(
+        test_runtime_paths(tmp_path),
+        process_env={
+            "OPENAI_COMPAT_API_KEYS": "alice-key",
+            "OPENAI_COMPAT_API_KEY_REQUESTERS": json.dumps({"alice-key": "@alice:localhost"}),
+        },
+    )
+    persist_entity_accounts(config, runtime_paths)
     model = ScriptedModel(
         [
             calls(
@@ -1638,6 +1651,7 @@ def test_openai_compat_preserves_application_wait_arguments(tmp_path: Path, monk
     ):
         response = client.post(
             "/v1/chat/completions",
+            headers={"Authorization": "Bearer alice-key"},
             json={
                 "model": "general",
                 "messages": [{"role": "user", "content": "Echo the app parameter"}],

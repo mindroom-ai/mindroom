@@ -1807,6 +1807,25 @@ class ToolJobRuntime:
             if entry.job.status not in TERMINAL_STATUSES:
                 await self._publish(entry, _updated(entry.job), adapter_patch=changes)
 
+    async def bind_workflow_run(
+        self,
+        job_id: str,
+        run_id: str,
+        owner: str | None,
+        title: str | None,
+        *,
+        progress_revision: int = 0,
+    ) -> None:
+        """Publish the run binding and its starting cursor in one snapshot."""
+        async with self._lock:
+            entry = self._entries[job_id]
+            if not entry.job.is_terminal:
+                await self._publish(
+                    entry,
+                    _updated(entry.job, progress_revision=max(entry.progress_revision, progress_revision)),
+                    adapter_patch={"workflow": run_id, "workflow_owner": owner, "title": title},
+                )
+
     def workflow_progress_revision(self, job_id: str) -> int:
         """Read the starting cursor for an owned workflow operation, including after recovery."""
         return self._entries[job_id].progress_revision
@@ -1822,7 +1841,8 @@ class ToolJobRuntime:
         self,
         job_id: str,
         *,
-        deadline: float | None = None,
+        deadline: float | None,
+        release: asyncio.Event | None = None,
     ) -> BackgroundJob:
         """Rendezvous with a binding or terminal outcome, or make the job available provisionally."""
         clock = asyncio.get_running_loop().time
@@ -1832,11 +1852,11 @@ class ToolJobRuntime:
                 if entry.job.adapter.get("workflow") is not None or entry.job.is_terminal:
                     return await self._snapshot(entry)
                 remaining = None if deadline is None else deadline - clock()
-                if remaining is not None and remaining <= 0:
+                if (release is not None and release.is_set()) or (remaining is not None and remaining <= 0):
                     entry.provisional_handle = True
                     return await self._snapshot(entry)
                 changed = entry.changed
-            await _changed_or_released(changed, None, timeout=remaining)
+            await _changed_or_released(changed, None, timeout=remaining, release=release)
 
     async def _run(self, entry: _Entry, operation: _Operation) -> None:
         slot = entry.progress = LatestProgress()
