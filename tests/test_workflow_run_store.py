@@ -796,6 +796,31 @@ def test_settle_records_the_end_of_the_current_generation(open_backend_store: Op
     assert not store.settle_node(node.run_id, "@9", 1, 0, state=WorkflowNodeState.COMPLETED)
 
 
+def test_settlement_observer_follows_commits_and_allows_an_owner_handoff(open_store: OpenStore, tmp_path: Path) -> None:
+    """Only committed settlements notify, and an old observer cannot remove its replacement."""
+    store, node = _store_with_node(open_store, tmp_path)
+    reader = open_store(tmp_path / "w.sqlite3")
+    received: list[tuple[str, WorkflowNodeState, int]] = []
+
+    def observe(label: str) -> None:
+        received.append((label, _saved(reader, node.key, node.run_id).state, reader.settlement_revision(node.run_id)))
+
+    with ExitStack() as old, ExitStack() as current:
+        old.enter_context(store.observe_node_settlements(node.run_id, lambda: observe("old")))
+        assert store.update_node(node.run_id, node.key, node.generation, 0, state=WorkflowNodeState.WAITING)
+        assert not received
+        assert store.settle_node(node.run_id, node.key, node.generation, 0, state=WorkflowNodeState.COMPLETED)
+        current.enter_context(store.observe_node_settlements(node.run_id, lambda: observe("current")))
+        old.close()
+        assert not store.settle_node(node.run_id, node.key, node.generation, 0, state=WorkflowNodeState.COMPLETED)
+        retry = store.put_node(replace(node, generation=node.generation + 1), 0)
+        assert store.settle_node(retry.run_id, retry.key, retry.generation, 0, state=WorkflowNodeState.FAILED)
+        assert received == [("old", WorkflowNodeState.COMPLETED, 1), ("current", WorkflowNodeState.FAILED, 2)]
+    store.put_node(_node("@1", node.run_id, state=WorkflowNodeState.COMPLETED), 0)
+    store.put_node(_node("@2", node.run_id, kind="group", members=("/2:0",), state=WorkflowNodeState.COMPLETED), 0)
+    assert reader.settlement_revision(node.run_id) == 3
+
+
 def _two_stores(open_store: OpenStore, tmp_path: Path) -> tuple[WorkflowRunStore, WorkflowRunStore]:
     """Two writers on one database, as an engine and a late callback are."""
     path = tmp_path / "w.sqlite3"
@@ -1203,6 +1228,36 @@ def _schema_version(path: Path) -> int:
         return connection.execute("SELECT version FROM workflow_schema").fetchone()[0]
 
 
+def _seed_settlement_history(store: WorkflowRunStore, run: WorkflowRun) -> None:
+    """Seed a stale settlement, an active rerun, and a structural group that contributes nothing."""
+    store.put_node(_node(run_id=run.run_id, state=WorkflowNodeState.COMPLETED, stale=True), run.epoch)
+    prior = store.put_node(_node("@1", run.run_id, state=WorkflowNodeState.COMPLETED), run.epoch)
+    store.put_node(replace(prior, generation=2, state=WorkflowNodeState.RUNNING), run.epoch)
+    group = _node("@2", run.run_id, kind="group", members=("/2:0",), state=WorkflowNodeState.COMPLETED)
+    store.put_node(group, run.epoch)
+
+
+def test_v7_migration_backfills_workflow_settlement_revision(open_store: OpenStore, tmp_path: Path) -> None:
+    """Opening a v7 store estimates its starting cursor from the surviving node rows."""
+    path = tmp_path / "w.sqlite3"
+    with closing(WorkflowRunStore(path)) as store:
+        run, _ = store.reserve_run(_run())
+        store.reserve_run(_run(_RUN_B))
+        _seed_settlement_history(store, run)
+    with closing(sqlite3.connect(path)) as connection, connection:
+        if "settlement_revision" in {row[1] for row in connection.execute("PRAGMA table_info(workflow_runs)")}:
+            connection.execute("ALTER TABLE workflow_runs DROP COLUMN settlement_revision")
+        connection.execute("UPDATE workflow_schema SET version = 7")
+
+    reopened = open_store(path)
+    assert _schema_version(path) == 8
+    assert reopened.get_run(run.run_id) == run
+    assert reopened.settlement_revision(run.run_id) == 2
+    assert reopened.settlement_revision(_RUN_B) == reopened.settlement_revision(_RUN_C) == 0
+    assert reopened.settle_node(run.run_id, "@1", 2, run.epoch, state=WorkflowNodeState.COMPLETED)
+    assert reopened.settlement_revision(run.run_id) == 3
+
+
 def test_open_waits_for_another_opener_that_holds_the_new_database(open_store: OpenStore, tmp_path: Path) -> None:
     """Opening a database that someone else is still creating waits for them, as every other statement does."""
     path = tmp_path / "w.sqlite3"
@@ -1263,7 +1318,7 @@ def test_migrations_run_in_order_from_version_zero(
     path = tmp_path / "w.sqlite3"
     store = open_store(path)
     store.reserve_run(_run())
-    assert _schema_version(path) == store_module.SCHEMA_VERSION == 7
+    assert _schema_version(path) == store_module.SCHEMA_VERSION == 8
 
     calls: list[str] = []
 

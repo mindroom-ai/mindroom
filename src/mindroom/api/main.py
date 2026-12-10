@@ -138,6 +138,7 @@ _CLIENT_ORIGIN_PATHS = (
     "/api/computers",
     OWNED_AGENTS_PATH,
     "/api/client-sessions",
+    "/api/client/agents",
     "/api/client/triggers",
     "/api/plugins",
     _CALL_TRANSCRIPTS_PATH,

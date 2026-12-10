@@ -119,6 +119,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.hooks.context import ToolResultTransformContext
+    from mindroom.tool_jobs.runtime import JobSpec
     from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.runtime_context import DetachedRequesterContext
     from mindroom.workflow_runs.engine import ResumeAccess
@@ -135,6 +136,11 @@ def main(args):
     send("reviewer", "Review the appendix")
     return agent("Review the draft", name="reviewer", minimal=args["minimal"])
 """
+
+
+def _inline_write(call_id: str, action: str, /, **arguments: object) -> dict[str, Any]:
+    """Ask a managed workflow for its report instead of handing off its job."""
+    return tool_call("workflow_write", call_id, action=action, background_after=30, **arguments)
 
 
 def _unread_reviewer_mail(storage: Path, result: WorkflowRun) -> list[str]:
@@ -255,7 +261,7 @@ async def test_run_workflow_accepts_path_forms(
     [{}, {"sandbox": False}, {"mount_read_only": False}],
     ids=["default", "sandbox-off", "mount-read-only-off"],
 )
-async def test_inline_workflow(tmp_path: Path, shell_options: dict[str, bool]) -> None:
+async def test_standalone_workflow_shell(tmp_path: Path, shell_options: dict[str, bool]) -> None:
     """The real shim runs a local shell, including when sandbox options are explicitly disabled."""
     result = await run_workflow(
         _config("workflow", "shell"),
@@ -435,12 +441,14 @@ async def test_headless_workflow_tool_receives_the_active_send_correlation(
 ) -> None:
     """Workflow execution gets the current send's correlation through its detached owner context."""
     correlations: list[tuple[str | None, object]] = []
+    target = "prepare_workflow_job"
+    prepare_job = getattr(headless, target)
 
-    async def execute(context: DetachedToolRuntime, *_args: object, **_kwargs: object) -> str:
+    def prepare(context: DetachedToolRuntime, *args: Any, **kwargs: Any) -> JobSpec:  # noqa: ANN401 - Test spy.
         correlations.append((context.correlation_id, current_llm_request_log_context().get("correlation_id")))
-        return "Workflow started"
+        return prepare_job(context, *args, **kwargs)
 
-    monkeypatch.setattr(headless, "execute_tool_workflow", execute)
+    monkeypatch.setattr(headless, target, prepare)
     scripted = ScriptedModel(
         [calls(tool_call("workflow_write", "start", action="start", source="pass")), answer("Done")],
     )
@@ -469,7 +477,13 @@ async def test_headless_workflow_tool_uses_postgres_only_with_explicit_storage(
     config = _config("workflow") | {"workflow_runs": {"backend": "postgres", "postgres_schema": target.schema}}
     model = ScriptedModel(
         [
-            calls(tool_call("workflow_write", "start", action="start", source="def main(args): return 42")),
+            calls(
+                _inline_write(
+                    "start",
+                    "start",
+                    source="def main(args): return 42",
+                ),
+            ),
             answer("Done"),
         ],
     )
@@ -1305,7 +1319,7 @@ async def foreign_workflow_reservation(tmp_path: Path) -> tuple[WorkflowRun, Wor
 @pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["start", "resume"])
 @pytest.mark.parametrize("live", [True, False], ids=["live-lock", "abandoned-quota"])
-async def test_inline_workflow_protects_live_owners_and_reclaims_dead_slots(
+async def test_workflow_write_protects_live_owners_and_reclaims_dead_slots(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     foreign_workflow_reservation: tuple[WorkflowRun, WorkflowRun, Path],
@@ -1319,7 +1333,9 @@ async def test_inline_workflow_protects_live_owners_and_reclaims_dead_slots(
     arguments = {"source": "def main(args): return 42"}
     if action == "resume":
         arguments["run_id"] = owned.run_id
-    model = ScriptedModel([calls(tool_call("workflow_write", action, action=action, **arguments)), answer("Done")])
+    model = ScriptedModel(
+        [calls(_inline_write(action, action, **arguments)), answer("Done")],
+    )
     install_model_providers(monkeypatch, {"default": model})
     with advisory_file_lock(lock) if live else nullcontext():
         if action == "start":
@@ -1348,7 +1364,7 @@ async def test_inline_workflow_protects_live_owners_and_reclaims_dead_slots(
 
 
 @pytest.mark.asyncio
-async def test_inline_workflow_tools_cannot_inspect_or_mutate_a_foreign_reservation(
+async def test_headless_workflow_tools_cannot_inspect_or_mutate_a_foreign_reservation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     foreign_workflow_reservation: tuple[WorkflowRun, WorkflowRun, Path],
@@ -1391,9 +1407,11 @@ async def _restarted_workflow_action(
 ) -> str:
     arguments = {} if action == "list" else {"run_id": run.run_id}
     if action == "resume":
-        arguments["source"] = "def main(args): return 'resumed'"
-    function = "workflow_read" if action in {"get", "list"} else "workflow_write"
-    model = ScriptedModel([calls(tool_call(function, "recover", action=action, **arguments)), answer("Done")])
+        call = _inline_write("recover", action, source="def main(args): return 'resumed'", **arguments)
+    else:
+        function = "workflow_read" if action in {"get", "list"} else "workflow_write"
+        call = tool_call(function, "recover", action=action, **arguments)
+    model = ScriptedModel([calls(call), answer("Done")])
     config = _config_with_one_workflow()
     if agent != "coder":
         config["agents"][agent] = {"display_name": agent, "tools": ["workflow"]}
@@ -1617,6 +1635,8 @@ async def test_narrowed_subagent_workflow_node_inherits_persona_without_workflow
     """A workflow's default agent copy keeps the authored prompt and all allowed tools except workflow."""
     system = "Answer as the audit copy."
     source = 'from mindroom.workflow import agent\ndef main(args): return agent("Answer")'
+    (tmp_path / "proof.txt").write_text("Read by the workflow node")
+    node_tool = [calls(tool_call("read_file", "proof", path="proof.txt"))] if kept else []
     model = ScriptedModel(
         [
             calls(
@@ -1630,7 +1650,9 @@ async def test_narrowed_subagent_workflow_node_inherits_persona_without_workflow
                     tools=["workflow", *kept],
                 ),
             ),
+            calls(tool_call("workflow_write", "rejected", action="start", source=source, background_after=0)),
             calls(tool_call("workflow_write", "start", action="start", source=source)),
+            *node_tool,
             answer("node report"),
             answer("copy done"),
             answer("Done"),
@@ -1638,9 +1660,20 @@ async def test_narrowed_subagent_workflow_node_inherits_persona_without_workflow
     )
     install_model_providers(monkeypatch, {"default": model})
     config = _config("workflow", "file", "calculator", delegate_to=["coder"])
-    async with HeadlessSession(config, agent="coder", storage=tmp_path) as session:
+    async with HeadlessSession(config, agent="coder", storage=tmp_path, workdir=tmp_path) as session:
         assert (await session.send("Audit this")).text == "Done"
-    lead, child, node, child_after, _ = model.requests
+    lead, child, refused, node, *node_after, child_after, _ = model.requests
+    if kept:
+        [proof] = node_after
+        assert "Read by the workflow node" in _last_tool_result(proof)
+    assert "background_after" in _last_tool_result(refused)
+    for request in (child, node):
+        assert not any(
+            tool.name == "job" or "background_after" in tool.parameters.get("properties", {}) for tool in request.tools
+        )
+    assert "background_after" not in next(
+        tool.parameters["properties"] for tool in lead.tools if tool.name == "run_subagent"
+    )
     assert "workflow_write" in {tool.name for tool in child.tools}
     assert any(message.role == "system" and system in str(message.content) for message in node.messages)
     names = {tool.name for tool in node.tools}
@@ -1670,7 +1703,14 @@ async def test_cancelling_a_send_drains_its_workflow_and_keeps_the_session_usabl
     )
     model = ScriptedModel(
         [
-            calls(tool_call("workflow_write", "start", action="start", source=source, args={"ready": str(marker)})),
+            calls(
+                _inline_write(
+                    "start",
+                    "start",
+                    source=source,
+                    args={"ready": str(marker)},
+                ),
+            ),
             [Await(block_node)],
             answer("Still here"),
         ],
@@ -1986,7 +2026,7 @@ def main(args):
 
 
 @pytest.mark.asyncio
-async def test_inline_workflow_tighter_live_cap_survives_rpc_and_resume(
+async def test_headless_workflow_tighter_live_cap_survives_rpc_and_resume(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     workflow_database: ResolvedStoreDatabase,
@@ -2002,7 +2042,12 @@ async def test_inline_workflow_tighter_live_cap_survives_rpc_and_resume(
     lead = ScriptedModel(
         [
             calls(
-                tool_call("workflow_write", "start", action="start", source=_BUDGET_SCHEMA_SOURCE, max_cost_usd=0.10),
+                _inline_write(
+                    "start",
+                    "start",
+                    source=_BUDGET_SCHEMA_SOURCE,
+                    max_cost_usd=0.10,
+                ),
             ),
             answer("Final synthesis"),
         ],
@@ -2036,10 +2081,9 @@ async def test_inline_workflow_tighter_live_cap_survives_rpc_and_resume(
         lead.turns.extend(
             [
                 calls(
-                    tool_call(
-                        "workflow_write",
+                    _inline_write(
                         "resume",
-                        action="resume",
+                        "resume",
                         run_id=run_id,
                         max_cost_usd=0.15,
                         rerun=["n1"],
@@ -2109,7 +2153,17 @@ def main(args):
     return agent("Second", model="worker")
 """
     lead = ScriptedModel(
-        [calls(tool_call("workflow_write", "wf", action="start", source=source, max_cost_usd=0.10)), answer("Done")],
+        [
+            calls(
+                _inline_write(
+                    "wf",
+                    "start",
+                    source=source,
+                    max_cost_usd=0.10,
+                ),
+            ),
+            answer("Done"),
+        ],
     )
     worker = ScriptedModel(
         [answer("Finding", usage(100_000, 0))],
@@ -2164,10 +2218,9 @@ def main(args):
     lead = ScriptedModel(
         [
             calls(
-                tool_call(
-                    "workflow_write",
+                _inline_write(
                     "start",
-                    action="start",
+                    "start",
                     source=source,
                     args={"done": str(done)},
                     max_concurrent=2,
@@ -2226,7 +2279,12 @@ def main(args):
 """
     config = _config("workflow", "shell", delegate_to=["coder"])
     config["models"]["worker"] = priced_model("worker")
-    lead = ScriptedModel([calls(tool_call("workflow_write", "start", action="start", source=source)), answer("Done")])
+    lead = ScriptedModel(
+        [
+            calls(_inline_write("start", "start", source=source)),
+            answer("Done"),
+        ],
+    )
     worker = ScriptedModel(
         [calls(tool_call("run_shell_command", "work", args="echo 2"), metrics=usage(92_000, 0)), answer("Two")],
         identity=ModelIdentity(id="worker", provider="OpenAI"),
@@ -2251,10 +2309,9 @@ def main(args):
         lead.turns.extend(
             [
                 calls(
-                    tool_call(
-                        "workflow_write",
+                    _inline_write(
                         "resume",
-                        action="resume",
+                        "resume",
                         run_id=report["run_id"],
                         source="def main(args): return 'clean'",
                     ),

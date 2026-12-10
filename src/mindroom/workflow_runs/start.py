@@ -17,10 +17,11 @@ from mindroom.config.resolution import authored_tool_entries
 from mindroom.delegation.lifecycle import budget_for_child_admission, running_child_run
 from mindroom.delegation.personas import persona_allows
 from mindroom.delegation.workers import resource_profiles_available
+from mindroom.failure_text import failure_text
 from mindroom.script_runs.manager import workflow_placement
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled, toolkit_is_background_excluded
 from mindroom.tool_system.agent_tools import room_turn_offers
-from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from mindroom.tool_system.settings import resolve_tool_settings
 from mindroom.tool_system.tool_hooks import dispatch_external_tool_hooks
 from mindroom.tool_system.worker_routing import durable_conversation_scope, serialize_tool_execution_identity
@@ -36,11 +37,12 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
+    from mindroom.tool_system.runtime_context import ToolExecutionContext
     from mindroom.workflow_runs.engine import WorkflowEngine
 
 __all__ = [
     "authorize_direct_start",
+    "masked_failure_error",
     "preflight_source",
     "require_workflow_placement",
     "reserve_workflow",
@@ -85,16 +87,28 @@ async def authorize_direct_start(
     return await start_workflow_hooks(context, call, hidden=True)
 
 
+def masked_failure_error(error: BaseException, mask: Callable[[str], str]) -> tuple[str, BaseException]:
+    """Redact a failure for display without replacing an exception whose text is already safe."""
+    raw = failure_text(error)
+    text = mask(raw)
+    return text, error if text == raw else WorkflowRunStoreError(text)
+
+
 async def start_workflow_hooks(
-    context: ToolRuntimeContext,
+    context: ToolExecutionContext,
     arguments: dict[str, Any],
     *,
     hidden: bool = False,
+    mask_failure: Callable[[str], str] | None = None,
 ) -> Callable[..., Awaitable[str | None]]:
     """Return the after hook, or close the hook pair before rejecting the call."""
 
     async def hooks(**kwargs: Any) -> str | None:  # noqa: ANN401 - forward the phase's hook arguments
-        with tool_runtime_context(replace(context, tool_calls_shown=False)) if hidden else nullcontext():
+        with (
+            tool_runtime_context(replace(context, tool_calls_shown=False))
+            if hidden and isinstance(context, ToolRuntimeContext)
+            else nullcontext()
+        ):
             return await dispatch_external_tool_hooks(
                 execution_identity=context.execution_identity,
                 config=context.current_config if hidden else context.config,
@@ -109,9 +123,12 @@ async def start_workflow_hooks(
         declined = await hooks(before=True, registered_toolkit="workflow")
     except (Exception, asyncio.CancelledError) as error:
         with suppress(Exception, asyncio.CancelledError):
-            await after(error=error)
+            report = error if mask_failure is None else masked_failure_error(error, mask_failure)[1]
+            await after(error=report)
         raise
     if declined is not None:
+        if mask_failure is not None:
+            declined = mask_failure(declined)
         await after(result=declined, blocked=True)
         raise WorkflowRunStoreError(declined)
     return after

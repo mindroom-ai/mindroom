@@ -10780,7 +10780,7 @@ background_tool_jobs:
 | `max_concurrent_agents` | none | Ceiling for the `max_concurrent` a call asks for: a start that asks for more gets this many |
 | `large_run_notice_usd` | `10` | Projected cost at which a run is marked as large, `0` for never by cost; see [Cost Limit](#cost-limit) |
 
-A run is a background job, so `workflow_write(action="start", ...)` needs `background_tool_jobs.enabled: true` and `workflow` must not be in `background_tool_jobs.exclude_toolkits`.
+In a room, a run is a background job, so `workflow_write(action="start", ...)` needs `background_tool_jobs.enabled: true` and `workflow` must not be in `background_tool_jobs.exclude_toolkits`.
 Otherwise a call from the agent's own reply fails with `Workflows need background tool jobs. Set background_tool_jobs.enabled: true and do not exclude workflow.`
 An operator [`tool_approval`](https://docs.mindroom.chat/tool-approval/) rule for `workflow_write` asks before anything starts, as for any other call (timed grants are scoped per `action`).
 A plugin's `tool:before_call` or `tool:environment` hook that declines `workflow_write` (`action="start"` or `action="resume"`) also starts nothing, and `tool:after_call` hooks receive the run's report when it ends.
@@ -10789,11 +10789,11 @@ Do not rely on an after-call hook running exactly once for a workflow call.
 
 ### Headless turns
 
-With [headless turns](https://docs.mindroom.chat/headless/#let-an-agent-run-a-workflow), a `workflow` grant allows a standard or minimal agent to start and resume workflows inline.
-These calls wait for `{run_id, status, report}` (or `error`) instead of starting background jobs, and require local process supervision on Linux or macOS.
-Only the exact owning headless conversation can read, save, resume, or check a run's status with `cancel`.
-To stop a live headless run, cancel the task awaiting the tool call or turn; `cancel` only returns the existing status of an ended run.
-Workflow nodes and Code Mode cannot call the workflow toolkit.
+In a standard [headless turn](https://docs.mindroom.chat/headless/#let-an-agent-run-a-workflow) with managed workflows enabled, `workflow_write(action="start")` and `action="resume"` create session-owned background jobs. By default, they return a handle as soon as the run binds. If a positive `background_after` wait expires or steering releases the call before binding, the handle has a `job_id` but no `run_id` yet. Use `job(action="list")` to check the binding, `job(action="wait", job_id=...)` to await a result, or `job(action="collect")` to read ended results.
+
+`workflow_write(action="cancel", run_id=...)` cancels and drains just that run's job; `job(action="cancel", job_id=...)` does the same by job ID, even before binding. Ending, interrupting, or cancelling the send cancels and drains **all** its active jobs. Ended jobs remain accessible in the same open session, so wait or collect before answering if you need an active job's result.
+
+Minimal and nested headless calls stay inline: they wait for `{run_id, status, report}` (or `error`), and cancelling the task awaiting an inline call stops its live run. Headless workflows need local process supervision on Linux or macOS. Only the owning headless conversation can inspect, save, resume, or cancel its runs. Workflow nodes and Code Mode cannot call the workflow toolkit.
 
 ## Functions
 
@@ -10810,7 +10810,7 @@ workflow_write(action="resume", run_id=..., source=None, path=None, rerun=None, 
 workflow_write(action="save", run_id=..., name=..., description=None)
 ```
 
-- `action="start"` takes exactly one of `source` (inline Python), `path` (a file in the agent's workspace), or `name` (a saved workflow under `workflows/<name>.py`) and returns `{job_id, run_id, status, title}` at once.
+- `action="start"` takes exactly one of `source` (inline Python), `path` (a file in the agent's workspace), or `name` (a saved workflow under `workflows/<name>.py`) and by default returns `{job_id, run_id, status, title, progress_revision}` for a room run.
   `description` explains the goal on the run card and defaults to the first non-empty line of the script's module docstring.
   The report reaches the agent through the [background job](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs) of the run, in full; a failed run delivers the last 4 KiB of the script's output and traceback.
   `max_cost_usd` limits when the run can start new work; see [Cost Limit](#cost-limit).
@@ -17895,14 +17895,14 @@ A work job a restart interrupted is reported as interrupted, with a warning that
 
 ### The `job` function
 
-The automatically added `job(action, job_id=None, limit=20, offset=0, wait_timeout=None, mindroom_output_path=None)` function manages ordinary tools and native delegation.
+The automatically added `job(action, job_id=None, limit=20, offset=0, wait_timeout=None, after_revision=None, mindroom_output_path=None)` function manages ordinary tools and native delegation.
 The management function never asks for approval, since it acts only on the caller's own jobs.
 Enabling background jobs reserves the function name `job`; custom and plugin tools must use another function name.
 
 | Action | Behavior |
 | --- | --- |
 | `list` | Discover accessible jobs, active first, with their status, saved summaries, the latest progress of running jobs, bounded pagination, and retained terminal outcomes, including collected ones. A call that returned its result before its wait ended never became a job and is not listed, unless its reply could not be saved. |
-| `wait` | Retrieve one job's original result, including supported structured data and media; accepts a full job ID or a unique prefix of at least 8 lowercase hex characters. A finite `wait_timeout` returns the job's latest progress if the budget expires. |
+| `wait` | Retrieve one job's original result, including supported structured data and media; accepts a full job ID or a unique prefix of at least 8 lowercase hex characters. A finite `wait_timeout` returns the job's latest progress if the budget expires. For workflow jobs, `after_revision` also wakes the wait when the job publishes a newer `progress_revision`. |
 | `cancel` | Ask one job to stop and return at once; accepts a full job ID or a unique prefix of at least 8 lowercase hex characters. The next notice reports how a work job ended; use `wait` for a service. |
 | `collect` | Return and acknowledge ended work jobs of the conversation that the caller may see, excluding services. |
 
@@ -20507,6 +20507,8 @@ The route's own log lines name the method, the path's kind (such as `/repos/{own
 Their outbound ETag REST polls stay pinned to `https://api.github.com` with at most 3 same-host redirects (no userinfo or non-default port), webhook-nudged watches recheck their bound webhook source grant fail-closed without falling back to periodic polling, and observed PR facts are delivered inside `<untrusted_event_data>` boundaries only to Matrix rooms and agents the trigger owner is authorized to address.
 Turn restrictions are enforced before tool approval and execution, independently of requester identity. External watch turns deny automation writes, and sources can add denials (Slack watches also deny Slack writes). Queued deliveries retain their original denials if a plugin reloads.
 Batching and durable job follow-ups combine denials; collection and replay cannot erase them. Delegation, scripts, workflows, and Matrix sends carry the denials forward without the original turn's GitHub exception. Only trusted managed Matrix senders can carry policy metadata.
+
+Headless workflow jobs use an open session’s private journal outside the agent workspace and workdir. Only the lead can admit jobs, and active work is drained at the end of its send. This capability is not inherited by workflow nodes or subagents and does not expose the managed runtime’s execution authorizer.
 The same-thread `watch_pr` exception requires GitHub verification before enqueue, and is bound to the admitted requester, agent, room, thread, and repository allowlist. Execution and persistence both verify the live YAML source, subscriber grant, and unchanged allowlist.
 
 A plugin's `origin_module` router answers every request on its hosts, `<label>.<plugin>.<MINDROOM_PLUGIN_ORIGIN_DOMAIN>`, on the listener `MINDROOM_PLUGIN_ORIGIN_PORT` turns on, beside the API; MindRoom adds no authentication there, only the API's request body limit, so the plugin's router decides who sees each page, and a plugin reaches only hosts with its own name, which comes from the host, never from the request's path or query.
@@ -20515,7 +20517,7 @@ Every answer on the listener carries `Content-Security-Policy: frame-ancestors '
 On any other host, `GET /ask?domain=<host>` tells an on-demand TLS proxy whether the host's plugin says it serves it now, so certificates are issued only for hosts a plugin vouches for; the listener writes no access log line for its HTTP requests, since a path or query may carry a one-use link, while Uvicorn still logs each websocket handshake with its path.
 The call transcript routes under `/api/call-transcripts/v1/` take the same sessions and check rooms themselves through the room's steward: room membership to read a room's live call, permission to post messages to start or join a call, and for a call's own routes the room the call is in, never one the request names, answering 404 to anyone outside it.
 In a room an agent answers calls in, while no live call between people takes precedence, reading the room's live call checks room membership through that agent instead, also while call transcripts are off, and a call with the agent is read from the agent's transcript in memory, by its caller only, since other members could not tell they were heard.
-CORS for `/api/client-sessions`, `/api/client/triggers`, `/api/plugins`, `/api/plugins/`, `/api/call-transcripts/`, `/api/rooms/`, and `/api/github/` reuses `MINDROOM_COMPUTER_ALLOWED_ORIGINS`, the list that admits MindRoom Chat to worker computers, so an origin trusted for computers is trusted for trigger, plugin, call transcript, room, and GitHub routes too, and there is no separate list.
+CORS for `/api/client-sessions`, `/api/client/agents`, `/api/client/triggers`, `/api/plugins`, `/api/plugins/`, `/api/call-transcripts/`, `/api/rooms/`, and `/api/github/` reuses `MINDROOM_COMPUTER_ALLOWED_ORIGINS`, the list that admits MindRoom Chat to worker computers, so an origin trusted for computers is trusted for these routes too, and there is no separate list.
 Browsers let only those origins read these paths' responses, with credentials off, and every response carries `Cache-Control: no-store`; behind a proxy that serves MindRoom under a root path, the paths are matched below that root path.
 CORS limits which pages may read a response, not which requests reach MindRoom: a simple request from any origin still reaches a public plugin route.
 
@@ -25525,9 +25527,11 @@ Call `session.interrupt()` to stop an active send cleanly. It can stop a stream 
 To enable the tool, opt in to local execution (for example, `defaults.allow_shell_without_worker: true`), use Linux or macOS process supervision, and keep control state under `storage`. A turn can still run without the tool when those requirements aren’t met.
 **Grant `workflow` only to trusted agents:** their Python scripts run with local process access.
 
-`workflow_write(action="start", ...)` and `action="resume"` each open a private workflow host for that call only, then return the run ID, terminal status, and report or error.
-They do not require background jobs or accept `background_after`.
-Cancel the awaiting `send()` or `run_turn()` task to stop its workflow; `workflow_write(action="cancel")` does not stop another call's running workflow.
+In a standard agent turn with managed workflows enabled, `workflow_write(action="start")` and `action="resume"` return a job handle after the run is reserved. Omit `background_after` or pass `null` or `0` to get the handle as soon as the run binds. Pass a positive number to wait up to that many seconds for the report (after job admission, any remaining budget waits for binding and completion). If that wait expires or steering releases the call before binding, the handle has a `job_id` but no `run_id` yet; use `job(action="list")` to check its binding. Nested workflow calls stay inline. Set `background_tool_jobs.enabled: false` or exclude `workflow` to refuse managed starts and resumes.
+
+Use `job(action="wait", job_id=...)` for the result, `after_revision` to wake the wait when another node settles, or `job(action="collect")` to read ended results. The model can do other work while the workflow runs. It receives a coalesced notice when work finishes, but MindRoom never starts an extra model turn to deliver one.
+
+Active jobs are cancelled and drained when the send ends, is interrupted, or is cancelled. Wait or collect before answering if you need the result. `workflow_write(action="cancel", run_id=...)` and `job(action="cancel", job_id=...)` stop the owning job. Ended jobs remain accessible to subsequent sends in the same open session; closing the session deletes its private job journal, not the durable workflow records.
 Only the same agent and requester in the same conversation can inspect, save, or resume a run. Starting or resuming a workflow frees slots left by crashed hosts across that agent and requester’s conversations, without stopping live runs or granting access to other conversations’ runs.
 A subagent's runs belong to its own conversation, not the lead's.
 The workflow toolkit is not exposed to workflow nodes or Code Mode, and there are no human approvals or `ask_user` calls.

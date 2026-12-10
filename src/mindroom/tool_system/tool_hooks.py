@@ -100,6 +100,7 @@ if TYPE_CHECKING:
 __all__ = [
     "SyncToolCompletionTracker",
     "build_tool_hook_middleware",
+    "check_external_tool_result",
     "dispatch_external_tool_hooks",
     "given_secret_masker",
     "implicit_tool_read_allowed",
@@ -563,40 +564,60 @@ def _checked_results(
     arguments: dict[str, Any],
     tool_name: str,
 ) -> Callable[..., Awaitable[_ToolHookResult]]:
-    """Return ``func`` with each returned result (including failed tool outcomes) checked by result-transform hooks.
+    """Wrap a call so its record only receives the checked result."""
 
-    The call's record then gets only the checked result. A ``ToolValue`` keeps its media and flags, but any
-    hook that checks its text invalidates the separate, unchecked JSON. A rewrite also drops stale saved output.
+    async def checked(**kwargs: Any) -> _ToolHookResult:  # noqa: ANN401 - the tool's own arguments
+        return await _transform_result(await func(**kwargs), resolved_context, arguments, tool_name)
+
+    return checked
+
+
+async def _transform_result(
+    result: _ToolHookResult,
+    resolved: _ResolvedToolContext,
+    arguments: dict[str, Any],
+    tool_name: str,
+) -> _ToolHookResult:
+    checked, _ = await _transform_result_with_status(result, resolved, arguments, tool_name)
+    return checked
+
+
+async def _transform_result_with_status(
+    result: _ToolHookResult,
+    resolved: _ResolvedToolContext,
+    arguments: dict[str, Any],
+    tool_name: str,
+) -> tuple[_ToolHookResult, bool]:
+    """Apply the result-transform hooks to any return value, including a failed tool outcome.
+
+    The status indicates a hook ran or the result was withheld.
+    A ``ToolValue`` keeps its media and flags, but any hook that checks its text invalidates the separate, unchecked
+    JSON. A rewrite also drops stale saved output.
     A control result, an OAuth connection prompt or an outcome that stops the run, is read after the call, so a hook
     can keep or withhold it but not rewrite it.
     """
-
-    async def checked(**kwargs: Any) -> _ToolHookResult:  # noqa: ANN401 - the tool's own arguments
-        result = await func(**kwargs)
-        if isinstance(result, ToolOutcome) and result.refused_by == "turn_restrictions":
-            return result
-        text = result.content if isinstance(result, ToolValue) else str(result)
-        stops = isinstance(result, ToolOutcome) and result.stop_after_call
-        control = stops or is_oauth_connection_required_result(text if isinstance(result, ToolValue) else result)
-        context_kwargs = resolved_context.call_hook_context_kwargs(EVENT_TOOL_RESULT_TRANSFORM, arguments)
-        context = ToolResultTransformContext(**context_kwargs, tool_name=tool_name, result=text)
-        transformed, hooks_ran = await emit_tool_result_transform(
-            resolved_context.hooks.registry,
-            context,
-            rewritable=not control,
-        )
-        if transformed is None:
-            withheld = _WITHHELD_RESULT_TEMPLATE.format(tool_name=tool_name)
-            return ToolOutcome(content=withheld, is_error=True, stop_after_call=stops)
-        if hooks_ran and isinstance(result, ToolValue) and result.structured_content is not None:
-            result = replace(result, structured_content=None)
-        if transformed == text:
-            return result
-        if isinstance(result, ToolOutcome):
-            return replace(result, content=transformed, saved_output=None)
-        return replace(result, content=transformed) if isinstance(result, ToolValue) else transformed
-
-    return checked
+    if isinstance(result, ToolOutcome) and result.refused_by == "turn_restrictions":
+        return result, False
+    text = result.content if isinstance(result, ToolValue) else str(result)
+    stops = isinstance(result, ToolOutcome) and result.stop_after_call
+    control = stops or is_oauth_connection_required_result(text if isinstance(result, ToolValue) else result)
+    context = ToolResultTransformContext(
+        **resolved.call_hook_context_kwargs(EVENT_TOOL_RESULT_TRANSFORM, arguments),
+        tool_name=tool_name,
+        result=text,
+    )
+    transformed, hooks_ran = await emit_tool_result_transform(resolved.hooks.registry, context, rewritable=not control)
+    if transformed is None:
+        withheld = _WITHHELD_RESULT_TEMPLATE.format(tool_name=tool_name)
+        return ToolOutcome(content=withheld, is_error=True, stop_after_call=stops), True
+    if hooks_ran and isinstance(result, ToolValue) and result.structured_content is not None:
+        result = replace(result, structured_content=None)
+    if transformed == text:
+        return result, hooks_ran
+    if isinstance(result, ToolOutcome):
+        return replace(result, content=transformed, saved_output=None), hooks_ran
+    checked = replace(result, content=transformed) if isinstance(result, ToolValue) else transformed
+    return checked, hooks_ran
 
 
 async def _run_before_hooks(
@@ -1179,6 +1200,45 @@ def _without_given_secrets(
     return without_given_secrets
 
 
+def _resolve_external_tool_context(
+    execution_identity: ToolExecutionIdentity,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    correlation_id: str | None = None,
+) -> _ResolvedToolContext:
+    resolved = _resolve_tool_context(
+        execution_identity,
+        detached_hooks=lambda: HookBindings(registry=current_plugins(config, runtime_paths).hooks),
+        config=config,
+        runtime_paths=runtime_paths,
+        origin=None,
+    )
+    return replace(resolved, correlation_id=correlation_id) if correlation_id else resolved
+
+
+async def check_external_tool_result(
+    *,
+    execution_identity: ToolExecutionIdentity,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    tool_name: str,
+    arguments: dict[str, Any],
+    result: str,
+    correlation_id: str | None = None,
+) -> tuple[str | ToolOutcome, bool]:
+    """Check a durable tool result before journaling it and report whether hooks ran or withheld it."""
+    resolved = _resolve_external_tool_context(execution_identity, config, runtime_paths, correlation_id=correlation_id)
+    masker = await given_secret_masker(execution_identity, runtime_paths)
+    masked = masker(result)
+    if not resolved.hooks.registry.has_hooks(EVENT_TOOL_RESULT_TRANSFORM):
+        return masked, False
+    with custom_event_scope(resolved.hooks, resolved.custom_event_context_kwargs):
+        checked, hooks_ran = await _transform_result_with_status(masked, resolved, deepcopy(arguments), tool_name)
+    assert isinstance(checked, (str, ToolOutcome))
+    return checked, hooks_ran
+
+
 async def dispatch_external_tool_hooks(
     *,
     execution_identity: ToolExecutionIdentity,
@@ -1200,13 +1260,7 @@ async def dispatch_external_tool_hooks(
     names its ``registered_toolkit`` also asks the environment hooks, which may decline the call as before-call hooks
     may; what they set is not used.
     """
-    resolved = _resolve_tool_context(
-        execution_identity,
-        detached_hooks=lambda: HookBindings(registry=current_plugins(config, runtime_paths).hooks),
-        config=config,
-        runtime_paths=runtime_paths,
-        origin=None,
-    )
+    resolved = _resolve_external_tool_context(execution_identity, config, runtime_paths)
     hook_registry = resolved.hooks.registry
     with custom_event_scope(resolved.hooks, resolved.custom_event_context_kwargs):
         if before:

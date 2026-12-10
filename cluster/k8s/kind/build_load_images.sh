@@ -9,6 +9,7 @@ BUILD_PLATFORM_IMAGES="${BUILD_PLATFORM_IMAGES:-1}"
 BUILD_MINDROOM_IMAGES="${BUILD_MINDROOM_IMAGES:-1}"
 # Ignore the selected Buildx builder unless the caller explicitly opts in.
 USE_DOCKER_BUILDX="${USE_DOCKER_BUILDX:-0}"
+DOCKER_BUILD_CACHE_REGISTRY_TAG="${DOCKER_BUILD_CACHE_REGISTRY_TAG:-}"
 
 # Image coordinates used by the Helm chart defaults
 REGISTRY="ghcr.io/mindroom-ai"
@@ -51,8 +52,16 @@ start_image_job() {
   local -a command
   if [[ "${build}" == 1 ]]; then
     echo "[images] Building ${image}..."
-    if [[ "${USE_DOCKER_BUILDX}" == 1 ]]; then
-      command=(docker buildx build --load --platform "${DOCKER_PLATFORM}")
+    if [[ "${USE_DOCKER_BUILDX}" == 1 || -n "${DOCKER_BUILD_CACHE_REGISTRY_TAG}" ]]; then
+      command=(docker buildx build)
+      if [[ "${USE_DOCKER_BUILDX}" != 1 ]]; then
+        command+=(--builder default)
+      fi
+      command+=(--load --platform "${DOCKER_PLATFORM}")
+      if [[ -n "${DOCKER_BUILD_CACHE_REGISTRY_TAG}" ]]; then
+        local cache_ref="${image%:*}:${DOCKER_BUILD_CACHE_REGISTRY_TAG}"
+        command+=(--cache-from "type=registry,ref=${cache_ref}")
+      fi
     else
       command=(docker build)
     fi

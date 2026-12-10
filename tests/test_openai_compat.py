@@ -124,7 +124,13 @@ from tests.fakes.knowledge import RecordingRefreshScheduler, published_index_loo
 from tests.fakes.scripted_model import SYNTHETIC, Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
 from tests.identity_helpers import persist_entity_accounts
 from tests.runtime_fakes import bind_test_embedded_runtime, openai_compat_app
-from tests.scripted_agent_helpers import PROBE_TOOL, registered_probe_tools
+from tests.scripted_agent_helpers import (
+    APPLICATION_WAIT_TOOL,
+    PROBE_TOOL,
+    ApplicationWaitTools,
+    registered_probe_tools,
+    registered_toolkit,
+)
 from tests.teams.squad import built_team, resolved_members, team_spec
 from tests.teams.squad import member as team_member
 from tests.turn_model_helpers import turn_model
@@ -1606,6 +1612,57 @@ def _post_to_a_real_turn(
             "/v1/chat/completions",
             json={"model": "general", "messages": [{"role": "user", "content": "Hi"}], "stream": stream},
         )
+
+
+def test_openai_compat_preserves_application_wait_arguments(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A detached authority without a job host uses ordinary native tool arguments."""
+    config = Config(
+        agents={
+            "general": AgentConfig(
+                display_name="General",
+                tools=[APPLICATION_WAIT_TOOL],
+                access=ResponderAccessConfig(users=["@alice:localhost"]),
+            ),
+        },
+        models={"default": ModelConfig(provider="ollama", id="test-model")},
+    )
+    config.memory.backend = "none"
+    runtime_paths = replace(
+        test_runtime_paths(tmp_path),
+        process_env={
+            "OPENAI_COMPAT_API_KEYS": "alice-key",
+            "OPENAI_COMPAT_API_KEY_REQUESTERS": json.dumps({"alice-key": "@alice:localhost"}),
+        },
+    )
+    persist_entity_accounts(config, runtime_paths)
+    model = ScriptedModel(
+        [
+            calls(
+                tool_call("echo_wait", "value", background_after=2.5),
+                tool_call("echo_wait", "null", background_after=None),
+            ),
+            answer("Done"),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    with (
+        registered_toolkit(APPLICATION_WAIT_TOOL, ApplicationWaitTools),
+        _openai_client(config, runtime_paths) as client,
+    ):
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer alice-key"},
+            json={
+                "model": "general",
+                "messages": [{"role": "user", "content": "Echo the app parameter"}],
+            },
+        )
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["message"]["content"] == "Done"
+    assert {m.tool_call_id: m.content for m in model.requests[-1].messages if m.role == "tool"} == {
+        "value": "application wait: 2.5",
+        "null": "application wait: None",
+    }
 
 
 @pytest.mark.parametrize("stream", [True, False], ids=["streamed", "whole"])

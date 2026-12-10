@@ -663,7 +663,7 @@ async def test_peer_delivery_fits_against_reported_usage_and_the_replay_limit(st
     config = stack.context.config
     config.models["default"] = ModelConfig(provider="openai", id="child-model", context_window=12_000)
     config.defaults.compaction = CompactionConfig(replay_window_tokens=4_000, reserve_tokens=0)
-    notes = ["First note", "Supporting detail. " * 100]
+    notes = ["First note", "Supporting detail. " * 90]
     payloads: list[dict[str, str]] = []
 
     async def send() -> None:

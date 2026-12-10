@@ -38,6 +38,18 @@ _LEGACY_PAYLOADS = Path(__file__).parent / "fixtures" / "tool_jobs" / "agno_exec
 _TOOL_RESULT_TAGGED = Path(__file__).parent / "fixtures" / "tool_jobs" / "tool_result_tagged_payload.json"
 
 
+@pytest.mark.parametrize("project", [True, False])
+def test_workflow_budget_projection_flag_round_trips_without_changing_default_wire_format(project: bool) -> None:
+    """Existing payloads imply projection; only a policy veto needs an encoded flag."""
+    payload = ToolResultPayload(value="report", project_workflow_budget_stop=project)
+    fields = encode_result_payload(payload)["value"]["value"]
+    if project:
+        assert "project_workflow_budget_stop" not in fields
+    else:
+        assert fields["project_workflow_budget_stop"] is False
+    assert _saved(payload) == payload
+
+
 def test_payload_round_trips_every_field_with_exact_types() -> None:
     """Rich values, structured values, state changes, and the error survive persistence unchanged."""
     payload = ToolResultPayload(

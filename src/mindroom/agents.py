@@ -1398,7 +1398,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
         authored_name = tool_entry.authored_name or tool_name
         toolkit_calls_as_jobs = (
             calls_as_jobs
-            and not (headless_workflow and tool_name == "workflow")
+            and not headless_workflow
             and not toolkit_is_background_excluded(tool_name, config, runtime_paths)
         )
         with _agent_create_timing("toolkit_build.one", tool_name=tool_name):
@@ -1542,7 +1542,10 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
         runtime_paths,
         execution_identity,
         depth=delegation_depth,
-        enabled=not sandboxed and narrowed_tools is None and background_tool_jobs_enabled(config, runtime_paths),
+        enabled=not sandboxed
+        and narrowed_tools is None
+        and background_tool_jobs_enabled(config, runtime_paths)
+        and (not headless_workflow or (calls_as_jobs and tool_function_filter is None)),
         output_file_policy=output_file_policy,
     )
     if controls is not None:
@@ -2770,6 +2773,14 @@ def create_agent(
             team=False,
             depth=delegation_depth,
             tools=assembled_job_tools(tool_assembly.job_sources(), authority_snapshot(config, agent_name)),
+            inline_only=execution_identity is not None
+            and execution_identity.channel == "headless"
+            and (
+                inline_tools
+                or agent_mode == "minimal"
+                or narrowed_tools is not None
+                or tool_function_filter is not None
+            ),
         )
         if background_tool_jobs_enabled(config, runtime_paths)
         else None

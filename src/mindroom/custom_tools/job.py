@@ -6,6 +6,8 @@ import inspect
 import json
 from typing import TYPE_CHECKING, Any, Literal
 
+from pydantic import StrictInt  # noqa: TC002 - Runtime tool argument validation.
+
 from mindroom.active_runs import pause_current_active_run
 from mindroom.tool_jobs.consumption import (
     StagedConsumptions,
@@ -14,17 +16,25 @@ from mindroom.tool_jobs.consumption import (
 )
 from mindroom.tool_jobs.control import waiting_on_jobs
 from mindroom.tool_jobs.conversation import current_approval_wait_timeout, current_ended_jobs
+from mindroom.tool_jobs.detached import DetachedJobTurn, current_detached_job_turn
 from mindroom.tool_jobs.instances import get_background_runtime
-from mindroom.tool_jobs.runtime import JobAccessError, JobUnavailableError, describe_job, format_job_handle, job_summary
+from mindroom.tool_jobs.runtime import (
+    JobAccessError,
+    JobUnavailableError,
+    describe_job,
+    format_job_handle,
+    job_summary,
+    validate_job_list_bounds,
+)
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.output_files import (
     ToolOutputFileHandled,
     active_tool_output_file_request,
     finalize_tool_output_file,
-    saved_output_envelope,
+    output_delivery_succeeded,
 )
 from mindroom.tool_system.runtime_context import current_execution_identity
-from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
+from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.toolkits import configure_toolkit_functions
 
 if TYPE_CHECKING:
@@ -38,6 +48,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = ["JobTools", "is_job_function"]
+
+_NO_ENDINGS = "No ended background jobs."
 
 # One answer for every reason, so a caller never learns whether a job of another conversation or caller exists.
 _UNAVAILABLE = (
@@ -57,17 +69,18 @@ def is_job_function(function: ToolFunction) -> bool:
     )
 
 
-async def _finish_staged_result(staging: StagedConsumptions, result: object) -> Any:  # noqa: ANN401 - Tool value.
-    """Apply any active output-file policy before committing claims, releasing them if output redirection errors."""
-    output_request = active_tool_output_file_request()
-    if output_request is None:
-        await staging.commit()
-        return result
-    finalized = finalize_tool_output_file(output_request, result)
-    saved = finalized.saved_output if isinstance(finalized, ToolOutcome) else saved_output_envelope(finalized)
-    output_errored = finalized is not result and saved is None
-    await (staging.release() if output_errored else staging.commit())
-    return ToolOutputFileHandled(finalized)
+def _finalized_output(result: object) -> tuple[object, bool]:
+    """Apply the active output-file policy and report whether delivery succeeded."""
+    if (request := active_tool_output_file_request()) is None:
+        return result, True
+    finalized = finalize_tool_output_file(request, result)
+    return ToolOutputFileHandled(finalized), output_delivery_succeeded(result, finalized)
+
+
+async def _finish_staged_result(staging: StagedConsumptions, result: object) -> object:
+    finalized, delivered = _finalized_output(result)
+    await (staging.commit() if delivered else staging.release())
+    return finalized
 
 
 def _render_collected(
@@ -134,7 +147,7 @@ async def _collect(runtime: ToolJobRuntime, owner: ToolExecutionIdentity) -> Any
                 continue
             entries.append((job, index))
         if not entries:
-            return "No ended background jobs."
+            return _NO_ENDINGS
         # All awaits are finished; merge live session state synchronously before finalizing output and committing.
         result = _render_collected(entries, staging.prepare_values())
         return await _finish_staged_result(staging, result)
@@ -143,16 +156,99 @@ async def _collect(runtime: ToolJobRuntime, owner: ToolExecutionIdentity) -> Any
         raise
 
 
+def _job_runtime(
+    paths: RuntimePaths,
+    owner: ToolExecutionIdentity | None,
+    *,
+    depth: int = 0,
+) -> DetachedJobTurn | ToolJobRuntime | None:
+    if (turn := current_detached_job_turn(paths, owner, depth=depth)) is not None:
+        return turn
+    return get_background_runtime(paths) if owner is not None and owner.channel == "matrix" else None
+
+
+async def _wait(
+    runtime: ToolJobRuntime,
+    owner: ToolExecutionIdentity,
+    turn: DetachedJobTurn | None,
+    job_id: str,
+    wait_timeout: float | None,
+    after_revision: int | None,
+) -> object:
+    with waiting_on_jobs():
+        waited = await runtime.wait(
+            job_id,
+            owner=owner,
+            depth=0,
+            timeout=wait_timeout,
+            after_revision=after_revision,
+            approval_timeout=current_approval_wait_timeout(),
+            pause_on_human_wait=pause_current_active_run,
+            release=None if turn is None else turn.released,
+            has_unnoticed_endings=None if turn is None else turn.session.has_unnoticed,
+        )
+    if waited.claim is not None:
+        return await _claimed_result(runtime, waited.job, waited.claim)
+    return waited.handle()
+
+
+async def _cancel(
+    runtime: ToolJobRuntime,
+    owner: ToolExecutionIdentity,
+    turn: DetachedJobTurn | None,
+    job_id: str,
+) -> object:
+    session = None if turn is None else turn.session
+    reserved: tuple[BackgroundJob, ...] = ()
+    delivered = False
+
+    def reserve_cancel(job: BackgroundJob) -> None:
+        nonlocal reserved
+        assert session is not None
+        reserved = session.reserve_notices((job,))
+
+    try:
+        result = format_job_handle(
+            await runtime.cancel(
+                job_id,
+                owner=owner,
+                depth=0,
+                drain=session is not None,
+                before_cancel=None if session is None else reserve_cancel,
+            ),
+        )
+        if reserved:
+            finalized, delivered = _finalized_output(result)
+            return finalized
+        return result
+    finally:
+        if session is not None:
+            session.finish_notices(reserved, delivered=delivered)
+
+
+def _validate_progress_cursor(action: str, revision: int | None) -> None:
+    if revision is None:
+        return
+    if action != "wait":
+        msg = 'after_revision is only valid for action="wait".'
+        raise ValueError(msg)
+    if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
+        msg = "after_revision must be a nonnegative integer."
+        raise ValueError(msg)
+
+
 class JobTools(Toolkit):
     """Discover and manage jobs belonging to the exact caller and conversation."""
 
-    def __init__(self, runtime_paths: RuntimePaths) -> None:
+    def __init__(self, runtime_paths: RuntimePaths, *, detached: bool = False) -> None:
         self._runtime_paths = runtime_paths
         super().__init__(
             name="job",
             tools=[self.job],
             instructions=(
-                "Tools with `background_after` accept an optional wait time in seconds before continuing as background "
+                "Headless workflow jobs run only inside this send; wait or collect before answering."
+                if detached
+                else "Tools with `background_after` accept an optional wait time in seconds before continuing as background "
                 "jobs without cancelling: omit/null waits until completion or a newer message you answer (or the "
                 "tool's default cap), 0 backgrounds immediately and returns a job handle. Manage jobs with `job`."
             ),
@@ -168,22 +264,20 @@ class JobTools(Toolkit):
         enabled: bool,
         output_file_policy: ToolOutputFilePolicy | None = None,
     ) -> Toolkit | None:
-        """Build the reserved toolkit for a top-level Matrix caller while the job runtime runs, else nothing.
+        """Build the reserved toolkit for an authorized top-level Matrix or headless caller.
 
         ``offered`` names the functions the caller's other toolkits offer, none of which may be ``job``.
         """
-        if (
-            not enabled
-            or depth != 0
-            or owner is None
-            or owner.channel != "matrix"
-            or get_background_runtime(runtime_paths) is None
-        ):
+        available = _job_runtime(runtime_paths, owner, depth=depth)
+        if not enabled or depth != 0 or available is None:
             return None
         if "job" in offered:
             msg = "Tool function name job is reserved for managed job controls"
             raise ValueError(msg)
-        return configure_toolkit_functions(JobTools(runtime_paths), output_files=output_file_policy)
+        return configure_toolkit_functions(
+            JobTools(runtime_paths, detached=isinstance(available, DetachedJobTurn)),
+            output_files=output_file_policy,
+        )
 
     async def job(  # noqa: PLR0911 - Each public action returns its own result.
         self,
@@ -192,6 +286,7 @@ class JobTools(Toolkit):
         limit: int = 20,
         offset: int = 0,
         wait_timeout: float | None = None,
+        after_revision: StrictInt | None = None,
     ) -> Any:  # noqa: ANN401 - Preserve the original tool result type.
         """Discover, wait for, or cancel this caller's managed background jobs (and member jobs when answering as a team).
 
@@ -205,46 +300,38 @@ class JobTools(Toolkit):
             offset: Number of accessible jobs to skip, at least zero.
             wait_timeout: Seconds to wait; omit `wait_timeout` (null) to wait until completion instead of polling.
                 MindRoom wakes you on a newer user message or a new blocker from that job. Use 0 to check immediately.
+            after_revision: Workflow wait only. Wake when a node settles after this nonnegative progress revision,
+                or return the result if the job ends. Use the last progress_revision from a job handle or list.
 
         Returns:
             Scoped job summaries, the original result, or an error message.
 
         """
-        runtime = get_background_runtime(self._runtime_paths)
         # The jobs the running call's caller started in its conversation, as its identity names them.
         owner = current_execution_identity()
-        if runtime is None or owner is None:
+        available = _job_runtime(self._runtime_paths, owner)
+        if owner is None or available is None:
             return "Job controls require a managed conversation."
+        if isinstance(available, DetachedJobTurn):
+            turn, runtime = available, available.session.runtime
+        else:
+            turn, runtime = None, available
         # Job controls exist only for the top-level caller, so every job they reach has depth 0.
         try:
+            _validate_progress_cursor(action, after_revision)
             if action == "list":
-                return json.dumps(
-                    [
-                        job_summary(job)
-                        for job in await runtime.list_jobs(owner=owner, depth=0, limit=limit, offset=offset)
-                    ],
-                )
+                if runtime is None:
+                    validate_job_list_bounds(limit, offset)
+                    return "[]"
+                jobs = await runtime.list_jobs(owner=owner, depth=0, limit=limit, offset=offset)
+                return json.dumps([job_summary(job) for job in jobs])
             if action == "collect":
-                return await _collect(runtime, owner)
-            if job_id is None:
-                return "job_id is required for this action."
+                return _NO_ENDINGS if runtime is None else await _collect(runtime, owner)
+            if job_id is None or runtime is None:
+                return "job_id is required for this action." if job_id is None else _UNAVAILABLE
             if action == "wait":
-                # A newer human message releases a reply whose running calls all only wait, without its judge.
-                with waiting_on_jobs():
-                    waited = await runtime.wait(
-                        job_id,
-                        owner=owner,
-                        depth=0,
-                        timeout=wait_timeout,
-                        # A job awaiting a human decision holds the reply no longer than the gated call itself does.
-                        approval_timeout=current_approval_wait_timeout(),
-                        pause_on_human_wait=pause_current_active_run,
-                    )
-                if waited.claim is not None:
-                    return await _claimed_result(runtime, waited.job, waited.claim)
-                return waited.handle()
-            # The job stops on its own time; the next notice reports how a work job ended.
-            return format_job_handle(await runtime.cancel(job_id, owner=owner, depth=0))
+                return await _wait(runtime, owner, turn, job_id, wait_timeout, after_revision)
+            return await _cancel(runtime, owner, turn, job_id)
         except JobUnavailableError:
             return _UNAVAILABLE
         except ValueError as error:

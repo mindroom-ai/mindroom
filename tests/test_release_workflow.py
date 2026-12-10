@@ -150,7 +150,7 @@ def test_macos_release_requires_profile(release_workflow: str, tmp_path: Path, p
 
 
 def test_release_publishers_restore_no_actions_cache(release_workflow: str) -> None:
-    """Any job on main can write the Actions cache, so jobs that ship output or hold release secrets restore none."""
+    """Release jobs restore neither the Actions cache nor the platform image build cache."""
     steps = [step for job in yaml.safe_load(release_workflow)["jobs"].values() for step in job["steps"]]
     setup_uv = [step for step in steps if str(step.get("uses", "")).startswith("astral-sh/setup-uv@")]
     platform_job = yaml.safe_load(BUILD_PLATFORM_WORKFLOW.read_text(encoding="utf-8"))["jobs"]["build-and-push"]
@@ -159,18 +159,26 @@ def test_release_publishers_restore_no_actions_cache(release_workflow: str) -> N
     assert setup_uv
     assert all(step.get("with", {}).get("enable-cache") is False for step in setup_uv)
     assert not any(str(step.get("uses", "")).startswith("actions/cache") for step in steps)
-    assert image_build["with"]["cache-from"] == (
-        "${{ github.event_name == 'pull_request' && format('type=gha,scope={0}', matrix.service.name) || '' }}"
+    assert " ".join(image_build["with"]["cache-from"].split()) == (
+        "${{ github.event_name == 'pull_request' "
+        "&& format('type=registry,ref={0}/{1}/{2}:buildcache-amd64', "
+        "env.REGISTRY, env.REGISTRY_USER, matrix.service.name) || '' }}"
     )
 
 
 def test_platform_images_keep_separate_build_caches() -> None:
-    """Exports to one shared gha scope replace each other, so each platform image reads and writes its own scope."""
+    """Only releases export, and each service writes to its own GHCR cache tag."""
     platform_job = yaml.safe_load(BUILD_PLATFORM_WORKFLOW.read_text(encoding="utf-8"))["jobs"]["build-and-push"]
+    checkout = next(step for step in platform_job["steps"] if step.get("uses", "").startswith("actions/checkout@"))
     image_build = next(step for step in platform_job["steps"] if "cache-to" in step.get("with", {}))
 
-    assert "format('type=gha,scope={0}', matrix.service.name)" in image_build["with"]["cache-from"]
-    assert image_build["with"]["cache-to"] == "type=gha,mode=max,scope=${{ matrix.service.name }}"
+    # Smoke Stacks builds from hydrated assets, so release cache layers must too.
+    assert checkout["with"].get("lfs") is True
+    assert " ".join(image_build["with"]["cache-to"].split()) == (
+        "${{ github.event_name == 'workflow_dispatch' "
+        "&& format('type=registry,ref={0}/{1}/{2}:buildcache-amd64,mode=max,ignore-error=true', "
+        "env.REGISTRY, env.REGISTRY_USER, matrix.service.name) || '' }}"
+    )
 
 
 @pytest.mark.parametrize("include_matching_pr", [False, True])

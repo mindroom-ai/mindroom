@@ -93,6 +93,7 @@ if TYPE_CHECKING:
 
 SCRIPT = "def main(args):\n    return 'counted'\n"
 _UNKNOWN = "No workflow run {} in your runs."
+_ROOM_HANDLE_KEYS = {"job_id", "run_id", "status", "title", "progress_revision"}
 
 
 @pytest.fixture(autouse=True)
@@ -163,7 +164,7 @@ async def test_start_returns_a_handle_and_its_job_delivers_the_whole_report(stac
     """The call returns at once with the run's ID, and the job ends with the report in full, not a summary."""
     handle = await _started(stack, title="Count things")
 
-    assert handle.keys() == {"job_id", "run_id", "status", "title"}
+    assert handle.keys() == _ROOM_HANDLE_KEYS
     assert handle["run_id"].startswith("wf-")
     assert (handle["status"], handle["title"]) == ("running", "Count things")
     await stack.finish_attempt(result="x" * 20_000)
@@ -1273,7 +1274,7 @@ async def test_resume_registers_a_new_job_when_the_old_one_ended(stack: Workflow
     handle = json.loads(await stack.call("workflow_write", action="resume", run_id=first["run_id"]))
     await stack.until(lambda: stack.store.get_run(stack.run_id).attempt == 2)
 
-    assert handle.keys() == {"job_id", "run_id", "status", "title"}
+    assert handle.keys() == _ROOM_HANDLE_KEYS
     assert (handle["run_id"], handle["status"], handle["title"]) == (first["run_id"], "running", "Count things")
     assert handle["job_id"] != first["job_id"]
     assert (await stack.submit("@0", "tool", tool_args("counter", "append", line="a"))).cached
@@ -2012,13 +2013,19 @@ async def test_node_timing_agrees_in_list_and_detail_views(stack: WorkflowStack)
     await _started(stack)
     await stack.result("@0", "tool", tool_args("counter", "text", size=3))
     await stack.submit("@1", "error", {"type": "ValueError", "message": "invalid"})
-    release = asyncio.Event()
-    stack.counting_tool.after_effect = release.wait
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def hold_running_tool() -> None:
+        entered.set()
+        await release.wait()
+
+    stack.counting_tool.after_effect = hold_running_tool
     pending = await stack.submit("@2", "tool", tool_args("counter", "append", line="waiting"))
     read = partial(stack.call, "workflow_read", run_id=stack.run_id)
 
     try:
-        await stack.until(lambda: stack.counting_tool.lines == ["waiting"])
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+            await entered.wait()
         settled, immediate, active = json.loads(await read(action="get", nodes="all"))["nodes"]
         [listed_active] = json.loads(await read(action="get", nodes="active"))["nodes"]
         [listed_failed] = json.loads(await read(action="get", nodes="failed"))["nodes"]
