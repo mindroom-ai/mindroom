@@ -69,13 +69,20 @@ def _canonical_room_reference(room_ref: str, runtime_paths: RuntimePaths) -> str
     return managed_room_key_for_alias(room_ref, runtime_matrix_domain(runtime_paths), runtime_paths) or room_ref
 
 
-def names_room(config: Config, room_ref: str, runtime_paths: RuntimePaths) -> bool:
+def names_room(
+    config: Config,
+    room_ref: str,
+    runtime_paths: RuntimePaths,
+    *,
+    extra_managed_rooms: AbstractSet[str] = frozenset(),
+) -> bool:
     """Return whether the runtime can map a configured room reference to a room ID, as it does through MindRoom's record.
 
     A configured room key and the alias MindRoom gives it name a room before the room is created and recorded.
+    Offline validation can supply room keys declared by templates that have not been expanded.
     """
     room = _canonical_room_reference(room_ref, runtime_paths)
-    return room.startswith("!") or room in config.managed_room_keys()
+    return room.startswith("!") or room in config.managed_room_keys() or room in extra_managed_rooms
 
 
 def configured_call_agent_name_for_room(
