@@ -18,15 +18,15 @@ _CURRENCY_AMOUNT_START = re.compile(_CURRENCY_AMOUNT)
 # The tail already accepts more letters; consume only the two required letters up front.
 _RATE_SUFFIX = re.compile(r"/[A-Za-z]{2}[A-Za-z0-9-]*")
 _CURRENCY_WORD = r"(?:USD|EUR|GBP|CAD|AUD|JPY|CHF|CNY|INR|BRL|MXN|bucks?|cents?|dollars?)\b"
-_CURRENCY_UNIT = re.compile(rf"(?:{_CURRENCY_WORD}|{_RATE_SUFFIX.pattern}$)", re.IGNORECASE | re.ASCII)
+_CURRENCY_UNIT = re.compile(rf"(?:{_CURRENCY_WORD}|{_RATE_SUFFIX.pattern})", re.IGNORECASE | re.ASCII)
 _FORMATTED_CURRENCY_WORD = re.compile(rf"[{_ASCII_WHITESPACE}]+{_CURRENCY_WORD}", re.IGNORECASE | re.ASCII)
 # Spell out JavaScript's \s so the two renderers agree at delimiters and inside currency ranges.
 _DOLLAR_WHITESPACE = re.compile(r"[ \t\n\r\f\v\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]")
 _CURRENCY_RANGE_START = re.compile(rf"[-\u2013]{_DOLLAR_WHITESPACE.pattern}*\\?\$?{_CURRENCY_AMOUNT}")
-_EN_DASH_CURRENCY_RANGE = re.compile(rf"\u2013{_DOLLAR_WHITESPACE.pattern}*\\?\$?{_CURRENCY_AMOUNT}")
 _CURRENCY_RANGE = re.compile(
     rf"{_CURRENCY_RANGE_START.pattern}"
-    r"(?:/(?:hr|hour|day|wk|week|mo|month|yr|year))?$",
+    r"(?:(?:/(?:hr|hour|day|wk|week|mo|month|yr|year))?$|"
+    rf"{_DOLLAR_WHITESPACE.pattern}+per{_DOLLAR_WHITESPACE.pattern}+[A-Za-z])",
     re.IGNORECASE | re.ASCII,
 )
 
@@ -144,15 +144,28 @@ def _closing_dollar_is_currency_symbol(content: str, source: str, end: int, limi
         next_char in _REGIONAL_SYMBOL_FOLLOW_PUNCTUATION or _DOLLAR_WHITESPACE.match(next_char) is not None
     )
     if bracket >= 0:
-        return next_char == ")]}"[bracket] or (region_len >= 2 and follows_region)
-    return before_is_sep and (
-        bool(marker)
-        or (region_len == 3 and (not next_char or follows_region))
-        or (
-            region_len >= 2
-            and bool(next_char)
-            and next_char in ")]}"
-            and _has_unmatched_opener(content, idx, next_char)
+        return (
+            next_char == ")]}"[bracket]
+            or (region_len >= 2 and follows_region)
+            or (region_len == 0 and not marker and _ASCII_LETTER.match(next_char) is not None)
+        )
+    after_prose_dash = (
+        region_len >= 2
+        and idx >= 3
+        and _DOLLAR_WHITESPACE.match(before) is not None
+        and content[idx - 2] in "\u2014\u2013"
+        and _DOLLAR_WHITESPACE.match(content, idx - 3) is not None
+    )
+    return (after_prose_dash and (not next_char or follows_region)) or (
+        before_is_sep
+        and (
+            bool(marker)
+            or (
+                region_len >= 2
+                and bool(next_char)
+                and next_char in ")]}"
+                and _has_unmatched_opener(content, idx, next_char)
+            )
         )
     )
 
@@ -165,12 +178,7 @@ def _is_currency_like_inline_math(content: str, source: str, start: int, end: in
 
     after_amount = content[amount.end() :]
     trimmed = after_amount.strip(_ASCII_WHITESPACE)
-    if (
-        not trimmed
-        or _CURRENCY_UNIT.match(trimmed)
-        or _CURRENCY_RANGE.match(trimmed)
-        or _EN_DASH_CURRENCY_RANGE.match(trimmed)
-    ):
+    if not trimmed or _CURRENCY_UNIT.fullmatch(trimmed) or _CURRENCY_RANGE.match(trimmed):
         return True
 
     range_tail = _CURRENCY_RANGE_START.match(after_amount)
@@ -207,7 +215,7 @@ def match_inline_dollar(source: str, start: int, limit: int) -> tuple[int, str] 
     if (
         pos == limit
         or _DOLLAR_WHITESPACE.match(source, pos - 1)
-        or (end < limit and (source[end] == "$" or _is_dollar_boundary_word_char(source[end])))
+        or (end < limit and (source[end] == "$" or source[end].isdecimal()))
     ):
         return None
     content = source[start + 1 : pos]

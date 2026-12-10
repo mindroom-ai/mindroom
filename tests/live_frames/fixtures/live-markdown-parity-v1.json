@@ -421,6 +421,46 @@
       "name": "bold price with a currency word before inline math",
       "md": "**$5 USD** and $x$",
       "html": "<p><strong>$5 USD</strong> and $x$</p>\n"
+    },
+    {
+      "name": "currency name inside a TeX expression",
+      "md": "At $20 USD + 3\\,\\mathrm{USD}$ the total is higher.",
+      "html": "<p>At $20 USD + 3\\,\\mathrm{USD}$ the total is higher.</p>\n"
+    },
+    {
+      "name": "inline math with an ordinal suffix",
+      "md": "The $k_{i\\!+\\!1}$th element is zero.",
+      "html": "<p>The $k_{i\\!+\\!1}$th element is zero.</p>\n"
+    },
+    {
+      "name": "numeric TeX expression ending in a currency code",
+      "md": "The total is $2.5 \\times 10^6 USD$.",
+      "html": "<p>The total is $2.5 \\times 10^6 USD$.</p>\n"
+    },
+    {
+      "name": "hyphenated price range with a per-unit continuation",
+      "md": "The plan costs $5-10 per seat, quoted in US$.",
+      "html": "<p>The plan costs $5-10 per seat, quoted in US$.</p>\n"
+    },
+    {
+      "name": "bold price before a two-letter regional symbol and prose",
+      "md": "**Was $10, now $5** — US$ per seat.",
+      "html": "<p><strong>Was $10, now $5</strong> — US$ per seat.</p>\n"
+    },
+    {
+      "name": "bold price before an en dash and two-letter regional symbol",
+      "md": "**Was $10, now $5** – US$",
+      "html": "<p><strong>Was $10, now $5</strong> – US$</p>\n"
+    },
+    {
+      "name": "price before a bracketed shell variable",
+      "md": "Cost is $10 ($HOME)",
+      "html": "<p>Cost is $10 ($HOME)</p>\n"
+    },
+    {
+      "name": "price before parenthesized inline math",
+      "md": "Cost is $10 ($x$)",
+      "html": "<p>Cost is $10 ($x$)</p>\n"
     }
   ]
 }

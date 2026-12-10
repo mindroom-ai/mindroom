@@ -36,6 +36,7 @@ from mindroom.matrix.inline_dollar_math import match_inline_dollar
         r"2 \oint_C z^2\, dz",
         ".99x^2",
         "1 - 2 = -1",
+        "5usd!",
         "1 + 2 = 3",
         "0 < x < 1",
         r"100\text{ USD}",
@@ -74,9 +75,7 @@ def test_inline_dollar_match_preserves_math_content(content: str) -> None:
     "source",
     [
         "$5\u201310 per item$",
-        "$5 in USD$.",
         "$5 (all in USD$)",
-        "$5 in USD$\u00a0per seat",
         "$5 (a (b) in US$)",
         "$5 (a \\) in US$)",
         "$5 [a in CA$]",
@@ -86,7 +85,6 @@ def test_inline_dollar_match_preserves_math_content(content: str) -> None:
         "$.99$",
         "$.50$",
         "$5 USD$",
-        "$5usd!$",
         "$5 dollars$",
         "$19.99/mo$",
         "$5-10$",
@@ -141,6 +139,15 @@ def test_adjacent_formatted_price_cannot_open_math(marker: str, suffix: str) -> 
 @pytest.mark.parametrize(
     ("source", "start"),
     [
+        ("The plan costs $5-10 per seat, quoted in US$.", 15),
+        ("**Was $10, now $5** — US$ per seat.", 15),
+        ("**Was $10, now $5** \u2013 US$", 15),
+        ("Cost is $10 ($HOME)", 8),
+        ("Cost is $10 ($x$)", 8),
+        ("$10 [$VAR]", 0),
+        ("$10 {$VAR}", 0),
+        ("$5-10\u00a0PER\u00a0seat, quoted in US$.", 0),
+        ("$5\u00a0—\u00a0CA$ per seat", 0),
         ("Rates: $5\u201310 per seat (all prices in US$).", 7),
         ("Rates: $5-10 per seat (all prices in US$).", 7),
         ("**Was $10, now $5** — USD$ per seat.", 15),
@@ -150,8 +157,8 @@ def test_adjacent_formatted_price_cannot_open_math(marker: str, suffix: str) -> 
         ("**$5-10 DoLLaRs** then xy$", 2),
     ],
 )
-def test_formatted_price_and_iso_symbol_do_not_open_math(source: str, start: int) -> None:
-    """Price summaries and ISO symbols can occur after other formatting."""
+def test_formatted_price_and_regional_symbol_do_not_open_math(source: str, start: int) -> None:
+    """Prices and detached regional symbols should remain plain text."""
     assert match_inline_dollar(source, start, len(source)) is None
 
 
@@ -174,7 +181,7 @@ def test_formatted_price_and_iso_symbol_do_not_open_math(source: str, start: int
         ("$x$$", 0),
         (r"\$x^2$", 1),
         (r"\$5\$", 1),
-        ("$a$b + c$", 0),
+        ("$x$2 + z$", 0),
         ("$a $+ c$", 0),
         ("$a `b` c$", 0),
         (r"$a \\`b` c$", 0),
@@ -197,11 +204,24 @@ def test_inline_dollar_match_respects_the_parser_range() -> None:
     assert match_inline_dollar(source, -1, 7) is None
     assert match_inline_dollar(source, 7, 7) is None
     assert match_inline_dollar("$x$", 0, 99) == (3, "x")
+    assert match_inline_dollar("[$x$2", 1, 4) == (4, "x")
+    assert match_inline_dollar("[$x$2", 1, 5) is None
 
 
 @pytest.mark.parametrize(
     ("source", "content"),
     [
+        ("At $20 USD + 3\\,\\mathrm{USD}$ the total is higher.", "20 USD + 3\\,\\mathrm{USD}"),
+        ("The $k_{i\\!+\\!1}$th element is zero.", "k_{i\\!+\\!1}"),
+        ("The total is $2.5 \\times 10^6 USD$.", "2.5 \\times 10^6 USD"),
+        ("$n$th", "n"),
+        ("$2n$th", "2n"),
+        ("$x$y", "x"),
+        ("$5 in USD$.", "5 in USD"),
+        ("$5 in USD$\u00a0per seat", "5 in USD"),
+        ("$5\u201310=-5$", "5\u201310=-5"),
+        ("$5\u201310 person-hours$", "5\u201310 person-hours"),
+        ("$10 \\($HOME)", "10 \\("),
         ("*Compute $2* (3+4)=14$.*", "2* (3+4)=14"),
         ("*Evaluate $2* (x+1)$.*", "2* (x+1)"),
         ("*$2* (x+1)$*", "2* (x+1)"),
@@ -283,13 +303,25 @@ def test_bracketed_region_prose_must_start_inside_the_parser_range() -> None:
 
 
 def test_regional_currency_suffix_is_limited_by_the_parser_range() -> None:
-    """ISO codes may end the range, but a two-letter prefix needs its matching bracket."""
-    source = "$5 in USD$]"
-    end = source.index("$", 1) + 1
-    assert match_inline_dollar(source, 0, end) is None
-    assert match_inline_dollar(source, 0, end + 1) == (end, "5 in USD")
-
+    """A bracket after a code is only evidence when it is inside the limit."""
     source = "$5 (all in US$)"
     end = source.index("$", 1) + 1
     assert match_inline_dollar(source, 0, end) == (end, "5 (all in US")
+    assert match_inline_dollar(source, 0, end + 1) is None
+
+
+@pytest.mark.parametrize("content", ["5 — US", "5 \u2013 USD"])
+def test_prose_dash_currency_suffix_respects_the_parser_range(content: str) -> None:
+    """A detached currency code can end the range but cannot open parentheses."""
+    source = f"${content}$(x)"
+    end = len(content) + 2
+    assert match_inline_dollar(source, 0, end) is None
+    assert match_inline_dollar(source, 0, end + 1) == (end, content)
+
+
+def test_bracketed_dollar_only_checks_letters_inside_the_parser_range() -> None:
+    """The unseen shell variable cannot veto the candidate."""
+    source = "$10 ($HOME)"
+    end = source.index("H")
+    assert match_inline_dollar(source, 0, end) == (end, "10 (")
     assert match_inline_dollar(source, 0, end + 1) is None
