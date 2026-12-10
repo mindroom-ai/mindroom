@@ -16,6 +16,7 @@ from types import ModuleType
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import nio
 import pytest
 import yaml
 from structlog.testing import capture_logs
@@ -1630,6 +1631,35 @@ async def test_initialize_and_reload_warn_about_foreign_homeserver_authorities(
     assert updated is False
     assert [log["user_ids"] for log in startup_logs if log["event"] == warning] == [["@test:m-test-4.mindroom.chat"]]
     assert [log["user_ids"] for log in reload_logs if log["event"] == warning] == [["@admin:remote.example"]]
+
+
+@pytest.mark.asyncio
+async def test_update_config_reconciles_root_space_when_room_defaults_admins_change(tmp_path: Path) -> None:
+    """A room-defaults-only reload grants Space power to the newly configured admin."""
+    owner, new_admin = "@owner:localhost", "@new-admin:localhost"
+    initial_config = Config(rooms={"lobby": {}}, room_defaults={"admins": [owner]})
+    updated_config = Config(rooms={"lobby": {}}, room_defaults={"admins": [owner, new_admin]})
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=orchestrator_runtime_paths(tmp_path), config=initial_config)
+    client = AsyncMock(spec=nio.AsyncClient, user_id="@router:localhost", rooms={})
+    client.room_get_state.return_value = nio.RoomGetStateResponse([], "!lobby:localhost")
+    client.joined_rooms.return_value = nio.JoinedRoomsResponse([])
+    router = MagicMock(spec=AgentBot, running=True, client=client, agent_name=ROUTER_AGENT_NAME)
+    install_bots(orchestrator, {ROUTER_AGENT_NAME: router})
+    room_ids = {"lobby": "!lobby:localhost"}
+
+    with (
+        patch.object(orchestrator.config_reload, "load_config", return_value=published_config_load(updated_config)),
+        patch.object(orchestrator._rooms, "ensure_rooms_exist", new=AsyncMock(return_value=room_ids)),
+        patch(
+            "mindroom.orchestration.rooms.ensure_root_space",
+            new=AsyncMock(return_value="!space:localhost"),
+        ) as space,
+    ):
+        updated = await orchestrator.config_reload._update_config()
+
+    assert updated is False  # No bots had to restart.
+    space.assert_awaited_once()
+    assert space.await_args.kwargs["admin_user_ids"] == {owner, new_admin}
 
 
 @pytest.mark.asyncio
