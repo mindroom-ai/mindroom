@@ -954,8 +954,7 @@ async def _handle_workflow_control(
         if {job_id, legacy_job_id}.intersection((run.owner, *run.claims)):
             # The event took the run before, and its job is no longer kept: delivered again, it starts nothing.
             return False
-        if jobs.retained_job(job_id) is None and jobs.retained_job(legacy_job_id) is not None:
-            job_id = legacy_job_id
+        job_id = jobs.admission_job_id(job_id, legacy_id=legacy_job_id)
         async with jobs.admission(job_id):
             max_cost = content.get("max_cost_usd")
             if max_cost is None and run.max_cost_usd is not None:
