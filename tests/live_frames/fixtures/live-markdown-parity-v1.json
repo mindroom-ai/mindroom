@@ -159,8 +159,8 @@
     },
     {
       "name": "italicized numeric multiplication preserved",
-      "md": "See *$2*(x+1)$* and $2\\sin(x)$.",
-      "html": "<p>See <em>$2*(x+1)$</em> and $2\\sin(x)$.</p>\n"
+      "md": "See *$2* (x+1)$* and $2\\sin(x)$.",
+      "html": "<p>See <em>$2* (x+1)$</em> and $2\\sin(x)$.</p>\n"
     },
     {
       "name": "bare currency amounts and rates remain literal",

@@ -20,8 +20,8 @@ _CURRENCY_RANGE = re.compile(rf"{_CURRENCY_RANGE_START.pattern}(?:{_RATE_SUFFIX.
 _FORMATTED_CURRENCY_WORD = re.compile(rf"[{_DOLLAR_WHITESPACE}]+{_CURRENCY_WORD}\b", re.IGNORECASE | re.ASCII)
 
 
-def _is_dollar_boundary_word_char(char: str) -> bool:
-    return (char.isascii() and char.isalnum()) or char.isdecimal()
+def _is_ascii_alnum(char: str) -> bool:
+    return char.isascii() and char.isalnum()
 
 
 def _is_backslash_escaped(source: str, pos: int) -> bool:
@@ -42,7 +42,7 @@ def _completed_formatted_price(source: str, start: int, rest: str) -> bool:
     while end < min(len(rest), pos + 4) and rest[end] == marker:
         end += 1
     close_size = end - pos
-    if (marker == "~" and close_size != 2) or close_size > 3:
+    if (marker == "~" and close_size != 2) or not 2 <= close_size <= 3:
         return False
     if end < len(rest) and rest[end] not in _DOLLAR_WHITESPACE + ".,;:!?\u2014\u2013-)]}/":
         return False
@@ -69,10 +69,11 @@ def _has_loose_prose_words(text: str) -> bool:
             while pos < len(text) and text[pos] in _DOLLAR_WHITESPACE:
                 pos += 1
             if word := _ASCII_WORD.match(text, pos):
-                size = word.end() - pos
-                pos = word.end()
+                word_start, pos = pos, word.end()
+                size = pos - word_start
                 if pos == len(text) or text[pos] not in "(_^":
-                    two_letter_words += size == 2
+                    is_differential = size == 2 and text[word_start] == "d" and "a" <= text[word_start + 1] <= "z"
+                    two_letter_words += size == 2 and not is_differential
                     if size >= 3 or two_letter_words >= 2:
                         return True
             continue
@@ -99,7 +100,7 @@ def match_inline_dollar(source: str, start: int, limit: int) -> tuple[int, str] 
     end_limit = min(limit, len(source))
     if not 0 <= start < end_limit - 1 or source[start] != "$" or _is_backslash_escaped(source, start):
         return None
-    if start > 0 and (source[start - 1] == "$" or _is_dollar_boundary_word_char(source[start - 1])):
+    if start > 0 and (source[start - 1] == "$" or _is_ascii_alnum(source[start - 1])):
         return None
     if source[start + 1] in "$" + _DOLLAR_WHITESPACE:
         return None
@@ -113,11 +114,8 @@ def match_inline_dollar(source: str, start: int, limit: int) -> tuple[int, str] 
             break  # Never scan past the first unescaped dollar.
         pos += 2 if char == "\\" and pos + 1 < end_limit and source[pos + 1] not in "\n\r" else 1
     end = pos + 1
-    if (
-        pos == end_limit
-        or source[pos - 1] in _DOLLAR_WHITESPACE
-        or (end < end_limit and (source[end] == "$" or _is_dollar_boundary_word_char(source[end])))
-    ):
+    after = source[end] if end < end_limit else ""
+    if pos == end_limit or source[pos - 1] in _DOLLAR_WHITESPACE or after == "$" or _is_ascii_alnum(after):
         return None
     content = source[start + 1 : pos]
     return None if _is_currency_like_inline_math(content, source, start) else (end, content)

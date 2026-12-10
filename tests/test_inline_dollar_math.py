@@ -16,8 +16,6 @@ from mindroom.matrix.inline_dollar_math import match_inline_dollar
         ("x$x$", 0),
         ("a$x$", 1),
         ("1$x$", 1),
-        ("\u0665$x$", 1),
-        ("\U0001d7d9$x$", 1),
         ("$$x$", 0),
         ("$$x$", 1),
         (r"\$x$", 1),
@@ -31,7 +29,7 @@ def test_invalid_openers(source: str, start: int) -> None:
 
 @pytest.mark.parametrize(
     "source",
-    ["$x$y + z$", "$x$2", "$x$\u0665", "$x$\U0001d7d9", "$x$$", "$x\ufeff$", "$x\ny$", "$x\\\ry$", "$x`y$", r"$x\$"],
+    ["$x$y + z$", "$x$2", "$x$$", "$x\ufeff$", "$x\ny$", "$x\\\ry$", "$x`y$", r"$x\$"],
 )
 def test_invalid_closers(source: str) -> None:
     """Never cross a break or look past an invalid first closer."""
@@ -45,6 +43,9 @@ def test_invalid_closers(source: str) -> None:
         (r"$x\$+y$", 0, r"x\$+y"),
         (r"$x\`y$", 0, r"x\`y"),
         ("é$x$β", 1, "x"),
+        ("\u0665$x$\u0665", 1, "x"),
+        ("\U0001d7d9$x$\U0001d7d9", 1, "x"),
+        ("\U00011bf1$x$\U00011bf1", 1, "x"),
         ("$\x85x$", 0, "\x85x"),  # Not JavaScript whitespace.
     ],
 )
@@ -55,7 +56,7 @@ def test_preserves_content(source: str, start: int, content: str) -> None:
 
 def test_exclusive_limit() -> None:
     """Neither the closer nor the character after it may be read past the parser range."""
-    source = "[$x$\U0001d7d9"
+    source = "[$x$2"
     assert match_inline_dollar(source, 1, 1) is None
     assert match_inline_dollar(source, 1, 3) is None
     assert match_inline_dollar(source, 1, 4) == (4, "x")
@@ -75,7 +76,7 @@ def test_amounts_units_and_ranges_are_literal(price: str) -> None:
 
 @pytest.mark.parametrize(
     "source",
-    ["*$2* +$", "**$5-10/mo** —$", "***$5 USD**,$", "___$5__,$", "~~$5~~/$", r"\****$5*** +$"],
+    ["**$5-10/mo** —$", "***$5 USD**,$", "___$5__,$", "~~$5~~/$", r"\****$5*** +$"],
 )
 def test_completed_formatted_price_is_literal(source: str) -> None:
     """A completed price uses the same marker on both sides of the amount."""
@@ -105,6 +106,8 @@ def test_loose_prose_is_literal(content: str) -> None:
         "5-10/x",
         "2x + 3y",
         r"2 \int_0^1 x\, dx",
+        r"2\, dx\, dy",
+        r"2 \int_0^1 \int_0^1 xy\, dx\, dy",
         "1 + 2 xy",
         r"10 \text{{ sample words} in braces}",
         "2 sin(x) + log_2 x + abc^2",
@@ -116,7 +119,10 @@ def test_numeric_math_is_preserved(content: str) -> None:
     assert match_inline_dollar(source, 0, len(source)) == (len(source), content)
 
 
-@pytest.mark.parametrize("source", ["*$2*(x+1)$*", "*$2*3$*", "**$2*** +$", "****$2** +$", r"\*$2* +$"])
+@pytest.mark.parametrize(
+    "source",
+    ["*$2*(x+1)$*", "*$2* (x+1)$*", "*$2*3$*", "**$2*** +$", "****$2** +$", r"\**$2** +$"],
+)
 def test_emphasis_cannot_veto_multiplication_or_partial_runs(source: str) -> None:
     """Veto only full valid emphasis runs, not multiplication or escaped openers."""
     start, end = source.index("$"), source.rindex("$") + 1
