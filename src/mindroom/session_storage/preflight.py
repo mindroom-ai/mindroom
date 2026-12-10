@@ -12,7 +12,6 @@ from uuid import uuid4
 from mindroom.durable_write import fsync_directory_durable
 from mindroom.file_locks import wait_for_exclusive_lock
 from mindroom.logging_config import get_logger
-from mindroom.path_confinement import open_directory_within_root, open_regular_file_at
 from mindroom.session_storage.schema import SESSION_COLUMNS
 
 if TYPE_CHECKING:
@@ -53,7 +52,7 @@ def session_storage_preflight(
     db_dir = db_file.parent
     session_table = names.sessions
     with _recovery_lock(state_root, timeout_seconds=timeout_seconds):
-        if _existing_session_database(db_file):
+        if db_file.exists():
             try:
                 columns = _session_columns(db_file, session_table, timeout_seconds=timeout_seconds, mode="ro")
             except sqlite3.OperationalError as error:
@@ -71,34 +70,16 @@ def session_storage_preflight(
 def _recovery_lock(state_root: Path, *, timeout_seconds: float) -> Iterator[None]:
     """Serialize recovery of an owned store, bounded by the same timeout as SQLite."""
     state_root.mkdir(parents=True, exist_ok=True)
-    with open_directory_within_root(state_root) as directory:
-        descriptor = open_regular_file_at(directory, _RECOVERY_LOCK, os.O_RDWR | os.O_CREAT)
+    lock_path = state_root / _RECOVERY_LOCK
+    # An exclusive flock on NFS requires a read-write descriptor.
+    descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         if not wait_for_exclusive_lock(descriptor, timeout_seconds=timeout_seconds):
-            msg = f"Session recovery lock stayed held for {timeout_seconds:g} seconds: {state_root / _RECOVERY_LOCK}"
+            msg = f"Session recovery lock stayed held for {timeout_seconds:g} seconds: {lock_path}"
             raise TimeoutError(msg)
         yield
     finally:
         os.close(descriptor)
-
-
-def _existing_session_database(db_file: Path) -> bool:
-    """Distinguish an absent database from one that is unsafe to open, without opening it."""
-    try:
-        directory_mode = db_file.parent.lstat().st_mode
-    except FileNotFoundError:
-        return False
-    if not stat.S_ISDIR(directory_mode):
-        msg = "Cannot recover a session directory that is not an owned real directory"
-        raise ValueError(msg)
-    try:
-        file_mode = db_file.lstat().st_mode
-    except FileNotFoundError:
-        return False
-    if not stat.S_ISREG(file_mode):
-        msg = "Cannot recover a session database that is not an owned regular file"
-        raise ValueError(msg)
-    return True
 
 
 def _session_columns(

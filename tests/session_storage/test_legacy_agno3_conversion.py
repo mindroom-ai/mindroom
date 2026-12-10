@@ -26,8 +26,7 @@ from mindroom.history.storage import has_queued_force_compaction
 from mindroom.history.types import HistoryScope
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
-from mindroom.session_storage import legacy_agno3_conversion
-from mindroom.session_storage import store as store_module
+from mindroom.session_storage import agent_storage, legacy_agno3_conversion
 from mindroom.session_storage.agent_storage import prepare_conversation_database
 from mindroom.session_storage.legacy_agno3_conversion import (
     _BACKUP_SUFFIX,
@@ -42,7 +41,7 @@ from mindroom.session_storage.legacy_conversion_backup import (
 )
 from mindroom.session_storage.legacy_scope_metadata import LEGACY_COMPACTION_METADATA_KEY
 from mindroom.session_storage.schema import LOG_VERSION, SESSION_COLUMNS, TableNames, table_names
-from mindroom.session_storage.store import ConversationStore, connect_by_name
+from mindroom.session_storage.store import BUSY_TIMEOUT_SECONDS, ConversationStore, connect_conversation_database
 from mindroom.session_storage.summary_rows import folded_tool_call_ids, history_event_ids, legacy_event_ids, retire
 from mindroom.session_storage.types import ConversationSession
 from mindroom.usage.storage import SYSTEM_USAGE_STORAGE_NAME
@@ -1656,7 +1655,7 @@ def test_a_write_ahead_log_another_connection_holds_stops_the_conversion(tmp_pat
     try:
         with (
             ExitStack() as descriptors,
-            closing(connect_by_name(database, timeout=0)) as connection,
+            closing(connect_conversation_database(database, timeout=0)) as connection,
             pytest.raises(RuntimeError, match=re.escape(str(database))),
         ):
             convert_conversation_database(connection, database, names, descriptors, owner=named_owner(names))
@@ -1824,10 +1823,11 @@ def test_a_failed_compaction_is_logged_and_keeps_the_conversion(
     """The conversion is committed before compacting, so a failed ``VACUUM`` leaves a converted file that opens."""
     database = _database_of_large_runs(tmp_path, 40)
 
-    def connect(path: Path, *, timeout: float) -> sqlite3.Connection:
+    def connect(path: Path, *, timeout: float = BUSY_TIMEOUT_SECONDS, create: bool = True) -> sqlite3.Connection:
+        assert create  # This stub is for the regular opener, not the existing-only startup sweep.
         return sqlite3.connect(path, timeout=timeout, isolation_level=None, factory=_RefusesVacuum)
 
-    monkeypatch.setattr(store_module, "connect_conversation_database", connect)
+    monkeypatch.setattr(agent_storage, "connect_conversation_database", connect)
     with capture_logs() as logs:
         prepare_conversation_database(database, _NAMES, named_owner(_NAMES))
 
@@ -1866,7 +1866,7 @@ async def test_the_startup_sweep_converts_every_store_and_skips_what_it_cannot(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Every store under the state root converts; a linked, unreadable, locked, or too large one is logged and skipped."""
+    """Skip linked stores and convert the other stores except those that error, which are logged."""
     paths, root = _runtime(tmp_path)
     converted = [
         *(
@@ -1882,7 +1882,7 @@ async def test_the_startup_sweep_converts_every_store_and_skips_what_it_cannot(
     # Linked in under the name of the database it holds, so following the link would reach it.
     outside = _store_at(tmp_path / "outside/alias")
     (root / "agent_state/agents/alias").symlink_to(outside.parent.parent, target_is_directory=True)
-    linked = root / "agent_state/agents/linked/sessions/linked.db"
+    linked = root / "agent_state/private_instances/scope/alias/sessions/alias.db"
     linked.parent.mkdir(parents=True)
     linked.symlink_to(outside)
     garbage = root / "agent_state/agents/garbage/sessions/garbage.db"
@@ -1916,7 +1916,7 @@ async def test_the_startup_sweep_converts_every_store_and_skips_what_it_cannot(
     assert outside.read_bytes() == before
     assert not (root / "agent_state/agents/empty/sessions/empty.db").exists()
     assert sorted(_skipped(logs, "conversation_conversion_skipped_store")) == sorted(
-        str(path) for path in (full, garbage, linked, locked)
+        str(path) for path in (full, garbage, locked)
     )
     assert garbage.read_bytes() == b"not a database"
     prepare_conversation_database(locked, TableNames.of_database(locked), named_owner(TableNames.of_database(locked)))

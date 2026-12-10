@@ -104,16 +104,17 @@ _PG_WRITTEN_LOCK = threading.Lock()
 _PG_WRITTEN_LIMIT = 1024
 
 
-def connect_conversation_database(path: Path, *, timeout: float = BUSY_TIMEOUT_SECONDS) -> sqlite3.Connection:
+def connect_conversation_database(
+    path: Path,
+    *,
+    timeout: float = BUSY_TIMEOUT_SECONDS,
+    create: bool = True,
+) -> sqlite3.Connection:
     """Open a connection to the conversation database at ``path``, for the store and the conversion that opens it.
 
     ``timeout`` is how long a statement waits for another connection's lock; a caller that would rather skip a
-    locked database than wait passes less.
+    locked database than wait passes less. Pass ``create=False`` to open an existing database only.
     """
-    return _connect_writable_database(path, timeout=timeout, create=True)
-
-
-def _connect_writable_database(path: Path, *, timeout: float, create: bool) -> sqlite3.Connection:
     # No implicit transactions: every operation begins its own, so its reads cannot straddle a commit.
     database = path if create else f"file:{quote(str(path), safe='/')}?mode=rw"
     connection = sqlite3.connect(database, uri=not create, timeout=timeout, isolation_level=None)
@@ -123,34 +124,14 @@ def _connect_writable_database(path: Path, *, timeout: float, create: bool) -> s
     return connection
 
 
-def connect_by_name(path: Path, *, timeout: float = BUSY_TIMEOUT_SECONDS, create: bool = True) -> sqlite3.Connection:
-    """Connect to the file ``path`` names itself, never to a link's target, which ``sqlite3.connect`` would open or create.
-
-    Opening a store, or converting its database at startup, connects this way. A link at the database or its sessions
-    directory is refused before connecting. The name SQLite resolves for the file, every link followed, must then be
-    ``path`` with only the directories above the sessions directory resolved, so a link swapped in at either place
-    before SQLite resolves the path is refused before anything is written, though SQLite's open can have created an
-    empty file at the link's target when ``create`` is true. Startup uses ``create=False`` to open existing files only.
-    Links above the sessions directory are followed, as the store follows them.
-    """
-    expected = _expected_database_path(path)
-    connection = (
-        connect_conversation_database(path, timeout=timeout)
-        if create
-        else _connect_writable_database(path, timeout=timeout, create=False)
-    )
-    return _verify_database_path(connection, path, expected)
-
-
-def connect_read_only_by_name(
+def connect_read_only_conversation_database(
     path: Path,
     *,
     timeout: float = BUSY_TIMEOUT_SECONDS,
 ) -> sqlite3.Connection | None:
-    """Open an existing database read-only by name, allowing SQLite to attach WAL sidecars."""
-    expected = _expected_database_path(path)
+    """Open an existing database read-only, allowing SQLite to attach WAL sidecars."""
     try:
-        file_stat = path.stat(follow_symlinks=False)
+        file_stat = path.stat()
     except FileNotFoundError:
         return None
     if not stat.S_ISREG(file_stat.st_mode):
@@ -166,33 +147,14 @@ def connect_read_only_by_name(
     try:
         connection = sqlite3.connect(uri, uri=True, timeout=timeout, isolation_level=None)
     except sqlite3.OperationalError:
-        try:
-            path.lstat()
-        except FileNotFoundError:
+        if not path.exists():
             return None
         raise
     try:
         connection.execute("PRAGMA temp_store = MEMORY")
-        return _verify_database_path(connection, path, expected)
     except BaseException:
         connection.close()
         raise
-
-
-def _expected_database_path(path: Path) -> str:
-    if path.parent.is_symlink() or path.is_symlink():
-        msg = f"Refusing to open {path}: the conversation database or its directory is a link"
-        raise ValueError(msg)
-    return str(path.parent.parent.resolve() / path.parent.name / path.name)
-
-
-def _verify_database_path(connection: sqlite3.Connection, path: Path, expected: str) -> sqlite3.Connection:
-    # A table named pragma_database_list can shadow the table-valued form of the pragma.
-    opened = next((file for _, name, file in connection.execute("PRAGMA database_list") if name == "main"), None)
-    if opened != expected:
-        connection.close()
-        msg = f"Refusing to open {path}: SQLite opened {opened} instead"
-        raise ValueError(msg)
     return connection
 
 
@@ -209,22 +171,20 @@ def _could_be_conversation_database(path: Path) -> bool:
 def open_prepared_conversation_store(path: Path) -> ConversationStore | None:
     """Read a current, unambiguous progress scope without creating, archiving or upgrading files."""
     try:
-        mode = path.parent.lstat().st_mode
+        mode = path.parent.stat().st_mode
     except FileNotFoundError:
         return None
     if not stat.S_ISDIR(mode):
-        msg = f"Not a real sessions directory: {path.parent}"
+        msg = f"Not a sessions directory: {path.parent}"
         raise ValueError(msg)
     # Legacy progress identifies the scope directory, not the DB name. Another agent's DB can remain after removal.
     if any(sibling.name != path.name and _could_be_conversation_database(sibling) for sibling in path.parent.iterdir()):
         msg = f"Ambiguous conversation database: {path.parent} contains a sibling .db entry"
         raise ValueError(msg)
-    connection = connect_read_only_by_name(path, timeout=_PREPARED_READ_TIMEOUT_SECONDS)
+    connection = connect_read_only_conversation_database(path, timeout=_PREPARED_READ_TIMEOUT_SECONDS)
     if connection is None:
         # Read-only probes also return None for empty files; startup can only ignore missing files.
-        try:
-            path.lstat()
-        except FileNotFoundError:
+        if not path.exists():
             return None
     else:
         with closing(connection):
@@ -313,7 +273,7 @@ class ConversationStore:
                 msg = "Cannot write through a read-only conversation store"
                 raise ValueError(msg)
             try:
-                connection = connect_read_only_by_name(self.path, timeout=self.read_timeout)
+                connection = connect_read_only_conversation_database(self.path, timeout=self.read_timeout)
             except ValueError as exc:
                 # A refused reopen is an access failure, not a bad session payload.
                 raise OSError(str(exc)) from exc
@@ -344,7 +304,7 @@ class ConversationStore:
             with self.transaction(write=False) as connection:
                 yield connection
             return
-        sqlite = connect_read_only_by_name(
+        sqlite = connect_read_only_conversation_database(
             self.path,
             timeout=self.read_timeout if self.read_only else BUSY_TIMEOUT_SECONDS,
         )
@@ -2388,9 +2348,8 @@ __all__ = [
     "ConversationStore",
     "LoggedRun",
     "SaveOutcome",
-    "connect_by_name",
     "connect_conversation_database",
-    "connect_read_only_by_name",
+    "connect_read_only_conversation_database",
     "database_owner",
     "delete_runs_in_transaction",
     "ensure_session_row",

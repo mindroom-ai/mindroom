@@ -72,8 +72,8 @@ from mindroom.session_storage.schema import (
     table_names,
 )
 from mindroom.session_storage.store import (
-    connect_by_name,
-    connect_read_only_by_name,
+    connect_conversation_database,
+    connect_read_only_conversation_database,
     database_owner,
     flag_folded,
     set_visible_messages,
@@ -283,7 +283,7 @@ def _migrate_databases(runtime_paths: RuntimePaths, blockers: list[str] | None, 
         path = names.database_path(directory)
         try:
             # A store that never wrote has no database to convert; its first open creates one.
-            if _path_mode(path):
+            if stat.S_ISDIR(_path_mode(path.parent)) and stat.S_ISREG(_path_mode(path)):
                 _prepare_at_startup(path, names, owner, blockers, defer=defer)
         except Exception as error:
             # An unreadable, locked, or malformed store should fail on its own, not stop all of startup.
@@ -321,9 +321,9 @@ def _prepare_at_startup(
 ) -> None:
     """Convert a discovered database when it needs converting, or record why the stamp must wait."""
     connection = (
-        connect_read_only_by_name(path, timeout=_STARTUP_LOCK_TIMEOUT_SECONDS)
+        connect_read_only_conversation_database(path, timeout=_STARTUP_LOCK_TIMEOUT_SECONDS)
         if defer
-        else connect_by_name(path, timeout=_STARTUP_LOCK_TIMEOUT_SECONDS, create=False)
+        else connect_conversation_database(path, timeout=_STARTUP_LOCK_TIMEOUT_SECONDS, create=False)
     )
     if connection is None:
         return

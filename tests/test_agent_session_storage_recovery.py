@@ -203,46 +203,15 @@ def test_recovery_lock_descriptor_is_read_write(tmp_path: Path, flock_access_mod
     assert flock_access_modes == [os.O_RDWR]
 
 
-@pytest.mark.parametrize("plant", ["held", "fifo", "link"])
-def test_worker_planted_recovery_lock_fails_promptly(tmp_path: Path, plant: str) -> None:
-    """Sandbox runners write state roots, so a held, FIFO, or linked recovery lock fails instead of stalling or redirecting."""
-    state_root = tmp_path / "state"
-    state_root.mkdir()
-    lock = state_root / ".sessions-recovery.lock"
-    elsewhere = tmp_path / "elsewhere.lock"
-    holder = lock.open("a") if plant == "held" else None
-    if holder is not None:
+def test_held_recovery_lock_times_out(tmp_path: Path) -> None:
+    """Recovery must time out rather than wait indefinitely for another holder."""
+    with (tmp_path / ".sessions-recovery.lock").open("a") as holder:
         fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
-    elif plant == "fifo":
-        os.mkfifo(lock)
-    else:
-        lock.symlink_to(elsewhere)
-    errors: list[Exception] = []
-
-    def preflight() -> None:
-        try:
-            with session_storage_preflight(state_root, TableNames("general"), timeout_seconds=0.2):
-                pass
-        except (OSError, ValueError) as error:
-            errors.append(error)
-
-    thread = threading.Thread(target=preflight, daemon=True)
-    thread.start()
-    thread.join(timeout=5)
-    stalled = thread.is_alive()
-    # Release whatever still blocks the preflight so it does not outlive the test.
-    if holder is not None:
-        holder.close()
-    if stalled and plant == "fifo":
-        os.close(os.open(lock, os.O_RDONLY | os.O_NONBLOCK))
-    thread.join(timeout=5)
-
-    assert not stalled
-    assert len(errors) == 1
-    assert not elsewhere.exists()
-    if plant == "held":
-        assert isinstance(errors[0], TimeoutError)
-        assert "Session recovery lock" in str(errors[0])
+        with (
+            pytest.raises(TimeoutError, match="Session recovery lock"),
+            session_storage_preflight(tmp_path, TableNames("general"), timeout_seconds=0.2),
+        ):
+            pytest.fail("preflight acquired a held recovery lock")
 
 
 def _crash_writer(database: Path, *, wal: bool = False) -> None:
@@ -385,30 +354,6 @@ def test_probe_errors_leave_original_files_untouched(
 
     assert database.read_bytes() == before
     assert not list(tmp_path.glob("sessions.incompatible-*"))
-
-
-@pytest.mark.parametrize("link_directory", [True, False])
-def test_session_recovery_refuses_symlinked_storage(
-    tmp_path: Path,
-    *,
-    link_directory: bool,
-) -> None:
-    """A sessions-shaped symlink does not grant ownership of its target."""
-    external_database = _old_database(tmp_path / "external")
-    before = external_database.read_bytes()
-    state_root = tmp_path / "owner"
-    state_root.mkdir()
-    if link_directory:
-        (state_root / "sessions").symlink_to(external_database.parent, target_is_directory=True)
-    else:
-        (state_root / "sessions").mkdir()
-        (state_root / "sessions" / "general.db").symlink_to(external_database)
-
-    with pytest.raises(ValueError, match="session"):
-        _storage(state_root)
-
-    assert external_database.read_bytes() == before
-    assert not list(state_root.glob("sessions.incompatible-*"))
 
 
 @pytest.mark.parametrize("null_blob", [False, True])

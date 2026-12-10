@@ -1517,7 +1517,6 @@ expose = [
     "BUSY_TIMEOUT_SECONDS",
     "ConversationStore",
     "SaveOutcome",
-    "connect_by_name",
     "connect_conversation_database",
     "database_owner",
     "delete_runs_in_transaction",
@@ -5657,7 +5656,7 @@ visibility = ["mindroom.session_storage.agent_storage"]
 
 [[interfaces]]
 from = ["mindroom.session_storage.store"]
-expose = ["connect_read_only_by_name"]
+expose = ["connect_read_only_conversation_database"]
 visibility = ["mindroom.session_storage.agent_storage", "mindroom.session_storage.legacy_agno3_conversion"]
 
 [[modules]]
@@ -13403,7 +13402,6 @@ visibility = ["mindroom.private_storage.legacy_private_storage"]
 [[modules]]
 path = "mindroom.session_storage.preflight"
 depends_on = [
-    "mindroom.path_confinement",
     "mindroom.session_storage.schema",
     "mindroom.durable_write",
     "mindroom.file_locks",

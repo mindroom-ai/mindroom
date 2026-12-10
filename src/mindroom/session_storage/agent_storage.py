@@ -40,8 +40,8 @@ from mindroom.session_storage.schema import (
 from mindroom.session_storage.store import (
     BUSY_TIMEOUT_SECONDS,
     ConversationStore,
-    connect_by_name,
-    connect_read_only_by_name,
+    connect_conversation_database,
+    connect_read_only_conversation_database,
     open_prepared_conversation_store,
 )
 from mindroom.sqlite_utils import begun
@@ -58,13 +58,8 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-# The database files this process prepared, each with the device and inode it had then. A file replaced, put behind a
-# link, or deleted and not yet recreated no longer matches and is prepared again at its next open. A file rewritten in
-# place keeps both, and so can one deleted and recreated at its path before the next open, even by an open store's
-# next operation, since SQLite creates a missing file and the filesystem may reuse the freed inode. Either then fails
-# that store's operations until the next start instead of being converted, archived, or given its tables at the next
-# open. Only a foreign writer such as worker code rewrites a prepared file in place, and every documented restore stops
-# MindRoom first.
+# The device and inode of each database this process prepared. Missing or replaced files are prepared again at the
+# next open. In-place rewrites or recreation that reuses the same inode are not detected; stop MindRoom to restore.
 _PREPARED: dict[Path, tuple[int, int] | None] = {}
 
 
@@ -110,8 +105,7 @@ def create_state_storage(
     ``owner`` is the agent, team scope, or system usage ledger every session in it belongs to. The first open of the
     file in this process prepares it under the recovery lock, in order: a database missing required session columns
     is archived, a database in an older layout converts, a new one gets every table with ``owner`` recorded, and only
-    then does the conversation store open it. A later open that finds the same file, a regular file in a real sessions
-    directory, returns its store at once.
+    then does the conversation store open it. A later open that finds the same regular file returns its store at once.
     """
     names = TableNames(storage_name)
     db_path = names.database_path(state_root)
@@ -130,12 +124,12 @@ def create_state_storage(
 
 
 def _file_identity(path: Path) -> tuple[int, int] | None:
-    """Return the device and inode of ``path`` when it is a regular file in a directory, neither a link; else None."""
+    """Return the device and inode of a regular file, or None if its identity cannot be determined."""
     try:
-        directory, database = path.parent.lstat(), path.lstat()
+        database = path.stat()
     except OSError:
         return None
-    if not (stat.S_ISDIR(directory.st_mode) and stat.S_ISREG(database.st_mode)):
+    if not stat.S_ISREG(database.st_mode):
         return None
     return database.st_dev, database.st_ino
 
@@ -148,11 +142,10 @@ def create_agent_state_storage(agent_name: str, state_root: Path) -> Conversatio
 def prepare_conversation_database(path: Path, names: TableNames, owner: HistoryScope) -> None:
     """Bring the database at ``path``, which ``owner`` owns, to the current layout before a store opens it.
 
-    The connection follows no link to the file (``connect_by_name``). A database in the current layout costs reading
-    its layout version, and converts once when that is an older one (``upgrade_layout``); a new or empty one gets every
-    table, and one that holds older tables is handed to the one-way conversion.
+    A database in the current layout only needs a version check. An older layout is upgraded, a new or empty database
+    gets every table, and a database with legacy tables but no layout marker goes through the one-way conversion.
     """
-    with ExitStack() as descriptors, closing(connect_by_name(path)) as connection:
+    with ExitStack() as descriptors, closing(connect_conversation_database(path)) as connection:
         if (version := layout_version(connection, names)) is not None:
             if version < LOG_VERSION:
                 upgrade_layout(connection, path, names, descriptors, owner)
@@ -237,7 +230,7 @@ def probe_agent_storage(
     settings = session_database_settings(runtime_paths, config)
     if settings.backend == "postgres":
         return postgres_state_storage(path, settings, agent_store_key(agent_name, resolved.execution))
-    connection = connect_read_only_by_name(path)
+    connection = connect_read_only_conversation_database(path)
     if connection is None:
         return None
     with closing(connection):

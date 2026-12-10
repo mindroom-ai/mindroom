@@ -71,7 +71,7 @@ from mindroom.session_storage.agent_storage import (
     prepare_configured_conversation_storage,
 )
 from mindroom.session_storage.schema import LOG_VERSION, TableNames, layout_version, quote_identifier
-from mindroom.session_storage.store import connect_by_name, open_prepared_conversation_store
+from mindroom.session_storage.store import connect_conversation_database, open_prepared_conversation_store
 from mindroom.session_storage.types import ConversationSession
 from mindroom.slack.legacy_watch_migration import migrate_startup_slack_watches
 from mindroom.storage_format import finalize_storage_format
@@ -127,7 +127,7 @@ async def test_startup_database_connection_does_not_create_a_missing_file(tmp_pa
     database = tmp_path / "sessions" / "agent_a.db"
     database.parent.mkdir()
     with pytest.raises(sqlite3.OperationalError, match="unable to open database file"):
-        connect_by_name(database, create=False)
+        connect_conversation_database(database, create=False)
     assert not database.exists()
 
 
@@ -1252,37 +1252,41 @@ async def test_progress_does_not_guess_the_owner_when_a_removed_agents_database_
     assert flush.read_bytes() == before[flush]
 
 
-@pytest.mark.parametrize("refusal", ["database-link", "sessions-link", "reopen-link", "sessions-stat"])
+@pytest.mark.parametrize("refusal", ["database-directory", "sessions-file", "reopen", "sessions-stat"])
 async def test_refused_live_database_preserves_both_cursors_and_withholds_stamp(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     refusal: str,
 ) -> None:
-    """An active store must pass the initial read-only probe and still be safe to reopen by name."""
+    """An unreadable active store blocks progress migration at the initial probe or the per-session reopen."""
     paths = _paths(tmp_path)
     config = Config(agents={"demo": AgentConfig(display_name="Demo")})
     db = create_session_storage("demo", config, paths, None).path
     flush, graph = _legacy_progress_files(paths, config, "demo", history="covered")
     before = (flush.read_bytes(), graph.read_bytes())
-    moved = tmp_path / "moved"
-    if refusal in {"database-link", "sessions-link"}:
-        linked = db if refusal == "database-link" else db.parent
-        linked.rename(moved)
-        linked.symlink_to(moved)
-    elif refusal == "reopen-link":
-        # Each migration first opens a safe DB, then the per-session reopen refuses a substituted link.
-        refusal_error = ValueError("Refusing to follow a conversation database link")
-        connect = Mock(wraps=store_module.connect_read_only_by_name, side_effect=[DEFAULT, refusal_error] * 2)
-        monkeypatch.setattr(store_module, "connect_read_only_by_name", connect)
+    if refusal == "database-directory":
+        db.unlink()
+        db.mkdir()
+    elif refusal == "sessions-file":
+        db.parent.rename(tmp_path / "moved")
+        db.parent.touch()
+    elif refusal == "reopen":
+        # Each migration first opens a regular DB, then the per-session reopen finds a non-regular file.
+        refusal_error = ValueError("Refusing to open non-regular conversation database")
+        connect = Mock(
+            wraps=store_module.connect_read_only_conversation_database,
+            side_effect=[DEFAULT, refusal_error] * 2,
+        )
+        monkeypatch.setattr(store_module, "connect_read_only_conversation_database", connect)
     else:
-        lstat = Path.lstat
+        stat = Path.stat
 
-        def deny_sessions_stat(path: Path) -> os.stat_result:
-            if path == db.parent:
+        def deny_sessions_stat(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+            if path == db.parent and follow_symlinks:
                 raise PermissionError(errno.EACCES, "cannot stat sessions directory", path)
-            return lstat(path)
+            return stat(path, follow_symlinks=follow_symlinks)
 
-        monkeypatch.setattr(Path, "lstat", deny_sessions_stat)
+        monkeypatch.setattr(Path, "stat", deny_sessions_stat)
 
     blockers = await prepare_configured_storage(paths, config)
     assert [b.partition(":")[0] for b in blockers if b.startswith(("auto_flush:", "knowledge_graph:"))] == [
