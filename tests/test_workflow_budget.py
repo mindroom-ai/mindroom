@@ -547,8 +547,11 @@ async def test_terminal_schema_failure_labels_invalid_completed_answer(stack: Wo
 
 
 @pytest.mark.asyncio
-async def test_continued_node_persists_its_tighter_cap_in_a_managed_workflow(stack: WorkflowStack) -> None:
-    """A node continued before workflow replay still stops at its own, tighter cap."""
+async def test_continued_node_persists_stop_before_managed_workflow_rebinds(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A node continued first spends against its own cap, without the new workflow's budget registration."""
     stack.continues = lambda job: job.kind in ("workflow", "delegation")
     args = {"prompt": "Summarize", "max_cost_usd": 1.00}
     original = stack.child_script(
@@ -568,6 +571,13 @@ async def test_continued_node_persists_its_tighter_cap_in_a_managed_workflow(sta
         calls(tool_call("text", "inspect", size=1), metrics=_usd(0.162)),
         _turn(0.005),
     )
+    ensure = stack.engine.ensure_run_budget
+
+    async def bind_after_node(run: WorkflowRun) -> None:
+        await stack.until(lambda: stack.jobs.retained_job(node_job_id).status == "completed")
+        await ensure(run)
+
+    monkeypatch.setattr(stack.engine, "ensure_run_budget", bind_after_node)
     await stack.next_primary()
     assert await stack.result("@0", "agent", args) == "done"
     assert stack.node_job("@0").job_id == node_job_id
@@ -584,98 +594,6 @@ async def test_continued_node_persists_its_tighter_cap_in_a_managed_workflow(sta
     assert report["nodes"][0]["steps"] == 7
     assert report["budget_stopped"]["binding_spend_usd"] == pytest.approx(0.182)
     assert report["budget_stopped"]["binding_cap_usd"] == pytest.approx(0.20)
-
-
-@pytest.mark.asyncio
-async def test_restart_restores_workflow_cap_and_counts_each_unsettled_leg(stack: WorkflowStack) -> None:
-    """Successive restarts charge each leg once before the owning workflow's recovery pass runs."""
-    stack.continues = lambda job: job.kind == "delegation"
-    await stack.start(max_cost_usd=1.0)
-    request = {"prompt": "Keep working"}
-    hang = [Await(asyncio.Event().wait), *answer("Never")]
-    first = stack.child_script(calls(tool_call("text", "first", size=1), metrics=_usd(0.35)), hang)
-    await stack.submit("@0", "agent", request)
-    await stack.until(lambda: len(first.requests) == 2)
-    job_id = stack.node_job("@0").job_id
-
-    await stack.restart()
-    second = stack.child_script(calls(tool_call("text", "second", size=1), metrics=_usd(0.30)), hang)
-    await stack.continue_agents()
-    await stack.until(lambda: len(second.requests) == 2)
-    assert run_usage(stack.store, stack.run_id)["cost_usd"] == 0
-    assert await stack.recover() == [stack.run_id]
-    await stack.submit("@0", "agent", request)
-
-    await stack.restart()
-    assert lookup_workflow_budget_binding(stack.run_id) is None
-    resumed = stack.child_script(calls(tool_call("text", "last", size=1), metrics=_usd(0.28)), _turn(0.01))
-    await stack.continue_agents()
-    binding = lookup_workflow_budget_binding(stack.run_id)
-    assert binding is not None
-    assert run_usage(stack.store, stack.run_id)["cost_usd"] == 0
-    await stack.until(lambda: stack.jobs.retained_job(job_id).status == "completed")
-    assert len(resumed.requests) == 2
-    assert resumed.requests[0].tools
-    assert not resumed.requests[1].tools
-    assert delegation_child(stack.jobs.retained_job(job_id)).budget_stopped
-
-    assert await stack.recover() == [stack.run_id]
-    assert await stack.result("@0", "agent", request) == "done"
-    assert stack.node_job("@0").job_id == job_id
-    assert run_usage(stack.store, stack.run_id)["cost_usd"] == pytest.approx(0.94)
-    stop = stack.store.get_run(stack.run_id).budget_stop
-    assert stop is not None
-    assert stop["binding_spend_usd"] == pytest.approx(0.93)
-    assert stop["binding_cap_usd"] == 1.0
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("durable", [0.25, 1.0], ids=["unsettled-leg-crosses-cap", "durable-usage-at-cap"])
-async def test_restart_refuses_workflow_agent_when_workflow_cap_is_exhausted(
-    stack: WorkflowStack,
-    durable: float,
-) -> None:
-    """Never start a new turn if durable usage plus the stopped turn already exhausted the workflow cap."""
-    stack.continues = lambda job: job.kind == "delegation"
-    await stack.start(max_cost_usd=1.0)
-    request = {"prompt": "Keep working"}
-    first = stack.child_script(
-        calls(tool_call("read_peer_messages", "inspect"), metrics=_usd(0.80)),
-        [Await(asyncio.Event().wait), *answer("Never")],
-        _turn(durable),
-    )
-    receipt = await stack.submit("@0", "agent", request)
-    await stack.until(lambda: len(first.requests) == 2)
-    assert await stack.result("@1", "agent", {"prompt": "Finish now"}) == "done"
-    assert run_usage(stack.store, stack.run_id)["cost_usd"] == pytest.approx(durable)
-    job_id = stack.node_job("@0").job_id
-
-    await stack.restart()
-    resumed = stack.child_script(answer("Should not start"))
-    await stack.continue_agents()
-    job = stack.jobs.retained_job(job_id)
-    assert job.status == "cancelled"
-    assert job.result is not None
-    if durable == 1.0:
-        assert "cost limit" in job.result
-    else:
-        assert "budget_stopped" in json.loads(job.result)
-    assert not resumed.requests
-    stop = stack.store.get_run(stack.run_id).budget_stop
-    assert stop is not None
-    assert stop["binding_spend_usd"] == (0.80 if durable < 1 else durable)
-    assert stop["binding_cap_usd"] == (1.0 - durable if durable < 1 else 1.0)
-
-    assert await stack.recover() == [stack.run_id]
-    with pytest.raises(NodeFailed) as stopped:
-        await stack.result("@0", "agent", request)
-    # The interrupted leg ran a tool, so settling the refusal must not make the node safe to rerun.
-    assert stopped.value.kind == "indeterminate"
-    assert job.result in str(stopped.value)
-    assert not resumed.requests
-    detail = json.loads(await stack.call("workflow_read", action="node", run_id=stack.run_id, node_id=receipt.id))
-    assert detail["runtime"]["stop_reason"] == "cost_limit"
-    assert detail["runtime"]["cost_usd"] == pytest.approx(0.80)
 
 
 @pytest.mark.asyncio

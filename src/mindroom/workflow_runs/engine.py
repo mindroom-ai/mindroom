@@ -319,35 +319,6 @@ class WorkflowEngine:
             if fresh.epoch == target.epoch:
                 self.bind_run_budget(fresh, current_run_cost_budget(), prior_spend_usd=prior)
 
-    async def ensure_node_continuation_budget(
-        self,
-        run_id: str,
-        *,
-        prior_spend: Mapping[str, float] | None = None,
-        unknown: bool = False,
-    ) -> str | None:
-        """Restore the workflow cap before its agents continue, including spend not yet in the usage store."""
-        try:
-            run = await run_blocking_until_complete(self.store.get_run, run_id)
-        except WorkflowRunNotFoundError:
-            return None
-        if (cutoff := await run_blocking_until_complete(budget_exceeded, self.store, run)) is not None:
-            await self.note_node_budget_stop(run, cutoff.limit, terminal=True)
-            return cutoff.reason
-        await self.ensure_run_budget(run)
-        if (binding := lookup_workflow_budget_binding(run_id)) is None:
-            return None
-        for key, cost in (prior_spend or {}).items():
-            binding.budget.record_spend(key, cost, is_child=True, parent=binding.scope_key)
-        if unknown:
-            binding.budget.record_spend(f"workflow-leg:{run_id}:unpriced", None, is_child=True, unknown=True)
-        cap_parent = binding.scope_key or binding.parent_child_id
-        limit = binding.budget.child_admission_limit(cap_parent)
-        if limit.remaining_usd <= 0:
-            await self.note_node_budget_stop(run, limit, terminal=True)
-            return binding.budget.child_refusal(cap_parent, stop=limit)
-        return None
-
     def unbind_run_budget(self, run_id: str, *, settled_scope_key: str | None = None) -> None:
         """Release this engine's binding, leaving any successor's binding alone."""
         if (token := self._budget_bindings.pop(run_id, None)) is not None:

@@ -266,7 +266,7 @@ class RunCostBudget:
                     budget._explicit_caps[scope_key] = explicit_cap_usd
 
     def restore_child_receipts(self, parent: str, receipts: Mapping[str, float], *, unknown: bool) -> None:
-        """Restore inclusive receipts, narrowing recovery charges to the resumed child's subtree."""
+        """Restore inclusive receipts only for settled subtrees not already represented in the ledger."""
         for budget, _ in self._ledgers():
             with budget._lock:
                 source = ("receipts", parent)
@@ -274,20 +274,12 @@ class RunCostBudget:
                     budget._unknown_sources.add(source)
                 else:
                     budget._unknown_sources.discard(source)
-                scope = budget._parents.get(parent)
                 for key, usd in receipts.items():
-                    if key in budget._workflow_scopes:
+                    if key in budget._branch or key in budget._workflow_scopes:
                         continue
-                    if key in budget._branch and not (
-                        scope in budget._workflow_scopes
-                        and budget._parents.get(key) == scope
-                        and budget._branch[key] == scope
-                    ):
-                        continue
-                    # A workflow may have charged this receipt before approval; retain one charge under the child.
                     budget._parents[key] = parent
                     budget._branch[key] = budget._branch[parent]
-                    budget._child_spend[key] = max(usd, budget._child_spend.get(key, 0.0))
+                    budget._child_spend[key] = usd
 
     def unregister_child(self, key: str) -> None:
         """Release an attempt's slot while retaining charges already attributed to its branch."""
