@@ -243,6 +243,8 @@ def test_inline_dollar_match_preserves_math_content(content: str) -> None:
         "$10{$",
         r"$5 \\/$",
         "$10 for each$",
+        "$10 (tax + fees)$",
+        "$10(2 + 1) per item$",
         "$10 per item$",
         "$10 for e^x dx$",
         "$10 + 5 per item$",
@@ -299,13 +301,14 @@ def test_inline_dollar_match_respects_the_parser_range() -> None:
     assert match_inline_dollar("$x$", 0, 99) == (3, "x")
 
 
+@pytest.mark.parametrize("price", ["$5", "$5/mo", "$5/month"])
 @pytest.mark.parametrize(
     ("marker", "tag"),
     [("**", "strong"), ("__", "strong"), ("~~", "s"), ("*", "em"), ("_", "em")],
 )
-def test_completed_formatted_price_cannot_open_math(marker: str, tag: str) -> None:
+def test_completed_formatted_price_cannot_open_math(price: str, marker: str, tag: str) -> None:
     """A formatted price followed by a non-math dollar keeps its formatting."""
-    assert markdown_to_html(f"{marker}$5{marker} +$)") == f"<p><{tag}>$5</{tag}> +$)</p>\n"
+    assert markdown_to_html(f"{marker}{price}{marker} +$)") == f"<p><{tag}>{price}</{tag}> +$)</p>\n"
 
 
 @pytest.mark.parametrize(

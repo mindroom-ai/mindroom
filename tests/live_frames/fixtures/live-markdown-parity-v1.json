@@ -58,6 +58,11 @@
       "html": "<p>Calculate $100 - 10/hr \\, \\times 3$.</p>\n"
     },
     {
+      "name": "parenthesized inline arithmetic preserves TeX spacing",
+      "md": "$2(ab + bc + ca)\\,\\mathrm{cm}^2$",
+      "html": "<p>$2(ab + bc + ca)\\,\\mathrm{cm}^2$</p>\n"
+    },
+    {
       "name": "tool marker lines",
       "md": "Intro\n\n🔧 `web_search` [1] ⏳\n\n🔧 `read_file` [2]\n\nDone",
       "html": "<p>Intro</p>\n<p>🔧 <code>web_search</code> [1] ⏳</p>\n<p>🔧 <code>read_file</code> [2]</p>\n<p>Done</p>\n"
@@ -146,6 +151,11 @@
       "name": "billing range followed by bold per-dollar text",
       "md": "Rates: $5-10/mo (**US$/mo**).",
       "html": "<p>Rates: $5-10/mo (<strong>US$/mo</strong>).</p>\n"
+    },
+    {
+      "name": "bold billing price followed by per-dollar text",
+      "md": "Basic: **$5/mo** (US$/mo).",
+      "html": "<p>Basic: <strong>$5/mo</strong> (US$/mo).</p>\n"
     },
     {
       "name": "nonbreaking space after dollar leaves emphasis intact",

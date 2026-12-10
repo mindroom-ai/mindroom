@@ -8,8 +8,10 @@ _ASCII_WHITESPACE = " \t\n\r\f\v"
 _ASCII_WORD = re.compile(r"[A-Za-z]+")
 _INTEGRAL_COMMANDS = frozenset({"int", "iint", "iiint", "oint", "oiint", "oiiint"})
 _SCRIPTED_VARIABLE = re.compile(r"[A-Za-z](?:[\^_](?:[A-Za-z0-9]|\{[^{}]+\}))+")
+_COEFFICIENT_GROUP = re.compile(r"\([ \t]*[A-Za-z0-9]+(?:[ \t]*[-+*/=][ \t]*[A-Za-z0-9]+)+[ \t]*\)")
 _CURRENCY_AMOUNT = r"(?:\.[0-9]+|(?:[0-9]{1,3}(?:[.,][0-9]{3})+|[0-9]+)(?:[.,][0-9]+)?)"
 _CURRENCY_AMOUNT_START = re.compile(_CURRENCY_AMOUNT)
+_BILLING_SUFFIX = re.compile(r"/(?:hour|hr|day|week|wk|month|mo|year|yr)", re.IGNORECASE | re.ASCII)
 _CURRENCY_UNIT = re.compile(
     r"(?:(?:USD|EUR|GBP|CAD|AUD|JPY|CHF|CNY|INR|BRL|MXN)\b|(?:bucks?|cents?|dollars?)\b|/[A-Za-z][A-Za-z0-9-]*$)",
     re.IGNORECASE | re.ASCII,
@@ -19,7 +21,7 @@ _DOLLAR_WHITESPACE = re.compile(r"[ \t\n\r\f\v\u00a0\u1680\u2000-\u200a\u2028\u2
 # A billing suffix can end the span or introduce a parenthetical price annotation.
 _CURRENCY_RANGE = re.compile(
     rf"[-\u2013]{_DOLLAR_WHITESPACE.pattern}*\\?\$?{_CURRENCY_AMOUNT}"
-    rf"(?:$|/(?:hr|hour|day|wk|week|mo|month|yr|year)(?=$|{_DOLLAR_WHITESPACE.pattern}+\())",
+    rf"(?:$|{_BILLING_SUFFIX.pattern}(?=$|{_DOLLAR_WHITESPACE.pattern}+\())",
     re.IGNORECASE | re.ASCII,
 )
 
@@ -52,9 +54,11 @@ def _is_terminal_differential(text: str, pos: int, word_end: int, ws_start: int,
 
 
 def _has_loose_prose_word(text: str) -> bool:
+    # A simple arithmetic group attached to a coefficient is not a spaced price annotation.
+    group = _COEFFICIENT_GROUP.match(text)
+    pos = group.end() if group else 0
     depth = 0
     has_integral = False
-    pos = 0
     while pos < len(text):
         char = text[pos]
         if char == "\\":
@@ -93,8 +97,10 @@ def _is_currency_like_inline_math(content: str, source: str, start: int) -> bool
     # Do not re-interpret a longer marker as a shorter one if it fails this check.
     for marker in ("***", "___", "**", "__", "~~", "*", "_"):
         if source.endswith(marker, 0, start):
-            following = after_amount[len(marker) : len(marker) + 1]
-            if after_amount.startswith(marker) and following != marker[0] and not _is_ascii_alphanumeric(following):
+            billing_suffix = _BILLING_SUFFIX.match(after_amount)
+            price_tail = after_amount[billing_suffix.end() :] if billing_suffix else after_amount
+            following = price_tail[len(marker) : len(marker) + 1]
+            if price_tail.startswith(marker) and following != marker[0] and not _is_ascii_alphanumeric(following):
                 return True
             break
 
