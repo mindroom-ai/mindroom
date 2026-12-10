@@ -312,8 +312,10 @@ class BudgetRecovery:
             budget = binding.budget if binding is not None else private
             if budget is not None:
                 parent = delegate if binding is None or (scope, delegate) in invokers else binding.scope_key
+                # A reopened scope needs its own historical baseline; the caller may still hold the old one.
+                posting_scope = binding.scope_key if binding is not None else root_id
                 budget.record_spend(
-                    f"settled:{root_id}:{charge.run_id}:{index}",
+                    f"settled:{posting_scope}:{charge.run_id}:{index}",
                     charge.totals["cost_usd"],
                     is_child=True,
                     unknown=bool(charge.totals["cost_unknown"]),

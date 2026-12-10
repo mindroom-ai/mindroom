@@ -916,7 +916,7 @@ async def test_nested_reopen_keeps_settled_spend_in_live_parent_ledger_once(stac
     assert binding.budget.total_spend_usd == pytest.approx(0.60)
 
     resume = tool_args("workflow", "workflow_write", action="resume", run_id=child.run_id, rerun=["n1"])
-    await stack.submit("@1", "tool", resume)
+    first_resume = await stack.submit("@1", "tool", resume)
     await stack.until(lambda: stack.store.get_run(child.run_id).state is WorkflowRunState.RUNNING)
     reopened = lookup_workflow_budget_binding(child.run_id)
     assert reopened is not None
@@ -929,6 +929,25 @@ async def test_nested_reopen_keeps_settled_spend_in_live_parent_ledger_once(stac
     assert await stack.result("@0", "agent", _PROMPT) == "resumed"
     await stack.finish_attempt(result="second report")
     assert binding.budget.total_spend_usd == run_usage(stack.store, parent.run_id)["cost_usd"] == pytest.approx(0.75)
+
+    stack.run_id = parent.run_id
+    assert (await stack.settled(first_resume)).state == "completed"
+    await stack.submit("@2", "tool", resume)
+    await stack.until(lambda: stack.store.get_run(child.run_id).state is WorkflowRunState.RUNNING)
+    reopened = lookup_workflow_budget_binding(child.run_id)
+    assert reopened is not None
+    assert reopened.budget is binding.budget
+    assert binding.budget.total_spend_usd == pytest.approx(0.75)
+    headroom = binding.budget.remaining_for_child(reopened.scope_key)
+
+    stack.run_id = child.run_id
+    model = stack.child_script(
+        calls(tool_call("text", "inspect", size=1), metrics=_usd(0.12)),
+        answer("Must not start"),
+    )
+    await stack.settled(await stack.submit("@0", "agent", _PROMPT))
+    assert (headroom, len(model.requests)) == (pytest.approx(0.10), 1)
+    assert binding.budget.total_spend_usd == pytest.approx(0.87)
 
 
 @pytest.mark.asyncio
