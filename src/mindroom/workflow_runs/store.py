@@ -87,6 +87,7 @@ _MAX_PREVIEW_JSON_BYTES = 16 * 1024
 _PREVIEW_CHARS = 200
 # The longest report a run keeps for the call it was taken from; a longer one is not kept.
 _MAX_KEPT_REPORT_CHARS = 64 * 1024
+_MAX_KEPT_DELIVERY_METADATA_CHARS = 64 * 1024
 # Cap cached serialized sizes because decoded JSON can be much larger.
 _MAX_CACHED_RUNS = 16
 _MAX_CACHED_RUN_CHARS = 64 * 1024
@@ -412,9 +413,7 @@ class WorkflowRunStore:
                 # The owner it is taken from is remembered too: a run from before runs kept their takers names
                 # nobody else. If that owner waited for the run itself, no job keeps its report, so the run does,
                 # for that one owner and while the report is small: the run's own result is the next attempt's.
-                report = None if run.job_id else kept_delivery or run.outcome_text()
-                size = len(report) if isinstance(report, str) else len(_dumps(report))
-                kept = report if size <= _MAX_KEPT_REPORT_CHARS else None
+                kept = None if run.job_id else _retained_claim(kept_delivery or run.outcome_text())
                 edits["claims"] = dict.fromkeys(run.claims) | {run.owner: kept, taker: None}
             _require_slot(connection, run, max_active)
             if rerun_keys:
@@ -1380,6 +1379,20 @@ def _read_cache_stamp(connection: WorkflowConnection) -> tuple[sqlite3.Connectio
 
 def _row_chars(row: WorkflowRow) -> int:
     return sum(len(value) for column in row.keys() if isinstance(value := row[column], (str, bytes)))  # noqa: SIM118
+
+
+def _retained_claim(claim: str | dict[str, object]) -> str | dict[str, object] | None:
+    """Bound envelope metadata independently of the original report character allowance."""
+    report = claim["report"] if isinstance(claim, dict) else claim
+    assert isinstance(report, str)
+    if len(report) > _MAX_KEPT_REPORT_CHARS:
+        return None
+    if isinstance(claim, dict):
+        metadata = {key: value for key, value in claim.items() if key != "report"}
+        if len(_dumps(metadata)) <= _MAX_KEPT_DELIVERY_METADATA_CHARS:
+            return claim
+    # Even oversized metadata must not evict a report that fits.
+    return report
 
 
 def _dumps(value: object) -> str:

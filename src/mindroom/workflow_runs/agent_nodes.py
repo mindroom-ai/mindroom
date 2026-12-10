@@ -1308,6 +1308,9 @@ async def _settle_turn(
                 stopping=engine.is_stopping(node.run_id),
             )
             if isinstance(outcome, str):
+                # Only schema mismatches reach correction. Cutoffs already carry a labeled draft.
+                draft = child_outcome.text
+                diagnostic = draft if child_outcome.kind == "output_limit" else labeled_partial("", draft).lstrip()
                 outcome = await _correct(
                     engine,
                     run,
@@ -1317,7 +1320,7 @@ async def _settle_turn(
                     turn=turn + 1,
                     made=made,
                     block=block,
-                    partial_diagnostic=child_outcome.text if child_outcome.kind == "output_limit" else None,
+                    partial_diagnostic=diagnostic or None,
                 )
             if isinstance(outcome, WorkflowNode):
                 further = outcome

@@ -97,8 +97,14 @@ async def test_resume_call_delivered_again_after_its_run_ended_returns_that_repo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "report",
+    ["the second report", "報告" * 6_000, "x" * (64 * 1024)],
+    ids=["short", "unicode", "boundary"],
+)
 async def test_resume_call_delivered_again_after_a_later_resume_ended_returns_its_own_report_and_takes_nothing(
     stack: WorkflowStack,
+    report: str,
 ) -> None:
     """A call that took a run once never takes it again: the run remembers each call that did, with how it ended.
 
@@ -116,9 +122,9 @@ async def test_resume_call_delivered_again_after_a_later_resume_ended_returns_it
     previous = _run(stack)
     stop = {"limiting_scope": "explicit_cap", "binding_cap_usd": 0.1}
     stack.store.note_budget_stop(previous.run_id, previous.epoch, previous.owner, stop, terminal=False)
-    await stack.finish_attempt(result="the second report")
+    await stack.finish_attempt(result=report)
     original = json.loads(await call)
-    assert original["report"] == "the second report"
+    assert original["report"] == report
     assert original["budget_stopped"]["binding_cap_usd"] == 0.1
     later = asyncio.create_task(
         stack.call("workflow_write", action="resume", depth=1, call_id="a-later-resume", run_id=stack.run_id),
@@ -157,7 +163,7 @@ async def test_resume_call_delivered_again_after_a_later_resume_ended_returns_it
     )
     await stack.until(lambda: _run(stack).attempt == 4)
     # Only the call the run was last taken from keeps its report: a run does not grow with each resume of it.
-    [kept] = [report for report in _run(stack).claims.values() if report]
+    [kept] = [claim for claim in _run(stack).claims.values() if claim]
     assert isinstance(kept, dict)
     assert kept["report"] == "the third report"
     assert kept["budget_stopped"] == stop | {"binding_cap_usd": 0.2}

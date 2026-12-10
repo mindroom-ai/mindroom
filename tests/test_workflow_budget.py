@@ -309,12 +309,17 @@ async def test_call_after_clean_over_budget_drain_is_refused(
 async def test_schema_retries_share_explicit_node_cap(stack: WorkflowStack, first_spend: float) -> None:
     """Settled usage from the first answer reduces or forbids a schema correction's own cap."""
     await stack.start()
-    model = stack.child_script(answer("wrong", _usd(first_spend)), answer('{"ok": true}', _usd(0.01)))
+    draft = "wrong\nMINDROOM_AGENT_CLI_TOKEN=example-secret"
+    model = stack.child_script(answer(draft, _usd(first_spend)), answer('{"ok": true}', _usd(0.01)))
     request = {"prompt": "Answer with JSON", "schema": {"type": "object"}, "max_cost_usd": 0.10}
     if first_spend == 0.10:
         with pytest.raises(NodeFailed, match="cost-limited agent") as failure:
             await stack.result("@0", "agent", request)
         assert failure.value.kind == "schema"
+        assert failure.value.receipt.result is None
+        message = str(failure.value)
+        assert "Partial text (not a final answer):\nwrong\nMINDROOM_AGENT_CLI_TOKEN=***redacted***" in message
+        assert "example-secret" not in message
         assert len(model.requests) == 1
     else:
         assert await stack.result("@0", "agent", request) == {"ok": True}
