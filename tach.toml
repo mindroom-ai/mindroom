@@ -21579,7 +21579,6 @@ depends_on = [
     "mindroom.workflow_runs.start",
     "mindroom.workflow_runs.store",
     "mindroom.tool_jobs.results",
-    "mindroom.logging_config",
     "mindroom.tool_jobs.execution_authority",
     "mindroom.tool_system.tool_function",
     "mindroom.tool_system.tool_hooks",

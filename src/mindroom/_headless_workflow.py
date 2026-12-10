@@ -34,7 +34,6 @@ from mindroom.delegation.lifecycle import bind_child_run, budget_for_child_admis
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.failure_text import failure_text
 from mindroom.file_locks import wait_for_exclusive_lock
-from mindroom.logging_config import get_logger
 from mindroom.mcp.toolkit import mcp_server_manager_scope
 from mindroom.path_confinement import (
     open_directory_within_root,
@@ -111,9 +110,6 @@ __all__ = [
     "recover_tool_workflows",
     "workflow_problems",
 ]
-
-
-logger = get_logger(__name__)
 
 
 type _NodeScope = Callable[[WorkflowRun | None, WorkflowNode | None], AbstractContextManager[None]]
@@ -400,7 +396,7 @@ class _JobReporting:
 
 
 @asynccontextmanager
-async def execute_workflow(  # noqa: PLR0915 - Own the listener, reservation, and reverse-order teardown together.
+async def execute_workflow(
     context: DetachedToolRuntime,
     arguments: Mapping[str, Any],
     *,
@@ -474,13 +470,7 @@ async def execute_workflow(  # noqa: PLR0915 - Own the listener, reservation, an
         yield run, store
     finally:
         # Pass admission/execution failures to the owner lock, not errors from the caller consuming a settled run.
-        exc = sys.exc_info()
-        try:
-            await run_coroutine_until_complete(stack.aclose() if settled else stack.__aexit__(*exc))
-        except Exception:
-            if not isinstance(exc[1], asyncio.CancelledError):
-                raise
-            logger.exception("Headless workflow teardown failed during cancellation", run_id=owner.run_id)
+        await run_coroutine_until_complete(stack.aclose() if settled else stack.__aexit__(*sys.exc_info()))
 
 
 async def _open_gateway(
@@ -573,6 +563,8 @@ class _DetachedWorkflowDelivery:
     context: DetachedToolRuntime
     arguments: Mapping[str, Any]
     terminal: tuple[WorkflowRun, str, BudgetStatus | None] | None = None
+    outcome: BackgroundOutcome | None = None
+    check_started: bool = False
 
     async def record(self, store: WorkflowRunStore, run: WorkflowRun) -> tuple[str, BudgetStatus | None]:
         await receive_workflow_attempt_cost(store, run, nested=False)
@@ -583,6 +575,9 @@ class _DetachedWorkflowDelivery:
         return text, raw_stop
 
     async def checked(self, run: WorkflowRun, text: str, raw_stop: BudgetStatus | None) -> BackgroundOutcome:
+        if self.outcome is not None:
+            return self.outcome
+        self.check_started = True
         context = self.context
         # An external interrupt can start the drain outside the originating send's hook context.
         with tool_execution_scope(context):
@@ -601,9 +596,14 @@ class _DetachedWorkflowDelivery:
             status = "failed"
         project_workflow_budget_stop = raw_stop is not None and not hooks_ran and isinstance(checked, str)
         payload = ToolResultPayload(value=text, project_workflow_budget_stop=project_workflow_budget_stop)
-        return BackgroundOutcome(status, text, encode_result_payload(payload))
+        self.outcome = BackgroundOutcome(status, text, encode_result_payload(payload))
+        return self.outcome
 
     async def cancelled(self, job: BackgroundJob) -> BackgroundOutcome | None:
+        if self.outcome is not None:
+            return self.outcome
+        if self.check_started:
+            return None  # A cancelled check cannot authorize a retry on the raw report.
         if self.terminal is None or job.adapter.get("workflow") != self.terminal[0].run_id:
             return None
         try:
@@ -697,7 +697,7 @@ def prepare_workflow_job(
     )
 
 
-async def _run_root(
+async def _run_root(  # noqa: PLR0915 - Keep root launch and owner-bound teardown together.
     stack: AsyncExitStack,
     owner: _Owner,
     engine: WorkflowEngine,
@@ -711,8 +711,19 @@ async def _run_root(
     async def stop() -> None:
         with bind(None, None):
             engine.broker.close_call_admission()
+            reason = "Headless workflow caller stopped."
             try:
-                ended = await engine.cancel(run.run_id, owner=run.owner, reason="Headless workflow caller stopped.")
+                ended = await engine.cancel(run.run_id, owner=run.owner, reason=reason)
+            except Exception:
+                # The workflow store may be down, but this engine still knows its local attempts.
+                with suppress(Exception):
+                    await engine.scripts.begin_shutdown()
+                for script_run_id in tuple(engine.launched):
+                    with suppress(Exception):
+                        await engine.scripts.revoke(script_run_id, reason=reason)
+                        await engine.scripts.reconcile_durable(run_id=script_run_id)
+                raise
+            else:
                 if not ran and job_reporting is not None and ended.owner == run.owner:
                     if ended.state in TERMINAL_RUN_STATES:
                         await job_reporting.on_cancelled(engine.store, ended)

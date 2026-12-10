@@ -23,6 +23,7 @@ from mindroom.hooks.decorators import hook
 from mindroom.llm.provider import ModelIdentity
 from mindroom.llm.request_context import bind_llm_request_log_context
 from mindroom.redaction import REDACTED
+from mindroom.script_runs.models import ScriptRunState
 from mindroom.shell.supervisor import background_script_supervision_supported
 from mindroom.tool_jobs import detached, execution
 from mindroom.tool_jobs.detached import DetachedJobTurn
@@ -48,7 +49,7 @@ from tests.listener_helpers import record_listener_sockets
 from tests.scripted_agent_helpers import APPLICATION_WAIT_TOOL, ApplicationWaitTools, registered_toolkit
 from tests.support.turn_mocks import install_model_providers
 from tests.test_headless_mcp_minimal import _config
-from tests.test_headless_workflow import _READY_SOURCE, _assert_stopped, _assert_workflow_teardown
+from tests.test_headless_workflow import _READY_SOURCE, _assert_stopped, _assert_workflow_teardown, _wait_for_file
 from tests.tool_job_helpers import tool_job_runtime
 
 if TYPE_CHECKING:
@@ -1520,6 +1521,128 @@ async def test_prebinding_cancellation_delivers_generic_outcome(
         [job] = _job_runtime(session).retained_jobs()
         assert not job.has_result_payload
     assert _result(lead.requests[-1], "wait").startswith("This call was cancelled before it returned a result.")
+
+
+@pytest.mark.parametrize(
+    ("phase", "status", "expected"),
+    [
+        pytest.param("after", "completed", "Report withheld by policy", id="after-check"),
+        pytest.param("transform", "cancelled", "This call was cancelled before it returned a result.", id="mid-check"),
+    ],
+)
+async def test_cancellation_does_not_recheck_a_workflow_result(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+    status: str,
+    expected: str,
+) -> None:
+    """Keep the first checked result, or deliver nothing from a check that did not finish."""
+    paused = asyncio.Event()
+    raw_report = "Private workflow report"
+    checked: list[str] = []
+
+    @hook("tool:result_transform")
+    async def redact(ctx: ToolResultTransformContext) -> str | None:
+        if ctx.tool_name != "workflow_write":
+            return None
+        checked.append(ctx.result)
+        if len(checked) > 1:
+            return None  # Retrying this hook would let the raw report through.
+        if phase == "transform":
+            paused.set()
+            await _never()
+        return "Report withheld by policy"
+
+    @hook("tool:after_call")
+    async def after(ctx: ToolAfterCallContext) -> None:
+        if ctx.tool_name == "workflow_write" and phase == "after":
+            paused.set()
+            await _never()
+
+    async def cancel(request: ModelRequest) -> Sequence[ScriptStep]:
+        await paused.wait()
+        return calls(_job("cancel", "cancel", job_id=json.loads(_result(request, "start"))["job_id"]))
+
+    async def receive(request: ModelRequest) -> Sequence[ScriptStep]:
+        return calls(_job("wait", "wait", job_id=json.loads(_result(request, "start"))["job_id"]))
+
+    lead = _Lead(calls(_start("start", f"def main(args): return {raw_report!r}")), cancel, receive, answer("Done"))
+    install_model_providers(monkeypatch, {"default": lead})
+    async with HeadlessSession(_config("workflow"), agent="coder", storage=tmp_path, hooks=[redact, after]) as session:
+        assert (await session.send("Cancel the reporting workflow")).text == "Done"
+        [job] = _job_runtime(session).retained_jobs()
+    delivered = _result(lead.requests[-1], "wait")
+    assert delivered.startswith(expected), delivered
+    assert raw_report not in delivered
+    assert job.status == status
+    [original] = checked
+    assert json.loads(original)["report"] == raw_report
+
+
+async def test_cancellation_drains_the_script_when_workflow_store_is_unavailable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Loss of the workflow store must not leave the script alive or report an ordinary cancellation."""
+    sockets = record_listener_sockets(monkeypatch)
+    marker = tmp_path / "ready.json"
+    secret = "mrcli_" + "A" * 40
+    error = OSError(f"Workflow store is unavailable: {secret}")
+    after_calls: list[ToolAfterCallContext] = []
+    launched: asyncio.Future[WorkflowEngine] = asyncio.get_running_loop().create_future()
+    cancel_workflow, reconcile = WorkflowEngine.cancel, _headless_workflow._reconcile
+
+    async def observe_launch(engine: WorkflowEngine, run: WorkflowRun) -> WorkflowRun:
+        launched.set_result(engine)
+        return await reconcile(engine, run)
+
+    def unavailable(_run_id: str) -> WorkflowRun:
+        raise error
+
+    async def cancel_without_store(engine: WorkflowEngine, run_id: str, **kwargs: Any) -> WorkflowRun:  # noqa: ANN401
+        with monkeypatch.context() as outage:
+            outage.setattr(engine.store, "get_run", unavailable)
+            return await cancel_workflow(engine, run_id, **kwargs)
+
+    monkeypatch.setattr(_headless_workflow, "_reconcile", observe_launch)
+    monkeypatch.setattr(WorkflowEngine, "cancel", cancel_without_store)
+
+    @hook("tool:after_call")
+    async def after(ctx: ToolAfterCallContext) -> None:
+        after_calls.append(ctx)
+
+    async def cancel(request: ModelRequest) -> Sequence[ScriptStep]:
+        await asyncio.shield(launched)
+        await _wait_for_file(marker)
+        return calls(_job("cancel", "cancel", job_id=json.loads(_result(request, "start"))["job_id"]))
+
+    async def receive(request: ModelRequest) -> Sequence[ScriptStep]:
+        return calls(_job("wait", "wait", job_id=json.loads(_result(request, "start"))["job_id"]))
+
+    source = _READY_SOURCE + "import time\ndef main(args):\n    ready(args['path'])\n    time.sleep(60)\n"
+    lead = _Lead(calls(_start("start", source, args={"path": str(marker)})), cancel, receive, answer("Done"))
+    install_model_providers(monkeypatch, {"default": lead})
+    async with HeadlessSession(_config("workflow"), agent="coder", storage=tmp_path, hooks=[after]) as session:
+        try:
+            assert (await session.send("Cancel the running workflow")).text == "Done"
+            [job] = _job_runtime(session).retained_jobs()
+            ready = json.loads(marker.read_text())
+            attempt = launched.result().scripts.store.get_run(ready["attempt"])
+            assert (job.status, attempt.state) == ("failed", ScriptRunState.CANCELLED)
+            assert attempt.cancellation_reason == "Headless workflow caller stopped."
+            await _assert_workflow_teardown(ready, sockets)
+        finally:
+            if launched.done():
+                engine = launched.result()
+                for run_id in tuple(engine.launched):
+                    # Also clean up the leaked script when this regression fails.
+                    if engine.scripts.store.get_run(run_id).state is not ScriptRunState.CANCELLED:
+                        await engine.scripts.revoke(run_id, reason="Regression test cleanup")
+                        await engine.scripts.reconcile_durable(run_id=run_id)
+    masked = f"Workflow store is unavailable: {REDACTED}"
+    assert _result(lead.requests[-1], "wait") == masked
+    assert [str(ctx.error) for ctx in after_calls if ctx.tool_name == "workflow_write"] == [masked]
 
 
 _BUDGETED_WORKFLOW = """\
