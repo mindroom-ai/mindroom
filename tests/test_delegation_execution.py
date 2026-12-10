@@ -675,7 +675,7 @@ async def test_a_child_resumed_after_its_approval_hands_its_parent_only_its_term
     resumed = _parent_record(config, paths, identity, "parent-run")
     result_message = next(message.content for message in resumed.messages if message.tool_call_id == "delegate-0")
     assert isinstance(result_message, str)
-    projected = result_message.partition("\n\nRuntime: ")[0]
+    projected = json.loads(result_message)["result"]
     if not after_the_call:
         projected = projected.removeprefix("Delegation to 'code' failed: ")
     assert projected == handed_over
@@ -1159,7 +1159,7 @@ async def test_a_fresh_child_hands_its_parent_the_record_its_run_ended_with_not_
     assert _child_record(child, config, paths).content == "Planted answer"
     result = next(message.content for message in parent.messages if message.tool_call_id == "delegate-0")
     assert isinstance(result, str)
-    assert result.startswith("Report written")
+    assert json.loads(result)["result"] == "Report written"
     [record] = _record_files(tmp_path)
     assert record["output"] == "Report written"
 
@@ -1194,9 +1194,11 @@ async def test_a_fresh_child_s_provider_failure_reaches_its_parent_as_the_redact
     parent = _parent_record(config, paths, identity, "parent-run")
     result = next(message.content for message in parent.messages if message.tool_call_id == "delegate-0")
     assert isinstance(result, str)
-    assert result.startswith("Delegation to 'code' failed: provider connection lost: api_key=")
+    assert json.loads(result)["result"].startswith("Delegation to 'code' failed: provider connection lost: api_key=")
     assert "example-secret" not in result
-    assert ("Partial text (not a final answer):\nI will look into it." in result) is child_wrote_text
+    assert (
+        "Partial text (not a final answer):\nI will look into it." in json.loads(result)["result"]
+    ) is child_wrote_text
     [record] = _record_files(tmp_path)
     assert record["status"] == "failed"
     assert str(record["error"]).startswith("provider connection lost: api_key=")
@@ -1238,7 +1240,7 @@ async def test_a_child_that_fails_continuing_after_its_own_child_hands_its_paren
     parent = _parent_record(config, paths, identity, "parent-run")
     result = next(message.content for message in parent.messages if message.tool_call_id == "delegate-0")
     assert isinstance(result, str)
-    assert result.startswith("Delegation to 'code' failed: provider connection lost: api_key=")
+    assert json.loads(result)["result"].startswith("Delegation to 'code' failed: provider connection lost: api_key=")
     assert "example-secret" not in result
     [child] = DelegationState.from_metadata(parent.metadata).children
     stored = _child_record(child, config, paths)

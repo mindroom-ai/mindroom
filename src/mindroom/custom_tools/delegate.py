@@ -147,12 +147,13 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         }
         description = self._build_run_subagent_description()
         properties = {name: value for name, value in function.parameters["properties"].items() if name not in hidden}
-        caller = self._config.get_agent(self._agent_name)
-        default = caller.default_subagent_model
+        default = self._config.get_agent(self._agent_name).default_subagent_model
         catalog = format_model_catalog(
-            self._config.models,
-            allowed=caller.allowed_subagent_models,
-            default_model=default or caller.model,
+            self._config,
+            self._agent_name,
+            self._runtime_paths,
+            execution_identity=self._execution_identity or current_execution_identity(),
+            self_copy=self._authoring,
         )
         note = (
             f"Omit model on self-copies to use {default} unless the profile sets it."
@@ -593,6 +594,10 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         value = (
             formatted
             if result.completed
-            else ToolOutcome(content=str(formatted), is_error=True, saved_output=saved_output_envelope(formatted))
+            else ToolOutcome(
+                content=formatted if isinstance(formatted, str) else json.dumps(formatted),
+                is_error=True,
+                saved_output=saved_output_envelope(formatted),
+            )
         )
         return ToolOutputFileHandled(value) if request is not None or isinstance(value, dict) else value

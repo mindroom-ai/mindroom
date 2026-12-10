@@ -215,7 +215,7 @@ async def test_run_turn_delegates_to_itself(tmp_path: Path, workdir: Path, monke
     assert (result.stop_reason, result.model_calls) == ("completed", 2)
     assert len(provider.requests) == 4
     assert _last_tool_result(provider.requests[2]).splitlines()[-1] == str(workdir)
-    assert _last_tool_result(provider.requests[3]).startswith("the child's answer")
+    assert json.loads(_last_tool_result(provider.requests[3]))["result"] == "the child's answer"
     assert _files(workdir) == []
     assert any(name.endswith("/run.json") for name in _files(storage))
 
@@ -850,7 +850,7 @@ class _FollowsTheWorkspacePath(ScriptedProvider):
             path = f"{self.root}subagents/helper.md"
             self.steps = [[("write_file", {"path": path, "content": _PROFILE})], *self.steps]
         if len(self.requests) == 3:
-            record = re.search(r"record: (?:\w+:)?(\S+)", _last_tool_result(request))
+            record = re.search(r"record: (?:\w+:)?(\S+)", json.loads(_last_tool_result(request))["receipt"])
             self.steps.insert(0, [("read_file", {"path": f"{record.group(1) if record else ''}/run.json"})])
         async for event in super().stream(request):
             yield event
@@ -871,7 +871,7 @@ async def test_a_profile_and_a_record_are_found_where_the_prompt_says(
 
     assert provider.root == f"{storage.resolve() / 'agents' / 'coder' / 'workspace'}/"
     assert "You are HELPER-PROFILE." in _sent(provider.requests[2], "system")
-    assert _last_tool_result(provider.requests[3]).startswith("ran")
+    assert json.loads(_last_tool_result(provider.requests[3]))["result"] == "ran"
     assert json.loads(_unnumbered(_last_tool_result(provider.requests[4])))["status"] == "completed"
     assert _files(workdir) == []
 
@@ -903,7 +903,7 @@ async def test_a_profile_the_shell_writes_to_its_workspace_variable_runs_beside_
     workspace = storage.resolve() / "agents" / "coder" / "workspace"
     assert _last_tool_result(provider.requests[1]).splitlines()[-2:] == [str(workdir.resolve()), str(workspace)]
     assert "You are HELPER-PROFILE." in _sent(provider.requests[2], "system")
-    assert _last_tool_result(provider.requests[3]).startswith("ran")
+    assert json.loads(_last_tool_result(provider.requests[3]))["result"] == "ran"
     assert _files(workdir) == []
 
 
@@ -913,7 +913,7 @@ class _ReadsTheReceiptRecord(ScriptedProvider):
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         if len(self.requests) == 2:
-            record = re.search(r"record: (?:\w+:)?(\S+)", _last_tool_result(request))
+            record = re.search(r"record: (?:\w+:)?(\S+)", json.loads(_last_tool_result(request))["receipt"])
             self.steps.insert(0, [("read_file", {"path": f"{record.group(1) if record else ''}/run.json"})])
         async for event in super().stream(request):
             yield event
@@ -1572,16 +1572,19 @@ async def test_child_request_is_charged_before_grandchild_admission(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("tokens", "wraps"), [(95_000, True), (100_000, False)])
+@pytest.mark.parametrize("lead_limit", [None, 1.0], ids=["standalone", "shared"])
 async def test_standalone_child_wraps_only_below_its_hard_cap(
     monkeypatch: pytest.MonkeyPatch,
     tokens: int,
     wraps: bool,
+    lead_limit: float | None,
 ) -> None:
     """An uncapped lead's $0.10 child can synthesize tool-free at $0.095 but cannot request again at $0.10."""
     config = _config(delegate_to=["coder"])
     config["models"]["worker"] = priced_model("worker")
     lead = ScriptedModel(
         [calls(tool_call("run_subagent", "child", task="Look", model="worker", max_cost_usd=0.10)), answer("Done")],
+        identity=ModelIdentity(id="default", provider="OpenAI"),
     )
     worker = ScriptedModel(
         [
@@ -1592,11 +1595,20 @@ async def test_standalone_child_wraps_only_below_its_hard_cap(
     )
     install_model_providers(monkeypatch, {"default": lead, "worker": worker})
 
-    assert (await run_turn(config, agent="coder", prompt="Look")).text == "Done"
+    assert (await run_turn(config, agent="coder", prompt="Look", max_cost_usd=lead_limit)).text == "Done"
 
     assert [bool(request.tools) for request in worker.requests] == ([True, False] if wraps else [True])
     report = json.loads(_last_tool_result(lead.requests[-1]))
-    assert report["budget_stopped"]["child_spend_usd"] == pytest.approx(tokens / 1_000_000)
+    stop = report["budget_stopped"]
+    assert stop["limiting_scope"] == "explicit_cap"
+    assert stop["explicit_cap_usd"] == 0.10
+    assert stop["explicit_spend_usd"] == pytest.approx(tokens / 1_000_000)
+    assert stop["explicit_remaining_usd"] == pytest.approx(max(0, 0.10 - tokens / 1_000_000))
+    assert stop["can_admit_children"] is True
+    if lead_limit is None:
+        assert stop["child_remaining_usd"] is None
+    else:
+        assert stop["child_remaining_usd"] == pytest.approx(0.75 * lead_limit - tokens / 1_000_000)
     assert ("Partial" in report["result"]) is wraps
 
 

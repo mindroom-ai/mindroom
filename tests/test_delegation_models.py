@@ -96,6 +96,46 @@ async def test_allowed_model_catalogs(tmp_path: Path, restricted_config: Config)
 
 
 @pytest.mark.asyncio
+async def test_self_copy_catalogs_mark_the_scoped_default(tmp_path: Path, restricted_config: Config) -> None:
+    """The room and resolved thread choose the default unless a self-copy default is configured."""
+    config, paths, identity = restricted_config, _runtime_paths(tmp_path), replace(_identity(), thread_id=None)
+    caller = config.agents["leader"]
+    caller.default_subagent_model = None
+    caller.allowed_subagent_models = ["default", "fast", "plain"]
+    delegate = DelegateTools("leader", paths, config, tmp_path, execution_identity=identity)
+    workflow = WorkflowTools(config, "leader", identity.room_id, paths)
+
+    async def assert_default(choice: str | None) -> None:
+        run = toolkit_offers(delegate, "run_subagent").parameters["properties"]["model"]["description"]
+        write = toolkit_offers(workflow, "workflow_write").parameters["properties"]["source"]["description"]
+        help_text = await workflow.workflow_read(action="help")
+        marker = " [self-copy default]"
+        for text in (run, write, help_text):
+            if choice is None:
+                assert marker not in text
+                assert "fast[" not in text
+            else:
+                assert text.count(marker) == 1
+                assert f"{choice}{marker}" in text
+
+    set_room_model_override(paths, room_id="!room:example.org", model_name="plain")
+    await assert_default("plain")
+    set_thread_model_override(
+        paths,
+        thread_id="$thread",
+        model_name="fast@high",
+        entity_names=("leader",),
+        config=config,
+    )
+    with tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=identity)):
+        await assert_default("fast[*high]")
+        caller.allowed_subagent_models = ["default", "plain"]
+        await assert_default(None)
+        caller.default_subagent_model = "default"
+        await assert_default("default[*high] (lead)")
+
+
+@pytest.mark.asyncio
 async def test_delegate_checks_explicit_profile_and_inherited_models(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -320,7 +360,7 @@ async def test_follow_up_reauthorizes_the_saved_model(
 
     with tool_runtime_context(context):
         first = await tools.run_subagent("Report", agent_name="worker", model="fast@high")
-        subagent_id = str(first).split("Subagent ID: ")[1].splitlines()[0]
+        subagent_id = json.loads(str(first))["receipt"].split("Subagent ID: ")[1]
         assert "Follow-up" in await follow(subagent_id, "allowed")
         live = config.model_copy(deep=True)
         live.agents["leader"].default_subagent_model, live.agents["leader"].allowed_subagent_models = "plain", ["plain"]
@@ -372,7 +412,7 @@ async def test_follow_up_does_not_disclose_a_removed_reasoning_level(
     with tool_runtime_context(context):
         result = await tools.run_subagent("Report", agent_name="worker", model="fast@high")
         assert "First" in str(result)
-        subagent_id = str(result).split("Subagent ID: ")[1].splitlines()[0]
+        subagent_id = json.loads(str(result))["receipt"].split("Subagent ID: ")[1]
         live = config.model_copy(deep=True)
         live.models["fast"].reasoning = ReasoningConfig(levels=["low"], default="low")
         assert direct_failure_text(await tools.continue_subagent(subagent_id, "Next")) == (
@@ -409,7 +449,7 @@ def test_tool_schemas_only_add_the_self_copy_note_when_configured(tmp_path: Path
     note = "Omit model on self-copies to use default unless the profile sets it."
     assert descriptions() == (f"{delegate} {note}", f"{workflow}\n{note}")
     config.agents["leader"].delegate_to = ["worker"]
-    assert descriptions() == (delegate, f"{workflow}\n{note}")
+    assert descriptions() == (delegate.replace(" [self-copy default]", ""), f"{workflow}\n{note}")
 
 
 @pytest.mark.asyncio

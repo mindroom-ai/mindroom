@@ -2834,7 +2834,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.custom_tools._model_catalog"
-depends_on = []
+depends_on = ["mindroom.turn_model"]
 visibility = ["mindroom.custom_tools.delegate", "mindroom.custom_tools.workflow"]
 
 [[modules]]
@@ -4250,6 +4250,7 @@ depends_on = [
     "mindroom.delegation.workers",
     "mindroom.llm",
     "mindroom.runtime_resolution",
+    "mindroom.tool_jobs.results",
     "mindroom.tool_jobs.runtime",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.worker_routing",
@@ -10452,6 +10453,7 @@ depends_on = [
     "mindroom.agent_loop",
     "mindroom.constants",
     "mindroom.goal_mode",
+    "mindroom.budgets.pricing",
     "mindroom.budgets.run_budget",
     "mindroom.tool_jobs.conversation",
     "mindroom.tool_system.context_scope",
@@ -15248,6 +15250,7 @@ expose = ["ReplicateTools"]
 path = "mindroom.delegation.background"
 depends_on = [
     "mindroom.constants",
+    "mindroom.delegation.audit",
     "mindroom.delegation.cost",
     "mindroom.delegation.lifecycle",
     "mindroom.delegation.sessions",
@@ -15656,6 +15659,7 @@ visibility = [
     "mindroom.delegation.background",
     "mindroom.tool_jobs.execution",
     "mindroom.tool_jobs.consumption",
+    "mindroom.workflow_runs.agent_nodes",
 ]
 
 [[modules]]

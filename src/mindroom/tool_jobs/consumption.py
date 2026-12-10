@@ -93,8 +93,14 @@ def _with_parent_handoff(job: BackgroundJob, payload: ToolResultPayload) -> Tool
         grant_parent_attachments(state.attachment_ids)
         return payload
     if job.status == "completed":
-        return replace(payload, value=parent_channel_result(state, str(payload.value or "")))
-    return replace(payload, error=parent_channel_result(state, job_failure_text(payload.value, payload)))
+        text = parent_channel_result(state, str(payload.value or ""), delegation_envelope=job.kind == "delegation")
+        return replace(payload, value=text)
+    text = parent_channel_result(
+        state,
+        job_failure_text(payload.value, payload),
+        delegation_envelope=job.kind == "delegation",
+    )
+    return replace(payload, error=text)
 
 
 def job_outcome(job: BackgroundJob, value: Any, payload: ToolResultPayload) -> Any:  # noqa: ANN401 - A consumed job's value.

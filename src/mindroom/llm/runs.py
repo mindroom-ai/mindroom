@@ -12,7 +12,7 @@ import json
 from dataclasses import asdict, dataclass, field, fields
 from enum import StrEnum
 from time import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import NAMESPACE_URL, uuid5
 
 from mindroom.llm.events import ReportedCall
@@ -24,7 +24,10 @@ from mindroom.redaction import redact_sensitive_text
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+CHILD_BUDGET_STOP = "mindroom_child_budget_stop"
+CHILD_CONTEXT_PEAK = "mindroom_child_context_peak"
 RUN_LOOP_STOP_REASON = "mindroom_loop_stop_reason"
+PARTIAL_HANDOFF_SEPARATOR = "\n\nPartial text (not a final answer):\n"
 
 
 def _stored_call_id(stored: Mapping[str, Any]) -> str:
@@ -475,6 +478,15 @@ class RunRecord(_RunRecordCommon):
     agent_display_name: str | None = None
 
     @property
+    def child_budget_stop(self) -> Literal["wrap_up", "stop"] | None:
+        """Read the decision saved before a delegated request was restricted or withheld."""
+        stop = (self.metadata or {}).get(CHILD_BUDGET_STOP)
+        decision = stop.get("decision") if isinstance(stop, dict) else None
+        if decision == "wrap_up":
+            return "wrap_up"
+        return "stop" if decision == "stop" else None
+
+    @property
     def loop_stop_reason(self) -> str | None:
         """Return the runtime stop that prevented a normal model completion, if recorded."""
         reason = (self.metadata or {}).get(RUN_LOOP_STOP_REASON)
@@ -517,7 +529,7 @@ class RunRecord(_RunRecordCommon):
         partial = joined_texts([self.content or "", cut_off or ""])
         if not partial.strip():
             return cause
-        return f"{cause}\n\nPartial text (not a final answer):\n{redact_sensitive_text(partial)}"
+        return f"{cause}{PARTIAL_HANDOFF_SEPARATOR}{redact_sensitive_text(partial)}"
 
     def to_dict(self) -> dict[str, Any]:
         """Return the stored dict, keys in stored order, which the store splits across its run, message, and tool rows."""
@@ -612,6 +624,9 @@ def run_tool_executions(record: AnyRunRecord) -> list[ToolExecution]:
 
 
 __all__ = [
+    "CHILD_BUDGET_STOP",
+    "CHILD_CONTEXT_PEAK",
+    "PARTIAL_HANDOFF_SEPARATOR",
     "RUN_LOOP_STOP_REASON",
     "AnyRunRecord",
     "FailingTool",

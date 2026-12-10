@@ -363,7 +363,7 @@ async def drive_run[R: AnyRunRecord](
     run_closes.push_async_callback(close_toolkits, closes)  # Toolkit connections close last.
     hooks = _with_model_call_budget(spec, record, hooks)
     try:
-        tools, nested_host = await _prepare_run_tools(spec, ctx, record, hooks, closes, run_closes)
+        tools, nested_host = await _prepare_run_tools(spec, ctx, record, hooks, closes, run_closes, started=started)
         if entry is not None:
             await entry()
         loop = run_model_loop(
@@ -421,6 +421,8 @@ async def _prepare_run_tools(
     hooks: LoopHooks,
     closes: list[ToolkitClose],
     run_closes: AsyncExitStack,
+    *,
+    started: float,
 ) -> tuple[PreparedTools, NestedToolHost | None]:
     if turn_disallows_tools():
         return PreparedTools(functions={}), None
@@ -428,7 +430,7 @@ async def _prepare_run_tools(
     functions = spec.model_functions
     if not (binders := {name: fn.bind_run for name, fn in functions.items() if fn.bind_run is not None}):
         return PreparedTools(functions=functions), None
-    host = NestedToolHost(ctx, spec.toolkits, hooks.tool_middleware, record, spec.max_tool_calls_per_turn)
+    host = NestedToolHost(ctx, spec.toolkits, hooks.tool_middleware, record, spec.max_tool_calls_per_turn, started)
     run_closes.callback(host.clear)
     return PreparedTools(functions=_bind_run_tools(functions, binders, host, run_closes)), host
 

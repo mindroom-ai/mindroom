@@ -1017,6 +1017,7 @@ def delegation_call_job(  # noqa: C901 - Native workflow file receipts and ordin
                 error=error,
             )
             raise
+        summary = text
         if child.workflow_run_id is None:
             # A saved receipt carries every handed-off note. Inline collection still renders only unread notes.
             def saved_handoff() -> str:
@@ -1033,6 +1034,8 @@ def delegation_call_job(  # noqa: C901 - Native workflow file receipts and ordin
                 saved_handoff=saved_handoff,
             )
             result = formatted if isinstance(formatted, str) else json.dumps(formatted)
+            if isinstance(formatted, dict):
+                summary = result  # Do not expose redirected file bytes through the job summary.
         elif (
             status == "completed"
             and output_request is not None
@@ -1046,15 +1049,18 @@ def delegation_call_job(  # noqa: C901 - Native workflow file receipts and ordin
                 result = str(file_receipt.get("error") or json.dumps(formatted))
             else:
                 result = formatted if isinstance(formatted, str) else json.dumps(formatted)
+            summary = result
         else:
             result = text
         await after_delegation(hook_state, config=config, runtime_paths=runtime_paths, result=result)
-        return delegation_outcome(status, result)
+        return delegation_outcome(status, summary, delivery=result)
 
     job = delegation_job(
         child,
         operation,
         cleanup=partial(interrupt_stopped_child, config=config, runtime_paths=runtime_paths),
+        config=config,
+        runtime_paths=runtime_paths,
     )
     if (output_path := arguments.get(OUTPUT_PATH_ARGUMENT)) is not None:
         # Saved with the job, so a continuation after a restart writes the child's answer where the call asked.

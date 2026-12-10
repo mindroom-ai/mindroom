@@ -309,7 +309,7 @@
           ]
         },
         {
-          "content": "ok\n\nRuntime: {\"status\": \"completed\", \"elapsed_seconds\": 0.003, \"steps\": 1}\n\nDelegation <ID-1> record: researcher:.mindroom/delegations/<DATE>/<ID-1>\nSubagent ID: <ID-1>",
+          "content": "{\"result\": \"ok\", \"runtime\": {\"status\": \"completed\", \"elapsed_seconds\": 0.0, \"steps\": 1}, \"receipt\": \"Delegation <ID-1> record: researcher:.mindroom/delegations/<DATE>/<ID-1>\\nSubagent ID: <ID-1>\"}",
           "role": "tool",
           "tool_args": {
             "agent_name": "researcher",
@@ -534,7 +534,7 @@
           ]
         },
         {
-          "content": "ok\n\nRuntime: {\"status\": \"completed\", \"elapsed_seconds\": 0.003, \"steps\": 1}\n\nDelegation <ID-1> record: researcher:.mindroom/delegations/<DATE>/<ID-1>\nSubagent ID: <ID-1>",
+          "content": "{\"result\": \"ok\", \"runtime\": {\"status\": \"completed\", \"elapsed_seconds\": 0.0, \"steps\": 1}, \"receipt\": \"Delegation <ID-1> record: researcher:.mindroom/delegations/<DATE>/<ID-1>\\nSubagent ID: <ID-1>\"}",
           "role": "tool",
           "tool_args": {
             "agent_name": "researcher",
@@ -564,7 +564,7 @@
           ]
         },
         {
-          "content": "ok\n\nRuntime: {\"status\": \"completed\", \"elapsed_seconds\": 0.002, \"steps\": 1}\n\nDelegation <ID-2> record: assistant:.mindroom/delegations/<DATE>/<ID-2>\nSubagent ID: <ID-2>",
+          "content": "{\"result\": \"ok\", \"runtime\": {\"status\": \"completed\", \"elapsed_seconds\": 0.0, \"steps\": 1}, \"receipt\": \"Delegation <ID-2> record: assistant:.mindroom/delegations/<DATE>/<ID-2>\\nSubagent ID: <ID-2>\"}",
           "role": "tool",
           "tool_args": {
             "profile": "critic",

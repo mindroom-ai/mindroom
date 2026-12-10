@@ -228,6 +228,53 @@ async def test_native_delegation_obeys_output_file_policy(  # noqa: C901, PLR091
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("managed", [False, True], ids=["native-inline", "managed"])
+async def test_delegation_delivers_raw_json_beside_runtime(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    managed: bool,
+) -> None:
+    """Native and managed results use the same envelope without decorating the authored JSON."""
+    paths, identity = _runtime_paths(tmp_path), _identity()
+    config = delegating_config(jobs=managed)
+    raw = '{"ok": true}'
+    agents = ScriptedAgents({"code": ScriptedModel([answer(raw)])})
+    agents.install(monkeypatch)
+    leader = DelegatingLeader(config, paths, identity, agents)
+    runtime = await tool_job_runtime(tmp_path)
+    instance = pin_background_tool_jobs(config, paths)
+    register_background_runtime(paths, runtime)
+    try:
+        with tool_runtime_context(turn_tool_context(config, paths, identity)):
+            call = tool_call("run_subagent", "json", agent_name="code", task="Return JSON")
+            result = await leader.reply(calls(call), answer("Parent done"))
+        delivery = json.loads(str(answer_of(result, "json").content))
+        assert delivery["result"] == raw
+        assert isinstance(delivery["runtime"]["elapsed_seconds"], (float, int))
+        assert delivery["runtime"]["status"] == "completed"
+        assert "Subagent ID: " in delivery["receipt"]
+    finally:
+        await runtime.shutdown()
+        release_background_tool_jobs(paths, instance)
+
+
+def _assert_failure_result(model_result: str, workspace: Path, message: str, *, oversized: bool) -> None:
+    delivery = json.loads(model_result)
+    if not oversized:
+        assert message in delivery["result"]
+        assert "Subagent ID: " in delivery["receipt"]
+        return
+    receipt = delivery["mindroom_tool_output"]
+    assert (receipt["status"], receipt["auto_saved"]) == ("saved_to_file", True)
+    assert receipt["path"].startswith("mindroom_tool_outputs/")
+    assert message in receipt["preview"]
+    assert "Subagent ID: " in receipt["subagent_receipt"]
+    raw = (workspace / receipt["path"]).read_text()
+    assert message in raw
+    assert "Subagent ID: " not in raw
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("execution", ["inline", "foreground", "detached"])
 @pytest.mark.parametrize(("oversized", "initial_report"), [(False, None), (False, "original"), (True, "original")])
 async def test_failed_subagent_skips_explicit_output_path(
@@ -288,14 +335,7 @@ async def test_failed_subagent_skips_explicit_output_path(
         assert delegation.is_error is True
         model_result = str(answer_of(result, "report").content)
         assert model_result == after.await_args.kwargs["result"]
-        if oversized:
-            receipt = json.loads(model_result)["mindroom_tool_output"]
-            assert (receipt["status"], receipt["auto_saved"]) == ("saved_to_file", True)
-            assert receipt["path"].startswith("mindroom_tool_outputs/")
-            assert message in receipt["preview"]
-            model_result = (report.parent / receipt["path"]).read_text()
-        assert message in model_result
-        assert "Subagent ID: " in model_result
+        _assert_failure_result(model_result, report.parent, message, oversized=oversized)
         assert (report.read_text() if report.exists() else None) == initial_report
     finally:
         await runtime.shutdown()

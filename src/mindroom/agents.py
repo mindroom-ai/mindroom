@@ -1841,7 +1841,10 @@ def _subagent_context(
             else ' Use `workflow_peers.send_peer_message(to="script", ...)` to message the script.'
         )
     if "shell" in toolkit_names and (scratch := current_shell_scratch()) is not None:
-        guidance += f"\nUnsandboxed shell uses private scratch `TMPDIR` `{scratch}` across continuations."
+        retention = (
+            "pruned with the workflow run" if obs and obs.child.workflow_run_id else "retained with the child session"
+        )
+        guidance += f"\nUnsandboxed shell uses private scratch `TMPDIR` `{scratch}`; it survives continuations and is {retention}."
     return config.render_prompt(
         "SUBAGENT_IDENTITY_CONTEXT_TEMPLATE",
         display_name=config.agents[agent_name].display_name,

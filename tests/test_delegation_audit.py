@@ -36,7 +36,7 @@ from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import TextDelta
-from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
+from mindroom.llm.runs import CHILD_BUDGET_STOP, CHILD_CONTEXT_PEAK, RunRecord, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import MessageMetrics, RunMetrics, TokenCounts
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -412,6 +412,43 @@ async def test_a_child_run_that_ends_without_text_settles_with_a_note_for_how_it
     )
 
     assert (child.status, child.result) == result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision", ["wrap_up", "stop"])
+async def test_restart_recovers_a_budget_decision_from_the_run_before_child_settlement(
+    tmp_path: Path,
+    decision: Literal["wrap_up", "stop"],
+) -> None:
+    """A stored run must not depend on the handle being updated after the last request."""
+    config, paths, child = _config(), test_runtime_paths(tmp_path), _child()
+    await _start(child, config, paths)
+    storage = create_session_storage("child", config, paths, _identity("child", "child-session"))
+    session = new_scope_session(session_id=child.session_id, scope=HistoryScope(kind="agent", scope_id="child"))
+    facts = {"limiting_scope": "explicit_cap", "explicit_cap_usd": 0.10, "child_remaining_usd": None}
+    wrapped = decision == "wrap_up"
+    response = RunRecord(
+        run_id=child.run_id,
+        session_id=child.session_id,
+        user_id="@alice:localhost",
+        agent_id="child",
+        status=RunStatus.completed,
+        messages=[Message(role="assistant", content='{"ok": true}', meta=_CHILD_MODEL)] if wrapped else [],
+        metadata={CHILD_BUDGET_STOP: {"decision": decision, "facts": facts}, CHILD_CONTEXT_PEAK: 28479},
+    )
+    assert storage.save_run(session, response, record_usage=False) == "written"
+    assert child.status == "running"
+    assert not child.budget_stopped
+
+    await interrupt_child(child, config=config, runtime_paths=paths, reason="Restarted")
+
+    assert child.budget_stopped
+    assert child.budget_status == facts
+    assert child.runtime_facts["stop_reason"] == "cost_limit"
+    assert child.runtime_facts["ctx_peak_tokens"] == 28479
+    assert (child.status, child.result) == (
+        ("completed", '{"ok": true}') if wrapped else ("failed", "Child stopped at its cost limit.")
+    )
 
 
 # The rows v2026.10.633's recovery stored when it cancelled or failed a paused child that had written text, generated

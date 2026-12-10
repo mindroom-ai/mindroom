@@ -258,7 +258,9 @@ async def interrupt_child(
     response = await read_child_run(child, config, runtime_paths)
     # A run recovery already finished did not complete: only its handle is left to settle.
     recovered = response is not None and is_recovered_run(response)
-    if response is not None and response.status == RunStatus.completed and not recovered:
+    if response is not None and (
+        response.child_budget_stop == "stop" or (response.status == RunStatus.completed and not recovered)
+    ):
         await settle_child_response(child, response, config=config, runtime_paths=runtime_paths)
         return
     if response is not None and not recovered:

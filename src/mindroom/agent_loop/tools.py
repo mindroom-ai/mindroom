@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field, replace
+from time import monotonic
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.goal_mode import is_goal_start
@@ -93,15 +94,25 @@ class _NestedOutcome:
 
 @dataclass(slots=True)
 class NestedToolHost:
-    """The native run's tools, shared call budget, and batch-local breaker inputs."""
+    """The native run's tools, live facts, shared call budget, and batch-local breaker inputs."""
 
     run: RunContext
     toolkits: tuple[AdaptedToolkit, ...]
     middleware: Sequence[ToolMiddleware]
     _record: AnyRunRecord
     _max_tool_calls_per_turn: int | None
+    _started_monotonic: float
     _outcomes: list[_NestedOutcome] = field(default_factory=list, init=False, repr=False)
     _refusals: set[str] = field(default_factory=set, init=False, repr=False)
+
+    @property
+    def live_record(self) -> AnyRunRecord:
+        """Return the running record for native tools to read, including the settled usage of the current request."""
+        return self._record
+
+    def elapsed_seconds(self) -> float:
+        """Return elapsed time on the same clock as the run's final duration."""
+        return monotonic() - self._started_monotonic
 
     @property
     def failing_tools(self) -> Mapping[str, FailingTool]:

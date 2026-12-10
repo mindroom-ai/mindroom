@@ -10,7 +10,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from mindroom.budgets.run_budget import RunCostMeterSnapshot
+from mindroom.budgets.run_budget import RunCostBudget
 from mindroom.history.context_gauge import ContextMeterTelemetry, context_gauge, should_emit_periodic_meter
 from mindroom.history.request_size import RequestSize
 from mindroom.history.summary_message import compaction_summary_message
@@ -104,17 +104,59 @@ def test_reported_context_cache_and_usage_share_one_compact_line() -> None:
     ],
 )
 def test_wall_and_cost_budgets_report_remaining_and_known_breakdown(elapsed: float, expected: str) -> None:
+    budget = RunCostBudget(45)
+    budget.record_spend("root", 4.98, is_child=False)
+    budget.record_spend("child", 4.4, is_child=True)
+    budget.record_observed_total_usd(12.1)
     telemetry = ContextMeterTelemetry(
         step=4,
         cost_usd=4.98,
         wall_elapsed_seconds=elapsed,
         wall_limit_seconds=7080,
-        budget=RunCostMeterSnapshot(12.1, 45, 32.9, 4.98, 4.4, 33.75, 2.72, False),
+        budget=budget.meter_snapshot(),
     )
     _assert_meter_line(
         _meter(*_PERIODIC, limit=None, snapshot=telemetry),
         f"[meter] ctx 100 | step 4 | time {expected} | cost $12.1/$45.0 27% "
-        "($32.9 left; self $4.98, subagents $4.40 of $33.8 pool, unattributed $2.72)",
+        "($32.9 left; self $4.98, subagents $4.40, unattributed $2.72); child pool $4.40/$33.8 ($29.4 left)",
+    )
+
+
+def test_cost_meter_shows_exhausted_outer_child_pool_with_inner_run_headroom() -> None:
+    session = RunCostBudget(4, child_budget_fraction=0.25)
+    session.record_spend("earlier", 1, is_child=True)
+    budget = session.for_send(2, 0.75)
+    budget.record_spend("root", 0.25, is_child=False)
+
+    telemetry = ContextMeterTelemetry(step=4, budget=budget.meter_snapshot())
+    _assert_meter_line(
+        _meter(*_PERIODIC, limit=None, snapshot=telemetry),
+        "[meter] ctx 100 | step 4 | cost $0.25/$2.00 12% ($1.75 left; self $0.25, subagents $0.000); "
+        "child pool $1.00/$1.00 ($0.000 left)",
+    )
+
+
+def test_cost_meter_marks_partial_headroom_as_an_upper_bound() -> None:
+    budget = RunCostBudget(1, child_budget_fraction=0.5)
+    budget.record_spend("root", 0.126, is_child=False)
+    budget.record_spend("child", 0.226, is_child=True, unknown=True)
+
+    telemetry = ContextMeterTelemetry(step=4, budget=budget.meter_snapshot())
+    _assert_meter_line(
+        _meter(*_PERIODIC, limit=None, snapshot=telemetry),
+        "[meter] ctx 100 | step 4 | cost $0.35+/$1.00 (≤$0.65 left; known self $0.13, subagents $0.23); "
+        "child pool known $0.23/$0.50 (≤$0.28 left)",
+    )
+
+
+def test_cost_meter_does_not_show_exact_headroom_for_fully_unknown_spend() -> None:
+    budget = RunCostBudget(1)
+    budget.record_spend("root", None, is_child=False, unknown=True)
+
+    telemetry = ContextMeterTelemetry(step=4, budget=budget.meter_snapshot())
+    _assert_meter_line(
+        _meter(*_PERIODIC, limit=None, snapshot=telemetry),
+        "[meter] ctx 100 | step 4 | cost ?/$1.00 (? left); child pool known $0.000/$0.75 (? left)",
     )
 
 

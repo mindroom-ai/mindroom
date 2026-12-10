@@ -108,7 +108,12 @@ def checkpoint_hooks(
             await on_saved(run)
 
     async def before_request(state: LoopState) -> RequestDecision:
-        if state.request_index > 0 or state.record.tools or (state.record.content or "").strip():
+        if (
+            state.request_index > 0
+            or state.record.tools
+            or (state.record.content or "").strip()
+            or (isinstance(state.record, RunRecord) and state.record.child_budget_stop is not None)
+        ):
             await checkpoint(state)
         return SendRequest()
 

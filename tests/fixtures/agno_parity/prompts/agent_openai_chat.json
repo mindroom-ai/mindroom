@@ -260,7 +260,7 @@
               },
               "model": {
                 "type": "string",
-                "description": "Model name or name@level override. Available models: default (gpt-6.1-sol) [self-copy default]: unknown ctx, unknown rates."
+                "description": "Model name or name@level override. Available models: default (gpt-6.1-sol): unknown ctx, unknown rates."
               },
               "title": {
                 "type": "string",

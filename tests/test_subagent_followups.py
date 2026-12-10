@@ -102,7 +102,10 @@ async def test_followup_keeps_local_shell_scratch(tmp_path: Path, monkeypatch: p
     for request in (child.requests[0], child.requests[2]):
         prompt = "\n".join(str(message.content) for message in request.messages if message.role == "system")
         assert "not in the inherited Matrix conversation" in prompt
-        assert prompt.count(f"`TMPDIR` `{scratch}` across continuations.") == 1
+        assert (
+            prompt.count(f"`TMPDIR` `{scratch}`; it survives continuations and is retained with the child session.")
+            == 1
+        )
     [read] = [
         message for message in child.requests[-1].messages if message.role == "tool" and message.tool_call_id == "read"
     ]

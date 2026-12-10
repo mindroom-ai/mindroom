@@ -286,7 +286,7 @@ class DelegationChild:
     max_cost_usd: float | None = None
     node_timeout_seconds: float | None = None
     budget_stopped: bool = False
-    budget_status: dict[str, float | bool | str] | None = None
+    budget_status: dict[str, float | bool | str | None] | None = None
     runtime_facts: dict[str, int | float | str] = field(default_factory=dict)
 
     @property

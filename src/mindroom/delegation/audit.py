@@ -35,6 +35,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ChildAudit",
+    "child_record_receipt",
     "child_response_usage",
     "finish_child_record",
     "flush_child_audit",
@@ -313,6 +314,18 @@ def child_response_usage(response: RunRecord, prior_usage: Sequence[RunMetrics] 
     ).to_wire()
 
 
+async def child_record_receipt(child: DelegationChild, *, config: Config, runtime_paths: RuntimePaths) -> str:
+    """Recreate a receipt for a retained child without writing to its record."""
+    if not child.record_locator:
+        return f"Subagent ID: {child.subagent_id}"
+    _, handle = await _open_record(child, config=config, runtime_paths=runtime_paths)
+    return _format_receipt(child, handle)
+
+
+def _format_receipt(child: DelegationChild, handle: DelegationRecordHandle) -> str:
+    return f"{handle.to_receipt()}\nSubagent ID: {child.subagent_id}"
+
+
 async def finish_child_record(
     child: DelegationChild,
     *,
@@ -334,8 +347,7 @@ async def finish_child_record(
         error=result if status != "completed" else None,
         usage=usage,
     )
-    receipt = handle.to_receipt()
-    return f"{receipt}\nSubagent ID: {child.subagent_id}"
+    return _format_receipt(child, handle)
 
 
 def _record_locator(child: DelegationChild) -> DelegationRecordLocator:

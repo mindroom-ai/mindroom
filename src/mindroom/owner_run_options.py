@@ -5,13 +5,21 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, get_args
 
 from mindroom.agent_loop.model_loop import ContinueText, PassText
 from mindroom.approval.tool_approval import resolve_tool_approval_approver
-from mindroom.budgets.run_budget import current_run_cost_budget, current_wall_time_budget, format_usd, format_wall_time
+from mindroom.budgets.pricing import model_prices, price_run_usage
+from mindroom.budgets.run_budget import (
+    current_run_cost_budget,
+    current_wall_time_budget,
+    format_duration,
+    format_usd,
+    format_wall_time,
+)
 from mindroom.constants import MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY, OWNER_RUN_METADATA_KEY
 from mindroom.goal_mode import (
     GOAL_CONTINUATION_NOTICE_TEXT,
@@ -24,17 +32,23 @@ from mindroom.hooks.enrichment import continuation_notice_message
 from mindroom.hooks.types import EnrichmentItem
 from mindroom.tool_jobs.control import job_owns_execution
 from mindroom.tool_jobs.conversation import current_conversation, current_ended_jobs
-from mindroom.tool_system.context_scope import current_tool_call
+from mindroom.tool_system.context_scope import (
+    current_tool_call,
+    get_detached_requester_context,
+    get_tool_runtime_context,
+)
 from mindroom.tool_system.owner_tools import OwnerToolOffer
-from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction, ToolOutcome
+from mindroom.tool_system.tool_function import AdaptedToolkit, BoundToolRun, ToolFunction, ToolOutcome
 from mindroom.tool_system.tool_schema import closed_parameters
 
 if TYPE_CHECKING:
     from mindroom.agent_loop.model_loop import ContinueAfterTextHook, LoopState, TextContinuation
+    from mindroom.agent_loop.tools import NestedToolHost
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.llm.provider import TurnCompleted
     from mindroom.llm.runs import AnyRunRecord
+    from mindroom.tool_system.invocation import ToolCall, ToolNext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.turn_origin import TurnOrigin
 
@@ -160,6 +174,44 @@ class OwnerRunEffects:
 
 
 NO_OWNER_EFFECTS = OwnerRunEffects()
+_GOAL_RECEIPT_FACTS = ContextVar("goal_receipt_facts", default="")
+
+
+def _goal_receipt_facts(host: NestedToolHost) -> str:
+    if (wall := current_wall_time_budget()) is None:
+        facts = [format_duration(host.elapsed_seconds())]
+    else:
+        facts = [format_wall_time(wall.elapsed_seconds(), wall.seconds)]
+    if (budget := current_run_cost_budget()) is not None:
+        meter = budget.meter_snapshot()
+        spent = "?" if meter.spent_usd is None else format_usd(meter.spent_usd, partial=meter.partial)
+        remaining = format_usd(meter.remaining_usd, upper_bound=meter.headroom_partial)
+        facts.append(f"{spent}/{format_usd(meter.limit_usd)} ({remaining} left)")
+    elif (runtime := get_tool_runtime_context() or get_detached_requester_context()) is not None:
+        record = host.live_record
+        cost, partial, _ = price_run_usage(
+            record.metrics,
+            record.provider_calls,
+            model_provider=record.model_provider,
+            model_id=record.model,
+            prices=model_prices(runtime.config),
+            zero_when_known_empty=False,
+        )
+        if cost is not None:
+            facts.append(format_usd(cost, partial=partial))
+    return ", ".join(facts)
+
+
+def _bind_goal_run(host: NestedToolHost) -> BoundToolRun:
+    async def bind(call: ToolCall, call_next: ToolNext) -> object:
+        # Native dispatch already settled the model request that issued the call.
+        token = _GOAL_RECEIPT_FACTS.set(_goal_receipt_facts(host))
+        try:
+            return await call_next(call.arguments)
+        finally:
+            _GOAL_RECEIPT_FACTS.reset(token)
+
+    return BoundToolRun(middleware=bind)
 
 
 async def _complete_goal(status: GoalStatus | None = None) -> str | ToolOutcome:
@@ -169,15 +221,8 @@ async def _complete_goal(status: GoalStatus | None = None) -> str | ToolOutcome:
     if supplied and recorded_goal_status(status) is None:
         return ToolOutcome(content="status must be achieved, partial, or blocked, or omitted.", is_error=True)
     receipt = "Goal closed" if status is None else f"Goal closed as {status}"
-    facts: list[str] = []
-    if (wall := current_wall_time_budget()) is not None:
-        facts.append(format_wall_time(wall.elapsed_seconds(), wall.seconds))
-    if (budget := current_run_cost_budget()) is not None:
-        meter = budget.meter_snapshot()
-        spent = "?" if meter.spent_usd is None else format_usd(meter.spent_usd, partial=meter.partial)
-        facts.append(f"{spent}/{format_usd(meter.limit_usd)}")
-    if facts:
-        receipt += " at " + ", ".join(facts)
+    if facts := _GOAL_RECEIPT_FACTS.get():
+        receipt += f" at {facts}"
     if (current := current_conversation()) is not None:
         runtime, key = current
         receipt += f"; active jobs: {await runtime.active_job_count(key)}"
@@ -201,6 +246,7 @@ _GOAL_TOOL_OFFER = OwnerToolOffer(
                     },
                 ),
                 entrypoint=_complete_goal,
+                bind_run=_bind_goal_run,
                 direct_only=True,
                 owner_run_option="goal",
                 offer_background_after=False,

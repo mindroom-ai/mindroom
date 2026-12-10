@@ -282,13 +282,23 @@ def _wall_part(telemetry: ContextMeterTelemetry) -> str:
 def _budget_part(budget: RunCostMeterSnapshot) -> str:
     spent, limit = budget.spent_usd, budget.limit_usd
     label = "?" if spent is None else format_usd(spent, partial=budget.partial)
-    used = "" if spent is None else f" {round(spent / limit * 100)}%"
-    parts = [f"{format_usd(budget.remaining_usd)} left; self {format_usd(budget.self_usd)}"]
-    if budget.child_pool_usd or budget.subagents_usd:
-        parts.append(f"subagents {format_usd(budget.subagents_usd)} of {format_usd(budget.child_pool_usd)} pool")
-    if budget.unattributed_usd:
-        parts.append(f"unattributed {format_usd(budget.unattributed_usd)}")
-    return f"cost {label}/{format_usd(limit)}{used} ({', '.join(parts)})"
+    used = "" if spent is None or budget.partial else f" {round(spent / limit * 100)}%"
+    run_left = _budget_headroom(budget, budget.remaining_usd)
+    run = f"cost {label}/{format_usd(limit)}{used} ({run_left} left"
+    if spent is not None:
+        known = "known " if budget.partial else ""
+        run += f"; {known}self {format_usd(budget.self_usd)}, subagents {format_usd(budget.subagents_usd)}"
+        if budget.unattributed_usd:
+            run += f", unattributed {format_usd(budget.unattributed_usd)}"
+    pool_spent = format_usd(budget.child_pool_spent_usd)
+    pool_cap = format_usd(budget.child_pool_usd)
+    child_left = _budget_headroom(budget, budget.child_remaining_usd)
+    known = "known " if budget.headroom_partial else ""
+    return f"{run}); child pool {known}{pool_spent}/{pool_cap} ({child_left} left)"
+
+
+def _budget_headroom(budget: RunCostMeterSnapshot, remaining: float) -> str:
+    return "?" if budget.spent_usd is None else format_usd(remaining, upper_bound=budget.headroom_partial)
 
 
 def _spend_part(telemetry: ContextMeterTelemetry) -> str:

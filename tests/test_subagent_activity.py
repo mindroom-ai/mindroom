@@ -1270,18 +1270,18 @@ async def test_a_run_the_child_does_not_own_reports_no_usage(seen: _Sink) -> Non
     before_request = lifecycle.child_usage_hook(config)
     used = RunMetrics(tokens=TokenCounts(input_tokens=7, output_tokens=3))
 
-    def record(run_id: str) -> SimpleNamespace:
-        return SimpleNamespace(record=RunRecord(run_id=run_id, session_id=child.session_id, metrics=used))
+    def state(run_id: str) -> SimpleNamespace:
+        return SimpleNamespace(record=RunRecord(run_id=run_id, session_id=child.session_id, metrics=used), messages=[])
 
     # The hook reads no audit.
     token = lifecycle._CHILD_RUN.set(lifecycle.ChildRunObservation(child, None))  # type: ignore[arg-type]
     try:
-        await before_request(record("another-run"))  # type: ignore[arg-type]
+        await before_request(state("another-run"))  # type: ignore[arg-type]
         # Longer than the window a change goes out in.
         await asyncio.sleep(2 * activity_module._FLUSH_INTERVAL_SECONDS)
         shown = len(seen.snapshots)
         assert seen.snapshots[-1].usage == {"input_tokens": 0, "output_tokens": 0, "tool_calls": 0}
-        await before_request(record(child.run_id))  # type: ignore[arg-type]
+        await before_request(state(child.run_id))  # type: ignore[arg-type]
     finally:
         lifecycle._CHILD_RUN.reset(token)
     assert (await seen.wait_for(shown + 1)).usage == {"input_tokens": 7, "output_tokens": 3, "tool_calls": 0}

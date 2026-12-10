@@ -57,11 +57,13 @@ from mindroom.delegation.workers import (
 )
 from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.llm.messages import is_own_model_message
+from mindroom.llm.runs import PARTIAL_HANDOFF_SEPARATOR, RunStatus
 from mindroom.llm.usage import TokenCounts
 from mindroom.logging_config import get_logger
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
-from mindroom.tool_jobs.runtime import JobAccessError
+from mindroom.tool_jobs.results import read_result_payload
+from mindroom.tool_jobs.runtime import JobAccessError, JobUnavailableError
 from mindroom.tool_system.runtime_context import DetachedToolRuntime, ToolRuntimeContext, tool_execution_scope
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT
 from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload
@@ -166,6 +168,7 @@ _NAME_LABELS = (
     'Use agent_name="{name}" to run that agent.'
 )
 _CORRECTION = "Your answer did not match the schema: {error}. Reply with only the corrected fenced json block."
+_SCHEMA_CUT_OFF = "the model's output limit cut off the answer"
 _NO_MATCH = "Agent '{name}' did not return JSON matching the schema after {turns} attempts. Last error: {error}."
 _BUDGET_SCHEMA_FAILURE = "The cost-limited agent's final answer did not match the requested schema."
 _CORRECTING = "The agent of this call is correcting its answer. Try again in a moment."
@@ -797,6 +800,21 @@ def _timed_out_indeterminate(diagnostic: str) -> _ChildOutcome:
     return _ChildOutcome("indeterminate", text, cause="timeout")
 
 
+async def _job_result(job: BackgroundJob, jobs: ToolJobRuntime) -> str | None:
+    """Use the full cancellation settlement for a deadline if the job summary cut it short."""
+    if (
+        job.status == "cancelled"
+        and job.adapter.get(_WORKFLOW_TIMED_OUT_KEY) is True
+        and job.summary_truncated
+        and job.has_result_payload
+    ):
+        with suppress(JobUnavailableError):
+            payload = await read_result_payload(jobs, job)
+            if isinstance(payload.value, str):
+                return payload.value
+    return job.result
+
+
 def _deadline_outcome(
     job: BackgroundJob,
     text: str,
@@ -809,7 +827,13 @@ def _deadline_outcome(
         return None
     if job.status == "cancelled":
         kind = "indeterminate" if could_have_written else "timeout"
-        return _ChildOutcome(kind, record.unfinished_handoff(_TIMED_OUT) if record else _TIMED_OUT, cause="timeout")
+        # The cancellation settlement can still see streamed text that was omitted from replay history.
+        _, marker, partial = text.partition(PARTIAL_HANDOFF_SEPARATOR)
+        if partial:
+            text = f"{_TIMED_OUT}{marker}{partial}"
+        else:
+            text = record.unfinished_handoff(_TIMED_OUT) if record is not None else _TIMED_OUT
+        return _ChildOutcome(kind, text, cause="timeout")
     if job.status == "failed" and could_have_written:
         return _timed_out_indeterminate(job.result or text)
     return None
@@ -878,7 +902,8 @@ async def _job_outcome(
             # does. A delegation that was refused ran no turn, and changes nothing.
             usage.append((f"sub:{child.delegation_id}:unpriced", attempt, {"cost_usd": None, "cost_unknown": True}))
     unread = None in records[:-1] or (record is None and job.status == "interrupted")
-    outcome = _read_child_end(job, node, child, record, tool_evidence, unread=unread)
+    result = await _job_result(job, runtime.jobs)
+    outcome = _read_child_end(job, node, child, record, tool_evidence, unread=unread, result=result)
     return outcome, usage
 
 
@@ -890,6 +915,7 @@ def _read_child_end(
     tool_evidence: ChildToolEvidence,
     *,
     unread: bool,
+    result: str | None,
 ) -> _ChildOutcome:
     stopped = reload_stopped_child_result(child, record) if record is not None else None
     if job.status == "completed" and not stopped:
@@ -897,12 +923,13 @@ def _read_child_end(
             return _ChildOutcome("indeterminate", _NO_ANSWER)
         if (answer := child_terminal_answer(record)) is not None:
             return _ChildOutcome("completed", answer, budget_stopped=child.budget_stopped)
-    cause = child.runtime_facts.get("stop_reason")
-    reason = cause if isinstance(cause, str) else None
-    if job.status in ("failed", "cancelled") and job.result and not stopped:
-        text = job.result
+    reason = child.runtime_facts.get("stop_reason")
+    if not isinstance(reason, str):
+        reason = record.loop_stop_reason if record is not None else None
+    if job.status in ("failed", "cancelled") and result and not stopped:
+        text = result
     else:
-        text = (record.unfinished_handoff(stopped) if record is not None else job.result) or _NO_ANSWER
+        text = (record.unfinished_handoff(stopped) if record is not None else result) or _NO_ANSWER
     # An unread run may have written; a call still waiting for approval has not started.
     made = any(
         not tool.read_only and (tool.confirmed or not _never_started(tool))
@@ -928,8 +955,23 @@ def _read_child_end(
         )
         return _ChildOutcome("indeterminate", diagnostic, stop_reason=reason)
     kind = "failed" if job.status == "completed" and not stopped else job.status
-    if kind in ("cancelled", "failed"):
-        return _ChildOutcome(kind, text, stop_reason=reason)
+    if (
+        kind == "failed"
+        and not stopped
+        and reason == "output_limit"
+        and "schema" in node.request
+        and record is not None
+        and record.status is RunStatus.completed
+        and record.error is None
+    ):
+        kind = "output_limit"
+    if kind in ("cancelled", "failed", "output_limit"):
+        return _ChildOutcome(
+            kind,
+            text,
+            budget_stopped=kind == "output_limit" and child.budget_stopped,
+            stop_reason=reason,
+        )
     return _ChildOutcome("interrupted", _INTERRUPTED)
 
 
@@ -1043,7 +1085,7 @@ def _never_started(tool: ToolExecution) -> bool:
 
 def _answer_outcome(
     node: WorkflowNode,
-    text: str,
+    text: str | None,
     *,
     last: bool,
     made: bool,
@@ -1052,20 +1094,21 @@ def _answer_outcome(
 ) -> Outcome | str:
     """Return how an agent's call ends on its answer, or what a further turn tells an agent that missed its schema.
 
-    The answer is the call's result, or with a schema the value in it when that matches. A run that is ending
-    starts no further turn, and after the *last* turn or a budget stop the call fails with kind `schema`.
-    None is run again unasked when a turn *made* a tool call.
+    The answer is the call's result, or with a schema the value in it when that matches. A cut-off structured
+    answer has no text to validate. A run that is ending starts no further turn, and after the *last* turn or
+    a budget stop the call fails with kind `schema`. A failed call is not replayed when a turn *made* a tool call.
     """
     if "schema" not in node.request:
+        assert text is not None
         return WorkflowNodeState.COMPLETED, text, None
     value = None
     try:
-        value = extract_json(text)
+        value = extract_json(text) if text is not None else None
     except SchemaError as exc:
         wrong: str | None = str(exc)
     else:
         try:
-            wrong = validation_error(value, node.request["schema"])
+            wrong = _SCHEMA_CUT_OFF if text is None else validation_error(value, node.request["schema"])
         except SchemaError as exc:
             # The schema itself cannot be applied, which no further turn changes.
             broken: Outcome = WorkflowNodeState.FAILED, None, {"kind": "schema", "message": str(exc)}
@@ -1094,14 +1137,14 @@ def _turn_outcome(
 ) -> Outcome | str:
     """Return how an agent's call ends on the end of one of its turns, or what a further turn tells the agent.
 
-    A turn that did not complete ends the call. Whatever ended it proves nothing of a tool call that an earlier
-    turn of the call made, so such a call is not run again unasked.
+    A turn that did not complete ends the call unless it can correct a cut-off structured answer. Whatever
+    ended it proves nothing of a tool call that an earlier turn made, so such a call is not run again unasked.
     """
     kind, text = outcome.kind, outcome.text
-    if kind == "completed":
+    if kind in ("completed", "output_limit"):
         return _answer_outcome(
             node,
-            text,
+            text if kind == "completed" else None,
             last=last,
             made=made,
             stopping=stopping,

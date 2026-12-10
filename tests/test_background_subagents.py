@@ -567,6 +567,7 @@ async def test_restart_adopts_native_completion_found_by_reconciliation(tmp_path
     """Startup reconciliation is authoritative when native storage proves completion."""
     runtime = await tool_job_runtime(tmp_path)
     child = job_child()
+    raw = '{"ok": true}'
 
     async def operation() -> BackgroundOutcome:
         await asyncio.Event().wait()
@@ -579,14 +580,18 @@ async def test_restart_adopts_native_completion_found_by_reconciliation(tmp_path
 
     async def reconcile(retained: DelegationChild) -> None:
         retained.status = "completed"
-        retained.result = "Exact durable completed answer"
+        retained.result = raw
 
     restored = await tool_job_runtime(tmp_path, cancel=partial(reconcile_delegation, cleanup=reconcile))
     try:
         await restored.recover()
         job = await lookup(restored, child.delegation_id, owner=job_owner(), depth=0)
         assert job.status == "completed"
-        assert job.result == "Exact durable completed answer"
+        assert job.result == raw
+        delivery = json.loads(str((await read_result_payload(restored, job)).value))
+        assert delivery["result"] == raw
+        assert delivery["runtime"]["status"] == "completed"
+        assert delivery["receipt"] == f"Subagent ID: {child.subagent_id}"
     finally:
         await restored.shutdown()
 

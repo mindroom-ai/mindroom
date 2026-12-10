@@ -61,6 +61,7 @@ from mindroom.tool_jobs.control import (
 from mindroom.tool_jobs.execution import offered_definitions
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.resources import execution_resources
+from mindroom.tool_jobs.results import read_result_payload
 from mindroom.tool_jobs.runtime import BackgroundOutcome, JobSpec, register_background_runtime
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.call_record import recording_tool_calls
@@ -1371,7 +1372,7 @@ async def test_a_child_that_fails_without_error_text_tells_its_parent_what_faile
     else:
         response = await _drive_inline_child(tmp_path, monkeypatch, run_child)
     result = str(next(tool.result for tool in response.tools or () if tool.tool_call_id == "waiting"))
-    assert result.startswith("Delegation to 'code' failed: TimeoutError\n\n")
+    assert json.loads(result)["result"] == "Delegation to 'code' failed: TimeoutError"
     [record] = [json.loads(path.read_text()) for path in tmp_path.rglob("delegations/**/run.json")]
     assert (record["status"], record["error"]) == ("failed", "TimeoutError")
 
@@ -1429,7 +1430,7 @@ async def test_a_child_that_ran_and_did_not_complete_answers_its_parent_s_call_a
         "failed": "Delegation to 'code' failed: provider down",
         "cancelled": "Delegation cancelled.",
     }[outcome]
-    assert str(answered.content).startswith(expected)
+    assert json.loads(str(answered.content))["result"] == expected
     assert bool(answered.tool_call_error) is (outcome != "completed")
     if background:
         content = str(answered.content)
@@ -1536,7 +1537,7 @@ async def test_a_subagent_calls_plugin_hooks_run_in_its_job_around_its_child(
         assert ran == []
         assert hooks == [("before", True), ("after", None)]
     else:
-        assert str(answered.content).startswith("Child finished")
+        assert json.loads(str(answered.content))["result"] == "Child finished"
         assert len(ran) == 1
         assert hooks == [("before", True), ("after", answered.content)]
 
@@ -1575,14 +1576,19 @@ async def test_child_failure_remains_primary_when_native_interruption_fails(
         with tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=owner)):
             await _start_job_body(runtime, child, owner=owner, config=config, paths=paths, run_child=run_child)
             outcome = await _ended(runtime, child, owner)
+            payload = await read_result_payload(runtime, outcome)
     finally:
         await runtime.shutdown()
 
     assert outcome.status == "failed"
     assert "primary execution failed" in (outcome.result or "")
-    diagnostic, _, runtime_facts = (outcome.result or "").partition("\n\nRuntime: ")
-    assert diagnostic.endswith(f"Delegation cleanup did not complete; recovery may still be required: {cleanup_text}")
-    assert json.loads(runtime_facts) == {"status": "failed"}
+    assert isinstance(payload.value, str)
+    delivery = json.loads(payload.value)
+    assert delivery["result"] == outcome.result
+    assert delivery["result"].endswith(
+        f"Delegation cleanup did not complete; recovery may still be required: {cleanup_text}",
+    )
+    assert delivery["runtime"] == {"status": "failed"}
     finish.assert_not_awaited()
     retained = await load_retained_subagent_turn(child, paths)
     assert retained.status == "running"
@@ -1761,7 +1767,9 @@ async def test_a_follow_up_waits_until_the_earlier_turns_job_has_ended(
             await wait_for_status(runtime, handle["job_id"], "completed")
             monkeypatch.setattr(delegation_execution, "after_delegation", original_after)
             answered, failed = await follow_up(handle["subagent_id"], "later")
-            assert answered.startswith("Follow-up answer")
+            envelope = json.loads(answered)
+            assert envelope["result"] == "Follow-up answer"
+            assert "whose output you do not need" in envelope["handoff"]
             assert not failed
     finally:
         release.set()

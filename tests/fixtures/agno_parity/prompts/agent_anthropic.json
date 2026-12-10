@@ -269,7 +269,7 @@
               },
               "model": {
                 "type": "string",
-                "description": "Model name or name@level override. Available models: default (claude-sonnet-5-5) [self-copy default]: unknown ctx, unknown rates."
+                "description": "Model name or name@level override. Available models: default (claude-sonnet-5-5): unknown ctx, unknown rates."
               },
               "title": {
                 "type": "string",
@@ -666,7 +666,7 @@
               },
               "model": {
                 "type": "string",
-                "description": "Model name or name@level override. Available models: default (claude-sonnet-5-5) [self-copy default]: unknown ctx, unknown rates."
+                "description": "Model name or name@level override. Available models: default (claude-sonnet-5-5): unknown ctx, unknown rates."
               },
               "title": {
                 "type": "string",

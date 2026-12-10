@@ -129,10 +129,10 @@ async def test_direct_delegation_does_not_infer_success_from_unretained_text(tmp
     assert run["error"] == "Delegated run ended without a retained terminal outcome."
     assert run["source_room_id"] == "!room:example.org"
     assert run["source_thread_id"] == "$thread"
-    text = direct_failure_text(result)
-    assert "Partial text (not a final answer):\nchild answer" in text
-    assert str(run["delegation_id"]) in text
-    assert str(run["record_reference"]) in text
+    delivery = json.loads(direct_failure_text(result))
+    assert "Partial text (not a final answer):\nchild answer" in delivery["result"]
+    assert str(run["delegation_id"]) in delivery["receipt"]
+    assert str(run["record_reference"]) in delivery["receipt"]
     # The caller reads the child's text, so no Matrix tool display markers belong in it.
     assert child_response.call_args.args[0].show_tool_calls is False
 
@@ -215,6 +215,8 @@ async def test_real_parent_tool_call_records_direct_provenance_without_schema_fi
     # Minimal mode is hidden here because no allowed subagent can run it.
     assert set(function.parameters["properties"]) == {"agent_name", "task", "title", "model", "max_cost_usd"}
 
+    raw = '{"ok": true}'
+
     async def complete_child(
         ctx: ResponseTurnContext,
         *_args: object,
@@ -230,12 +232,12 @@ async def test_real_parent_tool_call_records_direct_provenance_without_schema_fi
                     run_id="direct-child-run",
                     session_id=ctx.session_id,
                     status=RunStatus.completed,
-                    content="child result",
-                    messages=[Message(role="assistant", content="child result", meta=_CHILD_MODEL)],
+                    content=raw,
+                    messages=[Message(role="assistant", content=raw, meta=_CHILD_MODEL)],
                 ),
             ),
         )
-        return TurnResult("child result")
+        return TurnResult(raw)
 
     with (
         tool_runtime_context(context),
@@ -254,6 +256,10 @@ async def test_real_parent_tool_call_records_direct_provenance_without_schema_fi
         )
 
     assert not outcome.is_error
+    delivery = json.loads(str(outcome.content))
+    assert delivery["result"] == raw
+    assert delivery["runtime"]["status"] == "completed"
+    assert "Subagent ID: " in delivery["receipt"]
     run = _only_run(tmp_path)
     assert run["parent_run_id"] == "parent-run"
     assert run["parent_tool_call_id"] == "parent-delegate-call"

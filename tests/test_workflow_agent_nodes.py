@@ -31,6 +31,7 @@ from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND, SILENT_SCHEDU
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.live_frames import subagents as subagent_frames
 from mindroom.llm.errors import ProviderError
+from mindroom.llm.provider import TextDelta, TurnCompleted
 from mindroom.orchestration import workflow_runtime
 from mindroom.orchestration.workflow_runtime import WorkflowRuntimeLifecycle
 from mindroom.script_runs import manager as script_manager
@@ -472,6 +473,32 @@ async def test_replayed_agent_uses_current_label_for_schema_correction(
         gate.set()
     assert await stack.result("@0", "agent", request) is True
     assert delegation_child(stack.node_job("@0")).task == "Say hi"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fragment", "turn"),
+    [('{"ok":', 1), ('```json\n{"ok": false}\n```\nMore to come:', 1), ('{"ok":', SCHEMA_TURNS)],
+    ids=["partial-json", "parseable-block", "last-turn"],
+)
+async def test_schema_correction_rejects_output_limited_text(stack: WorkflowStack, fragment: str, turn: int) -> None:
+    """Only a later complete answer can satisfy the schema, even if a cut-off draft contains a valid block."""
+    *steps, completed = answer(fragment)
+    assert isinstance(completed, TurnCompleted)
+    cut_off = [*steps, replace(completed, stop_reason="output_limit")]
+    earlier = [answer("not JSON") for _ in range(turn - 1)]
+    model = stack.child_script(*earlier, cut_off, answer('{"ok": true}'))
+    request = _PROMPT | {"schema": {"type": "object", "required": ["ok"]}}
+
+    if turn == SCHEMA_TURNS:
+        with pytest.raises(NodeFailed, match="output limit cut off the answer") as failed:
+            await stack.result("@0", "agent", request)
+        assert failed.value.kind == "schema"
+        assert len(model.requests) == SCHEMA_TURNS
+    else:
+        assert await stack.result("@0", "agent", request) == {"ok": True}
+        assert len(model.requests) == 2
+        assert any("output limit cut off the answer" in str(message.content) for message in model.requests[-1].messages)
 
 
 @pytest.mark.asyncio
@@ -931,7 +958,8 @@ async def test_agent_that_timed_out_after_it_called_a_tool_is_not_run_again_with
         await asyncio.wait_for(post_write.wait(), SETTLE_TIMEOUT_SECONDS)
         return await await_child(*args, **kwargs)
 
-    stack.child_script(calls(tool_call("append", "c1", line="a")), [Await(hang_after_write), *answer("done")])
+    partial_text = "The write succeeded. " + "Here is a detail. " * 30 + "I was about to explain"
+    stack.child_script(calls(tool_call("append", "c1", line="a")), [TextDelta(partial_text), Await(hang_after_write)])
     with monkeypatch.context() as patch:
         # Keep startup off the wall-clock budget; the real job wait still uses the event loop's clock.
         patch.setattr(agent_nodes, "time", SimpleNamespace(time=lambda: 1_000_000.0))
@@ -942,9 +970,13 @@ async def test_agent_that_timed_out_after_it_called_a_tool_is_not_run_again_with
     node = _node(stack)
     assert node.state is WorkflowNodeState.INDETERMINATE
     assert node.error is not None
-    assert str(node.error["message"]).startswith(agent_nodes._TIMED_OUT)
+    message = str(node.error["message"])
+    assert message.startswith(f"{agent_nodes._TIMED_OUT}\n\nPartial text (not a final answer):\n{partial_text}\n\n")
+    assert message.count("Partial text (not a final answer):") == 1
+    assert "Delegation cancelled." not in message
     assert node.error["cause"] == "timeout"
-    assert stack.node_job("@0").status == "cancelled"
+    job = stack.node_job("@0")
+    assert (job.status, job.summary_truncated) == ("cancelled", True)
 
     await stack.engine.cancel(stack.run_id, reason="Stopped.")
     await stack.resume(stack.run_id)

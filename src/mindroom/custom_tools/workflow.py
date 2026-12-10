@@ -256,7 +256,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
 
     def offered_function(self, function: ToolFunction) -> ToolFunction:
         """List model choices in the source parameter, outside Claude Code's tool description limit."""
-        config, agent_name, _, _ = self._authoring_context
+        config, agent_name, room_id, paths = self._authoring_context
         if function.name != _WORKFLOW_WRITE:
             return function
         if not self._resource_profiles:
@@ -272,9 +272,11 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         source = properties["source"]
         caller = config.agents.get(agent_name) if agent_name is not None else None
         catalog = format_model_catalog(
-            config.models,
-            allowed=caller.allowed_subagent_models if caller is not None else None,
-            default_model=(caller.default_subagent_model or caller.model) if caller is not None else None,
+            config,
+            agent_name,
+            paths,
+            execution_identity=current_execution_identity(),
+            room_id=room_id,
         )
         description = (
             f"For agent(..., model=...), use a configured name or name@level, not the ID in parentheses.\n{catalog}"
@@ -407,10 +409,12 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         agents = config.agents if config is not None else {}
         caller = agents.get(agent_name) if agent_name is not None else None
         models = format_model_catalog(
-            config.models if config is not None else {},
+            config,
+            agent_name,
+            paths,
             prefix="Models",
-            allowed=caller.allowed_subagent_models if caller is not None else None,
-            default_model=(caller.default_subagent_model or caller.model) if caller is not None else None,
+            execution_identity=context.execution_identity if context is not None else None,
+            room_id=room_id,
         )
         others = list(caller.delegate_to) if caller is not None else []
         if paths is not None:

@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping
+from mindroom.turn_model import ModelScope, resolve_turn_model
 
+if TYPE_CHECKING:
+    from mindroom.config.main import Config
     from mindroom.config.models import ModelConfig
+    from mindroom.constants import RuntimePaths
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = ["format_model_catalog"]
 
@@ -32,16 +35,40 @@ def _model_choice(name: str, model: ModelConfig, *, is_default: bool) -> str:
 
 
 def format_model_catalog(
-    models: Mapping[str, ModelConfig],
+    config: Config | None,
+    agent_name: str | None,
+    runtime_paths: RuntimePaths | None,
     *,
     prefix: str = "Available models",
-    allowed: Collection[str] | None = None,
-    default_model: str | None = None,
+    execution_identity: ToolExecutionIdentity | None = None,
+    room_id: str | None = None,
+    self_copy: bool = True,
 ) -> str:
-    """List configured model choices and explain the reasoning syntax when relevant."""
+    """List allowed model choices and mark the unbudgeted model requested by a fresh self-copy."""
+    if config is None:
+        return ""
+    caller = config.agents.get(agent_name) if agent_name is not None else None
+    allowed = caller.allowed_subagent_models if caller is not None else None
+    models = config.models
     filtered = models if allowed is None else {name: model for name, model in models.items() if name in allowed}
     if not filtered:
         return ""
+    default_model = None
+    if caller is not None and self_copy:
+        default_model = caller.default_subagent_model
+        if default_model is None and runtime_paths is not None:
+            default_model = resolve_turn_model(
+                config,
+                runtime_paths,
+                ModelScope(
+                    entity=agent_name,
+                    room_id=execution_identity.room_id if execution_identity is not None else room_id,
+                    thread_id=execution_identity.resolved_thread_id if execution_identity is not None else None,
+                ),
+                budget=None,
+            ).requested_model_name
+        if default_model is None:
+            default_model = caller.model
     if any(model.reasoning for model in filtered.values()):
         prefix += " (append @<level> for reasoning effort; * = default)"
     alias = default_model.partition("@")[0] if default_model is not None else None

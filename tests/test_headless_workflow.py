@@ -631,7 +631,8 @@ def main(args):
             for prompt in prompts[name]:
                 assert "Return your result in your final answer." in prompt
                 assert "inherited Matrix conversation" not in prompt
-                assert prompt.count(f"`TMPDIR` `{scratch[word]}` across continuations.") == 1
+                lifetime = "it survives continuations and is pruned with the workflow run."
+                assert prompt.count(f"`TMPDIR` `{scratch[word]}`; {lifetime}") == 1
         assert store.prune("2999-01-01T00:00:00Z") == 1
         assert not root.exists()
 

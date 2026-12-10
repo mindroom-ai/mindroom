@@ -3821,7 +3821,7 @@
             },
             "model": {
               "type": "string",
-              "description": "Model name or name@level override. Available models: default (golden-model) [self-copy default]: unknown ctx, unknown rates."
+              "description": "Model name or name@level override. Available models: default (golden-model): unknown ctx, unknown rates."
             },
             "title": {
               "type": "string",

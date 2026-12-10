@@ -3,19 +3,24 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from dataclasses import replace
 from time import monotonic
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal
 from unittest.mock import AsyncMock
 
 import pytest
 
 from mindroom import owner_run_options
+from mindroom.agent_loop import run as agent_run
+from mindroom.agent_loop import tools as loop_tools
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks
 from mindroom.agent_loop.run import run_agent
 from mindroom.ai_runtime import queued_message_signal_context, reply_ended_for_follow_up
 from mindroom.budgets.run_budget import RunCostBudget, WallTimeBudget, run_cost_budget_scope, wall_time_budget_scope
 from mindroom.cancellation import request_task_cancel
+from mindroom.config.models import ModelPricing
 from mindroom.constants import OWNER_RUN_METADATA_KEY
 from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT, START_GOAL_TOOL_OFFER
 from mindroom.history.conversation_text import utterances
@@ -35,9 +40,10 @@ from mindroom.owner_run_options import (
     restore_owner_run,
 )
 from mindroom.participation_hook import _external_decision_messages
+from mindroom.providers.identity import model_identity
 from mindroom.response_lifecycle import QueuedHumanNoticeReservation, _Conversation
 from tests.agent_loop.helpers import boom, collect, context, echo, spec, toolkit
-from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.history_helpers import replay_settings
 from tests.test_agent_turn_runtime import REQUESTER_ID, _reply, _stored, _stream
 
@@ -154,7 +160,7 @@ async def test_goal_continues_across_prose_and_tools_until_complete() -> None:
         ("probe", True),
     ]
     receipt = next(message for message in record.messages if message.tool_call_id == "finish")
-    assert receipt.content == "Goal closed"
+    assert re.fullmatch(r"Goal closed at \d+(?:\.\d+)?[sm]", receipt.get_content_string())
     restored = restore_owner_run(RunRecord.from_dict(record.to_dict()))
     assert restored is not None
     assert restored.fulfilled
@@ -179,7 +185,7 @@ async def test_goal_records_the_native_status_after_invalid_values(status: str) 
     _, record = await _run_goal(model)
     assert [result.is_error for result in record.tools or ()] == [True] * 4 + [False]
     assert record.tools is not None
-    assert record.tools[-1].result == f"Goal closed as {status}"
+    assert re.fullmatch(rf"Goal closed as {status} at \d+(?:\.\d+)?[sm]", record.tools[-1].result or "")
     assert (record.metadata or {})[OWNER_RUN_METADATA_KEY]["goal_status"] == status
     restored = restore_owner_run(replace(record, tools=[], messages=[]))
     assert restored is not None
@@ -201,10 +207,51 @@ async def test_goal_receipt_reports_fresh_budgets_and_job_counts(monkeypatch: py
         _, record = await _run_goal(model)
     assert record.tools is not None
     assert (
-        record.tools[0].result
-        == "Goal closed as partial at 93m/118m (24m left), $12.1/$45.0; active jobs: 2, uncollected jobs: 1"
+        record.tools[0].result == "Goal closed as partial at 93m/118m (24m left), $12.1/$45.0 ($32.9 left); "
+        "active jobs: 2, uncollected jobs: 1"
     )
     jobs.active_job_count.assert_awaited_once_with("this conversation")
+
+
+@pytest.mark.asyncio
+async def test_uncapped_goal_receipt_prices_usage_through_the_tool_request(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The next request reads elapsed time and spend, including the request that called complete_goal."""
+    seconds = 0.0
+
+    def clock() -> float:
+        return seconds
+
+    async def advance_clock() -> None:
+        nonlocal seconds
+        seconds = 12.0
+
+    monkeypatch.setattr(agent_run, "time", SimpleNamespace(monotonic=clock))
+    monkeypatch.setattr(loop_tools, "monotonic", clock)
+    reply = _reply(
+        tmp_path,
+        monkeypatch,
+        [
+            answer("Checking.", usage(1_000, 0)),
+            [
+                Await(advance_clock),
+                *calls(tool_call("complete_goal", "close", status="partial"), metrics=usage(0, 2_000)),
+            ],
+            answer("Final.", usage(0, 3_000)),
+        ],
+        tools=(),
+    )
+    model_config = reply.config.models["default"]
+    model_config.pricing = ModelPricing(input=10, output=20)
+    reply.model.identity = model_identity(model_config)
+
+    await _stream(reply, prompt=_GOAL, owner_run=_OWNER)
+
+    _, _, final = reply.model.requests
+    [receipt] = [message for message in final.messages if message.tool_call_id == "close"]
+    assert receipt.get_content_string() == "Goal closed as partial at 12s, $0.05"
 
 
 @pytest.mark.asyncio
