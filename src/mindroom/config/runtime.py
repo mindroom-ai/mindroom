@@ -156,7 +156,6 @@ def validate_config_with_runtime_tools(
                 tool_registry_overlay=tool_registry_overlay,
                 created_agent_names=created_agent_names,
                 allow_unexpanded_personal_agents=allow_unexpanded_personal_agents,
-                personal_agent_probe_names=expansion.probe_agent_names,
             )
         except (ValidationError, ConfigRuntimeValidationError) as exc:
             msg = f"personal_agents would generate an invalid agent for a new user: {config_validation_summary(exc)}"
@@ -203,14 +202,12 @@ def _validate_runtime_data(
     created_agent_names: frozenset[str],
     allow_unexpanded_personal_agents: bool,
     tool_registry_overlay: Callable[[Config, ToolRegistry], ToolRegistry] | None = None,
-    personal_agent_probe_names: tuple[str, ...] = (),
 ) -> tuple[Config, ToolRegistry, tuple[SkippedPlugin, ...]]:
     config = Config.model_validate(
         data,
         context={
             "runtime_paths": runtime_paths,
             "allow_unexpanded_personal_agents": allow_unexpanded_personal_agents,
-            "personal_agent_probe_names": personal_agent_probe_names,
         },
     )
     config.record_reserved_created_agent_names(created_agent_names)

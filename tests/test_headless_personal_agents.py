@@ -48,62 +48,90 @@ _TEAM = {"display_name": "Support", "role": "Help with research", "agents": ["re
 _COORDINATOR = {"display_name": "Coordinator", "delegate_to": ["mind_alice"]}
 
 
+def _egress(*agents: str) -> dict[str, Any]:
+    return {"services": {"svc": {"preset": "openai", "agents": list(agents)}}}
+
+
 @pytest.fixture(autouse=True)
 def _restore_library_logging(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(logging_config, "_library_logging", False)
 
 
-@pytest.fixture(
-    params=[
-        pytest.param(("calls", _CALLS, r"calls\.agents references unknown agent\(s\): mind_alice"), id="calls"),
+@pytest.mark.parametrize("mode", ["absent", "empty", "production"])
+@pytest.mark.parametrize(
+    ("section", "values", "error"),
+    [
+        pytest.param("calls", _CALLS, r"calls\.agents references unknown agent\(s\): mind_alice", id="calls"),
         pytest.param(
-            (
-                "egress_broker",
-                {"services": {"svc": {"preset": "openai", "agents": ["research", "mind_alice"]}}},
-                r"egress_broker\.services\.svc\.agents references unknown agent\(s\): mind_alice",
-            ),
+            "egress_broker",
+            _egress("research", "mind_alice"),
+            r"egress_broker\.services\.svc\.agents references unknown agent\(s\): mind_alice",
             id="egress",
         ),
-        pytest.param(
-            ("room_thread_summary_models", {"mind_alice": "default"}, "must be a room key"),
-            id="room-summary",
-        ),
-        pytest.param(("teams", {"support_team": _TEAM}, "Team 'support_team' references unknown agent"), id="team"),
-        pytest.param(
-            ("agents", {"coordinator": _COORDINATOR}, "delegates to unknown agent 'mind_alice'"),
-            id="delegate",
-        ),
+        pytest.param("room_thread_summary_models", {"mind_alice": "default"}, "must be a room key", id="summary"),
+        pytest.param("teams", {"support_team": _TEAM}, "Team 'support_team' references unknown agent", id="team"),
+        pytest.param("agents", {"coordinator": _COORDINATOR}, "delegates to unknown agent", id="delegate"),
     ],
 )
-def personal_reference(request: pytest.FixtureRequest) -> tuple[dict[str, Any], str, str]:
-    """An authored config with one independently validated reference to an unexpanded agent."""
-    section, values, error = request.param
+def test_strict_personal_references(
+    tmp_path: Path,
+    mode: str,
+    section: str,
+    values: dict[str, Any],
+    error: str,
+) -> None:
+    """Unresolved names are rejected with a known-empty roster or without templates."""
     data = _config()
     data.setdefault(section, {}).update(deepcopy(values))
-    return data, section, error
+    storage = tmp_path / "storage"
+    if mode == "production":
+        paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=storage)
+        with pytest.raises(ValidationError, match=error):
+            validate_config_with_runtime(data, paths)
+        return
+    if mode == "absent":
+        data.pop("personal_agents")
+    else:
+        data["personal_agents"] = {}
+    with pytest.raises(ValidationError, match=error):
+        validate_config(data, agent="research", storage=storage)
 
 
-def test_validate_config_with_personal_reference(
-    personal_reference: tuple[dict[str, Any], str, str],
-    tmp_path: Path,
-) -> None:
-    """A roomless agent can run without dropping authored settings or changing the input mapping."""
-    data, section, _ = personal_reference
-    original = deepcopy(data)
-    validated = validate_config(data, agent="research", storage=tmp_path / "storage")
-    assert "mind_alice" not in validated.agents
-    assert validated.authored_model_dump()[section] == original[section]
-    assert data == original
+@pytest.fixture
+def renamed_template_config() -> dict[str, Any]:
+    """A provisioned agent retains its old name when the template pattern changes."""
+    data = _config() | {
+        "calls": _CALLS | {"agents": {"mind_bob": "voice"}},
+        "egress_broker": _egress("research", "mind_bob"),
+        "room_thread_summary_models": {"mind_bob": "default"},
+        "teams": {"support_team": _TEAM | {"agents": ["research", "mind_bob"]}},
+    }
+    data["agents"]["coordinator"] = _COORDINATOR | {"delegate_to": ["mind_bob"]}
+    template = data["personal_agents"]["mind"]
+    template["name"] = "assistant_{username}"
+    template["agent"]["delegate_to"] = ["research", "mind", "mind_bob"]
+    template["users"] = {"@alice:example.org": {"delegate_to": ["mind_bob"]}}
+    return data
 
 
-def test_ephemeral_cli_with_personal_reference(
-    personal_reference: tuple[dict[str, Any], str, str],
+def test_legacy_name_is_preserved(renamed_template_config: dict[str, Any], tmp_path: Path) -> None:
+    """Offline validation preserves authored settings without expanding the roster or mutating the input."""
+    original = deepcopy(renamed_template_config)
+    config = validate_config(renamed_template_config, agent="research", storage=tmp_path / "storage")
+    assert set(config.agents) == {"research", "coordinator"}
+    authored = config.authored_model_dump()
+    for section in ("calls", "egress_broker", "room_thread_summary_models", "teams", "agents", "personal_agents"):
+        assert authored[section] == original[section]
+    assert renamed_template_config == original
+
+
+def test_ephemeral_cli_with_legacy_personal_agent_name(
+    renamed_template_config: dict[str, Any],
     cli: Cli,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The CLI runs a static agent from YAML without provisioning a personal agent."""
-    data, _, _ = personal_reference
-    path = cli.config(data)
+    path = cli.config(renamed_template_config)
     original = path.read_bytes()
     ScriptedProvider(["done"]).install(monkeypatch)
     result = cli.invoke("run", "go", "--agent", "research", "--ephemeral", "--storage-path", str(cli.root))
@@ -138,22 +166,6 @@ async def test_run_team_with_unrelated_personal_team(tmp_path: Path, monkeypatch
     assert (result.completed, result.text) == (True, "done")
 
 
-@pytest.mark.parametrize("empty_templates", [False, True], ids=["absent", "empty"])
-def test_personal_references_stay_strict_without_templates(
-    personal_reference: tuple[dict[str, Any], str, str],
-    tmp_path: Path,
-    *,
-    empty_templates: bool,
-) -> None:
-    """The offline mode does not accept unresolved names when there are no templates."""
-    data, _, error = personal_reference
-    data.pop("personal_agents")
-    if empty_templates:
-        data["personal_agents"] = {}
-    with pytest.raises(ValidationError, match=error):
-        validate_config(data, agent="research", storage=tmp_path / "storage")
-
-
 def test_personal_call_profile_is_validated(tmp_path: Path) -> None:
     """Setting aside a personal-agent assignment must still validate the assigned profile's name."""
     data = _config() | {"calls": _CALLS | {"agents": {"mind_alice": "missing"}}}
@@ -165,7 +177,7 @@ def test_personal_call_profile_is_validated(tmp_path: Path) -> None:
     ("fields", "error"),
     [
         pytest.param({"model": "missing"}, "Unknown model.*missing", id="model"),
-        pytest.param({"delegate_to": ["missing"]}, "delegates to unknown agent 'missing'", id="delegate"),
+        pytest.param({"delegate_to": ["bad-name!"]}, "delegates to unknown agent 'bad-name!'", id="delegate"),
     ],
 )
 @pytest.mark.parametrize("override", [False, True], ids=["template", "override"])
@@ -187,42 +199,69 @@ def test_personal_agent_probe_is_validated(
         validate_config(data, agent="research", storage=tmp_path / "storage")
 
 
-def test_personal_agent_probe_allows_possible_unexpanded_delegates(tmp_path: Path) -> None:
-    """Static, self, and possible roster targets remain valid when probing a template offline."""
-    data = _config()
-    template = data["personal_agents"]["mind"]
-    template["agent"]["delegate_to"] = ["research", "mind", "mind_alice", "helper_bob_agent"]
-    data["personal_agents"]["helper"] = {"name": "helper_{username}_agent", "agent": {"display_name": "Helper"}}
-    config = validate_config(data, agent="research", storage=tmp_path / "storage")
-    assert set(config.agents) == {"research"}
-    assert config.authored_model_dump()["personal_agents"] == data["personal_agents"]
-
-
-def test_only_personal_summary_room_check_is_deferred(tmp_path: Path) -> None:
-    """Neither summary model aliases nor other room references are exempt from validation."""
+def test_possible_personal_summary_key_still_needs_a_model(tmp_path: Path) -> None:
+    """Deferring the summary's key does not defer its model lookup."""
     data = _config() | {"room_thread_summary_models": {"mind_alice": "missing"}}
     with pytest.raises(ConfigRuntimeValidationError, match=r"Unknown model for room_thread_summary_models\.mind_alice"):
         validate_config(data, agent="research", storage=tmp_path / "storage")
-    data["room_thread_summary_models"]["mind_alice"] = "default"
-    data["room_models"] = {"unknown_room": "default"}
-    with pytest.raises(ValidationError, match="room_models -> unknown_room"):
-        validate_config(data, agent="research", storage=tmp_path / "storage")
 
 
-@pytest.mark.parametrize("unknown_room", ["#ideas:example.org", "loby"], ids=["outside-alias", "typo"])
-def test_summary_room_keys_are_validated_with_personal_agents(tmp_path: Path, unknown_room: str) -> None:
-    """Unknown room keys and aliases are rejected without rejecting rooms or possible personal agents."""
-    summaries = dict.fromkeys(("mind_alice", "lobby", "#lobby:localhost", "!outside:example.org"), "default")
-    data = _config() | {
-        "rooms": {"lobby": {}},
-        "room_thread_summary_models": summaries | {unknown_room: "default"},
-    }
-    with pytest.raises(ValidationError, match=re.escape(f"room_thread_summary_models -> {unknown_room}")):
-        validate_config(data, agent="research", storage=tmp_path / "storage")
-
-    data["room_thread_summary_models"] = summaries
+def test_rooms_declared_only_by_personal_agents(tmp_path: Path) -> None:
+    """Template and user rooms can be named by key or alias without a provisioned agent."""
+    data = _config()
+    template = data["personal_agents"]["mind"]
+    template["agent"]["rooms"] = ["lobby"]
+    template["users"] = {"@alice:example.org": {"rooms": ["studio"]}}
+    room_refs = ["lobby", "studio", "#lobby:localhost", "#studio:localhost"]
+    data["agents"]["research"].update(tools=["react"], listen={"rooms": room_refs, "tools": ["react"]})
+    data["room_models"] = dict.fromkeys(room_refs, "default")
+    # Without a roster, a bare name like "loby" might also be an old agent name.
+    data["room_thread_summary_models"] = dict.fromkeys([*room_refs, "loby", "!outside:example.org"], "default")
     config = validate_config(data, agent="research", storage=tmp_path / "storage")
-    assert config.room_thread_summary_models == summaries
+    assert config.room_models == data["room_models"]
+    assert config.room_thread_summary_models == data["room_thread_summary_models"]
+    assert config.agents["research"].listen is not None
+    assert config.agents["research"].listen.rooms == room_refs
+    assert not config.managed_room_keys()
+
+
+@pytest.mark.parametrize(
+    ("section", "room"),
+    [("room_models", "nowhere"), ("room_thread_summary_models", "#ideas:example.org")],
+)
+def test_unmanaged_room_references_are_rejected(tmp_path: Path, section: str, room: str) -> None:
+    """A room-only key or foreign summary alias still has to identify a room."""
+    data = _config() | {section: {room: "default"}}
+    with pytest.raises(ValidationError, match=re.escape(f"{section} -> {room}")):
+        validate_config(data, agent="research", storage=tmp_path / "storage")
+
+
+@pytest.mark.parametrize("target", ["router", "mind", "support_team", "bad-name!"])
+@pytest.mark.parametrize("section", ["delegate_to", "teams", "egress_broker", "room_thread_summary_models"])
+def test_impossible_roster_names_are_not_deferred(tmp_path: Path, target: str, section: str) -> None:
+    """Impossible roster names fail in unrelated config, except actual summary rooms or teams."""
+    data = _config() | {"teams": {"support_team": _TEAM | {"agents": ["research"]}}}
+    storage = tmp_path / "storage"
+    if section == "delegate_to":
+        data["agents"]["coordinator"] = _COORDINATOR | {"delegate_to": [target]}
+        error = f"Agent 'coordinator' delegates to unknown agent '{target}'"
+    elif section == "teams":
+        data["teams"]["support_team"]["agents"].append(target)
+        error = f"Team 'support_team' references unknown agent '{target}'"
+    elif section == "egress_broker":
+        data[section] = _egress("research", target)
+        error = f"egress_broker.services.svc.agents references unknown agent(s): {target}"
+    else:
+        data[section] = {target: "default"}
+        if target == "support_team":
+            assert validate_config(data, agent="research", storage=storage).room_thread_summary_models == data[section]
+            return
+        error = f"room_thread_summary_models -> {target}"
+    with pytest.raises(ValidationError, match=re.escape(error)):
+        validate_config(data, agent="research", storage=storage)
+    if section == "room_thread_summary_models":
+        data["rooms"] = {target: {}}
+        assert validate_config(data, agent="research", storage=storage).room_thread_summary_models == data[section]
 
 
 def test_private_member_of_unrelated_team_is_rejected(tmp_path: Path) -> None:
@@ -233,27 +272,34 @@ def test_private_member_of_unrelated_team_is_rejected(tmp_path: Path) -> None:
         validate_config(data, agent="research", storage=tmp_path / "storage")
 
 
-@pytest.mark.parametrize("via", [None, "coordinator", "research"], ids=["target", "direct", "transitive"])
-def test_unexpanded_agent_target_is_rejected(tmp_path: Path, via: str | None) -> None:
-    """Headless cannot target an unexpanded agent or reach one through delegation."""
+def test_unexpanded_agent_reachable_by_transitive_delegation_is_rejected(tmp_path: Path) -> None:
+    """Headless checks delegation through other static agents, not just the selected agent's targets."""
     data = _config()
-    if via is None:
-        target, reason = "mind_alice", "no agent named 'mind_alice' is configured"
-    else:
-        data["agents"]["coordinator"] = deepcopy(_COORDINATOR)
-        if via == "research":
-            data["agents"]["research"]["delegate_to"] = ["coordinator"]
-        target, reason = via, "agent 'coordinator': delegates to unknown agent 'mind_alice'"
-    with pytest.raises(HeadlessConfigError, match=reason):
-        validate_config(data, agent=target, storage=tmp_path / "storage")
+    data["agents"]["coordinator"] = deepcopy(_COORDINATOR)
+    data["agents"]["research"]["delegate_to"] = ["coordinator"]
+    with pytest.raises(HeadlessConfigError, match="agent 'coordinator': delegates to unknown agent 'mind_alice'"):
+        validate_config(data, agent="research", storage=tmp_path / "storage")
 
 
-@pytest.mark.asyncio
-async def test_unexpanded_team_member_is_rejected(tmp_path: Path) -> None:
-    """Headless cannot run the team containing the unexpanded agent."""
+@pytest.mark.parametrize(
+    ("flag", "target", "reason"),
+    [
+        ("--agent", "mind_alice", "no agent named 'mind_alice' is configured"),
+        ("--team", "support_team", "Team 'support_team' references unknown agent 'mind_alice'"),
+        ("--agent", "coordinator", "agent 'coordinator': delegates to unknown agent 'mind_alice'"),
+    ],
+)
+def test_cli_unexpanded(cli: Cli, monkeypatch: pytest.MonkeyPatch, flag: str, target: str, reason: str) -> None:
+    """A run still needs its selected target and all its reachable agents to be configured."""
     data = _config() | {"teams": {"support_team": deepcopy(_TEAM)}}
-    with pytest.raises(HeadlessConfigError, match="Team 'support_team' references unknown agent 'mind_alice'"):
-        await run_team(data, team="support_team", prompt="go", storage=tmp_path / "storage")
+    data["agents"]["coordinator"] = deepcopy(_COORDINATOR)
+    cli.config(data)
+    model = ScriptedProvider()
+    model.install(monkeypatch)
+    error = run_state(cli.invoke("run", "go", flag, target, "--ephemeral"), code=2)["error"]
+    assert error["type"] == "config_error"
+    assert reason in error["message"]
+    assert not model.requests
 
 
 def test_headless_ignores_the_personal_roster_but_rejects_matrix_storage(tmp_path: Path) -> None:

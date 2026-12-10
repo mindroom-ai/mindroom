@@ -739,10 +739,13 @@ class Config(BaseModel):
     @model_validator(mode="after")
     def validate_egress_service_agents(self, info: ValidationInfo) -> Config:
         """Ensure each egress service's `agents` list names configured agents."""
-        if self.personal_agents and _allows_unexpanded_personal_agents(info):
-            return self
+        allow_unexpanded = bool(self.personal_agents) and _allows_unexpanded_personal_agents(info)
         for name, service in self.egress_broker.services.items():
-            unknown_agents = sorted(set(service.agents or ()) - set(self.agents))
+            unknown_agents = sorted(
+                agent_name
+                for agent_name in set(service.agents or ()) - self.agents.keys()
+                if not (allow_unexpanded and self._is_possible_unexpanded_personal_agent_name(agent_name))
+            )
             if unknown_agents:
                 msg = f"egress_broker.services.{name}.agents references unknown agent(s): {', '.join(unknown_agents)}"
                 raise ValueError(msg)
@@ -829,23 +832,29 @@ class Config(BaseModel):
     def validate_delegate_to(self, info: ValidationInfo) -> Config:
         """Ensure delegate_to targets exist."""
         allow_unexpanded = bool(self.personal_agents) and _allows_unexpanded_personal_agents(info)
-        # Headless preflight checks reachable static agents, but never sees the template and override probes.
-        agent_names = self.agents
-        if allow_unexpanded and isinstance(info.context, dict):
-            agent_names = info.context.get("personal_agent_probe_names", ())
-        for agent_name in agent_names:
-            for target in self.agents[agent_name].delegate_to:
-                if target in self.agents or (allow_unexpanded and self._could_be_unexpanded_personal_agent(target)):
-                    continue
-                msg = f"Agent '{agent_name}' delegates to unknown agent '{target}'"
-                raise ValueError(msg)
+        for agent_name, agent_config in self.agents.items():
+            for target in agent_config.delegate_to:
+                if target not in self.agents and not (
+                    allow_unexpanded and self._is_possible_unexpanded_personal_agent_name(target)
+                ):
+                    msg = f"Agent '{agent_name}' delegates to unknown agent '{target}'"
+                    raise ValueError(msg)
         return self
 
-    def _could_be_unexpanded_personal_agent(self, name: str) -> bool:
-        """Check whether any template can produce a missing agent name."""
-        if name in self.teams or name in self.personal_agents or name in RESERVED_ENTITY_NAMES:
-            return False
-        return any(template.matches_agent_name(key, name) for key, template in self.personal_agents.items())
+    def _is_possible_unexpanded_personal_agent_name(self, name: str) -> bool:
+        """Return whether a missing name could belong to an unexpanded personal-agent roster entry.
+
+        Roster entries preserve their onboarded ``agent_name`` even if a template's ``name`` pattern later
+        changes, so rosterless offline validation accepts any valid agent identifier that is not already a
+        team, personal-agent template key, or reserved entity name; production validation (with the roster)
+        remains authoritative.
+        """
+        return (
+            AGENT_NAME_PATTERN.fullmatch(name) is not None
+            and name not in self.teams
+            and name not in self.personal_agents
+            and name not in RESERVED_ENTITY_NAMES
+        )
 
     @model_validator(mode="after")
     def validate_team_agents(self, info: ValidationInfo) -> Config:
@@ -854,7 +863,11 @@ class Config(BaseModel):
         for team_name, team_config in self.teams.items():
             members = team_config.agents
             if allow_unexpanded:
-                members = [name for name in members if name in self.agents]
+                members = [
+                    name
+                    for name in members
+                    if name in self.agents or not self._is_possible_unexpanded_personal_agent_name(name)
+                ]
             self.assert_team_agents_supported(members, team_name=team_name)
         self._allows_unexpanded_team_members = allow_unexpanded
         return self
@@ -1154,12 +1167,25 @@ class Config(BaseModel):
                 raise ValueError(msg)
         return self
 
+    def _unexpanded_personal_agent_room_keys(self) -> set[str]:
+        """Collect managed room keys declared on personal-agent templates and overrides."""
+        room_keys: set[str] = set()
+        for template in self.personal_agents.values():
+            room_keys.update(room for room in template.agent.rooms if is_managed_room_key(room))
+            for overrides in template.users.values():
+                rooms = overrides.get("rooms")
+                if isinstance(rooms, list) and all(isinstance(room, str) for room in rooms):
+                    room_keys.update(room for room in rooms if is_managed_room_key(room))
+        return room_keys
+
     @model_validator(mode="after")
     def validate_room_references_name_rooms(self, info: ValidationInfo) -> Config:
         """Reject a room reference that the runtime cannot map to a room ID."""
         runtime_paths = _context_runtime_paths(info)
         if runtime_paths is None:
             return self
+        allow_unexpanded = bool(self.personal_agents) and _allows_unexpanded_personal_agents(info)
+        extra_managed_rooms = self._unexpanded_personal_agent_room_keys() if allow_unexpanded else frozenset()
         references: list[tuple[str, str | None]] = [("rooms", room) for room in self.rooms]
         for name, agent in self.agents.items():
             references += [(f"agents.{name}.rooms", room) for room in agent.rooms]
@@ -1177,18 +1203,17 @@ class Config(BaseModel):
         ]
         references += [("room_models", room) for room in self.room_models]
         # A summary model may also be keyed by the responding agent or team, for rooms without a configured key.
-        allow_unexpanded = bool(self.personal_agents) and _allows_unexpanded_personal_agents(info)
         references += [
             ("room_thread_summary_models", key)
             for key in self.room_thread_summary_models
             if key not in self.agents
             and key not in self.teams
-            and not (allow_unexpanded and self._could_be_unexpanded_personal_agent(key))
+            and not (allow_unexpanded and self._is_possible_unexpanded_personal_agent_name(key))
         ]
         unknown_rooms = sorted(
             f"{location} -> {room}"
             for location, room in references
-            if room is not None and not names_room(self, room, runtime_paths)
+            if room is not None and not names_room(self, room, runtime_paths, extra_managed_rooms=extra_managed_rooms)
         )
         if unknown_rooms:
             msg = (
