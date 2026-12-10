@@ -154,8 +154,8 @@
     },
     {
       "name": "numeric inline math preserved",
-      "md": "Compute $1 - 2 = -1$, $2x + 3y$, $2 dx$, and $10 \\text{ km}$.",
-      "html": "<p>Compute $1 - 2 = -1$, $2x + 3y$, $2 dx$, and $10 \\text{ km}$.</p>\n"
+      "md": "Compute $1 + 2 = 3$, $2x + 3y$, $2 dx$, and $10 \\text{ km}$.",
+      "html": "<p>Compute $1 + 2 = 3$, $2x + 3y$, $2 dx$, and $10 \\text{ km}$.</p>\n"
     },
     {
       "name": "italicized numeric multiplication preserved",
@@ -186,6 +186,11 @@
       "name": "price range followed by bold rate",
       "md": "It costs $5-10 per seat; rate in **$/unit**.",
       "html": "<p>It costs $5-10 per seat; rate in <strong>$/unit</strong>.</p>\n"
+    },
+    {
+      "name": "bold price range followed by em-dash rate",
+      "md": "Rates from **$5–10 per seat**—$/unit.",
+      "html": "<p>Rates from <strong>$5–10 per seat</strong>—$/unit.</p>\n"
     }
   ]
 }

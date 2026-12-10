@@ -73,6 +73,22 @@ def test_amounts_units_and_ranges_are_literal(price: str) -> None:
     assert match_inline_dollar(source, 0, len(source)) is None
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        "Rates from **$5\u201310 per seat**\u2014$/unit.",
+        "Tickets are $5\u201310; members pay ||$.50||.",
+        "Tickets are $5\u201310 ([$/seat calculator](https://example.org)).",
+        "$1 - 2 = -1$",
+        "$10 - 5 = 5$",
+        "$5-10/x$",
+    ],
+)
+def test_range_prefix_vetoes_even_with_trailing_content(source: str) -> None:
+    """Match Chat's policy that a numeric range prefix is enough to veto math."""
+    assert match_inline_dollar(source, source.index("$"), len(source)) is None
+
+
 @pytest.mark.parametrize("amount", ["5", "5\u201310"])
 def test_currency_word_does_not_pair_with_a_later_rate(amount: str) -> None:
     """A currency word after an amount or range can be followed by prose."""
@@ -106,7 +122,7 @@ def test_price_does_not_consume_dollar_after_inline_opener(source: str, followin
 
 @pytest.mark.parametrize(
     "source",
-    ["**$5-10/mo** —$", "***$5 USD**,$", "___$5__,$", "~~$5~~/$", r"\****$5*** +$"],
+    ["**$5/mo** —$", "***$5 USD**,$", "___$5__,$", "~~$5~~/$", r"\****$5*** +$"],
 )
 def test_completed_formatted_price_is_literal(source: str) -> None:
     """A completed price uses the same marker on both sides of the amount."""
@@ -141,8 +157,9 @@ def test_whitespace_before_left_bracket_keeps_currency_literal(space: str) -> No
 @pytest.mark.parametrize(
     "content",
     [
-        "1 - 2 = -1",
-        "10 - 5 = 5",
+        "x - 2 = -1",
+        "(1 - 2) = -1",
+        "1 + 2 = 3",
         "2^*",
         "1 + x^*",
         "2 * 3",
@@ -152,7 +169,6 @@ def test_whitespace_before_left_bracket_keeps_currency_literal(space: str) -> No
         r"0 \to \ast",
         "1/xy + 1",
         r"5\text{ USD}",
-        "5-10/x",
         "2x + 3y",
         r"2 \int_0^1 x\, dx",
         r"2\, dx\, dy",
@@ -187,8 +203,8 @@ def test_emphasis_cannot_veto_multiplication_or_partial_runs(source: str) -> Non
 
 
 def test_long_whitespace_and_group_runs() -> None:
-    """Price recognition and prose scanning stay linear on long non-price inputs."""
-    content = "5-" + " " * 50_000 + "1" + ",000" * 10_000 + r" + \text{ some words }" * 2_000
+    """Price recognition stays linear when a grouped amount is not a range."""
+    content = "1" + ",000" * 10_000 + " -" + " " * 50_000 + r"\text{ some words }" * 2_000
     source = f"${content}$"
     with cpu_budget(0.5):
         assert match_inline_dollar(source, 0, len(source)) == (len(source), content)

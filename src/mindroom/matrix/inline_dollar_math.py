@@ -37,10 +37,7 @@ def _is_backslash_escaped(source: str, pos: int) -> bool:
 
 
 def _completed_formatted_price(source: str, start: int, rest: str) -> bool:
-    pos = 0
-    for pattern in (_CURRENCY_RANGE_START, _RATE_SUFFIX):
-        if match := pattern.match(rest, pos):
-            pos = match.end()
+    pos = match.end() if (match := _RATE_SUFFIX.match(rest)) else 0
     if pos == len(rest) or (marker := rest[pos]) not in "*_~":
         return False
     end = pos + 1
@@ -63,13 +60,11 @@ def _is_currency_like_inline_math(content: str, source: str, start: int) -> bool
         return False
     after_amount = content[amount.end() :]
     trimmed = after_amount.strip(_DOLLAR_WHITESPACE)
-    range_match = _CURRENCY_RANGE_START.match(trimmed)
-    after_range = trimmed[range_match.end() :] if range_match else trimmed
-    after_range_trimmed = after_range.lstrip(_DOLLAR_WHITESPACE)
     if (
-        not after_range_trimmed
-        or _CURRENCY_WORD_START.match(after_range_trimmed)
-        or _RATE_SUFFIX.fullmatch(after_range)
+        not trimmed
+        or _CURRENCY_WORD_START.match(trimmed)
+        or _RATE_SUFFIX.fullmatch(trimmed)
+        or _CURRENCY_RANGE_START.match(trimmed)
     ):
         return True
     last = content[-1]
