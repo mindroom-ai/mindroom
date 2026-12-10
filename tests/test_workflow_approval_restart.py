@@ -46,7 +46,7 @@ from tests.tool_job_helpers import (
     reserve_job_card,
     wait_for_status,
 )
-from tests.workflow_helpers import NodeFailed, WorkflowStack, workflow_stack
+from tests.workflow_helpers import NodeFailed, WorkflowStack, tool_args, workflow_stack
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -556,6 +556,55 @@ async def test_restarted_approval_charges_only_the_nested_resume_to_its_invoking
     assert node is not None
     await settle_agent(gated.engine, run, node, run.epoch, block=False)
     assert run_usage(gated.store, parent.run_id)["cost_usd"] == pytest.approx(1.38)
+
+
+@pytest.mark.asyncio
+async def test_restarted_approval_does_not_bill_a_script_resume_to_the_original_agent(gated: WorkflowStack) -> None:
+    """A sibling script resume consumes the workflow cap, not the paused agent's cap."""
+    parent = gated.store.get_run(gated.run_id)
+    gated.store.update_run(parent.run_id, parent.epoch, max_cost_usd=2.0)
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    nested = tool_call("workflow_write", "start", action="start", source="def main(args): return 'nested'")
+    gated.child_script(
+        calls(nested, metrics=usage(50_000, 0)),
+        answer("original nested turn", usage(350_000, 0)),
+        calls(tool_call("append", "held", line="approved"), metrics=usage(450_000, 0)),
+    )
+    args = _PROMPT | {"max_cost_usd": 1.0}
+    await gated.submit("@0", "agent", args)
+    await gated.until(lambda: any(r.state is WorkflowRunState.RUNNING for r in gated.store.child_runs(parent.run_id)))
+    [child] = gated.store.child_runs(parent.run_id)
+    gated.run_id = child.run_id
+    assert await gated.result("@0", "agent", _PROMPT) == "original nested turn"
+    await gated.finish_attempt(result="original nested report")
+    gated.run_id = parent.run_id
+    await gated.until(lambda: cards.asked == ["held"])
+    delegate = delegation_child(gated.node_job("@0")).delegation_id
+
+    gated.child_script(answer("script's nested turn", usage(350_000, 0)))
+    resume = tool_args("workflow", "workflow_write", action="resume", run_id=child.run_id, rerun=["n1"])
+    resumed = await gated.submit("@1", "tool", resume)
+    await gated.until(lambda: gated.store.get_run(child.run_id).attempt == 2)
+    gated.run_id = child.run_id
+    assert await gated.result("@0", "agent", _PROMPT) == "script's nested turn"
+    await gated.finish_attempt(result="script's nested report")
+    gated.run_id = parent.run_id
+    assert (await gated.settled(resumed)).state == "completed"
+    assert (live := lookup_workflow_budget_binding(parent.run_id)) is not None
+    assert live.budget.total_spend_usd == pytest.approx(1.20)
+    assert live.budget.remaining_for_child(delegate) == pytest.approx(0.15)
+
+    await gated.kill()
+    await gated.continue_agents()
+    assert (rebuilt := lookup_workflow_budget_binding(parent.run_id)) is not None
+    assert rebuilt.budget.total_spend_usd == pytest.approx(1.20)
+    assert rebuilt.budget.remaining_for_child(delegate) == pytest.approx(0.15)
+    assert gated.node_job("@0").status == "awaiting_approval"
+    assert await gated.recover() == [parent.run_id]
+    gated.child_script(answer("sent", usage(50_000, 0)))
+    await cards.decide("held")
+    assert await gated.result("@0", "agent", args) == "sent"
+    assert gated.counting_tool.lines == ["approved"]
 
 
 @pytest.mark.asyncio

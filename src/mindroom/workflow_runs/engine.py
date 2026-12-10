@@ -476,7 +476,8 @@ class WorkflowEngine:
     ) -> Iterator[tuple[str, str | None, UsageTotals]]:
         """Partition a run's settled charges without billing a resume's spend to the original caller."""
         for callers, used in summary.by_budget_callers.items():
-            key = ":".join(("settled", run_id, *(delegate for _, delegate in callers)))
+            key = ":".join(("settled", run_id, *(delegate or f"scope:{parent}" for parent, delegate in callers)))
+            # An explicit None means the script resumed the run; only an absent edge falls back to the starter.
             yield key, dict(callers).get(scope, original_caller), used
 
     def _seed_settled_budget(

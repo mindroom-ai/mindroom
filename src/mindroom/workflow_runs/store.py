@@ -128,7 +128,8 @@ _RUN_TREE = (
 type WorkflowConnection = sqlite3.Connection | PostgresConnection
 type WorkflowRow = sqlite3.Row | dict[str, Any]
 type UsageTotals = dict[str, float | bool]
-type _BudgetCallers = tuple[tuple[str, str], ...]
+# A resume edge has an enclosing workflow and, only for agent calls, a delegation.
+type _BudgetCallers = tuple[tuple[str, str | None], ...]
 _BUDGET_CALLERS = "_budget_callers"
 _OWNER_DELEGATION_SEPARATOR = ":delegate:"
 
@@ -1374,7 +1375,7 @@ def open_workflow_run_store(
 
 
 def _usage_owner(connection: WorkflowConnection, run_id: str) -> tuple[tuple[str, str] | None, _BudgetCallers]:
-    """Follow nested ownership and capture any agent-resume edges on the way to the reporting owner."""
+    """Follow nested ownership and capture resume edges on the way to the reporting owner."""
     seen: set[str] = set()
     callers = []
     while run_id not in seen:
@@ -1385,9 +1386,9 @@ def _usage_owner(connection: WorkflowConnection, run_id: str) -> tuple[tuple[str
             break
         if (parent := nested_owner_parent(owner, row["parent_run_id"])) is None:
             return (run_id, owner), tuple(callers)
-        _, marker, delegate = owner.rpartition(_OWNER_DELEGATION_SEPARATOR)
-        if marker and owner.startswith(NESTED_CALLER_OWNER_PREFIX):
-            callers.append((parent, delegate))
+        if owner.startswith(NESTED_CALLER_OWNER_PREFIX):
+            _, marker, delegate = owner.rpartition(_OWNER_DELEGATION_SEPARATOR)
+            callers.append((parent, delegate if marker else None))
         run_id = parent
     return None, tuple(callers)
 
