@@ -47,7 +47,7 @@ from mindroom.event_sources import (
 from mindroom.hooks.types import format_hook_source
 from mindroom.logging_config import get_logger
 from mindroom.matrix.history_visibility import RoomHistory
-from mindroom.matrix.reserved_content import MINDROOM_RESERVED_PREFIXES, reserved_content_keys
+from mindroom.matrix.reserved_content import MINDROOM_RESERVED_PREFIXES, validate_plugin_content_keys
 from mindroom.matrix.room_power import ROOM_ADMIN_POWER_LEVEL, send_power_level, user_power_level
 from mindroom.matrix.room_thread_mode import reconcile_room_thread_mode
 from mindroom.oauth.credential_lifecycle import resolve_oauth_credential_context
@@ -522,10 +522,6 @@ async def _workspace_terminals(
     return await asyncio.to_thread(agent_terminals, workspace.name, workspace.config, paths, identity, create=create)
 
 
-# Matrix's own content keys are those without a namespace, such as `body` and `msgtype`, and those under these.
-_MATRIX_KEY_PREFIXES = ("m.", "org.matrix.")
-
-
 @dataclass(frozen=True)
 class RoomMessenger:
     """Posts to one room as a MindRoom account for a route whose caller is joined to it, never as any person's account.
@@ -601,23 +597,17 @@ class RoomMessenger:
         it goes, or which message it edits; a MindRoom key would claim metadata such as its requester, and another
         plugin's key a card that plugin's clients trust.
         """
-        extra = dict(content or {})
-        if matrix_keys := sorted(key for key in extra if "." not in key or key.startswith(_MATRIX_KEY_PREFIXES)):
-            raise HTTPException(400, f"content must not set Matrix's own keys ({', '.join(matrix_keys)}).")
         plugins = config_plugins(bot.config, bot.runtime_paths)
-        # A namespace this plugin reserves is its own even when another plugin reserves it too, as plugins of one
-        # family sharing a namespace do; a narrower one another plugin reserves inside it stays that plugin's.
-        own = {
-            namespace
-            for plugin in plugins.loaded_plugins
-            if plugin.name == self._plugin_name
-            for namespace in plugin.reserved_namespaces
-        }
-        others = (namespace for namespace in plugins.reserved_namespaces if namespace not in own)
-        if reserved := reserved_content_keys(extra, (*MINDROOM_RESERVED_PREFIXES, *others)):
-            msg = f"content must not set keys MindRoom or another plugin reserves ({', '.join(reserved)})."
-            raise HTTPException(400, msg)
-        return extra
+        try:
+            return validate_plugin_content_keys(
+                content,
+                disallowed_prefixes=(
+                    *MINDROOM_RESERVED_PREFIXES,
+                    *plugins.reserved_namespaces_except(self._plugin_name),
+                ),
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
     async def _send(
         self,

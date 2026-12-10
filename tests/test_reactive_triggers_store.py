@@ -397,7 +397,7 @@ def test_target_and_record_origin_validations() -> None:
 
 
 def test_store_requires_control_state_and_initializes_delete_schema(tmp_path: Path) -> None:
-    """The store requires control state and initializes a DELETE-mode database at schema version 7."""
+    """The store requires control state and initializes a DELETE-mode database at schema version 8."""
     paths = _runtime_paths(tmp_path)
     no_control = replace(paths, control_state_root=None)
     with pytest.raises(ReactiveTriggerStoreError):
@@ -414,7 +414,7 @@ def test_store_requires_control_state_and_initializes_delete_schema(tmp_path: Pa
         journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
         assert journal_mode == "delete"
         version = conn.execute("SELECT version FROM schema_version").fetchone()[0]
-        assert version == 7
+        assert version == 8
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         assert {"github_pr_checkpoints", "script_check_checkpoints", "applied_migrations"} <= tables
 
@@ -428,7 +428,7 @@ def test_store_migrates_uncheckpointed_wal(tmp_path: Path, monkeypatch: pytest.M
         assert legacy.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
         legacy.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
         legacy.execute("BEGIN")
-        assert legacy.execute("SELECT version FROM schema_version").fetchone() == (7,)
+        assert legacy.execute("SELECT version FROM schema_version").fetchone() == (8,)
         database_before_write = store.db_path.read_bytes()
         record = store.create_trigger(_make_record(trigger_id="uncheckpointed"))
         assert store.db_path.read_bytes() == database_before_write
@@ -473,7 +473,7 @@ def test_v6_receipt_migration_preserves_data_and_indexes_exact_lookup(
 
     upgraded = ReactiveTriggerStore(paths)
     with closing(sqlite3.connect(upgraded.db_path)) as conn:
-        assert conn.execute("SELECT version FROM schema_version").fetchone() == (7,)
+        assert conn.execute("SELECT version FROM schema_version").fetchone() == (8,)
         assert conn.execute("SELECT COUNT(*) FROM trigger_firings").fetchone() == (2,)
 
     statements: list[str] = []
@@ -1569,7 +1569,7 @@ def test_schema_v1_migrates_to_v2_preserving_rows_and_rejects_unknown_version(tm
 
     store = ReactiveTriggerStore(paths)
     with closing(sqlite3.connect(db_path)) as conn:
-        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 7
+        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 8
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         assert {"github_pr_checkpoints", "script_check_checkpoints", "applied_migrations"} <= tables
 
@@ -1765,3 +1765,47 @@ def test_pr_closed_and_expired_watches_do_not_consume_owner_quotas(tmp_path: Pat
     store.create_trigger(expired_pr, max_github_pr_per_owner=1)
     fresh_pr = _pr_rec("gh_pr_fresh", 4, created_at=1200.0)
     store.create_trigger(fresh_pr, max_github_pr_per_owner=1)
+
+
+def test_event_source_notice_alias_reservation_and_pruning(tmp_path: Path) -> None:
+    """The winning intent is immutable and pending rows outlive delivered receipts."""
+    store = ReactiveTriggerStore(_runtime_paths(tmp_path))
+    key = ("acme", _OWNER, _ROOM_A, "enrolled")
+    alias = ("acme", "@bridge:example.org", _ROOM_A, key[3])
+    owners = (key[1], alias[1])
+    prepared = {
+        "payload_digest": "digest",
+        "sender_user_id": "@poster:example.org",
+        "device_id": "device",
+        "frozen_content_json": "{}",
+    }
+    first, reserved = store.reserve_event_source_notice(alias, owners, "acme", transaction_id="first", **prepared)
+    assert reserved
+    existing, reserved = store.reserve_event_source_notice(key, owners, "acme", transaction_id="second", **prepared)
+    assert not reserved
+    assert existing == first
+    assert store.get_event_source_notice(key, owners, "other") is None
+
+    # A formerly separate owner can become an alias after each has a ledger row. Never pick one arbitrarily.
+    store.reserve_event_source_notice(key, (key[1],), "acme", transaction_id="second", **prepared)
+    with pytest.raises(ReactiveTriggerStoreError, match="Ambiguous"):
+        store.get_event_source_notice(key, owners, "acme", receipt_only=True)
+    with pytest.raises(ReactiveTriggerStoreError, match="Ambiguous"):
+        store.reserve_event_source_notice(key, owners, "acme", transaction_id="third", **prepared)
+
+    with pytest.raises(ReactiveTriggerStoreError, match="reserved delivery"):
+        store.mark_event_source_notice_delivered(alias, "acme", "wrong", "$notice")
+    store.mark_event_source_notice_delivered(alias, "acme", "first", "$notice")
+    delivered = store.get_event_source_notice(alias, (alias[1],), "acme")
+    assert delivered is not None
+    assert delivered["frozen_content_json"] is None
+    with pytest.raises(sqlite3.IntegrityError), closing(sqlite3.connect(store.db_path)) as conn, conn:
+        conn.execute("UPDATE event_source_notices SET frozen_content_json = NULL WHERE status = 'pending'")
+
+    expiry = delivered["updated_at"] + trigger_store_module.FIRING_RETENTION_SECONDS
+    assert store.prune_old_firings(now=expiry) == 0
+    assert store.get_event_source_notice(alias, (alias[1],), "acme") == delivered
+    assert store.prune_old_firings(now=expiry + 1) == 0
+    pending = store.get_event_source_notice(key, owners, "acme")
+    assert pending is not None
+    assert (pending["status"], pending["transaction_id"]) == ("pending", "second")

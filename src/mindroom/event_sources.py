@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 from uuid import uuid4
 
 from mindroom.config.triggers import EVENT_SOURCE_ID_PATTERN
 from mindroom.logging_config import get_logger
+from mindroom.matrix.reserved_content import MINDROOM_RESERVED_PREFIXES, validate_plugin_content_keys
+from mindroom.matrix_identifiers import is_concrete_matrix_user_id, storable_text
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Mapping
+    from collections.abc import Callable, Collection
 
     import nio
 
@@ -33,6 +37,10 @@ __all__ = [
     "EventSourceEmitter",
     "EventSourceFiringStatus",
     "EventSourceInactiveError",
+    "EventSourceNoticeError",
+    "EventSourceNoticeErrorReason",
+    "EventSourceNoticeReceipt",
+    "EventSourceNoticeState",
     "EventSourceReceiptReadError",
     "EventSourceRegistry",
     "ExternalBindingValue",
@@ -57,6 +65,18 @@ type ExternalBindingValue = str | bool | int
 EventSourceDeliveryState = Literal["pending", "delivered", "not_delivered"]
 EventSourceFiringStatus = Literal["pending", "claimed", "delivered", "triaged_no", "failed", "skipped"]
 
+EventSourceNoticeState = Literal["pending", "delivered", "unknown"]
+EventSourceNoticeErrorReason = Literal[
+    "owner_not_human",
+    "owner_not_joined",
+    "payload_conflict",
+    "poster_unavailable",
+    "pinned_sender_unavailable",
+    "room_state_unreadable",
+    "store_unavailable",
+    "send_failed",
+]
+
 
 def event_source_hook_source(source_id: str) -> str:
     """Return the canonical ``hook_source`` provenance string for a reactive external event source."""
@@ -74,6 +94,30 @@ class EventSourceInactiveError(RuntimeError):
 
 class EventSourceReceiptReadError(RuntimeError):
     """Raised when the delivery receipt ledger cannot be read."""
+
+
+class EventSourceNoticeError(RuntimeError):
+    """A notice refusal or an operational failure, with a machine-readable reason and retry hint."""
+
+    def __init__(self, reason: EventSourceNoticeErrorReason, *, retry: bool) -> None:
+        """Set the reason and whether retrying the same notice may succeed."""
+        self.reason = reason
+        self.retry = retry
+        super().__init__(f"Event source notice: {reason}")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class EventSourceNoticeReceipt:
+    """Payload-free ledger state for one notice identity; unknown is not proof of non-delivery."""
+
+    source_id: str
+    room_id: str
+    event_id: str
+    state: EventSourceNoticeState
+    matrix_event_id: str | None
+    created_at: float | None
+    updated_at: float | None
+    retention_seconds: int
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -128,6 +172,57 @@ class _EventSourceReceiptHandler(Protocol):
         trigger_id: str | None,
         room_id: str | None,
     ) -> EventSourceDeliveryReceipts: ...
+
+
+class _EventSourceNoticeHandler(Protocol):
+    async def __call__(
+        self,
+        emitter: EventSourceEmitter,
+        *,
+        owner_user_id: str,
+        room_id: str,
+        event_id: str,
+        text: str,
+        thread_id: str | None,
+        content: Mapping[str, object],
+    ) -> str: ...
+
+
+class _EventSourceNoticeReceiptHandler(Protocol):
+    async def __call__(
+        self,
+        emitter: EventSourceEmitter,
+        *,
+        owner_user_id: str,
+        room_id: str,
+        event_id: str,
+    ) -> EventSourceNoticeReceipt: ...
+
+
+def _notice_scope(owner_user_id: str, room_id: str, event_id: str) -> tuple[str, str, str]:
+    owner = _receipt_arg(owner_user_id, "owner_user_id")
+    if not is_concrete_matrix_user_id(owner) or storable_text(owner) is None:
+        msg = "owner_user_id must be a Matrix user ID"
+        raise ValueError(msg)
+    room = _receipt_arg(room_id, "room_id")
+    event = _receipt_arg(event_id, "event_id")
+    if storable_text(room) is None or storable_text(event) is None:
+        msg = "room_id and event_id must be valid UTF-8 text"
+        raise ValueError(msg)
+    return owner, room, event
+
+
+def _notice_content(content: Mapping[str, object] | None) -> dict[str, object]:
+    if content is not None and not isinstance(content, Mapping):
+        msg = "content must be a JSON mapping"
+        raise ValueError(msg)
+    extra = validate_plugin_content_keys(content, disallowed_prefixes=MINDROOM_RESERVED_PREFIXES)
+    try:
+        # Take a detached snapshot before the first await, including nested objects.
+        return json.loads(json.dumps(extra, allow_nan=False, ensure_ascii=False).encode())
+    except (TypeError, ValueError, RecursionError) as exc:
+        msg = "content must be a strict JSON mapping"
+        raise ValueError(msg) from exc
 
 
 def _receipt_arg(value: str, name: str) -> str:
@@ -424,10 +519,76 @@ class EventSourceEmitter:
         self._require_active()
         return result
 
-    def _require_active(self) -> None:
-        if not self._registry._is_active_token(self.source_id, self.token):
+    async def deliver_notice(
+        self,
+        *,
+        owner_user_id: str,
+        room_id: str,
+        event_id: str,
+        text: str,
+        thread_id: str | None = None,
+        content: Mapping[str, object] | None = None,
+    ) -> str:
+        """Deliver a neutral, idempotent room notice for a plugin-authorized owner and return its Matrix event ID."""
+        self._require_active()
+        owner, room, event = _notice_scope(owner_user_id, room_id, event_id)
+        _receipt_arg(text, "text")
+        if storable_text(text) is None:
+            msg = "text must be valid UTF-8 text"
+            raise ValueError(msg)
+        if thread_id is not None:
+            thread_id = _receipt_arg(thread_id, "thread_id")
+            if (
+                not thread_id.startswith("$")
+                or len(thread_id) == 1
+                or storable_text(thread_id) is None
+                or any(char.isspace() for char in thread_id)
+            ):
+                msg = "thread_id must be a Matrix event ID"
+                raise ValueError(msg)
+        extra = _notice_content(content)
+        handler = self._registry._notice_handler
+        if handler is None:
+            raise EventSourceNoticeError("store_unavailable", retry=True)  # noqa: EM101 - Reason code, not a message.
+        result = await handler(
+            self,
+            owner_user_id=owner,
+            room_id=room,
+            event_id=event,
+            text=text,
+            thread_id=thread_id,
+            content=extra,
+        )
+        self._require_active()
+        return result
+
+    async def notice_receipt(
+        self,
+        *,
+        owner_user_id: str,
+        room_id: str,
+        event_id: str,
+    ) -> EventSourceNoticeReceipt:
+        """Look up one retained notice for this source, owner and room, without reading Matrix."""
+        self._require_active()
+        owner, room, event = _notice_scope(owner_user_id, room_id, event_id)
+        handler = self._registry._notice_receipt_handler
+        if handler is None:
+            msg = "Event source notice receipt handler is unavailable"
+            raise EventSourceReceiptReadError(msg)
+        result = await handler(self, owner_user_id=owner, room_id=room, event_id=event)
+        self._require_active()
+        return result
+
+    def _is_active(self) -> bool:
+        return self._registry._active_registration(self.source_id, self.token) is not None
+
+    def _require_active(self) -> _RegisteredEventSource:
+        registration = self._registry._active_registration(self.source_id, self.token)
+        if registration is None:
             msg = f"Event source {self.source_id!r} emitter is no longer active"
             raise EventSourceInactiveError(msg)
+        return registration
 
 
 @dataclass(frozen=True, slots=True)
@@ -445,10 +606,15 @@ class EventSourceRegistry:
         config_provider: Callable[[], Config],
         emit_handler: _EventSourceEmitHandler,
         receipt_handler: _EventSourceReceiptHandler | None = None,
+        *,
+        notice_handler: _EventSourceNoticeHandler | None = None,
+        notice_receipt_handler: _EventSourceNoticeReceiptHandler | None = None,
     ) -> None:
         self._config_provider = config_provider
         self._emit_handler = emit_handler
         self._receipt_handler = receipt_handler
+        self._notice_handler = notice_handler
+        self._notice_receipt_handler = notice_receipt_handler
         self._lock = threading.RLock()
         self._entries: dict[str, _RegisteredEventSource] = {}
 
@@ -519,8 +685,8 @@ class EventSourceRegistry:
             entry = self._entries.get(source_id)
             return entry.emitter if entry is not None and entry.owner_plugin == plugin_name else None
 
-    def _is_active_token(self, source_id: str, token: str) -> bool:
-        """Return whether token still matches the active registration for source_id."""
+    def _active_registration(self, source_id: str, token: str) -> _RegisteredEventSource | None:
+        """Return the source and its owning plugin only for the active emitter token."""
         with self._lock:
             entry = self._entries.get(source_id)
-            return entry is not None and entry.emitter.token == token
+            return entry if entry is not None and entry.emitter.token == token else None

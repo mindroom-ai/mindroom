@@ -393,7 +393,7 @@ def test_sqlite_migration_to_v6_preserves_existing_data(tmp_path: Path, legacy_v
 
     upgraded = ReactiveTriggerStore(paths)
     with closing(sqlite3.connect(upgraded.db_path)) as conn:
-        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 7
+        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 8
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         assert {
             "github_pr_checkpoints",
@@ -413,6 +413,27 @@ def test_sqlite_migration_to_v6_preserves_existing_data(tmp_path: Path, legacy_v
         conn.commit()
     with pytest.raises(ReactiveTriggerStoreError, match="Unsupported reactive triggers schema version: 99"):
         ReactiveTriggerStore(paths)
+
+
+def test_schema_v7_migration_creates_notice_ledger_without_rewriting_checkpoints(tmp_path: Path) -> None:
+    """A v7 primary database only needs additive DDL to support notices."""
+    paths = _paths(tmp_path)
+    store = ReactiveTriggerStore(paths)
+    checkpoint = _sc_cp(state={"cursor": 3}, errors=2, code="timeout")
+    rule = store.create_trigger(_sc_rule(), initial_script_check_checkpoint=checkpoint)
+    with closing(sqlite3.connect(store.db_path)) as conn, conn:
+        conn.execute("DROP TABLE event_source_notices")
+        conn.execute("UPDATE schema_version SET version = 7")
+        old_checkpoint = conn.execute("SELECT * FROM script_check_checkpoints").fetchall()
+    upgraded = ReactiveTriggerStore(paths)
+    assert upgraded.get_trigger(rule.trigger_id) == rule
+    with closing(sqlite3.connect(upgraded.db_path)) as conn:
+        assert conn.execute("SELECT version FROM schema_version").fetchone() == (8,)
+        assert conn.execute("SELECT * FROM script_check_checkpoints").fetchall() == old_checkpoint
+        assert conn.execute("SELECT * FROM event_source_notices").fetchall() == []
+        assert "idx_event_source_notices_prune" in {
+            row[1] for row in conn.execute("PRAGMA index_list(event_source_notices)")
+        }
 
 
 def _assert_legacy_script_health(store: ReactiveTriggerStore, original: ScriptCheckCheckpoint) -> None:

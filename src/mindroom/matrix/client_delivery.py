@@ -461,6 +461,7 @@ async def send_frozen_outcome(
     message_type: str = "m.room.message",
     operation: str = "send_message",
     transaction_id: str | None = None,
+    write_allowed: Callable[[], bool] | None = None,
     transient_failure_recoverable: bool = False,
 ) -> MatrixSendOutcome:
     """Replay a durable payload as frozen, with only the usual wire encoding of tool markers."""
@@ -476,7 +477,7 @@ async def send_frozen_outcome(
         message_type=message_type,
         operation=operation,
         transaction_id=transaction_id,
-        write_allowed=None,
+        write_allowed=write_allowed,
         transient_failure_recoverable=transient_failure_recoverable,
     )
 

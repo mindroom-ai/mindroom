@@ -110,6 +110,10 @@ _EXPORTS = [
     "EventSourceEmitter",
     "EventSourceFiringStatus",
     "EventSourceInactiveError",
+    "EventSourceNoticeError",
+    "EventSourceNoticeErrorReason",
+    "EventSourceNoticeReceipt",
+    "EventSourceNoticeState",
     "EventSourceReceiptReadError",
     "File",
     "FinalResponseDraft",
@@ -318,6 +322,8 @@ _SIGNATURES = {
         "default_thread_key_from_event, default_reopen_on_fire, private_room_only, default_max_fires_per_hour)"
     ),
     "EventSourceEmitter": "(source_id, token)",
+    "EventSourceNoticeError": "(reason, *, retry)",
+    "EventSourceNoticeReceipt": "(*, source_id, room_id, event_id, state, matrix_event_id, created_at, updated_at, retention_seconds)",
     "File": "(*, id, url, filepath, content, mime_type, file_type, filename, size, format, name, metadata)",
     "FinalResponseDraft": "(response_text, response_kind, envelope)",
     "FinalResponseTransformContext": f"({_HOOK}, draft, *, {_HOOK_HELPERS})",
@@ -649,6 +655,8 @@ _MEMBERS = {
         "check_history_access": "(self, ctx, *, rule, event)",
     },
     "mindroom.plugin_api.EventSourceEmitter": {
+        "deliver_notice": "(self, *, owner_user_id, room_id, event_id, text, thread_id, content)",
+        "notice_receipt": "(self, *, owner_user_id, room_id, event_id)",
         "delivery_receipts": "(self, *, owner_user_id, event_id, dedupe_key, trigger_id, room_id)",
         "emit": (
             "(self, *, kind, event_id, text, title, summary, actor, thread_key, data, timestamp, "
@@ -856,7 +864,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 62), "e0f5316da45e8e980d977d13035d5a0c0d692094e627daf2aeffa5d685f88ce4")
+_PINNED_VERSION = ((1, 63), "44302177bd7448949972dded880483d089d69e0e2c180d66c2f3f91491b7f0f6")
 
 
 def _is_enum(obj: object) -> bool:
@@ -1060,6 +1068,10 @@ def test_event_source_receipt_types_resolve_runtime_annotations() -> None:
         == plugin_api.EventSourceFiringStatus
         == Literal["pending", "claimed", "delivered", "triaged_no", "failed", "skipped"]
     )
+    notice = get_type_hints(plugin_api.EventSourceNoticeReceipt)
+    assert notice["state"] == plugin_api.EventSourceNoticeState == Literal["pending", "delivered", "unknown"]
+    assert get_type_hints(plugin_api.EventSourceEmitter.deliver_notice)["return"] is str
+    assert get_type_hints(plugin_api.EventSourceEmitter.notice_receipt)["return"] is plugin_api.EventSourceNoticeReceipt
     assert response["receipts"] == tuple[plugin_api.EventSourceDeliveryReceipt, ...]
     assert response["outcome"] == Literal["found", "unknown"]
     assert (

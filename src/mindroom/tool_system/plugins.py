@@ -354,6 +354,16 @@ class ConfigPlugins:
         """Return the content-key and event-type prefixes reserved by the configured plugins the generation loaded."""
         return tuple(namespace for plugin in self.loaded_plugins for namespace in plugin.reserved_namespaces)
 
+    def reserved_namespaces_except(self, plugin_name: str | None) -> tuple[str, ...]:
+        """Return namespaces the sending plugin does not own, including narrower ones another plugin owns."""
+        own = {
+            namespace
+            for plugin in self.loaded_plugins
+            if plugin.name == plugin_name
+            for namespace in plugin.reserved_namespaces
+        }
+        return tuple(namespace for namespace in self.reserved_namespaces if namespace not in own)
+
     @cached_property
     def oauth_providers(self) -> Mapping[str, OAuthProvider]:
         """Return the built-in, MCP, and configured plugins' OAuth providers; a plugin whose callback fails is skipped."""
