@@ -218,7 +218,7 @@ def test_detach_returns_accepted_snapshot(cli: Cli, monkeypatch: pytest.MonkeyPa
         assert settled["status"] == "finished"
         return message
 
-    monkeypatch.setattr(headless_worker.json, "load", receive_after_settlement)
+    monkeypatch.setattr(json, "load", receive_after_settlement)
     accepted = run_state(cli.invoke("run", "hello", "-a", "coder", "-c", str(path), "--detach"))
     assert accepted["status"] == "running"
     assert accepted["ok"] is None
