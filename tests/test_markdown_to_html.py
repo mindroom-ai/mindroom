@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import pytest
 
-from mindroom.matrix.inline_dollar_math import match_inline_dollar
 from mindroom.matrix.message_builder import markdown_to_html
 from mindroom.tool_system.events import ensure_visible_tool_marker_spacing
 from tests.cpu_budget_helpers import cpu_budget
@@ -183,198 +182,6 @@ def test_non_math_markdown_escaping_behavior_is_unchanged() -> None:
     assert "<p>outside _ math</p>" in html
 
 
-@pytest.mark.parametrize(
-    "content",
-    [
-        r"e^{i\pi}+1=0",
-        "x^2",
-        "2*x",
-        "2_n",
-        "2(a + b)",
-        "2(ab + bc + ca)",
-        "2sin(x)",
-        "2 sin(x)",
-        r"2 \sin x",
-        r"2 \text{ meters}",
-        "2_{x {loose words} more words}",
-        "2 log_2 x",
-        "2 sin^2 x",
-        "2 e^x dx",
-        "2 x^2 dx",
-        "2 e^{-x} dx",
-        r"2 e^{x\, + 1} dx",
-        "2 x_i dx",
-        r"2 \int_0^1 x\, dx",
-        r"2 \int x\, dx = x^2 + C",
-        r"2 \int x dx = x^2 + C",
-        r"2 \times xy",
-        r"2 xy \times 3",
-        r"2 \sin x = 1",
-        r"2 xy + {\pi}",
-        r"2 \oint_C z^2\, dz",
-        ".99x^2",
-        "1 - 2 = -1",
-        "1 + 2 = 3",
-        "0 < x < 1",
-        r"100\text{ USD}",
-        r"2\sin(x)",
-        r"2x\, dx + dy = 0",
-        "2y dx + 3x dy = 0",
-        r"2y \, dx + 3x \, dy = 0",
-        r"2 x^2\, dx",
-        "2 e^{x + 1} dx",
-        r"2x \in ]0,\,1[",
-        "1/2",
-        "2x/y",
-        "2 ~",
-        "5-10/x",
-        "5-10/x + 1",
-        r"5-10/hr (x + 1)\, \times 3",
-        r"5 + \(x",
-        r"5 + \[x",
-        "10 x + 5",
-        "a + b",
-        r"a \$ b",
-        r"x\$",
-        r"x\\",
-        r"a \` b",
-        r"5 \/",
-        "5-\x8510",
-    ],
-)
-def test_inline_dollar_match_preserves_math_content(content: str) -> None:
-    """Valid math, including numeric-leading math, is captured without unescaping it."""
-    source = f"${content}$"
-    assert match_inline_dollar(source, 0, len(source)) == (len(source), content)
-
-
-@pytest.mark.parametrize(
-    "source",
-    [
-        "$1234$",
-        "$1,000.00$",
-        "$1.000,00$",
-        "$.99$",
-        "$.50$",
-        "$5 USD$",
-        "$5usd!$",
-        "$5 dollars$",
-        "$19.99/mo$",
-        "$5-10$",
-        "$5-10/mo$",
-        "$5\u201310$",
-        "$5-\ufeff10$",
-        "$5-$10$",
-        r"$5-\$10$",
-        "$10 /$",
-        "$10 ($)",
-        "$10 [$]",
-        "$10 {$}",
-        "$10 [__CA$/unit__]",
-        "$10 (~~ABC$~~)",
-        "$5, **$/unit**",
-        "$5-10/seat (**CA$/seat**)",
-        r"$5 \\/$",
-        "$5/$",
-        "$5+$10$",
-        "$12.50 on `$HOME/app` and $4.00.",
-        "$5 \u2014 CA$/unit",
-        "$5 - CA$/unit",
-        "$5:C$/unit",
-        "$5 to **$/unit**",
-        "$5 on ($/unit)",
-        "$5 on items/$",
-        "$5 per item (**CA$**)",
-        "$5 per item (US$)",
-        "$5 ($)",
-    ],
-)
-def test_inline_dollar_match_rejects_currency_like_spans(source: str) -> None:
-    """Positive currency evidence leaves the candidate to regular Markdown parsing."""
-    assert match_inline_dollar(source, 0, len(source)) is None
-
-
-@pytest.mark.parametrize(
-    ("source", "start"),
-    [
-        ("$", 0),
-        ("$\tx$", 0),
-        ("$x\t$", 0),
-        ("$\u00a0x$", 0),
-        ("$x\u00a0$", 0),
-        ("a$x^2$", 1),
-        ("$$x$$", 0),
-        ("$$x$", 1),
-        ("$x$$", 0),
-        (r"\$x^2$", 1),
-        (r"\$5\$", 1),
-        ("$a$b + c$", 0),
-        ("$a $+ c$", 0),
-        ("$a `b` c$", 0),
-        (r"$a \\`b` c$", 0),
-        ("$a\nb$", 0),
-        ("$a\rb$", 0),
-        ("$a\\\nb$", 0),
-        ("$a\\\rb$", 0),
-    ],
-)
-def test_inline_dollar_match_stops_at_invalid_boundaries(source: str, start: int) -> None:
-    """Invalid delimiters cannot be bypassed to reach a later dollar."""
-    assert match_inline_dollar(source, start, len(source)) is None
-
-
-def test_inline_dollar_match_respects_the_parser_range() -> None:
-    """Do not read delimiters or their neighbors past the inline parser's limit."""
-    source = r"\\$x^2$tail"
-    assert match_inline_dollar(source, 2, 6) is None
-    assert match_inline_dollar(source, 2, 7) == (7, "x^2")
-    assert match_inline_dollar(source, -1, 7) is None
-    assert match_inline_dollar(source, 7, 7) is None
-    assert match_inline_dollar("$x$", 0, 99) == (3, "x")
-
-
-@pytest.mark.parametrize(
-    ("source", "content"),
-    [
-        ("*$2*3$*", "2*3"),
-        ("**$2* (3)$**", "2* (3)"),
-        ("*$2 * (3)$*", "2 * (3)"),
-        ("(**foo**), $5**$", "5**"),
-        ("**foo** $5**$", "5**"),
-        ("foo_bar $5_$", "5_"),
-        ("$10^6$/s", "10^6"),
-        ("$2 + 2$/unit", "2 + 2"),
-        ("$5 + C$/s", "5 + C"),
-        ("$2x$/s", "2x"),
-        ("$5 - C$/s", "5 - C"),
-        ("$5 [$/", "5 ["),
-        ("$5 [CA$)", "5 [CA"),
-        ("$5 (****CA$/unit", "5 (****CA"),
-        (r"$5 \(CA$/unit", r"5 \(CA"),
-        ("$2x [$", "2x ["),
-        ("$2x {$", "2x {"),
-        ("$5 — **CA$", "5 — **CA"),
-    ],
-)
-def test_inline_dollar_match_keeps_math_near_formatting_and_units(source: str, content: str) -> None:
-    """Price recognition does not absorb unrelated Markdown context or units after math."""
-    start = source.index("$")
-    assert match_inline_dollar(source, start, len(source)) == (start + len(content) + 2, content)
-
-
-def test_closing_currency_symbol_respects_the_parser_range() -> None:
-    """A closing currency symbol only uses suffixes inside the exclusive limit."""
-    source = "$5 — **CA$/unit**"
-    end = source.index("/")
-    assert match_inline_dollar(source, 0, end + 1) == (end, "5 — **CA")
-    assert match_inline_dollar(source, 0, end + 2) is None
-
-    source = "$5 (**CA$**)"
-    end = source.index("$", 1) + 1
-    assert match_inline_dollar(source, 0, end + 2) == (end, "5 (**CA")
-    assert match_inline_dollar(source, 0, end + 3) is None
-
-
 @pytest.mark.parametrize("price", ["$5", "$5/mo", "$5/month", "$5/unit"])
 @pytest.mark.parametrize(
     ("marker", "tag"),
@@ -388,6 +195,13 @@ def test_completed_formatted_price_cannot_open_math(price: str, marker: str, tag
 @pytest.mark.parametrize(
     ("source", "html"),
     [
+        ("*Compute $2*(3+4)=14$.*", "<p><em>Compute $2*(3+4)=14$.</em></p>\n"),
+        ("_Binary: $1011_{2}$._", "<p><em>Binary: $1011_{2}$.</em></p>\n"),
+        ("The rate is $2 + AB$/s.", "<p>The rate is $2 + AB$/s.</p>\n"),
+        ("**$\u0665** vs **$\u0661\u0660**", "<p><strong>$\u0665</strong> vs <strong>$\u0661\u0660</strong></p>\n"),
+        ("Budget $5\u201310 (US$ equivalent).", "<p>Budget $5\u201310 (US$ equivalent).</p>\n"),
+        ("**$5**($/unit)", "<p><strong>$5</strong>($/unit)</p>\n"),
+        ("**$5**($)", "<p><strong>$5</strong>($)</p>\n"),
         ("*$2*3$*", "<p><em>$2*3$</em></p>\n"),
         ("***$5*2$***", "<p><em><strong>$5*2$</strong></em></p>\n"),
         ("***$5*** (US$/hr)", "<p><em><strong>$5</strong></em> (US$/hr)</p>\n"),

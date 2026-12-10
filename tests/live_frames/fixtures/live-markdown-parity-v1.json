@@ -283,6 +283,56 @@
       "html": "<p>Price: $5 ($)</p>\n"
     },
     {
+      "name": "emphasized inline multiplication with parentheses",
+      "md": "*$2*(x+1)$*",
+      "html": "<p><em>$2*(x+1)$</em></p>\n"
+    },
+    {
+      "name": "labeled inline multiplication with parentheses",
+      "md": "*Compute $2*(3+4)=14$.*",
+      "html": "<p><em>Compute $2*(3+4)=14$.</em></p>\n"
+    },
+    {
+      "name": "labeled braced inline subscript",
+      "md": "_Binary: $1011_{2}$._",
+      "html": "<p><em>Binary: $1011_{2}$.</em></p>\n"
+    },
+    {
+      "name": "emphasized braced inline subscript",
+      "md": "_$2_{n}$_",
+      "html": "<p><em>$2_{n}$</em></p>\n"
+    },
+    {
+      "name": "nondecimal numeral after inline math",
+      "md": "$x$²",
+      "html": "<p>$x$²</p>\n"
+    },
+    {
+      "name": "inline math variable before a rate suffix",
+      "md": "The rate is $2 + AB$/s.",
+      "html": "<p>The rate is $2 + AB$/s.</p>\n"
+    },
+    {
+      "name": "inline math word ending with a currency prefix",
+      "md": "$2 + BONUS$/s",
+      "html": "<p>$2 + BONUS$/s</p>\n"
+    },
+    {
+      "name": "bold localized decimal prices",
+      "md": "**$٥** vs **$١٠**",
+      "html": "<p><strong>$٥</strong> vs <strong>$١٠</strong></p>\n"
+    },
+    {
+      "name": "regional dollar symbol followed by prose",
+      "md": "Budget $5–10 (US$ equivalent).",
+      "html": "<p>Budget $5–10 (US$ equivalent).</p>\n"
+    },
+    {
+      "name": "bold regional dollar symbol followed by prose",
+      "md": "Budget $5–10 (**US$** equivalent).",
+      "html": "<p>Budget $5–10 (<strong>US$</strong> equivalent).</p>\n"
+    },
+    {
       "name": "nonbreaking space after dollar leaves emphasis intact",
       "md": "Only $\u00a05 — **half off** (items/$).",
       "html": "<p>Only $\u00a05 — <strong>half off</strong> (items/$).</p>\n"
