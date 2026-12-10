@@ -7,7 +7,7 @@ import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Never, Protocol
 from uuid import uuid4
 
 from mindroom.config.triggers import EVENT_SOURCE_ID_PATTERN
@@ -219,10 +219,24 @@ def _notice_content(content: Mapping[str, object] | None) -> dict[str, object]:
     extra = validate_plugin_content_keys(content, disallowed_prefixes=MINDROOM_RESERVED_PREFIXES)
     try:
         # Take a detached snapshot before the first await, including nested objects.
-        return json.loads(json.dumps(extra, allow_nan=False, ensure_ascii=False).encode())
+        encoded = json.dumps(extra, allow_nan=False, ensure_ascii=False).encode()
     except (TypeError, ValueError, RecursionError) as exc:
         msg = "content must be a strict JSON mapping"
         raise ValueError(msg) from exc
+    return json.loads(encoded, parse_int=_notice_integer, parse_float=_reject_notice_float)
+
+
+def _notice_integer(raw: str) -> int:
+    value = int(raw)
+    if not -(2**53 - 1) <= value <= 2**53 - 1:
+        msg = "content integers must fit the Matrix canonical JSON range"
+        raise ValueError(msg)
+    return value
+
+
+def _reject_notice_float(_raw: str) -> Never:
+    msg = "content numbers must be integers in Matrix canonical JSON"
+    raise ValueError(msg)
 
 
 def _receipt_arg(value: str, name: str) -> str:

@@ -22594,6 +22594,7 @@ An inactive emitter raises `EventSourceInactiveError`, and an unavailable ledger
 It uses the room's neutral MindRoom poster, including in encrypted rooms, and does not mention anyone or wake an agent.
 It does not require a trigger subscription or enabled reactive triggers.
 Optional `content` adds strict JSON metadata under namespaced keys, subject to the same Matrix, MindRoom, and other-plugin key restrictions as `RoomMessenger.notice`.
+Metadata numbers must be integers from `-(2**53 - 1)` to `2**53 - 1`, including inside nested objects and arrays.
 The text and metadata must fit in one Matrix event; oversized notices raise `ValueError` rather than uploading an attachment or truncating the notice.
 
 The plugin owns enrollment and authorization: authenticate the incoming event and resolve the owner and destination from trusted enrollment, not from untrusted request data.
@@ -22604,6 +22605,7 @@ Choose one stable `event_id` per logical notice. The key is scoped to the source
 Retry with the same text, thread and extra content. A delivered key returns its saved Matrix event ID without contacting Matrix. A pending key reuses the frozen payload and the same Matrix transaction ID, sender and device.
 This recovers an acceptance lost before the local receipt was written, without a second visible notice while the homeserver still recognizes the transaction ID.
 If that sender or device is unavailable, delivery fails closed rather than switching accounts or devices.
+If the room becomes encrypted while a plaintext delivery is pending, retrying fails closed and the receipt stays pending rather than risking a duplicate.
 
 `await emitter.notice_receipt(owner_user_id=..., room_id=..., event_id=...)` reads one payload-free `EventSourceNoticeReceipt`: `pending` (delivery not yet confirmed), `delivered` (with the Matrix event ID), or `unknown` (no retained row, not proof that no notice was sent).
 Delivered receipts become eligible for pruning 30 days after confirmation (`retention_seconds`). Pending rows survive pruning, but the homeserver's transaction replay window can be shorter; reconcile promptly rather than assuming an indefinite exactly-once guarantee.
@@ -22611,6 +22613,7 @@ Delivered receipts become eligible for pruning 30 days after confirmation (`rete
 Both methods raise `ValueError` for invalid arguments and `EventSourceInactiveError` if the emitter was revoked. An unreadable receipt ledger raises `EventSourceReceiptReadError`, not `unknown`.
 Delivery refusals raise `EventSourceNoticeError` with `retry=False` and reason `owner_not_human`, `owner_not_joined`, or `payload_conflict`.
 Operational failures use the same exception with `retry=True` and reason `poster_unavailable`, `pinned_sender_unavailable`, `room_state_unreadable`, `store_unavailable`, or `send_failed`. Retry using the original key and payload.
+If a plugin lifespan gets `send_failed` during configuration reload, it can finish starting and retry afterward rather than waiting for Matrix admission before yielding.
 
 ## Worker services
 

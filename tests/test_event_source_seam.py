@@ -888,6 +888,7 @@ def _write_event_source_plugin(
     probe_name: str | None = None,
     version: int = 1,
     fail_before_yield: bool = False,
+    replay_notice: bool = False,
     with_routes: bool = False,
 ) -> Path:
     root = tmp_path / "plugins" / name
@@ -918,6 +919,8 @@ async def lifespan(lifecycle):
     _probe.emitters[{version}] = emitter
     if {fail_before_yield!r}:
         raise RuntimeError("startup boom")
+    if {replay_notice!r}:
+        await _probe.replay_notice(emitter)
     _probe.events.append(("start", {version}))
     try:
         yield
@@ -2416,7 +2419,20 @@ _NOTICE_SCOPE = {"owner_user_id": _OWNER, "room_id": _PRIVATE_ROOM, "event_id": 
 def _notice_poster(user: str, device: str, joined: set[str]) -> SimpleNamespace:
     client = AsyncMock(user_id=user, device_id=device, olm=SimpleNamespace(device_id=device))
     client.rooms = {_PRIVATE_ROOM: nio.MatrixRoom(_PRIVATE_ROOM, user, encrypted=True)}
-    client.room_get_state_event.side_effect = functools.partial(joined_member_state_response, joined_users=joined)
+
+    def room_get_state_event(room_id: str, event_type: str, state_key: str = "") -> object:
+        if event_type == "m.room.encryption":
+            if client.rooms[room_id].encrypted:
+                return nio.RoomGetStateEventResponse(
+                    {"algorithm": "m.megolm.v1.aes-sha2"},
+                    event_type,
+                    state_key,
+                    room_id,
+                )
+            return nio.RoomGetStateEventError("Not encrypted", "M_NOT_FOUND", room_id=room_id)
+        return joined_member_state_response(room_id, event_type, state_key, joined_users=joined)
+
+    client.room_get_state_event.side_effect = room_get_state_event
     gate = ResponseAdmissionGate()
 
     async def wait_for_admission() -> bool:
@@ -2439,7 +2455,7 @@ class _NoticeWorld:
     bots: dict[str, Any]
     poster: SimpleNamespace
     joined: set[str]
-    accepted: dict[tuple[str, str, str], dict[str, Any]]
+    accepted: dict[tuple[str, str, str, str, str], dict[str, Any]]
 
     def service(self) -> tuple[ReactiveTriggerService, EventSourceEmitter]:
         service = ReactiveTriggerService(
@@ -2463,14 +2479,16 @@ def notice_world(tmp_path: Path) -> _NoticeWorld:
     save_matrix_state(state, paths)
     joined = {_OWNER_ALIAS}
     poster = _notice_poster("@notice_poster:localhost", "DEVICE", joined)
-    accepted: dict[tuple[str, str, str], dict[str, Any]] = {}
+    accepted: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
 
     async def room_send(*, tx_id: str, content: dict[str, Any], **kwargs: Any) -> nio.RoomSendResponse:  # noqa: ANN401
         assert poster.gate.in_flight_response_count == 1
         assert kwargs["ignore_unverified_devices"]
         assert kwargs["message_type"] == "m.room.message"
         assert tx_id.startswith("es_notice_")
-        accepted.setdefault((poster.client.user_id, poster.client.device_id, tx_id), content)
+        room_id = kwargs["room_id"]
+        wire_type = "m.room.encrypted" if poster.client.rooms[room_id].encrypted else kwargs["message_type"]
+        accepted.setdefault((poster.client.user_id, poster.client.device_id, room_id, wire_type, tx_id), content)
         await asyncio.sleep(0)  # Allow competing callers to reach the per-key lock.
         return nio.RoomSendResponse(f"${tx_id}", kwargs["room_id"])
 
@@ -2548,7 +2566,7 @@ async def test_notice_crash_replay_pins_payload_and_sender_and_rechecks_owner(no
     poster = notice_world.poster
     first_send = poster.client.room_send.await_args
     assert first_send is not None
-    ((_, _, tx_id),) = notice_world.accepted
+    ((_, _, _, _, tx_id),) = notice_world.accepted
     poster.latest_thread_event_id_if_needed.return_value = "$new-latest"
 
     _, restarted = notice_world.service()
@@ -2578,9 +2596,48 @@ async def test_notice_crash_replay_pins_payload_and_sender_and_rechecks_owner(no
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cache_synced", [True, False], ids=["synced", "stale-plaintext-cache"])
+async def test_notice_replay_cannot_change_the_wire_event_type(
+    notice_world: _NoticeWorld,
+    *,
+    cache_synced: bool,
+) -> None:
+    """A plaintext acceptance may not be replayed in the encrypted transaction namespace after a restart."""
+    notice_world.poster.client.rooms[_PRIVATE_ROOM].encrypted = False
+    service, emitter = notice_world.service()
+    store = service.store
+    assert store is not None
+    with (
+        patch.object(store, "mark_event_source_notice_delivered", side_effect=sqlite3.OperationalError),
+        pytest.raises(EventSourceNoticeError, match="store_unavailable"),
+    ):
+        await emitter.deliver_notice(**_NOTICE_SCOPE, text="Notice")
+    ((_, _, _, wire_type, _),) = notice_world.accepted
+    assert wire_type == "m.room.message"
+
+    client = notice_world.poster.client
+    client.rooms[_PRIVATE_ROOM].encrypted = cache_synced
+    previous_state_read = client.room_get_state_event.side_effect
+
+    def state_after_enabling_encryption(room_id: str, event_type: str, state_key: str = "") -> object:
+        if event_type == "m.room.encryption":
+            return nio.RoomGetStateEventResponse({"algorithm": "m.megolm.v1.aes-sha2"}, event_type, state_key, room_id)
+        return previous_state_read(room_id, event_type, state_key)
+
+    client.room_get_state_event.side_effect = state_after_enabling_encryption
+    _, restarted = notice_world.service()
+    with pytest.raises(EventSourceNoticeError, match="send_failed") as error:
+        await restarted.deliver_notice(**_NOTICE_SCOPE, text="Notice")
+    assert error.value.retry
+    notice_world.poster.client.room_send.assert_awaited_once()
+    assert len(notice_world.accepted) == 1
+    assert (await restarted.notice_receipt(**_NOTICE_SCOPE)).state == "pending"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("pending", [False, True], ids=["fresh", "pending"])
-async def test_notice_rechecks_aliases_after_waiting_for_reload(notice_world: _NoticeWorld, *, pending: bool) -> None:
-    """Removing the owner's only joined alias while admission is closed denies both new sends and replays."""
+async def test_notice_rechecks_aliases_after_retrying_reload(notice_world: _NoticeWorld, *, pending: bool) -> None:
+    """Refuse during reload; after it, removing an owner's only joined alias denies both new sends and replays."""
     _, emitter = notice_world.service()
     poster = notice_world.poster
     send = functools.partial(emitter.deliver_notice, **_NOTICE_SCOPE, text="Notice")
@@ -2590,21 +2647,73 @@ async def test_notice_rechecks_aliases_after_waiting_for_reload(notice_world: _N
             pytest.raises(EventSourceNoticeError, match="send_failed"),
         ):
             await send()
-    deferred = asyncio.Event()
     gate = poster.gate
-    poster.new_work_admission_fence = functools.partial(poster.new_work_admission_fence, on_deferred=deferred.set)
     gate.close()
-    task = asyncio.create_task(send())
     try:
-        await deferred.wait()
+        with pytest.raises(EventSourceNoticeError, match="send_failed") as deferred:
+            await send()
+        assert deferred.value.retry
         notice_world.config = notice_world.config.model_copy(update={"authorization": AuthorizationConfig()})
     finally:
         gate.reopen()
     with pytest.raises(EventSourceNoticeError) as error:
-        await task
+        await send()
     assert (error.value.reason, error.value.retry) == ("owner_not_joined", False)
     poster.client.room_send.assert_not_awaited()
     assert (await emitter.notice_receipt(**_NOTICE_SCOPE)).state == ("pending" if pending else "unknown")
+
+
+@pytest.mark.asyncio
+async def test_notice_replay_in_replacement_lifespan_does_not_wait_for_reload(
+    notice_world: _NoticeWorld,
+    tmp_path: Path,
+) -> None:
+    """The replacement can yield after a retryable refusal and then reconcile on the surviving poster."""
+    service, _ = notice_world.service()
+    probe = _plugin_probe()
+    lifespans = PluginLifespans(notice_world.paths, lambda: notice_world.config, event_sources=service.event_sources)
+    poster = notice_world.poster
+
+    async def replay_notice(emitter: EventSourceEmitter) -> None:
+        assert (await emitter.notice_receipt(**_NOTICE_SCOPE)).state == "pending"
+        with pytest.raises(EventSourceNoticeError, match="send_failed") as deferred:
+            await emitter.deliver_notice(**_NOTICE_SCOPE, text="Notice")
+        assert deferred.value.retry
+
+    probe.replay_notice = replay_notice
+
+    async def publish(version: int) -> None:
+        _write_event_source_plugin(
+            tmp_path,
+            "acme",
+            source_id="acme_builds",
+            probe_name=probe.__name__,
+            version=version,
+            replay_notice=version == 2,
+        )
+        notice_world.config = _with_plugins(notice_world.config, notice_world.paths, "acme")
+        publish_test_plugins(notice_world.config, notice_world.paths)
+        await lifespans.apply_published()
+
+    try:
+        await publish(1)
+        with (
+            patch.object(poster.client, "room_send", return_value=nio.RoomSendError("unavailable")),
+            pytest.raises(EventSourceNoticeError, match="send_failed"),
+        ):
+            await probe.emitters[1].deliver_notice(**_NOTICE_SCOPE, text="Notice")
+        poster.gate.close()
+        try:
+            await publish(2)
+            assert ("start", 2) in probe.events
+            assert ("stop", 1, "reload") in probe.events
+            poster.client.room_send.assert_not_awaited()
+        finally:
+            poster.gate.reopen()
+        assert await probe.emitters[2].deliver_notice(**_NOTICE_SCOPE, text="Notice")
+        assert (await probe.emitters[2].notice_receipt(**_NOTICE_SCOPE)).state == "delivered"
+    finally:
+        await lifespans.stop()
 
 
 @pytest.mark.asyncio
@@ -2743,6 +2852,41 @@ async def test_notice_rejects_invalid_arguments_before_matrix(
         await emitter.deliver_notice(**({**_NOTICE_SCOPE, "text": "Notice"} | overrides))
     notice_world.poster.client.room_get_state_event.assert_not_awaited()
     assert not notice_world.accepted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("number", [1.5, 2**53, -(2**53)])
+async def test_notice_rejects_noncanonical_numbers_without_reserving_key(
+    notice_world: _NoticeWorld,
+    number: float,
+) -> None:
+    """Invalid nested numbers cannot strand a key with a payload the homeserver would reject."""
+    _, emitter = notice_world.service()
+    send = functools.partial(emitter.deliver_notice, **_NOTICE_SCOPE, text="Notice")
+    with pytest.raises(ValueError, match="Matrix canonical JSON"):
+        await send(content={"com.example.metadata": [{"number": number}]})
+    notice_world.poster.client.room_get_state_event.assert_not_awaited()
+    assert (await emitter.notice_receipt(**_NOTICE_SCOPE)).state == "unknown"
+    assert await send(content={"com.example.metadata": [{"number": 2**53 - 1, "enabled": True}]})
+
+
+@pytest.mark.asyncio
+async def test_notice_thread_journal_failure_is_retryable(notice_world: _NoticeWorld) -> None:
+    """An optional PostgreSQL-backed projection can fail without leaking its driver error to the plugin."""
+    psycopg = pytest.importorskip("psycopg")
+    _, emitter = notice_world.service()
+    send = functools.partial(emitter.deliver_notice, **_NOTICE_SCOPE, text="Notice", thread_id="$root")
+    lookup = notice_world.poster.latest_thread_event_id_if_needed
+    lookup.side_effect = psycopg.OperationalError("unavailable")
+    with pytest.raises(EventSourceNoticeError) as error:
+        await send()
+    assert (error.value.reason, error.value.retry) == ("store_unavailable", True)
+    assert (await emitter.notice_receipt(**_NOTICE_SCOPE)).state == "unknown"
+    lookup.side_effect = asyncio.CancelledError
+    with pytest.raises(asyncio.CancelledError):
+        await send()
+    lookup.side_effect = None
+    assert await send()
 
 
 @pytest.mark.asyncio

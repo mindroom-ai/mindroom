@@ -63,7 +63,8 @@ class _ScopedRoomSend:
     client: MindRoomAsyncClient
     endpoint: str
     tx_id: str
-    authorize: Callable[[], bool]
+    authorize: Callable[[], bool] | None
+    wire_event_type: str | None
 
 
 _SCOPED_ROOM_SEND: ContextVar[_ScopedRoomSend | None] = ContextVar("matrix_scoped_room_send", default=None)
@@ -108,7 +109,7 @@ class MatrixToDeviceSendAbortedError(RuntimeError):
 
 
 class MatrixRoomSendAbortedError(RuntimeError):
-    """The room-event transport no longer has live authorization to write."""
+    """The room-event PUT lost live authorization or would change its reserved transaction scope."""
 
 
 class _MatrixTransportShutdownError(RuntimeError):
@@ -261,10 +262,18 @@ class MindRoomAsyncClient(nio.AsyncClient):
         self,
         room_id: str,
         tx_id: str,
-        authorize: Callable[[], bool],
+        authorize: Callable[[], bool] | None,
+        *,
+        wire_event_type: str | None = None,
     ) -> Iterator[None]:
         """Fence the room-event PUT, not nio's preceding member reads or key sharing."""
-        scope = _ScopedRoomSend(self, f"/rooms/{quote(room_id, safe='')}/send", quote(tx_id, safe=""), authorize)
+        scope = _ScopedRoomSend(
+            self,
+            f"/rooms/{quote(room_id, safe='')}/send",
+            quote(tx_id, safe=""),
+            authorize,
+            wire_event_type,
+        )
         token = _SCOPED_ROOM_SEND.set(scope)
         try:
             yield
@@ -273,15 +282,14 @@ class MindRoomAsyncClient(nio.AsyncClient):
 
     def _room_send_authorization(self, endpoint: str, tx_id: str) -> Callable[[], bool] | None:
         scope = _SCOPED_ROOM_SEND.get()
-        # The final segment before the transaction ID is the (possibly encrypted) event type.
-        if (
-            scope is not None
-            and scope.client is self
-            and scope.tx_id == tx_id
-            and endpoint.rpartition("/")[0].endswith(scope.endpoint)
-        ):
-            return scope.authorize
-        return None
+        if scope is None or scope.client is not self or scope.tx_id != tx_id:
+            return None
+        room_endpoint, _, event_type = endpoint.rpartition("/")
+        if not room_endpoint.endswith(scope.endpoint):
+            return None
+        if scope.wire_event_type is not None and event_type != quote(scope.wire_event_type, safe=""):
+            raise MatrixRoomSendAbortedError
+        return scope.authorize
 
     @contextmanager
     def scoped_to_device_send(

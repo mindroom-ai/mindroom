@@ -30,6 +30,7 @@ from mindroom.matrix.client_delivery import (
     MatrixDeliveryFailure,
     MatrixDeliveryFailureKind,
     prepare_message_content,
+    resolve_room_encryption_outcome,
     send_frozen_outcome,
 )
 from mindroom.matrix.message_builder import build_message_content
@@ -142,12 +143,20 @@ class EventSourceNotices:
                     raise EventSourceNoticeError("payload_conflict", retry=False)
                 if row is not None and row["status"] == "delivered":
                     return row["matrix_event_id"]
-                async with self._admitted_poster(emitter, owner, room, config, row) as admitted:
-                    if admitted is None:
-                        break
-                    poster, client, sender = admitted
+                async with self._admitted_poster(emitter, owner, room, config, row) as (poster, client, sender):
                     if row is None:
                         frozen = await _freeze_notice(emitter, poster, client, room, text, thread_id, extra)
+                        encrypted = await resolve_room_encryption_outcome(
+                            client,
+                            room,
+                            operation="reserve_event_source_notice",
+                            verify_plaintext=True,
+                        )
+                        emitter._require_active()
+                        if isinstance(encrypted, MatrixDeliveryFailure):
+                            raise EventSourceNoticeError("send_failed", retry=True)
+                        # Some homeservers key room-send transactions by the actual (possibly encrypted) event type.
+                        wire_event_type = "m.room.encrypted" if encrypted else "m.room.message"
                         row, reserved = await run_blocking_until_complete(
                             partial(
                                 store.reserve_event_source_notice,
@@ -158,15 +167,18 @@ class EventSourceNotices:
                                 sender_user_id=sender[0],
                                 device_id=sender[1],
                                 transaction_id=f"es_notice_{uuid4().hex}",
-                                frozen_content_json=json.dumps(frozen, allow_nan=False),
+                                frozen_content_json=json.dumps(
+                                    {"wire_event_type": wire_event_type, "content": frozen},
+                                    allow_nan=False,
+                                ),
                             ),
                         )
                         if not reserved:
                             # Release this poster's fence and re-enter with the winning row's sender.
                             continue
                     else:
-                        frozen = _decode_frozen(row["frozen_content_json"])
-                    outcome = await _send_notice(emitter, client, room, frozen, row["transaction_id"])
+                        frozen, wire_event_type = _decode_frozen(row["frozen_content_json"])
+                    outcome = await _send_notice(emitter, client, room, frozen, row["transaction_id"], wire_event_type)
                     # Finish the receipt even if cancelled or revoked after Matrix accepts the send.
                     await run_blocking_until_complete(
                         store.mark_event_source_notice_delivered,
@@ -186,7 +198,7 @@ class EventSourceNotices:
         room: str,
         config: Config,
         row: sqlite3.Row | None,
-    ) -> AsyncIterator[tuple[AgentBot, nio.AsyncClient, tuple[str, str]] | None]:
+    ) -> AsyncIterator[tuple[AgentBot, nio.AsyncClient, tuple[str, str]]]:
         if not is_human_requester_id(owner, config, self.runtime_paths):
             raise EventSourceNoticeError("owner_not_human", retry=False)
         sender = None if row is None else (row["sender_user_id"], row["device_id"])
@@ -195,12 +207,9 @@ class EventSourceNotices:
         if poster is None:
             raise EventSourceNoticeError(unavailable, retry=True)
         try:
-            async with poster.new_work_admission_fence():
+            # A replacement plugin lifespan may be awaiting this call while reload holds admission closed.
+            async with poster.new_work_admission_fence(wait=False):
                 emitter._require_active()
-                if config is not self.config_provider():
-                    # Admission can wait for reload. Drop the old lock and row, not just the membership snapshot.
-                    yield None
-                    return
                 client = poster.client
                 if (
                     client is None
@@ -281,7 +290,14 @@ async def _freeze_notice(
     thread_id: str | None,
     extra: dict[str, object],
 ) -> FrozenContent:
-    latest = await poster.latest_thread_event_id_if_needed(room, thread_id) if thread_id is not None else None
+    latest = None
+    if thread_id is not None:
+        try:
+            latest = await poster.latest_thread_event_id_if_needed(room, thread_id)
+        except Exception as exc:
+            # The optional journal backend can raise its own driver errors at this read boundary.
+            emitter._require_active()
+            raise EventSourceNoticeError("store_unavailable", retry=True) from exc
     source = emitter._require_active().source
     content = build_message_content(
         text,
@@ -318,6 +334,7 @@ async def _send_notice(
     room: str,
     frozen: FrozenContent,
     transaction_id: str,
+    wire_event_type: str,
 ) -> str:
     emitter._require_active()
     outcome = await send_frozen_outcome(
@@ -325,6 +342,7 @@ async def _send_notice(
         room,
         frozen,
         transaction_id=transaction_id,
+        wire_event_type=wire_event_type,
         operation="deliver_event_source_notice",
         write_allowed=emitter._is_active,
         transient_failure_recoverable=True,
@@ -335,13 +353,15 @@ async def _send_notice(
     raise EventSourceNoticeError("send_failed", retry=True)
 
 
-def _decode_frozen(raw: str) -> FrozenContent:
+def _decode_frozen(raw: str) -> tuple[FrozenContent, str]:
     try:
         value = json.loads(raw)
-        if isinstance(value, dict):
-            return FrozenContent(value)
+        if isinstance(value, dict) and isinstance(content := value.get("content"), dict):
+            wire_event_type = value.get("wire_event_type")
+            if wire_event_type in ("m.room.message", "m.room.encrypted"):
+                return FrozenContent(content), wire_event_type
     except (ValueError, TypeError, RecursionError) as exc:
         msg = "Stored event source notice content is unreadable"
         raise ReactiveTriggerStoreError(msg) from exc
-    msg = "Stored event source notice content is not an object"
+    msg = "Stored event source notice is missing its payload or wire event type"
     raise ReactiveTriggerStoreError(msg)
