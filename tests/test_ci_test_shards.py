@@ -1056,6 +1056,15 @@ def test_fixture_plugin_directory_is_a_global_invalidator(tmp_path: Path, path: 
     assert set(_selected(outputs)) == tests
 
 
+@pytest.mark.skipif(sys.version_info[:2] != (3, 13), reason="TIA digests use Python 3.13 ASTs")
+@pytest.mark.parametrize("path", sorted(pytest_plan._SCOPED_SUBDIR_CONFTESTS))
+def test_checked_in_scoped_subdir_conftest(path: str) -> None:
+    """The audited digests match real conftests without requiring Git history."""
+    tree = ast.parse((ROOT / path).read_bytes(), filename=path)
+    assert not any(pytest_plan._may_define_pytest_global(node) for node in ast.walk(tree))
+    assert pytest_plan._conftest_init_digest(tree) == pytest_plan._SCOPED_SUBDIR_CONFTESTS[path]
+
+
 @pytest.mark.parametrize(
     "change",
     ["edit", "hook", "plugins", "mutate-env", "existing-env-mutation", "unknown", "delete", "rename", "remove-hook"],
@@ -1260,6 +1269,13 @@ def test_file_lock_change_does_not_select_unrelated_tests_through_root_conftest(
         "tests/test_unrelated.py": _row(),
     }
     assert pytest_plan._select(tmp_path, {"src/mindroom/file_locks.py"}, set(files), files)[0] == {postgres, docker}
+
+    # The controller hook imports the harness outside module initialization, so selection alone misses this.
+    module = "mindroom.file_locks"
+    assert not any(
+        eager and (name == module or name.startswith(f"{module}."))
+        for name, _, _, eager in pytest_plan._live_facts(tmp_path, harness)["imports"]
+    ), "The Postgres harness must defer importing file locks"
 
 
 def test_ignore_harness_spawns_is_reentrant_and_context_local(tmp_path: Path) -> None:

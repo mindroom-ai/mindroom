@@ -30,6 +30,7 @@ _CONFTEST = "tests/conftest.py"
 _FIXTURE_PLUGINS = "tests/pytest_fixtures/*"
 # Digests of fixture-local module initialization (see _conftest_init_digest).
 # Re-audit before updating: even a new import, decorator or default can run global code.
+# uv run --python 3.13 python -c 'import ast, sys; from scripts.testing import pytest_plan as p; print(p._conftest_init_digest(ast.parse(sys.stdin.buffer.read())))' < tests/api/conftest.py
 _SCOPED_SUBDIR_CONFTESTS = {
     "tests/api/conftest.py": "0fe7d4cccc0adb45e89e6e9c015722825132d265c53fd79bfbe11b993cd9a7e3",
     "tests/egress_broker/conftest.py": "98c1de0ccb035d5c89372986679fefecd47086ea4cb52f7ec70d736a5554cb0d",
