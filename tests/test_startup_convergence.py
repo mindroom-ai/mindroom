@@ -1270,7 +1270,11 @@ async def test_directory_at_legacy_database_path_withholds_stamp(tmp_path: Path)
     assert post == ("conversation_storage: skipped agent demo: ValueError",)
 
 
-async def test_linked_legacy_database_on_separate_volume_withholds_both_stamps(tmp_path: Path) -> None:
+@pytest.mark.parametrize("link_sessions", [False, True], ids=["database-file", "sessions-directory"])
+async def test_linked_legacy_database_on_separate_volume_withholds_both_stamps(
+    tmp_path: Path,
+    link_sessions: bool,
+) -> None:
     """Do not certify an unconverted linked database even when there are no progress cursors."""
     paths = resolve_runtime_paths(
         config_path=tmp_path / "config.yaml",
@@ -1279,13 +1283,16 @@ async def test_linked_legacy_database_on_separate_volume_withholds_both_stamps(t
     )
     config = Config(agents={"code": AgentConfig(display_name="Code")})
     database = agent_session_database_path("code", config, paths, None)
-    database.parent.mkdir(parents=True)
-    outside = tmp_path / "outside.db"
+    link = database.parent if link_sessions else database
+    link.parent.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = outside / database.name
     fixture = Path(__file__).parent / "fixtures" / "legacy_agno3" / "storage" / "agent_code.sql"
-    with closing(sqlite3.connect(outside)) as db:
+    with closing(sqlite3.connect(target)) as db:
         db.executescript(fixture.read_text(encoding="utf-8"))
-    before = outside.read_bytes()
-    database.symlink_to(outside)
+    before = target.read_bytes()
+    link.symlink_to(outside if link_sessions else target, target_is_directory=link_sessions)
 
     pre = await prepare_runtime_storage(paths)
     post = await prepare_configured_storage(paths, config)
@@ -1295,8 +1302,9 @@ async def test_linked_legacy_database_on_separate_volume_withholds_both_stamps(t
     assert not session.stamp_path.exists()
     assert pre == (f"conversation_storage: skipped {database}",)
     assert post == ("conversation_storage: skipped agent code: ValueError",)
-    assert database.is_symlink()
-    assert outside.read_bytes() == before
+    assert link.is_symlink()
+    assert target.read_bytes() == before
+    assert list(outside.iterdir()) == [target]
 
 
 @pytest.mark.parametrize("refusal", ["database-directory", "sessions-file", "reopen", "sessions-stat"])

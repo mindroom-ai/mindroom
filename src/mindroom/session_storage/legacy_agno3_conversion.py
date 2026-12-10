@@ -210,9 +210,13 @@ def _path_mode(path: Path) -> int:
 
 
 def _is_startup_database(path: Path) -> bool:
-    """Check for a regular database; linked database entries block the stamp without being followed."""
-    if not stat.S_ISDIR(_path_mode(path.parent)):
+    """Check for a regular database without following links; malformed paths block the stamp."""
+    parent_mode = _path_mode(path.parent)
+    if not parent_mode:
         return False
+    if not stat.S_ISDIR(parent_mode):
+        msg = f"Refusing to open non-directory sessions path: {path.parent}"
+        raise ValueError(msg)
     mode = _path_mode(path)
     if not mode:
         return False
