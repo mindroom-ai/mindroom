@@ -23,11 +23,6 @@ from typing import TYPE_CHECKING, Any
 
 import nio
 
-from mindroom.constants import (
-    ROUTE_EVENT_TYPE,
-    ROUTE_PROMPT_FILE_KEY,
-    SILENT_SCHEDULE_EVENT_TYPE,
-)
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
 from mindroom.dispatch_source import is_silent_wake_content
@@ -39,6 +34,7 @@ from mindroom.event_journal.models import (
     SemanticConsumer,
 )
 from mindroom.logging_config import get_logger
+from mindroom.matrix.content_keys import ROUTE_EVENT_TYPE, ROUTE_PROMPT_FILE_KEY, SILENT_SCHEDULE_EVENT_TYPE
 from mindroom.matrix.journal_ingress import TEXTUAL_MESSAGE_EVENT_TYPE, JournalCorruptionError, parse_journal_event
 from mindroom.matrix.media import MATRIX_MEDIA_EVENT_TYPES, MatrixMediaEvent
 from mindroom.matrix.message_builder import build_message_content

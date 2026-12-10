@@ -31,8 +31,6 @@ from mindroom.constants import (
     PER_FIRE_THREAD_ROOT_KEY,
     SKIP_MENTIONS_KEY,
     SOURCE_KIND_KEY,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_STREAMING,
     TURN_RESTRICTIONS_KEY,
 )
 from mindroom.contacts.parties import remote_party
@@ -41,6 +39,7 @@ from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.models import ConversationCursor, RefreshRequest, RoomPage, VisibleMessage
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
+from mindroom.matrix.content_keys import STREAM_STATUS_KEY, STREAM_STATUS_STREAMING
 from mindroom.matrix.conversation_reads import ConversationReader
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.matrix.provenance import stamped

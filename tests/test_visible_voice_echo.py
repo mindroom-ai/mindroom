@@ -13,7 +13,6 @@ from mindroom.config.main import Config
 from mindroom.config.participation import ParticipationConfig
 from mindroom.constants import (
     ORIGINAL_SENDER_KEY,
-    ROUTE_EVENT_TYPE,
     ROUTER_AGENT_NAME,
     SUBMISSION_CONTENT_KEY,
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
@@ -21,6 +20,7 @@ from mindroom.constants import (
     VOICE_SOURCE_EVENT_ID_KEY,
 )
 from mindroom.inbound_turn_normalizer import InboundTurnNormalizer, _VoiceNormalizationResult
+from mindroom.matrix.content_keys import ROUTE_EVENT_TYPE
 from mindroom.routing_judgment import ResponderSelection
 from mindroom.turn_policy import DispatchPlan, ResponseAction
 from mindroom.voice import visible_voice_echo

@@ -19,10 +19,10 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.constants import SILENT_SCHEDULE_NO_REPLY_TOKEN
 from mindroom.custom_tools.scheduler import SchedulerTools
 from mindroom.event_journal.scheduled_approvals import ScheduledCall, ScheduledCallClaim
 from mindroom.hooks.context import HookBindings
+from mindroom.matrix.content_keys import SILENT_SCHEDULE_NO_REPLY_TOKEN
 from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.message_target import MessageTarget
 from mindroom.scheduling.errors import ScheduledTaskNotFoundError, SchedulingError

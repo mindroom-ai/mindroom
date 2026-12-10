@@ -6,7 +6,8 @@ from unittest.mock import AsyncMock
 import nio
 import pytest
 
-from mindroom.constants import ACTING_REQUESTER_KEY, STREAM_STATUS_KEY, STREAM_STATUS_STREAMING, TURN_RESTRICTIONS_KEY
+from mindroom.constants import ACTING_REQUESTER_KEY, TURN_RESTRICTIONS_KEY
+from mindroom.matrix.content_keys import STREAM_STATUS_KEY, STREAM_STATUS_STREAMING
 from mindroom.matrix.large_messages import prepare_large_message
 from mindroom.matrix.provenance import TurnOutput, stamped
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT, TurnSource

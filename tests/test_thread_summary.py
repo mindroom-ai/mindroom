@@ -29,13 +29,8 @@ from mindroom.config.agent import AgentConfig, RoomConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
 from mindroom.constants import (
-    COMPACTION_NOTICE_CONTENT_KEY,
     FORK_CONTENT_KEY,
-    SKILL_REVIEW_NOTICE_CONTENT_KEY,
-    SUPPRESS_PUSH_KEY,
-    THREAD_SUMMARY_CONTENT_KEY,
     TURN_RESTRICTIONS_KEY,
-    UI_ACTION_CONTENT_KEY,
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
     resolve_runtime_paths,
 )
@@ -48,6 +43,13 @@ from mindroom.hooks.context import MessageEnvelope
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.provider import Capabilities, RequestOverrides
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+from mindroom.matrix.content_keys import (
+    COMPACTION_NOTICE_CONTENT_KEY,
+    SKILL_REVIEW_NOTICE_CONTENT_KEY,
+    SUPPRESS_PUSH_KEY,
+    THREAD_SUMMARY_CONTENT_KEY,
+    UI_ACTION_CONTENT_KEY,
+)
 from mindroom.matrix.conversation_hydration import HYDRATED_PROMPT_WINDOW_MESSAGES
 from mindroom.matrix.conversation_reads import DeliveredResponse, complete_thread_history
 from mindroom.matrix.encrypted_event_metadata import encryption_visible_metadata

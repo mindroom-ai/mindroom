@@ -29,7 +29,6 @@ from yarl import URL
 from mindroom.constants import (
     ACTING_REQUESTER_KEY,
     CONFIG_CONFIRMATION_REACTION_KEY,
-    STREAM_STATUS_KEY,
     TURN_RESTRICTIONS_KEY,
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
     RuntimePaths,
@@ -49,6 +48,7 @@ from mindroom.matrix.client_session import (
     login_flows,
     matrix_client_config,
 )
+from mindroom.matrix.content_keys import STREAM_STATUS_KEY
 from mindroom.matrix.large_messages import MatrixSidecarUploadError, prepare_large_message, upload_json_sidecar
 from mindroom.matrix.provenance import FrozenContent, TurnOutput, stamped
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT, TurnSource

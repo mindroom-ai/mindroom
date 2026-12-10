@@ -12,12 +12,13 @@ from typing import TYPE_CHECKING, Any, cast
 import nio
 import pytest
 
-from mindroom.constants import THREAD_SUMMARY_CONTENT_KEY, TURN_RESTRICTIONS_KEY
+from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.custom_tools import matrix_message_idempotency as durable
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.delegation.lifecycle import child_run_context, start_child_turn
 from mindroom.durable_write import write_json_file_durable
 from mindroom.file_locks import async_exclusive_file_lock
+from mindroom.matrix.content_keys import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.matrix.state import matrix_state_for_runtime
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_restrictions import (

@@ -21,7 +21,6 @@ from mindroom.config.models import ModelConfig, RouterConfig
 from mindroom.constants import (
     PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
-    ROUTE_EVENT_TYPE,
     ROUTER_AGENT_NAME,
     SOURCE_KIND_KEY,
     resolve_runtime_paths,
@@ -33,6 +32,7 @@ from mindroom.dispatch_source import HOOK_DISPATCH_SOURCE_KIND, SCHEDULED_SOURCE
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+from mindroom.matrix.content_keys import ROUTE_EVENT_TYPE
 from mindroom.matrix.conversation_hydration import HYDRATED_PROMPT_WINDOW_MESSAGES
 from mindroom.matrix.conversation_reads import ConversationReader
 from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE

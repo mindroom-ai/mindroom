@@ -19,7 +19,7 @@ from pygments.formatters.html import HtmlFormatter
 from pygments.lexers import get_lexer_by_name
 from pygments.util import ClassNotFound
 
-from mindroom.constants import (
+from mindroom.matrix.content_keys import (
     EDIT_REPLACEMENT_ONLY_CONTENT_KEYS,
     SILENT_SCHEDULE_CLEARTEXT_KEY,
     SILENT_SCHEDULE_EVENT_TYPE,

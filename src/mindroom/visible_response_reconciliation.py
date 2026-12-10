@@ -5,13 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from mindroom.constants import (
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_PENDING,
-    VISIBLE_ROUTER_VOICE_ECHO_KEY,
-)
+from mindroom.constants import VISIBLE_ROUTER_VOICE_ECHO_KEY
 from mindroom.delivery_gateway import SendTextRequest
+from mindroom.matrix.content_keys import STREAM_STATUS_COMPLETED, STREAM_STATUS_KEY, STREAM_STATUS_PENDING
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT, TurnOutput
 from mindroom.matrix.room_history_reads import find_response_event_ids_via_room_messages
 from mindroom.model_selection import command_result_content_to_dict

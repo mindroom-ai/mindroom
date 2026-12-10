@@ -19,8 +19,8 @@ import pytest
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.config.models import RouterConfig
-from mindroom.constants import STREAM_STATUS_KEY
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
+from mindroom.matrix.content_keys import STREAM_STATUS_KEY
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget

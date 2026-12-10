@@ -20,16 +20,8 @@ from mindroom.background_tasks import run_blocking_until_complete, run_coroutine
 from mindroom.config.resolution import entity_timezone
 from mindroom.constants import (
     DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES,
-    NON_TURN_META_NOTICE_CONTENT_KEYS,
     ORIGINAL_SENDER_KEY,
     SOURCE_KIND_KEY,
-    STREAM_STATUS_CANCELLED,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_ERROR,
-    STREAM_STATUS_INTERRUPTED,
-    STREAM_STATUS_PENDING,
-    STREAM_STATUS_STREAMING,
-    THREAD_SUMMARY_CONTENT_KEY,
     RuntimePaths,
 )
 from mindroom.dispatch_source import hook_source_from_content
@@ -50,6 +42,16 @@ from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest
 from mindroom.matrix.client_visible_messages import replace_visible_message
+from mindroom.matrix.content_keys import (
+    NON_TURN_META_NOTICE_CONTENT_KEYS,
+    STREAM_STATUS_CANCELLED,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_ERROR,
+    STREAM_STATUS_INTERRUPTED,
+    STREAM_STATUS_PENDING,
+    STREAM_STATUS_STREAMING,
+    THREAD_SUMMARY_CONTENT_KEY,
+)
 from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
 from mindroom.media_inputs import MediaInputs
 from mindroom.memory.prompting import strip_user_turn_time_prefix

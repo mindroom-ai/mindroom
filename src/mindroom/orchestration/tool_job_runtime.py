@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from mindroom.ai_policy import current_ai_policy_scope
 from mindroom.authorization import ReplyMembershipPendingError, accessed_entities, is_sender_allowed_for_responder
-from mindroom.constants import CONVERSATION_CONTENT_KEY, EXACT_MENTIONS_KEY
+from mindroom.constants import EXACT_MENTIONS_KEY
 from mindroom.contacts.parties import remote_target
 from mindroom.contacts.turns import contact_room
 from mindroom.custom_tools.job import JobTools
@@ -36,6 +36,7 @@ from mindroom.delegation.storage import freeze_delegation_storage
 from mindroom.event_journal import turn_rows
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import send_message_result
+from mindroom.matrix.content_keys import CONVERSATION_CONTENT_KEY
 from mindroom.matrix.mentions import format_user_mention
 from mindroom.matrix.message_builder import build_message_content, markdown_to_html
 from mindroom.matrix.provenance import TurnOutput

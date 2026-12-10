@@ -15,8 +15,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from mindroom import constants
 from mindroom import reply_lifecycle as rl
+from mindroom import run_metadata_keys
 from mindroom.bot import AgentBot
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
@@ -253,8 +253,8 @@ def _with_legacy_seen_event_ids(session: ConversationSession, event_ids: Iterabl
 def _legacy_compacted_event_ids(run: RunRecord) -> list[str]:
     """Return the ids the destructive compactor preserved for one compacted run."""
     metadata = run.metadata or {}
-    event_ids = list(metadata.get(constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY, []))
-    revisions = metadata.get(constants.MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY) or {}
+    event_ids = list(metadata.get(run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY, []))
+    revisions = metadata.get(run_metadata_keys.MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY) or {}
     event_ids.extend(revision[1] for revision in revisions.values())
     return event_ids
 
@@ -978,9 +978,9 @@ async def test_editing_a_folded_turn_beside_a_redacted_one_leaves_no_runs_or_sum
             agent_id="agent",
             session_id=target.session_id,
             metadata={
-                constants.MATRIX_EVENT_ID_METADATA_KEY: event_id,
-                constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [event_id],
-                constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: [event_id],
+                run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: event_id,
+                run_metadata_keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [event_id],
+                run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: [event_id],
             },
         )
 
@@ -1031,9 +1031,9 @@ async def test_editing_a_team_turn_removes_the_team_history_of_an_earlier_redact
             team_id="team_general",
             session_id=target.session_id,
             metadata={
-                constants.MATRIX_EVENT_ID_METADATA_KEY: event_id,
-                constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [event_id],
-                constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: [event_id],
+                run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: event_id,
+                run_metadata_keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [event_id],
+                run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: [event_id],
             },
         )
 
@@ -1082,8 +1082,8 @@ async def test_an_edit_keeps_the_runs_its_own_regeneration_stored(
         session_id=target.session_id,
         status=RunStatus.cancelled,
         metadata={
-            constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$a"],
-            constants.MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY: {"$a": [10, answered_edit]},
+            run_metadata_keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$a"],
+            run_metadata_keys.MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY: {"$a": [10, answered_edit]},
         },
     )
     storage = _seeded_storage_with_runs(
@@ -1127,9 +1127,9 @@ async def test_edit_then_redaction_never_replays_the_old_causal_suffix(
                 agent_id="agent",
                 session_id=target.session_id,
                 metadata={
-                    constants.MATRIX_EVENT_ID_METADATA_KEY: "$source",
-                    constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$source"],
-                    constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$source"],
+                    run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$source",
+                    run_metadata_keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$source"],
+                    run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$source"],
                 },
             ),
             RunRecord(
@@ -1137,9 +1137,9 @@ async def test_edit_then_redaction_never_replays_the_old_causal_suffix(
                 agent_id="agent",
                 session_id=target.session_id,
                 metadata={
-                    constants.MATRIX_EVENT_ID_METADATA_KEY: "$dependent",
-                    constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$dependent"],
-                    constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$dependent"],
+                    run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$dependent",
+                    run_metadata_keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$dependent"],
+                    run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$dependent"],
                 },
             ),
         ],
@@ -1169,9 +1169,9 @@ async def test_edit_then_redaction_never_replays_the_old_causal_suffix(
             agent_id="agent",
             session_id=target.session_id,
             metadata={
-                constants.MATRIX_EVENT_ID_METADATA_KEY: "$source",
-                constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$source"],
-                constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$source"],
+                run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$source",
+                run_metadata_keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$source"],
+                run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$source"],
             },
         ),
         record_usage=False,
@@ -1199,9 +1199,9 @@ async def test_prepare_redaction_removes_runs_that_consumed_the_source(
                 agent_id="agent",
                 session_id=target.session_id,
                 metadata={
-                    constants.MATRIX_EVENT_ID_METADATA_KEY: "$later",
-                    constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$later"],
-                    constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$user_msg", "$later"],
+                    run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$later",
+                    run_metadata_keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$later"],
+                    run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$user_msg", "$later"],
                 },
             ),
         ],
@@ -1248,8 +1248,8 @@ async def test_each_history_scope_that_read_a_redacted_source_drops_it_when_open
                 session_id=target.session_id,
                 team_id=team_scope.scope_id,
                 metadata={
-                    constants.MATRIX_EVENT_ID_METADATA_KEY: "$later",
-                    constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$user_msg", "$later"],
+                    run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$later",
+                    run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$user_msg", "$later"],
                 },
             ),
         ],
@@ -1314,8 +1314,8 @@ async def test_another_requesters_private_scope_drops_a_redacted_source_when_ope
                 session_id=target.session_id,
                 team_id=team_scope.scope_id,
                 metadata={
-                    constants.MATRIX_EVENT_ID_METADATA_KEY: "$later",
-                    constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$user_msg", "$later"],
+                    run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$later",
+                    run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$user_msg", "$later"],
                 },
             ),
         ],
@@ -1430,7 +1430,7 @@ async def test_prepare_redaction_invalidates_legacy_compacted_replay(
                 run_id="post-compaction",
                 agent_id="agent",
                 session_id=target.session_id,
-                metadata={constants.MATRIX_EVENT_ID_METADATA_KEY: "$post-compaction"},
+                metadata={run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$post-compaction"},
             ),
         ],
         summary=ScopeSummary(text="The user disclosed REDACTED_SECRET.", updated_at=_EPOCH),
@@ -1589,7 +1589,7 @@ async def test_redaction_cleanup_keeps_context_after_colliding_alias_projection(
                 run_id="human-run",
                 agent_id="agent",
                 session_id=target.session_id,
-                metadata={constants.MATRIX_EVENT_ID_METADATA_KEY: human_event_id},
+                metadata={run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: human_event_id},
             ),
         ],
         summary=ScopeSummary(text="contains REDACTED_SECRET", updated_at=_EPOCH),
@@ -1651,7 +1651,7 @@ async def test_active_ad_hoc_team_redaction_uses_pending_response_scope(
                 run_id="team-run",
                 session_id=target.session_id,
                 team_id=scope.scope_id,
-                metadata={constants.MATRIX_EVENT_ID_METADATA_KEY: "$user_msg"},
+                metadata={run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$user_msg"},
             ),
         ],
     )
@@ -1907,8 +1907,8 @@ async def test_build_run_metadata_normalizes_discovery_aliases(journal_store: Ev
     metadata = store.build_run_metadata(turn_record)
 
     assert metadata == {
-        constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$first", "$anchor"],
-        constants.MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY: ["$selection"],
+        run_metadata_keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$first", "$anchor"],
+        run_metadata_keys.MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY: ["$selection"],
     }
 
 
@@ -2168,8 +2168,8 @@ async def test_deleted_edit_cannot_enter_reopened_model_history(  # noqa: PLR091
         session_id=target.session_id,
         messages=[Message(role="user", content="DELETED_EDIT_MARKER")],
         metadata={
-            constants.MATRIX_EVENT_ID_METADATA_KEY: "$user_msg",
-            constants.MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY: {"$user_msg": [10, "$physical-edit"]},
+            run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$user_msg",
+            run_metadata_keys.MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY: {"$user_msg": [10, "$physical-edit"]},
         },
     )
     visible = replace(
@@ -2241,7 +2241,7 @@ async def test_deleted_edit_cannot_enter_reopened_model_history(  # noqa: PLR091
             config=Config(),
         )
         edited.messages = list(turn.in_request_order())
-        edited.metadata = {constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: consumed}
+        edited.metadata = {run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: consumed}
         await store.record_turn(original)
     session = ConversationSession(
         kind="agent",
@@ -2351,7 +2351,7 @@ async def test_deleted_noncurrent_edit_preserves_independent_surviving_run(
         agent_id="agent",
         session_id=target.session_id,
         metadata={
-            constants.MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY: {"$user_msg": [20, "$surviving-edit"]},
+            run_metadata_keys.MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY: {"$user_msg": [20, "$surviving-edit"]},
         },
     )
     session = ConversationSession(kind="agent", session_id=target.session_id, owner_id="agent", runs=[newest])
@@ -2595,8 +2595,8 @@ async def test_legacy_compacted_revision_uses_retained_owner_on_cold_reopen(
         agent_id="agent",
         session_id=target.session_id,
         metadata={
-            constants.MATRIX_EVENT_ID_METADATA_KEY: "$later",
-            constants.MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY: {"$user_msg": [10, "$physical-edit"]},
+            run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$later",
+            run_metadata_keys.MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY: {"$user_msg": [10, "$physical-edit"]},
         },
     )
     session = ConversationSession(

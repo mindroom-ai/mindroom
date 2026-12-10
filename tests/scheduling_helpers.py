@@ -10,8 +10,9 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import nio
 
 from mindroom.bot import AgentBot
-from mindroom.constants import ROUTER_AGENT_NAME, SCHEDULED_TASK_EVENT_TYPE, resolve_runtime_paths
+from mindroom.constants import ROUTER_AGENT_NAME, resolve_runtime_paths
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
+from mindroom.matrix.content_keys import SCHEDULED_TASK_EVENT_TYPE
 from mindroom.matrix.identity import MatrixID, managed_account_key
 from mindroom.matrix.state import MatrixState
 from mindroom.scheduling import runtime as scheduling_runtime

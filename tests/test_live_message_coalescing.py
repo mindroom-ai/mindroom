@@ -42,8 +42,6 @@ from mindroom.constants import (
     ROUTER_AGENT_NAME,
     SKIP_MENTIONS_KEY,
     SOURCE_KIND_KEY,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_STREAMING,
     SUBMISSION_CONTENT_KEY,
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
     VOICE_RAW_AUDIO_FALLBACK_KEY,
@@ -80,6 +78,7 @@ from mindroom.inbound_turn_normalizer import (
 )
 from mindroom.llm.media import Audio
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+from mindroom.matrix.content_keys import STREAM_STATUS_KEY, STREAM_STATUS_STREAMING
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.journal_ingress import _inbound_event
 from mindroom.matrix.media import is_matrix_media_dispatch_event

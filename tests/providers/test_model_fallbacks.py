@@ -23,7 +23,7 @@ from mindroom.budgets.pricing import model_prices, run_cost_usd
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing, ReasoningConfig
-from mindroom.constants import AI_RUN_METADATA_KEY, resolve_runtime_paths
+from mindroom.constants import resolve_runtime_paths
 from mindroom.error_handling import describe_reply_error
 from mindroom.history.request_size import RequestSizer
 from mindroom.history.summarizer import SummaryModel, summarize_chunk
@@ -79,6 +79,7 @@ from mindroom.providers.pipeline.connectivity import connectivity_retry_stream
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.providers.registry import _fallback_chain, build_model_provider
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from tests.fakes.request_sizing import PlainRequestSizing
 from tests.fakes.token_counter import fake_token_counter
 from tests.providers.bare_adapter import drain, drain_into

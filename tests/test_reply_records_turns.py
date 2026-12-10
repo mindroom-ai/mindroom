@@ -22,16 +22,7 @@ from mindroom import reply_lifecycle as rl
 from mindroom import reply_scope
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.participation import ParticipationConfig
-from mindroom.constants import (
-    COMPACTIONS_CONTENT_KEY,
-    SILENT_SCHEDULE_RUN_CONTENT_KEY,
-    SKIP_MENTIONS_KEY,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_ERROR,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_PENDING,
-    TURN_RESTRICTIONS_KEY,
-)
+from mindroom.constants import SKIP_MENTIONS_KEY, TURN_RESTRICTIONS_KEY
 from mindroom.delivery_gateway import DeliveryGateway
 from mindroom.dispatch_source import INTERACTIVE_SELECTION_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal.models import DepartureSource, EventClass, EventKind, InboundEvent
@@ -51,6 +42,14 @@ from mindroom.live_frames.transport import LiveSendOutcome
 from mindroom.llm.events import ReportedCall, ToolStarted
 from mindroom.llm.media import Image
 from mindroom.matrix.client_delivery import MatrixDeliveryFailure, MatrixDeliveryFailureKind, send_frozen_outcome
+from mindroom.matrix.content_keys import (
+    COMPACTIONS_CONTENT_KEY,
+    SILENT_SCHEDULE_RUN_CONTENT_KEY,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_ERROR,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_PENDING,
+)
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.mid_turn import MidTurnGate

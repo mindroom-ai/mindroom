@@ -22,7 +22,6 @@ from mindroom.ai_runtime import queued_message_signal_context, reply_ended_for_f
 from mindroom.budgets.run_budget import RunCostBudget, WallTimeBudget, run_cost_budget_scope, wall_time_budget_scope
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.models import ModelPricing
-from mindroom.constants import OWNER_RUN_METADATA_KEY
 from mindroom.delegation.cost import SubagentCost, receive_subagent_cost
 from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT, START_GOAL_TOOL_OFFER, persist_goal_outcome
 from mindroom.history.conversation_text import utterances
@@ -45,6 +44,7 @@ from mindroom.owner_run_options import (
 from mindroom.participation_hook import _external_decision_messages
 from mindroom.providers.identity import model_identity
 from mindroom.response_lifecycle import QueuedHumanNoticeReservation, _Conversation
+from mindroom.run_metadata_keys import OWNER_RUN_METADATA_KEY
 from tests.agent_loop.helpers import boom, collect, context, echo, spec, toolkit
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.history_helpers import replay_settings

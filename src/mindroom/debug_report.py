@@ -24,9 +24,9 @@ else:
 from mindroom.constants import (
     AGENT_STATE_MIGRATION_RECEIPT,
     AGENT_STATE_MIGRATION_STAGING,
-    AI_RUN_METADATA_KEY,
     agent_session_namespace_for_roots,
 )
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.storage_format import inspect_primary_storage_format
 
 if TYPE_CHECKING:

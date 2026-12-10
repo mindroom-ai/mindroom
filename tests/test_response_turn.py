@@ -16,11 +16,6 @@ from mindroom import constants
 from mindroom import response_turn as response_turn_module
 from mindroom.agent_loop.model_loop import ModelCallBudget
 from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE
-from mindroom.constants import (
-    MATRIX_EVENT_ID_METADATA_KEY,
-    MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
-    MATRIX_SEEN_EVENT_IDS_METADATA_KEY,
-)
 from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationChild, DelegationPendingTool, DelegationState
 from mindroom.helper_usage import get_helper_usage_owner
 from mindroom.history import storage as history_storage
@@ -52,6 +47,11 @@ from mindroom.response_turn import (
     is_empty_reply,
     replays_as_turn,
     stream_response_turn,
+)
+from mindroom.run_metadata_keys import (
+    MATRIX_EVENT_ID_METADATA_KEY,
+    MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
+    MATRIX_SEEN_EVENT_IDS_METADATA_KEY,
 )
 from mindroom.session_storage.agent_storage import create_state_storage
 from mindroom.session_storage.store import ConversationStore

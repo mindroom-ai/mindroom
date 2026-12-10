@@ -6,12 +6,8 @@ import json
 
 import pytest
 
-from mindroom.constants import (
-    STREAM_STATUS_CANCELLED,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_ERROR,
-)
 from mindroom.delivery_gateway import _with_note
+from mindroom.matrix.content_keys import STREAM_STATUS_CANCELLED, STREAM_STATUS_COMPLETED, STREAM_STATUS_ERROR
 from mindroom.reply_lifecycle import NoteKind
 from mindroom.reply_presentation import (
     _CANCELLED_RESPONSE_NOTE,

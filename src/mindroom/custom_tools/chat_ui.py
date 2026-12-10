@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING, Literal, get_args
 import nio
 from nio.api import RelationshipType
 
-from mindroom.constants import UI_ACTION_CONTENT_KEY
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.file_access import resolve_agent_file
@@ -24,6 +23,7 @@ from mindroom.matrix.client_delivery import (
     send_message_result,
     upload_media_bytes_as_mxc,
 )
+from mindroom.matrix.content_keys import UI_ACTION_CONTENT_KEY
 from mindroom.matrix.identity import parse_historical_matrix_user_id
 from mindroom.matrix.large_messages import EDIT_MESSAGE_SIZE_LIMIT, calculate_event_size
 from mindroom.matrix.message_builder import build_message_content

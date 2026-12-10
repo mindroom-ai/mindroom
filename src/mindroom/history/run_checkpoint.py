@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 from mindroom.agent_loop.model_loop import SendRequest
 from mindroom.agent_loop.tools import tool_result_message
 from mindroom.ai_run_metadata import merge_usage, prior_usage_by_run
-from mindroom.constants import CONTINUED_RUNS_METADATA_KEY, LEGACY_COST_ID, MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
 from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.run_visibility import is_model_history_visible_run, run_in_scope
 from mindroom.llm.messages import Message
@@ -25,6 +24,11 @@ from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution, joined_texts
 from mindroom.llm.usage import team_run_usage
 from mindroom.logging_config import get_logger
 from mindroom.owner_run_options import restore_owner_run
+from mindroom.run_metadata_keys import (
+    CONTINUED_RUNS_METADATA_KEY,
+    LEGACY_COST_ID,
+    MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
+)
 from mindroom.session_storage.codec import source_event_ids
 from mindroom.session_storage.store import write_with_session_state
 from mindroom.session_storage.summary_rows import folded_tool_call_ids, has_folded_wake

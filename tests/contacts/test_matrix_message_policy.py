@@ -10,7 +10,7 @@ import nio
 import pytest
 
 from mindroom.config.access import ResponderAccessConfig
-from mindroom.constants import ORIGINAL_SENDER_KEY, THREAD_SUMMARY_CONTENT_KEY
+from mindroom.constants import ORIGINAL_SENDER_KEY
 from mindroom.contacts.parties import remote_party
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, _contacts_path, update_contacts
 from mindroom.custom_tools.attachment_helpers import room_access_allowed
@@ -23,6 +23,7 @@ from mindroom.hooks.context import ContactBeforeSendContext, HookBindings
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_CONTACT_BEFORE_SEND
+from mindroom.matrix.content_keys import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.matrix.guarded_rooms import guarded_room
 from mindroom.matrix.personal_room_store import PersonalRoomRecord, personal_room_record_path, write_personal_room
 from mindroom.matrix.provenance import TurnOutput

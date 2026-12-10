@@ -17,19 +17,7 @@ from mindroom.bot_runtime_view import RunPhase
 from mindroom.constants import (
     ATTACHMENT_IDS_KEY,
     ORIGINAL_SENDER_KEY,
-    ROUTE_EVENT_TYPE,
-    ROUTE_HAS_MEDIA_KEY,
-    ROUTE_PROMPT_FILE_KEY,
-    ROUTE_PROMPT_STRUCTURED_KEY,
-    ROUTE_REVISION_KEY,
-    ROUTE_TEAM_OWNER_KEY,
-    ROUTE_TOO_LARGE_KEY,
-    ROUTE_TOO_LARGE_NOTICE,
-    ROUTE_VOICE_TRANSCRIPTS_KEY,
     ROUTER_AGENT_NAME,
-    SCHEDULED_HISTORY_LIMIT_KEY,
-    SCHEDULED_MODEL_KEY,
-    SILENT_SCHEDULE_RUN_CONTENT_KEY,
     VOICE_PREFIX,
     VOICE_RAW_AUDIO_FALLBACK_KEY,
     VOICE_TRANSCRIPT_KEY,
@@ -48,6 +36,20 @@ from mindroom.entity_resolution import current_internal_sender_ids, entity_ident
 from mindroom.hooks.execution import bot_judgment_observation
 from mindroom.hooks.ingress import hook_ingress_policy
 from mindroom.logging_config import bound_log_context
+from mindroom.matrix.content_keys import (
+    ROUTE_EVENT_TYPE,
+    ROUTE_HAS_MEDIA_KEY,
+    ROUTE_PROMPT_FILE_KEY,
+    ROUTE_PROMPT_STRUCTURED_KEY,
+    ROUTE_REVISION_KEY,
+    ROUTE_TEAM_OWNER_KEY,
+    ROUTE_TOO_LARGE_KEY,
+    ROUTE_TOO_LARGE_NOTICE,
+    ROUTE_VOICE_TRANSCRIPTS_KEY,
+    SCHEDULED_HISTORY_LIMIT_KEY,
+    SCHEDULED_MODEL_KEY,
+    SILENT_SCHEDULE_RUN_CONTENT_KEY,
+)
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.media import is_matrix_media_msgtype
 from mindroom.matrix.member_display_names import room_member_display_names

@@ -20,12 +20,7 @@ from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.database import StoreDatabaseConfig
 from mindroom.config.main import Config
 from mindroom.config.resolution import memory_backend
-from mindroom.constants import (
-    HOOK_SOURCE_RUN_METADATA_KEY,
-    MATRIX_EVENT_ID_METADATA_KEY,
-    TURN_RESTRICTIONS_KEY,
-    resolve_runtime_paths,
-)
+from mindroom.constants import TURN_RESTRICTIONS_KEY, resolve_runtime_paths
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
 from mindroom.durable_write import write_json_file_durable
 from mindroom.history import session_runs
@@ -41,6 +36,7 @@ from mindroom.memory.auto_flush import MemoryAutoFlushService, _MemoryAutoFlushW
 from mindroom.memory.functions import add_agent_memory, append_agent_daily_memory, list_all_agent_memories
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.prompt_message_tags import render_msg_tag
+from mindroom.run_metadata_keys import HOOK_SOURCE_RUN_METADATA_KEY, MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.schema import quote_identifier

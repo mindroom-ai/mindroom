@@ -18,12 +18,6 @@ import mindroom.tool_system.events as events_module
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig, RouterConfig, StreamingConfig
-from mindroom.constants import (
-    COMPACTIONS_CONTENT_KEY,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_STREAMING,
-)
 from mindroom.final_delivery import Cancelled
 from mindroom.history.reply_compactions import ReplyCompactions
 from mindroom.history.types import CompactionLifecycleStart
@@ -34,6 +28,12 @@ from mindroom.llm.events import ReportedCall, ToolCompleted, ToolProgress, ToolS
 from mindroom.llm.provider import ReasoningDelta, TextDelta
 from mindroom.llm.provider import TextDelta as ProviderTextDelta
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
+from mindroom.matrix.content_keys import (
+    COMPACTIONS_CONTENT_KEY,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_STREAMING,
+)
 from mindroom.matrix.mentions import visible_markdown
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.visible_body import visible_content_from_content

@@ -26,14 +26,7 @@ from mindroom.commands.handler import CommandHandlerContext, handle_command
 from mindroom.commands.parsing import Command, CommandType, command_parser, get_command_help
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, RoomConfig, TeamConfig
 from mindroom.config.main import Config
-from mindroom.constants import (
-    MID_TURN_MODE_KEY,
-    ORIGINAL_SENDER_KEY,
-    ROUTE_EVENT_TYPE,
-    ROUTER_AGENT_NAME,
-    SOURCE_KIND_KEY,
-    tracking_dir,
-)
+from mindroom.constants import MID_TURN_MODE_KEY, ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME, SOURCE_KIND_KEY, tracking_dir
 from mindroom.conversation_resolver import ConversationResolver
 from mindroom.dispatch_source import (
     EXTERNAL_TRIGGER_SOURCE_KIND,
@@ -46,6 +39,7 @@ from mindroom.entity_resolution import current_entity_id
 from mindroom.event_journal.models import EventClass, EventKind, RoomMembershipPosition
 from mindroom.journal_dispatch import _route_as_message
 from mindroom.llm.media import Audio
+from mindroom.matrix.content_keys import ROUTE_EVENT_TYPE
 from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.thread_history_result import thread_history_result

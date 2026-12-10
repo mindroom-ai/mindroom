@@ -30,12 +30,7 @@ from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.config.runtime import validate_config_with_runtime
-from mindroom.constants import (
-    AUTOMATION_ORIGIN_RUN_METADATA_KEY,
-    HOOK_SOURCE_RUN_METADATA_KEY,
-    TURN_INTENT_RUN_METADATA_KEY,
-    resolve_runtime_paths,
-)
+from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.skill_manage import SkillManageTools
 from mindroom.entity_resolution import entity_identity_registry, persist_offline_entity_accounts
 from mindroom.history.interrupted_replay import InterruptedReplaySnapshot, _build_interrupted_replay_run
@@ -63,6 +58,11 @@ from mindroom.providers.tool_policy import disables_tools
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.response_sources import ResponseSources
+from mindroom.run_metadata_keys import (
+    AUTOMATION_ORIGIN_RUN_METADATA_KEY,
+    HOOK_SOURCE_RUN_METADATA_KEY,
+    TURN_INTENT_RUN_METADATA_KEY,
+)
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage import summary_rows
 from mindroom.session_storage.agent_storage import create_session_storage

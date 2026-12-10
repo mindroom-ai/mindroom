@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import pytest
 
-from mindroom.constants import (
+from mindroom.constants import VISIBLE_ROUTER_VOICE_ECHO_KEY
+from mindroom.matrix.content_keys import (
     RESOLVED_IN_TURN_KEY,
     STREAM_STATUS_COMPLETED,
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
     STREAM_STATUS_STREAMING,
-    VISIBLE_ROUTER_VOICE_ECHO_KEY,
 )
 from mindroom.matrix.message_builder import build_matrix_edit_content, build_message_content
 from mindroom.matrix.segmented_messages import segment_matrix_content

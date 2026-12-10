@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING
 
 from mindroom.cancellation import current_task_is_process_shutdown
 from mindroom.config.resolution import entity_timezone
-from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.execution_preparation import render_current_prompt
 from mindroom.history.interrupted_replay import persist_interrupted_replay_snapshot
 from mindroom.llm.messages import Message
@@ -17,6 +16,7 @@ from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
 from mindroom.response_turn import build_matrix_run_metadata
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.run_telemetry import workflow_reply_summary
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.types import ConversationSession

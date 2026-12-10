@@ -9,14 +9,7 @@ from urllib.parse import quote
 
 from aiohttp import ClientError
 
-from mindroom.constants import (
-    COPIED_MENTIONS_KEY,
-    INLINE_MEDIA_CONTENT_KEY,
-    ORIGINAL_SENDER_KEY,
-    SKIP_MENTIONS_KEY,
-    TOOL_TRACE_CONTENT_KEY,
-    UNFINISHED_REPLY_STATUSES,
-)
+from mindroom.constants import COPIED_MENTIONS_KEY, ORIGINAL_SENDER_KEY, SKIP_MENTIONS_KEY
 from mindroom.custom_tools.attachment_helpers import (
     resolve_current_room_thread_root,
     resolve_requested_room_id,
@@ -31,6 +24,7 @@ from mindroom.matrix.client_delivery import (
     send_message_result,
 )
 from mindroom.matrix.client_room_admin import get_room_members
+from mindroom.matrix.content_keys import INLINE_MEDIA_CONTENT_KEY, TOOL_TRACE_CONTENT_KEY, UNFINISHED_REPLY_STATUSES
 from mindroom.matrix.conversation_reads import complete_thread_history
 from mindroom.matrix.identity import MatrixID
 from mindroom.matrix.inline_media import copy_referenced_inline_media, register_inline_media

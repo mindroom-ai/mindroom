@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING
 from mindroom.ai import run_delegated_child_response
 from mindroom.ai_run_metadata import prior_usage_by_run
 from mindroom.budgets.limits import remaining_cost_usd
-from mindroom.constants import RECEIVED_DELEGATIONS_KEY
 from mindroom.delegation.background import carried_job_cost, delegation_child
 from mindroom.delegation.cost import SubagentCost
 from mindroom.delegation.execution import delegation_call_job
@@ -34,6 +33,7 @@ from mindroom.delegation.state import (
 from mindroom.delegation.workers import validate_sandbox_child
 from mindroom.history.interrupted_replay import render_stopped_attempt
 from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT, is_recovered_run
+from mindroom.run_metadata_keys import RECEIVED_DELEGATIONS_KEY
 from mindroom.tool_jobs.runtime import waited_for_approval, waited_for_user
 from mindroom.tool_system.events import format_tool_completed_event
 from mindroom.tool_system.runtime_context import live_plugins, require_tool_runtime_context

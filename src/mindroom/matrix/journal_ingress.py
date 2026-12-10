@@ -11,11 +11,11 @@ from typing import TYPE_CHECKING, Protocol, cast
 
 import nio
 
-from mindroom.constants import ROUTE_EVENT_TYPE, ROUTE_REVISION_KEY, SILENT_SCHEDULE_EVENT_TYPE
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.projection import ProjectedEvent, thread_root
 from mindroom.logging_config import get_logger
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
+from mindroom.matrix.content_keys import ROUTE_EVENT_TYPE, ROUTE_REVISION_KEY, SILENT_SCHEDULE_EVENT_TYPE
 from mindroom.matrix.event_types import (
     CALL_MEMBER_EVENT_TYPE,
     RTC_NOTIFICATION_EVENT_TYPE,

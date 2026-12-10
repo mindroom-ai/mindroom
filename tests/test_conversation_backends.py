@@ -22,7 +22,7 @@ from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.database import ResolvedStoreDatabase, StoreDatabaseConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing
-from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY, resolve_runtime_paths
+from mindroom.constants import resolve_runtime_paths
 from mindroom.database_runtime import clear_pinned_database_settings, pin_database_settings
 from mindroom.helper_usage import record_system_usage
 from mindroom.history.manual import scope_has_session
@@ -35,6 +35,7 @@ from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import HelperUsage, MessageMetrics, ProviderCall, RunMetrics, TokenCounts
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY, replay_basis
 from mindroom.postgres_utils import PostgresPoolSettings, close_all_postgres_pools
+from mindroom.run_metadata_keys import MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.session_storage import store as store_module
 from mindroom.session_storage import summary_rows
 from mindroom.session_storage.agent_storage import (

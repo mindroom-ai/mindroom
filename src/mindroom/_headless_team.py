@@ -7,10 +7,10 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from mindroom.agent_loop.model_loop import ModelCallBudget
 from mindroom.ai_run_metadata import ai_run_extra_content_from_metadata
-from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.error_handling import describe_reply_error
 from mindroom.llm.runs import RunStatus, TeamRunRecord
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.run_storage import TerminalRecord
 from mindroom.teams.attempt import team_run_metadata_content
 from mindroom.teams.envelope import detached_team_events

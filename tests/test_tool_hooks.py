@@ -25,7 +25,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DebugConfig, ModelConfig
 from mindroom.config.plugin import PluginEntryConfig
-from mindroom.constants import HOOK_MESSAGE_RECEIVED_DEPTH_KEY, REDACTION_MAX_TEXT_INPUT_CHARS, TOOL_TRACE_CONTENT_KEY
+from mindroom.constants import HOOK_MESSAGE_RECEIVED_DEPTH_KEY, REDACTION_MAX_TEXT_INPUT_CHARS
 from mindroom.hooks.context import (
     CustomEventContext,
     HookBindings,
@@ -48,6 +48,7 @@ from mindroom.hooks.types import (
 )
 from mindroom.llm.events import ReportedCall
 from mindroom.llm.request_context import bind_llm_request_log_context
+from mindroom.matrix.content_keys import TOOL_TRACE_CONTENT_KEY
 from mindroom.matrix.mentions import format_message_with_mentions
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget

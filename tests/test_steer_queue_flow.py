@@ -23,12 +23,13 @@ from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.mid_turn import MidTurnConfig
 from mindroom.config.models import ModelConfig
-from mindroom.constants import MID_TURN_MODE_KEY, REASONING_CONTENT_KEY, STREAM_STATUS_KEY
+from mindroom.constants import MID_TURN_MODE_KEY
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.llm.provider import Capabilities, ModelSelected, ReasoningDelta, StreamProgress, TextDelta, UsageReported
 from mindroom.llm.runs import RunStatus, run_tool_executions
+from mindroom.matrix.content_keys import REASONING_CONTENT_KEY, STREAM_STATUS_KEY
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.mid_turn import MidTurnMode

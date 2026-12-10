@@ -14,7 +14,7 @@ import nio
 import pytest
 
 from mindroom.config.matrix import MindRoomUserConfig
-from mindroom.constants import FORK_CONTENT_KEY, ROOM_THREAD_MODE_EVENT_TYPE
+from mindroom.constants import FORK_CONTENT_KEY
 from mindroom.custom_tools.matrix_api import MatrixApiTools, _MatrixSearchResponse
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.custom_tools.matrix_room import MatrixRoomTools
@@ -22,6 +22,7 @@ from mindroom.custom_tools.room_read_history import read_room_history_window
 from mindroom.custom_tools.thread_summary import ThreadSummaryTools
 from mindroom.custom_tools.thread_tags import ThreadTagsTools
 from mindroom.matrix.client_session import _RoomStateResponse
+from mindroom.matrix.content_keys import ROOM_THREAD_MODE_EVENT_TYPE
 from mindroom.matrix.history_visibility import RoomHistoryState, read_event_timestamp
 from mindroom.matrix.room_thread_pages import MAX_FILTERED_THREADS_PAGES
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE

@@ -18,7 +18,7 @@ from nio.durable import RecordKind, SyncBatch, SyncRecord
 from nio.durable.codec import restore_event
 from nio.durable.model import CryptoEvidence, OwnMembership
 
-from mindroom.constants import AGENT_AUTHORED_KEY, ROUTE_REVISION_KEY, STREAM_STATUS_KEY
+from mindroom.constants import AGENT_AUTHORED_KEY
 from mindroom.event_journal import journal
 from mindroom.event_journal.models import (
     AdmissionFacts,
@@ -36,6 +36,7 @@ from mindroom.event_journal.models import (
 )
 from mindroom.event_journal.store import EventJournalStore, PrincipalStore
 from mindroom.matrix import durable_ingestion
+from mindroom.matrix.content_keys import ROUTE_REVISION_KEY, STREAM_STATUS_KEY
 from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch, _validate_ingestion_batch
 from mindroom.matrix.journal_ingress import parse_journal_event
 from mindroom.matrix.olm_to_device import authenticated_sender_is_current

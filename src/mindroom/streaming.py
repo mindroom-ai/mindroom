@@ -16,8 +16,15 @@ from mindroom.cancellation import (
     current_task_is_process_shutdown,
     request_task_cancel,
 )
-from mindroom.constants import (
-    AI_RUN_METADATA_KEY,
+from mindroom.constants import runtime_matrix_homeserver
+from mindroom.live_frames.frames import LIVE_CHECKPOINT_KEY, LiveDocs, recover_job_handle
+from mindroom.live_frames.publisher import LivePublisher
+from mindroom.live_frames.transport import homeserver_relays_live_frames
+from mindroom.llm.events import ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.provider import ReasoningDelta, TextDelta
+from mindroom.logging_config import get_logger
+from mindroom.matrix.client_delivery import build_edit_event_content, edit_message_result
+from mindroom.matrix.content_keys import (
     COMPACTIONS_CONTENT_KEY,
     REASONING_CONTENT_KEY,
     RESOLVED_IN_TURN_KEY,
@@ -26,15 +33,7 @@ from mindroom.constants import (
     STREAM_STATUS_STREAMING,
     STREAM_VISIBLE_BODY_KEY,
     STREAM_WARMUP_SUFFIX_KEY,
-    runtime_matrix_homeserver,
 )
-from mindroom.live_frames.frames import LIVE_CHECKPOINT_KEY, LiveDocs, recover_job_handle
-from mindroom.live_frames.publisher import LivePublisher
-from mindroom.live_frames.transport import homeserver_relays_live_frames
-from mindroom.llm.events import ToolCompleted, ToolProgress, ToolStarted
-from mindroom.llm.provider import ReasoningDelta, TextDelta
-from mindroom.logging_config import get_logger
-from mindroom.matrix.client_delivery import build_edit_event_content, edit_message_result
 from mindroom.matrix.large_messages import should_send_oversized_nonterminal_streaming_edit
 from mindroom.matrix.mentions import format_message_with_mentions, visible_markdown
 from mindroom.matrix.message_builder import markdown_to_html
@@ -54,6 +53,7 @@ from mindroom.reply_presentation import (
     with_answer,
     with_display_body,
 )
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.streaming_warmup import RenderedWarmupLine, WorkerWarmupState
 from mindroom.timing import emit_timing_event
 from mindroom.tool_system.context_bound_streams import closing_async_stream

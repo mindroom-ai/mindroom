@@ -16,8 +16,9 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from structlog.testing import capture_logs
 
-from mindroom.constants import ROOM_THREAD_MODE_EVENT_TYPE, TURN_RESTRICTIONS_KEY
+from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.matrix.client_session import MindRoomAsyncClient
+from mindroom.matrix.content_keys import ROOM_THREAD_MODE_EVENT_TYPE
 from mindroom.matrix.room_thread_pages import RoomThreadsPageError
 from mindroom.matrix.room_thread_reads import (
     _MAX_THREAD_ENUMERATION_PAGES,

@@ -16,10 +16,7 @@ from mindroom.background_tasks import run_blocking_or_compensate, run_blocking_u
 from mindroom.budgets.limits import limit_reached
 from mindroom.budgets.run_budget import binding_budget_facts
 from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
-from mindroom.constants import (
-    WORKFLOW_SCOPE_RECEIPT_PREFIX,
-    RuntimePaths,  # resolved by tool contract introspection
-)
+from mindroom.constants import RuntimePaths  # noqa: TC001  # resolved by tool contract introspection
 from mindroom.custom_tools._model_catalog import format_model_catalog
 from mindroom.delegation.lifecycle import budget_for_child_admission, running_child_id, running_child_run
 from mindroom.delegation.state import child_execution_identity
@@ -56,6 +53,7 @@ from mindroom.tool_system.worker_routing import durable_conversation_scope
 from mindroom.tools.native_helpers import validate_action_params
 from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - the tool schema reads it at runtime.
 from mindroom.workflow_runs.answers import handle_workflow_answer
+from mindroom.workflow_runs.constants import WORKFLOW_SCOPE_RECEIPT_PREFIX
 from mindroom.workflow_runs.limits import (
     WorkflowLimits,
     ceiling,

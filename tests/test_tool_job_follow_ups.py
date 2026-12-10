@@ -19,7 +19,7 @@ from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.contacts import ContactsConfig
 from mindroom.config.main import Config
 from mindroom.config.personal_agents import PersonalAgentInstance
-from mindroom.constants import CONVERSATION_CONTENT_KEY, EXACT_MENTIONS_KEY, TURN_RESTRICTIONS_KEY
+from mindroom.constants import EXACT_MENTIONS_KEY, TURN_RESTRICTIONS_KEY
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
 from mindroom.custom_tools.job import JobTools
 from mindroom.delegation.parent_updates import undelivered_updates
@@ -35,6 +35,7 @@ from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.types import HistoryScope
+from mindroom.matrix.content_keys import CONVERSATION_CONTENT_KEY
 from mindroom.matrix.provenance import stamped
 from mindroom.reply_presentation import Presentation, encode_presentation
 from mindroom.reply_scope import SpanHandle, SpanSlot, _current_slot

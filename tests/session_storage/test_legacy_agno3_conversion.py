@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from structlog.testing import capture_logs
 
-from mindroom import constants
+from mindroom import run_metadata_keys
 from mindroom.constants import resolve_runtime_paths
 from mindroom.history.storage import has_queued_force_compaction
 from mindroom.history.types import HistoryScope
@@ -133,7 +133,7 @@ def _run(run_id: str, *, status: RunStatus = RunStatus.completed, **fields: Any)
         status=status,
         created_at=100,
         messages=[Message(role="user", content=f"question {run_id}", id=f"{run_id}.u", created_at=100)],
-        metadata={constants.MATRIX_EVENT_ID_METADATA_KEY: f"${run_id}"},
+        metadata={run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: f"${run_id}"},
         **fields,
     )
 
@@ -473,8 +473,8 @@ def test_a_fold_whose_run_has_no_row_gets_a_cancelled_row_after_its_summary(tmp_
     assert orphan is not None
     assert (orphan.status, orphan.messages, orphan.tools) == (RunStatus.cancelled, [], None)
     assert orphan.metadata == {
-        constants.MATRIX_EVENT_ID_METADATA_KEY: "$orphan",
-        constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$ctx-orphan"],
+        run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$orphan",
+        run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$ctx-orphan"],
     }
     # The fold's row sorts before every run, so its run does too.
     assert sorted(_seqs(database), key=_seqs(database).get) == ["orphan", "orphan-member", "r0"]
@@ -499,8 +499,8 @@ def test_a_fold_run_without_a_row_takes_its_latest_folds_place_and_keeps_its_mem
     _insert_run(database, _run("r0"), run_index=0)
     _insert_run(database, _run("r1"), run_index=1)
     copy = _run("member", parent_run_id="gone", content="as the fold saw it")
-    first = {constants.MATRIX_EVENT_ID_METADATA_KEY: "$gone"}
-    latest = {**first, constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$read-later"]}
+    first = {run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$gone"}
+    latest = {**first, run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$read-later"]}
     _insert_summary(database, 1, -1, segment_run_id="gone", segment=_segment(metadata=first, members=(copy,)))
     _insert_summary(database, 2, 0, segment_run_id="gone", segment=_segment(metadata=latest), created_at=300)
 
@@ -886,7 +886,7 @@ def test_summary_event_ids_keep_only_their_text_entries(tmp_path: Path, raw: str
     for kind in ("all", "seen"):
         assert history_event_ids(store, session_id=_SESSION, scope_key="agent:code", kind=kind) == set(kept)
     assert legacy_event_ids(store, session_id=_SESSION, scope_key="agent:code") is None
-    assert store.patch_run_metadata(_SESSION, "r0", {constants.MATRIX_RESPONSE_EVENT_ID_METADATA_KEY: "$reply"})
+    assert store.patch_run_metadata(_SESSION, "r0", {run_metadata_keys.MATRIX_RESPONSE_EVENT_ID_METADATA_KEY: "$reply"})
     assert "$reply" in history_event_ids(store, session_id=_SESSION, scope_key="agent:code", kind="all")
 
 
@@ -1098,9 +1098,9 @@ def test_a_fold_row_keeps_its_runs_provenance(tmp_path: Path) -> None:
     database = _agno_database(tmp_path)
     _insert_run(database, _run("live", status=RunStatus.paused), run_index=1)
     metadata = {
-        constants.MATRIX_EVENT_ID_METADATA_KEY: "$asked",
-        constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$read"],
-        constants.MATRIX_RESPONSE_EVENT_ID_METADATA_KEY: "$reply",
+        run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$asked",
+        run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$read"],
+        run_metadata_keys.MATRIX_RESPONSE_EVENT_ID_METADATA_KEY: "$reply",
     }
     _insert_summary(database, 1, -1)
     _insert_summary(database, 2, -1, segment_run_id="live", segment=_segment(metadata=metadata))
@@ -1357,7 +1357,7 @@ def test_a_queued_compaction_request_becomes_the_metadata_flag(tmp_path: Path) -
     assert (json.loads(state), json.loads(session_data)) == ({"tool": "kept"}, {"session_metrics": {"total_tokens": 3}})
     assert json.loads(metadata) == {
         "other": "kept",
-        constants.MINDROOM_HISTORY_METADATA_KEY: {"force_compact_before_next_run": True},
+        run_metadata_keys.MINDROOM_HISTORY_METADATA_KEY: {"force_compact_before_next_run": True},
     }
     assert updated_at == 1
     assert has_queued_force_compaction(store, _SESSION)
@@ -1393,7 +1393,9 @@ def test_a_request_queued_before_the_summary_rows_existed_leaves_the_scopes_tomb
     session = store.load_session(_SESSION)
     assert session is not None
     assert session.session_state == {}
-    assert session.metadata == {constants.MINDROOM_HISTORY_METADATA_KEY: {"force_compact_before_next_run": True}}
+    assert session.metadata == {
+        run_metadata_keys.MINDROOM_HISTORY_METADATA_KEY: {"force_compact_before_next_run": True},
+    }
 
 
 @pytest.mark.parametrize(

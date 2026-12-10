@@ -19,21 +19,7 @@ from mindroom.constants import (
     AGENT_AUTHORED_KEY,
     HOOK_SOURCE_KEY,
     ORIGINAL_SENDER_KEY,
-    ROUTE_EVENT_TYPE,
-    ROUTE_HAS_MEDIA_KEY,
-    ROUTE_PROMPT_FILE_KEY,
-    ROUTE_REVISION_KEY,
-    ROUTE_TEAM_OWNER_KEY,
-    ROUTE_VOICE_TRANSCRIPTS_KEY,
-    SILENT_SCHEDULE_EVENT_TYPE,
     SOURCE_KIND_KEY,
-    STREAM_STATUS_CANCELLED,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_ERROR,
-    STREAM_STATUS_INTERRUPTED,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_PENDING,
-    STREAM_STATUS_STREAMING,
     TURN_RESTRICTIONS_KEY,
 )
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
@@ -51,6 +37,22 @@ from mindroom.matrix.client_visible_messages import (
     RawRoomEventResponse,
     is_visible_room_message,
     latest_visible_sources,
+)
+from mindroom.matrix.content_keys import (
+    ROUTE_EVENT_TYPE,
+    ROUTE_HAS_MEDIA_KEY,
+    ROUTE_PROMPT_FILE_KEY,
+    ROUTE_REVISION_KEY,
+    ROUTE_TEAM_OWNER_KEY,
+    ROUTE_VOICE_TRANSCRIPTS_KEY,
+    SILENT_SCHEDULE_EVENT_TYPE,
+    STREAM_STATUS_CANCELLED,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_ERROR,
+    STREAM_STATUS_INTERRUPTED,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_PENDING,
+    STREAM_STATUS_STREAMING,
 )
 from mindroom.matrix.conversation_hydration import _projected_from_event
 from mindroom.matrix.event_types import CALL_MEMBER_EVENT_TYPE

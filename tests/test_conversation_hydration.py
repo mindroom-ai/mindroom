@@ -16,8 +16,14 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom.attachments.storage import register_thread_history_media_attachments
-from mindroom.constants import (
-    ACTING_REQUESTER_KEY,
+from mindroom.constants import ACTING_REQUESTER_KEY, TURN_RESTRICTIONS_KEY
+from mindroom.event_journal import reads
+from mindroom.event_journal.history_recovery import HistoryRecoveryState
+from mindroom.event_journal.models import EventClass, EventKind, HydrationPolicy
+from mindroom.execution_preparation import _get_unseen_messages_for_sender
+from mindroom.matrix.agent_message_snapshot import AgentMessageSnapshot
+from mindroom.matrix.client_delivery import build_edit_event_content
+from mindroom.matrix.content_keys import (
     STREAM_STATUS_APPROVAL_PENDING,
     STREAM_STATUS_CANCELLED,
     STREAM_STATUS_COMPLETED,
@@ -26,15 +32,8 @@ from mindroom.constants import (
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
     STREAM_STATUS_STREAMING,
-    TURN_RESTRICTIONS_KEY,
     UNREADABLE_EDIT_NOTICE,
 )
-from mindroom.event_journal import reads
-from mindroom.event_journal.history_recovery import HistoryRecoveryState
-from mindroom.event_journal.models import EventClass, EventKind, HydrationPolicy
-from mindroom.execution_preparation import _get_unseen_messages_for_sender
-from mindroom.matrix.agent_message_snapshot import AgentMessageSnapshot
-from mindroom.matrix.client_delivery import build_edit_event_content
 from mindroom.matrix.conversation_hydration import (
     _MESSAGES_PAGE_LIMIT,
     HYDRATED_PROMPT_WINDOW_MESSAGES,

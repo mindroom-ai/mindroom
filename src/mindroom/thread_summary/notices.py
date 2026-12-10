@@ -7,10 +7,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
-from mindroom.constants import SUPPRESS_PUSH_KEY, THREAD_SUMMARY_CONTENT_KEY
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import send_message_result
+from mindroom.matrix.content_keys import SUPPRESS_PUSH_KEY, THREAD_SUMMARY_CONTENT_KEY
 from mindroom.matrix.message_builder import build_message_content
 from mindroom.thread_summary import schedule
 from mindroom.thread_summary.state import (

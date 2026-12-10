@@ -47,7 +47,6 @@ from mindroom.agent_cli.shell_contract import (
 )
 from mindroom.api.agent_cli import bind_agent_cli_registry, router
 from mindroom.cancellation import request_task_cancel
-from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.custom_tools.sleep import SleepTools
 from mindroom.history.storage import remove_history_of_redacted_events
@@ -60,6 +59,7 @@ from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message
 from mindroom.redaction import REDACTED
+from mindroom.run_metadata_keys import MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.run_storage import RunStorage
 from mindroom.runtime_state import get_api_server_address
 from mindroom.session_storage.agent_storage import create_agent_state_storage

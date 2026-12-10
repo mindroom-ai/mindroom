@@ -10,14 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import nio
 
 from mindroom.attachments.storage import AttachmentRecord
-from mindroom.constants import (
-    ATTACHMENT_IDS_KEY,
-    ORIGINAL_SENDER_KEY,
-    SKIP_MENTIONS_KEY,
-    SOURCE_KIND_KEY,
-    STREAM_VISIBLE_BODY_KEY,
-    SUPPRESS_PUSH_KEY,
-)
+from mindroom.constants import ATTACHMENT_IDS_KEY, ORIGINAL_SENDER_KEY, SKIP_MENTIONS_KEY, SOURCE_KIND_KEY
 from mindroom.contacts.policy import ContactVerdict, check_contact_message
 from mindroom.contacts.turns import contact_room
 from mindroom.custom_tools.attachments import (
@@ -36,6 +29,7 @@ from mindroom.matrix.client_visible_messages import (
     resolve_latest_visible_messages,
     trusted_visible_sender_ids,
 )
+from mindroom.matrix.content_keys import STREAM_VISIBLE_BODY_KEY, SUPPRESS_PUSH_KEY
 from mindroom.matrix.conversation_reads import complete_thread_history
 from mindroom.matrix.guarded_rooms import allowed_send
 from mindroom.matrix.inline_media import strip_inline_media_from_content

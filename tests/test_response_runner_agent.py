@@ -27,21 +27,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import ToolConfigEntry
 from mindroom.config.participation import ParticipationConfig
 from mindroom.config.room_activity import AgentRoomActivityConfig
-from mindroom.constants import (
-    ACTING_REQUESTER_KEY,
-    AI_RUN_METADATA_KEY,
-    ATTACHMENT_IDS_KEY,
-    COMPACTION_NOTICE_CONTENT_KEY,
-    COMPACTIONS_CONTENT_KEY,
-    FORK_CONTENT_KEY,
-    SILENT_SCHEDULE_NO_REPLY_TOKEN,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_PENDING,
-    STREAM_STATUS_STREAMING,
-    TOOL_TRACE_CONTENT_KEY,
-    RuntimePaths,
-)
+from mindroom.constants import ACTING_REQUESTER_KEY, ATTACHMENT_IDS_KEY, FORK_CONTENT_KEY, RuntimePaths
 from mindroom.conversation_resolver import MessageContext
 from mindroom.dispatch_source import (
     MESSAGE_SOURCE_KIND,
@@ -78,6 +64,16 @@ from mindroom.matrix.client_delivery import (
     MatrixDeliveryFailureKind,
     send_frozen_outcome,
 )
+from mindroom.matrix.content_keys import (
+    COMPACTION_NOTICE_CONTENT_KEY,
+    COMPACTIONS_CONTENT_KEY,
+    SILENT_SCHEDULE_NO_REPLY_TOKEN,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_PENDING,
+    STREAM_STATUS_STREAMING,
+    TOOL_TRACE_CONTENT_KEY,
+)
 from mindroom.matrix.conversation_reads import DeliveredResponse
 from mindroom.matrix.provenance import FrozenContent
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
@@ -97,6 +93,7 @@ from mindroom.response_payload_preparation import (
 from mindroom.response_runner import ResponseRunner
 from mindroom.response_sources import Owned, ResponseSources, Unclaimed, UnclaimedReason
 from mindroom.response_turn import PausedAttempt, ResponsePausedForApproval
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.session_storage.types import ConversationSession
 from mindroom.streaming import PausePresentationError, StreamCompletion, StreamingDeliveryError
 from mindroom.timing import DispatchPipelineTiming

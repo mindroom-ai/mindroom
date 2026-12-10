@@ -31,16 +31,7 @@ from mindroom.budgets.run_budget import (
     run_cost_budget_scope,
 )
 from mindroom.config.models import split_model_reference, unsupported_level_message
-from mindroom.constants import (
-    LEGACY_COST_ID,
-    MAX_DELEGATION_DEPTH,
-    WORKFLOW_PEER_CONTINUED,
-    WORKFLOW_PEER_CONTINUED_ANSWER,
-    runtime_matrix_homeserver,
-    subagent_sessions_dir,
-    workflow_agent_scratch_dir,
-    workflow_runs_dir,
-)
+from mindroom.constants import MAX_DELEGATION_DEPTH, runtime_matrix_homeserver, subagent_sessions_dir
 from mindroom.delegation.activity import ActivityFeed
 from mindroom.delegation.audit import (
     ChildAudit,
@@ -84,6 +75,7 @@ from mindroom.logging_config import get_logger
 from mindroom.model_usage import message_context_tokens
 from mindroom.redaction import REDACTION_FAILED, redact_sensitive_text
 from mindroom.requester_identity import is_access_checked_requester_id
+from mindroom.run_metadata_keys import LEGACY_COST_ID
 from mindroom.run_telemetry import prior_provider_calls
 from mindroom.shell.background_scope import shell_background_scope
 from mindroom.tool_jobs.control import current_job_control, job_stopped_by_shutdown
@@ -96,6 +88,12 @@ from mindroom.tool_system.tool_environment import shell_scratch_scope
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
 from mindroom.workers.placements import dedicated_worker_placement
+from mindroom.workflow_runs.constants import (
+    WORKFLOW_PEER_CONTINUED,
+    WORKFLOW_PEER_CONTINUED_ANSWER,
+    workflow_agent_scratch_dir,
+    workflow_runs_dir,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator, Sequence

@@ -21,6 +21,7 @@ from mindroom.config.main import ConfigRuntimeValidationError
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
 from mindroom.event_journal.models import EventClass, EventKind
+from mindroom.matrix import content_keys
 from mindroom.matrix.journal_ingress import _inbound_event
 from mindroom.matrix.thread_membership import ThreadMembershipLookupError
 from mindroom.matrix.users import AgentMatrixUser
@@ -699,7 +700,7 @@ async def test_removed_plugin_command_does_not_add_a_thread_participant(
     if steward:
         judge.assert_awaited_once()
         [route] = second.gateway.routes
-        assert route[constants.ROUTE_EVENT_TYPE]["entity"] == _entity_user_id(config, "research")
+        assert route[content_keys.ROUTE_EVENT_TYPE]["entity"] == _entity_user_id(config, "research")
     else:
         [request] = second.runner.requests
         assert request.user_id == _SENDER

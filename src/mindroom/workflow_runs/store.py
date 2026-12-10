@@ -13,7 +13,6 @@ from datetime import datetime
 from threading import Condition, local
 from typing import TYPE_CHECKING, Any, cast
 
-from mindroom.constants import workflow_agent_scratch_dir, workflow_runs_dir
 from mindroom.database_runtime import effective_store_database
 from mindroom.durable_write import create_directory_durable, write_json_file_durable
 from mindroom.postgres_utils import release_postgres_pool, run_with_retry
@@ -26,6 +25,7 @@ from mindroom.turn_restrictions import (
     decode_stored_turn_restrictions,
     encode_stored_turn_restrictions,
 )
+from mindroom.workflow_runs.constants import workflow_agent_scratch_dir, workflow_runs_dir
 from mindroom.workflow_runs.models import (
     LIVE_NODE_STATES,
     LIVE_RUN_STATES,

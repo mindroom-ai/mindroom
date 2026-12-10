@@ -14,10 +14,7 @@ import pytest
 
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.models import CompactionOverrideConfig
-from mindroom.constants import (
-    DEFAULT_COMPACTION_TIMEOUT_SECONDS,
-    MATRIX_EVENT_ID_METADATA_KEY,
-)
+from mindroom.constants import DEFAULT_COMPACTION_TIMEOUT_SECONDS
 from mindroom.history.compaction import (
     _rewrite_working_session_for_compaction,
     compact_scope_history,
@@ -56,6 +53,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.native_compaction import replay_basis
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.providers.errors import classify_provider_error
+from mindroom.run_metadata_keys import MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.session_storage import summary_rows
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.runtime_context import tool_runtime_context

@@ -16,10 +16,10 @@ from nio import crypto
 from nio.api import Api
 from nio.exceptions import OlmTrustError
 
-from mindroom.constants import EDIT_REPLACEMENT_ONLY_CONTENT_KEYS
 from mindroom.llm.media import named_mime_type
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_session import MatrixRoomSendAbortedError, MindRoomAsyncClient
+from mindroom.matrix.content_keys import EDIT_REPLACEMENT_ONLY_CONTENT_KEYS
 from mindroom.matrix.guarded_rooms import send_refused
 from mindroom.matrix.inline_media import attach_inline_media
 from mindroom.matrix.large_messages import (

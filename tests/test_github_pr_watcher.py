@@ -32,8 +32,6 @@ from mindroom.config.triggers import (
 from mindroom.constants import (
     HOOK_SOURCE_KEY,
     ORIGINAL_SENDER_KEY,
-    SILENT_SCHEDULE_CLEARTEXT_KEY,
-    SILENT_SCHEDULE_EVENT_TYPE,
     SKIP_MENTIONS_KEY,
     SOURCE_KIND_KEY,
     TURN_RESTRICTIONS_KEY,
@@ -47,6 +45,7 @@ from mindroom.event_sources import EventSourceRegistry
 from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
 from mindroom.journal_dispatch import _scheduled_trigger_as_message
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
+from mindroom.matrix.content_keys import SILENT_SCHEDULE_CLEARTEXT_KEY, SILENT_SCHEDULE_EVENT_TYPE
 from mindroom.matrix.provenance import stamped
 from mindroom.matrix.state import MatrixState
 from mindroom.message_target import MessageTarget

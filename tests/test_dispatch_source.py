@@ -5,7 +5,6 @@ import pytest
 from mindroom.constants import (
     PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
-    SCHEDULED_HISTORY_LIMIT_KEY,
     SOURCE_KIND_KEY,
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
 )
@@ -27,6 +26,7 @@ from mindroom.dispatch_source import (
     source_kind_allows_trusted_original_sender,
     source_kind_bypasses_coalescing,
 )
+from mindroom.matrix.content_keys import SCHEDULED_HISTORY_LIMIT_KEY
 
 
 @pytest.mark.parametrize(

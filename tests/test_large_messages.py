@@ -16,28 +16,29 @@ from structlog.testing import capture_logs
 
 from mindroom.constants import (
     AGENT_AUTHORED_KEY,
-    AI_RUN_METADATA_KEY,
     ATTACHMENT_IDS_KEY,
-    CALL_TRANSCRIPT_CONTENT_KEY,
     CONFIG_CONFIRMATION_REACTION_KEY,
     HOOK_MESSAGE_RECEIVED_DEPTH_KEY,
     ORIGINAL_SENDER_KEY,
     PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
-    ROUTE_EVENT_TYPE,
     SKIP_MENTIONS_KEY,
     SOURCE_KIND_KEY,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_STREAMING,
-    STREAM_WARMUP_SUFFIX_KEY,
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
     VOICE_RAW_AUDIO_FALLBACK_KEY,
     VOICE_SOURCE_EVENT_ID_KEY,
 )
-from mindroom.constants import TOOL_TRACE_CONTENT_KEY as _TOOL_TRACE_KEY
 from mindroom.interactive import parse_and_format_interactive
 from mindroom.matrix.client_delivery import edit_message_result
 from mindroom.matrix.client_session import MindRoomAsyncClient, _MatrixTransportShutdownError
+from mindroom.matrix.content_keys import (
+    CALL_TRANSCRIPT_CONTENT_KEY,
+    ROUTE_EVENT_TYPE,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_STREAMING,
+    STREAM_WARMUP_SUFFIX_KEY,
+)
+from mindroom.matrix.content_keys import TOOL_TRACE_CONTENT_KEY as _TOOL_TRACE_KEY
 from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
 from mindroom.matrix.large_messages import (
     _MATRIX_EVENT_HARD_LIMIT,
@@ -60,6 +61,7 @@ from mindroom.matrix.media import parse_matrix_media_event_source
 from mindroom.matrix.message_builder import markdown_to_html
 from mindroom.matrix.message_content import extract_and_resolve_message
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.tool_system.events import tool_markers_out_of_text
 from tests.runtime_fixture_helpers import (
     TEST_ACCESS_TOKEN,

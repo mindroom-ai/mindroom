@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import nio
 
-from mindroom.constants import ROUTE_EVENT_TYPE, SILENT_SCHEDULE_EVENT_TYPE
+from mindroom.matrix.content_keys import ROUTE_EVENT_TYPE, SILENT_SCHEDULE_EVENT_TYPE
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.room_thread_pages import (
     ROOM_HISTORY_MESSAGE_TYPES,

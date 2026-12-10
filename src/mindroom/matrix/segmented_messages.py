@@ -13,7 +13,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from mindroom.constants import (
+from mindroom.matrix.content_keys import (
     COMPACTIONS_CONTENT_KEY,
     INLINE_MEDIA_CONTENT_KEY,
     REASONING_CONTENT_KEY,

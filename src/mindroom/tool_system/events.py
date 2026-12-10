@@ -10,19 +10,17 @@ from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from mindroom.constants import (
-    DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
+from mindroom.constants import DEFAULT_TOOL_TRACE_PREVIEW_LIMITS, MAX_TOOL_TRACE_PREVIEW_CHARS, ToolTracePreviewLimits
+from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.provider import ReasoningDelta, TextDelta
+from mindroom.logging_config import get_logger
+from mindroom.matrix.content_keys import (
     DURABLE_DELIVERY_ID_KEY,
-    MAX_TOOL_TRACE_PREVIEW_CHARS,
     NONTERMINAL_STREAM_STATUSES,
     STREAM_STATUS_KEY,
     STREAM_VISIBLE_BODY_KEY,
     TOOL_TRACE_CONTENT_KEY,
-    ToolTracePreviewLimits,
 )
-from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
-from mindroom.llm.provider import ReasoningDelta, TextDelta
-from mindroom.logging_config import get_logger
 from mindroom.redaction import REDACTION_FAILED, redact_sensitive_data, redact_sensitive_text
 
 if TYPE_CHECKING:

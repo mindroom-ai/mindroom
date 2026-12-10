@@ -31,8 +31,6 @@ from mindroom.constants import (
     ORIGINAL_SENDER_KEY,
     ROUTER_AGENT_NAME,
     SOURCE_KIND_KEY,
-    STREAM_STATUS_ERROR,
-    STREAM_STATUS_KEY,
     VOICE_PREFIX,
     RuntimePaths,
 )
@@ -54,6 +52,7 @@ from mindroom.hooks.context import MessageEnvelope
 from mindroom.inbound_turn_normalizer import DispatchPayload, InboundTurnNormalizer, _VoiceNormalizationResult
 from mindroom.interactive_models import InteractiveSelection
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+from mindroom.matrix.content_keys import STREAM_STATUS_ERROR, STREAM_STATUS_KEY
 from mindroom.matrix.conversation_hydration import HYDRATED_PROMPT_WINDOW_MESSAGES, ConversationReadError
 from mindroom.matrix.conversation_reads import ConversationReader
 from mindroom.matrix.provenance import TurnOutput

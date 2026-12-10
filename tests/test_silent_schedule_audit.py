@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from mindroom.constants import SILENT_SCHEDULE_RUN_CONTENT_KEY, TOOL_TRACE_CONTENT_KEY
+from mindroom.matrix.content_keys import SILENT_SCHEDULE_RUN_CONTENT_KEY, TOOL_TRACE_CONTENT_KEY
 from mindroom.matrix.large_messages import fit_silent_run_content
 
 

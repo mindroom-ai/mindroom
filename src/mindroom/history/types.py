@@ -6,8 +6,8 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, cast
 
-from mindroom.constants import MINDROOM_HISTORY_METADATA_KEY
 from mindroom.history.tool_pruning import PRUNED_TOOL_OUTPUT_VERSION
+from mindroom.run_metadata_keys import MINDROOM_HISTORY_METADATA_KEY
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable

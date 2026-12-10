@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from mindroom.constants import STREAM_STATUS_KEY
+from mindroom.matrix.content_keys import STREAM_STATUS_KEY
 from mindroom.matrix.message_builder import markdown_to_html
 from mindroom.tool_system.events import tool_markers_out_of_text
 

@@ -18,7 +18,6 @@ from mindroom.budgets.run_budget import (
     format_usd,
     format_wall_time,
 )
-from mindroom.constants import MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY
 from mindroom.goal_mode import (
     GOAL_CONTINUATION_NOTICE_TEXT,
     GOAL_INSTRUCTIONS,
@@ -30,6 +29,7 @@ from mindroom.goal_mode import (
 )
 from mindroom.hooks.enrichment import continuation_notice_message
 from mindroom.hooks.types import EnrichmentItem
+from mindroom.run_metadata_keys import MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY
 from mindroom.run_telemetry import project_turn_usage
 from mindroom.tool_jobs.control import job_owns_execution
 from mindroom.tool_jobs.conversation import current_conversation, current_ended_jobs

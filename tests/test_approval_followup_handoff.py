@@ -11,7 +11,6 @@ from unittest.mock import AsyncMock, patch
 import nio
 import pytest
 
-from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.projection import ProjectedEvent
@@ -19,6 +18,7 @@ from mindroom.llm.runs import RunRequirement, ToolExecution
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import Owned
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from tests.approval_continuation_helpers import approval_continuation, dispatch_approval, resumed_approval
 from tests.reply_span_helpers import paused_for_approval
 from tests.response_runner_helpers import _bot, _plain_request, _target

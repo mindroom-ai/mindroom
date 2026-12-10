@@ -16,7 +16,8 @@ import pytest
 from mindroom.call_transcripts import call_room
 from mindroom.call_transcripts.call_room import CallRoom
 from mindroom.call_transcripts.service import CallTranscript, EndedRow, TranscriptMessage, _Turn
-from mindroom.constants import CALL_TRANSCRIPT_CONTENT_KEY, SKIP_MENTIONS_KEY
+from mindroom.constants import SKIP_MENTIONS_KEY
+from mindroom.matrix.content_keys import CALL_TRANSCRIPT_CONTENT_KEY
 from tests.test_journal_ingress import TestAdmittedWorkReachesItsCallback as _AdmittedWork
 
 if TYPE_CHECKING:

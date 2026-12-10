@@ -21,7 +21,7 @@ from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig, ModelPricing
-from mindroom.constants import AI_RUN_METADATA_KEY, SUBAGENT_COST_RUN_METADATA_KEY, subagent_sessions_dir
+from mindroom.constants import subagent_sessions_dir
 from mindroom.delegation.cost import (
     SubagentCost,
     receipts_metadata,
@@ -37,6 +37,7 @@ from mindroom.llm.messages import Message
 from mindroom.llm.provider import TurnCompleted
 from mindroom.providers.identity import model_identity
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt, TurnSinks, collect_streamed_response_content
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY, SUBAGENT_COST_RUN_METADATA_KEY
 from mindroom.run_telemetry import TurnTelemetry
 from mindroom.teams.envelope import TeamTurnSpec
 from mindroom.teams.spec import TeamMode

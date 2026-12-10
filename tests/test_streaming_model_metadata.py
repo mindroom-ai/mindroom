@@ -27,18 +27,7 @@ from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.cold_cache import ColdCacheConfig
 from mindroom.config.models import ModelPricing
-from mindroom.constants import (
-    ACTING_REQUESTER_KEY,
-    AI_RUN_METADATA_KEY,
-    ATTACHMENT_IDS_KEY,
-    STREAM_STATUS_APPROVAL_PENDING,
-    STREAM_STATUS_CANCELLED,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_ERROR,
-    STREAM_STATUS_PENDING,
-    STREAM_STATUS_STREAMING,
-    TURN_RESTRICTIONS_KEY,
-)
+from mindroom.constants import ACTING_REQUESTER_KEY, ATTACHMENT_IDS_KEY, TURN_RESTRICTIONS_KEY
 from mindroom.delivery_gateway import FinalDeliveryRequest
 from mindroom.dispatch_source import INTERACTIVE_SELECTION_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal.approval_calls import CallKey
@@ -49,6 +38,14 @@ from mindroom.llm.errors import STREAM_STALLED, ProviderUnavailable
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunStatus
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+from mindroom.matrix.content_keys import (
+    STREAM_STATUS_APPROVAL_PENDING,
+    STREAM_STATUS_CANCELLED,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_ERROR,
+    STREAM_STATUS_PENDING,
+    STREAM_STATUS_STREAMING,
+)
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.message_target import MessageTarget
 from mindroom.providers.identity import model_identity
@@ -56,6 +53,7 @@ from mindroom.reply_lifecycle import NoteKind
 from mindroom.reply_presentation import AGENT_PLACEHOLDER, TEAM_PLACEHOLDER, Presentation, decode_presentation
 from mindroom.reply_scope import SpanHandle
 from mindroom.response_sources import Owned, ResponseSources
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.streaming import StreamCompletion, send_streaming_response
 from mindroom.tool_system.events import FailedReply
 from mindroom.turn_model import resolve_turn_model

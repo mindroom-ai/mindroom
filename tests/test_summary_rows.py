@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from mindroom import constants
+from mindroom import run_metadata_keys
 from mindroom.history.mid_turn_compaction import _folded_calls
 from mindroom.history.storage import (
     append_compaction_chunk,
@@ -66,9 +66,9 @@ def _run(
         status=status,
         messages=list(messages) if messages is not None else [Message(role="user", content=f"question {run_id}")],
         metadata={
-            constants.MATRIX_EVENT_ID_METADATA_KEY: f"${run_id}",
-            constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [f"${run_id}", *answered],
-            constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: [f"${run_id}", *seen],
+            run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: f"${run_id}",
+            run_metadata_keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [f"${run_id}", *answered],
+            run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: [f"${run_id}", *seen],
         },
     )
 
@@ -79,7 +79,7 @@ def _team_run(run_id: str, status: RunStatus = RunStatus.completed, **fields: An
         team_id="crew",
         session_id="s1",
         status=status,
-        metadata={constants.MATRIX_EVENT_ID_METADATA_KEY: f"${run_id}"},
+        metadata={run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: f"${run_id}"},
         **fields,
     )
 
@@ -481,7 +481,7 @@ def test_a_rows_event_sets_come_from_the_stored_runs_and_the_fold(store: Convers
     """A reply linked during the summary call counts, and a fold's row adds its running run's events and keeps them."""
     _save(store, _run("r0", seen=["$context-r0"]), _run("r1"))
     basis = _basis(store, _AGENT)
-    reply = {constants.MATRIX_RESPONSE_EVENT_ID_METADATA_KEY: "$reply-r0"}
+    reply = {run_metadata_keys.MATRIX_RESPONSE_EVENT_ID_METADATA_KEY: "$reply-r0"}
     assert store.patch_run_metadata("s1", "r0", reply)
     live = _run("live", seen=["$context-live"], answered=["$coalesced-live"])
 
@@ -933,7 +933,7 @@ def test_a_reply_linked_to_a_covered_run_is_cut_when_redacted(store: Conversatio
     """The link joins the covering row's event sets, so redacting the reply cuts that run and what came after it."""
     _save(store, _run("r1"), _run("r2"), _run("r3"))
     assert _chunk(store, ["r1", "r2"], "S") is not None
-    assert store.patch_run_metadata("s1", "r2", {constants.MATRIX_RESPONSE_EVENT_ID_METADATA_KEY: "$reply-r2"})
+    assert store.patch_run_metadata("s1", "r2", {run_metadata_keys.MATRIX_RESPONSE_EVENT_ID_METADATA_KEY: "$reply-r2"})
     assert "$reply-r2" in summary_rows.history_event_ids(store, session_id="s1", scope_key=_AGENT, kind="all")
 
     assert _redact(store, "$reply-r2")
@@ -995,8 +995,8 @@ def test_an_edit_removes_a_team_run_with_its_members(team_store: ConversationSto
 @pytest.mark.parametrize(
     ("metadata_key", "edited"),
     [
-        (constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY, "$first"),
-        (constants.MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY, "$selection"),
+        (run_metadata_keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY, "$first"),
+        (run_metadata_keys.MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY, "$selection"),
     ],
     ids=["coalesced-source", "discovery-alias"],
 )
@@ -1007,7 +1007,7 @@ def test_an_edit_matches_every_event_a_run_answered(store: ConversationStore, me
         agent_id="code",
         session_id="s1",
         status=RunStatus.completed,
-        metadata={constants.MATRIX_EVENT_ID_METADATA_KEY: "$primary", metadata_key: [edited, "$primary"]},
+        metadata={run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$primary", metadata_key: [edited, "$primary"]},
     )
     _save(store, run)
 

@@ -27,17 +27,7 @@ from mindroom.cancellation import current_task_is_process_shutdown, request_task
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, _LargeMessageStrategy
-from mindroom.constants import (
-    ACTING_REQUESTER_KEY,
-    DURABLE_DELIVERY_ID_KEY,
-    ROUTE_EVENT_TYPE,
-    SILENT_SCHEDULE_EVENT_TYPE,
-    SILENT_SCHEDULE_NO_REPLY_TOKEN,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_KEY,
-    TOOL_TRACE_CONTENT_KEY,
-    TURN_RESTRICTIONS_KEY,
-)
+from mindroom.constants import ACTING_REQUESTER_KEY, TURN_RESTRICTIONS_KEY
 from mindroom.delivery_gateway import (
     DeliveryGateway,
     DeliveryGatewayDeps,
@@ -74,6 +64,15 @@ from mindroom.history.types import CompactionLifecycleFailure, CompactionLifecyc
 from mindroom.hooks.context import ResponseDraft
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, MatrixDeliveryFailure, MatrixDeliveryFailureKind
 from mindroom.matrix.client_session import MindRoomAsyncClient, matrix_client_config
+from mindroom.matrix.content_keys import (
+    DURABLE_DELIVERY_ID_KEY,
+    ROUTE_EVENT_TYPE,
+    SILENT_SCHEDULE_EVENT_TYPE,
+    SILENT_SCHEDULE_NO_REPLY_TOKEN,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_KEY,
+    TOOL_TRACE_CONTENT_KEY,
+)
 from mindroom.matrix.large_messages import (
     _MATRIX_EVENT_HARD_LIMIT,
     _calculate_delivery_event_size,

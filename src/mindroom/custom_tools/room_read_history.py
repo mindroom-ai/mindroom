@@ -9,8 +9,8 @@ from typing import TYPE_CHECKING, Any
 
 import nio
 
-from mindroom.constants import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.logging_config import get_logger
+from mindroom.matrix.content_keys import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.matrix.conversation_hydration import readable_event
 from mindroom.matrix.conversation_reads import complete_thread_history
 from mindroom.matrix.event_info import EventInfo

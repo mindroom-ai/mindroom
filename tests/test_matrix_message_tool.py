@@ -26,9 +26,6 @@ from mindroom.constants import (
     ORIGINAL_SENDER_KEY,
     SKIP_MENTIONS_KEY,
     SOURCE_KIND_KEY,
-    STREAM_VISIBLE_BODY_KEY,
-    SUPPRESS_PUSH_KEY,
-    THREAD_SUMMARY_CONTENT_KEY,
     TURN_RESTRICTIONS_KEY,
 )
 from mindroom.custom_tools.attachments import AttachmentTools
@@ -41,6 +38,7 @@ from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.interactive import parse_and_format_interactive
 from mindroom.matrix.client_delivery import build_edit_event_content
 from mindroom.matrix.client_visible_messages import trusted_visible_sender_ids
+from mindroom.matrix.content_keys import STREAM_VISIBLE_BODY_KEY, SUPPRESS_PUSH_KEY, THREAD_SUMMARY_CONTENT_KEY
 from mindroom.matrix.conversation_hydration import HYDRATED_PROMPT_WINDOW_MESSAGES
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.matrix.provenance import TurnOutput, stamped

@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import nio
 
-from mindroom.constants import ROUTE_EVENT_TYPE, RuntimePaths
+from mindroom.constants import RuntimePaths
 from mindroom.event_journal.models import (
     ConversationPage,
     VisibleMessage,
@@ -25,6 +25,7 @@ from mindroom.interactive import InteractiveMetadata
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, build_edit_event_content
 from mindroom.matrix.client_session import MindRoomAsyncClient, matrix_client_config, olm_store_dir
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+from mindroom.matrix.content_keys import ROUTE_EVENT_TYPE
 from mindroom.matrix.conversation_reads import ConversationReader
 from mindroom.matrix.relation_lookup import RelationLookup
 from mindroom.matrix_rtc.call_manager import CallManager

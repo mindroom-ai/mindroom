@@ -16,15 +16,7 @@ import mindroom.background_tasks as background_tasks_module
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.main import Config
 from mindroom.config.models import CompactionOverrideConfig, ModelConfig, ReasoningConfig
-from mindroom.constants import (
-    AI_RUN_METADATA_KEY,
-    CONTINUED_RUNS_METADATA_KEY,
-    DEFAULT_COMPACTION_TIMEOUT_SECONDS,
-    GOAL_START_INVOCATION_METADATA_KEY,
-    MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY,
-    OWNER_RUN_METADATA_KEY,
-    PRIOR_USAGE_RUN_METADATA_KEY,
-)
+from mindroom.constants import DEFAULT_COMPACTION_TIMEOUT_SECONDS
 from mindroom.history.conversation_text import own_thread_message
 from mindroom.history.storage import read_scope_state
 from mindroom.history.summarizer import load_summarizer
@@ -46,6 +38,14 @@ from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.prompts import COMPACTION_SUMMARY_PROMPT
 from mindroom.providers.errors import classify_provider_error, provider_failure
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
+from mindroom.run_metadata_keys import (
+    AI_RUN_METADATA_KEY,
+    CONTINUED_RUNS_METADATA_KEY,
+    GOAL_START_INVOCATION_METADATA_KEY,
+    MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY,
+    OWNER_RUN_METADATA_KEY,
+    PRIOR_USAGE_RUN_METADATA_KEY,
+)
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.schema import TableNames
 from tests.fakes.scripted_model import Await

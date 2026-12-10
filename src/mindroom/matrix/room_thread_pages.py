@@ -12,12 +12,12 @@ from aiohttp import ClientError
 from nio.responses import Response, RoomThreadsError, RoomThreadsResponse, verify
 from nio.schemas import Schemas
 
-from mindroom.constants import CALL_CONTENT_KEY, CONVERSATION_CONTENT_KEY, ROOM_THREAD_MODE_EVENT_TYPE
 from mindroom.matrix.client_visible_messages import (
     RawRoomEventResponse,
     decrypt_bundled_replacement,
     has_redaction_marker,
 )
+from mindroom.matrix.content_keys import CALL_CONTENT_KEY, CONVERSATION_CONTENT_KEY, ROOM_THREAD_MODE_EVENT_TYPE
 from mindroom.matrix.conversation_hydration import readable_event
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.state_failures import StateFailure, state_failure

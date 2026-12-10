@@ -25,7 +25,6 @@ from mindroom.budgets.run_budget import (
     lookup_workflow_budget_binding,
     run_cost_budget_scope,
 )
-from mindroom.constants import LEGACY_COST_ID
 from mindroom.delegation.background import DELEGATION_VETOED_KEY, delegation_child
 from mindroom.delegation.cost import SubagentCost, received_delegation_ids, stored_direct_runs, stored_receipts
 from mindroom.delegation.execution import delegation_call_job
@@ -61,6 +60,7 @@ from mindroom.llm.runs import RunStatus, labeled_partial, relabel_partial
 from mindroom.llm.usage import TokenCounts
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
+from mindroom.run_metadata_keys import LEGACY_COST_ID
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.tool_jobs.results import read_result_payload

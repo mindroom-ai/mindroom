@@ -12,7 +12,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from mindroom import reply_lifecycle as rl
-from mindroom.constants import SILENT_SCHEDULE_RUN_EVENT_TYPE
+from mindroom.matrix.content_keys import SILENT_SCHEDULE_RUN_EVENT_TYPE
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
 from . import journal, outbox, replies, reply_messages, reply_spans, turn_rows

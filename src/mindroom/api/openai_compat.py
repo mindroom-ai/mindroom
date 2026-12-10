@@ -58,7 +58,6 @@ from mindroom.api.openai_streaming_protocol import (
 from mindroom.api.response_activity import track_openai_request
 from mindroom.authorization import is_sender_allowed_for_responder
 from mindroom.config.access import validate_concrete_matrix_user_ids
-from mindroom.constants import AI_RUN_METADATA_KEY, RuntimePaths
 from mindroom.error_handling import needs_provider_key
 from mindroom.failure_text import failure_text
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
@@ -72,6 +71,7 @@ from mindroom.requester_identity import is_human_requester_id, resolve_human_req
 from mindroom.response_activity import ActiveResponseIdentity  # noqa: TC001 - FastAPI evaluates dependency annotations.
 from mindroom.response_turn import ResponseTurnContext, TurnSinks, detached_turn_context
 from mindroom.routing import suggest_responder
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.run_storage import TerminalRecord
 from mindroom.teams.envelope import detached_team_cost_usd, detached_team_events, detached_team_token_counts
 from mindroom.teams.runtime import MemberEvent
@@ -94,6 +94,7 @@ if TYPE_CHECKING:
     from mindroom.api.openai_streaming_protocol import ToolStreamState
     from mindroom.budgets.monitor import BudgetMonitor
     from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.teams.runtime import TeamRunEvent
 

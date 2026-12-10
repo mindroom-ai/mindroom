@@ -26,15 +26,17 @@ from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing, ReasoningConfig
-from mindroom.constants import AI_RUN_METADATA_KEY, FORK_CONTENT_KEY, ROUTE_EVENT_TYPE, ROUTER_AGENT_NAME
+from mindroom.constants import FORK_CONTENT_KEY, ROUTER_AGENT_NAME
 from mindroom.custom_tools.thread_model import ThreadModelTools
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.journal_dispatch import _route_as_message
 from mindroom.llm.runs import RunStatus
+from mindroom.matrix.content_keys import ROUTE_EVENT_TYPE
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY
 from mindroom.providers.openai.responses_wire import _tool_dicts
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.thread_models import (
     _get_thread_model_override,
     _store_path,

@@ -9,20 +9,6 @@ from pathlib import Path
 import pytest
 
 from mindroom.config.main import Config
-from mindroom.constants import (
-    COMPACTION_NOTICE_CONTENT_KEY,
-    COMPACTIONS_CONTENT_KEY,
-    SKILL_REVIEW_NOTICE_CONTENT_KEY,
-    STREAM_STATUS_CANCELLED,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_ERROR,
-    STREAM_STATUS_INTERRUPTED,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_PENDING,
-    STREAM_STATUS_STREAMING,
-    THREAD_SUMMARY_CONTENT_KEY,
-    UI_ACTION_CONTENT_KEY,
-)
 from mindroom.execution_preparation import (
     _classify_partial_reply,
     _get_unseen_event_ids_for_metadata,
@@ -36,6 +22,20 @@ from mindroom.history.interrupted_replay import (
     _render_interrupted_replay_content,
 )
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage, _stream_status_from_content
+from mindroom.matrix.content_keys import (
+    COMPACTION_NOTICE_CONTENT_KEY,
+    COMPACTIONS_CONTENT_KEY,
+    SKILL_REVIEW_NOTICE_CONTENT_KEY,
+    STREAM_STATUS_CANCELLED,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_ERROR,
+    STREAM_STATUS_INTERRUPTED,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_PENDING,
+    STREAM_STATUS_STREAMING,
+    THREAD_SUMMARY_CONTENT_KEY,
+    UI_ACTION_CONTENT_KEY,
+)
 from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.reply_presentation import (

@@ -13,13 +13,13 @@ import nio
 from nio.responses import Response, verify
 from nio.schemas import Schemas
 
-from mindroom.constants import (
+from mindroom.entity_resolution import current_internal_sender_ids
+from mindroom.matrix.content_keys import (
     STREAM_STATUS_KEY,
     THREAD_SUMMARY_CONTENT_KEY,
     UNREADABLE_EDIT_NOTICE,
     UNREADABLE_SIDECAR_NOTICE,
 )
-from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.matrix.conversation_hydration import readable_event
 from mindroom.matrix.event_info import EventInfo, reply_to_event_id_from_content
 from mindroom.matrix.event_types import is_timeline_event

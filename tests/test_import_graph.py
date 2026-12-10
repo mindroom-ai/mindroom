@@ -295,6 +295,23 @@ def test_participation_state_has_no_framework_dependencies() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("module", "forbidden"),
+    [
+        ("mindroom.workflow_runs.constants", ("mindroom.constants",)),
+        ("mindroom.run_metadata_keys", ("mindroom.constants",)),
+        ("mindroom.matrix.content_keys", ("mindroom.constants",)),
+        (
+            "mindroom.constants",
+            ("mindroom.workflow_runs", "mindroom.run_metadata_keys", "mindroom.matrix"),
+        ),
+    ],
+)
+def test_feature_keys_and_shared_constants_import_independently(module: str, forbidden: tuple[str, ...]) -> None:
+    """Importing one side of the split must not pull in the other as a runtime dependency."""
+    _assert_probe_clean(module, forbidden)
+
+
 _WINDOWS_DESKTOP_PROBE = """
 import json, sys, types
 

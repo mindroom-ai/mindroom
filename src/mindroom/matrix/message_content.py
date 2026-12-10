@@ -20,8 +20,9 @@ from typing import TYPE_CHECKING, Any
 
 import nio
 
-from mindroom.constants import AGENT_AUTHORED_KEY, ROUTE_REVISION_KEY
+from mindroom.constants import AGENT_AUTHORED_KEY
 from mindroom.logging_config import get_logger
+from mindroom.matrix.content_keys import ROUTE_REVISION_KEY
 from mindroom.matrix.media import decrypt_media_bytes, download_mxc_bytes
 from mindroom.matrix.provenance import PROVENANCE_CONTENT_KEYS
 from mindroom.matrix.sidecar_content import sidecar_content_to_resolve, sidecar_mxc_url

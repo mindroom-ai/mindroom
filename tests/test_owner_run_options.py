@@ -10,7 +10,7 @@ import pytest
 from mindroom.agent_cli.cli_shell_window import cli_callable
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY, OWNER_RUN_METADATA_KEY, resolve_runtime_paths
+from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.code_mode import code_mode_callable
 from mindroom.goal_mode import GOAL_INSTRUCTIONS
 from mindroom.history.run_checkpoint import recover_interrupted_turn
@@ -25,6 +25,7 @@ from mindroom.owner_run_options import (
     resolve_owner_run,
     restore_owner_run,
 )
+from mindroom.run_metadata_keys import MATRIX_EVENT_ID_METADATA_KEY, OWNER_RUN_METADATA_KEY
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.owner_tools import tool_output_offer

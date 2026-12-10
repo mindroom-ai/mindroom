@@ -18,7 +18,7 @@ from mindroom.ai_policy import current_ai_policy_scope, require_embedder_allowed
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY, resolve_runtime_paths
+from mindroom.constants import resolve_runtime_paths
 from mindroom.contacts.store import update_contacts
 from mindroom.history import session_runs
 from mindroom.knowledge_graph import ingestion, legacy_ingestion
@@ -34,6 +34,7 @@ from mindroom.knowledge_graph.store import (
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.prompt_message_tags import render_msg_tag
+from mindroom.run_metadata_keys import MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.schema import quote_identifier
 from mindroom.session_storage.types import ConversationSession
