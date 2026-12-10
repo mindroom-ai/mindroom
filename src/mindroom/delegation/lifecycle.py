@@ -210,6 +210,7 @@ class ChildRunObservation:
     subagent_cost: SubagentCost = field(default_factory=SubagentCost)
     caller_budget: RunCostBudget | None = None
     caller_budget_key: str | None = None
+    private_budget: RunCostBudget | None = None
     # This working leg only, even when the resumed record's duration carries earlier legs.
     started_monotonic: float = field(default_factory=monotonic)
     job_control: JobControl | None = field(default_factory=current_job_control)
@@ -1072,6 +1073,8 @@ def _register_child_budget(
         if child.max_cost_usd is None:
             return None
         budget = resumed_budget or RunCostBudget(child.max_cost_usd, child_budget_fraction=1)
+        # The next approval leg needs the same ledger, not just the receipts the model received.
+        observation.private_budget = budget
         parent_key = None
     budget.register_child(
         child.delegation_id,

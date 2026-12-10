@@ -70,7 +70,6 @@ from mindroom.workflow_runs.limits import (
 )
 from mindroom.workflow_runs.models import (
     LIVE_NODE_STATES,
-    NESTED_CALLER_OWNER_PREFIX,
     TERMINAL_RUN_STATES,
     WorkflowNodeState,
     WorkflowRun,
@@ -559,10 +558,16 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             if await asyncio.to_thread(_in_owner_chain, engine.store, outer[0], target.run_id):
                 msg = "A call of a run cannot resume that run or one it is inside."
                 raise WorkflowRunStoreError(msg)
-            is_script_call = running_child_run() is None and calling_node() is not None
+            caller = running_child_run()
+            is_script_call = caller is None and calling_node() is not None
             nested = is_script_call or await asyncio.to_thread(_inside_workflow_tree, engine.store, target, outer[0])
-            if nested and origin not in (target.owner, *target.claims):
-                origin = f"{NESTED_CALLER_OWNER_PREFIX}{outer[0]}:{origin}"
+            if nested:
+                origin = engine.store.nested_resume_owner(
+                    target,
+                    origin,
+                    outer[0],
+                    None if caller is None else caller.child.delegation_id,
+                )
         run, request = await _resumption(engine, context, arguments, self.limits, owner=origin)
         if run.owner != origin and (report := run.claims.get(origin)) is not None:
             # This call took the run before and another has it now: it gets the report of its own attempt.

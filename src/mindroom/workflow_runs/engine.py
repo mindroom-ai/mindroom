@@ -82,7 +82,7 @@ from mindroom.workflow_runs.replay import CALLING_NODE, OUT_OF_TIME, OWNER_NOT_R
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunNotFoundError, WorkflowRunStoreError
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
 
     import nio
 
@@ -94,7 +94,7 @@ if TYPE_CHECKING:
     from mindroom.script_runs.models import ScriptRunRecord, ScriptToolGrant
     from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
     from mindroom.workers.models import ScriptResourceProfileName
-    from mindroom.workflow_runs.store import WorkflowRunStore
+    from mindroom.workflow_runs.store import UsageSummary, UsageTotals, WorkflowRunStore
 
 __all__ = ["ResumeAccess", "WorkflowEngine"]
 
@@ -465,15 +465,38 @@ class WorkflowEngine:
         # On a live ledger, prior spend either belongs to existing scopes or predates the caller.
         # It reduces the new scope's cap but must not be posted as another charge.
         if cold:
-            for run_id, (scope, summary) in settled.items():
-                if (binding := lookup_workflow_budget_binding(scope)) is not None:
-                    binding.budget.record_spend(
-                        f"settled:{run_id}",
-                        summary.totals["cost_usd"],
-                        is_child=True,
-                        unknown=bool(summary.totals["cost_unknown"]),
-                        parent=(nested_parents.get(run_id) if run_id != scope else None) or binding.scope_key,
-                    )
+            self._seed_settled_budget(settled, nested_parents, {delegate for _, delegate in invokers.values()})
+
+    @staticmethod
+    def _settled_budget_charges(
+        run_id: str,
+        scope: str,
+        summary: UsageSummary,
+        original_caller: str | None,
+    ) -> Iterator[tuple[str, str | None, UsageTotals]]:
+        """Partition a run's settled charges without billing a resume's spend to the original caller."""
+        for callers, used in summary.by_budget_callers.items():
+            key = ":".join(("settled", run_id, *(delegate for _, delegate in callers)))
+            yield key, dict(callers).get(scope, original_caller), used
+
+    def _seed_settled_budget(
+        self,
+        settled: Mapping[str, tuple[str, UsageSummary]],
+        nested_parents: Mapping[str, str],
+        invokers: set[str],
+    ) -> None:
+        for run_id, (scope, summary) in settled.items():
+            if (binding := lookup_workflow_budget_binding(scope)) is None:
+                continue
+            original = nested_parents.get(run_id) if run_id != scope else None
+            for key, delegate, used in self._settled_budget_charges(run_id, scope, summary, original):
+                binding.budget.record_spend(
+                    key,
+                    used["cost_usd"],
+                    is_child=True,
+                    unknown=bool(used["cost_unknown"]),
+                    parent=delegate if delegate in invokers else binding.scope_key,
+                )
 
     async def admit_node_turn(  # noqa: C901, PLR0912 - one admission fence around recovery and the budget decision
         self,
@@ -566,9 +589,9 @@ class WorkflowEngine:
                 if private_cap is None or (paused is not None and checkpoint.key == paused[0].delegation_id):
                     checkpoint.restore(budget, parent, scope, set())
             if private_cap is not None and paused is not None:
-                for nested_id, used in nested_spend.items():
+                for spend_key, used in nested_spend.items():
                     budget.record_spend(
-                        f"settled:{nested_id}",
+                        spend_key,
                         used["cost_usd"],
                         is_child=True,
                         parent=paused[0].delegation_id,
@@ -586,12 +609,22 @@ class WorkflowEngine:
         )
         return stop or (budget, cap_parent)
 
-    def _private_nested_spend(self, node: WorkflowNode, delegation_id: str) -> dict[str, dict[str, Any]]:
+    def _private_nested_spend(self, node: WorkflowNode, delegation_id: str) -> dict[str, UsageTotals]:
         """Rebuild nested charges on a paused node's private ledger when the workflow has none."""
+        root = self.store.get_run(node.run_id)
+        # All descendant spend is read directly, so a later resume by a different node isn't billed here.
+        tree = [(child, root.run_id) for child, _ in self._budget_tree(root, None)[1:]]
+        parents = self._nested_budget_parents(tree, {(node.run_id, node.key): (node, delegation_id)})
         return {
-            child.run_id: run_usage(self.store, child.run_id)
-            for child in self.store.child_runs(node.run_id)
-            if child.parent_node_key == node.key and self._nested_invoked_by(child, node, delegation_id)
+            key: used
+            for child, scope in tree
+            for key, delegate, used in self._settled_budget_charges(
+                child.run_id,
+                scope,
+                self.store.usage_summary(child.run_id),
+                parents.get(child.run_id),
+            )
+            if delegate == delegation_id
         }
 
     def _node_admission_target(

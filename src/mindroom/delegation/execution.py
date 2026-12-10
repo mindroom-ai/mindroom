@@ -171,6 +171,7 @@ class _ChildOutcome:
     response: RunRecord
     toolkit_owners: Mapping[tuple[str, str], str]
     parent_channel: ParentChannelState = field(default_factory=ParentChannelState)
+    private_budget: RunCostBudget | None = None
 
 
 def _delegation_call(requirement: RunRequirement) -> bool:
@@ -322,7 +323,7 @@ async def _run_child(
         # The child's latest record: the one its run's stream ended with, or, for a child that did not run, the one
         # retained for it.
         observation.response = response.response
-        return replace(response, parent_channel=observation.parent_channel)
+        return replace(response, parent_channel=observation.parent_channel, private_budget=observation.private_budget)
 
 
 def _require_child_context(
@@ -927,6 +928,7 @@ async def _run_job_child(  # noqa: C901
                     config=authorized,
                     approval_calls=calls,
                     fresh=False,
+                    resumed_budget=outcome.private_budget or resumed_budget,
                     steering=steering,
                 )
         except asyncio.CancelledError:
