@@ -203,7 +203,9 @@ def test_non_math_markdown_escaping_behavior_is_unchanged() -> None:
         r"2 \oint_C z^2\, dz",
         ".99x^2",
         "1 - 2 = -1",
+        "5-10/x",
         "5-10/x + 1",
+        r"5-10/hr (x + 1)\, \times 3",
         "10 x + 5",
         "a + b",
         r"a \$ b",
@@ -301,7 +303,7 @@ def test_inline_dollar_match_respects_the_parser_range() -> None:
     assert match_inline_dollar("$x$", 0, 99) == (3, "x")
 
 
-@pytest.mark.parametrize("price", ["$5", "$5/mo", "$5/month"])
+@pytest.mark.parametrize("price", ["$5", "$5/mo", "$5/month", "$5/unit"])
 @pytest.mark.parametrize(
     ("marker", "tag"),
     [("**", "strong"), ("__", "strong"), ("~~", "s"), ("*", "em"), ("_", "em")],

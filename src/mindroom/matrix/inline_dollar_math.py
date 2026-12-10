@@ -11,17 +11,18 @@ _SCRIPTED_VARIABLE = re.compile(r"[A-Za-z](?:[\^_](?:[A-Za-z0-9]|\{[^{}]+\}))+")
 _COEFFICIENT_GROUP = re.compile(r"\([ \t]*[A-Za-z0-9]+(?:[ \t]*[-+*/=][ \t]*[A-Za-z0-9]+)+[ \t]*\)")
 _CURRENCY_AMOUNT = r"(?:\.[0-9]+|(?:[0-9]{1,3}(?:[.,][0-9]{3})+|[0-9]+)(?:[.,][0-9]+)?)"
 _CURRENCY_AMOUNT_START = re.compile(_CURRENCY_AMOUNT)
-_BILLING_SUFFIX = re.compile(r"/(?:hour|hr|day|week|wk|month|mo|year|yr)", re.IGNORECASE | re.ASCII)
+_RATE_SUFFIX = re.compile(r"/[A-Za-z][A-Za-z0-9-]*")
 _CURRENCY_UNIT = re.compile(
-    r"(?:(?:USD|EUR|GBP|CAD|AUD|JPY|CHF|CNY|INR|BRL|MXN)\b|(?:bucks?|cents?|dollars?)\b|/[A-Za-z][A-Za-z0-9-]*$)",
+    rf"(?:(?:USD|EUR|GBP|CAD|AUD|JPY|CHF|CNY|INR|BRL|MXN)\b|(?:bucks?|cents?|dollars?)\b|{_RATE_SUFFIX.pattern}$)",
     re.IGNORECASE | re.ASCII,
 )
 # Spell out JavaScript's \s so the two renderers agree at delimiters and inside currency ranges.
 _DOLLAR_WHITESPACE = re.compile(r"[ \t\n\r\f\v\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]")
-# A billing suffix can end the span or introduce a parenthetical price annotation.
+# A generic rate needs a parenthetical currency prefix before the candidate's closing dollar.
 _CURRENCY_RANGE = re.compile(
     rf"[-\u2013]{_DOLLAR_WHITESPACE.pattern}*\\?\$?{_CURRENCY_AMOUNT}"
-    rf"(?:$|{_BILLING_SUFFIX.pattern}(?=$|{_DOLLAR_WHITESPACE.pattern}+\())",
+    rf"(?:(?:/(?:hr|hour|day|wk|week|mo|month|yr|year))?$"
+    rf"|{_RATE_SUFFIX.pattern}{_DOLLAR_WHITESPACE.pattern}+\([*_~]*[A-Za-z]{{1,3}}$)",
     re.IGNORECASE | re.ASCII,
 )
 
@@ -97,8 +98,8 @@ def _is_currency_like_inline_math(content: str, source: str, start: int) -> bool
     # Do not re-interpret a longer marker as a shorter one if it fails this check.
     for marker in ("***", "___", "**", "__", "~~", "*", "_"):
         if source.endswith(marker, 0, start):
-            billing_suffix = _BILLING_SUFFIX.match(after_amount)
-            price_tail = after_amount[billing_suffix.end() :] if billing_suffix else after_amount
+            rate_suffix = _RATE_SUFFIX.match(after_amount)
+            price_tail = after_amount[rate_suffix.end() :] if rate_suffix else after_amount
             following = price_tail[len(marker) : len(marker) + 1]
             if price_tail.startswith(marker) and following != marker[0] and not _is_ascii_alphanumeric(following):
                 return True

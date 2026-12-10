@@ -158,6 +158,16 @@
       "html": "<p>Basic: <strong>$5/mo</strong> (US$/mo).</p>\n"
     },
     {
+      "name": "bold per-item price followed by regional currency",
+      "md": "Basic: **$5/unit** (US$/unit).",
+      "html": "<p>Basic: <strong>$5/unit</strong> (US$/unit).</p>\n"
+    },
+    {
+      "name": "per-weight range followed by bold regional currency",
+      "md": "Rates: $5-10/kg (**US$/kg**).",
+      "html": "<p>Rates: $5-10/kg (<strong>US$/kg</strong>).</p>\n"
+    },
+    {
       "name": "nonbreaking space after dollar leaves emphasis intact",
       "md": "Only $\u00a05 — **half off** (items/$).",
       "html": "<p>Only $\u00a05 — <strong>half off</strong> (items/$).</p>\n"
