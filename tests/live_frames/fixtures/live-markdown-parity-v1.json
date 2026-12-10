@@ -53,6 +53,11 @@
       "html": "<p>$2 \\int_0^1 x\\, dx$</p>\n"
     },
     {
+      "name": "inline arithmetic with a billing unit preserves TeX spacing",
+      "md": "Calculate $100 - 10/hr \\, \\times 3$.",
+      "html": "<p>Calculate $100 - 10/hr \\, \\times 3$.</p>\n"
+    },
+    {
       "name": "tool marker lines",
       "md": "Intro\n\n🔧 `web_search` [1] ⏳\n\n🔧 `read_file` [2]\n\nDone",
       "html": "<p>Intro</p>\n<p>🔧 <code>web_search</code> [1] ⏳</p>\n<p>🔧 <code>read_file</code> [2]</p>\n<p>Done</p>\n"

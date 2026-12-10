@@ -16,9 +16,10 @@ _CURRENCY_UNIT = re.compile(
 )
 # Spell out JavaScript's \s so the two renderers agree at delimiters and inside currency ranges.
 _DOLLAR_WHITESPACE = re.compile(r"[ \t\n\r\f\v\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]")
+# A billing suffix can end the span or introduce a parenthetical price annotation.
 _CURRENCY_RANGE = re.compile(
     rf"[-\u2013]{_DOLLAR_WHITESPACE.pattern}*\\?\$?{_CURRENCY_AMOUNT}"
-    rf"(?:$|/(?:hr|hour|day|wk|week|mo|month|yr|year)(?=$|{_DOLLAR_WHITESPACE.pattern}))",
+    rf"(?:$|/(?:hr|hour|day|wk|week|mo|month|yr|year)(?=$|{_DOLLAR_WHITESPACE.pattern}+\())",
     re.IGNORECASE | re.ASCII,
 )
 
