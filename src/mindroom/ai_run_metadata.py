@@ -10,6 +10,8 @@ from mindroom.budgets.pricing import format_cost_usd, run_cost_summary
 from mindroom.constants import (
     AI_RUN_METADATA_KEY,
     AI_RUN_METADATA_VERSION,
+    CONTINUED_RUNS_METADATA_KEY,
+    LEGACY_COST_ID,
     PRIOR_USAGE_BY_RUN_METADATA_KEY,
     PRIOR_USAGE_RUN_METADATA_KEY,
 )
@@ -48,6 +50,7 @@ __all__ = [
     "build_terminal_note_ai_run_metadata_content",
     "merge_usage",
     "model_payload",
+    "predecessor_run_ids",
     "prepared_context_tokens_from_metadata",
     "prior_usage_by_run",
     "prompt_input_tokens",
@@ -355,6 +358,14 @@ def with_prior_usage(metadata: dict[str, Any] | None, prior_usage: Mapping[str, 
         return metadata
     by_run = {run_id: attempt.to_dict() for run_id, attempt in prior_usage.items()}
     return {**(metadata or {}), PRIOR_USAGE_RUN_METADATA_KEY: usage.to_dict(), PRIOR_USAGE_BY_RUN_METADATA_KEY: by_run}
+
+
+def predecessor_run_ids(metadata: Mapping[str, Any] | None) -> set[str]:
+    """Identify prior legs of this turn, including those that billed calls without reporting metrics."""
+    spent = prior_usage_by_run(metadata).keys() - {LEGACY_COST_ID}
+    if isinstance(continued := (metadata or {}).get(CONTINUED_RUNS_METADATA_KEY), list):
+        spent.update(run_id for run_id in continued if isinstance(run_id, str) and run_id != LEGACY_COST_ID)
+    return spent
 
 
 def prior_usage_by_run(metadata: Mapping[str, Any] | None) -> dict[str, RunMetrics]:

@@ -24,7 +24,7 @@ from mindroom.background_tasks import (
 )
 from mindroom.budgets.limits import limit_reached
 from mindroom.cancellation import current_task_is_process_shutdown, task_is_process_shutdown
-from mindroom.delegation.lifecycle import running_child_run
+from mindroom.delegation.lifecycle import budget_for_child_admission, running_child_run
 from mindroom.delegation.personas import persona_allows
 from mindroom.logging_config import get_logger
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
@@ -1365,6 +1365,9 @@ class WorkflowEngine:
         """
         run = await run_blocking_until_complete(self.store.get_run, run_id)
         if owner is not None and run.owner == owner:
+            if run.state not in TERMINAL_RUN_STATES:
+                budget, _, _ = budget_for_child_admission(context.config)
+                await self.ensure_run_budget(run, budget=budget)
             return run
         if epoch is not None and run.epoch != epoch:
             raise WorkflowRunStoreError(_TAKEN.format(run_id=run_id))

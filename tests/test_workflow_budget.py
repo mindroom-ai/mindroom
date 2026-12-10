@@ -676,12 +676,18 @@ async def test_redelivered_start_accounts_for_unposted_siblings_without_rebillin
 
 
 @pytest.mark.asyncio
-async def test_redelivered_start_attaches_after_agent_continuation(stack: WorkflowStack) -> None:
+@pytest.mark.parametrize("resume", [False, True], ids=["start", "resume"])
+async def test_redelivery_attaches_after_agent_continuation(stack: WorkflowStack, *, resume: bool) -> None:
     """Even an in-flight continuation moves to the caller's limits, billing only work after attachment."""
     stack.continues = lambda job: job.kind == "delegation"
     args = {"max_cost_usd": 2.0, "source": "def main(args): return 'done'"}
     origin = "inline:agent-first"
-    run = await reserve_workflow(WorkflowLimits(), stack.engine, stack.context, origin, args)
+    if resume:
+        run = stack.reserve("def main(args): return 'done'", max_cost_usd=2.0)
+        await stack.engine.end_run(run, WorkflowRunState.INTERRUPTED, "Stopped")
+        run = await stack.engine.reopen(run.run_id, stack.context, owner=origin)
+    else:
+        run = await reserve_workflow(WorkflowLimits(), stack.engine, stack.context, origin, args)
     stack.run_id = (await stack.engine.launch(run.run_id)).run_id
     original = stack.child_script(
         calls(tool_call("text", "inspect", size=1), metrics=usd_usage(0.30)),
@@ -701,9 +707,11 @@ async def test_redelivered_start_attaches_after_agent_continuation(stack: Workfl
     caller = RunCostBudget(0.50, child_budget_fraction=1)
     caller.record_spend("caller", 0.30, is_child=False)
     with run_cost_budget_scope(caller):
-        assert (
-            await reserve_workflow(WorkflowLimits(), stack.engine, stack.context, origin, args)
-        ).run_id == run.run_id
+        if resume:
+            redelivered = await stack.engine.reopen(run.run_id, stack.context, owner=origin)
+        else:
+            redelivered = await reserve_workflow(WorkflowLimits(), stack.engine, stack.context, origin, args)
+    assert redelivered.run_id == run.run_id
     assert caller.total_spend_usd == pytest.approx(0.30)
     assert binding.budget.remaining_for_child(binding.scope_key) == pytest.approx(0.20)
     release.set()
@@ -714,34 +722,52 @@ async def test_redelivered_start_attaches_after_agent_continuation(stack: Workfl
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("parent", [None, "caller-node"], ids=["top-level", "subagent"])
-async def test_post_attachment_agent_has_live_caller_branch(
+@pytest.mark.parametrize("attach_first", [True, False], ids=["attach-first", "agent-first"])
+async def test_attached_agent_has_live_caller_branch(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
     parent: str | None,
+    *,
+    attach_first: bool,
 ) -> None:
-    """New workflow nodes compete in the live caller's cohort, not the recovered workflow's old branch."""
+    """Workflow nodes compete in the live caller's cohort, even if they were running before attachment."""
     run = await stack.start(max_cost_usd=2.0)
     await stack.restart(kill=True)
     assert lookup_workflow_budget_binding(run.run_id) is None
     assert await stack.recover() == [run.run_id]
     run = stack.store.get_run(run.run_id)
     await stack.engine.ensure_run_budget(run)
-    caller = RunCostBudget(2.0, child_budget_fraction=1)
+    caller = RunCostBudget(1.0, child_budget_fraction=1)
+    caller.register_child("sibling", None, None)
+    caller.record_spend("sibling", 0.60, is_child=True)
     if parent is not None:
         caller.register_child(parent, None, None)
-    with monkeypatch.context() as attach:
-        attach.setattr(budget_recovery, "running_child_id", lambda: parent)
-        await stack.engine.ensure_run_budget(run, budget=caller)
 
+    async def attach() -> None:
+        with monkeypatch.context() as patch:
+            patch.setattr(budget_recovery, "running_child_id", lambda: parent)
+            await stack.engine.ensure_run_budget(run, budget=caller)
+
+    if attach_first:
+        await attach()
     release = asyncio.Event()
     model = stack.child_script([Await(release.wait), *answer("done")])
     receipt = await stack.submit("@0", "agent", {"prompt": "Look"})
     await stack.until(lambda: bool(model.requests))
     delegate = delegation_child(stack.node_job("@0")).delegation_id
+    if not attach_first:
+        await attach()
     assert (binding := lookup_workflow_budget_binding(run.run_id)) is not None
     assert binding.parent_child_id == parent
     assert (delegate in caller._active) == (parent is None)
-    if parent is not None:
+    decision, limit = caller.child_limit_decision("sibling", request_index=1)
+    assert decision == "wrap_up"
+    assert limit is not None
+    assert limit.scope == "branch_share"
+    assert limit.cap_usd == pytest.approx(0.50)
+    if parent is None:
+        assert caller._branch[delegate] == (run.run_id, "@0", 1)
+    else:
         assert caller._branch[delegate] == caller._branch[binding.scope_key] == caller._branch[parent]
     release.set()
     assert (await stack.settled(receipt)).state == "completed"
@@ -2367,3 +2393,45 @@ async def test_workflow_rpc_charges_the_enclosing_delegated_subtree(stack: Workf
         assert budget.remaining_for_child(b) == 0
         assert budget.remaining_for_child(a) == pytest.approx(0.29)
         assert budget.child_spend_usd == pytest.approx(0.21)
+
+
+@pytest.mark.asyncio
+async def test_nested_continuation_waits_for_moved_ancestor_budget(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A nested agent survives an ancestor attempt change, but cannot run against the discarded rebuild."""
+    stack.continues = lambda job: job.kind == "delegation"
+    parent = await stack.start()
+    inner = await stack.start(parent_run_id=parent.run_id, owner="nested:child")
+    running = stack.child_script(
+        calls(tool_call("text", "take", size=1), metrics=usd_usage(1.1)),
+        [Await(asyncio.Event().wait), *answer("never")],
+    )
+    await stack.submit("@0", "agent", {"prompt": "Work"})
+    await stack.until(lambda: len(running.requests) == 2)
+    # Keep the spend in the child checkpoint, not in the workflow's settled usage.
+    stack.store.update_run(parent.run_id, parent.epoch, max_cost_usd=1.0)
+    await stack.kill()
+
+    raced = False
+    checkpoints = stack.engine._budgets._checkpoints
+
+    async def move_parent(run_ids: Iterable[str]) -> list[tuple[WorkflowNode, agent_nodes.BudgetCheckpoint]]:
+        nonlocal raced
+        result = await checkpoints(run_ids)
+        if not raced:
+            current = stack.store.get_run(parent.run_id)
+            stack.store.update_run(current.run_id, current.epoch, state=WorkflowRunState.STARTING)
+            raced = True
+        return result
+
+    monkeypatch.setattr(stack.engine._budgets, "_checkpoints", move_parent)
+    model = stack.child_script(answer("must not run"))
+    await stack.continue_agents()
+    assert raced
+    assert stack.jobs.awaiting_continuation()
+    await stack.continue_agents()
+    assert not stack.jobs.awaiting_continuation()
+    assert lookup_workflow_budget_binding(inner.run_id) is not None
+    assert not model.requests

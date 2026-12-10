@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, cast
 
 from mindroom.ai import run_delegated_child_response
 from mindroom.ai_policy import entity_ai_policy_scope
-from mindroom.ai_run_metadata import merge_usage, prior_usage_by_run, turn_usage
+from mindroom.ai_run_metadata import merge_usage, predecessor_run_ids, prior_usage_by_run, turn_usage
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.budgets.limits import validate_max_cost_usd
 from mindroom.budgets.pricing import model_prices, price_provider_calls, price_run_usage
@@ -244,6 +244,7 @@ class BudgetCheckpoint:
             workflow_branch=self.child.workflow_branch,
             cap_parent=scope_key,
             workflow_job_id=self.job_id,
+            active=False,
         )
         if self.own_key not in posted:
             budget.record_spend(
@@ -309,6 +310,8 @@ class AgentRuntime:
             if record is not None:
                 _, cost, unknown = await retained_child_own_usage(turn, record, self.config, self.paths)
                 receipts = SubagentCost.from_metadata(record.metadata)
+            elif final:
+                cost, unknown = turn.cost_usd, True
             if LEGACY_COST_ID in receipts.receipts:
                 receipts.receipts[f"{turn.delegation_id}:{LEGACY_COST_ID}"] = receipts.receipts.pop(LEGACY_COST_ID)
             # LEGACY_COMPAT: Adapters through v2026.12.360 saved a remainder and only predecessor run IDs.
@@ -618,14 +621,17 @@ async def _admit_node_budget(
     is_correction: bool,
 ) -> tuple[RunCostBudget | None, str | None]:
     """Translate engine admission into the node launch contract."""
-    admitted = await engine.admit_node_turn(
-        run.run_id,
-        node.key,
-        node.generation,
-        expected=run,
-        new_node=node if node.seq == 0 else None,
-        is_correction=is_correction,
-    )
+    try:
+        admitted = await engine.admit_node_turn(
+            run.run_id,
+            node.key,
+            node.generation,
+            expected=run,
+            new_node=node if node.seq == 0 else None,
+            is_correction=is_correction,
+        )
+    except DelegationPendingError as exc:
+        raise ScriptRuntimeUnavailableError(str(exc)) from exc
     if isinstance(admitted, NodeAdmissionRefusal):
         raise AgentNodeError(
             admitted.reason,
@@ -994,7 +1000,7 @@ async def _job_outcome(
             continue
         prior = prior_usage_by_run(rec.metadata)
         used = turn_usage(tuple(prior.values()), rec.metrics)
-        tools = {run_id: tool_evidence.get(run_id, []) for run_id in (rec.run_id, *prior)}
+        tools = {run_id: tool_evidence.get(run_id, []) for run_id in (rec.run_id, *predecessor_run_ids(rec.metadata))}
         worked = any(tools.values()) or _did_model_work(rec, used)
         if worked or (is_final and job.status == "completed"):
             entry = await _spent(

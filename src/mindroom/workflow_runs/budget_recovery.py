@@ -120,18 +120,19 @@ class BudgetRecovery:
             if cap is None:
                 return None
             budget = RunCostBudget(cap, child_budget_fraction=1)
-            parent = scope
+            # Keep branch identity separate from the cap, as when attached to a top-level caller.
+            standalone = True
         elif cap is not None:
             cap = remaining_cost_usd(prior_spend_usd, cap)
         budget.register_workflow_scope(
             scope,
             parent=scope_parent,
             explicit_cap_usd=cap,
-            standalone=standalone and has_outer_cap,
+            standalone=standalone,
         )
         if has_outer_cap:
             _register_receipt_scope(run, budget)
-        return self._register(run, budget, scope if standalone else parent, has_outer_cap)
+        return self._register(run, budget, scope if standalone and has_outer_cap else parent, has_outer_cap)
 
     def _register(self, run: WorkflowRun, budget: RunCostBudget, parent: str | None, outer: bool) -> object:
         token = register_workflow_budget(
@@ -255,7 +256,6 @@ class BudgetRecovery:
     ) -> dict[str, object]:
         """Reconstruct saved scopes from settled usage and unfinished job checkpoints."""
         checkpoints = await self._checkpoints(tree)
-        # Totals and posting keys come from the same read, even if a job just settled.
         history, charges = await asyncio.to_thread(self._history, root.run_id, {root.run_id, *tree})
         if self.engine.closed or not self._is_current(root, history):
             return {}
@@ -267,7 +267,6 @@ class BudgetRecovery:
         }
         delegates = {turn.key for turn in private} if private is not None else None
         prior, postings = route_recovered_charges(root.run_id, charges, tree, delegates)
-        # Publish and seed without yielding, so admission cannot observe a half-built ledger.
         if private is not None and caller is not None:
             for turn in private:
                 turn.restore(caller, None, None, set())
@@ -376,14 +375,13 @@ class BudgetRecovery:
         branch = (run_id, key, generation)
         target = partial(self._node_admission_target, branch, job_id, new_node)
         try:
-            run, node = await asyncio.to_thread(target, expected)
+            run, node, lineage = await asyncio.to_thread(target, expected)
         except WorkflowRunNotFoundError:
             return NodeAdmissionRefusal(RUN_ENDED)
         if node is None:
             return NodeAdmissionRefusal(RUN_ENDED)
         await self.ensure(run)
         binding = lookup_workflow_budget_binding(run_id)
-        # An attached scope may omit an exhausted cap; durable totals still enforce it.
         cutoff = None
         if (
             is_correction
@@ -398,7 +396,7 @@ class BudgetRecovery:
             async with self._lock:
                 if lookup_workflow_budget_binding(run_id) is None and current_run_cost_budget() is None:
                     private, _ = await self._private_budget(run, child.delegation_id, retained=(node, child, record))
-        latest, current = await asyncio.to_thread(target, run)
+        latest, current, current_lineage = await asyncio.to_thread(target, run)
         if job_id is not None and (
             self.engine.closed
             or self.engine.agents() is None
@@ -409,11 +407,13 @@ class BudgetRecovery:
             raise DelegationPendingError(msg)
         if current is None:
             return NodeAdmissionRefusal(RUN_ENDED)
+        if lineage != current_lineage:  # The node can survive an ancestor invalidating its ledger rebuild.
+            msg = "An enclosing workflow moved during budget recovery."
+            raise DelegationPendingError(msg)
         if cutoff is not None:
             await self.note_node_budget_stop(run, cutoff.limit, terminal=True)
             return NodeAdmissionRefusal(cutoff.reason, cutoff.limit, durable_cutoff=True)
         binding = lookup_workflow_budget_binding(run_id)
-        # ensure() already restored saved turns as carried spend, excluding settled turn keys.
         budget = binding.budget if binding else current_run_cost_budget() or private
         parent = binding.parent_child_id if binding else running_child_id()
         scope = binding.scope_key if binding else None
@@ -446,13 +446,14 @@ class BudgetRecovery:
         job_id: str | None,
         new_node: WorkflowNode | None,
         expected: WorkflowRun | None,
-    ) -> tuple[WorkflowRun, WorkflowNode | None]:
+    ) -> tuple[WorkflowRun, WorkflowNode | None, tuple[tuple[str, str | None], ...]]:
         run_id, key, generation = branch
         run = self.store.get_run(run_id)
         node = self.store.get_node(run_id, key)
         runtime = self.engine.agents() if job_id is not None else None
         chain = self.store.owner_chain(run)
         owners = [run, *(chain or ())]
+        lineage = tuple((r.budget_scope_key, r.owner) for r in owners)
         if (
             self.engine.closed
             or chain is None
@@ -460,15 +461,15 @@ class BudgetRecovery:
             or (runtime is not None and any(runtime.owner_stopped(r) for r in owners))
             or (expected is not None and (run.epoch, run.owner) != (expected.epoch, expected.owner))
         ):
-            return run, None
+            return run, None, lineage
         if new_node is not None and generation == (0 if node is None else node.generation) + 1:
             # An immediate first dispatch has reserved a place but does not write its node until it has a handle.
-            return run, new_node
+            return run, new_node, lineage
         if node is None or node.stale or node.generation != generation or node.state not in LIVE_NODE_STATES:
-            return run, None
+            return run, None, lineage
         if job_id is not None and (node.handle is None or (node.handle.kind, node.handle.ref) != ("job", job_id)):
-            return run, None
-        return run, node
+            return run, None, lineage
+        return run, node, lineage
 
     async def _refuse(
         self,

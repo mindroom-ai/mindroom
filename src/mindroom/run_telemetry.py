@@ -9,9 +9,9 @@ from math import isfinite
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 
-from mindroom.ai_run_metadata import ReplyUsage, prior_usage_by_run, turn_usage
+from mindroom.ai_run_metadata import ReplyUsage, predecessor_run_ids, prior_usage_by_run, turn_usage
 from mindroom.budgets.pricing import format_cost_usd, model_prices, price_provider_calls, price_run_usage
-from mindroom.constants import AI_RUN_METADATA_VERSION, CONTINUED_RUNS_METADATA_KEY, LEGACY_COST_ID
+from mindroom.constants import AI_RUN_METADATA_VERSION
 from mindroom.delegation.cost import SubagentCost, received_subagent_cost_unknown, received_subagent_cost_usd
 from mindroom.llm.runs import TeamRunRecord, provider_calls_from_dicts, run_tool_executions
 from mindroom.llm.usage import TokenCounts, team_run_usage
@@ -83,10 +83,7 @@ async def prior_provider_calls(
 ) -> tuple[ProviderCall, ...]:
     """Read a turn's named predecessors once, in dispatch order, within its session."""
     try:
-        spent = prior_usage_by_run(metadata).keys() - {LEGACY_COST_ID}
-        if isinstance(continued := (metadata or {}).get(CONTINUED_RUNS_METADATA_KEY), list):
-            spent.update(run_id for run_id in continued if isinstance(run_id, str) and run_id != LEGACY_COST_ID)
-        if not spent:
+        if not (spent := predecessor_run_ids(metadata)):
             return ()
         # Importing hook context types must not load the session storage backend.
         from mindroom.session_storage.lanes import run_session_storage_operation  # noqa: PLC0415

@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from mindroom.budgets.run_budget import RunCostBudget
+from mindroom.budgets.run_budget import lookup_workflow_budget_binding
 from mindroom.constants import CONTINUED_RUNS_METADATA_KEY
 from mindroom.delegation.background import DELEGATION_VETOED_KEY, child_snapshot
 from mindroom.delegation.state import SPENT_RUNS_KEY, SPENT_WORKFLOW_TURNS_KEY, child_scope
@@ -18,26 +18,40 @@ from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import ProviderCall
 from mindroom.tool_jobs.runtime import BackgroundJob, ToolJobRuntime
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
+from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs.agent_nodes import AgentRuntime
-from mindroom.workflow_runs.models import DispatchHandle, WorkflowNode
+from mindroom.workflow_runs.models import DispatchHandle, WorkflowNode, WorkflowNodeState
 from tests.support.sessions import persist_runs
 from tests.tool_job_helpers import job_child, job_owner
 from tests.workflow_helpers import workflow_stack
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
+
+    from tests.workflow_helpers import WorkflowStack
+
+
+@pytest.fixture
+def stack(tmp_path: Path) -> Iterator[WorkflowStack]:
+    """A workflow store, with the helper identity available for reading agent checkpoints."""
+    with workflow_stack(tmp_path, other_agents=("helper",)) as harness:
+        yield harness
 
 
 @pytest.mark.asyncio
-async def test_vetoed_continuation_keeps_predecessor_checkpoint_spend(tmp_path: Path) -> None:
-    """A veto applies only to the new turn, not to the earlier billed work of the same job."""
-    with workflow_stack(tmp_path, other_agents=("helper",)) as stack:
-        context = stack.context
+@pytest.mark.parametrize("veto", [True, False], ids=["billed-predecessor", "missing-final-run"])
+async def test_retained_spend_survives_settlement_and_rebuild(stack: WorkflowStack, *, veto: bool) -> None:
+    """Checkpoint recovery and settlement agree, and rebuilding after posting does not add the spend twice."""
+    context = stack.context
+    run = stack.reserve(max_cost_usd=1.0)
     owner = replace(job_owner(), agent_name="watcher")
     child = replace(job_child(), run_id="vetoed", child_agent_name="helper", caller_agent_name=owner.agent_name)
     identity = replace(owner, agent_name=child.child_agent_name, session_id=child.session_id)
     child.execution_identity = serialize_tool_execution_identity(identity)
-    child.workflow_run_id, child.workflow_node_key, child.workflow_generation = "workflow", "@0", 1
+    child.workflow_run_id, child.workflow_node_key, child.workflow_generation = run.run_id, "@0", 1
+    if not veto:
+        child.cost_usd = 0.4
 
     job = BackgroundJob(
         job_id="job",
@@ -46,15 +60,10 @@ async def test_vetoed_continuation_keeps_predecessor_checkpoint_spend(tmp_path: 
         depth=0,
         kind="delegation",
         status="failed",
-        adapter={
-            DELEGATION_VETOED_KEY: True,
-            "child": child_snapshot(child),
-            SPENT_RUNS_KEY: ["stopped"],
-            SPENT_WORKFLOW_TURNS_KEY: {"stopped": ["previous-delegation", 1.0]},
-        },
+        adapter={"child": child_snapshot(child)},
     )
     node = WorkflowNode(
-        run_id="workflow",
+        run_id=run.run_id,
         key="@0",
         lane="main",
         kind="agent",
@@ -62,37 +71,65 @@ async def test_vetoed_continuation_keeps_predecessor_checkpoint_spend(tmp_path: 
         digest="digest",
         request={},
         attempt=2,
+        state=WorkflowNodeState.RUNNING,
         handle=DispatchHandle("job", job.job_id, True),
     )
-    charge = ProviderCall(
-        provider_attempt_id="priced-attempt",
-        provider="openai",
-        started_at=1.0,
-        duration_ms=1.0,
-        outcome="failed",
-        cost_usd=0.4,
-    )
-    billed = RunRecord(
-        run_id="billed",
-        session_id=child.session_id,
-        user_id=identity.requester_id,
-        agent_id=child.child_agent_name,
-        status=RunStatus.error,
-        provider_calls=[charge],
-    )
-    stopped = replace(billed, run_id="stopped", provider_calls=[], metadata={CONTINUED_RUNS_METADATA_KEY: ["billed"]})
-    vetoed = replace(billed, run_id=child.run_id, provider_calls=[replace(charge, cost_usd=0.9)])
-    storage = open_child_storage(context.config, context.runtime_paths, identity)
-    session = new_scope_session(session_id=child.session_id, scope=child_scope(child))
-    persist_runs(storage, session, billed, stopped, vetoed)
+    node = stack.store.put_node(node, run.epoch)
+    if veto:
+        job.adapter.update(
+            {
+                DELEGATION_VETOED_KEY: True,
+                SPENT_RUNS_KEY: ["stopped"],
+                SPENT_WORKFLOW_TURNS_KEY: {"stopped": ["previous-delegation", 1.0]},
+            },
+        )
+        charge = ProviderCall(
+            provider_attempt_id="priced-attempt",
+            provider="openai",
+            started_at=1.0,
+            duration_ms=1.0,
+            outcome="failed",
+            cost_usd=0.4,
+        )
+        billed = RunRecord(
+            run_id="billed",
+            session_id=child.session_id,
+            user_id=identity.requester_id,
+            agent_id=child.child_agent_name,
+            status=RunStatus.error,
+            provider_calls=[charge],
+        )
+        stopped = replace(
+            billed,
+            run_id="stopped",
+            provider_calls=[],
+            metadata={CONTINUED_RUNS_METADATA_KEY: ["billed"]},
+        )
+        vetoed = replace(billed, run_id=child.run_id, provider_calls=[replace(charge, cost_usd=0.9)])
+        storage = open_child_storage(context.config, context.runtime_paths, identity)
+        session = new_scope_session(session_id=child.session_id, scope=child_scope(child))
+        persist_runs(storage, session, billed, stopped, vetoed)
 
     runtime = AgentRuntime(
         Mock(spec=ToolJobRuntime, retained_job=Mock(return_value=job)),
         context.config,
         context.runtime_paths,
     )
-    (checkpoint,) = await runtime.budget_checkpoints(node)
-    assert checkpoint.key == "previous-delegation"
-    budget = RunCostBudget(1.0)
-    checkpoint.restore(budget, None, None, set())
-    assert budget.meter_snapshot().spent_usd == pytest.approx(0.4)
+    stack.engine.agents = lambda: runtime
+    await stack.engine.ensure_run_budget(run)
+    binding = lookup_workflow_budget_binding(run.run_id)
+    assert binding is not None
+    meter = binding.budget.meter_snapshot()
+    assert meter.spent_usd == pytest.approx(0.4)
+    assert meter.partial
+
+    _, usage = await agent_nodes._job_outcome(job, runtime, run, node)
+    await agent_nodes.write_turn_usage(stack.store, node, run.epoch, usage)
+    assert stack.store.node_usage(run.run_id, node.key, node.generation)["cost_usd"] == pytest.approx(0.4)
+    stack.engine.unbind_run_budget(run.run_id)
+    # Leave the handle live to simulate shutdown after posting but before settling the node.
+    await stack.engine.ensure_run_budget(run)
+    rebuilt = lookup_workflow_budget_binding(run.run_id)
+    assert rebuilt is not None
+    assert rebuilt.budget.total_spend_usd == pytest.approx(0.4)
+    stack.engine.unbind_run_budget(run.run_id)

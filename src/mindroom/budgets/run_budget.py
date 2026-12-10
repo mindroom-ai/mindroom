@@ -250,12 +250,13 @@ class RunCostBudget:
         workflow_branch: _WorkflowBranch | None = None,
         cap_parent: str | None = None,
         workflow_job_id: str | None = None,
+        active: bool = True,
     ) -> None:
         """Keep each turn's charges separate, sharing a cap across continuations of the same workflow job."""
         for budget, _ in self._ledgers():
             with budget._lock:
                 budget._branch[key] = budget._branch_owner(workflow_branch or key, parent)
-                if parent is None:
+                if active and parent is None:
                     budget._active.add(key)
                 scope = key if workflow_job_id is None else f"workflow-job:{workflow_job_id}"
                 if scope != key:
@@ -305,12 +306,13 @@ class RunCostBudget:
                 ledger._explicit_caps.update(self._explicit_caps)
                 ledger._workflow_scopes.update(self._workflow_scopes)
                 ledger._workflow_scopes[scope] = standalone
+                branch_parent = scope if standalone else parent
                 ledger._branch.update(
-                    (key, ledger._branch_owner(branch, parent)) for key, branch in self._branch.items()
+                    (key, ledger._branch_owner(branch, branch_parent)) for key, branch in self._branch.items()
                 )
-                if parent is None:
+                if branch_parent is None:
                     ledger._active.update(self._active)
-                else:
+                elif parent is not None:
                     ledger._parents[scope] = parent
                     ledger._branch[scope] = ledger._branch_owner(scope, parent)
                 ledger._unknown_sources.update(self._unknown_sources)

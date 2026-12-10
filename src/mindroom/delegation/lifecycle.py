@@ -17,7 +17,13 @@ from uuid import uuid4
 from mindroom.agent_cli.session import CONFIG_RELOAD_CALL
 from mindroom.agent_loop.model_loop import ContinueText, EndRun, PassText, SendRequest, StopText
 from mindroom.ai_policy import team_ai_policy_scope
-from mindroom.ai_run_metadata import model_payload, prior_usage_by_run, prompt_input_tokens, turn_usage
+from mindroom.ai_run_metadata import (
+    model_payload,
+    predecessor_run_ids,
+    prior_usage_by_run,
+    prompt_input_tokens,
+    turn_usage,
+)
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.budgets.limits import validate_max_cost_usd
@@ -33,7 +39,6 @@ from mindroom.budgets.run_budget import (
 )
 from mindroom.config.models import split_model_reference, unsupported_level_message
 from mindroom.constants import (
-    CONTINUED_RUNS_METADATA_KEY,
     LEGACY_COST_ID,
     MAX_DELEGATION_DEPTH,
     WORKFLOW_PEER_CONTINUED,
@@ -202,6 +207,8 @@ class ChildRunObservation:
     # ends, a cut-off one too; what an attempt that hands over no terminal record, such as a cancelled one, used is
     # read here. Another run's loop in this context, such as a turn one of the child's tools runs, never replaces it.
     running: RunRecord | None = None
+    # Keep the billed baseline used for approval in subsequent cumulative readings of this turn.
+    earlier_calls: tuple[ProviderCall, ...] = ()
     # Keep the original chunks for redaction at the listener: a credential can span multiple text deltas.
     activity: str | None = ""
     # The ID the child's turn carries in its hooks and tool calls, also across a continuation that starts a new run.
@@ -253,8 +260,8 @@ class ChildRunObservation:
     ) -> tuple[BudgetLimit, bool] | None:
         """Check shared workflow headroom first, then the node cap, without consuming a wrap-up."""
         if (budget := current_run_cost_budget()) is not None:
-            _, cost, unknown = await retained_child_own_usage(self.child, record, config, paths)
-            budget.record_spend(self.child.delegation_id, cost, is_child=True, unknown=unknown)
+            self.earlier_calls = await _retained_predecessor_calls(self.child, record, config, paths)
+            _record_child_spend(budget, self, record, config)
             if (
                 self.caller_budget is not None
                 and (limit := self.caller_budget.child_admission_limit(self.caller_budget_key)).remaining_usd <= 0
@@ -665,12 +672,18 @@ async def retained_child_own_usage(
     paths: RuntimePaths,
 ) -> tuple[tuple[int, int] | None, float | None, bool]:
     """Price a retained turn with its predecessors' billed attempts, which can exceed the carried metrics."""
-    continued = (record.metadata or {}).get(CONTINUED_RUNS_METADATA_KEY)
-    if not prior_usage_by_run(record.metadata).keys() - {LEGACY_COST_ID} and not (
-        isinstance(continued, list)
-        and any(isinstance(run_id, str) and run_id != LEGACY_COST_ID for run_id in continued)
-    ):
-        return child_own_usage(record, config)
+    earlier_calls = await _retained_predecessor_calls(child, record, config, paths)
+    return child_own_usage(record, config, earlier_calls=earlier_calls)
+
+
+async def _retained_predecessor_calls(
+    child: DelegationChild,
+    record: RunRecord,
+    config: Config,
+    paths: RuntimePaths,
+) -> tuple[ProviderCall, ...]:
+    if not predecessor_run_ids(record.metadata):
+        return ()
     try:
         store = await asyncio.to_thread(
             probe_child_storage,
@@ -680,12 +693,10 @@ async def retained_child_own_usage(
         )
     except Exception:
         logger.exception("prior_provider_calls_unavailable", session_id=child.session_id)
-        return child_own_usage(record, config)
+        return ()
     if store is None:
-        return child_own_usage(record, config)
-
-    earlier_calls = await prior_provider_calls(lambda: store, child.session_id, record.metadata, include_members=False)
-    return child_own_usage(record, config, earlier_calls=earlier_calls)
+        return ()
+    return await prior_provider_calls(lambda: store, child.session_id, record.metadata, include_members=False)
 
 
 def child_own_usage(
@@ -717,12 +728,12 @@ def child_own_usage(
 
 def _record_child_spend(
     budget: RunCostBudget,
-    child: DelegationChild,
+    observation: ChildRunObservation,
     record: RunRecord,
     config: Config,
 ) -> None:
-    _, cost, unknown = child_own_usage(record, config)
-    budget.record_spend(child.delegation_id, cost, is_child=True, unknown=unknown)
+    _, cost, unknown = child_own_usage(record, config, earlier_calls=observation.earlier_calls)
+    budget.record_spend(observation.child.delegation_id, cost, is_child=True, unknown=unknown)
 
 
 def budget_for_child_admission(
@@ -742,7 +753,7 @@ def budget_for_child_admission(
     if budget is not None and observation is not None:
         caller = observation.running if record is None else record
         if observation.owns(caller):
-            _record_child_spend(budget, observation.child, caller, config)
+            _record_child_spend(budget, observation, caller, config)
         key = observation.child.delegation_id
         return budget, budget.remaining_for_child(key), key
     if parent_workflow_id is not None and (binding := lookup_workflow_budget_binding(parent_workflow_id)) is not None:
@@ -788,7 +799,7 @@ def child_usage_hook(config: Config) -> BeforeRequestHook:
         budget = current_run_cost_budget()
         if budget is None:
             return SendRequest()
-        _record_child_spend(budget, child, record, config)
+        _record_child_spend(budget, observation, record, config)
         decision, stop = budget.child_limit_decision(child.delegation_id, request_index=state.request_index)
         if stop is None or decision == "allow":
             return SendRequest()
@@ -1129,7 +1140,7 @@ def _finish_budget_attempt(budget: RunCostBudget | None, observation: ChildRunOb
     try:
         record = observation.current_record() or observation.running
         if observation.owns(record):
-            _record_child_spend(budget, observation.child, record, config)
+            _record_child_spend(budget, observation, record, config)
             if record.child_budget_stop is not None and (facts := _saved_budget_facts(record)) is not None:
                 caller = observation.caller_budget
                 status = receiving_budget_status(caller, scope_key=observation.caller_budget_key)

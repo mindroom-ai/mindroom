@@ -37,6 +37,7 @@ from mindroom.delegation.storage import open_child_storage
 from mindroom.event_journal.approval_calls import CallKey, tool_job_run_id
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.event_journal.opening import _event_journal_sqlite_path
+from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.history.storage import new_scope_session
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.llm.usage import ProviderCall
@@ -688,11 +689,16 @@ async def test_sibling_admission_prices_the_latest_attempt_after_a_model_switch(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("restart", [True, False], ids=["before-reopen", "before-dispatch"])
+@pytest.mark.parametrize(
+    ("restart", "cross_after_approval"),
+    [(False, False), (True, False), (False, True), (True, True)],
+    ids=["live-at-limit", "restart-at-limit", "live-crosses-limit", "restart-crosses-limit"],
+)
 async def test_approval_prices_billed_predecessor_after_a_model_switch(
     gated: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
     restart: bool,
+    cross_after_approval: bool,
 ) -> None:
     """The previous model's billed attempts can cost more than the metrics carried to the paused run."""
     run = gated.store.get_run(gated.run_id)
@@ -700,13 +706,15 @@ async def test_approval_prices_billed_predecessor_after_a_model_switch(
     config, paths = gated.context.config, gated.context.runtime_paths
     _enable_model_switch(gated)
     cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    paused_tokens = 200_000 if cross_after_approval else 400_000
     model = gated.child_script(
         calls(
             tool_call("thread_model", "switch", action="switch", model_name="alternate", when="after-toolcall"),
             metrics=usage(50_000, 0),
         ),
-        calls(tool_call("append", "held", line="never written"), metrics=usage(400_000, 0)),
-        answer("must not resume"),
+        calls(tool_call("append", "held", line="approved"), metrics=usage(paused_tokens, 0)),
+        calls(tool_call("text", "after", size=1), metrics=usage(300_000, 0)),
+        answer("must not send another request"),
     )
     gated.script_agents(monkeypatch, provider=pipeline_provider)
     held = await gated.submit("@0", "agent", _PROMPT)
@@ -744,15 +752,19 @@ async def test_approval_prices_billed_predecessor_after_a_model_switch(
         await gated.kill()
         await gated.continue_agents()
         await gated.until(lambda: len(cards.asked) > 1 or gated.node_job("@0").status == "cancelled")
-        assert cards.asked == ["held"]
-        assert await cards.decision("held") == "denied"
-    else:
+        if not cross_after_approval:
+            assert cards.asked == ["held"]
+            assert await cards.decision("held") == "denied"
+    if cross_after_approval or not restart:
         await cards.decide("held")
-        await gated.settled(held)
-    assert gated.counting_tool.lines == []
-    assert len(model.requests) == 2
+        if restart:
+            await gated.until(lambda: gated.node_job("@0").status in TERMINAL_STATUSES)
+        else:
+            await gated.settled(held)
+    assert gated.counting_tool.lines == (["approved"] if cross_after_approval else [])
+    assert len(model.requests) == (3 if cross_after_approval else 2)
     facts = delegation_child(gated.node_job("@0")).budget_status
-    assert_budget_facts(facts, 1.05, 1.0)
+    assert_budget_facts(facts, 1.15 if cross_after_approval else 1.05, 1.0)
 
 
 @pytest.mark.asyncio

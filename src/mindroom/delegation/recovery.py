@@ -7,8 +7,7 @@ from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Literal
 
-from mindroom.ai_run_metadata import prior_usage_by_run
-from mindroom.constants import LEGACY_COST_ID
+from mindroom.ai_run_metadata import predecessor_run_ids
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.hooks import after_delegation
@@ -135,7 +134,7 @@ def _with_child_evidence(
 ) -> RunRecord:
     """Keep predecessor tools in their own run, even when providers repeat a call ID."""
     tools[run.run_id] = run.tools or []
-    prior = tuple(key for key in prior_usage_by_run(run.metadata) if key != LEGACY_COST_ID)
+    prior = tuple(predecessor_run_ids(run.metadata))
     for run_id in prior:
         if (
             run_id not in tools

@@ -1087,6 +1087,7 @@ expose = [
     "build_terminal_note_ai_run_metadata_content",
     "merge_usage",
     "model_payload",
+    "predecessor_run_ids",
     "prior_usage_by_run",
     "prompt_input_tokens",
     "reply_cost_usd",
@@ -14517,7 +14518,6 @@ visibility = [
 [[modules]]
 path = "mindroom.delegation.recovery"
 depends_on = [
-    "mindroom.constants",
     "mindroom.delegation.cost",
     "mindroom.tool_jobs.control",
     "mindroom.delegation.background",
