@@ -43,6 +43,11 @@
       "html": "<p>Euler $e^{i\\pi}+1=0$ and</p>\n<div>$$\nx^2\n$$</div>\n"
     },
     {
+      "name": "inline math differential after a braced script",
+      "md": "Integrate $2 e^{x\\, + 1} dx$.",
+      "html": "<p>Integrate $2 e^{x\\, + 1} dx$.</p>\n"
+    },
+    {
       "name": "tool marker lines",
       "md": "Intro\n\n🔧 `web_search` [1] ⏳\n\n🔧 `read_file` [2]\n\nDone",
       "html": "<p>Intro</p>\n<p>🔧 <code>web_search</code> [1] ⏳</p>\n<p>🔧 <code>read_file</code> [2]</p>\n<p>Done</p>\n"
@@ -121,6 +126,16 @@
       "name": "bold currency followed by unit-per-dollar",
       "md": "Price dropped from **$10** to **$5** ($/unit).",
       "html": "<p>Price dropped from <strong>$10</strong> to <strong>$5</strong> ($/unit).</p>\n"
+    },
+    {
+      "name": "bold leading-decimal currency followed by unit-per-dollar",
+      "md": "Price dropped to **$.99** ($/unit).",
+      "html": "<p>Price dropped to <strong>$.99</strong> ($/unit).</p>\n"
+    },
+    {
+      "name": "nonbreaking space after dollar leaves emphasis intact",
+      "md": "Only $\u00a05 — **half off** (items/$).",
+      "html": "<p>Only $\u00a05 — <strong>half off</strong> (items/$).</p>\n"
     },
     {
       "name": "currency before inline code containing dollar",

@@ -7,15 +7,15 @@ __all__ = ["match_inline_dollar"]
 _ASCII_WHITESPACE = " \t\n\r\f\v"
 _ASCII_WORD = re.compile(r"[A-Za-z]+")
 _SCRIPTED_VARIABLE = re.compile(r"[A-Za-z](?:[\^_](?:[A-Za-z0-9]|\{[^{}]+\}))+")
-_CURRENCY_AMOUNT = r"(?:[0-9]{1,3}(?:[.,][0-9]{3})+|[0-9]+)(?:[.,][0-9]+)?"
+_CURRENCY_AMOUNT = r"(?:\.[0-9]+|(?:[0-9]{1,3}(?:[.,][0-9]{3})+|[0-9]+)(?:[.,][0-9]+)?)"
 _CURRENCY_AMOUNT_START = re.compile(_CURRENCY_AMOUNT)
 _CURRENCY_UNIT = re.compile(
     r"(?:(?:USD|EUR|GBP|CAD|AUD|JPY|CHF|CNY|INR|BRL|MXN)\b|(?:bucks?|cents?|dollars?)\b|/[A-Za-z][A-Za-z0-9-]*$)",
     re.IGNORECASE | re.ASCII,
 )
-# JavaScript's \s, used for the range in MindRoom Chat, differs from Python's on a few code points.
-_RANGE_WHITESPACE = r"[ \t\n\r\f\v\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]"
-_CURRENCY_RANGE = re.compile(rf"[-\u2013]{_RANGE_WHITESPACE}*\\?\$?{_CURRENCY_AMOUNT}")
+# Spell out JavaScript's \s so the two renderers agree at delimiters and inside currency ranges.
+_DOLLAR_WHITESPACE = re.compile(r"[ \t\n\r\f\v\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]")
+_CURRENCY_RANGE = re.compile(rf"[-\u2013]{_DOLLAR_WHITESPACE.pattern}*\\?\$?{_CURRENCY_AMOUNT}")
 
 
 def _is_ascii_alphanumeric(char: str) -> bool:
@@ -35,6 +35,11 @@ def _is_terminal_differential(text: str, pos: int, word_end: int, ws_start: int)
     token_start = ws_start
     while token_start > 0 and text[token_start - 1] not in _ASCII_WHITESPACE:
         token_start -= 1
+        if text[token_start] == "}":
+            # The scripted-variable pattern allows only non-nested braced scripts.
+            token_start = text.rfind("{", 0, token_start)
+            if token_start < 0:
+                return False
     return _SCRIPTED_VARIABLE.fullmatch(text, token_start, ws_start) is not None
 
 
@@ -97,7 +102,7 @@ def match_inline_dollar(source: str, start: int, limit: int) -> tuple[int, str] 
         return None
     if start > 0 and (source[start - 1] == "$" or _is_ascii_alphanumeric(source[start - 1])):
         return None
-    if source[start + 1] in "$" + _ASCII_WHITESPACE or _is_backslash_escaped(source, start):
+    if source[start + 1] == "$" or _DOLLAR_WHITESPACE.match(source, start + 1) or _is_backslash_escaped(source, start):
         return None
 
     pos = start + 1
@@ -114,7 +119,7 @@ def match_inline_dollar(source: str, start: int, limit: int) -> tuple[int, str] 
     end = pos + 1
     if (
         pos == limit
-        or source[pos - 1] in _ASCII_WHITESPACE
+        or _DOLLAR_WHITESPACE.match(source, pos - 1)
         or (end < limit and (source[end] == "$" or _is_ascii_alphanumeric(source[end])))
     ):
         return None
