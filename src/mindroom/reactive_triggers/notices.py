@@ -60,6 +60,25 @@ if TYPE_CHECKING:
 _STORE_ERRORS = (sqlite3.Error, ReactiveTriggerStoreError)
 
 
+class EventSourceNoticeLock(asyncio.Lock):
+    """Serialize one notice key without blocking a replacement behind its predecessor."""
+
+    _holder_token: str | None = None
+
+    @asynccontextmanager
+    async def for_emitter(self, emitter: EventSourceEmitter) -> AsyncIterator[None]:
+        """Queue same-registration callers, but let a replacement lifespan yield and retry later."""
+        if self.locked() and self._holder_token != emitter.token:
+            raise EventSourceNoticeError("send_failed", retry=True)
+        async with self:
+            emitter._require_active()
+            self._holder_token = emitter.token
+            try:
+                yield
+            finally:
+                self._holder_token = None
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class EventSourceNotices:
     """Handlers bound to one runtime's notice ledger and Matrix room posters."""
@@ -68,7 +87,7 @@ class EventSourceNotices:
     config_provider: Callable[[], Config]
     runtime_paths: RuntimePaths
     bots: Callable[[], Mapping[str, AgentBot]]
-    locks: WeakValueDictionary[EventSourceNoticeKey, asyncio.Lock]
+    locks: WeakValueDictionary[EventSourceNoticeKey, EventSourceNoticeLock]
     prune_if_idle: Callable[[], Awaitable[None]]
 
     async def deliver(
@@ -134,8 +153,8 @@ class EventSourceNotices:
             raise EventSourceNoticeError("store_unavailable", retry=True)
 
         _, owner, room, event = key
-        async with self.locks.setdefault(key, asyncio.Lock()):
-            emitter._require_active()
+        lock = self.locks.setdefault(key, EventSourceNoticeLock())
+        async with lock.for_emitter(emitter):
             row = await asyncio.to_thread(store.get_event_source_notice, key, owners, owner_plugin)
             while config is self.config_provider():
                 emitter._require_active()

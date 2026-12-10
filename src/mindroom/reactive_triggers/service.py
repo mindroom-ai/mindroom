@@ -52,7 +52,7 @@ from mindroom.reactive_triggers.models import (
     ThreadTagSourceSpec,
     TriggerEvent,
 )
-from mindroom.reactive_triggers.notices import EventSourceNotices
+from mindroom.reactive_triggers.notices import EventSourceNoticeLock, EventSourceNotices
 from mindroom.reactive_triggers.script_check_poller import ScriptCheckPoller, ScriptCheckTickRunner
 from mindroom.reactive_triggers.store import FIRING_RETENTION_SECONDS, ReactiveTriggerStore, ReactiveTriggerStoreError
 from mindroom.reactive_triggers.triage import evaluate_triage
@@ -281,7 +281,7 @@ class ReactiveTriggerService:
 
         self._in_flight_firing_ids: set[int] = set()
         self._in_flight_trigger_ids: set[str] = set()
-        self._notice_locks: WeakValueDictionary[EventSourceNoticeKey, asyncio.Lock] = WeakValueDictionary()
+        self._notice_locks: WeakValueDictionary[EventSourceNoticeKey, EventSourceNoticeLock] = WeakValueDictionary()
         self._next_opportunistic_prune_at = 0.0
         notices = EventSourceNotices(
             store=self._store,

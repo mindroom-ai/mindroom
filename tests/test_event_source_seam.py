@@ -2664,15 +2664,28 @@ async def test_notice_rechecks_aliases_after_retrying_reload(notice_world: _Noti
 
 
 @pytest.mark.asyncio
-async def test_notice_replay_in_replacement_lifespan_does_not_wait_for_reload(
+@pytest.mark.parametrize("in_flight", [False, True], ids=["closed-admission", "old-send-in-flight"])
+async def test_notice_replay_in_replacement_lifespan_does_not_wait_for_reload(  # noqa: PLR0915 - Full reload lifecycle.
     notice_world: _NoticeWorld,
     tmp_path: Path,
+    *,
+    in_flight: bool,
 ) -> None:
     """The replacement can yield after a retryable refusal and then reconcile on the surviving poster."""
     service, _ = notice_world.service()
     probe = _plugin_probe()
     lifespans = PluginLifespans(notice_world.paths, lambda: notice_world.config, event_sources=service.event_sources)
     poster = notice_world.poster
+    accept = poster.client.room_send.side_effect
+    accepted = asyncio.Event()
+    finish_send = asyncio.Event()
+    old_send: asyncio.Task[str] | None = None
+
+    async def delayed_acknowledgment(**kwargs: Any) -> nio.RoomSendResponse:  # noqa: ANN401
+        result = await accept(**kwargs)
+        accepted.set()
+        await finish_send.wait()
+        return result
 
     async def replay_notice(emitter: EventSourceEmitter) -> None:
         assert (await emitter.notice_receipt(**_NOTICE_SCOPE)).state == "pending"
@@ -2695,24 +2708,48 @@ async def test_notice_replay_in_replacement_lifespan_does_not_wait_for_reload(
         publish_test_plugins(notice_world.config, notice_world.paths)
         await lifespans.apply_published()
 
-    try:
-        await publish(1)
+    async def leave_pending(emitter: EventSourceEmitter) -> asyncio.Task[str] | None:
+        send = functools.partial(emitter.deliver_notice, **_NOTICE_SCOPE, text="Notice")
+        if in_flight:
+            # A plugin-only reload need not drain the poster. Keep the old call in its send until v2 yields.
+            poster.client.room_send.side_effect = delayed_acknowledgment
+            return asyncio.create_task(send())
         with (
             patch.object(poster.client, "room_send", return_value=nio.RoomSendError("unavailable")),
             pytest.raises(EventSourceNoticeError, match="send_failed"),
         ):
-            await probe.emitters[1].deliver_notice(**_NOTICE_SCOPE, text="Notice")
+            await send()
         poster.gate.close()
-        try:
-            await publish(2)
-            assert ("start", 2) in probe.events
-            assert ("stop", 1, "reload") in probe.events
+        return None
+
+    try:
+        await publish(1)
+        old_send = await leave_pending(probe.emitters[1])
+        if old_send is not None:
+            await asyncio.wait_for(accepted.wait(), timeout=5)
+
+        await publish(2)
+        assert ("start", 2) in probe.events
+        assert ("stop", 1, "reload") in probe.events
+        if old_send is not None:
+            assert not old_send.done()
+            poster.client.room_send.assert_awaited_once()
+            finish_send.set()
+            with pytest.raises(EventSourceInactiveError):
+                await old_send
+            # Acknowledgment arrived after revocation, but the original call still settles the accepted receipt.
+            assert (await probe.emitters[2].notice_receipt(**_NOTICE_SCOPE)).state == "delivered"
+        else:
             poster.client.room_send.assert_not_awaited()
-        finally:
             poster.gate.reopen()
         assert await probe.emitters[2].deliver_notice(**_NOTICE_SCOPE, text="Notice")
         assert (await probe.emitters[2].notice_receipt(**_NOTICE_SCOPE)).state == "delivered"
+        poster.client.room_send.assert_awaited_once()
     finally:
+        poster.gate.reopen()
+        if old_send is not None:
+            old_send.cancel()
+            await asyncio.gather(old_send, return_exceptions=True)
         await lifespans.stop()
 
 

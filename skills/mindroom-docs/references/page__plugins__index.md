@@ -1771,7 +1771,7 @@ Delivered receipts become eligible for pruning 30 days after confirmation (`rete
 Both methods raise `ValueError` for invalid arguments and `EventSourceInactiveError` if the emitter was revoked. An unreadable receipt ledger raises `EventSourceReceiptReadError`, not `unknown`.
 Delivery refusals raise `EventSourceNoticeError` with `retry=False` and reason `owner_not_human`, `owner_not_joined`, or `payload_conflict`.
 Operational failures use the same exception with `retry=True` and reason `poster_unavailable`, `pinned_sender_unavailable`, `room_state_unreadable`, `store_unavailable`, or `send_failed`. Retry using the original key and payload.
-If a plugin lifespan gets `send_failed` during configuration reload, it can finish starting and retry afterward rather than waiting for Matrix admission before yielding.
+If a replacement plugin lifespan gets `send_failed`, it can finish starting and retry once admission reopens or the previous emitter's send settles.
 
 ## Worker services
 
