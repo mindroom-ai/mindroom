@@ -58,6 +58,12 @@ def _job_permissions(workflow: dict[str, Any], job: str) -> dict[str, str]:
     return permissions
 
 
+def _aws_labels(tier: int, *, spot: bool) -> str:
+    """Return the full label set the AWS fleet uses for exact matching."""
+    label = f"aws-{tier}vcpu" + ("-spot" if spot else "")
+    return f"""fromJSON('["self-hosted", "linux", "x64", "{label}"]')"""
+
+
 def test_headscale_e2e_triggers_on_shell_admission_and_worker_changes() -> None:
     """Changes to the worker route or its admission should run the PR's tailnet checks."""
     paths = _load_workflow("tailnet-gateway.yml")["on"]["pull_request"]["paths"]
@@ -111,6 +117,11 @@ def test_self_hosted_runner_routing_checks_the_pull_request_repository(workflow_
     guards = rf"{repo_guard} && {pr_guard}"
     hosted_runner = r"(?:ubuntu|macos|windows)-(?:latest|\d+(?:\.\d+)?(?:-arm)?)"
     blacksmith_runner = r"blacksmith-[\w-]+"
+    aws_single_tier_jobs = {
+        ("pytest.yml", "test-314"): (4, "ubuntu-latest"),
+        ("smoke-stacks.yml", "smoke"): (8, "ubuntu-latest"),
+        ("pre-commit.yml", "pre-commit"): (8, "ubuntu-24.04"),
+    }
     matrix_gate = r"(?:matrix\.[\w-]+ == '[\w.-]+' && )?"
     label_array = r"""fromJSON\('\[[\w.", -]+\]'\)"""
     labels = rf"(?:'[\w.-]+'|{label_array})"
@@ -122,11 +133,18 @@ def test_self_hosted_runner_routing_checks_the_pull_request_repository(workflow_
         runs_on = job.get("runs-on")
         job_key = (workflow_path.name, job_name)
         if job_key == ("pytest.yml", "test"):
-            pools = re.escape(
-                "(matrix.tier == '4vcpu' && 'blacksmith-4vcpu-ubuntu-2404' || "
-                "matrix.tier == '8vcpu' && 'blacksmith-8vcpu-ubuntu-2404' || 'blacksmith-16vcpu-ubuntu-2404')",
+            spot_pool, on_demand_pool = (
+                f"( matrix.tier == '4vcpu' && {_aws_labels(4, spot=spot)} "
+                f"|| matrix.tier == '8vcpu' && {_aws_labels(8, spot=spot)} || {_aws_labels(16, spot=spot)} )"
+                for spot in (True, False)
             )
+            pools = re.escape(f"( github.run_attempt == '1' && {spot_pool} || {on_demand_pool} )")
             route = rf"{guards} && {pools} \|\| 'ubuntu-latest'"
+        elif job_key in aws_single_tier_jobs:
+            tier, fallback = aws_single_tier_jobs[job_key]
+            spot_pool, on_demand_pool = _aws_labels(tier, spot=True), _aws_labels(tier, spot=False)
+            pools = re.escape(f"( github.run_attempt == '1' && {spot_pool} || {on_demand_pool} )")
+            route = rf"{guards} && {pools} \|\| '{fallback}'"
         elif job_key == ("build-mindroom.yml", "build"):
             route = rf"{guards} && matrix\.blacksmith_runner \|\| matrix\.runner"
             # Literal include entries must be the only source of either runner value.
@@ -148,9 +166,22 @@ def test_self_hosted_runner_routing_checks_the_pull_request_repository(workflow_
         elif isinstance(runs_on, str) and re.fullmatch(hosted_runner, runs_on):
             continue
         else:
+            if isinstance(runs_on, str):
+                assert "aws-" not in runs_on.casefold(), "AWS runner routes must check the exact label set"
             route = rf"{matrix_gate}{guards} && {labels} \|\| '{hosted_runner}'"
         assert isinstance(runs_on, str), (job_name, runs_on)
         assert re.fullmatch(rf"\$\{{\{{ {route} \}}\}}", " ".join(runs_on.split())), (job_name, runs_on)
+
+
+def test_smoke_stacks_builds_images_locally() -> None:
+    """AWS runners cannot use Blacksmith's Docker builder and already have enough disk space."""
+    workflow = _load_workflow("smoke-stacks.yml")
+    job = workflow["jobs"]["smoke"]
+    assert "useblacksmith" not in (WORKFLOW_DIR / "smoke-stacks.yml").read_text(encoding="utf-8")
+    for scope in (workflow, job, *job["steps"]):
+        assert scope.get("env", {}).get("USE_DOCKER_BUILDX", "0") == "0"
+    cleanup = next(step for step in job["steps"] if step.get("name") == "Free runner disk space")
+    assert cleanup["if"] == "runner.environment != 'self-hosted'"
 
 
 @pytest.mark.parametrize(("workflow_name", "job"), _CODE_RUNNING_JOBS)
@@ -302,6 +333,26 @@ def test_pytest_uses_default_pull_request_events_and_always_plans() -> None:
     workflow = _load_workflow("pytest.yml")
     assert "types" not in workflow["on"]["pull_request"]
     assert "if" not in workflow["jobs"]["plan"]
+
+
+def test_pytest_provisions_node_and_x11_test_tools() -> None:
+    """Desktop and Playwright tests must not skip when the runner image lacks their tools."""
+    steps = _load_workflow("pytest.yml")["jobs"]["test"]["steps"]
+    node = next(step for step in steps if step.get("name") == "Set up Node")
+    assert node["uses"] == "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce"
+    assert node["with"]["node-version"] == "24"
+    assert "if" not in node
+
+    detect = next(step["run"] for step in steps if step.get("id") == "missing_tools")
+    assert "command -v Xvfb >/dev/null || packages+=(xvfb)" in detect
+    assert "! command -v xkbcomp >/dev/null || ! command -v setxkbmap >/dev/null" in detect
+    assert "packages+=(x11-xkb-utils)" in detect
+
+    install = next(step["run"] for step in steps if step.get("name") == "Install missing system tools for tests")
+    assert "xvfb) tool=Xvfb ;;" in install
+    assert "x11-xkb-utils) command -v xkbcomp >/dev/null && command -v setxkbmap >/dev/null || return 1" in " ".join(
+        install.split(),
+    )
 
 
 @pytest.mark.parametrize("name", sorted(_OWN_CONCURRENCY_POLICY))
