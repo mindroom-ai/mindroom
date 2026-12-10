@@ -338,8 +338,8 @@ class WorkflowEngine:
         if (binding := lookup_workflow_budget_binding(run_id)) is None:
             return None
         for key, cost in (prior_spend or {}).items():
-            binding.budget.record_spend(key, cost, is_child=True, unknown=unknown, parent=binding.scope_key)
-        if unknown and not prior_spend:
+            binding.budget.record_spend(key, cost, is_child=True, parent=binding.scope_key)
+        if unknown:
             binding.budget.record_spend(f"workflow-leg:{run_id}:unpriced", None, is_child=True, unknown=True)
         cap_parent = binding.scope_key or binding.parent_child_id
         limit = binding.budget.child_admission_limit(cap_parent)

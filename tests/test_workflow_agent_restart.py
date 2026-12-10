@@ -12,21 +12,33 @@ from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 import pytest
 import pytest_asyncio
 
 from mindroom.approval import manager as approval_manager
+from mindroom.budgets.run_budget import lookup_workflow_budget_binding
+from mindroom.config.models import ModelPricing
+from mindroom.constants import LEGACY_COST_ID
 from mindroom.delegation import continuation
 from mindroom.delegation.background import delegation_child
+from mindroom.delegation.cost import receipts_metadata, stored_receipts
+from mindroom.delegation.lifecycle import child_own_usage
+from mindroom.delegation.recovery import read_child_run
+from mindroom.delegation.sessions import load_subagent, reserve_subagent_turn
+from mindroom.delegation.state import child_execution_identity
+from mindroom.delegation.storage import delegation_storage_config, open_child_storage
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.llm.messages import is_context_gauge_message
+from mindroom.llm.runs import RunStatus
 from mindroom.script_runs import manager as manager_module
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.workflow_runs import agent_nodes, peers
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
+from mindroom.workflow_runs.limits import run_usage
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.structured import schema_prompt
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
@@ -39,7 +51,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, _Entry
-    from mindroom.workflow_runs.models import WorkflowNode
+    from mindroom.workflow_runs.models import NodeReceipt, WorkflowNode
     from mindroom.workflow_runs.store import WorkflowRunStore
 
 _PROMPT: dict[str, object] = {"prompt": "Do the long task"}
@@ -66,7 +78,7 @@ async def stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterato
 @pytest_asyncio.fixture
 async def gated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[WorkflowStack]:
     """The same harness, whose operator asks for approval before `append` runs; `cards` holds the open cards."""
-    with workflow_stack(tmp_path, extra_tools=("workflow",)) as stack:
+    with workflow_stack(tmp_path, extra_tools=("workflow",), pricing=ModelPricing(input=1, output=2)) as stack:
         await _opened(stack, monkeypatch)
         cards = JobApprovalCards(asyncio.get_running_loop().create_future(), stack.jobs.journal)
         monkeypatch.setattr(approval_manager, "get_approval_store", lambda: cards)
@@ -513,6 +525,137 @@ async def test_expired_card_denies_the_call_and_the_child_goes_on(gated: Workflo
     assert await gated.result("@0", "agent", _PROMPT) == "not sent"
 
     assert (gated.counting_tool.lines, _node(gated).state) == ([], WorkflowNodeState.COMPLETED)
+
+
+async def _paused_priced_agent(gated: WorkflowStack, request: dict[str, object]) -> tuple[NodeReceipt, BackgroundJob]:
+    """Start a capped workflow and pause its agent after it spent $0.25 asking for a tool approval."""
+    gated.show()
+    await gated.finish_attempt(result="Unused run")
+    await gated.start(max_cost_usd=1.0)
+    gated.child_script(calls(tool_call("append", "hold", line="approved"), metrics=usage(250_000, 0)))
+    receipt = await gated.submit("@0", "agent", request)
+    cards: JobApprovalCards = gated.cards  # type: ignore[attr-defined]
+    await gated.until(cards.posted.is_set)
+    job = gated.node_job("@0")
+    assert job.status == "awaiting_approval"
+    return receipt, job
+
+
+async def _save_paused_receipts(gated: WorkflowStack, job: BackgroundJob, receipts: dict[str, float]) -> None:
+    """Give the saved paused run its received costs, including a legacy unkeyed amount if present."""
+    child = delegation_child(job)
+    paths = gated.context.runtime_paths
+    config = delegation_storage_config(gated.context.config, child.storage_bindings)
+
+    def save() -> bool:
+        storage = open_child_storage(config, paths, child_execution_identity(child))
+        return storage.patch_run_metadata(child.session_id, child.run_id, receipts_metadata(receipts))
+
+    assert await asyncio.to_thread(save)
+    record = await read_child_run(child, gated.context.config, paths)
+    assert record is not None
+    assert stored_receipts(record.metadata) == receipts
+    _, own_cost, _ = child_own_usage(record, gated.context.config)
+    assert own_cost == pytest.approx(0.25)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("node_cap", [None, 0.68], ids=["workflow-cap", "tighter-node-cap"])
+async def test_restarted_approval_restores_both_receipt_formats_exactly_once(
+    gated: WorkflowStack,
+    node_cap: float | None,
+) -> None:
+    """While a card is still open the workflow sees what the child received; approval cannot bill it again."""
+    request = _PROMPT if node_cap is None else {**_PROMPT, "max_cost_usd": node_cap}
+    _, job = await _paused_priced_agent(gated, request)
+    await gated.restart()
+    await _save_paused_receipts(gated, job, {"descendant": 0.25, LEGACY_COST_ID: 0.125})
+    cards: JobApprovalCards = gated.cards  # type: ignore[attr-defined]
+    cards.journal = gated.jobs.journal
+    await gated.continue_agents()
+    await gated.until(lambda: len(cards.requested) == 2)
+    assert not cards.decision.done()
+    assert not gated.counting_tool.lines
+    binding = lookup_workflow_budget_binding(gated.run_id)
+    assert binding is not None
+    assert binding.budget.remaining_for_child(binding.scope_key) == pytest.approx(0.375)
+    assert await gated.recover() == [gated.run_id]
+    await gated.submit("@0", "agent", request)
+
+    # A sibling spends $0.30: it enters wrap-up only if those receipts are already counted.
+    sibling = gated.child_script(
+        calls(tool_call("read_peer_messages", "sibling"), metrics=usage(300_000, 0)),
+        answer("sibling done"),
+    )
+    assert await gated.result("@1", "agent", {"prompt": "Check headroom"}) == "sibling done"
+    assert len(sibling.requests) == 2
+    assert not sibling.requests[1].tools
+
+    resumed = gated.child_script(answer("approved and done", usage(15_000, 0)))
+    cards.decision.set_result(BackgroundApprovalDecision("approved", None))
+    assert await gated.result("@0", "agent", request) == "approved and done"
+    assert gated.counting_tool.lines == ["approved"]
+    assert len(resumed.requests) == 1
+    assert binding.budget.child_spend_usd == pytest.approx(0.94)
+    if node_cap is not None:
+        assert binding.budget.remaining_for_child(delegation_child(job).delegation_id) == pytest.approx(0.04)
+    assert run_usage(gated.store, gated.run_id)["cost_usd"] == pytest.approx(0.94)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sibling_exhausted", [False, True], ids=["descendant-receipt", "durable-sibling"])
+async def test_restart_settles_refused_approval_and_releases_the_child(
+    gated: WorkflowStack,
+    sibling_exhausted: bool,
+) -> None:
+    """An exhausted workflow cannot dispatch a held tool, and another turn can take the cancelled handle."""
+    receipt, job = await _paused_priced_agent(gated, _PROMPT)
+    if sibling_exhausted:
+        gated.child_script(answer("spent the cap", usage(1_000_000, 0)))
+        assert await gated.result("@1", "agent", {"prompt": "Finish now"}) == "spent the cap"
+    await gated.restart()
+    await _save_paused_receipts(gated, job, {"descendant": 0.75})
+    resumed = gated.child_script(answer("must not run"))
+    await gated.continue_agents()
+    ended = gated.jobs.retained_job(job.job_id)
+    assert ended is not None
+    assert ended.status == "cancelled"
+    assert delegation_child(ended).budget_stopped
+    child = delegation_child(job)
+    paths, config = gated.context.runtime_paths, gated.context.config
+    settled = await load_subagent(
+        child.subagent_id,
+        owner=job.owner,
+        config=config,
+        runtime_paths=paths,
+        depth=job.depth,
+    )
+    assert settled.status == "cancelled"
+    assert settled.budget_stopped
+    record = await read_child_run(settled, config, paths)
+    assert record is not None
+    assert record.status is RunStatus.cancelled
+    assert not any(tool.is_paused for tool in record.tools or ())
+
+    cards: JobApprovalCards = gated.cards  # type: ignore[attr-defined]
+    cards.decision.set_result(BackgroundApprovalDecision("approved", None))
+    assert await gated.recover() == [gated.run_id]
+    with pytest.raises(NodeFailed):
+        await gated.result("@0", "agent", _PROMPT)
+    detail = json.loads(await gated.call("workflow_read", action="node", run_id=gated.run_id, node_id=receipt.id))
+    assert detail["runtime"]["stop_reason"] == "cost_limit"
+    assert detail["runtime"]["cost_usd"] == pytest.approx(1.0)
+    assert not gated.counting_tool.lines
+    assert not resumed.requests
+
+    follow_up = replace(
+        settled,
+        delegation_id=uuid4().hex,
+        run_id=uuid4().hex,
+        previous_delegation_id=settled.delegation_id,
+        status="running",
+    )
+    assert await reserve_subagent_turn(follow_up, owner=job.owner, runtime_paths=paths) is None
 
 
 @pytest.mark.asyncio

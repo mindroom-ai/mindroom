@@ -9,7 +9,7 @@ from mindroom.ai import run_delegated_child_response
 from mindroom.ai_run_metadata import prior_usage_by_run
 from mindroom.budgets.limits import remaining_cost_usd
 from mindroom.constants import LEGACY_COST_ID, RECEIVED_DELEGATIONS_KEY
-from mindroom.delegation.background import carried_job_cost, delegation_child
+from mindroom.delegation.background import carried_job_cost, child_snapshot, delegation_child
 from mindroom.delegation.cost import SubagentCost
 from mindroom.delegation.execution import delegation_call_job
 from mindroom.delegation.lifecycle import (
@@ -24,7 +24,7 @@ from mindroom.delegation.lifecycle import (
 )
 from mindroom.delegation.parent_updates import PARENT_CHANNEL_KEY
 from mindroom.delegation.personas import follow_up_refusal
-from mindroom.delegation.recovery import paused_for_approval, read_child_run, settled_subagent
+from mindroom.delegation.recovery import interrupt_child, paused_for_approval, read_child_run, settled_subagent
 from mindroom.delegation.sessions import SubagentSessionError
 from mindroom.delegation.state import (
     APPROVAL_TOOLKITS_KEY,
@@ -186,8 +186,18 @@ async def _prepare_continued_turn(
             paused=paused,
         )
         if (refusal := await ensure_workflow_budget(child, prior_spend=prior_spend, unknown=unknown)) is not None:
-            # Keep the budget stop on the job's existing turn so its workflow can still read its usage.
-            await runtime.save_adapter(job.job_id, child={**job.adapter["child"], "budget_stopped": True})
+            if paused:
+                child.budget_stopped = True
+                await interrupt_child(
+                    child,
+                    config=context.current_config,
+                    runtime_paths=runtime_paths,
+                    reason=refusal,
+                    status="cancelled",
+                )
+            # The workflow reads the settled turn's spend from the job as well as the run record.
+            saved = child_snapshot(child) if paused else {**job.adapter["child"], "budget_stopped": True}
+            await runtime.save_adapter(job.job_id, child=saved)
             return BackgroundOutcome("cancelled", refusal)
     if paused:
         follow_up = child
@@ -314,22 +324,19 @@ async def _workflow_restart_spend(
     for run_id in dict.fromkeys([*job.adapter.get(SPENT_RUNS_KEY, ()), child.run_id]):
         current = run_id == child.run_id
         record = run if current else await read_child_run(replace(child, run_id=run_id), config, runtime_paths)
-        key = f"workflow-leg:{run_id}"
+        # Resuming a pause updates its own charge and restores receipts under the same IDs.
+        key = child.delegation_id if current and paused else f"workflow-leg:{run_id}"
         if record is None:
             usd = child.cost_usd if current else None
             unknown = True
         else:
             _, usd, usage_unknown = child_own_usage(record, config)
             unknown |= usage_unknown
-            if current and paused:
-                # The resumed turn updates this same ledger entry; it restores its receipts under its own cap.
-                key = child.delegation_id
-            else:
-                receipts = SubagentCost.from_metadata(record.metadata)
-                if (legacy := receipts.receipts.pop(LEGACY_COST_ID, None)) is not None:
-                    spend[f"{key}:receipts"] = legacy
-                received.add(receipts.receipts)
-                unknown |= receipts.unknown
+            receipts = SubagentCost.from_metadata(record.metadata)
+            if (legacy := receipts.receipts.pop(LEGACY_COST_ID, None)) is not None:
+                spend[f"{key}:{LEGACY_COST_ID}"] = legacy
+            received.add(receipts.receipts)
+            unknown |= receipts.unknown
         if usd is not None:
             spend[key] = usd
     return spend | received.receipts, unknown
