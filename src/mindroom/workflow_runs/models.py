@@ -139,6 +139,8 @@ class WorkflowRun:
     """The key the run is found again by: the job ID, or the key of an inline start."""
     parent_run_id: str | None = None
     parent_node_key: str | None = None
+    caller_attempt: int | None = None
+    """The enclosing workflow attempt that admitted this invocation, unchanged by automatic replay."""
     state: WorkflowRunState = WorkflowRunState.STARTING
     epoch: int = 0
     """Raised by each write that takes the run, begins an attempt or ends one; every other write must name it."""

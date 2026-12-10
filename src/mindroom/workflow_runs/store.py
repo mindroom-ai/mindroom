@@ -136,6 +136,7 @@ type UsageTotals = dict[str, float | bool]
 # Edges from the immediate caller outwards; only agent callers carry a delegation.
 type BudgetCallers = tuple[tuple[str, str | None], ...]
 type _BudgetUsagePath = tuple[tuple[str, str | None, int | None], ...]
+type _BudgetUsageSource = tuple[_BudgetUsagePath | None, str | None]
 _BUDGET_CALLERS = "_budget_callers"
 _OWNER_DELEGATION_SEPARATOR = ":delegate:"
 
@@ -158,7 +159,7 @@ class UsageSummary:
     by_generation: dict[tuple[str, int], UsageTotals]
     turn_costs: list[float]
     turn_keys: dict[tuple[str, int], set[str]]
-    by_budget_callers: dict[_BudgetUsagePath | None, tuple[UsageTotals, float]]
+    by_budget_source: dict[_BudgetUsageSource, tuple[UsageTotals, float]]
     delegations: dict[tuple[str, int], set[str]]
 
 
@@ -172,6 +173,7 @@ class BudgetCharge:
     attempt_cost_usd: float
     legacy: bool
     caller_attempts: tuple[int | None, ...] = ()
+    delegation_id: str | None = None
 
     def within(self, run_id: str) -> BudgetCallers | None:
         """Return the path to *run_id*, or None if that workflow did not incur this spend."""
@@ -346,12 +348,14 @@ class WorkflowRunStore:
             _require_slot(connection, run, max_active)
             msg = f"Workflow run {run.run_id} already exists."
             suffix = "ON CONFLICT DO NOTHING" if isinstance(connection, PostgresConnection) else ""
+            caller_attempt = _caller_attempt(connection, run.owner, run.parent_run_id)
+            admitted_values = values | {"caller_attempt": caller_attempt}
             try:
-                if not _insert(connection, "INSERT INTO workflow_runs", values, suffix=suffix):
+                if not _insert(connection, "INSERT INTO workflow_runs", admitted_values, suffix=suffix):
                     raise WorkflowRunConflictError(msg)
             except sqlite3.IntegrityError as exc:
                 raise WorkflowRunConflictError(msg) from exc
-            return self._committing_admission((run, True))
+            return self._committing_admission((replace(run, caller_attempt=caller_attempt), True))
 
         return self.write(reserve)
 
@@ -463,6 +467,7 @@ class WorkflowRunStore:
                 # for that one owner and while the report is small: the run's own result is the next attempt's.
                 kept = None if run.job_id else _retained_claim(kept_delivery or run.outcome_text())
                 edits["claims"] = dict.fromkeys(run.claims) | {run.owner: kept, taker: None}
+                edits["caller_attempt"] = _caller_attempt(connection, cast("str", taker), run.parent_run_id)
             _require_slot(connection, run, max_active)
             if rerun_keys:
                 if isinstance(connection, PostgresConnection):
@@ -611,7 +616,7 @@ class WorkflowRunStore:
     def budget_charges(self, history: Mapping[str, tuple[WorkflowRun, UsageSummary]]) -> Iterator[BudgetCharge]:
         """Read invocation attribution; only legacy rows can inherit the original caller."""
         for run, summary in history.values():
-            for saved_callers, (used, attempt) in summary.by_budget_callers.items():
+            for (saved_callers, delegate), (used, attempt) in summary.by_budget_source.items():
                 # LEGACY_COMPAT: Untagged workflow usage follows original nesting.
                 # Legacy format: usage_json lacks _budget_callers (including all pre-PR usage).
                 # Last legacy release: v2026.12.350; explicit paths are written by this PR.
@@ -624,6 +629,7 @@ class WorkflowRunStore:
                         used,
                         attempt,
                         legacy=True,
+                        delegation_id=delegate,
                     )
                 else:
                     callers = tuple((run_id, child) for run_id, child, _ in saved_callers)
@@ -634,6 +640,7 @@ class WorkflowRunStore:
                         attempt,
                         legacy=False,
                         caller_attempts=tuple(caller_attempt for _, _, caller_attempt in saved_callers),
+                        delegation_id=delegate,
                     )
 
     def _original_budget_callers(
@@ -1092,8 +1099,8 @@ class WorkflowRunStore:
         attempt_entries: list[dict[str, Any]] = []
         by_key: dict[str, list[dict[str, Any]]] = {}
         by_generation: dict[tuple[str, int], list[dict[str, Any]]] = {}
-        by_callers: dict[_BudgetUsagePath | None, list[dict[str, Any]]] = defaultdict(list)
-        by_caller_attempt: dict[_BudgetUsagePath | None, list[float]] = defaultdict(list)
+        by_source: dict[_BudgetUsageSource, list[dict[str, Any]]] = defaultdict(list)
+        by_source_attempt: dict[_BudgetUsageSource, list[float]] = defaultdict(list)
         turn_costs: list[float] = []
         turn_keys: dict[tuple[str, int], set[str]] = {}
         delegations: dict[tuple[str, int], set[str]] = defaultdict(set)
@@ -1105,17 +1112,19 @@ class WorkflowRunStore:
                 if ancestry is None
                 else tuple((caller, delegate, caller_attempt) for caller, delegate, caller_attempt in ancestry)
             )
-            by_callers[callers].append(used)
+            delegate = used.get("delegation_id")
+            source = (callers, delegate)
+            by_source[source].append(used)
             all_entries.append(used)
             if attempt is None or row["attempt"] == attempt:
                 attempt_entries.append(used)
-                by_caller_attempt[callers].append(used.get("cost_usd") or 0)
+                by_source_attempt[source].append(used.get("cost_usd") or 0)
             if current_generations is None or current_generations.get(row["key"]) == row["generation"]:
                 by_key.setdefault(row["key"], []).append(used)
             generation = (row["key"], row["generation"])
             by_generation.setdefault(generation, []).append(used)
             turn_keys.setdefault(generation, set()).add(str(row["turn"]))
-            if (delegate := used.get("delegation_id")) is not None:
+            if delegate is not None:
                 delegations[generation].add(delegate)
             if "sub:" not in str(row["turn"]) and (cost := used.get("cost_usd")) is not None:
                 turn_costs.append(cost)
@@ -1129,9 +1138,9 @@ class WorkflowRunStore:
             turn_costs=turn_costs,
             turn_keys=turn_keys,
             delegations=dict(delegations),
-            by_budget_callers={
-                callers: (sum_usage(entries), math.fsum(by_caller_attempt[callers]))
-                for callers, entries in by_callers.items()
+            by_budget_source={
+                source: (sum_usage(entries), math.fsum(by_source_attempt[source]))
+                for source, entries in by_source.items()
             },
         )
 
@@ -1549,24 +1558,28 @@ def _keep_budget_callers(connection: WorkflowConnection, deps: dict[str, set[str
             source = parent
 
 
+def _caller_attempt(connection: WorkflowConnection, owner: str | None, parent_run_id: str | None) -> int | None:
+    if (parent := nested_owner_parent(owner, parent_run_id)) is None:
+        return None
+    row = connection.execute("SELECT attempt FROM workflow_runs WHERE run_id = ?", (parent,)).fetchone()
+    return None if row is None else row["attempt"]
+
+
 def _usage_owner(connection: WorkflowConnection, run_id: str) -> tuple[tuple[str, str] | None, _BudgetUsagePath]:
-    """Capture each live ownership edge on the way to the reporting owner."""
+    """Stamp the admitting attempt of each edge on the way to the reporting owner."""
     seen: set[str] = set()
     callers = []
     while run_id not in seen:
         seen.add(run_id)
-        sql = "SELECT owner, parent_run_id, parent_node_key, attempt FROM workflow_runs WHERE run_id = ?"
+        sql = "SELECT owner, parent_run_id, parent_node_key, caller_attempt FROM workflow_runs WHERE run_id = ?"
         row = connection.execute(sql, (run_id,)).fetchone()
         if row is None:
             break
-        if callers:
-            # Attribute this spend now, rather than infer the attempt from a group's later state.
-            caller, delegate, _ = callers[-1]
-            callers[-1] = (caller, delegate, row["attempt"])
         owner = row["owner"]
         if (parent := nested_owner_parent(owner, row["parent_run_id"])) is None:
             return ((run_id, owner) if owner is not None else None), tuple(callers)
-        callers.append((parent, _caller_delegation(connection, run_id, owner, parent, row["parent_node_key"]), None))
+        delegate = _caller_delegation(connection, run_id, owner, parent, row["parent_node_key"])
+        callers.append((parent, delegate, row["caller_attempt"]))
         run_id = parent
     return None, tuple(callers)
 
@@ -2060,7 +2073,7 @@ _SCHEMA_STATEMENTS = (
     """
     CREATE TABLE IF NOT EXISTS workflow_runs (
         run_id TEXT PRIMARY KEY, origin_job_id TEXT UNIQUE, reservation_digest TEXT NOT NULL,
-        parent_run_id TEXT, parent_node_key TEXT, depth INTEGER NOT NULL,
+        parent_run_id TEXT, parent_node_key TEXT, caller_attempt INTEGER, depth INTEGER NOT NULL,
         epoch INTEGER NOT NULL, owner TEXT, claims_json TEXT NOT NULL,
         agent_name TEXT NOT NULL, owner_user_id TEXT NOT NULL, room_id TEXT NOT NULL, thread_root_event_id TEXT,
         execution_identity_json TEXT NOT NULL, persona_json TEXT NOT NULL, title TEXT, description TEXT, status_text TEXT,
@@ -2330,6 +2343,12 @@ def _add_run_settlement_revision(connection: sqlite3.Connection) -> None:
 
 
 # Each entry upgrades the database by one schema version; the stored version is how many have run.
+def _add_caller_attempt(connection: sqlite3.Connection) -> None:
+    columns = {row["name"] for row in connection.execute("PRAGMA table_info(workflow_runs)")}
+    if "caller_attempt" not in columns:
+        connection.execute("ALTER TABLE workflow_runs ADD COLUMN caller_attempt INTEGER")
+
+
 _MIGRATIONS: tuple[Callable[[sqlite3.Connection], None] | None, ...] = (
     _create_schema,
     _add_log_attempt,
@@ -2339,5 +2358,6 @@ _MIGRATIONS: tuple[Callable[[sqlite3.Connection], None] | None, ...] = (
     _add_state_version,
     _add_run_budget_stop,
     _add_run_settlement_revision,
+    _add_caller_attempt,
 )
 SCHEMA_VERSION = len(_MIGRATIONS)

@@ -290,6 +290,7 @@ async def _run_child(
     carried_cost: SubagentCost | None = None,
     resumed_budget: RunCostBudget | None = None,
     steering: SteeringChannel | None = None,
+    workflow_job_id: str | None = None,
 ) -> _ChildOutcome:
     """Run the reserved child in its execution scope; the caller holds its liveness through settlement.
 
@@ -306,6 +307,7 @@ async def _run_child(
         resumed_budget=resumed_budget,
         resume=not fresh,
         steering=steering,
+        workflow_job_id=workflow_job_id,
     ) as observation:
         with approval_receipt_call_ids(partial(child_call_id, child.delegation_id)):
             response = await _execute_child(
@@ -848,6 +850,7 @@ async def _run_job_child(  # noqa: C901
         refresh_scheduler=refresh_scheduler,
         carried_cost=carried_cost,
         resumed_budget=resumed_budget,
+        workflow_job_id=job_id if child.workflow_branch is not None else None,
     )
     # Settlement stays inside this claim, so recovery cannot take a child that failed before its terminal state.
     async with subagent_liveness(child, runtime_paths), AsyncExitStack() as stack:

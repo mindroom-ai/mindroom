@@ -994,6 +994,7 @@ async def child_run_context(
     resumed_budget: RunCostBudget | None = None,
     resume: bool = False,
     steering: SteeringChannel | None = None,
+    workflow_job_id: str | None = None,
 ) -> AsyncIterator[ChildRunObservation]:
     """Observe and audit one child attempt, then settle it even when its last buffered output fails to record.
 
@@ -1032,7 +1033,7 @@ async def child_run_context(
         started_monotonic=started,
     )
     _open_feed(observation, context)
-    budget = _register_child_budget(observation, resumed_budget)
+    budget = _register_child_budget(observation, resumed_budget, workflow_job_id)
     token = _CHILD_RUN.set(observation)
     # What an attempt that settles no outcome is published with; the text its caller is handed for the same exit.
     cancelled, reason = False, "Delegated run ended without a retained terminal outcome."
@@ -1092,6 +1093,7 @@ async def child_run_context(
 def _register_child_budget(
     observation: ChildRunObservation,
     resumed_budget: RunCostBudget | None,
+    workflow_job_id: str | None,
 ) -> RunCostBudget | None:
     """Keep workflow nodes under their scope cap, and ordinary delegates under their running parent."""
     child, parent = observation.child, observation.parent
@@ -1115,6 +1117,7 @@ def _register_child_budget(
         child.max_cost_usd,
         workflow_branch=child.workflow_branch,
         cap_parent=None if binding is None else binding.scope_key,
+        workflow_job_id=workflow_job_id,
     )
     return budget
 
@@ -1539,11 +1542,10 @@ async def workflow_call_prompt(child: DelegationChild) -> str | None:
 
 @dataclass(frozen=True, slots=True)
 class NodeAdmission:
-    """The engine's ledger and any remaining private cap for a new continuation turn."""
+    """The engine's ledger and enclosing cap scope for an admitted workflow turn."""
 
     budget: RunCostBudget | None
     parent: str | None
-    continuation_cap: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

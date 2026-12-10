@@ -143,7 +143,7 @@ def run_usage(
 ) -> dict[str, Any]:
     """Return lifetime usage and current-attempt cost, counting nested spend once.
 
-    Nested spend belongs to the caller's attempt when the spend was recorded, not to a later replay.
+    Nested spend belongs to the caller's attempt that admitted the invocation, not to a later replay.
     """
     run = store.get_run(run_id)
     summary = root_summary or store.usage_summary(run_id, attempt=run.attempt)
@@ -178,7 +178,7 @@ def _charge_scope(
 ) -> tuple[str, str | None]:
     # A reopened run can have charges from a different invocation. Use the nearest live scope
     # whose path still matches that invocation, not the run's current caller for an old charge.
-    scope, delegate = charge.run_id, None
+    scope, delegate = charge.run_id, charge.delegation_id
     for index, (caller, invoker) in enumerate(path):
         if scope in tree and tree[scope][1] == path[index:]:
             break
@@ -190,7 +190,7 @@ def route_recovered_charges(
     root_id: str,
     charges: list[BudgetCharge],
     tree: Mapping[str, tuple[WorkflowRun, BudgetCallers]],
-    private_edge: tuple[str, str] | None,
+    private_delegates: set[str] | None,
 ) -> tuple[dict[str, list[float]], list[tuple[str, str | None, BudgetCharge]]]:
     """Route settled usage to its live scope or preserve it only against historical caps."""
     postings = []
@@ -198,7 +198,7 @@ def route_recovered_charges(
     for charge in charges:
         charged = set()
         path = charge.within(root_id)
-        if path is not None and (private_edge is None or path[-1:] == (private_edge,)):
+        if path is not None and (private_delegates is None or (path and path[-1][1] in private_delegates)):
             scope, delegate = _charge_scope(charge, path, tree)
             postings.append((scope, delegate, charge))
             if scope in tree:
@@ -244,7 +244,9 @@ def _attempt_cost(
     group: Callable[[str, str], WorkflowNode | None],
 ) -> float:
     # Walk inwards, considering only the ancestry under which this usage was actually charged.
-    # For old rows, a new group includes its subtree; a reopened group includes only its current attempt.
+    # LEGACY_COMPAT: Invocations admitted through v2026.12.350 lack a saved caller attempt.
+    # Use the original group for unstamped edges: a new group includes its subtree; a reopened one its current attempt.
+    # Coverage: tests/test_workflow_run_store.py::test_budget_charge_attribution.
     for index in range(len(path) - 1, -1, -1):
         parent = path[index][0]
         if parent not in history:

@@ -1245,12 +1245,12 @@ def test_v7_migration_backfills_workflow_settlement_revision(open_store: OpenSto
         store.reserve_run(_run(_RUN_B))
         _seed_settlement_history(store, run)
     with closing(sqlite3.connect(path)) as connection, connection:
-        if "settlement_revision" in {row[1] for row in connection.execute("PRAGMA table_info(workflow_runs)")}:
-            connection.execute("ALTER TABLE workflow_runs DROP COLUMN settlement_revision")
+        connection.execute("ALTER TABLE workflow_runs DROP COLUMN settlement_revision")
+        connection.execute("ALTER TABLE workflow_runs DROP COLUMN caller_attempt")
         connection.execute("UPDATE workflow_schema SET version = 7")
 
     reopened = open_store(path)
-    assert _schema_version(path) == 8
+    assert _schema_version(path) == store_module.SCHEMA_VERSION
     assert reopened.get_run(run.run_id) == run
     assert reopened.settlement_revision(run.run_id) == 2
     assert reopened.settlement_revision(_RUN_B) == reopened.settlement_revision(_RUN_C) == 0
@@ -1318,7 +1318,7 @@ def test_migrations_run_in_order_from_version_zero(
     path = tmp_path / "w.sqlite3"
     store = open_store(path)
     store.reserve_run(_run())
-    assert _schema_version(path) == store_module.SCHEMA_VERSION == 8
+    assert _schema_version(path) == store_module.SCHEMA_VERSION
 
     calls: list[str] = []
 
@@ -2015,9 +2015,9 @@ def test_shared_state_rejects_invalid_versions(open_store: OpenStore, tmp_path: 
 
 
 def test_budget_charge_attribution(open_backend_store: OpenStore, tmp_path: Path) -> None:
-    """Tag starts and resumes at settlement, preserving an explicit empty path for independent spend."""
+    """Tag charges with the owner and admitting attempt, keeping an empty path for independent spend."""
     store = open_backend_store(tmp_path / "workflow.sqlite3")
-    parent, _ = store.reserve_run(_run(owner="parent"))
+    parent, _ = store.reserve_run(_run(owner="parent", attempt=1))
     child, _ = store.reserve_run(_run(_RUN_B, parent_run_id=parent.run_id, parent_node_key="@0", owner="nested:start"))
     group = replace(_node(), key=f"@0/{child.run_id}", kind="group", links={"parent_delegation_id": "original"})
     store.put_node(group, parent.epoch)
@@ -2031,6 +2031,7 @@ def test_budget_charge_attribution(open_backend_store: OpenStore, tmp_path: Path
         run_id=child.run_id,
         changed=child.run_id,
     )
+    store.update_run(parent.run_id, parent.epoch, attempt=2)
     for owner, turn in [
         (store.nested_resume_owner(child, "script", parent.run_id, None), "script"),
         (store.nested_resume_owner(child, "agent", parent.run_id, "delegate-b"), "agent"),
@@ -2038,12 +2039,12 @@ def test_budget_charge_attribution(open_backend_store: OpenStore, tmp_path: Path
     ]:
         child = store.update_run(child.run_id, child.epoch, owner=owner)
         assert store.add_usage(child.run_id, "@0", 1, turn, 1, {"cost_usd": 0.20})
-    assert set(store.usage_summary(child.run_id).by_budget_callers) == {
+    assert {path for path, _ in store.usage_summary(child.run_id).by_budget_source} == {
         None,
         (),
-        ((parent.run_id, "original", parent.attempt),),
-        ((parent.run_id, None, parent.attempt),),
-        ((parent.run_id, "delegate-b", parent.attempt),),
+        ((parent.run_id, "original", 1),),
+        ((parent.run_id, None, 2),),
+        ((parent.run_id, "delegate-b", 2),),
     }
     history = store.budget_history(parent.run_id)
     assert [charge.within(parent.run_id) for charge in store.budget_charges(history)].count(

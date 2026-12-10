@@ -209,6 +209,7 @@ class BudgetCheckpoint:
     """Provisional own and descendant spend read from an unfinished delegation turn."""
 
     child: DelegationChild
+    job_id: str
     cost: float | None
     unknown: bool
     receipts: SubagentCost
@@ -242,6 +243,7 @@ class BudgetCheckpoint:
             self.cap,
             workflow_branch=self.child.workflow_branch,
             cap_parent=scope_key,
+            workflow_job_id=self.job_id,
         )
         if self.own_key not in posted:
             budget.record_spend(
@@ -300,14 +302,15 @@ class AgentRuntime:
             record = (
                 retained[1] if final and retained is not None else await read_child_run(turn, self.config, self.paths)
             )
-            if record is None:
-                continue
             own, sub = _usage_turn_keys(node, turn, final=final)
-            _, cost, unknown = await retained_child_own_usage(turn, record, self.config, self.paths)
-            receipts = SubagentCost.from_metadata(record.metadata)
+            # Even a turn without a checkpoint can still own nested work.
+            cost, unknown, receipts = None, False, SubagentCost()
+            if record is not None:
+                _, cost, unknown = await retained_child_own_usage(turn, record, self.config, self.paths)
+                receipts = SubagentCost.from_metadata(record.metadata)
             if LEGACY_COST_ID in receipts.receipts:
                 receipts.receipts[f"{turn.delegation_id}:{LEGACY_COST_ID}"] = receipts.receipts.pop(LEGACY_COST_ID)
-            checkpoints.append(BudgetCheckpoint(turn, cost, unknown, receipts, str(own), sub))
+            checkpoints.append(BudgetCheckpoint(turn, job.job_id, cost, unknown, receipts, str(own), sub))
         return checkpoints
 
 

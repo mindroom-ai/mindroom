@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.budgets.run_budget import RunCostBudget
+    from mindroom.workflow_runs.models import WorkflowRun
 
 
 _PROMPT: dict[str, object] = {"prompt": "Look into it."}
@@ -243,6 +244,48 @@ async def test_job_that_completed_before_a_restart_is_no_cost_of_the_attempt_tha
 
     assert await stack.result("@0", "agent", _PROMPT) == "done"
     assert (stack.store.get_run(stack.run_id).attempt, _costs(stack)) == (2, (pytest.approx(0.20), 0.0, False))
+
+
+@pytest.mark.asyncio
+async def test_late_nested_usage_stays_with_the_invoking_attempt(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reconciliation after the parent replays must not move an already-completed nested job's spend."""
+    parent = stack.store.get_run(stack.run_id)
+    stack.continues = lambda job: job.kind == "delegation"
+    stack.child_script(calls(nested_start_turn()))
+    await stack.submit("@0", "agent", _PROMPT)
+    inner = await stack.running_child_run(parent)
+
+    first, settle = stack.engine, agent_nodes.settle_agent
+
+    async def defer_settlement(
+        engine: engine_module.WorkflowEngine,
+        run: WorkflowRun,
+        node: WorkflowNode,
+        epoch: int,
+        *,
+        block: bool = True,
+    ) -> None:
+        if engine is first and node.run_id == inner.run_id:
+            await asyncio.Event().wait()
+        await settle(engine, run, node, epoch, block=block)
+
+    monkeypatch.setattr(agent_nodes, "settle_agent", defer_settlement)
+    stack.run_id = inner.run_id
+    stack.child_script(answer("done", usd_usage(0.20)), agent="helper")
+    await stack.submit("@0", "agent", _PROMPT | {"agent": "helper"})
+    await wait_for_status(stack.jobs, stack.node_job("@0").job_id, "completed")
+    assert _costs(stack) == (0.0, 0.0, False)
+
+    await stack.restart()
+    assert set(await stack.recover()) == {parent.run_id, inner.run_id}
+    assert stack.store.get_run(parent.run_id).attempt == 2
+    assert await stack.result("@0", "agent", _PROMPT | {"agent": "helper"}) == "done"
+    assert _costs(stack) == (pytest.approx(0.20), 0.0, False)
+    stack.run_id = parent.run_id
+    assert _costs(stack) == (pytest.approx(0.20), 0.0, False)
 
 
 @pytest.mark.asyncio
@@ -1107,3 +1150,39 @@ async def test_interrupted_invoker_cannot_continue_over_its_node_cap(
     assert stack.node_job("@0").status in {"interrupted", "failed", "cancelled"}
     stop = stack.store.get_run(parent.run_id).budget_stop
     assert_budget_facts(stop, 1.05, 1.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_cap", [2.0, None], ids=["shared", "private"])
+async def test_live_nested_spend_reduces_the_restart_continuations_allowance(
+    stack: WorkflowStack,
+    workflow_cap: float | None,
+) -> None:
+    """Live spend under a predecessor must still fence the continuation after its first request."""
+    parent = stack.store.get_run(stack.run_id)
+    stack.store.update_run(parent.run_id, parent.epoch, max_cost_usd=workflow_cap)
+    stack.continues = lambda job: job.kind == "delegation"
+    stack.child_script(calls(nested_start_turn(), metrics=usd_usage(0.35)))
+    await stack.submit("@0", "agent", _PROMPT | {"max_cost_usd": 1.0})
+    inner = await stack.running_child_run(parent)
+    await stack.kill()
+    assert set(await stack.recover()) == {parent.run_id, inner.run_id}
+
+    proceed = asyncio.Event()
+    stack.counting_tool.after_effect = proceed.wait
+    continuation = stack.child_script(
+        calls(tool_call("append", "gate", line="continued"), metrics=usd_usage(0)),
+        answer("must be stopped"),
+    )
+    await stack.continue_agents()
+    await stack.until(lambda: stack.counting_tool.lines == ["continued"])
+    # Spend incurred in the still-live nested workflow charges the predecessor while the successor is in a tool.
+    stack.run_id = inner.run_id
+    stack.child_script(answer("inside", usd_usage(0.70)), agent="helper")
+    assert await stack.result("@0", "agent", _PROMPT | {"agent": "helper"}) == "inside"
+    await stack.finish_attempt(result="nested report")
+
+    proceed.set()
+    stack.run_id = parent.run_id
+    await stack.until(lambda: stack.node_job("@0").status in {"completed", "failed"})
+    assert len(continuation.requests) == 1

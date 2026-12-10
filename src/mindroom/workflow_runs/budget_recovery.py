@@ -219,12 +219,6 @@ class BudgetRecovery:
         *,
         retained: tuple[WorkflowNode, DelegationChild, RunRecord | None] | None = None,
     ) -> tuple[RunCostBudget | None, dict[str, object]]:
-        owned = await asyncio.to_thread(_live_tree, self.store, root)
-        tree = {run_id: entry for run_id, entry in owned.items() if entry[1][-1:] == ((root.run_id, delegate),)}
-        for run_id, (run, _) in tree.items():
-            binding = lookup_workflow_budget_binding(run_id)
-            if binding is not None and binding.has_outer_cap and binding.scope_key == run.budget_scope_key:
-                return binding.budget, {}
         if retained is None:
             turns = [turn for _, turn in await self._checkpoints((root.run_id,))]
         else:
@@ -232,11 +226,22 @@ class BudgetRecovery:
             runtime = self.engine.agents()
             turns = await runtime.budget_checkpoints(node, retained=(child, record)) if runtime else []
         invoker = next((turn for turn in turns if turn.key == delegate), None)
-        cap = retained[1].max_cost_usd if retained is not None else (invoker.cap if invoker is not None else None)
+        if invoker is None:
+            return None, {}
+        turns = [turn for turn in turns if turn.job_id == invoker.job_id]
+        cap = next((turn.cap for turn in turns if turn.cap is not None), None)
         if cap is None:
             return None, {}
+        delegates = {turn.key for turn in turns}
+        owned = await asyncio.to_thread(_live_tree, self.store, root)
+        tree = {run_id: entry for run_id, entry in owned.items() if entry[1] and entry[1][-1][1] in delegates}
+        # Launch can advance a nested run's epoch before the next admission moves its binding.
+        for run_id, (_, path) in tree.items():
+            binding = lookup_workflow_budget_binding(run_id)
+            if len(path) == 1 and binding and binding.has_outer_cap and binding.parent_child_id == path[0][1]:
+                return binding.budget, {}
         budget = RunCostBudget(cap, child_budget_fraction=1)
-        return budget, await self._rebuild(root, tree, budget, None, False, private=(delegate, invoker))
+        return budget, await self._rebuild(root, tree, budget, None, False, private=turns)
 
     async def _rebuild(
         self,
@@ -246,7 +251,7 @@ class BudgetRecovery:
         edge: tuple[str, str | None] | None,
         standalone: bool,
         *,
-        private: tuple[str, BudgetCheckpoint | None] | None = None,
+        private: list[BudgetCheckpoint] | None = None,
     ) -> dict[str, object]:
         """Reconstruct saved scopes from settled usage and unfinished job checkpoints."""
         checkpoints = await self._checkpoints(tree)
@@ -260,12 +265,12 @@ class BudgetRecovery:
             for run_id, entry in tree.items()
             if run_id not in stale and not stale.intersection(p for p, _ in entry[1])
         }
-        private_edge = (root.run_id, private[0]) if private is not None else None
-        prior, postings = route_recovered_charges(root.run_id, charges, tree, private_edge)
+        delegates = {turn.key for turn in private} if private is not None else None
+        prior, postings = route_recovered_charges(root.run_id, charges, tree, delegates)
         # Publish and seed without yielding, so admission cannot observe a half-built ledger.
-        if private is not None and caller is not None and (invoker := private[1]) is not None:
-            # Direct parent usage is not posted to this ledger. Only this invoker's own checkpoint belongs here.
-            invoker.restore(caller, None, None, set())
+        if private is not None and caller is not None:
+            for turn in private:
+                turn.restore(caller, None, None, set())
         bound = {}
         for run_id, (run, path) in tree.items():
             outer = None if path and path[0][0] in tree else caller
@@ -433,12 +438,7 @@ class BudgetRecovery:
             and (limit := budget.workflow_correction_stop(branch, parent=parent, scope_key=scope)) is not None
         ):
             return await self._refuse(run, budget, cap_parent, limit)
-        continuation_cap = None
-        if child is not None and child.status != "paused" and child.max_cost_usd is not None:
-            continuation_cap = child.max_cost_usd
-            if budget is not None:
-                continuation_cap = min(continuation_cap, budget.remaining_for_child(child.delegation_id))
-        return NodeAdmission(budget, cap_parent, continuation_cap)
+        return NodeAdmission(budget, cap_parent)
 
     def _node_admission_target(
         self,

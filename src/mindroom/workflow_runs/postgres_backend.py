@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 
 __all__ = ["PostgresBackend", "PostgresConnection", "PostgresSchemaError"]
 
-_PG_SCHEMA_VERSION = 3
+_PG_SCHEMA_VERSION = 4
 
 # SQLite's on-disk names are kept unchanged. Only SQL written by this package
 # goes through the renderer; all user values are bound as parameters.
@@ -222,14 +222,18 @@ def _initialize(pool: ConnectionPool, schema: str | None, expected: UUID | None)
 
 
 def _upgrade(schema: str, version: int) -> Iterable[str] | None:
-    if version not in (1, 2):
+    if version not in (1, 2, 3):
         return None
     # Early v1 builds also lacked attribution. Keep the existing generation and ledger intact.
     v2 = (_ADD_BUDGET_STOP, *_USAGE_OWNER_SCHEMA) if version == 1 else ()
-    return (_render(schema, statement) for statement in (*v2, *_SETTLEMENT_REVISION_UPGRADE))
+    v3 = _SETTLEMENT_REVISION_UPGRADE if version < 3 else ()
+    return (_render(schema, statement) for statement in (*v2, *v3, _ADD_CALLER_ATTEMPT))
 
 
 _ADD_BUDGET_STOP = "ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS budget_stop_json TEXT NOT NULL DEFAULT 'null'"
+
+
+_ADD_CALLER_ATTEMPT = "ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS caller_attempt BIGINT"
 
 
 _SETTLEMENT_REVISION_UPGRADE = (
@@ -270,7 +274,7 @@ _SCHEMA = (
     """
     CREATE TABLE IF NOT EXISTS workflow_runs (
         run_id TEXT COLLATE "C" PRIMARY KEY, origin_job_id TEXT COLLATE "C" UNIQUE, reservation_digest TEXT NOT NULL,
-        parent_run_id TEXT COLLATE "C", parent_node_key TEXT COLLATE "C", depth BIGINT NOT NULL,
+        parent_run_id TEXT COLLATE "C", parent_node_key TEXT COLLATE "C", caller_attempt BIGINT, depth BIGINT NOT NULL,
         epoch BIGINT NOT NULL, owner TEXT COLLATE "C", claims_json TEXT NOT NULL,
         agent_name TEXT COLLATE "C" NOT NULL, owner_user_id TEXT COLLATE "C" NOT NULL,
         room_id TEXT COLLATE "C" NOT NULL, thread_root_event_id TEXT COLLATE "C",

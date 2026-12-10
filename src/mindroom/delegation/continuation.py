@@ -139,7 +139,8 @@ async def continued_subagent_job(  # noqa: C901, PLR0911, PLR0912 - one restart 
         carried_cost = await _continued_cost(job, child, run, config, runtime)
         cap = _remaining_restart_cap(job, child, carried_cost) if paused is None else None
     else:
-        cap = admission.continuation_cap
+        # A new delegation ID is a charge identity, not a new allowance for this workflow job.
+        cap = child.max_cost_usd
     if paused is not None:
         follow_up = child
     else:

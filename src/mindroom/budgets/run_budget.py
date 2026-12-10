@@ -249,17 +249,24 @@ class RunCostBudget:
         *,
         workflow_branch: _WorkflowBranch | None = None,
         cap_parent: str | None = None,
+        workflow_job_id: str | None = None,
     ) -> None:
-        """Track branch ownership through the parent, and cap ancestry through any intervening workflow scope."""
+        """Keep each turn's charges separate, sharing a cap across continuations of the same workflow job."""
         for budget, _ in self._ledgers():
             with budget._lock:
                 budget._branch[key] = budget._branch_owner(workflow_branch or key, parent)
                 if parent is None:
                     budget._active.add(key)
+                scope = key if workflow_job_id is None else f"workflow-job:{workflow_job_id}"
+                if scope != key:
+                    budget._parents[key] = scope
                 if (ancestor := cap_parent if cap_parent is not None else parent) is not None:
-                    budget._parents[key] = ancestor
+                    budget._parents[scope] = ancestor
                 if explicit_cap_usd is not None:
-                    budget._explicit_caps[key] = explicit_cap_usd
+                    if scope == key:
+                        budget._explicit_caps[key] = explicit_cap_usd
+                    else:
+                        budget._explicit_caps.setdefault(scope, explicit_cap_usd)
 
     def register_workflow_scope(
         self,
