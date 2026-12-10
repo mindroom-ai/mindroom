@@ -210,11 +210,11 @@ def _path_mode(path: Path) -> int:
 
 
 def _is_startup_database(path: Path) -> bool:
-    """Skip missing or linked databases, but report unexpected file types before opening them."""
+    """Check for a regular database; linked database entries block the stamp without being followed."""
     if not stat.S_ISDIR(_path_mode(path.parent)):
         return False
     mode = _path_mode(path)
-    if not mode or stat.S_ISLNK(mode):
+    if not mode:
         return False
     if not stat.S_ISREG(mode):
         msg = f"Refusing to open non-regular conversation database: {path}"

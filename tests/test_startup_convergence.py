@@ -1270,6 +1270,35 @@ async def test_directory_at_legacy_database_path_withholds_stamp(tmp_path: Path)
     assert post == ("conversation_storage: skipped agent demo: ValueError",)
 
 
+async def test_linked_legacy_database_on_separate_volume_withholds_both_stamps(tmp_path: Path) -> None:
+    """Do not certify an unconverted linked database even when there are no progress cursors."""
+    paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "data",
+        process_env={"MINDROOM_SESSION_STORAGE_PATH": str(tmp_path / "session-volume")},
+    )
+    config = Config(agents={"code": AgentConfig(display_name="Code")})
+    database = agent_session_database_path("code", config, paths, None)
+    database.parent.mkdir(parents=True)
+    outside = tmp_path / "outside.db"
+    fixture = Path(__file__).parent / "fixtures" / "legacy_agno3" / "storage" / "agent_code.sql"
+    with closing(sqlite3.connect(outside)) as db:
+        db.executescript(fixture.read_text(encoding="utf-8"))
+    before = outside.read_bytes()
+    database.symlink_to(outside)
+
+    pre = await prepare_runtime_storage(paths)
+    post = await prepare_configured_storage(paths, config)
+    primary, session = finalize_storage_format(paths, blockers=(*pre, *post))
+
+    assert not primary.stamp_path.exists()
+    assert not session.stamp_path.exists()
+    assert pre == (f"conversation_storage: skipped {database}",)
+    assert post == ("conversation_storage: skipped agent code: ValueError",)
+    assert database.is_symlink()
+    assert outside.read_bytes() == before
+
+
 @pytest.mark.parametrize("refusal", ["database-directory", "sessions-file", "reopen", "sessions-stat"])
 async def test_refused_live_database_preserves_both_cursors_and_withholds_stamp(
     tmp_path: Path,

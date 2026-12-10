@@ -1866,7 +1866,7 @@ async def test_the_startup_sweep_converts_every_store_and_skips_what_it_cannot(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Skip linked stores and convert the other stores except those that error, which are logged."""
+    """Convert healthy stores and log refused database entries without following links."""
     paths, root = _runtime(tmp_path)
     converted = [
         *(
@@ -1916,7 +1916,7 @@ async def test_the_startup_sweep_converts_every_store_and_skips_what_it_cannot(
     assert outside.read_bytes() == before
     assert not (root / "agent_state/agents/empty/sessions/empty.db").exists()
     assert sorted(_skipped(logs, "conversation_conversion_skipped_store")) == sorted(
-        str(path) for path in (full, garbage, locked)
+        str(path) for path in (full, garbage, linked, locked)
     )
     assert garbage.read_bytes() == b"not a database"
     prepare_conversation_database(locked, TableNames.of_database(locked), named_owner(TableNames.of_database(locked)))
