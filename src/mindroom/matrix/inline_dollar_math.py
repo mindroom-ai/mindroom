@@ -6,6 +6,7 @@ __all__ = ["match_inline_dollar"]
 
 _ASCII_WHITESPACE = " \t\n\r\f\v"
 _ASCII_WORD = re.compile(r"[A-Za-z]+")
+_SCRIPTED_VARIABLE = re.compile(r"[A-Za-z](?:[\^_](?:[A-Za-z0-9]|\{[^{}]+\}))+")
 _CURRENCY_AMOUNT = r"(?:[0-9]{1,3}(?:[.,][0-9]{3})+|[0-9]+)(?:[.,][0-9]+)?"
 _CURRENCY_AMOUNT_START = re.compile(_CURRENCY_AMOUNT)
 _CURRENCY_UNIT = re.compile(
@@ -28,6 +29,15 @@ def _is_backslash_escaped(source: str, pos: int) -> bool:
     return (pos - 1 - before) % 2 == 1
 
 
+def _is_terminal_differential(text: str, pos: int, word_end: int, ws_start: int) -> bool:
+    if word_end != len(text) or word_end - pos != 2 or text[pos] != "d" or not "a" <= text[pos + 1] <= "z":
+        return False
+    token_start = ws_start
+    while token_start > 0 and text[token_start - 1] not in _ASCII_WHITESPACE:
+        token_start -= 1
+    return _SCRIPTED_VARIABLE.fullmatch(text, token_start, ws_start) is not None
+
+
 def _has_loose_prose_word(text: str) -> bool:
     depth = 0
     pos = 0
@@ -42,13 +52,16 @@ def _has_loose_prose_word(text: str) -> bool:
         elif char == "}":
             depth = max(0, depth - 1)
         elif depth == 0 and char in _ASCII_WHITESPACE:
+            ws_start = pos
             while pos < len(text) and text[pos] in _ASCII_WHITESPACE:
                 pos += 1
             word = _ASCII_WORD.match(text, pos)
             if word:
-                if word.end() - pos >= 2 and not text.startswith(("(", "_", "^"), word.end()):
-                    return True
-                pos = word.end()
+                word_end = word.end()
+                if word_end - pos >= 2 and not text.startswith(("(", "_", "^"), word_end):
+                    # A terminal differential is math only after a scripted variable.
+                    return not _is_terminal_differential(text, pos, word_end, ws_start)
+                pos = word_end
             continue
         pos += 1
     return False
@@ -61,8 +74,8 @@ def _is_currency_like_inline_math(content: str, source: str, start: int) -> bool
         return False
 
     after_amount = content[amount.end() :]
-    # Do not re-interpret a strong marker as single emphasis if it fails this check.
-    for marker in ("**", "__", "~~", "*", "_"):
+    # Do not re-interpret a longer marker as a shorter one if it fails this check.
+    for marker in ("***", "___", "**", "__", "~~", "*", "_"):
         if source.endswith(marker, 0, start):
             following = after_amount[len(marker) : len(marker) + 1]
             if after_amount.startswith(marker) and following != marker[0] and not _is_ascii_alphanumeric(following):
