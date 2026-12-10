@@ -3,15 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import AsyncExitStack, contextmanager, suppress
-from pathlib import Path
-from tempfile import TemporaryDirectory, gettempdir
+from contextlib import AsyncExitStack, contextmanager
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.delegation.lifecycle import running_child_run
-from mindroom.event_journal.store import EventJournalStore
+from mindroom.event_journal.store import ToolJobStore
 from mindroom.tool_jobs.control import job_owns_execution
 from mindroom.tool_jobs.runtime import (
     CLOSED_DETACHED_ADMISSION,
@@ -25,7 +23,7 @@ from mindroom.tool_system.agent_tool_calls import cli_dispatch_active
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator
+    from collections.abc import Iterable, Iterator
 
     from mindroom.constants import RuntimePaths
     from mindroom.tool_jobs.runtime import BackgroundJob, JobGrant
@@ -40,13 +38,6 @@ def _deny_execution(*_: object) -> None:
     raise JobAccessError(msg)
 
 
-def _journal_parents() -> list[Path]:
-    candidates = [Path("/var/tmp"), Path.home()]  # noqa: S108 - mkdtemp uses mode 0700.
-    with suppress(OSError):
-        candidates.insert(0, Path(gettempdir()))
-    return candidates
-
-
 class ManagedWorkflowToolkit(ManagedJobToolkit):
     """Identify the framework's workflow adapter without importing the workflow engine into admission."""
 
@@ -54,17 +45,10 @@ class ManagedWorkflowToolkit(ManagedJobToolkit):
 class DetachedSessionJobs:
     """One open session's journal and notice ledger, shared by its sequential sends."""
 
-    def __init__(
-        self,
-        stack: AsyncExitStack,
-        lead: ToolExecutionIdentity,
-        *,
-        outside: Callable[[], tuple[Path, ...]],
-    ) -> None:
+    def __init__(self, stack: AsyncExitStack, lead: ToolExecutionIdentity) -> None:
         self.lead = lead
         self.runtime: ToolJobRuntime | None = None
         self._stack = stack
-        self._outside = outside
         self._allocation = asyncio.Lock()
         self.noticed: set[str] = set()
         self.reserved: set[str] = set()
@@ -74,10 +58,7 @@ class DetachedSessionJobs:
         async with self._allocation:
             if self.runtime is None:
                 async with AsyncExitStack() as allocation:
-                    directory = self._private_directory(allocation)
-                    journal = EventJournalStore.open_sqlite(directory / "jobs.sqlite3")
-                    allocation.push_async_callback(journal.close)
-                    store = journal.tool_jobs(uuid4().hex)
+                    store = await allocation.enter_async_context(ToolJobStore.private_memory(uuid4().hex))
                     await store.take_ownership()
                     runtime = ToolJobRuntime(
                         store,
@@ -89,18 +70,6 @@ class DetachedSessionJobs:
                     self._stack.push_async_callback(allocation.pop_all().aclose)
                     self.runtime = runtime
             return self.runtime
-
-    def _private_directory(self, stack: AsyncExitStack) -> Path:
-        outside = tuple(root.resolve() for root in self._outside())
-        for candidate in dict.fromkeys(_journal_parents()):
-            try:
-                parent = candidate.resolve()
-                if all(not parent.is_relative_to(root) for root in outside):
-                    return Path(stack.enter_context(TemporaryDirectory(prefix="mindroom-headless-jobs-", dir=parent)))
-            except OSError:
-                continue
-        msg = "Headless workflow jobs require a writable temporary directory outside the workspace and workdir."
-        raise JobAccessError(msg)
 
     def _grant(self, job: BackgroundJob) -> JobGrant:
         # This is also a read grant; never tie it to a particular send's admission gate.
