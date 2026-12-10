@@ -594,8 +594,9 @@ def prepare_workflow_job(
     fingerprint = hashlib.sha256(json.dumps(dict(arguments), sort_keys=True).encode()).hexdigest()
 
     async def admitted(mask: Callable[[str], str], run: WorkflowRun, baseline: int) -> None:
-        title = None if run.title is None else mask(run.title)
-        await runtime.bind_workflow_run(job_id, run.run_id, run.owner, title, progress_revision=baseline)
+        title = arguments.get("title") if resume is None else None
+        display_title = mask(title) if isinstance(title, str) else None
+        await runtime.bind_workflow_run(job_id, run.run_id, run.owner, display_title, progress_revision=baseline)
 
     async def operation() -> BackgroundOutcome:
         mask = await given_secret_masker(context.execution_identity, context.runtime_paths)
@@ -654,7 +655,6 @@ def prepare_workflow_job(
                 **({"run_id": run_id} if (run_id := job.adapter.get("workflow")) is not None else {}),
                 "status": job.status,
                 "progress_revision": job.progress_revision,
-                **({"title": title} if (title := job.adapter.get("title")) is not None else {}),
                 "lifetime": "turn",
                 "note": "Active jobs are cancelled and drained when this send ends; wait or collect before answering.",
             },

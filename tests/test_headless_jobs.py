@@ -1259,32 +1259,50 @@ async def test_before_workflow_hook_reports_the_original_error_when_no_masking_i
     assert errors == [failure]
 
 
-async def test_resume_masks_the_stored_title_in_its_handle_and_job_journal(
+async def test_resume_keeps_the_stored_title_behind_workflow_read_policy(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Mask even a title persisted by an earlier attempt, not just arguments on the current turn."""
+    """A saved title appears only through the normal transformed workflow-read result, never the resume job."""
     marker = "mrwin_" + "B" * 30
-    raw_title = f"Prior attempt {marker}"
-    safe_title = f"Prior attempt {REDACTED}"
-    source = "def main(args): return 42"
+    private_title = "Private title from a previous run"
+    raw_title = f"{private_title} {marker}"
+    redacted_tools: list[str] = []
+
+    @hook("tool:result_transform")
+    async def redact_title(ctx: ToolResultTransformContext) -> str | None:
+        if ctx.tool_name not in {"workflow_read", "workflow_write"}:
+            return None
+        payload = json.loads(ctx.result)
+        if not str(payload.get("title", "")).startswith(private_title):
+            return None
+        redacted_tools.append(ctx.tool_name)
+        payload["title"] = "Title withheld"
+        return json.dumps(payload)
 
     async def resume(request: ModelRequest) -> Sequence[ScriptStep]:
         run_id = json.loads(_result(request, "seed"))["run_id"]
         return calls(tool_call("workflow_write", "resume", action="resume", run_id=run_id))
 
-    lead = _Lead(calls(_start("seed", source, title=raw_title, background_after=30)), resume, answer("Done"))
+    async def inspect_run(request: ModelRequest) -> Sequence[ScriptStep]:
+        run_id = json.loads(_result(request, "resume"))["run_id"]
+        return calls(tool_call("workflow_read", "read", action="get", run_id=run_id))
+
+    seed = _start("seed", "def main(args): return 42", title=raw_title, background_after=30)
+    lead = _Lead(calls(seed), resume, inspect_run, answer("Done"))
     install_model_providers(monkeypatch, {"default": lead})
-    async with HeadlessSession(_config("workflow"), agent="coder", storage=tmp_path) as session:
-        assert (await session.send("Start and resume")).text == "Done"
-        rendered = _result(lead.requests[-1], "resume")
-        handle = json.loads(rendered)
-        assert handle["title"] == safe_title
-        assert marker not in rendered
+    async with HeadlessSession(_config("workflow"), agent="coder", storage=tmp_path, hooks=[redact_title]) as session:
+        assert (await session.send("Start, resume, and inspect the workflow")).text == "Done"
+        request = lead.requests[-1]
+        handle = json.loads(_result(request, "resume"))
+        assert "title" not in handle
+        assert json.loads(_result(request, "read"))["title"] == "Title withheld"
+        assert redacted_tools == ["workflow_read"]
         runtime = _job_runtime(session)
         saved = await runtime._store.load_by_id(handle["job_id"])
         assert saved is not None
-        assert json.loads(saved.job_json)["adapter"]["title"] == safe_title
+        assert json.loads(saved.job_json)["adapter"]["title"] is None
+        assert private_title not in saved.job_json
         assert marker not in saved.job_json
 
 
