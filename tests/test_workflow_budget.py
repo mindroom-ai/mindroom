@@ -354,7 +354,11 @@ async def test_inline_workflow_reports_budget_stop_between_nodes(
     assert len(model.requests) == 1
     assert report["status"] == "interrupted"
     facts = report["budget_stopped"]
-    assert facts["child_spend_usd"] == pytest.approx(0.10)
+    if caller_cap is None:
+        assert not {"run_cap_usd", "child_spend_usd"} & facts.keys()
+    else:
+        assert facts["run_cap_usd"] == caller_cap
+        assert facts["child_spend_usd"] == pytest.approx(0.10)
     assert facts["limiting_scope"] == "explicit_cap"
     assert (facts["binding_spend_usd"], facts["binding_cap_usd"], facts["binding_remaining_usd"]) == (0.10, 0.10, 0)
     remaining = pytest.approx(0.65) if caller_cap is not None else None
@@ -443,26 +447,44 @@ async def test_uncapped_workflow_delivers_node_only_budget_stop(stack: WorkflowS
     )
     assert facts["child_remaining_usd"] is None
     assert facts["can_admit_children"] is True
-    assert ("run_spend_usd" in facts) is (action == "inline")
+    binding = {
+        "limiting_scope",
+        "binding_spend_usd",
+        "binding_cap_usd",
+        "binding_remaining_usd",
+        "explicit_spend_usd",
+        "explicit_cap_usd",
+        "explicit_remaining_usd",
+    }
+    assert facts.keys() == binding | {"child_remaining_usd", "can_admit_children"}
+    assert stack.store.get_run(stack.run_id).budget_stop == {key: facts[key] for key in binding}
 
 
 @pytest.mark.asyncio
-async def test_budget_stopped_schema_cutoff_still_reports_partial_diagnostic(stack: WorkflowStack) -> None:
-    """The node cannot correct a budget wrap-up, but its caller can see the labeled draft."""
+@pytest.mark.parametrize("wrap_up", [True, False], ids=["budget-wrap-up", "correction-refused"])
+async def test_budget_stopped_schema_cutoff_still_reports_partial_diagnostic(
+    stack: WorkflowStack,
+    *,
+    wrap_up: bool,
+) -> None:
+    """The node cannot correct a budget-limited answer, but its caller can see the labeled draft."""
     await stack.start()
     fragment = '{"findings":'
-    *steps, completed = answer(fragment)
+    *steps, completed = answer(fragment, metrics=None if wrap_up else _usd(0.10))
     assert isinstance(completed, TurnCompleted)
-    model = stack.child_script(
-        calls(tool_call("text", "inspect", size=1), metrics=_usd(0.092)),
-        [*steps, replace(completed, stop_reason="output_limit")],
-    )
+    prior = [calls(tool_call("text", "inspect", size=1), metrics=_usd(0.092))] if wrap_up else []
+    model = stack.child_script(*prior, [*steps, replace(completed, stop_reason="output_limit")])
     request = {"prompt": "Review", "max_cost_usd": 0.10, "schema": {"type": "object", "required": ["findings"]}}
     with pytest.raises(NodeFailed, match="cost-limited agent's final answer") as failed:
         await stack.result("@0", "agent", request)
-    assert failed.value.kind == "indeterminate"  # The already-settled tool must not be replayed.
+    assert failed.value.kind == ("indeterminate" if wrap_up else "schema")
     assert f"Partial text (not a final answer):\n{fragment}" in str(failed.value)
-    assert len(model.requests) == 2
+    assert len(model.requests) == (2 if wrap_up else 1)
+    if not wrap_up:
+        assert not delegation_child(stack.node_job("@0")).budget_stopped
+        stop = stack.store.get_run(stack.run_id).budget_stop
+        assert stop is not None
+        assert stop["binding_spend_usd"] == pytest.approx(0.10)
     node = stack.store.get_node(stack.run_id, "@0")
     assert node is not None
     assert node.result is None

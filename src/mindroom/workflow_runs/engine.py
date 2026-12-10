@@ -26,6 +26,7 @@ from mindroom.budgets.limits import limit_reached, remaining_cost_usd
 from mindroom.budgets.run_budget import (
     BudgetLimit,
     RunCostBudget,
+    binding_budget_facts,
     current_run_cost_budget,
     lookup_workflow_budget_binding,
     register_workflow_budget,
@@ -283,15 +284,6 @@ class WorkflowEngine:
             has_outer_cap=has_outer_cap,
         )
 
-    @staticmethod
-    def _budget_stop_facts(run: WorkflowRun, stop: BudgetLimit | BudgetStatus) -> BudgetStatus:
-        if isinstance(stop, BudgetLimit):
-            binding = lookup_workflow_budget_binding(run.run_id)
-            budget = current_run_cost_budget() if binding is None else binding.budget
-            stop = stop.facts() if budget is None else budget.format_budget_status(stop=stop)
-        # Decision-time spend is durable; admission headroom belongs to each receiver.
-        return {key: value for key, value in stop.items() if key not in ("child_remaining_usd", "can_admit_children")}
-
     async def note_node_budget_stop(
         self,
         run: WorkflowRun,
@@ -300,7 +292,7 @@ class WorkflowEngine:
         terminal: bool = False,
     ) -> None:
         """Retain an admission or settled turn's budget stop for this invocation."""
-        facts = self._budget_stop_facts(run, stop)
+        facts = stop.facts() if isinstance(stop, BudgetLimit) else binding_budget_facts(stop)
         await run_blocking_until_complete(
             partial(self.store.note_budget_stop, run.run_id, run.epoch, run.owner, facts, terminal=terminal),
         )
@@ -1273,11 +1265,7 @@ class WorkflowEngine:
                     previous_source_digest=(
                         current.previous_source_digest if previous_source_digest is _UNSET else previous_source_digest
                     ),
-                    **(
-                        {"budget_stop": self._budget_stop_facts(current, budget_cutoff.limit)}
-                        if budget_cutoff is not None
-                        else {}
-                    ),
+                    **({"budget_stop": budget_cutoff.limit.facts()} if budget_cutoff is not None else {}),
                 )
                 commit_end = partial(commit_end, status_text=None) if state is WorkflowRunState.STARTING else commit_end
                 end = asyncio.ensure_future(asyncio.to_thread(commit_end))

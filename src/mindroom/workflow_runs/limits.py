@@ -15,6 +15,7 @@ from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.budgets.limits import limit_reached, validate_max_cost_usd
 from mindroom.budgets.run_budget import (
     BudgetLimit,
+    binding_budget_facts,
     lookup_workflow_budget_binding,
 )
 from mindroom.delegation.cost import receive_subagent_cost
@@ -422,7 +423,7 @@ def received_workflow_budget_stop(
     if run.budget_stop is None:
         return None
     budget, _, scope = budget_for_child_admission(config, parent_workflow_id=parent_workflow_id)
-    return receiving_budget_status(budget, workflow_scope=scope, captured=run.budget_stop)
+    return binding_budget_facts(run.budget_stop) | receiving_budget_status(budget, workflow_scope=scope)
 
 
 def workflow_delivery(

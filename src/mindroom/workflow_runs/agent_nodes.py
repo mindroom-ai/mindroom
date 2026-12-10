@@ -1079,6 +1079,12 @@ def _never_started(tool: ToolExecution) -> bool:
     return tool.is_paused or tool.result == RESTART_INTERRUPTION_REASON
 
 
+def _schema_failure(node: WorkflowNode, made: bool, said: str, partial_diagnostic: str | None) -> Outcome:
+    if partial_diagnostic:
+        said = f"{said}\n\n{partial_diagnostic}"
+    return unless_proven(node, made, (WorkflowNodeState.FAILED, None, {"kind": "schema", "message": said}), said)
+
+
 def _answer_outcome(
     node: WorkflowNode,
     text: str | None,
@@ -1121,9 +1127,7 @@ def _answer_outcome(
         said = _BUDGET_SCHEMA_FAILURE
     else:
         return _CORRECTION.format(error=wrong)
-    if partial_diagnostic:
-        said = f"{said}\n\n{partial_diagnostic}"
-    return unless_proven(node, made, (WorkflowNodeState.FAILED, None, {"kind": "schema", "message": said}), said)
+    return _schema_failure(node, made, said, partial_diagnostic)
 
 
 def _turn_outcome(
@@ -1301,7 +1305,17 @@ async def _settle_turn(
                 stopping=engine.is_stopping(node.run_id),
             )
             if isinstance(outcome, str):
-                outcome = await _correct(engine, run, node, epoch, outcome, turn=turn + 1, made=made, block=block)
+                outcome = await _correct(
+                    engine,
+                    run,
+                    node,
+                    epoch,
+                    outcome,
+                    turn=turn + 1,
+                    made=made,
+                    block=block,
+                    partial_diagnostic=child_outcome.text if child_outcome.kind == "output_limit" else None,
+                )
             if isinstance(outcome, WorkflowNode):
                 further = outcome
             else:
@@ -1350,6 +1364,7 @@ async def _correct(
     turn: int,
     made: bool,
     block: bool,
+    partial_diagnostic: str | None,
 ) -> WorkflowNode | Outcome:
     """Start the further *turn* of an agent node whose answer did not match its schema; return the node with it.
 
@@ -1369,8 +1384,7 @@ async def _correct(
         cap = limit.remaining_usd
         if cap <= 0:
             await engine.note_node_budget_stop(run, limit)
-            failed: Outcome = WorkflowNodeState.FAILED, None, {"kind": "schema", "message": _BUDGET_SCHEMA_FAILURE}
-            return unless_proven(node, made, failed, _BUDGET_SCHEMA_FAILURE)
+            return _schema_failure(node, made, _BUDGET_SCHEMA_FAILURE, partial_diagnostic)
     while True:
         left = _work_left(handle)
         try:

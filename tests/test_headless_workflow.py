@@ -2203,14 +2203,17 @@ def main(args):
     assert (report["status"], report["report"]) == ("completed", ["count stopped", "Sibling findings"])
     stop = report["budget_stopped"]
     assert stop["limiting_scope"] == "branch_share"
-    assert stop["child_spend_usd"] == pytest.approx(0.42)
+    assert stop["binding_spend_usd"] == pytest.approx(0.42)
+    assert stop["child_spend_usd"] == pytest.approx(0.74)
     assert stop["child_remaining_usd"] == pytest.approx(0.01)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("caller_cap", [1, None], ids=["capped-caller", "uncapped-caller"])
 async def test_workflow_delegate_tool_preserves_explicit_child_cap(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caller_cap: float | None,
 ) -> None:
     """A delegate tool call converted to an agent node wraps up below its own cap, below the shared pool."""
     source = """\
@@ -2227,11 +2230,19 @@ def main(args):
         identity=ModelIdentity(id="worker", provider="OpenAI"),
     )
     install_model_providers(monkeypatch, {"default": lead, "worker": worker})
-    async with HeadlessSession(config, agent="coder", storage=tmp_path, max_cost_usd=1) as session:
+    async with HeadlessSession(config, agent="coder", storage=tmp_path, max_cost_usd=caller_cap) as session:
         await session.send("Run workflow")
         report = json.loads(_last_tool_result(lead.requests[-1]))
         assert (report["status"], report["report"]) == ("completed", "Two"), report
-        assert report["budget_stopped"]["child_spend_usd"] == pytest.approx(0.092)
+        stop = report["budget_stopped"]
+        assert stop["binding_cap_usd"] == pytest.approx(0.10)
+        assert stop["binding_spend_usd"] == pytest.approx(0.092)
+        if caller_cap is None:
+            assert not {"run_cap_usd", "child_spend_usd"} & stop.keys()
+            assert stop["child_remaining_usd"] is None
+        else:
+            assert stop["run_cap_usd"] == caller_cap
+            assert stop["child_spend_usd"] == pytest.approx(0.092)
         assert report["runtime"]["stop_reason"] == "cost_limit"
         [node] = report["nodes"]
         assert (node["status"], node["stop_reason"], node["steps"]) == ("completed", "cost_limit", 2)

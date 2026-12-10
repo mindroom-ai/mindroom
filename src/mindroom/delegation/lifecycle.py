@@ -663,13 +663,11 @@ def receiving_budget_status(
     *,
     workflow_scope: str | None = None,
     pending_receipts: Mapping[str, float] | None = None,
-    captured: BudgetStatus | None = None,
 ) -> BudgetStatus:
-    """Show the receiver's budget, or refresh just its headroom beside captured stop-time spend."""
+    """Show the receiver's own ledger and scoped admission headroom."""
+    if budget is None:
+        return caller_budget_headroom(None)
     key = workflow_scope or running_child_id()
-    if budget is None or captured is not None:
-        remaining = None if budget is None else budget.remaining_for_child(key)
-        return (captured or {}) | caller_budget_headroom(remaining)
     status = budget.format_budget_status(scope_key=key, pending_receipts=pending_receipts)
     del status["limiting_scope"]  # The binding scope belongs to the stop, not to its receiver.
     return status

@@ -23,6 +23,7 @@ __all__ = [
     "RunCostBudget",
     "RunCostMeterSnapshot",
     "WallTimeBudget",
+    "binding_budget_facts",
     "caller_budget_headroom",
     "current_run_cost_budget",
     "current_wall_time_budget",
@@ -79,6 +80,15 @@ class BudgetLimit:
 
 def _tighter(left: BudgetLimit, right: BudgetLimit) -> BudgetLimit:
     return right if right.remaining_usd < left.remaining_usd else left
+
+
+def binding_budget_facts(status: BudgetStatus) -> BudgetStatus:
+    """Keep the binding decision without accounting fields from the ledger that made it."""
+    return {
+        key: value
+        for key, value in status.items()
+        if key == "limiting_scope" or key.startswith(("binding_", "explicit_"))
+    }
 
 
 def caller_budget_headroom(remaining_usd: float | None) -> BudgetStatus:

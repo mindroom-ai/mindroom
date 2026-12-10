@@ -16114,6 +16114,7 @@ expose = [
     "BudgetLimit",
     "BudgetStatus",
     "DEFAULT_CHILD_BUDGET_FRACTION",
+    "binding_budget_facts",
     "caller_budget_headroom",
     "RunCostBudget",
     "RunCostMeterSnapshot",

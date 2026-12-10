@@ -9,7 +9,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from mindroom.background_tasks import run_coroutine_until_complete
-from mindroom.budgets.run_budget import current_run_cost_budget
+from mindroom.budgets.run_budget import binding_budget_facts, current_run_cost_budget
 from mindroom.constants import JOB_ACKNOWLEDGED_BY_KEY, WORKFLOW_RECEIPT_PREFIX
 from mindroom.delegation.background import DELEGATION_VETOED_KEY, delegation_child
 from mindroom.delegation.cost import receive_subagent_cost
@@ -429,13 +429,7 @@ def _received_value(item: _StagedPayload, caller: BudgetStatus) -> Any:  # noqa:
         and "run_id" in result
         and isinstance(stop := result.get("budget_stopped"), dict)
     ):
-        # The durable decision can include the origin's stop-time spend. A managed delivery uses the receiver's.
-        binding = {
-            key: value
-            for key, value in stop.items()
-            if key == "limiting_scope" or key.startswith(("binding_", "explicit_"))
-        }
-        result["budget_stopped"] = binding | caller
+        result["budget_stopped"] = binding_budget_facts(stop) | caller
         return json.dumps(result, ensure_ascii=False)
     return value
 
