@@ -6,6 +6,7 @@ __all__ = ["match_inline_dollar"]
 
 _ASCII_WHITESPACE = " \t\n\r\f\v"
 _ASCII_LETTER = re.compile(r"[A-Za-z]")
+_TEX_CONTROL_WORD = re.compile(r"(?:^|[^\\])(?:\\\\)*\\[A-Za-z]{2,}")
 _DOLLAR_REGION_PREFIXES_1 = frozenset({"C", "A", "S", "R"})
 _DOLLAR_REGION_PREFIXES_2 = frozenset(
     {"US", "CA", "AU", "NZ", "HK", "SG", "NT", "TW", "MX", "RD", "BR", "AR", "CL", "CO", "TT", "JM", "BZ", "NA", "ZW"},
@@ -93,20 +94,20 @@ def _dollar_region_prefix_start(content: str) -> int:
     return len(content)
 
 
-def _has_unmatched_opener(content: str, limit: int, closing: str) -> bool:
-    opening = "([{"[")]}".index(closing)]
-    depth = pos = 0
+def _has_unmatched_opener(content: str, limit: int, closing: str = "") -> bool:
+    depth = [0, 0, 0]
+    pos = 0
     while pos < limit:
         char = content[pos]
         if char == "\\":
             pos += 2
             continue
-        if char == opening:
-            depth += 1
-        elif char == closing and depth > 0:
-            depth -= 1
+        if (opener := "([{".find(char)) >= 0:
+            depth[opener] += 1
+        elif (closer := ")]}".find(char)) >= 0:
+            depth[closer] = max(0, depth[closer] - 1)
         pos += 1
-    return depth > 0
+    return depth[")]}".index(closing)] > 0 if closing else any(depth)
 
 
 def _closing_dollar_is_currency_symbol(content: str, source: str, end: int, limit: int) -> bool:
@@ -134,7 +135,9 @@ def _closing_dollar_is_currency_symbol(content: str, source: str, end: int, limi
     bracket = "([{".find(before) if not _is_backslash_escaped(content, idx - 1) else -1
     before_is_sep = before in _ASCII_WHITESPACE + "\u2014\u2013,:;-"
     if end + 1 < limit and source[end] == "/" and _ASCII_LETTER.match(source, end + 1):
-        return bracket >= 0 or (before_is_sep and (bool(marker) or region_len >= 2))
+        return bracket >= 0 or (
+            before_is_sep and (bool(marker) or (region_len >= 2 and _TEX_CONTROL_WORD.search(content) is None))
+        )
 
     suffix_pos = end + len(marker)
     if suffix_pos > limit or not source.startswith(marker, end, limit):
@@ -144,11 +147,7 @@ def _closing_dollar_is_currency_symbol(content: str, source: str, end: int, limi
         next_char in _REGIONAL_SYMBOL_FOLLOW_PUNCTUATION or _DOLLAR_WHITESPACE.match(next_char) is not None
     )
     if bracket >= 0:
-        return (
-            next_char == ")]}"[bracket]
-            or (region_len >= 2 and follows_region)
-            or (region_len == 0 and not marker and _ASCII_LETTER.match(next_char) is not None)
-        )
+        return next_char == ")]}"[bracket] or (region_len >= 2 and follows_region)
     after_prose_dash = (
         region_len >= 2
         and idx >= 3
@@ -162,9 +161,10 @@ def _closing_dollar_is_currency_symbol(content: str, source: str, end: int, limi
             bool(marker)
             or (
                 region_len >= 2
-                and bool(next_char)
-                and next_char in ")]}"
-                and _has_unmatched_opener(content, idx, next_char)
+                and (
+                    (bool(next_char) and next_char in ")]}" and _has_unmatched_opener(content, idx, next_char))
+                    or (follows_region and _has_unmatched_opener(content, idx))
+                )
             )
         )
     )
@@ -216,6 +216,14 @@ def match_inline_dollar(source: str, start: int, limit: int) -> tuple[int, str] 
         pos == limit
         or _DOLLAR_WHITESPACE.match(source, pos - 1)
         or (end < limit and (source[end] == "$" or source[end].isdecimal()))
+        or (pos > start + 2 and source[start + 1] == "/" and _ASCII_LETTER.match(source, start + 2))
+        or (
+            pos > start + 1
+            and source[pos - 1] in "([{"
+            and not _is_backslash_escaped(source, pos - 1)
+            and end < limit
+            and _ASCII_LETTER.match(source, end)
+        )
     ):
         return None
     content = source[start + 1 : pos]

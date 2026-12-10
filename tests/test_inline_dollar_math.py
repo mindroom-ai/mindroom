@@ -142,6 +142,14 @@ def test_adjacent_formatted_price_cannot_open_math(marker: str, suffix: str) -> 
         ("The plan costs $5-10 per seat, quoted in US$.", 15),
         ("**Was $10, now $5** — US$ per seat.", 15),
         ("**Was $10, now $5** \u2013 US$", 15),
+        ("**Price: $5** (all prices in US$ per seat).", 9),
+        ("**Price: $5 USD** (all prices in US$ unless noted).", 9),
+        ("Price: $5 — CA$/unit", 7),
+        ("Price: $5 (US$/mo)", 7),
+        ("Price: $5 — **CA$/unit**", 7),
+        ("$5 [all in CA$, approx]", 0),
+        ("$5 {all in CA$ per item}", 0),
+        ("$5 \\\\times USD$/yr", 0),
         ("Cost is $10 ($HOME)", 8),
         ("Cost is $10 ($x$)", 8),
         ("$10 [$VAR]", 0),
@@ -267,6 +275,10 @@ def test_inline_dollar_match_respects_the_parser_range() -> None:
         ("$2x$/s", "2x"),
         ("$5 - C$/s", "5 - C"),
         ("$5 [$/", "5 ["),
+        ("The total is $2.5 \\times 10^6\\, USD$/yr.", "2.5 \\times 10^6\\, USD"),
+        ("$2 \\\\\\times USD$/yr", "2 \\\\\\times USD"),
+        ("$2 + (1) + US$ square units", "2 + (1) + US"),
+        ("$2 + \\(1 + US$ square units", "2 + \\(1 + US"),
         ("$5 [CA$)", "5 [CA"),
         ("$5 (****CA$/unit", "5 (****CA"),
         (r"$5 \(CA$/unit", r"5 \(CA"),
@@ -325,3 +337,22 @@ def test_bracketed_dollar_only_checks_letters_inside_the_parser_range() -> None:
     end = source.index("H")
     assert match_inline_dollar(source, 0, end) == (end, "10 (")
     assert match_inline_dollar(source, 0, end + 1) is None
+
+
+@pytest.mark.parametrize("source", ["Rate: $/unit; see ($x$).", "Rate: $/unit,$x$"])
+def test_rate_symbol_does_not_consume_inline_math(source: str) -> None:
+    """Only the formula, not the preceding price-per-unit symbol, is math."""
+    math_start = source.index("$x$")
+    assert match_inline_dollar(source, source.index("$"), math_start + 1) is None
+    assert match_inline_dollar(source, source.index("$"), len(source)) is None
+    assert match_inline_dollar(source, math_start, math_start + 2) is None
+    assert match_inline_dollar(source, math_start, math_start + 3) == (math_start + 3, "x")
+
+
+def test_parenthesized_regional_prose_respects_the_parser_range() -> None:
+    """Only an in-range separator after the regional symbol vetoes the candidate."""
+    source = "**Price: $5** (all prices in US$ per seat)."
+    start = source.index("$")
+    end = source.index("$", start + 1) + 1
+    assert match_inline_dollar(source, start, end) == (end, "5** (all prices in US")
+    assert match_inline_dollar(source, start, end + 1) is None

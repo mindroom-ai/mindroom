@@ -461,6 +461,31 @@
       "name": "price before parenthesized inline math",
       "md": "Cost is $10 ($x$)",
       "html": "<p>Cost is $10 ($x$)</p>\n"
+    },
+    {
+      "name": "billing rate before parenthesized inline math",
+      "md": "Rate: $/unit; see ($x$).",
+      "html": "<p>Rate: $/unit; see ($x$).</p>\n"
+    },
+    {
+      "name": "billing rate before comma-separated inline math",
+      "md": "Rate: $/unit,$x$",
+      "html": "<p>Rate: $/unit,$x$</p>\n"
+    },
+    {
+      "name": "bold price before a parenthesized regional rate",
+      "md": "**Price: $5** (all prices in US$ per seat).",
+      "html": "<p><strong>Price: $5</strong> (all prices in US$ per seat).</p>\n"
+    },
+    {
+      "name": "bold price with currency word before a regional note",
+      "md": "**Price: $5 USD** (all prices in US$ unless noted).",
+      "html": "<p><strong>Price: $5 USD</strong> (all prices in US$ unless noted).</p>\n"
+    },
+    {
+      "name": "TeX control word inside math before a regional rate",
+      "md": "The total is $2.5 \\times 10^6\\, USD$/yr.",
+      "html": "<p>The total is $2.5 \\times 10^6\\, USD$/yr.</p>\n"
     }
   ]
 }
