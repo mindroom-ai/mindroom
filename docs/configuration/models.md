@@ -463,7 +463,7 @@ The provider supports text and image input; the model is told when an audio, vid
 Use [reasoning levels](#reasoning-levels) to select effort with a model reference like `opus@high`.
 These conversations do not appear in Claude Code's own session history.
 MindRoom runs at most 8 Claude Code processes at a time; while all 8 are answering, another reply is retried and fails if none finishes meanwhile.
-[`mindroom doctor`](../cli.md#doctor) starts Claude Code without sending it a prompt to check the installation and sign-in.
+[`mindroom doctor`](../cli.md#doctor) checks the Claude Code installation and sign-in without sending a prompt, and installs the Claude Agent SDK if it's missing and auto-install is enabled.
 
 A reply fails with a message that names the fix in these cases:
 
@@ -498,7 +498,7 @@ The route sends text and images. Tools and approvals stay with MindRoom; Copilot
 `extra_kwargs.reasoning_effort` defaults to the selected model's setting. You can set `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` when the model supports it.
 Leave `extra_kwargs.reasoning_effort` unset with `id: auto`.
 [`mindroom config init --provider github_copilot`](../cli.md#config-init) (alias `copilot`) generates a starter config with `id: auto` for Copilot Free and paid plans.
-[`mindroom doctor`](../cli.md#doctor) checks authentication, model access, and the configured reasoning effort without sending a prompt or installing the SDK.
+[`mindroom doctor`](../cli.md#doctor) checks authentication, model access, and the configured reasoning effort without sending a prompt, and installs the Copilot SDK if it's missing and auto-install is enabled.
 
 ## OpenRouter Provider Routing
 

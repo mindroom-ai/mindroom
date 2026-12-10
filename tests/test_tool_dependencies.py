@@ -49,7 +49,7 @@ from tests.support.plugins import register_test_tool
 _BUILTINS = builtin_tool_registry()
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
     from mindroom.constants import RuntimePaths
 
@@ -439,6 +439,26 @@ def test_pip_to_import_mapping_completeness() -> None:
         )
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Fallback locations and executable bits are POSIX")
+@pytest.mark.parametrize("mode", [None, 0o644, 0o755], ids=["absent", "non-executable", "executable"])
+def test_find_uv_binary_checks_user_bin_when_path_lacks_uv(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    mode: int | None,
+) -> None:
+    """Only an executable file can serve as a fallback outside PATH."""
+    monkeypatch.setenv("PATH", str(tmp_path / "path"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    is_file = Path.is_file
+    monkeypatch.setattr(Path, "is_file", lambda path: path.is_relative_to(tmp_path) and is_file(path))
+    candidate = tmp_path / ".local" / "bin" / "uv"
+    if mode is not None:
+        candidate.parent.mkdir(parents=True)
+        candidate.touch(mode=mode)
+
+    assert dependencies._find_uv_binary() == (str(candidate) if mode == 0o755 else None)
+
+
 def test_install_via_uv_sync_targets_active_virtualenv(monkeypatch: pytest.MonkeyPatch) -> None:
     """Uv sync should target the active virtualenv when one is in use."""
     captured: dict[str, object] = {}
@@ -459,11 +479,12 @@ def test_install_via_uv_sync_targets_active_virtualenv(monkeypatch: pytest.Monke
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr("mindroom.tool_system.dependencies._in_virtualenv", lambda: True)
+    monkeypatch.setattr(dependencies, "_find_uv_binary", lambda: "/custom/bin/uv")
     monkeypatch.setattr("mindroom.tool_system.dependencies.subprocess.run", fake_run)
 
     assert _install_via_uv_sync(["wikipedia"])
     assert captured["cmd"] == [
-        "uv",
+        "/custom/bin/uv",
         "sync",
         "--locked",
         "--inexact",
@@ -493,13 +514,14 @@ def test_install_via_uv_tool_extends_running_environment_in_place(monkeypatch: p
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr("mindroom.tool_system.dependencies.subprocess.run", fake_run)
+    monkeypatch.setattr(dependencies, "_find_uv_binary", lambda: "/custom/bin/uv")
     monkeypatch.setattr(sys, "_base_executable", "/managed/cpython-3.13-macos-aarch64-none/bin/python3.13")
 
     assert _install_via_uv_tool(["browser", "duckduckgo"])
     # `--force` or a bare `--python 3.13` (which may pick another patch or arch) makes uv delete and
     # recreate the environment before building, so a build failure leaves the running install gone.
     assert captured["cmd"] == [
-        "uv",
+        "/custom/bin/uv",
         "tool",
         "install",
         "mindroom[browser,duckduckgo]",
@@ -508,6 +530,18 @@ def test_install_via_uv_tool_extends_running_environment_in_place(monkeypatch: p
         "-q",
     ]
     assert captured["check"] is False
+
+
+@pytest.mark.parametrize("install", [_install_via_uv_tool, _install_via_uv_sync])
+def test_install_via_uv_returns_false_when_uv_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+    install: Callable[[list[str]], bool],
+) -> None:
+    """With no uv binary, report install failure without starting a subprocess."""
+    monkeypatch.setattr(dependencies, "_find_uv_binary", lambda: None)
+    monkeypatch.setattr(subprocess, "run", lambda *_args, **_kwargs: pytest.fail("No uv binary to run"))
+
+    assert install(["browser"]) is False
 
 
 def test_install_optional_extras_keeps_receipt_extras_for_uv_tool(
@@ -532,6 +566,34 @@ def test_install_optional_extras_keeps_receipt_extras_for_uv_tool(
     assert requested == [["browser", "duck-duck-go", "website"]]
 
 
+@pytest.mark.parametrize(
+    ("receipt", "command"),
+    [
+        (None, "pip install 'mindroom[CLAUDE-AGENT]'"),
+        (
+            '[tool]\nrequirements = [{ name = "mindroom", extras = ["website", "claude-agent"] }]\n',
+            "uv tool install 'mindroom[claude_agent,website]'",
+        ),
+        ("[malformed", "uv tool install 'mindroom[CLAUDE-AGENT]'"),
+    ],
+    ids=["pip", "uv-tool", "malformed-receipt"],
+)
+def test_missing_optional_dependency_install_hint_matches_installation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    runtime_paths: RuntimePaths,
+    receipt: str | None,
+    command: str,
+) -> None:
+    """Uv tool hints preserve receipt extras and still work if the receipt cannot be read."""
+    monkeypatch.setattr(sys, "prefix", str(tmp_path))
+    if receipt is not None:
+        (tmp_path / "uv-receipt.toml").write_text(receipt, encoding="utf-8")
+
+    with pytest.raises(ImportError, match=re.escape(f"Install with: {command}")):
+        ensure_optional_deps(["invented-missing-sdk"], "CLAUDE-AGENT", runtime_paths, auto_install=False)
+
+
 def test_install_command_for_current_python_uses_uv_system_outside_virtualenv(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -541,7 +603,7 @@ def test_install_command_for_current_python_uses_uv_system_outside_virtualenv(
     monkeypatch.setattr("mindroom.tool_system.dependencies.shutil.which", lambda _binary: "/usr/bin/uv")
 
     assert install_command_for_current_python() == [
-        "uv",
+        "/usr/bin/uv",
         "pip",
         "install",
         "--python",
@@ -559,7 +621,7 @@ def test_install_command_for_current_python_prefers_current_python_uv_module(
         "mindroom.tool_system.dependencies._current_python_has_module",
         lambda module_name: module_name == "uv",
     )
-    monkeypatch.setattr("mindroom.tool_system.dependencies.shutil.which", lambda _binary: None)
+    monkeypatch.setattr(dependencies, "_find_uv_binary", lambda: "/custom/bin/uv")
 
     assert install_command_for_current_python() == [
         sys.executable,
@@ -581,7 +643,7 @@ def test_install_command_for_current_python_uses_pip_user_outside_virtualenv(
     """Non-venv pip installs must avoid writing to the managed interpreter directly."""
     monkeypatch.setattr("mindroom.tool_system.dependencies._in_virtualenv", lambda: False)
     monkeypatch.setattr("mindroom.tool_system.dependencies._current_python_has_module", lambda _module_name: False)
-    monkeypatch.setattr("mindroom.tool_system.dependencies.shutil.which", lambda _binary: None)
+    monkeypatch.setattr(dependencies, "_find_uv_binary", lambda: None)
 
     assert install_command_for_current_python() == [
         sys.executable,

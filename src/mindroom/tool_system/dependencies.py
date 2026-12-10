@@ -280,7 +280,43 @@ def _get_current_uv_tool_extras() -> list[str]:
     return []
 
 
+def _merged_uv_tool_extras(extras: list[str]) -> list[str]:
+    merged_by_name = {_normalize_extra_name(extra): extra for extra in _get_current_uv_tool_extras()}
+    merged_by_name.update({_normalize_extra_name(extra): extra for extra in extras})
+    return sorted(merged_by_name.values())
+
+
+def _format_install_hint(extra_name: str) -> str:
+    if not _is_uv_tool_install():
+        return f"Install with: pip install '{_PACKAGE_NAME}[{extra_name}]'"
+    try:
+        merged_extras = _merged_uv_tool_extras([_resolve_optional_extra_name(extra_name) or extra_name])
+    except (OSError, ValueError, TypeError, AttributeError):
+        # An unreadable or malformed receipt must not hide the dependency error.
+        merged_extras = [extra_name]
+    return f"Install with: uv tool install '{_PACKAGE_NAME}[{','.join(merged_extras)}]'"
+
+
+def _find_uv_binary() -> str | None:
+    """Find uv even when a service's PATH omits its install directory."""
+    if uv := shutil.which("uv"):
+        return str(Path(uv).absolute())
+    home = Path.home()
+    for candidate in (
+        home / ".local/bin/uv",
+        home / ".cargo/bin/uv",
+        Path("/opt/homebrew/bin/uv"),
+        Path("/usr/local/bin/uv"),
+        Path("/usr/bin/uv"),
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
 def _install_via_uv_tool(extras: list[str]) -> bool:
+    if (uv := _find_uv_binary()) is None:
+        return False
     extras_str = ",".join(extras)
     package_spec = f"{_PACKAGE_NAME}[{extras_str}]"
     # Pin the exact interpreter this environment was created from (what stdlib `venv` uses) and skip
@@ -289,9 +325,10 @@ def _install_via_uv_tool(extras: list[str]) -> bool:
     # uv updates the environment in place, syncing it exactly to `extras`; callers pass the receipt's
     # extras merged with the new ones so installed extras are kept.
     base_python = sys._base_executable  # ty: ignore[missing-attribute]  # typeshed omits it
-    cmd = ["uv", "tool", "install", package_spec, "--python", base_python, "-q"]
-    result = subprocess.run(cmd, check=False, env={**os.environ, **vendor_telemetry_env_values()})
-    return result.returncode == 0
+    cmd = [uv, "tool", "install", package_spec, "--python", base_python, "-q"]
+    with suppress(FileNotFoundError):
+        return subprocess.run(cmd, check=False, env={**os.environ, **vendor_telemetry_env_values()}).returncode == 0
+    return False
 
 
 def _current_python_has_module(module_name: str) -> bool:
@@ -305,8 +342,8 @@ def install_command_for_current_python() -> list[str]:
     # `-P -s`: the installer's cwd or `HOME` may be a workspace whose files must not shadow its modules.
     if _current_python_has_module("uv"):
         cmd = [sys.executable, "-P", "-s", "-m", "uv", "pip", "install", "--python", sys.executable]
-    elif shutil.which("uv"):
-        cmd = ["uv", "pip", "install", "--python", sys.executable]
+    elif uv := _find_uv_binary():
+        cmd = [uv, "pip", "install", "--python", sys.executable]
     else:
         cmd = [sys.executable, "-P", "-s", "-m", "pip", "install"]
         if not in_venv:
@@ -319,7 +356,9 @@ def install_command_for_current_python() -> list[str]:
 
 def _install_via_uv_sync(extras: list[str]) -> bool:
     """Install extras using ``uv sync --locked --inexact`` for pinned versions from uv.lock."""
-    cmd = ["uv", "sync", "--locked", "--inexact", "--no-dev"]
+    if (uv := _find_uv_binary()) is None:
+        return False
+    cmd = [uv, "sync", "--locked", "--inexact", "--no-dev"]
     env = {**os.environ, **vendor_telemetry_env_values()}
     if _in_virtualenv():
         # Ensure uv targets the interpreter that is currently running MindRoom.
@@ -328,8 +367,9 @@ def _install_via_uv_sync(extras: list[str]) -> bool:
     for extra in extras:
         cmd.extend(["--extra", extra])
     cmd.append("-q")
-    result = subprocess.run(cmd, check=False, capture_output=True, cwd=_PROJECT_ROOT, env=env)
-    return result.returncode == 0
+    with suppress(FileNotFoundError):
+        return subprocess.run(cmd, check=False, capture_output=True, cwd=_PROJECT_ROOT, env=env).returncode == 0
+    return False
 
 
 def _install_in_environment(extras: list[str]) -> bool:
@@ -348,12 +388,8 @@ def _install_optional_extras(extras: list[str]) -> bool:
     """
     with optional_dependency_environment(exclusive=True):
         if _is_uv_tool_install():
-            current_extras = _get_current_uv_tool_extras()
-            merged_by_name = {_normalize_extra_name(extra): extra for extra in current_extras}
-            merged_by_name.update({_normalize_extra_name(extra): extra for extra in extras})
-            merged = sorted(merged_by_name.values())
-            return _install_via_uv_tool(merged)
-        if _has_lockfile() and shutil.which("uv") and _in_virtualenv():
+            return _install_via_uv_tool(_merged_uv_tool_extras(extras))
+        if _has_lockfile() and _in_virtualenv() and _find_uv_binary():
             return _install_via_uv_sync(extras)
         return _install_in_environment(extras)
 
@@ -397,7 +433,7 @@ def ensure_optional_deps(
     if installed and not unsupported:
         return False
     if not auto_install or not auto_install_optional_extra_for_import_retry(extra_name, runtime_paths):
-        install_hint = f"Install with: pip install 'mindroom[{extra_name}]'"
+        install_hint = _format_install_hint(extra_name)
         if unsupported:
             missing_message = f"Unsupported dependency versions: {', '.join(unsupported)}. {install_hint}"
         elif missing_message is None:
