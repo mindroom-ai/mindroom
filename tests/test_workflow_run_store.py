@@ -1210,7 +1210,7 @@ def test_migrations_run_in_order_from_version_zero(
     path = tmp_path / "w.sqlite3"
     store = open_store(path)
     store.reserve_run(_run())
-    assert _schema_version(path) == store_module.SCHEMA_VERSION == 6
+    assert _schema_version(path) == store_module.SCHEMA_VERSION == 7
 
     calls: list[str] = []
 

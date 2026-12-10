@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Literal
 from mindroom.budgets.limits import limit_reached, remaining_cost_usd, validate_max_cost_usd
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping
+    from collections.abc import Awaitable, Callable, Iterator, Mapping
 
 __all__ = [
     "DEFAULT_CHILD_BUDGET_FRACTION",
@@ -31,6 +31,7 @@ __all__ = [
     "format_wall_time",
     "lookup_workflow_budget_binding",
     "mark_workflow_budget_stopped",
+    "record_workflow_budget_stop",
     "register_workflow_budget",
     "run_cost_budget_scope",
     "unregister_workflow_budget",
@@ -50,6 +51,7 @@ type _LimitingScope = Literal["child_pool", "run_cap", "explicit_cap", "branch_s
 type _ChildDecision = Literal["allow", "wrap_up", "stop"]
 type BudgetStatus = dict[str, float | bool | str | None]
 type _WorkflowBudgetReport = dict[str, BudgetStatus]
+type _BudgetStopWriter = Callable[[BudgetLimit], Awaitable[None]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,6 +176,8 @@ class RunCostBudget:
         if self._session is not None:
             self._session.record_spend(key, cost_usd, is_child=is_child, unknown=unknown)
         with self._lock:
+            if is_child and key in self._workflow_scopes:
+                return  # A live workflow ledger already accounts for this inclusive receipt.
             ledger = self._child_spend if is_child else self._spend
             if cost_usd is not None and cost_usd < ledger.get(key, 0.0):
                 return
@@ -270,8 +274,8 @@ class RunCostBudget:
         with self._lock:
             self._active.discard(key)
 
-    def _totals(self) -> tuple[float, float, float]:
-        children = sum(self._child_spend.values(), 0.0)
+    def _totals(self, pending_children: float = 0.0) -> tuple[float, float, float]:
+        children = sum(self._child_spend.values(), pending_children)
         own = sum(self._spend.values(), 0.0)
         return max(own + children, self._observed_total_usd or 0.0), children, own
 
@@ -298,6 +302,18 @@ class RunCostBudget:
     def remaining_child_usd(self) -> float:
         """Known headroom for all further child work, also bounded by the run caps."""
         return self.remaining_for_child(None)
+
+    def remaining_after_child_receipts(self, receipts: Mapping[str, float]) -> float:
+        """Project top-level child admission after these receipts, without charging an uncommitted delivery."""
+        with self._lock:
+            pending = sum(
+                max(0.0, usd - self._child_spend.get(key, 0.0))
+                for key, usd in receipts.items()
+                if key not in self._workflow_scopes
+            )
+            run, pool = self._run_pool_limits("run_cap", pending_children=pending)
+            local = min(run.remaining_usd, pool.remaining_usd)
+        return local if self._session is None else min(local, self._session.remaining_after_child_receipts(receipts))
 
     @property
     def children_exhausted(self) -> bool:
@@ -354,9 +370,9 @@ class RunCostBudget:
                 spent = sum(usd for child, usd in self._child_spend.items() if ancestor in self._ancestors(child))
                 yield BudgetLimit("explicit_cap", spent, cap)
 
-    def _run_pool_limits(self, scope: _RunScope) -> tuple[BudgetLimit, BudgetLimit]:
+    def _run_pool_limits(self, scope: _RunScope, *, pending_children: float = 0.0) -> tuple[BudgetLimit, BudgetLimit]:
         """Read matching spend and cap pairs, with the lock held."""
-        run, children, _ = self._totals()
+        run, children, _ = self._totals(pending_children)
         return BudgetLimit(scope, run, self.max_cost_usd), BudgetLimit("child_pool", children, self.child_pool_usd)
 
     def exhausted_run_limit(self) -> BudgetLimit | None:
@@ -569,6 +585,7 @@ class _WorkflowBudgetRegistration:
     parent_child_id: str | None = None
     scope_key: str | None = None
     has_outer_cap: bool = True
+    save_stop: _BudgetStopWriter | None = None
 
 
 _CURRENT: ContextVar[RunCostBudget | None] = ContextVar("run_cost_budget", default=None)
@@ -599,9 +616,10 @@ def register_workflow_budget(
     parent_child_id: str | None = None,
     scope_key: str | None = None,
     has_outer_cap: bool = True,
+    save_stop: _BudgetStopWriter | None = None,
 ) -> object:
     """Bridge a workflow RPC to its caller's budget and return this registration's cleanup token."""
-    entry = _WorkflowBudgetRegistration(budget, _REPORT.get(), parent_child_id, scope_key, has_outer_cap)
+    entry = _WorkflowBudgetRegistration(budget, _REPORT.get(), parent_child_id, scope_key, has_outer_cap, save_stop)
     with _WORKFLOW_LOCK:
         _WORKFLOWS[run_id] = entry
     return entry
@@ -648,6 +666,15 @@ def mark_workflow_budget_stopped(
         with _WORKFLOW_LOCK:
             if terminal or run_id not in report:
                 report[run_id] = facts
+    return facts
+
+
+async def record_workflow_budget_stop(run_id: str, stop: BudgetLimit, *, budget: RunCostBudget) -> BudgetStatus:
+    """Retain a model request decision on the ledger and, for a managed invocation, with its run."""
+    entry = lookup_workflow_budget_binding(run_id)
+    facts = mark_workflow_budget_stopped(run_id, stop, budget=budget)
+    if entry is not None and entry.save_stop is not None and entry.budget is budget:
+        await entry.save_stop(stop)
     return facts
 
 

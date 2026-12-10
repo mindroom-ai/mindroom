@@ -23,7 +23,6 @@ from mindroom.budgets.run_budget import (
     BudgetLimit,
     current_run_cost_budget,
     lookup_workflow_budget_binding,
-    mark_workflow_budget_stopped,
     run_cost_budget_scope,
 )
 from mindroom.constants import LEGACY_COST_ID
@@ -517,14 +516,14 @@ async def _admit_node_budget(
     cap_parent = scope_key or parent
     limit = budget.child_admission_limit(cap_parent)
     if limit.remaining_usd <= 0:
-        mark_workflow_budget_stopped(run.run_id, limit, budget=budget, terminal=True)
+        await engine.note_node_budget_stop(run, limit, terminal=True)
         raise AgentNodeError(budget.child_refusal(cap_parent, stop=limit))
     branch = (run.run_id, node.key, node.generation)
     if (
         is_correction
         and (stop := budget.workflow_correction_stop(branch, parent=parent, scope_key=scope_key)) is not None
     ):
-        mark_workflow_budget_stopped(run.run_id, stop, budget=budget)
+        await engine.note_node_budget_stop(run, stop)
         raise AgentNodeError(budget.child_refusal(cap_parent, stop=stop))
     return budget, cap_parent
 
@@ -1367,7 +1366,7 @@ async def _correct(
         limit = BudgetLimit("explicit_cap", spent, cap)
         cap = limit.remaining_usd
         if cap <= 0:
-            mark_workflow_budget_stopped(run.run_id, limit)
+            await engine.note_node_budget_stop(run, limit)
             failed: Outcome = WorkflowNodeState.FAILED, None, {"kind": "schema", "message": _BUDGET_SCHEMA_FAILURE}
             return unless_proven(node, made, failed, _BUDGET_SCHEMA_FAILURE)
     while True:
@@ -1376,7 +1375,7 @@ async def _correct(
             current_run = await asyncio.to_thread(engine.store.get_run, node.run_id)
             cutoff = await asyncio.to_thread(budget_exceeded, engine.store, current_run)
             if cutoff is not None:
-                mark_workflow_budget_stopped(run.run_id, cutoff.limit)
+                await engine.note_node_budget_stop(run, cutoff.limit)
                 stopped: Outcome = WorkflowNodeState.CANCELLED, None, {"kind": "cancelled", "message": cutoff.reason}
                 return unless_proven(node, made, stopped)
             return await launch_child(

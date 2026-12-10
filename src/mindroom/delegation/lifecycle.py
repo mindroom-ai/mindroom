@@ -27,7 +27,7 @@ from mindroom.budgets.run_budget import (
     caller_budget_headroom,
     current_run_cost_budget,
     lookup_workflow_budget_binding,
-    mark_workflow_budget_stopped,
+    record_workflow_budget_stop,
     run_cost_budget_scope,
 )
 from mindroom.config.models import split_model_reference, unsupported_level_message
@@ -699,7 +699,7 @@ def child_usage_hook(config: Config) -> BeforeRequestHook:
         facts = (
             budget.format_budget_status(stop=stop)
             if workflow_id is None
-            else mark_workflow_budget_stopped(workflow_id, stop, budget=budget)
+            else await record_workflow_budget_stop(workflow_id, stop, budget=budget)
         )
         record.metadata = {
             **(record.metadata or {}),

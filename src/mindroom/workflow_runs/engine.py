@@ -32,6 +32,7 @@ from mindroom.budgets.run_budget import (
     unregister_workflow_budget,
 )
 from mindroom.cancellation import current_task_is_process_shutdown, task_is_process_shutdown
+from mindroom.constants import WORKFLOW_RECEIPT_PREFIX
 from mindroom.delegation.lifecycle import running_child_id
 from mindroom.delegation.personas import persona_allows
 from mindroom.logging_config import get_logger
@@ -77,6 +78,7 @@ if TYPE_CHECKING:
 
     import nio
 
+    from mindroom.budgets.run_budget import BudgetLimit
     from mindroom.script_runs.broker import ScriptToolBroker
     from mindroom.script_runs.manager import ScriptRunManager
     from mindroom.script_runs.models import ScriptRunRecord, ScriptToolGrant
@@ -270,13 +272,42 @@ class WorkflowEngine:
             explicit_cap_usd=cap,
             standalone=standalone and has_outer_cap,
         )
+        save_stop = None
+        if run.job_id is not None:
+            save_stop = partial(self._persist_budget_stop, run.run_id, run.job_id)
+            if has_outer_cap:
+                # Collecting in this same ledger must not charge the inclusive receipt on top of live node spend.
+                budget.register_workflow_scope(
+                    f"{WORKFLOW_RECEIPT_PREFIX}{run.job_id}",
+                    parent=None,
+                    explicit_cap_usd=None,
+                )
         self._budget_bindings[run.run_id] = register_workflow_budget(
             run.run_id,
             budget,
             parent_child_id=parent_child_id,
             scope_key=scope_key,
             has_outer_cap=has_outer_cap,
+            save_stop=save_stop,
         )
+
+    async def _persist_budget_stop(
+        self,
+        run_id: str,
+        job_id: str,
+        stop: BudgetLimit,
+        *,
+        terminal: bool = False,
+    ) -> None:
+        await run_blocking_until_complete(
+            partial(self.store.note_budget_stop, run_id, job_id, stop.facts(), terminal=terminal),
+        )
+
+    async def note_node_budget_stop(self, run: WorkflowRun, stop: BudgetLimit, *, terminal: bool = False) -> None:
+        """Keep an admission decision even when there is no live budget registration to carry it."""
+        mark_workflow_budget_stopped(run.run_id, stop, terminal=terminal)
+        if run.job_id is not None:
+            await self._persist_budget_stop(run.run_id, run.job_id, stop, terminal=terminal)
 
     async def ensure_run_budget(self, run: WorkflowRun) -> None:
         """Rebuild missing live scopes from durable spend, starting at the outermost unbound run."""
@@ -1247,6 +1278,11 @@ class WorkflowEngine:
                     previous_source_digest=(
                         current.previous_source_digest if previous_source_digest is _UNSET else previous_source_digest
                     ),
+                    **(
+                        {"budget_stop": budget_cutoff.limit.facts()}
+                        if budget_cutoff is not None and current.job_id
+                        else {}
+                    ),
                 )
                 commit_end = partial(commit_end, status_text=None) if state is WorkflowRunState.STARTING else commit_end
                 end = asyncio.ensure_future(asyncio.to_thread(commit_end))
@@ -1416,6 +1452,7 @@ class WorkflowEngine:
             status_text=None,
             result=None,
             error=None,
+            budget_stop=None,
             finished_at=None,
         )
         try:

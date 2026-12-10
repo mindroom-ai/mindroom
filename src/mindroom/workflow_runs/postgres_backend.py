@@ -213,6 +213,18 @@ def _initialize(pool: ConnectionPool, schema: str | None, expected: UUID | None)
             (qualify_identifier(schema, "workflow_usage_owners"),),
         ).fetchone()
         assert relation is not None
+        # Older stores keep the same generation; never infer a stop for an old run.
+        runs = qualify_identifier(schema, "workflow_runs")
+        column = raw.execute(
+            "SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass(%s) "
+            "AND attname = 'budget_stop_json' AND NOT attisdropped",
+            (runs,),
+        ).fetchone()
+        if column is None:
+            if expected is not None:
+                msg = "PostgreSQL workflow store is missing budget-stop evidence; initialize the schema before pinning it."
+                raise PostgresSchemaError(msg)
+            raw.execute(_render(schema, _ADD_BUDGET_STOP))
         if relation["relation"] is None:
             if expected is not None:
                 msg = "PostgreSQL workflow store is missing usage attribution; initialize the schema before pinning it."
@@ -220,6 +232,9 @@ def _initialize(pool: ConnectionPool, schema: str | None, expected: UUID | None)
             for statement in _USAGE_OWNER_SCHEMA:
                 raw.execute(_render(schema, statement))
     return PostgresBackend(pool, target[0])
+
+
+_ADD_BUDGET_STOP = "ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS budget_stop_json TEXT NOT NULL DEFAULT 'null'"
 
 
 _USAGE_OWNER_SCHEMA = (
@@ -259,7 +274,7 @@ _SCHEMA = (
         attempt BIGINT NOT NULL, idle_resumes BIGINT NOT NULL,
         script_run_id TEXT COLLATE "C", job_id TEXT COLLATE "C", card_event_id TEXT COLLATE "C", card_epoch BIGINT,
         result_json TEXT NOT NULL, error BYTEA, created_at TEXT COLLATE "C" NOT NULL, finished_at TEXT COLLATE "C",
-        turn_restrictions_json TEXT
+        turn_restrictions_json TEXT, budget_stop_json TEXT NOT NULL DEFAULT 'null'
     )
     """,
     "CREATE INDEX IF NOT EXISTS workflow_runs_script_run_idx ON workflow_runs(script_run_id)",

@@ -9,6 +9,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from mindroom.background_tasks import run_coroutine_until_complete
+from mindroom.budgets.run_budget import caller_budget_headroom, current_run_cost_budget
 from mindroom.constants import JOB_ACKNOWLEDGED_BY_KEY, WORKFLOW_RECEIPT_PREFIX
 from mindroom.delegation.background import DELEGATION_VETOED_KEY, delegation_child
 from mindroom.delegation.cost import receive_subagent_cost
@@ -25,6 +26,7 @@ from mindroom.tool_system.tool_function import ToolValue, tool_outcome
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
 
+    from mindroom.budgets.run_budget import BudgetStatus
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_jobs.execution_authority import JobCall
@@ -416,6 +418,29 @@ class _StagedPayload:
     subagent_cost: tuple[str, float | None, bool] | None
 
 
+def _receive_cost(item: _StagedPayload) -> None:
+    if item.subagent_cost is not None:
+        key, usd, unknown = item.subagent_cost
+        receive_subagent_cost(key, usd, unknown)
+        if item.job.kind == "workflow" and (budget := current_run_cost_budget()) is not None:
+            budget.record_spend(key, usd, is_child=True, unknown=unknown)
+
+
+def _received_value(item: _StagedPayload, headroom: BudgetStatus) -> Any:  # noqa: ANN401 - A job's value.
+    value = item.payload.value
+    if item.job.kind == "workflow" and isinstance(value, str):
+        with suppress(ValueError, RecursionError):
+            result = json.loads(value)
+            if (
+                isinstance(result, dict)
+                and "run_id" in result
+                and isinstance(stop := result.get("budget_stopped"), dict)
+            ):
+                result["budget_stopped"] = stop | headroom
+                return json.dumps(result, ensure_ascii=False)
+    return value
+
+
 @dataclass
 class StagedConsumptions:
     """Payloads read by one tool call whose session state, cost, and claims commit only if the call returns them."""
@@ -483,18 +508,26 @@ class StagedConsumptions:
             else None
         )
         accepted: dict[str, dict[str, Any]] = {}
-        prepared = [
-            PreparedConsumption(
-                job=item.job,
-                value=(
-                    _merge_session_state(staged_state, item.payload.value, item.job, item.payload, accepted)
-                    if staged_state is not None
-                    else item.payload.value
-                ),
-                payload=item.payload,
-            )
-            for item in self._items
-        ]
+        # Project the whole delivery (collect can return several jobs) before writing it or committing its receipts.
+        remaining = None
+        if (budget := current_run_cost_budget()) is not None and any(
+            item.job.kind == "workflow" for item in self._items
+        ):
+            receipts = {
+                key: usd
+                for item in self._items
+                if item.job.kind == "workflow" and item.subagent_cost is not None
+                for key, usd, _ in (item.subagent_cost,)
+                if usd is not None
+            }
+            remaining = budget.remaining_after_child_receipts(receipts)
+        headroom = caller_budget_headroom(remaining)
+        prepared = []
+        for item in self._items:
+            value = _received_value(item, headroom)
+            if staged_state is not None:
+                value = _merge_session_state(staged_state, value, item.job, item.payload, accepted)
+            prepared.append(PreparedConsumption(job=item.job, value=value, payload=item.payload))
         self._prepared_changes = accepted
         return prepared
 
@@ -507,8 +540,7 @@ class StagedConsumptions:
             await _release_by_runtime([(item.runtime, item.job.job_id, item.claim) for item in self._items])
             items, self._items, self._prepared_changes = self._items, [], None
             for item in items:
-                if item.subagent_cost is not None:
-                    receive_subagent_cost(*item.subagent_cost)
+                _receive_cost(item)
             return
         try:
             run_id, call_id = _require_call_identity(call)
@@ -522,9 +554,8 @@ class StagedConsumptions:
         if prepared_changes:
             _apply_prepared_changes(call.context.session_state, prepared_changes)
         for item in items:
-            if item.subagent_cost is not None:
-                # The turn that reads a subagent job's result first receives what its child cost.
-                receive_subagent_cost(*item.subagent_cost)
+            # The turn that reads this job's result first receives what its child work cost.
+            _receive_cost(item)
             owner.register(
                 item.runtime,
                 item.job,

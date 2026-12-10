@@ -1078,7 +1078,10 @@ async def _workflow_job_outcome(engine: WorkflowEngine, run: WorkflowRun) -> Bac
         raise ValueError(run.state)
     status = cast('Literal["completed", "failed", "cancelled", "interrupted"]', run.state.value)
     report = await engine.delivery(run)
-    text = json.dumps(await _workflow_delivery(engine, run, report), ensure_ascii=False)
+    result = await _workflow_delivery(engine, run, report)
+    if run.budget_stop is not None:
+        result["budget_stopped"] = run.budget_stop
+    text = json.dumps(result, ensure_ascii=False)
     return BackgroundOutcome(status, report, encode_result_payload(ToolResultPayload(value=text)))
 
 

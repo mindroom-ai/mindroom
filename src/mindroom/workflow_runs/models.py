@@ -15,6 +15,8 @@ from mindroom.turn_restrictions import TurnRestrictions
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
+    from mindroom.budgets.run_budget import BudgetStatus
+
 __all__ = [
     "ATTEMPT_DURABLE_WAITS",
     "LIVE_NODE_STATES",
@@ -163,6 +165,8 @@ class WorkflowRun:
     turn_restrictions: TurnRestrictions = field(default_factory=TurnRestrictions)
     description: str | None = None
     status_text: str | None = None
+    budget_stop: BudgetStatus | None = None
+    """Binding decision facts for this managed invocation, never the receiving caller's headroom."""
 
     @property
     def budget_scope_key(self) -> str:

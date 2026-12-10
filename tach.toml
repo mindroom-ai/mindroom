@@ -4478,6 +4478,7 @@ expose = [
 [[modules]]
 path = "mindroom.workflow_runs.engine"
 depends_on = [
+    "mindroom.constants",
     "mindroom.budgets.limits",
     "mindroom.ai_policy",
     "mindroom.cancellation",
@@ -15588,6 +15589,7 @@ expose = [
 [[modules]]
 path = "mindroom.tool_jobs.consumption"
 depends_on = [
+    "mindroom.budgets.run_budget",
     "mindroom.constants",
     "mindroom.delegation.parent_updates",
     "mindroom.llm",
@@ -16119,6 +16121,7 @@ expose = [
     "format_wall_time",
     "lookup_workflow_budget_binding",
     "mark_workflow_budget_stopped",
+    "record_workflow_budget_stop",
     "register_workflow_budget",
     "run_cost_budget_scope",
     "unregister_workflow_budget",

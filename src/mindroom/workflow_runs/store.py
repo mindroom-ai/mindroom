@@ -47,6 +47,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
     from pathlib import Path
 
+    from mindroom.budgets.run_budget import BudgetStatus
     from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -95,7 +96,9 @@ _MAX_CACHED_NODE_LISTS = 16
 _MAX_CACHED_NODE_LIST_CHARS = 256 * 1024
 # Arbitrary text sent by a script can contain NUL, which PostgreSQL TEXT cannot store.
 _RUN_UTF8_FIELDS = ("status_text", "error")
-_RUN_JSON_FIELDS = frozenset({"execution_identity", "persona", "args", "result", "claims", "turn_restrictions"})
+_RUN_JSON_FIELDS = frozenset(
+    {"execution_identity", "persona", "args", "result", "claims", "turn_restrictions", "budget_stop"},
+)
 _NODE_JSON_FIELDS = frozenset({"request", "handle", "members", "result", "error", "links"})
 # A run keeps the owner and the origin key it was reserved with; a redelivered start is checked against both.
 _OWNER_COLUMNS = ("agent_name", "owner_user_id", "room_id", "thread_root_event_id")
@@ -347,6 +350,7 @@ class WorkflowRunStore:
                 args=_copy_decoded_json(run.args),
                 claims=_copy_decoded_json(run.claims),
                 result=_copy_decoded_json(run.result),
+                budget_stop=_copy_decoded_json(run.budget_stop),
             )
 
     def run_at_origin(self, origin: str) -> WorkflowRun | None:
@@ -427,6 +431,17 @@ class WorkflowRunStore:
             return self._committing_admission(updated, changed_owner=taker is not None)
 
         return self.write(update, changed=run_id)
+
+    def note_budget_stop(self, run_id: str, owner: str, facts: BudgetStatus, *, terminal: bool) -> None:
+        """Keep the first node-level stop, or its superseding admission refusal, for this invocation only."""
+        self.write(
+            lambda connection: connection.execute(
+                f"UPDATE workflow_runs SET budget_stop_json = ? WHERE run_id = ? AND owner = ? "  # noqa: S608 - Fixed placeholders.
+                f"AND state NOT IN ({_TERMINAL_STATE_PLACEHOLDERS}) AND (? OR budget_stop_json = 'null')",
+                (_dumps(facts), run_id, owner, *_TERMINAL_STATE_VALUES, terminal),
+            ),
+            changed=run_id,
+        )
 
     def _committing_admission[T](self, result: T, *, changed_owner: bool = True) -> T:
         """Notify the owner before the transaction commits, not on a definite pre-commit refusal."""
@@ -1747,7 +1762,7 @@ _SCHEMA_STATEMENTS = (
         max_concurrent INTEGER NOT NULL, max_cost_usd REAL, large INTEGER NOT NULL, resource_profile TEXT,
         runtime_seconds_left REAL, state TEXT NOT NULL, attempt INTEGER NOT NULL, idle_resumes INTEGER NOT NULL,
         script_run_id TEXT, job_id TEXT, card_event_id TEXT, card_epoch INTEGER, result_json TEXT NOT NULL, error TEXT,
-        created_at TEXT NOT NULL, finished_at TEXT, turn_restrictions_json TEXT
+        created_at TEXT NOT NULL, finished_at TEXT, turn_restrictions_json TEXT, budget_stop_json TEXT NOT NULL DEFAULT 'null'
     )
     """,
     "CREATE INDEX IF NOT EXISTS workflow_runs_script_run_idx ON workflow_runs(script_run_id)",
@@ -1986,6 +2001,12 @@ def _add_state_version(connection: sqlite3.Connection) -> None:
         connection.execute("ALTER TABLE workflow_state ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
 
 
+def _add_run_budget_stop(connection: sqlite3.Connection) -> None:
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(workflow_runs)")}
+    if "budget_stop_json" not in columns:
+        connection.execute("ALTER TABLE workflow_runs ADD COLUMN budget_stop_json TEXT NOT NULL DEFAULT 'null'")
+
+
 # Each entry upgrades the database by one schema version; the stored version is how many have run.
 _MIGRATIONS: tuple[Callable[[sqlite3.Connection], None] | None, ...] = (
     _create_schema,
@@ -1994,5 +2015,6 @@ _MIGRATIONS: tuple[Callable[[sqlite3.Connection], None] | None, ...] = (
     _add_run_turn_restrictions,
     _add_run_description_and_status,
     _add_state_version,
+    _add_run_budget_stop,
 )
 SCHEMA_VERSION = len(_MIGRATIONS)

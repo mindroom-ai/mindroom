@@ -394,8 +394,10 @@ def workflow_runtime_facts(
 ) -> dict[str, object]:
     """Select run facts, using current node evidence even after the originating invocation is gone."""
     facts = _runtime_facts(run.state.value, duration_seconds(run.created_at, run.finished_at), usage)
-    if workflow_budget_stopped(run.run_id) or any(
-        node.attempt == run.attempt and node.links.get("stop_reason") == "cost_limit" for node in nodes
+    if (
+        run.budget_stop is not None
+        or workflow_budget_stopped(run.run_id)
+        or any(node.attempt == run.attempt and node.links.get("stop_reason") == "cost_limit" for node in nodes)
     ):
         facts["stop_reason"] = "cost_limit"
     elif run.error:

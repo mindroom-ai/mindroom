@@ -44,6 +44,7 @@ from mindroom.config.main import Config
 from mindroom.config.memory import MemoryConfig
 from mindroom.config.models import DefaultsConfig, ModelConfig, ModelPricing
 from mindroom.constants import RuntimePaths
+from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.workflow import WorkflowTools
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
@@ -1069,7 +1070,7 @@ class WorkflowStack:
         call_id: str | None = None,
         **arguments: object,
     ) -> str:
-        """Make one model call of the `workflow` toolkit through job admission, as a turn in *context* does.
+        """Make one model call of `workflow` or its job controls through admission, as a turn in *context* does.
 
         A call that fails raises `CallFailed` with the text the model would read.
 
@@ -1080,7 +1081,11 @@ class WorkflowStack:
         context = context or self.context
         toolkit = WorkflowTools(context.config)
         toolkit.tool_construction = ToolConstruction("workflow", None)
-        tools = toolkit_job_tools(toolkit, authored_name="workflow").values()
+        tools = toolkit_job_tools(toolkit, authored_name="workflow")
+        if name == "job":
+            controls = JobTools.build((), context.runtime_paths, context.execution_identity, depth=depth, enabled=True)
+            assert controls is not None
+            tools.update(toolkit_job_tools(controls, authored_name="job"))
         returned = asyncio.Event()
         held = _CALL_RETURNED.set(
             returned
@@ -1091,7 +1096,7 @@ class WorkflowStack:
             async with execution_resources():
                 with tool_runtime_context(context):
                     outcome = await call_job_tool(
-                        job_actor(*tools, name=context.agent_name, depth=depth),
+                        job_actor(*tools.values(), name=context.agent_name, depth=depth),
                         name,
                         arguments,
                         call_id=call_id or uuid4().hex,
