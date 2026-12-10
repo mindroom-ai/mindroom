@@ -48,7 +48,8 @@ jobs:
           from urllib.parse import urlencode
           from urllib.request import Request, urlopen
 
-          FAILED_CONCLUSIONS = {"failure", "cancelled"}
+          SPOT_RETRY_CONCLUSIONS = {"failure", "cancelled"}
+          NON_BLOCKING_CONCLUSIONS = {"success", "skipped", "neutral"}
           SPOT_RUNNER = re.compile(r"^aws-(?:4|8|16)vcpu-spot_")
           INTERRUPTION_MESSAGES = (
               "lost communication with the server",
@@ -57,24 +58,28 @@ jobs:
 
 
           def is_failed_spot_job(job):
-              return job.get("conclusion") in FAILED_CONCLUSIONS and bool(SPOT_RUNNER.match(str(job.get("runner_name") or "")))
+              return (
+                  job.get("conclusion") in SPOT_RETRY_CONCLUSIONS
+                  and bool(SPOT_RUNNER.match(str(job.get("runner_name") or "")))
+              )
 
 
           def decide_retry_action(workflow_name, jobs, annotations_by_job):
               spot_interrupted = []
               other_failed = []
               for job in jobs:
-                  if job.get("conclusion") not in FAILED_CONCLUSIONS:
+                  if job.get("conclusion") in NON_BLOCKING_CONCLUSIONS:
                       continue
                   # The hosted pytest gate fails whenever an upstream shard fails or is cancelled.
                   runner_name = str(job.get("runner_name") or "")
                   if workflow_name == "pytest" and job.get("name") == "pytest" and not runner_name.startswith("aws-"):
                       continue
-                  messages = (str(ann.get("message") or "").lower() for ann in annotations_by_job.get(job["id"], ()))
-                  if is_failed_spot_job(job) and any(marker in message for message in messages for marker in INTERRUPTION_MESSAGES):
-                      spot_interrupted.append(job)
-                  else:
-                      other_failed.append(job)
+                  if is_failed_spot_job(job):
+                      messages = (str(ann.get("message") or "").lower() for ann in annotations_by_job.get(job["id"], ()))
+                      if any(marker in message for message in messages for marker in INTERRUPTION_MESSAGES):
+                          spot_interrupted.append(job)
+                          continue
+                  other_failed.append(job)
 
               if not spot_interrupted or other_failed:
                   return None

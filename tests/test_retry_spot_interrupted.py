@@ -93,6 +93,30 @@ def test_spot_retry_only_retries_interrupted_spot_jobs(
     assert spot_retry_script["decide_retry_action"]("pytest", jobs, annotations) == action
 
 
+@pytest.mark.parametrize(
+    ("sibling_conclusion", "action"),
+    [
+        ("timed_out", None),
+        ("action_required", None),
+        (None, None),
+        ("skipped", "rerun-failed-jobs"),
+        ("neutral", "rerun-failed-jobs"),
+    ],
+)
+def test_spot_retry_vetoes_unexpected_sibling_conclusions(
+    spot_retry_script: dict[str, Any],
+    sibling_conclusion: str | None,
+    action: str | None,
+) -> None:
+    """A Spot interruption does not justify retrying a separate timeout or unexpected job result."""
+    jobs = [
+        {"id": 1, "name": "test shard 1", "runner_name": "aws-8vcpu-spot_123", "conclusion": "failure"},
+        {"id": 2, "name": "test shard 2", "runner_name": "aws-8vcpu-spot_234", "conclusion": sibling_conclusion},
+    ]
+    annotations = {1: [{"message": "Lost communication with the server"}]}
+    assert spot_retry_script["decide_retry_action"]("pytest", jobs, annotations) == action
+
+
 @pytest.fixture
 def spot_retry_for_pull_request(
     spot_retry_script: dict[str, Any],

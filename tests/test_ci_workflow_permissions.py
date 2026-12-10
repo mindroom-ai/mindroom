@@ -335,6 +335,26 @@ def test_pytest_uses_default_pull_request_events_and_always_plans() -> None:
     assert "if" not in workflow["jobs"]["plan"]
 
 
+def test_pytest_provisions_node_and_x11_test_tools() -> None:
+    """Desktop and Playwright tests must not skip when the runner image lacks their tools."""
+    steps = _load_workflow("pytest.yml")["jobs"]["test"]["steps"]
+    node = next(step for step in steps if step.get("name") == "Set up Node")
+    assert node["uses"] == "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce"
+    assert node["with"]["node-version"] == "24"
+    assert "if" not in node
+
+    detect = next(step["run"] for step in steps if step.get("id") == "missing_tools")
+    assert "command -v Xvfb >/dev/null || packages+=(xvfb)" in detect
+    assert "! command -v xkbcomp >/dev/null || ! command -v setxkbmap >/dev/null" in detect
+    assert "packages+=(x11-xkb-utils)" in detect
+
+    install = next(step["run"] for step in steps if step.get("name") == "Install missing system tools for tests")
+    assert "xvfb) tool=Xvfb ;;" in install
+    assert "x11-xkb-utils) command -v xkbcomp >/dev/null && command -v setxkbmap >/dev/null || return 1" in " ".join(
+        install.split(),
+    )
+
+
 @pytest.mark.parametrize("name", sorted(_OWN_CONCURRENCY_POLICY))
 def test_serialized_workflows_cancel_only_superseded_pull_request_runs(name: str) -> None:
     """A cancelled in-progress run marks its main commit failed, so only pull request runs may be cancelled."""

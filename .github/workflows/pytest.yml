@@ -120,6 +120,11 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v7
 
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
       - name: Set up Python
         run: uv python install "$UV_PYTHON"
 
@@ -136,6 +141,7 @@ jobs:
 
       # Content-bundle init scripts must also run with BusyBox applets; those tests fail in CI without it.
       # The voice message tests need ffmpeg and ffprobe and are skipped without them.
+      # The desktop native input tests need Xvfb and the XKB tools and are skipped without them.
       - name: Detect missing system tools
         id: missing_tools
         run: |
@@ -155,6 +161,10 @@ jobs:
           command -v git-lfs >/dev/null || packages+=(git-lfs)
           command -v rg >/dev/null || packages+=(ripgrep)
           command -v lsof >/dev/null || packages+=(lsof)
+          command -v Xvfb >/dev/null || packages+=(xvfb)
+          if ! command -v xkbcomp >/dev/null || ! command -v setxkbmap >/dev/null; then
+            packages+=(x11-xkb-utils)
+          fi
           if ((${#packages[@]} == 0)); then
             printf 'packages=\ncache_key=\n' >> "$GITHUB_OUTPUT"
             exit 0
@@ -198,6 +208,11 @@ jobs:
                 busybox) busybox_usable || return 1 ;;
                 ripgrep) tool=rg ;;
                 ffmpeg) command -v ffprobe >/dev/null || return 1 ;;
+                xvfb) tool=Xvfb ;;
+                x11-xkb-utils)
+                  command -v xkbcomp >/dev/null && command -v setxkbmap >/dev/null || return 1
+                  continue
+                  ;;
               esac
               command -v "$tool" >/dev/null || return 1
             done
