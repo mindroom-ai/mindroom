@@ -19,7 +19,7 @@ from mindroom.token_counting.counts import count
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from mindroom.budgets.run_budget import RunCostMeterSnapshot
+    from mindroom.budgets.run_budget import BudgetLimit, RunCostMeterSnapshot
     from mindroom.history.request_size import RequestSize
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest
@@ -44,7 +44,8 @@ class ChildMeterLimits:
     """A child's explicit cost cap and, for a timed node, elapsed and allotted work in its current leg."""
 
     workflow_node: bool
-    max_cost_usd: float | None
+    cap: BudgetLimit | None = None
+    cap_partial: bool = False
     work_time: tuple[float, float] | None = None
 
 
@@ -328,9 +329,8 @@ def _child_limits_part(telemetry: ContextMeterTelemetry) -> str:
         elapsed, seconds = limits.work_time
         overdue = f" ({format_duration(elapsed - seconds)} overdue)" if elapsed > seconds else ""
         parts.append(f"{format_duration(elapsed)}/{format_duration(seconds)}{overdue}")
-    if (cap := limits.max_cost_usd) is not None:
-        known = (telemetry.cost_usd or 0.0) + (telemetry.subagents_usd or 0.0)
-        partial = telemetry.cost_partial or telemetry.subagents_partial
-        label = "?" if partial and not known else format_usd(known, partial=partial)
-        parts.append(f"{label}/{format_usd(cap)}")
+    if (cap := limits.cap) is not None:
+        spent, partial = cap.spent_usd, limits.cap_partial
+        label = "?" if partial and not spent else format_usd(spent, partial=partial)
+        parts.append(f"{label}/{format_usd(cap.cap_usd)}")
     return " ".join(["node" if limits.workflow_node else "cap", *parts]) if parts else ""

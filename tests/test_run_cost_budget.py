@@ -220,6 +220,26 @@ def test_explicit_cap_limits_only_its_own_subtree() -> None:
     assert budget.remaining_for_child("branch") == pytest.approx(0.44)
 
 
+def test_child_cap_meter_uses_only_the_current_attempt_and_its_descendants() -> None:
+    """Historical or unrelated unknown costs do not make the current cap meter partial."""
+    budget = RunCostBudget(2)
+    budget.register_child("previous", None, 1)
+    budget.record_spend("previous", 0.80, is_child=True, unknown=True)
+    budget.register_child("continued", None, 0.20)
+    budget.register_child("descendant", "continued", None)
+    assert budget.child_cap_meter("descendant") == (None, False)
+
+    budget.record_spend("continued", 0.01, is_child=True)
+    budget.record_spend("descendant", 0.01, is_child=True)
+    cap, partial = budget.child_cap_meter("continued")
+    assert cap is not None
+    assert (cap.spent_usd, cap.cap_usd, cap.remaining_usd) == pytest.approx((0.02, 0.20, 0.18))
+    assert not partial
+
+    budget.record_spend("descendant", 0.01, is_child=True, unknown=True)
+    assert budget.child_cap_meter("continued") == (cap, True)
+
+
 def test_workflow_cap_spans_parallel_nodes_without_taking_a_branch_share() -> None:
     """Parallel nodes keep independent shares while they and their delegates share one workflow cap."""
     session = RunCostBudget(1)

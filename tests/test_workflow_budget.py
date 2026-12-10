@@ -27,6 +27,7 @@ from mindroom.delegation.lifecycle import (
     start_child_turn,
 )
 from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
+from mindroom.llm.messages import is_context_gauge_message
 from mindroom.llm.provider import TurnCompleted
 from mindroom.matrix.event_types import WORKFLOW_QUESTION_CONTENT_KEY, WORKFLOW_RUN_CONTENT_KEY
 from mindroom.script_runs import manager as manager_module
@@ -463,7 +464,10 @@ async def test_uncapped_workflow_delivers_node_only_budget_stop(stack: WorkflowS
         "explicit_remaining_usd",
     }
     assert facts.keys() == binding | {"child_remaining_usd", "can_admit_children"}
-    assert stack.store.get_run(stack.run_id).budget_stop == {key: facts[key] for key in binding}
+    saved = {key: facts[key] for key in binding}
+    assert stack.store.get_run(stack.run_id).budget_stop == saved
+    read = json.loads(await stack.call("workflow_read", action="get", run_id=stack.run_id))
+    assert read["budget_stopped"] == saved
 
 
 @pytest.mark.asyncio
@@ -541,18 +545,24 @@ async def test_continued_node_persists_stop_before_managed_workflow_rebinds(
 ) -> None:
     """A node continued first spends against its own cap, without the new workflow's budget registration."""
     stack.continues = lambda job: job.kind in ("workflow", "delegation")
-    args = {"prompt": "Summarize", "max_cost_usd": 0.10}
+    args = {"prompt": "Summarize", "max_cost_usd": 1.00}
     original = stack.child_script(
-        calls(tool_call("text", "first", size=1), metrics=_usd(0)),
+        calls(tool_call("text", "first", size=1), metrics=_usd(0.80)),
         [Await(asyncio.Event().wait), *answer("Never")],
     )
-    job_id = await _managed_budget_run(stack, cap=0.25)
+    job_id = await _managed_budget_run(stack, cap=1.25)
     await stack.submit("@0", "agent", args)
     await stack.until(lambda: len(original.requests) == 2)
     node_job_id = stack.node_job("@0").job_id
 
     await stack.restart()
-    model = stack.child_script(calls(tool_call("text", "inspect", size=1), metrics=_usd(0.092)), _turn(0.005))
+    model = stack.child_script(
+        calls(tool_call("text", "check-1", size=1), metrics=_usd(0)),
+        calls(tool_call("text", "check-2", size=1), metrics=_usd(0)),
+        calls(tool_call("text", "check-3", size=1), metrics=_usd(0.02)),
+        calls(tool_call("text", "inspect", size=1), metrics=_usd(0.162)),
+        _turn(0.005),
+    )
     ensure = stack.engine.ensure_run_budget
 
     async def bind_after_node(run: WorkflowRun) -> None:
@@ -563,14 +573,19 @@ async def test_continued_node_persists_stop_before_managed_workflow_rebinds(
     await stack.next_primary()
     assert await stack.result("@0", "agent", args) == "done"
     assert stack.node_job("@0").job_id == node_job_id
-    assert len(model.requests) == 2
+    assert len(model.requests) == 5
+    gauges = [
+        message.get_content_string() for message in model.requests[3].messages if is_context_gauge_message(message)
+    ]
+    assert any("[meter]" in gauge and "$0.02/$0.20" in gauge for gauge in gauges)
+    assert not any("$0.82/$0.20" in gauge for gauge in gauges)
     assert not model.requests[-1].tools
     await stack.finish_attempt(result="Recovered report")
     report = json.loads(await stack.call("job", action="wait", job_id=job_id))
     assert report["report"] == "Recovered report"
-    assert report["nodes"][0]["steps"] == 4
-    assert report["budget_stopped"]["binding_spend_usd"] == pytest.approx(0.092)
-    assert report["budget_stopped"]["binding_cap_usd"] == pytest.approx(0.10)
+    assert report["nodes"][0]["steps"] == 7
+    assert report["budget_stopped"]["binding_spend_usd"] == pytest.approx(0.182)
+    assert report["budget_stopped"]["binding_cap_usd"] == pytest.approx(0.20)
 
 
 @pytest.mark.asyncio

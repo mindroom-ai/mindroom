@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from mindroom.background_tasks import run_blocking_or_compensate, run_blocking_until_complete
 from mindroom.budgets.limits import limit_reached
+from mindroom.budgets.run_budget import binding_budget_facts
 from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
 from mindroom.constants import (
     WORKFLOW_SCOPE_RECEIPT_PREFIX,
@@ -492,6 +493,8 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             # The report, or why there is none, also for a run whose caller is gone.
             status["result"] = run.outcome_text()
             status["runtime"] = workflow_runtime_facts(run, usage, calls)
+            if run.budget_stop is not None:
+                status["budget_stopped"] = binding_budget_facts(run.budget_stop)
         return json.dumps(status, indent=2)
 
     async def _node(self, store: WorkflowRunStore, run: WorkflowRun, node_id: str) -> str:

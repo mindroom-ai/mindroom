@@ -10,7 +10,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from mindroom.budgets.run_budget import RunCostBudget
+from mindroom.budgets.run_budget import BudgetLimit, RunCostBudget
 from mindroom.history.context_gauge import (
     ChildMeterLimits,
     ContextMeterTelemetry,
@@ -202,11 +202,29 @@ def test_child_meter_names_only_explicit_bounds(
         elapsed_seconds=600,
         cost_usd=0.02,
         subagents_usd=0.03,
-        child_limits=ChildMeterLimits(workflow_node=workflow_node, work_time=time_bound, max_cost_usd=cap),
+        child_limits=ChildMeterLimits(
+            workflow_node=workflow_node,
+            work_time=time_bound,
+            cap=BudgetLimit("explicit_cap", 0.05, cap) if cap is not None else None,
+        ),
     )
     _assert_meter_line(
         _meter(*_PERIODIC, limit=None, snapshot=telemetry),
         f"[meter] ctx 100 | step 4 | 10m | $0.02 (+$0.03 sub){suffix}",
+    )
+
+
+@pytest.mark.parametrize(("spent", "label"), [(0.0, "?"), (0.02, "$0.02+")])
+def test_child_cap_meter_marks_unknown_and_partial_current_spend(spent: float, label: str) -> None:
+    cap = BudgetLimit("explicit_cap", spent, 0.20)
+    telemetry = ContextMeterTelemetry(
+        step=4,
+        subagents_usd=0.80,
+        child_limits=ChildMeterLimits(workflow_node=False, cap=cap, cap_partial=True),
+    )
+    _assert_meter_line(
+        _meter(*_PERIODIC, limit=None, snapshot=telemetry),
+        f"[meter] ctx 100 | step 4 | $0.80 sub | cap {label}/$0.20",
     )
 
 

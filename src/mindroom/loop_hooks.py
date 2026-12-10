@@ -29,6 +29,7 @@ from mindroom.agent_loop.output_limit import OutputLimitPolicy
 from mindroom.agent_loop.tools import PlannedCall, decline_planned_call, failed_answer
 from mindroom.ai_policy import refresh_active_ai_policy_scope, restricted_ai_policy_scope
 from mindroom.approval.receipt import approval_receipt_hook
+from mindroom.budgets.run_budget import current_run_cost_budget
 from mindroom.config.models import ModelTable
 from mindroom.custom_tools.read_tool_output import READ_TOOL_OUTPUT_NAME
 from mindroom.delegation.lifecycle import (
@@ -281,7 +282,9 @@ def _child_meter_limits(record: AnyRunRecord) -> ChildMeterLimits | None:
     work_time = None
     if workflow_node and (seconds := child.node_timeout_seconds) is not None:
         work_time = (time.monotonic() - observation.started_monotonic, seconds)
-    return ChildMeterLimits(workflow_node=workflow_node, max_cost_usd=child.max_cost_usd, work_time=work_time)
+    budget = current_run_cost_budget()
+    cap, partial = budget.child_cap_meter(child.delegation_id) if budget is not None else (None, False)
+    return ChildMeterLimits(workflow_node=workflow_node, cap=cap, cap_partial=partial, work_time=work_time)
 
 
 def _loop_hooks(

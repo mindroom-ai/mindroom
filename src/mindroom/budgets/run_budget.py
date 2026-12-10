@@ -333,6 +333,15 @@ class RunCostBudget:
             headroom_partial=any(meter.headroom_partial for meter in meters),
         )
 
+    def child_cap_meter(self, key: str) -> tuple[BudgetLimit | None, bool]:
+        """Read the current attempt's own explicit cap and whether its subtree spend is partial."""
+        with self._lock:
+            if key not in self._explicit_caps:
+                return None, False
+            limit = next(self._explicit_limits(key))
+            partial = any(key in self._ancestors(source) for _, source in self._unknown_sources)
+            return limit, partial
+
     def _ancestors(self, key: str | None) -> Iterator[str]:
         while key is not None:
             yield key
