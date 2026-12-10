@@ -128,7 +128,7 @@ Run durable Python. `start` with one of `source`, `path`, or saved `name` (optio
         return spawn("editor", system_prompt="Edit the report").ask(str([notes, checks]))
 
 agent(task, *, agent_name=None, title=None, name=None, model=None, system_prompt=None, schema=None, minimal=False, output_path=None, ...): fresh copy by default; title only labels, name addresses peers. shell(cmd) -> .ok, .exit_code, .output. tool("kit.fn", **kwargs) calls tools. status(text) updates live run progress. Return text or JSON; MindRoom calls main(args). Resume replays Python and reuses saved calls: write via shell/tool/agent; check indeterminate effects before rerun.
-Managed root starts/resumes return a job handle by default (headless waits for reservation). Use background_after=N to wait up to N seconds for the result, including headless setup; 0 returns a handle immediately. A headless handle omits run_id while setup is pending. Nested calls stay inline; omit background_after. Headless jobs are cancelled and drained when the send ends: wait or collect before answering.
+Managed root starts/resumes return a job handle when background_after is omitted, null, or 0; headless waits for the run to bind. A positive background_after bounds the wait for the result, including headless setup. A headless handle omits run_id if the wait ends before binding. Nested calls stay inline; omit background_after. Headless jobs are cancelled and drained when the send ends: wait or collect before answering.
 Call workflow_read(action="help") for advanced features (peers, shared state, schemas), saved workflows, and available agents and models.
 """
 _WORKFLOW_SDK_GUIDE = """\

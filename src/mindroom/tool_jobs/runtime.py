@@ -2265,9 +2265,26 @@ class ToolJobRuntime:
 
     async def cancel_and_drain_owned(self, *, owner: ToolExecutionIdentity) -> None:
         """Join this exact owner's root jobs without closing or quiescing its runtime."""
+
+        async def cancel_owned(entry: _Entry) -> None:
+            try:
+                await self.cancel(entry.job.job_id, owner=owner, depth=0, drain=True)
+            except BaseException as error:
+                # Turn teardown must stop execution even if the journal refused the cancellation request.
+                try:
+                    async with self._lock:
+                        if entry.drain is None:
+                            self._cancel_execution(entry)
+                        drain = self._cancel_drain(entry)
+                    await wait_for_future_until_complete(drain)
+                except BaseException as cleanup_error:
+                    msg = "Could not cancel and settle the owned tool job"
+                    raise BaseExceptionGroup(msg, [error, cleanup_error]) from None
+                raise
+
         async with self._lock:
-            ids = [
-                entry.job.job_id
+            entries = [
+                entry
                 for entry in self._entries.values()
                 if (
                     entry.job.owner == owner
@@ -2276,10 +2293,7 @@ class ToolJobRuntime:
                     and (entry.job.status not in TERMINAL_STATUSES or entry.drain is not None or not entry.saved)
                 )
             ]
-        outcomes = await asyncio.gather(
-            *(self.cancel(job_id, owner=owner, depth=0, drain=True) for job_id in ids),
-            return_exceptions=True,
-        )
+        outcomes = await asyncio.gather(*(cancel_owned(entry) for entry in entries), return_exceptions=True)
         if failures := [outcome for outcome in outcomes if isinstance(outcome, BaseException)]:
             msg = "Could not drain all owned tool jobs"
             raise BaseExceptionGroup(msg, failures)
@@ -2346,16 +2360,23 @@ class ToolJobRuntime:
         async def request() -> asyncio.Task[BackgroundJob]:
             if entry.job.status in _RUNNING_STATUSES:
                 await self._publish(entry, _updated(entry.job, status="cancel_requested"), adapter_patch=adapter_patch)
-                entry.control.cancel()
-                if entry.task is not None:
-                    entry.task.cancel()
-            if entry.drain is None:
-                entry.drain = asyncio.create_task(self._drain_cancel(entry), name=f"tool-job-cancel:{entry.job.job_id}")
-                entry.drain.add_done_callback(partial(_report_failed_drain, entry.job.job_id))
-            return entry.drain
+                self._cancel_execution(entry)
+            return self._cancel_drain(entry)
 
         # A cancelled caller cannot separate a durable request from stopping execution and starting its drain.
         return await run_coroutine_until_complete(request())
+
+    @staticmethod
+    def _cancel_execution(entry: _Entry) -> None:
+        entry.control.cancel()
+        if entry.task is not None and not entry.task.done():
+            entry.task.cancel()
+
+    def _cancel_drain(self, entry: _Entry) -> asyncio.Task[BackgroundJob]:
+        if entry.drain is None:
+            entry.drain = asyncio.create_task(self._drain_cancel(entry), name=f"tool-job-cancel:{entry.job.job_id}")
+            entry.drain.add_done_callback(partial(_report_failed_drain, entry.job.job_id))
+        return entry.drain
 
     async def _drain_cancel(self, entry: _Entry) -> BackgroundJob:
         """Await requested execution, settle it, and return the settled job."""

@@ -31,10 +31,10 @@ from mindroom.tool_system.output_files import (
     ToolOutputFileHandled,
     active_tool_output_file_request,
     finalize_tool_output_file,
-    saved_output_envelope,
+    output_delivery_succeeded,
 )
 from mindroom.tool_system.runtime_context import current_execution_identity
-from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
+from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.toolkits import configure_toolkit_functions
 
 if TYPE_CHECKING:
@@ -74,8 +74,7 @@ def _finalized_output(result: object) -> tuple[object, bool]:
     if (request := active_tool_output_file_request()) is None:
         return result, True
     finalized = finalize_tool_output_file(request, result)
-    saved = finalized.saved_output if isinstance(finalized, ToolOutcome) else saved_output_envelope(finalized)
-    return ToolOutputFileHandled(finalized), finalized is result or saved is not None
+    return ToolOutputFileHandled(finalized), output_delivery_succeeded(result, finalized)
 
 
 async def _finish_staged_result(staging: StagedConsumptions, result: object) -> object:

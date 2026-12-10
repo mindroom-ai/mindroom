@@ -39,7 +39,7 @@ from mindroom.tool_jobs.background_after import (
     read_background_after,
     service_schema,
 )
-from mindroom.tool_jobs.consumption import consume_tool_job, job_outcome, session_state_delta
+from mindroom.tool_jobs.consumption import StagedConsumptions, consume_tool_job, job_outcome, session_state_delta
 from mindroom.tool_jobs.control import counted_tool_call, job_checkpoint, job_owns_execution
 from mindroom.tool_jobs.conversation import current_approval_wait_timeout
 from mindroom.tool_jobs.detached import ManagedWorkflowToolkit, current_detached_job_turn
@@ -62,7 +62,11 @@ from mindroom.tool_system.context_scope import get_detached_requester_context, g
 from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
 from mindroom.tool_system.dynamic_toolkits import search_definition_projection
 from mindroom.tool_system.invocation import JobAdmission, run_tool_call
-from mindroom.tool_system.output_files import ToolOutputFileRequest, finalize_tool_output_file_async
+from mindroom.tool_system.output_files import (
+    ToolOutputFileRequest,
+    finalize_tool_output_file_async,
+    output_delivery_succeeded,
+)
 from mindroom.tool_system.runtime_context import current_execution_identity
 from mindroom.tool_system.tool_function import (
     SERVICE_ARGUMENT,
@@ -86,7 +90,7 @@ if TYPE_CHECKING:
     from mindroom.tool_jobs.approvals import ToolJobApproval
     from mindroom.tool_jobs.detached import DetachedJobTurn
     from mindroom.tool_jobs.resources import ExecutionResourceReference, ExecutionResources
-    from mindroom.tool_jobs.runtime import BackgroundJob, ToolJobRuntime
+    from mindroom.tool_jobs.runtime import BackgroundJob, JobClaim, ToolJobRuntime
     from mindroom.tool_system.authoring import Toolkit
     from mindroom.tool_system.dynamic_toolkits import DefinitionProjector
     from mindroom.tool_system.invocation import CallResult, ToolCall, ToolMiddleware, ToolNext
@@ -683,7 +687,7 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
     record_return = await record_call(function.name, dict(detached.arguments))
     admitter = asyncio.current_task()
     clock = asyncio.get_running_loop().time
-    deadline = None if turn is None or background_after is None else clock() + background_after
+    deadline = None if turn is None or not background_after else clock() + background_after
     claim = None
     retained = False
     job: JobSpec | None = None
@@ -779,19 +783,10 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
                 else:
                     result = waited.handle(job.handle)
             else:
-                value, payload = await consume_tool_job(
-                    runtime,
-                    waited.job,
-                    waited.claim,
-                    job_call=job_call,
-                    returned_inline=True,
-                )
-                retained = True
-                result = job_outcome(waited.job, value, payload)
+                output = None
                 if turn is not None and (policy := function.output_file_policy) is not None:
-                    # Auto-save the originating call's delivery, not the retained policy-checked result.
-                    request = ToolOutputFileRequest(policy=policy, tool_name=function.name, path=None)
-                    result = await finalize_tool_output_file_async(request, result)
+                    output = ToolOutputFileRequest(policy, function.name, path=None, report_auto_save_failure=True)
+                result, retained = await _deliver_inline_outcome(runtime, waited.job, waited.claim, job_call, output)
         # A released wait's call returned its job handle, which names the job a restart's account points to. A
         # failed call is recorded as failed, with the text the model reads.
         await record_return(result)
@@ -810,6 +805,37 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
             if reference is not None and not admitted:
                 await reference.release()
     return result
+
+
+async def _deliver_inline_outcome(
+    runtime: ToolJobRuntime,
+    job: BackgroundJob,
+    claim: JobClaim,
+    job_call: JobCall,
+    output: ToolOutputFileRequest | None,
+) -> tuple[object, bool]:
+    """Auto-save the delivery, not the retained payload; keep the report available if delivery fails."""
+    staging = None if output is None else StagedConsumptions(job_call)
+    try:
+        value, payload = await consume_tool_job(
+            runtime,
+            job,
+            claim,
+            job_call=job_call,
+            returned_inline=True,
+            staging=staging,
+        )
+        result = job_outcome(job, value, payload)
+        if output is None or staging is None:
+            return result, True
+        finalized = await finalize_tool_output_file_async(output, result)
+        delivered = output_delivery_succeeded(result, finalized)
+        if delivered:
+            await staging.commit()
+        return finalized, delivered
+    finally:
+        if staging is not None:
+            await staging.release()
 
 
 async def _undo_refused_job(

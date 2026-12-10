@@ -368,6 +368,54 @@ def main(args):
             assert bool(_notice(lead.requests[-2])) is (stop in ("interrupt", "final", "steer"))
 
 
+async def test_teardown_drains_workflow_when_cancellation_cannot_be_saved(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed cancellation write is surfaced only after the script and its live node have stopped."""
+    sockets = record_listener_sockets(monkeypatch)
+    marker = tmp_path / "ready.json"
+    running = asyncio.Event()
+    save = ToolJobStore.save
+    failure = OSError("Could not persist cancellation")
+
+    async def refuse_cancel(self: ToolJobStore, job_id: str, job_json: str, *args: Any, **kwargs: Any) -> None:  # noqa: ANN401 - Spy.
+        snapshot = json.loads(job_json)
+        if snapshot["status"] == "cancel_requested" and DETACHED_WORKFLOW_ADMISSION in snapshot["adapter"]:
+            raise failure
+        await save(self, job_id, job_json, *args, **kwargs)
+
+    async def block() -> None:
+        running.set()
+        await _never()
+
+    async def finish(_request: ModelRequest) -> Sequence[ScriptStep]:
+        await running.wait()
+        return answer("Done")
+
+    source = (
+        _READY_SOURCE
+        + """\
+from mindroom.workflow import agent
+
+def main(args):
+    ready(args["path"])
+    return agent("Block", model="worker")
+"""
+    )
+    lead = _Lead(calls(_start("start", source, args={"path": str(marker)})), finish)
+    install_model_providers(monkeypatch, {"default": lead, "worker": ScriptedModel([[Await(block)]])})
+    monkeypatch.setattr(ToolJobStore, "save", refuse_cancel)
+    async with HeadlessSession(_workers("worker"), agent="coder", storage=tmp_path) as session:
+        with pytest.raises(ExceptionGroup, match="Could not drain all owned tool jobs") as caught:
+            await session.send("Start a workflow and stop waiting")
+        assert caught.value.exceptions == (failure,)
+        assert not _job_runtime(session).live_jobs()
+        ready = json.loads(marker.read_text())
+        await _assert_workflow_teardown(ready, sockets)
+        assert _assert_stopped(tmp_path, ready["attempt"]) is WorkflowRunState.CANCELLED
+
+
 @pytest.mark.parametrize("delivery", ["normal", "redirect_error", "rewritten"])
 async def test_sibling_ending_wakes_wait_and_notifies_once_outside_the_tool_result(  # noqa: C901
     tmp_path: Path,
@@ -894,11 +942,24 @@ async def test_workflow_report_is_masked_and_transformed_before_publication(
         assert "approved workflow report" in str(await runtime.read_payload(job))
 
 
-@pytest.mark.parametrize("background_after", [0.0, 0.05])
+async def test_immediate_workflow_handles_wait_for_binding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The default and explicit zero both return the bound run, not a provisional handle."""
+    source = "def main(args): return 42"
+    lead = _Lead(calls(_start("default", source), _start("zero", source, background_after=0)), answer("Done"))
+    install_model_providers(monkeypatch, {"default": lead})
+    async with HeadlessSession(_config("workflow"), agent="coder", storage=tmp_path) as session:
+        assert (await session.send("Start two workflows")).text == "Done"
+    for call_id in ("default", "zero"):
+        handle = json.loads(_result(lead.requests[-1], call_id))
+        assert {"job_id", "run_id", "status", "progress_revision"} <= handle.keys()
+        assert handle["job_id"]
+        assert handle["run_id"].startswith("wf-")
+        assert handle["progress_revision"] == 0
+
+
 async def test_start_deadline_can_return_a_provisional_handle_before_a_hook_finishes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    background_after: float,
 ) -> None:
     """Setup consumes the same wait allowance; a provisional ID later appears bound in list and wait."""
     before_entered, unblock, provisional, binding, finish_work = (asyncio.Event() for _ in range(5))
@@ -938,7 +999,7 @@ async def test_start_deadline_can_return_a_provisional_handle_before_a_hook_fini
 
     monkeypatch.setattr(ToolJobRuntime, "bind_workflow_run", bind)
     source = "from mindroom.workflow import agent\ndef main(args): return agent('Wait', model='worker')"
-    lead = _Lead(calls(_start("start", source, background_after=background_after)), list_bound, wait_bound, done)
+    lead = _Lead(calls(_start("start", source, background_after=0.05)), list_bound, wait_bound, done)
     install_model_providers(
         monkeypatch,
         {
@@ -1241,3 +1302,35 @@ async def test_detached_inline_autosave_preserves_the_retained_report(
         [saved] = await runtime._store.load_all()
         assert "saved_to_file" not in saved.job_json
         assert json.loads((await read_result_payload(runtime, job)).value)["report"] == report
+
+
+async def test_failed_detached_inline_autosave_leaves_report_collectible(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the initiating call only delivers a save error, the full report still belongs to the job."""
+    config = _config("workflow")
+    config["defaults"]["tool_output_auto_save_threshold_bytes"] = 1024
+    report = "Report: " + "x" * 1030
+
+    def reject_write(*_args: object, **_kwargs: object) -> None:
+        msg = "Output directory is not writable"
+        raise PermissionError(msg)
+
+    monkeypatch.setattr(output_files, "publish_output_stream", reject_write)
+    lead = _Lead(
+        calls(_start("start", f"def main(args): return {report!r}", background_after=30)),
+        calls(_job("list", "list")),
+        calls(_job("collect", "collect")),
+        answer("Done"),
+    )
+    install_model_providers(monkeypatch, {"default": lead})
+    async with HeadlessSession(config, agent="coder", storage=tmp_path, workdir=tmp_path) as session:
+        assert (await session.send("Generate and recover the report")).text == "Done"
+        [job] = _job_runtime(session).retained_jobs()
+    request = lead.requests[-1]
+    receipt = literal_eval(_result(request, "start")).get("mindroom_tool_output", {})
+    assert receipt.get("status") == "error"
+    [listed] = json.loads(_result(request, "list"))
+    assert (listed["job_id"], listed["status"]) == (job.job_id, "completed")
+    assert report in _result(request, "collect")

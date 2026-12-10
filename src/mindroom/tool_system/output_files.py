@@ -47,6 +47,7 @@ __all__ = [
     "current_tool_workdir",
     "finalize_tool_output_file",
     "finalize_tool_output_file_async",
+    "output_delivery_succeeded",
     "output_error_receipt",
     "prepare_tool_output_file",
     "publish_output_stream",
@@ -170,6 +171,7 @@ class ToolOutputFileRequest:
     policy: ToolOutputFilePolicy
     tool_name: str
     path: _ValidatedOutputPath | None
+    report_auto_save_failure: bool = False
 
 
 @dataclass(frozen=True)
@@ -269,6 +271,12 @@ def saved_output_envelope(result: object) -> dict[str, object] | None:
     if isinstance(inner, dict) and inner.get("status") == "saved_to_file" and isinstance(inner.get("path"), str):
         return {"mindroom_tool_output": dict(inner)}
     return None
+
+
+def output_delivery_succeeded(result: object, finalized: object) -> bool:
+    """Whether a finalizer kept the original result or replaced it with a saved-file receipt."""
+    saved = finalized.saved_output if isinstance(finalized, ToolOutcome) else saved_output_envelope(finalized)
+    return finalized is result or saved is not None
 
 
 def output_error_receipt(error: str, metadata: Mapping[str, object] | None = None) -> dict[str, object]:
@@ -619,6 +627,8 @@ def _publish_serialized(
         if request.path is not None:
             raise
         logger.warning("tool_output_auto_save_write_failed", error_type=type(exc).__name__)
+        if request.report_auto_save_failure:
+            return output_error_receipt("Could not auto-save the tool output.")
         return original
 
 
