@@ -126,14 +126,14 @@ async def test_self_copy_catalogs_mark_the_scoped_default(tmp_path: Path, restri
     delegate = DelegateTools("leader", paths, config, tmp_path, execution_identity=identity)
     workflow = WorkflowTools(config, "leader", identity.room_id, paths)
 
-    async def assert_default(choice: str | None) -> None:
+    async def assert_default(choice: str | None, selected: str = "") -> None:
         run = toolkit_offers(delegate, "run_subagent").parameters["properties"]["model"]["description"]
         write = toolkit_offers(workflow, "workflow_write").parameters["properties"]["source"]["description"]
         help_text = await workflow.workflow_read(action="help")
-        marker = " [self-copy default]"
+        marker = f" [self-copy default{selected}]"
         for text in (run, write, help_text):
             if choice is None:
-                assert marker not in text
+                assert " [self-copy default" not in text
                 assert "fast[" not in text
             else:
                 assert text.count(marker) == 1
@@ -150,6 +150,8 @@ async def test_self_copy_catalogs_mark_the_scoped_default(tmp_path: Path, restri
     )
     with tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=identity)):
         await assert_default("fast[*high]")
+        config.models["fast"].reasoning = ReasoningConfig(levels=["low", "high"], default="low")
+        await assert_default("fast[*low|high]", ": fast@high")
         caller.allowed_subagent_models = ["default", "plain"]
         await assert_default(None)
         caller.default_subagent_model = "default"

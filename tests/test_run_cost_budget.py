@@ -12,6 +12,7 @@ from mindroom.budgets.run_budget import (
     RunCostBudget,
     RunCostMeterSnapshot,
     WallTimeBudget,
+    caller_budget_headroom,
     current_run_cost_budget,
     lookup_workflow_budget_binding,
     mark_workflow_budget_stopped,
@@ -20,7 +21,6 @@ from mindroom.budgets.run_budget import (
     unregister_workflow_budget,
     workflow_budget_reporting,
     workflow_budget_status,
-    workflow_budget_stopped,
 )
 
 
@@ -52,7 +52,6 @@ def test_observed_spend_is_a_floor_only_on_the_outer_ledger() -> None:
         remaining_usd=pytest.approx(0.3),
         self_usd=0.0,
         subagents_usd=0.1,
-        unattributed_usd=0.0,
         partial=True,
         child_pool_usd=0.4,
         child_pool_spent_usd=0.1,
@@ -66,12 +65,12 @@ def test_observed_spend_is_a_floor_only_on_the_outer_ledger() -> None:
         remaining_usd=pytest.approx(0.1),
         self_usd=0.0,
         subagents_usd=0.1,
-        unattributed_usd=0.8,
         partial=True,
         child_pool_usd=0.4,
         child_pool_spent_usd=0.1,
         headroom_partial=True,
     )
+    assert send.meter_snapshot().unattributed_usd == pytest.approx(0.8)
     assert send.meter_snapshot().child_remaining_usd == pytest.approx(0.1)
     send.record_spend("root", 1, is_child=False)
     assert session.total_spend_usd == pytest.approx(1.1)
@@ -92,7 +91,7 @@ def test_meter_finds_the_exhausted_pool_separately_from_the_run_ledger() -> None
     assert (meter.spent_usd, meter.limit_usd, meter.remaining_usd) == (0.5, 2, 1.5)
     assert (meter.self_usd, meter.subagents_usd) == (0.25, 0.25)
     assert (meter.child_pool_spent_usd, meter.child_pool_usd) == (1, 1)
-    assert meter.child_remaining_usd == send.remaining_child_usd == 0
+    assert meter.child_remaining_usd == send.remaining_for_child(None) == 0
     status = send.format_budget_status(stop=send.child_admission_limit(None))
     assert status["limiting_scope"] == "child_pool"
     assert (status["child_spend_usd"], status["child_pool_cap_usd"], status["child_remaining_usd"]) == (1, 1, 0)
@@ -111,6 +110,22 @@ def test_unknown_spend_on_a_nonbinding_ledger_still_bounds_effective_headroom() 
     assert meter.headroom_partial
 
 
+def test_lower_reconciled_price_clears_partial_without_reducing_spend() -> None:
+    """A lower final price clears the provisional plus marker on both send and session ledgers."""
+    session = RunCostBudget(2)
+    send = session.for_send(1, 1)
+    send.record_spend("request", 0.25, is_child=False, unknown=True)
+    assert send.meter_snapshot().partial
+    assert send.meter_snapshot().headroom_partial
+
+    send.record_spend("request", 0.20, is_child=False)
+    for budget in (send, session):
+        meter = budget.meter_snapshot()
+        assert meter.spent_usd == 0.25
+        assert not meter.partial
+        assert not meter.headroom_partial
+
+
 def test_meter_distinguishes_unpriced_spend_from_observed_zero() -> None:
     """Unknown spend still reports the cap; a zero observation is not the absence of one."""
     budget = RunCostBudget(1)
@@ -122,10 +137,9 @@ def test_meter_distinguishes_unpriced_spend_from_observed_zero() -> None:
 
 
 def test_partial_spend_clears_only_when_its_source_reconciles() -> None:
-    """A stale subtotal, a no-usage observation, and another key cannot clear a partial cost."""
+    """A no-usage observation and another key cannot clear a partial cost."""
     budget = RunCostBudget(1)
     budget.record_spend("root", 0.1, is_child=False, unknown=True)
-    budget.record_spend("root", 0.05, is_child=False)
     budget.record_spend("root", None, is_child=False)
     budget.record_spend("child", 0.2, is_child=True)
     assert budget.meter_snapshot().partial
@@ -165,7 +179,7 @@ def test_cumulative_own_spend_is_monotonic_across_parallel_branches() -> None:
 
     assert budget.child_spend_usd == pytest.approx(0.75)
     assert budget.total_spend_usd == pytest.approx(0.85)
-    assert budget.children_exhausted
+    assert budget.remaining_for_child(None) == 0
     assert budget.remaining_run_usd == pytest.approx(0.15)
 
 
@@ -176,7 +190,7 @@ def test_fair_share_includes_grandchildren_and_moves_when_siblings_finish() -> N
         budget.register_child(key, branch, None)
     budget.record_spend("left", 0.15, is_child=True)
     budget.record_spend("grandchild", 0.24, is_child=True)
-    assert not budget.children_exhausted
+    assert budget.remaining_for_child(None) > 0
     assert budget.child_limit_decision("grandchild", request_index=1)[0] == "wrap_up"
     assert budget.child_limit_decision("grandchild", request_index=2)[0] == "stop"
     assert budget.child_limit_decision("left", request_index=1)[0] == "wrap_up"
@@ -373,8 +387,7 @@ def test_workflow_report_retains_a_branch_stop_with_general_headroom() -> None:
             budget.record_spend("left", 1.7, is_child=True)
         finally:
             unregister_workflow_budget("workflow", token)
-        assert workflow_budget_stopped("workflow")
-        status = workflow_budget_status("workflow", caller_remaining_usd=budget.remaining_child_usd)
+        status = workflow_budget_status("workflow")
         assert status is not None
         assert status["limiting_scope"] == "branch_share"
         assert (status["binding_spend_usd"], status["binding_cap_usd"], status["binding_remaining_usd"]) == (
@@ -383,9 +396,10 @@ def test_workflow_report_retains_a_branch_stop_with_general_headroom() -> None:
             0,
         )
         assert status["child_spend_usd"] == 1.6
+        status |= caller_budget_headroom(budget.remaining_for_child(None))
         assert status["child_remaining_usd"] == pytest.approx(1.3)
         assert status["can_admit_children"] is True
-    assert not workflow_budget_stopped("workflow")
+    assert workflow_budget_status("workflow") is None
 
 
 def test_workflow_report_keeps_node_cap_details_and_workflow_headroom_separate() -> None:
@@ -406,8 +420,9 @@ def test_workflow_report_keeps_node_cap_details_and_workflow_headroom_separate()
             budget.unregister_child("node")
         finally:
             unregister_workflow_budget("workflow", token)
-        status = workflow_budget_status("workflow", caller_remaining_usd=budget.remaining_for_child("caller"))
+        status = workflow_budget_status("workflow")
         assert status is not None
+        status |= caller_budget_headroom(budget.remaining_for_child("caller"))
         assert status["limiting_scope"] == "explicit_cap"
         assert (status["explicit_cap_usd"], status["explicit_spend_usd"]) == (0.1, 0.092)
         assert status["explicit_remaining_usd"] == pytest.approx(0.008)

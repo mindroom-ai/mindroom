@@ -4,11 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
-from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, get_args
+from typing import TYPE_CHECKING, Any
 
 from mindroom.agent_loop.model_loop import ContinueText, PassText
 from mindroom.approval.tool_approval import resolve_tool_approval_approver
@@ -20,13 +18,15 @@ from mindroom.budgets.run_budget import (
     format_usd,
     format_wall_time,
 )
-from mindroom.constants import MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY, OWNER_RUN_METADATA_KEY
+from mindroom.constants import MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY
 from mindroom.goal_mode import (
     GOAL_CONTINUATION_NOTICE_TEXT,
     GOAL_INSTRUCTIONS,
+    GOAL_STATUSES,
     GoalStatus,
+    observed_goal_owner,
     recorded_goal_status,
-    successful_goal_call,
+    stamp_goal_owner,
 )
 from mindroom.hooks.enrichment import continuation_notice_message
 from mindroom.hooks.types import EnrichmentItem
@@ -39,6 +39,8 @@ from mindroom.tool_system.tool_function import AdaptedToolkit, BoundToolRun, Too
 from mindroom.tool_system.tool_schema import closed_parameters
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from mindroom.agent_loop.model_loop import ContinueAfterTextHook, LoopState, TextContinuation
     from mindroom.agent_loop.tools import NestedToolHost
     from mindroom.config.main import Config
@@ -80,17 +82,15 @@ class OwnerRun:
 
     def observe(self, record: AnyRunRecord | None) -> OwnerRun:
         """Only a successful native call by this invocation's owner can fulfill its option."""
-        metadata = (record.metadata or {}).get(OWNER_RUN_METADATA_KEY) if record is not None else None
         if (
             not self.fulfilled
-            and isinstance(metadata, Mapping)
-            and metadata.get("invocation") == self.invocation
-            and metadata.get("option") == self.option
             and record is not None
-            and (completed := successful_goal_call(record)) is not None
+            and (owner := observed_goal_owner(record)) is not None
+            and owner["invocation"] == self.invocation
+            and owner["option"] == self.option
+            and owner.get("fulfilled") is True
         ):
-            status = recorded_goal_status((completed.tool_args or {}).get("status"))
-            return replace(self, fulfilled=True, goal_status=status)
+            return replace(self, fulfilled=True, goal_status=recorded_goal_status(owner.get("goal_status")))
         return self
 
 
@@ -128,37 +128,31 @@ def can_offer_goal_start(
 
 def owner_run_metadata(metadata: Mapping[str, Any] | None, owner: OwnerRun | None) -> dict[str, Any]:
     """Stamp only the option of the new attempt, never a marker inherited from input metadata."""
-    result = dict(metadata or {})
-    result.pop(OWNER_RUN_METADATA_KEY, None)
+    marker = None
     if owner is not None:
-        result[OWNER_RUN_METADATA_KEY] = {
+        marker = {
             "option": owner.option.value,
             "invocation": owner.invocation,
             "fulfilled": owner.fulfilled,
             "goal_status": owner.goal_status,
             **({"objective": owner.objective} if owner.objective is not None else {}),
         }
-    return result
+    return stamp_goal_owner(metadata, marker)
 
 
 def restore_owner_run(record: AnyRunRecord) -> OwnerRun | None:
     """Restore the closed state and check the owner's own durable native receipts."""
-    value = (record.metadata or {}).get(OWNER_RUN_METADATA_KEY)
-    if record.parent_run_id is not None or not isinstance(value, Mapping):
+    if (owner := observed_goal_owner(record)) is None:
         return None
-    option = next((option for option in OwnerRunOption if option.value == value.get("option")), None)
-    invocation = value.get("invocation")
-    if option is None or not isinstance(invocation, str) or not invocation:
-        return None
-    objective = value.get("objective")
-    fulfilled = value.get("fulfilled") is True
+    objective = owner.get("objective")
+    fulfilled = owner.get("fulfilled") is True
     return OwnerRun(
-        option,
-        invocation,
+        OwnerRunOption.GOAL,
+        owner["invocation"],
         fulfilled=fulfilled,
         objective=objective if isinstance(objective, str) and objective.strip() else None,
-        goal_status=recorded_goal_status(value.get("goal_status")) if fulfilled else None,
-    ).observe(record)
+        goal_status=recorded_goal_status(owner.get("goal_status")) if fulfilled else None,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,7 +165,6 @@ class OwnerRunEffects:
 
 
 NO_OWNER_EFFECTS = OwnerRunEffects()
-_GOAL_RECEIPT_FACTS = ContextVar("goal_receipt_facts", default="")
 
 
 def _goal_receipt_facts(host: NestedToolHost) -> str:
@@ -183,7 +176,7 @@ def _goal_receipt_facts(host: NestedToolHost) -> str:
     runtime = get_tool_runtime_context() or get_detached_requester_context()
     if (budget := current_run_cost_budget()) is not None:
         if runtime is not None:
-            # Refresh just this attempt's cumulative charge; the ledger retains earlier attempts and children.
+            # Headless sends normally charge at ToolStarted; direct dispatch can supply a ledger without that hook.
             cost, unknown, _ = price_run_usage(
                 record.metrics,
                 record.provider_calls,
@@ -213,12 +206,18 @@ def _goal_receipt_facts(host: NestedToolHost) -> str:
 
 def _bind_goal_run(host: NestedToolHost) -> BoundToolRun:
     async def bind(call: ToolCall, call_next: ToolNext) -> object:
-        # Native dispatch already settled the model request that issued the call.
-        token = _GOAL_RECEIPT_FACTS.set(_goal_receipt_facts(host))
-        try:
-            return await call_next(call.arguments)
-        finally:
-            _GOAL_RECEIPT_FACTS.reset(token)
+        facts = _goal_receipt_facts(host)
+        result = await call_next(call.arguments)
+        if not isinstance(result, str):
+            return result
+        if facts:
+            result += f" at {facts}"
+        if (current := current_conversation()) is not None:
+            runtime, key = current
+            result += f"; active jobs: {await runtime.active_job_count(key)}"
+            if ended := await current_ended_jobs():
+                result += f", uncollected jobs: {len(ended)}"
+        return result
 
     return BoundToolRun(middleware=bind)
 
@@ -227,15 +226,7 @@ async def _complete_goal(status: GoalStatus | None = None) -> str | ToolOutcome:
     """Close the current goal with its outcome before the final response."""
     if status is not None and recorded_goal_status(status) is None:
         return ToolOutcome(content="status must be achieved, partial, or blocked, or omitted.", is_error=True)
-    receipt = "Goal closed" if status is None else f"Goal closed as {status}"
-    if facts := _GOAL_RECEIPT_FACTS.get():
-        receipt += f" at {facts}"
-    if (current := current_conversation()) is not None:
-        runtime, key = current
-        receipt += f"; active jobs: {await runtime.active_job_count(key)}"
-        if ended := await current_ended_jobs():
-            receipt += f", uncollected jobs: {len(ended)}"
-    return receipt
+    return "Goal closed" if status is None else f"Goal closed as {status}"
 
 
 _GOAL_TOOL_OFFER = OwnerToolOffer(
@@ -251,7 +242,7 @@ _GOAL_TOOL_OFFER = OwnerToolOffer(
                         "type": "object",
                         "properties": {
                             "status": {
-                                "anyOf": [{"type": "string", "enum": list(get_args(GoalStatus))}, {"type": "null"}],
+                                "anyOf": [{"type": "string", "enum": list(GOAL_STATUSES)}, {"type": "null"}],
                             },
                         },
                     },

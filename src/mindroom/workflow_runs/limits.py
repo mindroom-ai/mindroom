@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field, replace
@@ -12,8 +13,13 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.budgets.limits import limit_reached, validate_max_cost_usd
-from mindroom.budgets.run_budget import BudgetLimit, lookup_workflow_budget_binding, workflow_budget_stopped
+from mindroom.budgets.run_budget import (
+    BudgetLimit,
+    lookup_workflow_budget_binding,
+    workflow_budget_status,
+)
 from mindroom.delegation.cost import receive_subagent_cost
+from mindroom.delegation.lifecycle import budget_for_child_admission, receiving_budget_status
 from mindroom.delegation.state import SubagentPersona
 from mindroom.workflow_runs.graph import AGENT_KINDS, redacted_title
 from mindroom.workflow_runs.models import LIVE_NODE_STATES, TERMINAL_RUN_STATES, WorkflowRunState
@@ -22,11 +28,14 @@ from mindroom.workflow_runs.store import WorkflowRunStoreError, sum_usage
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Mapping, Sequence
 
+    from mindroom.budgets.run_budget import BudgetStatus
+    from mindroom.config.main import Config
     from mindroom.tool_system.runtime_context import ToolExecutionContext
     from mindroom.workflow_runs.models import WorkflowNode, WorkflowRun
     from mindroom.workflow_runs.store import UsageSummary, UsageTotals, WorkflowRunStore
 
 __all__ = [
+    "WorkflowBudgetCutoff",
     "WorkflowLimits",
     "budget_exceeded",
     "ceiling",
@@ -34,11 +43,12 @@ __all__ = [
     "fits_ceiling",
     "node_runtime_facts",
     "receive_workflow_attempt_cost",
+    "received_workflow_budget_stop",
     "run_usage",
     "run_usage_with_breakdown",
     "usd",
     "workflow_cost_limit",
-    "workflow_result_metadata",
+    "workflow_delivery",
     "workflow_runtime_facts",
 ]
 
@@ -396,7 +406,7 @@ def workflow_runtime_facts(
     facts = _runtime_facts(run.state.value, duration_seconds(run.created_at, run.finished_at), usage)
     if (
         run.budget_stop is not None
-        or workflow_budget_stopped(run.run_id)
+        or workflow_budget_status(run.run_id) is not None
         or any(node.attempt == run.attempt and node.links.get("stop_reason") == "cost_limit" for node in nodes)
     ):
         facts["stop_reason"] = "cost_limit"
@@ -405,23 +415,54 @@ def workflow_runtime_facts(
     return facts
 
 
-def workflow_result_metadata(store: WorkflowRunStore, run: WorkflowRun) -> dict[str, object]:
-    """Summarize the run and a bounded list of its current nodes beside the unmodified report."""
+def received_workflow_budget_stop(
+    config: Config,
+    run_id: str,
+    *,
+    parent_workflow_id: str | None = None,
+) -> BudgetStatus | None:
+    """Project an inline stop for the model or script receiving that result."""
+    if (facts := workflow_budget_status(run_id)) is None:
+        return None
+    budget, _, scope = budget_for_child_admission(config, parent_workflow_id=parent_workflow_id)
+    return receiving_budget_status(budget, workflow_scope=scope, captured=facts)
+
+
+def workflow_delivery(
+    store: WorkflowRunStore,
+    run: WorkflowRun,
+    *,
+    report: str | None = None,
+    stop: BudgetStatus | None = None,
+) -> str:
+    """Serialize Matrix or headless delivery; headless omits the display report and exposes errors separately."""
+    if report is None:
+        outcome = {"report": run.result} if run.state is WorkflowRunState.COMPLETED else {"error": run.error}
+    else:
+        raw = run.outcome_text()
+        outcome = {"report": raw, **({"notice": report.removesuffix(f"\n\n{raw}")} if report != raw else {})}
     nodes = [node for node in store.nodes(run.run_id, light=True) if not node.stale and node.kind != "group"]
     used = store.usage_summary(
         run.run_id,
         attempt=run.attempt,
         current_generations={node.key: node.generation for node in nodes},
     )
-    return {
-        "runtime": workflow_runtime_facts(run, run_usage(store, run.run_id, root_summary=used), nodes),
-        "nodes": [
-            {"id": f"n{node.seq}", "kind": node.kind, **node_runtime_facts(node, used.by_node.get(node.key, {}))}
-            for node in nodes[:_RESULT_NODES]
-        ],
-        "node_count": len(nodes),
-        "details": 'Use workflow_read(action="get", nodes="all") or workflow_read(action="node") with this run_id.',
-    }
+    return json.dumps(
+        {
+            "run_id": run.run_id,
+            "status": run.state.value,
+            **outcome,
+            "runtime": workflow_runtime_facts(run, run_usage(store, run.run_id, root_summary=used), nodes),
+            "nodes": [
+                {"id": f"n{node.seq}", "kind": node.kind, **node_runtime_facts(node, used.by_node.get(node.key, {}))}
+                for node in nodes[:_RESULT_NODES]
+            ],
+            "node_count": len(nodes),
+            "details": 'Use workflow_read(action="get", nodes="all") or workflow_read(action="node") with this run_id.',
+            **({"budget_stopped": stop} if stop is not None else {}),
+        },
+        ensure_ascii=False,
+    )
 
 
 def workflow_cost_limit(value: object) -> float | None:

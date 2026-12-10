@@ -4375,6 +4375,7 @@ depends_on = [
     "mindroom.background_tasks",
     "mindroom.budgets.limits",
     "mindroom.delegation.cost",
+    "mindroom.delegation.lifecycle",
     "mindroom.delegation.state",
     "mindroom.workflow_runs.graph",
     "mindroom.workflow_runs.models",
@@ -4392,11 +4393,12 @@ expose = [
     "fits_ceiling",
     "node_runtime_facts",
     "receive_workflow_attempt_cost",
+    "received_workflow_budget_stop",
     "run_usage",
     "run_usage_with_breakdown",
     "usd",
     "workflow_cost_limit",
-    "workflow_result_metadata",
+    "workflow_delivery",
     "workflow_runtime_facts",
 ]
 
@@ -14417,6 +14419,7 @@ visibility = [
     "mindroom.agents",
     "mindroom.custom_tools.subagent_parent",
     "mindroom.custom_tools.workflow",
+    "mindroom.tool_jobs.consumption",
     "mindroom.custom_tools.workflow_peers",
     "mindroom.ai",
     "mindroom.custom_tools.delegate",
@@ -14431,6 +14434,7 @@ visibility = [
     "mindroom.loop_hooks",
     "mindroom.workflow_runs.agent_nodes",
     "mindroom.workflow_runs.engine",
+    "mindroom.workflow_runs.limits",
     "mindroom._headless_workflow",
     "mindroom.headless",
     "mindroom.workflow_runs.start",
@@ -15591,6 +15595,7 @@ path = "mindroom.tool_jobs.consumption"
 depends_on = [
     "mindroom.budgets.run_budget",
     "mindroom.constants",
+    "mindroom.delegation.lifecycle",
     "mindroom.delegation.parent_updates",
     "mindroom.llm",
     "mindroom.tool_jobs.execution_authority",
@@ -16121,7 +16126,6 @@ expose = [
     "format_wall_time",
     "lookup_workflow_budget_binding",
     "mark_workflow_budget_stopped",
-    "record_workflow_budget_stop",
     "register_workflow_budget",
     "run_cost_budget_scope",
     "unregister_workflow_budget",
@@ -16129,7 +16133,6 @@ expose = [
     "wall_time_budget_scope",
     "workflow_budget_reporting",
     "workflow_budget_status",
-    "workflow_budget_stopped",
 ]
 
 [[modules]]
@@ -21437,6 +21440,7 @@ depends_on = ["mindroom.constants"]
 path = "mindroom.delegation.parent_updates"
 depends_on = [
     "mindroom.tool_system.runtime_context",
+    "mindroom.tool_system.output_files",
     "mindroom.redaction",
     "mindroom.delegation.state",
     "mindroom.attachments.storage",

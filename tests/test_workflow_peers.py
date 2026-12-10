@@ -389,6 +389,32 @@ async def test_mail_only_continuation_keeps_fallback_answer_if_mail_does_not_fit
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("replace_answer", [False, True], ids=["rejected-mail", "valid-replacement"])
+async def test_peer_continuation_does_not_promote_a_cutoff_draft(stack: WorkflowStack, *, replace_answer: bool) -> None:
+    """A rejected optional tail leaves the initial output_limit in force; a valid revision clears it."""
+
+    async def send_mail() -> None:
+        await stack.result("@1", "send", {"to": "designer", "text": "Use green"})
+
+    async def reject_mail() -> None:
+        msg = "The request exceeds the provider's context window"
+        raise ContextWindowExceeded(msg, provider="scripted", status_code=400)
+
+    draft = TurnCompleted(message=Message(role="assistant", content="Use blu"), stop_reason="output_limit")
+    model = stack.child_script(
+        [Await(send_mail), draft],
+        answer("Use green") if replace_answer else [Await(reject_mail)],
+    )
+    args = {"prompt": "Pick a color", "name": "designer"}
+    if replace_answer:
+        assert await stack.result("@0", "agent", args, {"name": "designer"}) == "Use green"
+    else:
+        with pytest.raises(NodeFailed, match="output_limit"):
+            await stack.result("@0", "agent", args, {"name": "designer"})
+    assert _delivered_mail(model.requests[1]) == ["Use green"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("fallback_count", [0, 1, 2], ids=["single-route", "exhausted", "another-route"])
 @pytest.mark.parametrize("terminal_stop", [False, True], ids=["exception", "terminal-stop"])
 async def test_mail_only_continuation_handles_provider_context_rejection(

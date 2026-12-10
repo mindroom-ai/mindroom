@@ -3,17 +3,25 @@
 from __future__ import annotations
 
 import json
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from mindroom.background_tasks import run_coroutine_until_complete
-from mindroom.budgets.run_budget import caller_budget_headroom, current_run_cost_budget
+from mindroom.budgets.run_budget import current_run_cost_budget
 from mindroom.constants import JOB_ACKNOWLEDGED_BY_KEY, WORKFLOW_RECEIPT_PREFIX
 from mindroom.delegation.background import DELEGATION_VETOED_KEY, delegation_child
 from mindroom.delegation.cost import receive_subagent_cost
-from mindroom.delegation.parent_updates import grant_parent_attachments, parent_channel_result
+from mindroom.delegation.lifecycle import receiving_budget_status, running_child_id
+from mindroom.delegation.parent_updates import (
+    append_result_note,
+    decode_result_envelope,
+    grant_parent_attachments,
+    output_receipt,
+    render_parent_handoff,
+    undelivered_updates,
+)
 from mindroom.llm.runs import RunRecord, TeamRunRecord
 from mindroom.logging_config import get_logger
 from mindroom.session_storage.lanes import run_session_storage_operation
@@ -71,38 +79,24 @@ def job_failure_text(value: Any, payload: ToolResultPayload) -> str:  # noqa: AN
     return str(payload.error or (value.content if isinstance(value, ToolValue) else value) or _JOB_FAILED_TEXT)
 
 
-def _is_output_receipt(value: object) -> bool:
-    if isinstance(value, str) and value.lstrip().startswith("{"):
-        with suppress(ValueError, RecursionError):
-            value = json.loads(value)
-    if saved_output_envelope(value) is not None:
-        return True
-    # Redirect errors are structured receipts too.
-    return (
-        isinstance(value, dict)
-        and value.keys() == {"mindroom_tool_output"}
-        and isinstance(receipt := value["mindroom_tool_output"], dict)
-        and receipt.get("status") == "error"
-    )
-
-
 def _with_parent_handoff(job: BackgroundJob, payload: ToolResultPayload) -> ToolResultPayload:
     state = parent_channel(job)
     if not state.updates and not state.attachment_ids:
         return payload
-    if _is_output_receipt(payload.value) or _is_output_receipt(payload.error):
+    completed = job.status == "completed"
+    text = str(payload.value or "") if completed else job_failure_text(payload.value, payload)
+    value, error = decode_result_envelope(payload.value), decode_result_envelope(payload.error)
+    if output_receipt(value) is not None or output_receipt(error) is not None:
         # The delegation saved its handoff with the file. Keep the receipt parseable as-is.
         grant_parent_attachments(state.attachment_ids)
         return payload
-    if job.status == "completed":
-        text = parent_channel_result(state, str(payload.value or ""), delegation_envelope=job.kind == "delegation")
-        return replace(payload, value=text)
-    text = parent_channel_result(
-        state,
-        job_failure_text(payload.value, payload),
-        delegation_envelope=job.kind == "delegation",
-    )
-    return replace(payload, error=text)
+    note = render_parent_handoff(undelivered_updates(state), state.attachment_ids)
+    envelope = value if completed or not payload.error else error
+    if note and job.kind == "delegation" and (delivery := append_result_note(envelope, note, field="handoff")):
+        text = delivery
+    else:
+        text = "\n\n".join(filter(None, (text, note)))
+    return replace(payload, value=text) if completed else replace(payload, error=text)
 
 
 def job_outcome(job: BackgroundJob, value: Any, payload: ToolResultPayload) -> Any:  # noqa: ANN401 - A consumed job's value.
@@ -423,21 +417,20 @@ def _receive_cost(item: _StagedPayload) -> None:
         key, usd, unknown = item.subagent_cost
         receive_subagent_cost(key, usd, unknown)
         if item.job.kind == "workflow" and (budget := current_run_cost_budget()) is not None:
-            budget.record_spend(key, usd, is_child=True, unknown=unknown)
+            budget.record_spend(key, usd, is_child=True, unknown=unknown, parent=running_child_id())
 
 
-def _received_value(item: _StagedPayload, headroom: BudgetStatus) -> Any:  # noqa: ANN401 - A job's value.
+def _received_value(item: _StagedPayload, caller: BudgetStatus) -> Any:  # noqa: ANN401 - A job's value.
     value = item.payload.value
-    if item.job.kind == "workflow" and isinstance(value, str):
-        with suppress(ValueError, RecursionError):
-            result = json.loads(value)
-            if (
-                isinstance(result, dict)
-                and "run_id" in result
-                and isinstance(stop := result.get("budget_stopped"), dict)
-            ):
-                result["budget_stopped"] = stop | headroom
-                return json.dumps(result, ensure_ascii=False)
+    if (
+        item.job.kind == "workflow"
+        and isinstance(value, str)
+        and (result := decode_result_envelope(value)) is not None
+        and "run_id" in result
+        and isinstance(stop := result.get("budget_stopped"), dict)
+    ):
+        result["budget_stopped"] = caller | stop
+        return json.dumps(result, ensure_ascii=False)
     return value
 
 
@@ -509,10 +502,8 @@ class StagedConsumptions:
         )
         accepted: dict[str, dict[str, Any]] = {}
         # Project the whole delivery (collect can return several jobs) before writing it or committing its receipts.
-        remaining = None
-        if (budget := current_run_cost_budget()) is not None and any(
-            item.job.kind == "workflow" for item in self._items
-        ):
+        caller = {}
+        if any(item.job.kind == "workflow" for item in self._items):
             receipts = {
                 key: usd
                 for item in self._items
@@ -520,11 +511,10 @@ class StagedConsumptions:
                 for key, usd, _ in (item.subagent_cost,)
                 if usd is not None
             }
-            remaining = budget.remaining_after_child_receipts(receipts)
-        headroom = caller_budget_headroom(remaining)
+            caller = receiving_budget_status(current_run_cost_budget(), pending_receipts=receipts)
         prepared = []
         for item in self._items:
-            value = _received_value(item, headroom)
+            value = _received_value(item, caller)
             if staged_state is not None:
                 value = _merge_session_state(staged_state, value, item.job, item.payload, accepted)
             prepared.append(PreparedConsumption(job=item.job, value=value, payload=item.payload))

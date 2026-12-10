@@ -222,11 +222,14 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
     def _build_run_subagent_description(self) -> str:
         """Build the model-facing function description with this caller's allowlist."""
         available_targets = ", ".join(self._delegate_to)
-        thread = "No new Matrix thread." if self._background_jobs_available() else "Waits inline; no new Matrix thread."
+        matrix = self._execution_identity is None or self._execution_identity.channel == "matrix"
+        mode = "" if self._background_jobs_available() else "Waits inline. "
+        if matrix:
+            mode = "No new Matrix thread. " if not mode else "Waits inline; no new Matrix thread. "
         return (
             f"Fresh child; allowed: {available_targets}. Keeps configured tools/workspace/memory, not this conversation. "
-            f"{thread} Returns answer, stable subagent ID and audit ref. Continue with continue_subagent; "
-            "model/mode/prompt persist. Matrix approvals pause the child."
+            f"{mode}Returns answer, stable subagent ID and audit ref. Continue with continue_subagent; "
+            "model/mode/prompt persist." + (" Matrix approvals pause the child." if matrix else "")
         )
 
     async def run_subagent(

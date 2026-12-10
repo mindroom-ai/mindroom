@@ -366,6 +366,7 @@ _.fire  # Plugin testing API, called by plugins' tests (src/mindroom/plugin_test
 _.command_name  # Public CommandContext field read by plugin command handlers (src/mindroom/command_registry.py)
 _.get_code  # importlib loader method the import system calls (src/mindroom/tool_system/plugin_imports.py)
 _.create_module  # importlib loader method the import system calls (src/mindroom/tool_system/plugin_imports.py)
+_.record_observed_total_usd  # Public RunCostBudget method for headless hosts (src/mindroom/budgets/run_budget.py)
 _.parent_subagent_id  # Public HeadlessRun field that request_headers callers read (src/mindroom/headless.py)
 _.workflow_node_label  # Public HeadlessRun lineage field (src/mindroom/headless.py)
 _.workflow_node_name  # Public HeadlessRun lineage field (src/mindroom/headless.py)

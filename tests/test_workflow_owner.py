@@ -86,10 +86,10 @@ async def test_resume_call_delivered_again_after_its_run_ended_returns_that_repo
     await stack.until(lambda: _run(stack).attempt == 2)
     assert await stack.result("@0", "tool", _A) == "appended"
     await stack.finish_attempt(result="the second report")
-    assert await call == "the second report"
+    assert json.loads(await call)["report"] == "the second report"
     ended = stack.status(stack.run_id)
 
-    assert await stack.call("workflow_write", action="resume", **resume) == "the second report"
+    assert json.loads(await stack.call("workflow_write", action="resume", **resume))["report"] == "the second report"
 
     assert stack.status(stack.run_id) == ended
     assert (stack.counting_tool.lines, len(stack.scripts.launched)) == (["a", "a"], 2)
@@ -113,14 +113,14 @@ async def test_resume_call_delivered_again_after_a_later_resume_ended_returns_it
     await stack.until(lambda: _run(stack).attempt == 2)
     assert await stack.result("@0", "tool", _A) == "appended"
     await stack.finish_attempt(result="the second report")
-    assert await call == "the second report"
+    assert json.loads(await call)["report"] == "the second report"
     later = asyncio.create_task(
         stack.call("workflow_write", action="resume", depth=1, call_id="a-later-resume", run_id=stack.run_id),
     )
     await stack.until(lambda: _run(stack).attempt == 3)
     assert (await stack.submit("@0", "tool", _A)).cached
     await stack.finish_attempt(result="the third report")
-    assert await later == "the third report"
+    assert json.loads(await later)["report"] == "the third report"
     ended = stack.status(stack.run_id)
 
     assert await stack.call("workflow_write", action="resume", **resume) == "the second report"
@@ -134,7 +134,7 @@ async def test_resume_call_delivered_again_after_a_later_resume_ended_returns_it
     # Only the call the run was last taken from keeps its report: a run does not grow with each resume of it.
     assert [report for report in _run(stack).claims.values() if report] == ["the third report"]
     await stack.finish_attempt(result="the fourth report")
-    assert await last == "the fourth report"
+    assert json.loads(await last)["report"] == "the fourth report"
 
 
 @pytest.mark.asyncio
@@ -155,7 +155,7 @@ async def test_owner_that_a_store_upgrade_left_unrecorded_is_remembered_when_the
     await stack.until(lambda: _run(stack).attempt == 2)
     assert await stack.result("@0", "tool", _A) == "appended"
     await stack.finish_attempt(result="the second report")
-    assert await call == "the second report"
+    assert json.loads(await call)["report"] == "the second report"
     # What the upgrade of a store without `claims` leaves: the run's owner, and no record of who took it.
     set_run(stack.store, stack.run_id, claims={})
     later = asyncio.create_task(
@@ -164,7 +164,7 @@ async def test_owner_that_a_store_upgrade_left_unrecorded_is_remembered_when_the
     await stack.until(lambda: _run(stack).attempt == 3)
     assert (await stack.submit("@0", "tool", _A)).cached
     await stack.finish_attempt(result="the third report")
-    assert await later == "the third report"
+    assert json.loads(await later)["report"] == "the third report"
 
     assert await asyncio.wait_for(stack.call("workflow_write", action="resume", **resume), 5) == "the second report"
 
@@ -209,7 +209,7 @@ async def test_start_call_delivered_again_after_a_job_took_its_run_neither_stops
     await stack.until(lambda: [run.state for run in stack.store.list_runs()] == [WorkflowRunState.RUNNING])
     stack.run_id = stack.store.list_runs()[0].run_id
     await stack.finish_attempt(result="the first report")
-    assert await call == "the first report"
+    assert json.loads(await call)["report"] == "the first report"
     handle = json.loads(await stack.call("workflow_write", action="resume", run_id=stack.run_id))
     await stack.until(lambda: _run(stack).attempt == 2)
 
@@ -417,7 +417,7 @@ async def test_resume_call_delivered_again_while_its_run_still_runs_waits_for_th
     await asyncio.sleep(0.1)
     await stack.finish_attempt(result="the second report")
 
-    assert await asyncio.gather(*calls) == ["the second report", "the second report"]
+    assert [json.loads(value)["report"] for value in await asyncio.gather(*calls)] == ["the second report"] * 2
     assert len(stack.scripts.launched) == 2
 
 

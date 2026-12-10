@@ -24,7 +24,7 @@ from mindroom.cancellation import request_task_cancel
 from mindroom.config.models import ModelPricing
 from mindroom.constants import OWNER_RUN_METADATA_KEY
 from mindroom.delegation.cost import SubagentCost, receive_subagent_cost
-from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT, START_GOAL_TOOL_OFFER
+from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT, START_GOAL_TOOL_OFFER, persist_goal_outcome
 from mindroom.history.conversation_text import utterances
 from mindroom.history.mid_turn_compaction import _layout
 from mindroom.history.request_messages import build_resume_request
@@ -204,6 +204,17 @@ async def test_goal_records_the_native_status_after_invalid_values(status: str) 
     assert restored is not None
     assert restored.fulfilled
     assert restored.goal_status == status
+
+
+@pytest.mark.asyncio
+async def test_goal_completion_preserves_owner_metadata_extensions() -> None:
+    """Recording a receipt updates the existing invocation without dropping unrelated stored fields."""
+    model = ScriptedModel([calls(tool_call("complete_goal", "close")), answer("Final.")])
+    _, record = await _run_goal(model)
+    owner = record.metadata[OWNER_RUN_METADATA_KEY] | {"fulfilled": False, "extra": "kept"}
+    record.metadata[OWNER_RUN_METADATA_KEY] = owner
+    persist_goal_outcome(record)
+    assert record.metadata[OWNER_RUN_METADATA_KEY] == owner | {"fulfilled": True}
 
 
 @pytest.mark.asyncio

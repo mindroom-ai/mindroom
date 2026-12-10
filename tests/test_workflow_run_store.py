@@ -39,6 +39,7 @@ from mindroom.workflow_runs.models import (
     new_workflow_run_id,
     validated_workflow_run_id,
 )
+from mindroom.workflow_runs.postgres_backend import PostgresConnection
 from mindroom.workflow_runs.replay import DIRTY_DIGEST, node_digest
 from mindroom.workflow_runs.store import (
     InvocationCost,
@@ -954,6 +955,8 @@ def test_legacy_spend_is_charged_only_to_the_sole_original_owner(open_backend_st
     store.add_usage(_RUN_B, "@0", 1, 1, 1, {"cost_usd": 0.125})
     with store.write_transaction() as connection:
         connection.execute("DROP TABLE workflow_usage_owners")
+        if isinstance(connection, PostgresConnection):
+            connection.execute("UPDATE workflow_schema SET version = 1")
     store.close()
     store = open_backend_store(path)
     assert store.invocation_cost(_RUN_A, "first") == InvocationCost(0.375, False)

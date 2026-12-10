@@ -14,12 +14,7 @@ from uuid import uuid4
 
 from mindroom.background_tasks import run_blocking_or_compensate, run_blocking_until_complete
 from mindroom.budgets.limits import limit_reached
-from mindroom.budgets.run_budget import (
-    current_run_cost_budget,
-    workflow_budget_reporting,
-    workflow_budget_status,
-    workflow_budget_stopped,
-)
+from mindroom.budgets.run_budget import workflow_budget_reporting
 from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
 from mindroom.constants import (
     WORKFLOW_SCOPE_RECEIPT_PREFIX,
@@ -66,10 +61,11 @@ from mindroom.workflow_runs.limits import (
     duration_seconds,
     node_runtime_facts,
     receive_workflow_attempt_cost,
+    received_workflow_budget_stop,
     run_usage,
     run_usage_with_breakdown,
     workflow_cost_limit,
-    workflow_result_metadata,
+    workflow_delivery,
     workflow_runtime_facts,
 )
 from mindroom.workflow_runs.models import (
@@ -108,7 +104,6 @@ if TYPE_CHECKING:
 
     import nio
 
-    from mindroom.budgets.run_budget import BudgetStatus
     from mindroom.tool_jobs.runtime import BackgroundJob, ToolJobRuntime
     from mindroom.tool_system.runtime_context import ToolExecutionContext
     from mindroom.tool_system.tool_function import ToolFunction
@@ -359,20 +354,11 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             return await self._save(owner, run, name, description)
 
     async def _run_write(self, action: str, arguments: dict[str, Any]) -> str:
-        budget = current_run_cost_budget()
-        if budget is not None and budget.children_exhausted:
-            raise WorkflowRunStoreError(budget.child_refusal())
         if (context := _headless_context()) is not None:
             host = context.authority.workflow_host
             assert host is not None
             resume = partial(self._reopen_headless, arguments) if action == "resume" else None
-            report = await host.execute(context, arguments, self.limits, resume)
-            payload = json.loads(report)
-            stop = _received_workflow_budget_stop(context.config, payload["run_id"])
-            if stop is None:
-                return report
-            payload["budget_stopped"] = stop
-            return json.dumps(payload, ensure_ascii=False)
+            return await host.execute(context, arguments, self.limits, resume)
         return await (self._start(arguments) if action == "start" else self._resume(arguments))
 
     async def _start(self, arguments: dict[str, Any]) -> str:
@@ -774,26 +760,15 @@ async def _attend_inline(
         raise
 
 
-def _received_workflow_budget_stop(config: Config, run_id: str) -> BudgetStatus | None:
-    if not workflow_budget_stopped(run_id):
-        return None
-    outer = _outer_call()
-    # A script receives the result in its own workflow scope; a model receives it in its own turn.
-    caller, remaining, _ = budget_for_child_admission(config, parent_workflow_id=outer[0] if outer else None)
-    return workflow_budget_status(run_id, caller_remaining_usd=None if caller is None else remaining)
-
-
 async def _inline_delivery(engine: WorkflowEngine, run: WorkflowRun, config: Config, *, nested: bool) -> str:
     report = await engine.delivery(run)
     await receive_workflow_attempt_cost(engine.store, run, nested=nested)
-    stop = _received_workflow_budget_stop(config, run.run_id)
+    outer = _outer_call()
+    stop = received_workflow_budget_stop(config, run.run_id, parent_workflow_id=outer[0] if outer else None)
     # A script invoking another workflow as a tool still passes the report value back to that script.
     if nested and running_child_run() is None and stop is None:
         return report
-    result = await _workflow_delivery(engine, run, report)
-    if stop is not None:
-        result["budget_stopped"] = stop
-    return json.dumps(result, ensure_ascii=False)
+    return await run_blocking_until_complete(partial(workflow_delivery, engine.store, run, report=report, stop=stop))
 
 
 async def _resume_cost_limit(
@@ -815,7 +790,7 @@ async def _resume_cost_limit(
     if nested:
         return requested
     already = (await run_blocking_until_complete(run_usage, engine.store, run.run_id))["cost_usd"]
-    remaining = min(remaining, budget.remaining_child_usd)
+    remaining = min(remaining, budget.remaining_for_child(None))
     if remaining <= 0:
         raise WorkflowRunStoreError(budget.child_refusal())
     effective = run.max_cost_usd if requested is None else requested
@@ -1078,22 +1053,10 @@ async def _workflow_job_outcome(engine: WorkflowEngine, run: WorkflowRun) -> Bac
         raise ValueError(run.state)
     status = cast('Literal["completed", "failed", "cancelled", "interrupted"]', run.state.value)
     report = await engine.delivery(run)
-    result = await _workflow_delivery(engine, run, report)
-    if run.budget_stop is not None:
-        result["budget_stopped"] = run.budget_stop
-    text = json.dumps(result, ensure_ascii=False)
+    text = await run_blocking_until_complete(
+        partial(workflow_delivery, engine.store, run, report=report, stop=run.budget_stop),
+    )
     return BackgroundOutcome(status, report, encode_result_payload(ToolResultPayload(value=text)))
-
-
-async def _workflow_delivery(engine: WorkflowEngine, run: WorkflowRun, report: str) -> dict[str, object]:
-    raw = run.outcome_text()
-    return {
-        "run_id": run.run_id,
-        "status": run.state.value,
-        "report": raw,
-        **({"notice": report.removesuffix(f"\n\n{raw}")} if report != raw else {}),
-        **await run_blocking_until_complete(workflow_result_metadata, engine.store, run),
-    }
 
 
 def _node_metadata(node: WorkflowNode) -> dict[str, object]:

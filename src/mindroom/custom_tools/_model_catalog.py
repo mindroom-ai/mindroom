@@ -23,7 +23,7 @@ def _model_choice(
     model_id: str,
     pricing: ModelPricing | None,
     *,
-    is_default: bool,
+    self_copy_default: str | None,
 ) -> str:
     """Show an alias, its routed model ID, and its effective rates."""
     choice = name
@@ -32,8 +32,14 @@ def _model_choice(
         choice = f"{name}[{levels}]"
     if model_id != name:
         choice += f" ({model_id or 'unknown ID'})"
-    if is_default:
-        choice += " [self-copy default]"
+    if self_copy_default is not None:
+        _, _, effort = self_copy_default.partition("@")
+        selected = (
+            f": {self_copy_default}"
+            if effort and (model.reasoning is None or effort != model.reasoning.default)
+            else ""
+        )
+        choice += f" [self-copy default{selected}]"
     window = model.context_window
     context = "unknown" if window is None else (str(window) if window % 1000 else f"{window // 1000}k")
     rates = "unknown rates"
@@ -89,6 +95,7 @@ def format_model_catalog(
         priced = prices.get((identity.provider, identity.id))
         pricing = priced.pricing if priced is not None else None
         has_rates |= pricing is not None
-        choices.append(_model_choice(name, model, identity.id, pricing, is_default=name == alias))
+        default = default_model if name == alias else None
+        choices.append(_model_choice(name, model, identity.id, pricing, self_copy_default=default))
     units = " (rates in USD/1M tokens: input/output/cache-read/cache-write)" if has_rates else ""
     return f"{prefix}: {'; '.join(choices)}{units}."

@@ -11,6 +11,7 @@ from mindroom.attachments.storage import load_attachment
 from mindroom.delegation.state import DELEGATION_FUNCTIONS
 from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.output_files import saved_output_envelope
 from mindroom.tool_system.runtime_context import append_tool_runtime_attachment_id
 
 if TYPE_CHECKING:
@@ -26,11 +27,13 @@ __all__ = [
     "ParentUpdate",
     "append_result_note",
     "can_wake_for_blocker",
+    "decode_result_envelope",
     "grant_parent_attachments",
     "has_unseen_blocker",
     "latest_blocker_seq",
     "mark_blocker_woke",
     "mark_delivered",
+    "output_receipt",
     "parent_channel_result",
     "parse_parent_channel",
     "record_parent_update",
@@ -190,49 +193,58 @@ def render_parent_handoff(
     return "\n".join(lines)
 
 
+def decode_result_envelope(value: object) -> dict[str, Any] | None:
+    """Recognize a delivery that may already be decoded, without interpreting ordinary result text."""
+    if isinstance(value, str) and value.lstrip().startswith("{"):
+        with suppress(ValueError, RecursionError):
+            value = json.loads(value)
+    return value if isinstance(value, dict) else None
+
+
+def output_receipt(envelope: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Recognize a valid saved output or its redirect error, not an arbitrary result object."""
+    if (
+        envelope is not None
+        and envelope.keys() == {"mindroom_tool_output"}
+        and isinstance(output := envelope["mindroom_tool_output"], dict)
+        and (output.get("status") == "error" or saved_output_envelope(envelope) is not None)
+    ):
+        return output
+    return None
+
+
 def append_result_note(
-    text: str,
+    text: str | dict[str, Any] | None,
     note: str,
     *,
     field: Literal["handoff", "notices"],
     tool_name: str | None = None,
     saved_output: dict[str, object] | None = None,
 ) -> str | None:
-    """Put notes beside the tool's answer, distinguishing its own handoff from other jobs' notices."""
-    if not text.lstrip().startswith("{"):
+    """Add a note to a recognized delivery, optionally already decoded, without changing the original."""
+    # Some tools render their typed saved file receipt with str(dict), not as JSON.
+    receipt_repr = saved_output is not None and text == str(saved_output)
+    envelope = saved_output if receipt_repr else decode_result_envelope(text)
+    if (output := output_receipt(envelope)) is not None:
+        delivery = dict(output)
+        envelope = {"mindroom_tool_output": delivery}
+    elif envelope is None or not isinstance(envelope.get("runtime"), dict):
         return None
-    with suppress(ValueError, RecursionError):
-        # Some tools render their typed saved file receipt with str(dict), not as JSON.
-        receipt_repr = saved_output is not None and text == str(saved_output)
-        envelope = saved_output if receipt_repr else json.loads(text)
-        if not isinstance(envelope, dict):
-            return None
-        output = envelope.get("mindroom_tool_output")
-        if (
-            envelope.keys() == {"mindroom_tool_output"}
-            and isinstance(output, dict)
-            and output.get("status") in ("saved_to_file", "error")
-        ):
-            delivery = dict(output)
-            envelope = {"mindroom_tool_output": delivery}
-        elif not isinstance(envelope.get("runtime"), dict):
-            return None
-        elif (
-            tool_name in ("workflow_write", "job")
-            and isinstance(envelope.get("run_id"), str)
-            and isinstance(envelope.get("status"), str)
-            and ("report" in envelope or "error" in envelope)
-        ) or (
-            (field == "handoff" or tool_name in ("job", *DELEGATION_FUNCTIONS))
-            and all(isinstance(envelope.get(key), str) for key in ("result", "receipt"))
-        ):
-            delivery = envelope
-        else:
-            return None
-        previous = delivery.get(field)
-        delivery[field] = f"{previous}\n\n{note}" if isinstance(previous, str) and previous else note
-        return str(envelope) if receipt_repr else json.dumps(envelope, ensure_ascii=False)
-    return None
+    elif (
+        tool_name in ("workflow_write", "job")
+        and isinstance(envelope.get("run_id"), str)
+        and isinstance(envelope.get("status"), str)
+        and ("report" in envelope or "error" in envelope)
+    ) or (
+        (field == "handoff" or tool_name in ("job", *DELEGATION_FUNCTIONS))
+        and all(isinstance(envelope.get(key), str) for key in ("result", "receipt"))
+    ):
+        delivery = envelope = dict(envelope)
+    else:
+        return None
+    previous = delivery.get(field)
+    delivery[field] = f"{previous}\n\n{note}" if isinstance(previous, str) and previous else note
+    return str(envelope) if receipt_repr else json.dumps(envelope, ensure_ascii=False)
 
 
 def parent_channel_result(

@@ -28,7 +28,6 @@ from mindroom.delegation.lifecycle import (
     authorize_delegation,
     budget_for_child_admission,
     child_run_context,
-    child_terminal_answer,
     child_tool_result,
     child_tool_runtime_context,
     delegation_cost_limit,
@@ -1036,13 +1035,8 @@ def delegation_call_job(  # noqa: C901 - Native workflow file receipts and ordin
             result = formatted if isinstance(formatted, str) else json.dumps(formatted)
             if isinstance(formatted, dict):
                 summary = result  # Do not expose redirected file bytes through the job summary.
-        elif (
-            status == "completed"
-            and output_request is not None
-            and (record := await read_child_run(child, config, runtime_paths)) is not None
-            and (answer := child_terminal_answer(record)) is not None
-        ):
-            formatted = finalize_tool_output_file(output_request, answer)
+        elif status == "completed" and output_request is not None:
+            formatted = finalize_tool_output_file(output_request, text)
             file_receipt = formatted.get("mindroom_tool_output") if isinstance(formatted, dict) else None
             if isinstance(file_receipt, dict) and file_receipt.get("status") == "error":
                 status = "failed"

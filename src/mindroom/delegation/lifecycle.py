@@ -27,7 +27,7 @@ from mindroom.budgets.run_budget import (
     caller_budget_headroom,
     current_run_cost_budget,
     lookup_workflow_budget_binding,
-    record_workflow_budget_stop,
+    mark_workflow_budget_stopped,
     run_cost_budget_scope,
 )
 from mindroom.config.models import split_model_reference, unsupported_level_message
@@ -98,7 +98,7 @@ from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
 from mindroom.workers.placements import dedicated_worker_placement
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+    from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
     from pathlib import Path
     from typing import TypeGuard
 
@@ -153,6 +153,7 @@ __all__ = [
     "prepare_child_turn",
     "price_child",
     "reauthorize_child",
+    "receiving_budget_status",
     "reload_stopped_child_result",
     "report_child_approval_wait",
     "reported_context_peak",
@@ -473,23 +474,13 @@ def child_terminal_answer(response: RunRecord) -> str | None:
     """Project the terminal answer, recovering an accepted peer answer folded into a summary."""
     metadata = response.metadata or {}
     fallback = metadata.get(WORKFLOW_PEER_CONTINUED_ANSWER) if metadata.get(WORKFLOW_PEER_CONTINUED) else None
-    if not isinstance(fallback, str):
-        return response.terminal_answer()
-    # A peer continuation can deliberately close with a successful stop-after-call tool. In that case
-    # its accepted answer (or the revision accompanying a settled tool batch) remains the outcome.
-    deliberately_closed = (
-        response.status is RunStatus.completed
-        and response.error is None
-        and response.loop_stop_reason is None
-        and any(tool.stop_after_call and tool.is_error is False for tool in response.tools or ())
-    )
-    return response.terminal_answer(folded_answer=fallback) or (fallback if deliberately_closed else None)
+    return response.terminal_answer(folded_answer=fallback if isinstance(fallback, str) else None)
 
 
 def _restore_budget_outcome(child: DelegationChild, response: RunRecord) -> Literal["wrap_up", "stop"] | None:
     """Project the saved decision; live settlement may already have more current caller headroom."""
     decision = response.child_budget_stop
-    child.budget_stopped = decision is not None
+    child.budget_stopped = child.budget_stopped or (decision is not None)
     if decision is not None and child.budget_status is None:
         child.budget_status = _saved_budget_facts(response)
     return decision
@@ -665,7 +656,24 @@ def budget_for_child_admission(
     if parent_workflow_id is not None and (binding := lookup_workflow_budget_binding(parent_workflow_id)) is not None:
         key = binding.scope_key or binding.parent_child_id
         return binding.budget, binding.budget.remaining_for_child(key), key
-    return budget, inf if budget is None else budget.remaining_child_usd, None
+    return budget, inf if budget is None else budget.remaining_for_child(None), None
+
+
+def receiving_budget_status(
+    budget: RunCostBudget | None,
+    *,
+    workflow_scope: str | None = None,
+    pending_receipts: Mapping[str, float] | None = None,
+    captured: BudgetStatus | None = None,
+) -> BudgetStatus:
+    """Show the receiver's budget, or refresh just its headroom beside captured stop-time spend."""
+    key = workflow_scope or running_child_id()
+    if budget is None or captured is not None:
+        remaining = None if budget is None else budget.remaining_for_child(key)
+        return (captured or {}) | caller_budget_headroom(remaining)
+    status = budget.format_budget_status(scope_key=key, pending_receipts=pending_receipts)
+    del status["limiting_scope"]  # The binding scope belongs to the stop, not to its receiver.
+    return status
 
 
 def child_usage_hook(config: Config) -> BeforeRequestHook:
@@ -695,15 +703,14 @@ def child_usage_hook(config: Config) -> BeforeRequestHook:
         decision, stop = budget.child_limit_decision(child.delegation_id, request_index=state.request_index)
         if stop is None:
             return SendRequest()
-        workflow_id = child.workflow_run_id
-        facts = (
-            budget.format_budget_status(stop=stop)
-            if workflow_id is None
-            else await record_workflow_budget_stop(workflow_id, stop, budget=budget)
-        )
+        if child.workflow_run_id is not None:
+            mark_workflow_budget_stopped(child.workflow_run_id, stop)
         record.metadata = {
             **(record.metadata or {}),
-            CHILD_BUDGET_STOP: {"decision": decision, "facts": facts | _child_budget_headroom(observation)},
+            CHILD_BUDGET_STOP: {
+                "decision": decision,
+                "facts": budget.format_budget_status(stop=stop) | _child_budget_headroom(observation),
+            },
         }
         if decision == "stop":
             return EndRun("interrupted")

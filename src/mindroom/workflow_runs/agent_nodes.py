@@ -57,7 +57,7 @@ from mindroom.delegation.workers import (
 )
 from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.llm.messages import is_own_model_message
-from mindroom.llm.runs import PARTIAL_HANDOFF_SEPARATOR, RunStatus
+from mindroom.llm.runs import RunStatus, relabel_partial
 from mindroom.llm.usage import TokenCounts
 from mindroom.logging_config import get_logger
 from mindroom.runtime_resolution import resolve_agent_runtime
@@ -101,7 +101,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from contextlib import AbstractContextManager
 
-    from mindroom.budgets.run_budget import RunCostBudget
+    from mindroom.budgets.run_budget import BudgetStatus, RunCostBudget
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.cost import DirectChildRun
@@ -190,6 +190,7 @@ class _ChildOutcome:
     cause: str | None = None
     budget_stopped: bool = False
     stop_reason: str | None = None
+    budget_status: BudgetStatus | None = None
 
 
 class AgentNodeError(Exception):
@@ -825,11 +826,9 @@ def _deadline_outcome(
     if job.status == "cancelled":
         kind = "indeterminate" if could_have_written else "timeout"
         # The cancellation settlement can still see streamed text that was omitted from replay history.
-        _, marker, partial = text.partition(PARTIAL_HANDOFF_SEPARATOR)
-        if partial:
-            text = f"{_TIMED_OUT}{marker}{partial}"
-        else:
-            text = record.unfinished_handoff(_TIMED_OUT) if record is not None else _TIMED_OUT
+        text = relabel_partial(text, _TIMED_OUT) or (
+            record.unfinished_handoff(_TIMED_OUT) if record is not None else _TIMED_OUT
+        )
         return _ChildOutcome(kind, text, cause="timeout")
     if job.status == "failed" and could_have_written:
         return _timed_out_indeterminate(text)
@@ -901,6 +900,8 @@ async def _job_outcome(
     unread = None in records[:-1] or (record is None and job.status == "interrupted")
     result = await _job_result(job, runtime.jobs)
     outcome = _read_child_end(job, node, child, record, tool_evidence, unread=unread, result=result)
+    if child.budget_stopped:
+        outcome = replace(outcome, budget_stopped=True, budget_status=child.budget_status)
     return outcome, usage
 
 
@@ -919,7 +920,7 @@ def _read_child_end(
         if record is None:
             return _ChildOutcome("indeterminate", _NO_ANSWER)
         if (answer := child_terminal_answer(record)) is not None:
-            return _ChildOutcome("completed", answer, budget_stopped=child.budget_stopped)
+            return _ChildOutcome("completed", answer)
     reason = child.runtime_facts.get("stop_reason")
     if not isinstance(reason, str):
         reason = record.loop_stop_reason if record is not None else None
@@ -966,12 +967,7 @@ def _read_child_end(
         )
         return _ChildOutcome("indeterminate", diagnostic, stop_reason=reason)
     if kind in ("cancelled", "failed", "output_limit"):
-        return _ChildOutcome(
-            kind,
-            text,
-            budget_stopped=kind == "output_limit" and child.budget_stopped,
-            stop_reason=reason,
-        )
+        return _ChildOutcome(kind, text, stop_reason=reason)
     return _ChildOutcome("interrupted", _INTERRUPTED)
 
 
@@ -1306,6 +1302,9 @@ async def _settle_turn(
                 further = outcome
             else:
                 state, result, error = outcome
+                budget_stop = BudgetLimit.from_facts(child_outcome.budget_status)
+                if budget_stop is not None:
+                    await engine.note_node_budget_stop(run, budget_stop)
                 stop = (
                     "cost_limit" if child_outcome.budget_stopped else child_outcome.stop_reason or child_outcome.cause
                 )

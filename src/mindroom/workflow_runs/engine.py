@@ -272,42 +272,24 @@ class WorkflowEngine:
             explicit_cap_usd=cap,
             standalone=standalone and has_outer_cap,
         )
-        save_stop = None
-        if run.job_id is not None:
-            save_stop = partial(self._persist_budget_stop, run.run_id, run.job_id)
-            if has_outer_cap:
-                # Collecting in this same ledger must not charge the inclusive receipt on top of live node spend.
-                budget.register_workflow_scope(
-                    f"{WORKFLOW_RECEIPT_PREFIX}{run.job_id}",
-                    parent=None,
-                    explicit_cap_usd=None,
-                )
+        if run.job_id is not None and has_outer_cap:
+            # Collecting in this same ledger must not charge the inclusive receipt on top of live node spend.
+            budget.register_workflow_scope(f"{WORKFLOW_RECEIPT_PREFIX}{run.job_id}", parent=None, explicit_cap_usd=None)
         self._budget_bindings[run.run_id] = register_workflow_budget(
             run.run_id,
             budget,
             parent_child_id=parent_child_id,
             scope_key=scope_key,
             has_outer_cap=has_outer_cap,
-            save_stop=save_stop,
-        )
-
-    async def _persist_budget_stop(
-        self,
-        run_id: str,
-        job_id: str,
-        stop: BudgetLimit,
-        *,
-        terminal: bool = False,
-    ) -> None:
-        await run_blocking_until_complete(
-            partial(self.store.note_budget_stop, run_id, job_id, stop.facts(), terminal=terminal),
         )
 
     async def note_node_budget_stop(self, run: WorkflowRun, stop: BudgetLimit, *, terminal: bool = False) -> None:
-        """Keep an admission decision even when there is no live budget registration to carry it."""
+        """Retain an admission or settled turn's budget stop for this invocation."""
         mark_workflow_budget_stopped(run.run_id, stop, terminal=terminal)
         if run.job_id is not None:
-            await self._persist_budget_stop(run.run_id, run.job_id, stop, terminal=terminal)
+            await run_blocking_until_complete(
+                partial(self.store.note_budget_stop, run.run_id, run.job_id, stop.facts(), terminal=terminal),
+            )
 
     async def ensure_run_budget(self, run: WorkflowRun) -> None:
         """Rebuild missing live scopes from durable spend, starting at the outermost unbound run."""

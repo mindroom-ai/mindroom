@@ -26,6 +26,7 @@ from mindroom.tool_jobs.runtime import saved_jobs
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs.models import WorkflowRunState
+from mindroom.workflow_runs.postgres_backend import PostgresConnection
 from mindroom.workflow_runs.store import InvocationCost, WorkflowRunStoreError
 from tests.access_schema_support import with_responder_access
 from tests.fakes.scripted_model import answer, calls, tool_call, usage
@@ -506,6 +507,8 @@ async def test_uncollected_workflow_job_reads_cost_from_its_ledger(
     else:
         with stack.store.write_transaction() as connection:
             connection.execute("DROP TABLE workflow_usage_owners")
+            if isinstance(connection, PostgresConnection):
+                connection.execute("UPDATE workflow_schema SET version = 1")
         await stack.restart()
     job = stack.jobs.retained_job(job_id)
     assert job is not None

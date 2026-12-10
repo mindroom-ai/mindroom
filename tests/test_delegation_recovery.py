@@ -486,6 +486,20 @@ async def test_recovery_keeps_budget_stop_from_either_snapshot(tmp_path: Path, s
 
 
 @pytest.mark.asyncio
+async def test_settling_pre_marker_run_preserves_live_child_budget_stop(tmp_path: Path) -> None:
+    """Settling a pre-marker run must not erase the job snapshot's budget evidence."""
+    paths, config = test_runtime_paths(tmp_path), _config()
+    child = replace(_child(), budget_stopped=True)
+    await _start(child, config, paths)
+    response = RunRecord(run_id=child.run_id, session_id=child.session_id, status=RunStatus.completed)
+
+    await settle_child_response(child, response, config=config, runtime_paths=paths)
+
+    assert child.budget_stopped
+    assert child.runtime_facts["stop_reason"] == "cost_limit"
+
+
+@pytest.mark.asyncio
 async def test_reservation_adopts_distinct_budgeted_and_requested_models(tmp_path: Path) -> None:
     """Advancing an attempt on the same budgeted model does not turn the downgrade into a model switch."""
     paths = test_runtime_paths(tmp_path)

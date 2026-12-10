@@ -326,7 +326,8 @@ def _child_limits_part(telemetry: ContextMeterTelemetry) -> str:
     parts = []
     if limits.work_time is not None:
         elapsed, seconds = limits.work_time
-        parts.append(f"{format_duration(elapsed)}/{format_duration(seconds)}")
+        overdue = f" ({format_duration(elapsed - seconds)} overdue)" if elapsed > seconds else ""
+        parts.append(f"{format_duration(elapsed)}/{format_duration(seconds)}{overdue}")
     if (cap := limits.max_cost_usd) is not None:
         known = (telemetry.cost_usd or 0.0) + (telemetry.subagents_usd or 0.0)
         partial = telemetry.cost_partial or telemetry.subagents_partial

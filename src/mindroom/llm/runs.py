@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 CHILD_BUDGET_STOP = "mindroom_child_budget_stop"
 CHILD_CONTEXT_PEAK = "mindroom_child_context_peak"
 RUN_LOOP_STOP_REASON = "mindroom_loop_stop_reason"
-PARTIAL_HANDOFF_SEPARATOR = "\n\nPartial text (not a final answer):\n"
+_PARTIAL_HANDOFF_SEPARATOR = "\n\nPartial text (not a final answer):\n"
 
 
 def _stored_call_id(stored: Mapping[str, Any]) -> str:
@@ -37,6 +37,12 @@ def _stored_call_id(stored: Mapping[str, Any]) -> str:
 
 def _now() -> int:
     return int(time())
+
+
+def relabel_partial(text: str, cause: str) -> str | None:
+    """Replace an unfinished handoff's cause while preserving any already-rendered partial text."""
+    _, marker, partial = text.partition(_PARTIAL_HANDOFF_SEPARATOR)
+    return f"{cause}{marker}{partial}" if partial else None
 
 
 class RunStatus(StrEnum):
@@ -499,10 +505,14 @@ class RunRecord(_RunRecordCommon):
         latest = next((message for message in reversed(self.messages) if is_own_model_message(message)), None)
         if latest is None:
             return folded_answer
-        if latest.tool_calls or latest.meta.cut_off_text is not None:
-            return None
-        text = latest.authored_text()
-        return text if text.strip() else None
+        if not latest.tool_calls and latest.meta.cut_off_text is None and (text := latest.authored_text()).strip():
+            return text
+        # A peer continuation can deliberately end with a successful stop-after-call tool.
+        if folded_answer is not None and any(
+            tool.stop_after_call and tool.is_error is False for tool in self.tools or ()
+        ):
+            return folded_answer
+        return None
 
     def unfinished_handoff(self, cause: str | None = None) -> str:
         """Describe an unsuccessful handoff, distinguishing any visible partial text from the cause."""
@@ -529,7 +539,7 @@ class RunRecord(_RunRecordCommon):
         partial = joined_texts([self.content or "", cut_off or ""])
         if not partial.strip():
             return cause
-        return f"{cause}{PARTIAL_HANDOFF_SEPARATOR}{redact_sensitive_text(partial)}"
+        return f"{cause}{_PARTIAL_HANDOFF_SEPARATOR}{redact_sensitive_text(partial)}"
 
     def to_dict(self) -> dict[str, Any]:
         """Return the stored dict, keys in stored order, which the store splits across its run, message, and tool rows."""
@@ -626,7 +636,6 @@ def run_tool_executions(record: AnyRunRecord) -> list[ToolExecution]:
 __all__ = [
     "CHILD_BUDGET_STOP",
     "CHILD_CONTEXT_PEAK",
-    "PARTIAL_HANDOFF_SEPARATOR",
     "RUN_LOOP_STOP_REASON",
     "AnyRunRecord",
     "FailingTool",
@@ -638,5 +647,6 @@ __all__ = [
     "denial_note_for",
     "joined_texts",
     "provider_calls_from_dicts",
+    "relabel_partial",
     "run_tool_executions",
 ]

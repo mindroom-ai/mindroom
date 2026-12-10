@@ -1,4 +1,4 @@
-"""PostgreSQL v1 schema and transaction primitives for the shared workflow store."""
+"""PostgreSQL schema and transaction primitives for the shared workflow store."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 
 __all__ = ["PostgresBackend", "PostgresConnection", "PostgresSchemaError"]
 
-_PG_SCHEMA_VERSION = 1
+_PG_SCHEMA_VERSION = 2
 
 # SQLite's on-disk names are kept unchanged. Only SQL written by this package
 # goes through the renderer; all user values are bound as parameters.
@@ -204,34 +204,17 @@ def _initialize(pool: ConnectionPool, schema: str | None, expected: UUID | None)
             initialize=True,
             label="workflow store",
             error_type=PostgresSchemaError,
+            upgrade=_upgrade,
         )
         assert target is not None
-        # Early v1 builds had usage but no attribution. Keep the generation and ledger intact.
-        schema = target[0]
-        relation = raw.execute(
-            "SELECT to_regclass(%s) AS relation",
-            (qualify_identifier(schema, "workflow_usage_owners"),),
-        ).fetchone()
-        assert relation is not None
-        # Older stores keep the same generation; never infer a stop for an old run.
-        runs = qualify_identifier(schema, "workflow_runs")
-        column = raw.execute(
-            "SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass(%s) "
-            "AND attname = 'budget_stop_json' AND NOT attisdropped",
-            (runs,),
-        ).fetchone()
-        if column is None:
-            if expected is not None:
-                msg = "PostgreSQL workflow store is missing budget-stop evidence; initialize the schema before pinning it."
-                raise PostgresSchemaError(msg)
-            raw.execute(_render(schema, _ADD_BUDGET_STOP))
-        if relation["relation"] is None:
-            if expected is not None:
-                msg = "PostgreSQL workflow store is missing usage attribution; initialize the schema before pinning it."
-                raise PostgresSchemaError(msg)
-            for statement in _USAGE_OWNER_SCHEMA:
-                raw.execute(_render(schema, statement))
     return PostgresBackend(pool, target[0])
+
+
+def _upgrade(schema: str, version: int) -> Iterable[str] | None:
+    if version != 1:
+        return None
+    # Early v1 builds also lacked attribution. Keep the existing generation and ledger intact.
+    return (_render(schema, statement) for statement in (_ADD_BUDGET_STOP, *_USAGE_OWNER_SCHEMA))
 
 
 _ADD_BUDGET_STOP = "ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS budget_stop_json TEXT NOT NULL DEFAULT 'null'"

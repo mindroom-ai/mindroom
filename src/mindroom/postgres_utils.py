@@ -143,6 +143,7 @@ def ensure_postgres_schema(  # noqa: C901 - Keep bootstrap and ordered metadata 
     initialize: bool,
     label: str,
     error_type: type[ValueError],
+    upgrade: Callable[[str, int], Iterable[str] | None] | None = None,
 ) -> tuple[str, str] | None:
     """Check one store's metadata, optionally bootstrapping in a READ COMMITTED write transaction."""
     from psycopg.rows import tuple_row  # noqa: PLC0415 - optional postgres extra
@@ -175,10 +176,19 @@ def ensure_postgres_schema(  # noqa: C901 - Keep bootstrap and ordered metadata 
             msg = f"PostgreSQL {label} generation is missing or does not match expected_generation."
             raise error_type(msg)
         if metadata is not None:
-            if metadata[0] != current_version:
-                msg = f"Unsupported PostgreSQL {label} schema {metadata[0]}."
-                raise error_type(msg)
-            return schema, metadata[1]
+            version, generation = metadata
+            if version != current_version:
+                statements = upgrade(schema, version) if write and upgrade is not None else None
+                if statements is None:
+                    msg = f"Unsupported PostgreSQL {label} schema {version}."
+                    raise error_type(msg)
+                for statement in statements:
+                    cursor.execute(cast("LiteralString", statement))
+                cursor.execute(
+                    cast("LiteralString", f"UPDATE {table} SET version = %s WHERE singleton = 1"),  # noqa: S608
+                    (current_version,),
+                )
+            return schema, generation
         if not write:
             return None
         if catalog[0] is None:

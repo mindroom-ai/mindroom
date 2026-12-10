@@ -483,15 +483,17 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
         if not await _accept_response(state, progress, tracker, hooks, request, message, steer):
             break
         if not message.tool_calls:
-            if (continuation := await _continue_after_text(hooks, state, turn)) is None:
-                # Chat displays this prose as before, but it was cut short, not a terminal child answer.
-                if isinstance(record, RunRecord) and turn.stop_reason in {
-                    "output_limit",
-                    "incomplete",
-                    "content_filter",
-                    "refusal",
-                }:
+            if isinstance(record, RunRecord):
+                if turn.stop_reason in ("output_limit", "incomplete", "content_filter", "refusal"):
                     record.metadata = {**(record.metadata or {}), RUN_LOOP_STOP_REASON: turn.stop_reason}
+                elif (
+                    turn.stop_reason in (None, "end")
+                    and record.metadata is not None
+                    and message.meta.cut_off_text is None
+                    and message.authored_text().strip()
+                ):
+                    record.metadata.pop(RUN_LOOP_STOP_REASON, None)
+            if (continuation := await _continue_after_text(hooks, state, turn)) is None:
                 break
             continue
         # From here the batch is admitted and settles even if interrupted during its work.
