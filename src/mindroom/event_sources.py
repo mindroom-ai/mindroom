@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from mindroom.config.triggers import EVENT_SOURCE_ID_PATTERN
 from mindroom.logging_config import get_logger
-from mindroom.matrix.reserved_content import MINDROOM_RESERVED_PREFIXES, validate_plugin_content_keys
+from mindroom.matrix.reserved_content import validate_plugin_content_keys
 from mindroom.matrix_identifiers import is_concrete_matrix_user_id, storable_text
 
 if TYPE_CHECKING:
@@ -216,7 +216,7 @@ def _notice_content(content: Mapping[str, object] | None) -> dict[str, object]:
     if content is not None and not isinstance(content, Mapping):
         msg = "content must be a JSON mapping"
         raise ValueError(msg)
-    extra = validate_plugin_content_keys(content, disallowed_prefixes=MINDROOM_RESERVED_PREFIXES)
+    extra = validate_plugin_content_keys(content)
     try:
         # Take a detached snapshot before the first await, including nested objects.
         encoded = json.dumps(extra, allow_nan=False, ensure_ascii=False).encode()

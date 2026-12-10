@@ -1840,7 +1840,7 @@ class ReactiveTriggerStore:
                 """,
                 (*_FINISHED_FIRING_STATUSES, cutoff),
             )
-            _prune_delivered_event_source_notices(conn, cutoff)
+            conn.execute("DELETE FROM event_source_notices WHERE status = 'delivered' AND updated_at < ?", (cutoff,))
             conn.execute("DELETE FROM trigger_thread_keys WHERE updated_at < ?", (thread_key_cutoff,))
             # As in the delivery service, discard expired notices; only unexpired retired rules can be pinned.
             conn.execute(
@@ -2002,10 +2002,6 @@ def _find_event_source_notice(
         msg = "Ambiguous event source notice across equivalent owner IDs"
         raise ReactiveTriggerStoreError(msg)
     return rows[0] if rows else None
-
-
-def _prune_delivered_event_source_notices(conn: sqlite3.Connection, cutoff: float) -> None:
-    conn.execute("DELETE FROM event_source_notices WHERE status = 'delivered' AND updated_at < ?", (cutoff,))
 
 
 def _live_rule_uid(conn: sqlite3.Connection, trigger_id: str) -> str | None:

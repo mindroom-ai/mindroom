@@ -35,7 +35,7 @@ from mindroom.matrix.client_delivery import (
 )
 from mindroom.matrix.message_builder import build_message_content
 from mindroom.matrix.provenance import FrozenContent
-from mindroom.matrix.reserved_content import MINDROOM_RESERVED_PREFIXES, validate_plugin_content_keys
+from mindroom.matrix.reserved_content import validate_plugin_content_keys
 from mindroom.matrix.source_provenance import TurnSource
 from mindroom.matrix.state import resolve_room_id
 from mindroom.reactive_triggers.matching import EVENT_SOURCE_NOTICE_KEY
@@ -137,10 +137,7 @@ class EventSourceNotices:
         owners = equivalent_requester_ids(key[1], config, self.runtime_paths)
         plugins = config_plugins(config, self.runtime_paths)
         owner_plugin = registration.owner_plugin
-        extra = validate_plugin_content_keys(
-            content,
-            disallowed_prefixes=(*MINDROOM_RESERVED_PREFIXES, *plugins.reserved_namespaces_except(owner_plugin)),
-        )
+        extra = validate_plugin_content_keys(content, plugins.reserved_namespaces_except(owner_plugin))
         canonical = json.dumps(
             {"text": text, "thread_id": thread_id, "content": extra},
             sort_keys=True,

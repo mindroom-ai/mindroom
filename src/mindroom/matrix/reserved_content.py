@@ -53,10 +53,10 @@ def _content_keys(value: object) -> Iterator[object]:
 
 def validate_plugin_content_keys(
     content: Mapping[str, object] | None,
-    *,
-    disallowed_prefixes: tuple[str, ...],
+    plugin_namespaces: tuple[str, ...] = (),
 ) -> dict[str, object]:
-    """Copy plugin content, refusing Matrix keys at the top level and reserved namespaces at any depth."""
+    """Copy plugin content, refusing top-level Matrix keys and MindRoom or plugin namespaces at any depth."""
+    disallowed_prefixes = (*MINDROOM_RESERVED_PREFIXES, *plugin_namespaces)
     extra = dict(content) if content is not None else {}
     keys = list(_content_keys(extra))
     if any(not isinstance(key, str) for key in keys):

@@ -47,7 +47,7 @@ from mindroom.event_sources import (
 from mindroom.hooks.types import format_hook_source
 from mindroom.logging_config import get_logger
 from mindroom.matrix.history_visibility import RoomHistory
-from mindroom.matrix.reserved_content import MINDROOM_RESERVED_PREFIXES, validate_plugin_content_keys
+from mindroom.matrix.reserved_content import validate_plugin_content_keys
 from mindroom.matrix.room_power import ROOM_ADMIN_POWER_LEVEL, send_power_level, user_power_level
 from mindroom.matrix.room_thread_mode import reconcile_room_thread_mode
 from mindroom.oauth.credential_lifecycle import resolve_oauth_credential_context
@@ -599,13 +599,7 @@ class RoomMessenger:
         """
         plugins = config_plugins(bot.config, bot.runtime_paths)
         try:
-            return validate_plugin_content_keys(
-                content,
-                disallowed_prefixes=(
-                    *MINDROOM_RESERVED_PREFIXES,
-                    *plugins.reserved_namespaces_except(self._plugin_name),
-                ),
-            )
+            return validate_plugin_content_keys(content, plugins.reserved_namespaces_except(self._plugin_name))
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
