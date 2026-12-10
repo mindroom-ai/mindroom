@@ -251,12 +251,23 @@ jobs:
         id: playwright_config
         # Keep the installer and pytest on the same path even when tests isolate HOME or uv replaces .venv.
         run: |
+          baked_dir="$HOME/.cache/ms-playwright"
+          if baked_exe="$(PLAYWRIGHT_BROWSERS_PATH="$baked_dir" uv run --no-sync python -c 'from playwright.sync_api import sync_playwright
+          with sync_playwright() as p:
+              print(p.chromium.executable_path)')" && [[ -n "$baked_exe" && -x "$baked_exe" ]]; then
+            printf 'PLAYWRIGHT_BROWSERS_PATH=%s\n' "$baked_dir" >> "$GITHUB_ENV"
+            printf 'baked=true\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
           printf 'PLAYWRIGHT_BROWSERS_PATH=%s/playwright-browsers\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          printf 'baked=false\n' >> "$GITHUB_OUTPUT"
           version="$(uv run --no-sync python -c 'from importlib.metadata import version; print(version("playwright"))')"
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
 
       - name: Cache Playwright Chromium
         id: playwright_cache
+        if: steps.playwright_config.outputs.baked != 'true'
         uses: actions/cache@v5
         with:
           path: ${{ env.PLAYWRIGHT_BROWSERS_PATH }}
@@ -265,7 +276,7 @@ jobs:
       # The live unpacked extension test needs full Chromium, not branded Chrome or the headless shell.
       # The self-hosted Ubuntu AMI already has the Chromium runtime libraries; skip the slow APT pass from --with-deps.
       - name: Install Playwright Chromium for unpacked extension tests
-        if: steps.playwright_cache.outputs.cache-hit != 'true'
+        if: steps.playwright_config.outputs.baked != 'true' && steps.playwright_cache.outputs.cache-hit != 'true'
         run: uv run playwright install --no-shell chromium
 
       - name: Validate and write the shard file list

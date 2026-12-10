@@ -49,13 +49,6 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 # Final production stage
 FROM mirror.gcr.io/library/python:3.13-slim AS final
-# Copy uv for runtime (needed for auto-installing tool extras)
-COPY --from=uv /uv /uvx /bin/
-
-# Set version for setuptools-scm at runtime (no .git in container)
-ARG VERSION=0.0.0
-ENV SETUPTOOLS_SCM_PRETEND_VERSION=${VERSION}
-
 WORKDIR /app
 
 # Install runtime dependencies:
@@ -67,6 +60,9 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y bash bzip2 curl git git-lfs jq nano procps ripgrep tini tmux unzip \
     && printf 'set-option -g exit-empty off\n' > /etc/tmux.conf \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# Copy uv for runtime after apt so uv updates don't invalidate the package layer.
+COPY --from=uv /uv /uvx /bin/
 
 # Create non-root user before copying files
 RUN useradd -u 1000 -U -m mindroom
@@ -84,6 +80,10 @@ COPY --chown=1000:1000 scripts /app/scripts/
 RUN chmod +x /app/run-sandbox-runner.sh \
     && mkdir -p /app/logs /app/mindroom_data /app/.cache/uv \
     && chown 1000:1000 /app /app/logs /app/mindroom_data /app/.cache /app/.cache/uv
+
+# Set version for setuptools-scm at runtime without invalidating earlier layers.
+ARG VERSION=0.0.0
+ENV SETUPTOOLS_SCM_PRETEND_VERSION=${VERSION}
 
 # Set environment variable to indicate Docker mode
 ENV DOCKER_CONTAINER=1

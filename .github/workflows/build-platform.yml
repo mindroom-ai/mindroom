@@ -45,6 +45,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.release_ref || github.ref }}
+          lfs: true
 
       - name: Validate release ref
         if: github.event_name == 'workflow_dispatch'
@@ -90,9 +91,12 @@ jobs:
           push: ${{ github.event_name == 'workflow_dispatch' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          # Any job on main can write the Actions cache, so release images import none.
-          # Each image keeps its own scope; a shared scope keeps only the last export.
-          cache-from: ${{ github.event_name == 'pull_request' && format('type=gha,scope={0}', matrix.service.name) || '' }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.service.name }}
+          # Release builds publish a registry cache for PRs and Smoke Stacks but never import it.
+          cache-from: >-
+            ${{ github.event_name == 'pull_request'
+            && format('type=registry,ref={0}/{1}/{2}:buildcache-amd64', env.REGISTRY, env.REGISTRY_USER, matrix.service.name) || '' }}
+          cache-to: >-
+            ${{ github.event_name == 'workflow_dispatch'
+            && format('type=registry,ref={0}/{1}/{2}:buildcache-amd64,mode=max,ignore-error=true', env.REGISTRY, env.REGISTRY_USER, matrix.service.name) || '' }}
           build-args: |
             BUILDKIT_INLINE_CACHE=1

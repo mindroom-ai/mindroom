@@ -120,6 +120,7 @@ jobs:
         env:
           BUILD_MINDROOM_IMAGES: "1"
           BUILD_PLATFORM_IMAGES: "1"
+          DOCKER_BUILD_CACHE_REGISTRY_TAG: buildcache-amd64
 
       - name: Probe runtime images
         run: |
