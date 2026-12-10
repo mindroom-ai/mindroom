@@ -554,7 +554,7 @@ async def _managed_admission(
         if isinstance(toolkit, ManagedJobToolkit) and job_id != legacy_id and runtime.retained_job(job_id) is None:
             # LEGACY_COMPAT: Full-digest workflow reservations.
             # Legacy format: a 64-hex workflow reservation may outlive or predate its job row.
-            # Last legacy release: v2026.12.350; this branch reserves new workflows with 16-hex job IDs.
+            # Last legacy release: v2026.12.351; this branch reserves new workflows with 16-hex job IDs.
             # Handling: hold both admission locks, current first, so recovery cannot delete either intent.
             # Coverage: tests/test_workflow_owner.py::test_pass_deletes_no_intent_whose_start_is_being_admitted_again
             # and tests/test_workflow_tool.py::test_replay_of_expired_resume_does_not_rerun_a_node.

@@ -137,7 +137,7 @@ def call_job_id(owner: ToolExecutionIdentity, run_id: str, call_id: str) -> str:
 
 # LEGACY_COMPAT: Full-digest tool call IDs.
 # Legacy format: tool calls used SHA-256 hex digests as job IDs.
-# Last legacy release: v2026.12.350; this branch uses the first 16 hex characters for new jobs.
+# Last legacy release: v2026.12.351; this branch uses the first 16 hex characters for new jobs.
 # Handling: keep the full digest for reattachment, in-job review, and stable inline workflow origins.
 # Coverage: tests/test_tool_job_execution.py and tests/test_workflow_tool.py.
 def legacy_call_job_id(owner: ToolExecutionIdentity, run_id: str, call_id: str) -> str:
@@ -1336,7 +1336,7 @@ class ToolJobRuntime:
             pending = [saved for saved in await self._store.load_startup() if saved.job_id not in self._entries]
             # LEGACY_COMPAT: Cold full-digest job rows.
             # Legacy format: retained cold jobs have 64-hex IDs.
-            # Last legacy release: v2026.12.350; this branch uses 16-hex IDs for new tool calls.
+            # Last legacy release: v2026.12.351; this branch uses 16-hex IDs for new tool calls.
             # Handling: read only legacy IDs during recovery so replays use the saved key without point
             # lookups on fresh admissions.
             # Coverage: tests/test_tool_job_execution.py::test_managed_call_reattaches_to_consumed_legacy_job_after_restart.

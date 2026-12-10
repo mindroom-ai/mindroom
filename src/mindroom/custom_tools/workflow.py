@@ -574,11 +574,9 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
                 owner=origin,
                 receipt_id=f"{WORKFLOW_SCOPE_RECEIPT_PREFIX}{run.run_id}:{origin}",
             )
-            # LEGACY_COMPAT: Plain-string workflow claims.
-            # Legacy format: claims_json stored just report text for an inline owner.
-            # Last legacy release: v2026.12.349; v2026.12.350 records structured delivery envelopes.
-            # Handling: return the original text; there are no delivery facts to project.
-            # Coverage: tests/test_workflow_owner.py::test_owner_that_a_store_upgrade_left_unrecorded_is_remembered_when_the_run_is_taken_from_it.
+            # LEGACY_COMPAT: Plain-string claims in claims_json through v2026.12.347 (replacement unreleased).
+            # Return their original text; those entries did not retain any delivery facts. Covered by
+            # tests/test_workflow_owner.py::test_owner_that_a_store_upgrade_left_unrecorded_is_remembered_when_the_run_is_taken_from_it.
             if isinstance(report, str):
                 return report
             if isinstance(facts := report.get("budget_stopped"), dict):
@@ -964,7 +962,7 @@ async def _handle_workflow_control(
         limits = await asyncio.to_thread(workflow_limits, context, run.agent_name)
         # LEGACY_COMPAT: Full-digest workflow control jobs.
         # Legacy format: workflow control events had 64-hex job IDs.
-        # Last legacy release: v2026.12.350; this branch uses 16-hex IDs for new control events.
+        # Last legacy release: v2026.12.351; this branch uses 16-hex IDs for new control events.
         # Handling: check both keys against durable claims and retained jobs to prevent a second resume.
         # Coverage: tests/test_workflow_control.py::test_resume_control_delivered_again_after_its_job_is_gone_starts_nothing.
         legacy_job_id = hashlib.sha256(f"workflow_control:{event.event_id}".encode()).hexdigest()
