@@ -105,7 +105,6 @@ __all__ = [
     "given_secret_masker",
     "implicit_tool_read_allowed",
     "mask_given_secret_text",
-    "on_tool_result_delivery",
     "owned_sync_tool_completion",
     "resolve_tool_batch_hooks",
     "run_async_entrypoint_blocking_call",
@@ -574,11 +573,7 @@ def _checked_results(
     """
 
     async def checked(**kwargs: Any) -> _ToolHookResult:  # noqa: ANN401 - the tool's own arguments
-        result = await func(**kwargs)
-        checked, rewritten = await _transform_result(result, resolved_context, arguments, tool_name)
-        if rewritten:
-            _finish_deliveries(delivered=False)
-        return checked
+        return await _transform_result(await func(**kwargs), resolved_context, arguments, tool_name)
 
     return checked
 
@@ -588,9 +583,9 @@ async def _transform_result(
     resolved: _ResolvedToolContext,
     arguments: dict[str, Any],
     tool_name: str,
-) -> tuple[_ToolHookResult, bool]:
+) -> _ToolHookResult:
     if isinstance(result, ToolOutcome) and result.refused_by == "turn_restrictions":
-        return result, False
+        return result
     text = result.content if isinstance(result, ToolValue) else str(result)
     stops = isinstance(result, ToolOutcome) and result.stop_after_call
     control = stops or is_oauth_connection_required_result(text if isinstance(result, ToolValue) else result)
@@ -602,35 +597,14 @@ async def _transform_result(
     transformed, hooks_ran = await emit_tool_result_transform(resolved.hooks.registry, context, rewritable=not control)
     if transformed is None:
         withheld = _WITHHELD_RESULT_TEMPLATE.format(tool_name=tool_name)
-        return ToolOutcome(content=withheld, is_error=True, stop_after_call=stops), True
+        return ToolOutcome(content=withheld, is_error=True, stop_after_call=stops)
     if hooks_ran and isinstance(result, ToolValue) and result.structured_content is not None:
         result = replace(result, structured_content=None)
     if transformed == text:
-        return result, False
+        return result
     if isinstance(result, ToolOutcome):
-        return replace(result, content=transformed, saved_output=None), True
-    return (replace(result, content=transformed) if isinstance(result, ToolValue) else transformed), True
-
-
-# Control tools reserve notices inside their entrypoint but acknowledge them only once the bridge delivers the result.
-_RESULT_DELIVERIES: ContextVar[list[Callable[[bool], None]] | None] = ContextVar("tool_result_deliveries", default=None)
-
-
-def on_tool_result_delivery(callback: Callable[[bool], None]) -> None:
-    """Commit or release a tool's pending delivery when policy accepts, rewrites, or aborts its result."""
-    callbacks = _RESULT_DELIVERIES.get()
-    if callbacks is None:
-        callback(True)  # Direct callers have no downstream bridge.
-    else:
-        callbacks.append(callback)
-
-
-def _finish_deliveries(*, delivered: bool) -> None:
-    if callbacks := _RESULT_DELIVERIES.get():
-        work = callbacks[:]
-        callbacks.clear()
-        for callback in work:
-            callback(delivered)
+        return replace(result, content=transformed, saved_output=None)
+    return replace(result, content=transformed) if isinstance(result, ToolValue) else transformed
 
 
 async def _run_before_hooks(
@@ -1234,7 +1208,7 @@ async def check_external_tool_result(
     masked = _mask_tool_result(result, _given_secret_masker(given), mask_structured=bool(given))
     if resolved.hooks.registry.has_hooks(EVENT_TOOL_RESULT_TRANSFORM):
         with custom_event_scope(resolved.hooks, resolved.custom_event_context_kwargs):
-            masked, _ = await _transform_result(masked, resolved, deepcopy(arguments), tool_name)
+            masked = await _transform_result(masked, resolved, deepcopy(arguments), tool_name)
     assert isinstance(masked, (str, ToolOutcome))
     return masked
 
@@ -1335,15 +1309,7 @@ def build_tool_hook_middleware(
                 runtime_paths=runtime_paths,
                 origin=origin,
             )
-            token = _RESULT_DELIVERIES.set([])
-            delivered = False
-            try:
-                with custom_event_scope(resolved.hooks, resolved.custom_event_context_kwargs):
-                    result = await _execute_bridge(function, run, args, resolved, config, approval_gate, timing)
-                delivered = not _answered_failure(result)
-                return result
-            finally:
-                _finish_deliveries(delivered=delivered)
-                _RESULT_DELIVERIES.reset(token)
+            with custom_event_scope(resolved.hooks, resolved.custom_event_context_kwargs):
+                return await _execute_bridge(function, run, args, resolved, config, approval_gate, timing)
 
     return middleware

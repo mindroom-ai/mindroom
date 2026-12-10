@@ -28,7 +28,6 @@ from mindroom.tool_system.output_files import (
 )
 from mindroom.tool_system.runtime_context import current_execution_identity
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
-from mindroom.tool_system.tool_hooks import on_tool_result_delivery
 from mindroom.tool_system.toolkits import configure_toolkit_functions
 
 if TYPE_CHECKING:
@@ -192,11 +191,8 @@ async def _wait_or_cancel(
 
     delivered = False
 
-    def schedule_delivery() -> None:
+    def mark_delivered() -> None:
         nonlocal delivered
-        assert session is not None
-        batch = reserved
-        on_tool_result_delivery(lambda sent: session.finish_notices(batch, delivered=sent))
         delivered = True
 
     try:
@@ -227,11 +223,11 @@ async def _wait_or_cancel(
                 ),
             )
         if reserved:
-            return await _finish_staged_result(StagedConsumptions(), result, delivered=schedule_delivery)
+            return await _finish_staged_result(StagedConsumptions(), result, delivered=mark_delivered)
         return result
     finally:
-        if session is not None and not delivered:
-            session.finish_notices(reserved, delivered=False)
+        if session is not None:
+            session.finish_notices(reserved, delivered=delivered)
 
 
 def _validate_progress_cursor(action: str, revision: int | None) -> None:

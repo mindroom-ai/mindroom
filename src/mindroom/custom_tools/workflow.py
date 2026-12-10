@@ -54,7 +54,6 @@ from mindroom.tool_system.runtime_context import (
     tool_runtime_context,
     with_derived_turn_restrictions,
 )
-from mindroom.tool_system.tool_hooks import on_tool_result_delivery
 from mindroom.tool_system.tool_schema import closed_parameters
 from mindroom.tool_system.worker_routing import durable_conversation_scope
 from mindroom.tools.native_helpers import validate_action_params
@@ -1257,12 +1256,10 @@ async def _cancel_detached_workflow(
                 try:
                     await runtime.cancel(job.job_id, owner=turn.lead, depth=0, drain=True)
                     ended = await run_blocking_until_complete(_owned, store, context, run.run_id)
-                    on_tool_result_delivery(lambda sent, batch=reserved: session.finish_notices(batch, delivered=sent))
                     delivered = True
                     return ended
                 finally:
-                    if not delivered:
-                        session.finish_notices(reserved, delivered=False)
+                    session.finish_notices(reserved, delivered=delivered)
     msg = "Cancel the awaiting tool call or headless send that owns this live workflow."
     raise WorkflowRunStoreError(msg)
 

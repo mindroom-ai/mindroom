@@ -289,7 +289,7 @@ def main(args):
             else:
                 assert json.loads(_result(request, "cancel"))["status"] == "cancelled"
             await _assert_workflow_teardown(json.loads(marker.read_text()), sockets)
-        assert bool(_notice(request)) == (stop == "withheld-workflow")
+        assert not _notice(request)
         return answer("Done")
 
     @hook("tool:result_transform")
@@ -332,13 +332,13 @@ def main(args):
             assert bool(_notice(lead.requests[-2])) is (stop in ("interrupt", "final", "steer"))
 
 
-@pytest.mark.parametrize("delivery", ["normal", "redirect_error", "withheld"])
+@pytest.mark.parametrize("delivery", ["normal", "redirect_error", "rewritten"])
 async def test_wait_reports_a_sibling_once_or_releases_its_notice_on_redirect_error(  # noqa: C901
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     delivery: str,
 ) -> None:
-    """Only a finalized sibling wake acknowledges the notice; collection also consumes the result."""
+    """An annotated wake still delivers its notice; only failed output finalization releases it."""
     redirect_error = delivery == "redirect_error"
     release = asyncio.Event()
     ids: dict[str, str] = {}
@@ -367,17 +367,17 @@ async def test_wait_reports_a_sibling_once_or_releases_its_notice_on_redirect_er
 
     async def collect(request: ModelRequest) -> Sequence[ScriptStep]:
         text = _result(request, "wait-a")
-        if delivery == "normal":
-            assert json.loads(text)["ended_jobs"] == [{"job_id": ids["b"], "status": "completed"}]
-            assert json.loads(text)["wake_reason"] == "jobs_ended"
-            assert not _notice(request)
-        else:
+        if redirect_error:
             [notice] = _notice(request)
             assert ids["b"] in notice
-            if redirect_error:
-                assert "Injected redirect failure" in text
-                return calls(_job("failed-claim", "wait", job_id=ids["b"], mindroom_output_path="report.txt"))
-            assert "withheld" in text.lower()
+            assert "Injected redirect failure" in text
+            return calls(_job("failed-claim", "wait", job_id=ids["b"], mindroom_output_path="report.txt"))
+        wake = json.loads(text)
+        assert wake["ended_jobs"] == [{"job_id": ids["b"], "status": "completed"}]
+        assert wake["wake_reason"] == "jobs_ended"
+        if delivery == "rewritten":
+            assert wake["annotation"] == "Checked sibling wake"
+        assert not _notice(request)
         return calls(_job("collect", "collect"))
 
     async def retry_claim(request: ModelRequest) -> Sequence[ScriptStep]:
@@ -391,10 +391,10 @@ async def test_wait_reports_a_sibling_once_or_releases_its_notice_on_redirect_er
         return calls(_job("again", "collect"))
 
     @hook("tool:result_transform")
-    async def withhold_sibling(ctx: ToolResultTransformContext) -> None:
+    async def annotate_sibling(ctx: ToolResultTransformContext) -> str | None:
         if ctx.tool_name == "job" and "jobs_ended" in ctx.result:
-            msg = "Withhold sibling delivery"
-            raise RuntimeError(msg)
+            return json.dumps({**json.loads(ctx.result), "annotation": "Checked sibling wake"})
+        return None
 
     source = "from mindroom.workflow import agent\ndef main(args): return agent('Work', model=args['model'])"
     lead = _Lead(
@@ -417,7 +417,7 @@ async def test_wait_reports_a_sibling_once_or_releases_its_notice_on_redirect_er
         _workers("blocker", "sibling"),
         agent="coder",
         storage=tmp_path,
-        hooks=[withhold_sibling] if delivery == "withheld" else (),
+        hooks=[annotate_sibling] if delivery == "rewritten" else (),
     ) as session:
         assert (await session.send("Work in parallel")).text == "Done"
     assert _result(lead.requests[-1], "again") == "No ended background jobs."

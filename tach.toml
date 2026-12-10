@@ -4632,7 +4632,6 @@ depends_on = [
     "mindroom.budgets.run_budget",
     "mindroom.tool_system.tool_schema",
     "mindroom.tool_jobs.detached",
-    "mindroom.tool_system.tool_hooks",
 ]
 
 [[modules]]
@@ -12798,11 +12797,6 @@ from = ["mindroom.tool_system.tool_hooks"]
 visibility = ["mindroom._headless_workflow"]
 
 [[interfaces]]
-expose = ["on_tool_result_delivery"]
-from = ["mindroom.tool_system.tool_hooks"]
-visibility = ["mindroom.custom_tools.job", "mindroom.custom_tools.workflow"]
-
-[[interfaces]]
 expose = ["resolve_tool_batch_hooks"]
 from = ["mindroom.tool_system.tool_hooks"]
 visibility = ["mindroom.loop_hooks"]
@@ -15880,7 +15874,6 @@ depends_on = [
     "mindroom.tool_system.tool_function",
     "mindroom.tool_jobs.instances",
     "mindroom.tool_jobs.detached",
-    "mindroom.tool_system.tool_hooks",
 ]
 
 visibility = [
