@@ -1741,9 +1741,11 @@ class ToolJobRuntime:
     ) -> None:
         """Publish the status and reason for a running job's human wait; the caller holds the lock."""
         waiting_on = _entry_waiting_on(entry)
-        status = "awaiting_approval" if waiting_on is not None else "running"
-        if entry.job.status not in _RUNNING_STATUSES:
+        running = entry.job.status in _RUNNING_STATUSES
+        entry.control.set_human_waiting(waiting_on is not None and running)
+        if not running:
             return
+        status = "awaiting_approval" if waiting_on is not None else "running"
         if entry.job.status != status or adapter_patch:
             await self._publish(entry, _updated(entry.job, status=status), adapter_patch=adapter_patch)
         elif prev_waiting_on != waiting_on:
@@ -2276,6 +2278,21 @@ class ToolJobRuntime:
                 elif not entry.job.consumed and entry.claim is None and self._grant(entry.job) == "allowed":
                     ended.append(entry.job)
             return _ConversationWorkingState(has_active=has_active, ended_jobs=tuple(ended))
+
+    async def active_job_count(self, key: ConversationKey) -> int:
+        """Count this conversation's visible, non-terminal top-level background work without claiming it."""
+        async with self._lock:
+            return sum(
+                entry.job.silent == key.silent
+                and entry.job.status not in TERMINAL_STATUSES
+                and entry.job.depth == 0
+                and not entry.job.is_service
+                and not _returned_inline(entry)
+                and not is_workflow_node_job(entry.job)
+                and self._grant(entry.job) == "allowed"
+                and job_visible_to_current_follow_up(entry.job)
+                for entry in self._by_conversation.get(_owner_bucket(key), {}).values()
+            )
 
     async def expire_ended(
         self,

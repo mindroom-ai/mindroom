@@ -22,6 +22,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from mindroom.agent_loop.tools import MAX_CONSECUTIVE_TOOL_FAILURES
 from mindroom.agents import create_agent as agents_create_agent
 from mindroom.ai import run_delegated_child_response
 from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE, queued_message_signal_context
@@ -46,6 +47,7 @@ from mindroom.history.storage import append_compaction_chunk, new_scope_session,
 from mindroom.history.types import HistoryScope
 from mindroom.llm.errors import ModelOutputLimitError, ProviderError
 from mindroom.llm.events import ToolCompleted
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ReasoningDelta, TurnCompleted
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution
@@ -365,6 +367,13 @@ async def test_child_approval_survives_parent_reconstruction(  # noqa: PLR0915
                 assert isinstance(completed, RunRecord)
                 completed.status = RunStatus.completed
                 completed.content = "Saved result"
+                completed.messages.append(
+                    Message(
+                        role="assistant",
+                        content="Saved result",
+                        meta=MessageMeta(model=ModelProvenance("test-model", "test")),
+                    ),
+                )
                 completed.tools = []
                 storage.save_run(session, completed, record_usage=False)
             if outcome == "cancel_removed":
@@ -613,28 +622,29 @@ async def test_a_childs_activity_keeps_a_long_key_whole_for_its_caller_to_mask(
 @pytest.mark.parametrize(
     ("before_the_pause", "after_the_call", "handed_over"),
     [
-        pytest.param(None, "", "Agent completed the task but returned no content.", id="no-text"),
-        pytest.param("The findings: three risks.", "", "The findings: three risks.", id="own-text"),
+        pytest.param(None, "", "Agent returned no terminal answer.", id="no-text"),
+        pytest.param(
+            "The findings: three risks.",
+            "",
+            "Agent returned no terminal answer.\n\nPartial text (not a final answer):\nThe findings: three risks.",
+            id="own-text",
+        ),
         pytest.param(
             "The findings: three risks.",
             "The report is written.",
-            "The findings: three risks.\n\nThe report is written.",
+            "The report is written.",
             id="own-text-then-more",
         ),
     ],
 )
-async def test_a_child_resumed_after_its_approval_hands_its_parent_everything_it_wrote(
+async def test_a_child_resumed_after_its_approval_hands_its_parent_only_its_terminal_answer(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     before_the_pause: str | None,
     after_the_call: str,
     handed_over: str,
 ) -> None:
-    """A resumed child that ran its approved call hands over the text it wrote before and after the pause.
-
-    The texts join a blank line apart; a child that wrote nothing hands over the completion note, never a paused
-    notice.
-    """
+    """A resumed child hands over its new final answer, or an explicitly unfinished result."""
     paths = _runtime_paths(tmp_path)
     config = _config(paths)
     identity = _leader_identity()
@@ -666,8 +676,10 @@ async def test_a_child_resumed_after_its_approval_hands_its_parent_everything_it
     resumed = _parent_record(config, paths, identity, "parent-run")
     result_message = next(message.content for message in resumed.messages if message.tool_call_id == "delegate-0")
     assert isinstance(result_message, str)
-    # The child's result comes first, then the delegation's record line.
-    assert result_message.partition("\n\nDelegation ")[0] == handed_over
+    projected = json.loads(result_message)["result"]
+    if not after_the_call:
+        projected = projected.removeprefix("Delegation to 'code' failed: ")
+    assert projected == handed_over
 
 
 @pytest.mark.asyncio
@@ -1148,7 +1160,7 @@ async def test_a_fresh_child_hands_its_parent_the_record_its_run_ended_with_not_
     assert _child_record(child, config, paths).content == "Planted answer"
     result = next(message.content for message in parent.messages if message.tool_call_id == "delegate-0")
     assert isinstance(result, str)
-    assert result.startswith("Report written")
+    assert json.loads(result)["result"] == "Report written"
     [record] = _record_files(tmp_path)
     assert record["output"] == "Report written"
 
@@ -1183,9 +1195,11 @@ async def test_a_fresh_child_s_provider_failure_reaches_its_parent_as_the_redact
     parent = _parent_record(config, paths, identity, "parent-run")
     result = next(message.content for message in parent.messages if message.tool_call_id == "delegate-0")
     assert isinstance(result, str)
-    assert result.startswith("Delegation to 'code' failed: provider connection lost: api_key=")
+    assert json.loads(result)["result"].startswith("Delegation to 'code' failed: provider connection lost: api_key=")
     assert "example-secret" not in result
-    assert "I will look into it." not in result
+    assert (
+        "Partial text (not a final answer):\nI will look into it." in json.loads(result)["result"]
+    ) is child_wrote_text
     [record] = _record_files(tmp_path)
     assert record["status"] == "failed"
     assert str(record["error"]).startswith("provider connection lost: api_key=")
@@ -1193,7 +1207,53 @@ async def test_a_fresh_child_s_provider_failure_reaches_its_parent_as_the_redact
     events = _record_events(tmp_path)
     assert "example-secret" not in json.dumps(events)
     *_, output = (event for event in events if event["kind"] == "output")
-    assert output["data"] == {"content": record["error"]}
+    assert output["data"] == {"content": str(record["error"]).partition("\n\nPartial text")[0]}
+
+
+@pytest.mark.asyncio
+async def test_a_delegated_child_hands_over_the_failing_tool_diagnostic(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Report the breaker as the reason for failure, not as the child's partial answer."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths)
+    config.tool_approval.rules = []
+    identity = _leader_identity()
+    leader = ScriptedModel(
+        [
+            calls(tool_call("run_subagent", "delegate-0", agent_name="code", task="Write report")),
+            answer("parent result"),
+        ],
+    )
+    code = ScriptedModel(
+        [
+            calls(tool_call("write_report", f"report-{i}"), content="I will write it." if i == 0 else None)
+            for i in range(MAX_CONSECUTIVE_TOOL_FAILURES + 2)
+        ],
+    )
+    ScriptedAgents({"leader": leader, "code": code}).install(monkeypatch)
+
+    async def write_report(_self: object) -> str:
+        """Fail to write a report."""
+        msg = "Could not write: api_key=example-secret"
+        raise RuntimeError(msg)
+
+    with registered_report_tool() as report:
+        monkeypatch.setattr(report, "write_report", write_report)
+        await respond("leader", "delegate", config=config, runtime_paths=paths, identity=identity, run_id="parent-run")
+
+    parent = _parent_record(config, paths, identity, "parent-run")
+    [child] = DelegationState.from_metadata(parent.metadata).children
+    assert child.status == "failed"
+    assert child.runtime_facts["stop_reason"] == "failing_tool"
+    result = next(message.content for message in parent.messages if message.tool_call_id == "delegate-0")
+    delivered = json.loads(result)["result"]
+    cause, partial = delivered.split("\n\nPartial text (not a final answer):\n")
+    assert cause.startswith("Delegation to 'code' failed: Stopped: tool write_report failed")
+    assert "Could not write" in cause
+    assert "example-secret" not in result
+    assert partial == "I will write it."
 
 
 @pytest.mark.asyncio
@@ -1227,7 +1287,7 @@ async def test_a_child_that_fails_continuing_after_its_own_child_hands_its_paren
     parent = _parent_record(config, paths, identity, "parent-run")
     result = next(message.content for message in parent.messages if message.tool_call_id == "delegate-0")
     assert isinstance(result, str)
-    assert result.startswith("Delegation to 'code' failed: provider connection lost: api_key=")
+    assert json.loads(result)["result"].startswith("Delegation to 'code' failed: provider connection lost: api_key=")
     assert "example-secret" not in result
     [child] = DelegationState.from_metadata(parent.metadata).children
     stored = _child_record(child, config, paths)

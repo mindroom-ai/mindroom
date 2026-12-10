@@ -29,6 +29,7 @@ from mindroom.llm.messages import Message, is_parent_steering_message
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.tool_jobs.execution import wait_mode
 from mindroom.tool_jobs.execution_authority import JobTool
+from mindroom.tool_jobs.results import read_result_payload
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.toolkits import adapt_toolkit
 from tests.delegation_helpers import registered_report_tool, turn_tool_context
@@ -260,8 +261,10 @@ async def test_steer_at_text_exit(  # noqa: PLR0915
         }[timing]
         if timing == "cap":
             assert notes[-1]["message"] == "Feedback"
-            result = (await conversation.job(job_id)).result
-            assert "Note: 1 parent steering message(s) arrived too late" in str(result)
+            job = await conversation.job(job_id)
+            payload = await read_result_payload(conversation.runtime, job)
+            assert isinstance(payload.value, str)
+            assert json.loads(payload.value)["runtime"]["undelivered_steers"] == 1
         assert "status: completed" in await _steer(conversation, subagent_id, "Try later")
     finally:
         await conversation.close()

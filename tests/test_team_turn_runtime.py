@@ -2498,13 +2498,16 @@ async def test_two_members_delegations_under_one_call_id_each_run_once_and_the_t
         answers[child.caller_agent_name] = str(helper_run.content)
     assert sorted(answers.values()) == ["Helper one.", "Helper two."]
     # The driver's events about each member's call land in that member's slot, each call finished with its child.
-    assert sorted(
-        (entry.member_id or "", entry.type, (entry.result_preview or "").partition("\n")[0])
-        for entry in chunks[-1].tool_trace or []
-        if entry.tool_name == "run_subagent"
-    ) == [
-        ("checker", "tool_call_completed", answers["checker"]),
-        ("writer", "tool_call_completed", answers["writer"]),
+    completed = []
+    for entry in chunks[-1].tool_trace or []:
+        if entry.tool_name != "run_subagent":
+            continue
+        assert entry.result_preview is not None
+        envelope = json.loads(entry.result_preview)
+        completed.append((entry.member_id or "", entry.type, envelope["runtime"]["status"], envelope["result"]))
+    assert sorted(completed) == [
+        ("checker", "tool_call_completed", "completed", answers["checker"]),
+        ("writer", "tool_call_completed", "completed", answers["writer"]),
     ]
 
 

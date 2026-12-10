@@ -24,14 +24,16 @@ from mindroom.background_tasks import (
 )
 from mindroom.budgets.limits import limit_reached, remaining_cost_usd
 from mindroom.budgets.run_budget import (
+    BudgetLimit,
     RunCostBudget,
+    binding_budget_facts,
     current_run_cost_budget,
     lookup_workflow_budget_binding,
-    mark_workflow_budget_stopped,
     register_workflow_budget,
     unregister_workflow_budget,
 )
 from mindroom.cancellation import current_task_is_process_shutdown, task_is_process_shutdown
+from mindroom.constants import WORKFLOW_RECEIPT_PREFIX
 from mindroom.delegation.lifecycle import running_child_id
 from mindroom.delegation.personas import persona_allows
 from mindroom.logging_config import get_logger
@@ -45,13 +47,14 @@ from mindroom.tool_jobs.resources import ExecutionResources
 from mindroom.tool_system.runtime_context import with_derived_turn_restrictions
 from mindroom.tool_system.worker_routing import durable_conversation_scope
 from mindroom.workflow_runs import interactions, nodes
-from mindroom.workflow_runs.agent_nodes import AgentRuntime, node_prompt, works
+from mindroom.workflow_runs.agent_nodes import AgentRuntime, node_prompt, node_work_left, works
 from mindroom.workflow_runs.limits import (
     WorkflowLimits,
     budget_exceeded,
     ceiling,
     run_usage,
     usd,
+    workflow_delivery_envelope,
 )
 from mindroom.workflow_runs.models import (
     ATTEMPT_DURABLE_WAITS,
@@ -77,6 +80,7 @@ if TYPE_CHECKING:
 
     import nio
 
+    from mindroom.budgets.run_budget import BudgetStatus
     from mindroom.script_runs.broker import ScriptToolBroker
     from mindroom.script_runs.manager import ScriptRunManager
     from mindroom.script_runs.models import ScriptRunRecord, ScriptToolGrant
@@ -270,12 +274,28 @@ class WorkflowEngine:
             explicit_cap_usd=cap,
             standalone=standalone and has_outer_cap,
         )
+        if run.job_id is not None and has_outer_cap:
+            # Collecting in this same ledger must not charge the inclusive receipt on top of live node spend.
+            budget.register_workflow_scope(f"{WORKFLOW_RECEIPT_PREFIX}{run.job_id}", parent=None, explicit_cap_usd=None)
         self._budget_bindings[run.run_id] = register_workflow_budget(
             run.run_id,
             budget,
             parent_child_id=parent_child_id,
             scope_key=scope_key,
             has_outer_cap=has_outer_cap,
+        )
+
+    async def note_node_budget_stop(
+        self,
+        run: WorkflowRun,
+        stop: BudgetLimit | BudgetStatus,
+        *,
+        terminal: bool = False,
+    ) -> None:
+        """Retain an admission or settled turn's budget stop for this invocation."""
+        facts = stop.facts() if isinstance(stop, BudgetLimit) else binding_budget_facts(stop)
+        await run_blocking_until_complete(
+            partial(self.store.note_budget_stop, run.run_id, run.epoch, run.owner, facts, terminal=terminal),
         )
 
     async def ensure_run_budget(self, run: WorkflowRun) -> None:
@@ -603,7 +623,7 @@ class WorkflowEngine:
         state = self._runs.get(run_id)
         places = state.places if state is not None else None
         places = places if places is not None and places.epoch == epoch else None
-        if (reason := await asyncio.to_thread(budget_exceeded, self.store, run)) is None:
+        if (cutoff := await asyncio.to_thread(budget_exceeded, self.store, run)) is None:
             if places is not None:
                 places.budget_recheck = False
             return False
@@ -619,7 +639,13 @@ class WorkflowEngine:
                 return True
         if await self.defer_budget_stop(run):
             return True
-        self.cancel_as_task(run_id, reason=reason, state=WorkflowRunState.INTERRUPTED, epoch=epoch, budget_stop=True)
+        self.cancel_as_task(
+            run_id,
+            reason=cutoff.reason,
+            state=WorkflowRunState.INTERRUPTED,
+            epoch=epoch,
+            budget_stop=True,
+        )
         return True
 
     def _can_report_over_budget(self, run_id: str, attempt: int, settled_key: str) -> bool:
@@ -639,10 +665,10 @@ class WorkflowEngine:
         """Return the cost-limit stop reason if *run* is over budget without a clean current-attempt drain."""
         if not self._has_live_budget(run):
             return None
-        if (reason := await asyncio.to_thread(budget_exceeded, self.store, run)) is None:
+        if (cutoff := await asyncio.to_thread(budget_exceeded, self.store, run)) is None:
             return None
         snapshot = await asyncio.to_thread(self.store.nodes, run.run_id, light=True)
-        return None if self._attempt_completed_cleanly(snapshot, run.attempt) else reason
+        return None if self._attempt_completed_cleanly(snapshot, run.attempt) else cutoff.reason
 
     def _has_live_budget(self, run: WorkflowRun) -> bool:
         return run.state in SERVED_RUN_STATES and (
@@ -820,12 +846,19 @@ class WorkflowEngine:
         error: dict[str, object],
         *,
         dirty_after: bool = False,
+        links: dict[str, str] | None = None,
     ) -> NodeReceipt:
         """Record a refusal before dropping the slot and reading the persisted receipt."""
         state = WorkflowNodeState.FAILED
-        settled = await self.settle_node(node, epoch, state=state, error=error, dirty_after=dirty_after)
+        settled = await self.settle_node(node, epoch, state=state, error=error, dirty_after=dirty_after, links=links)
         if not settled and not node.seq:
-            refused = replace(node, state=state, error=error, ended_at=utc_timestamp())
+            refused = replace(
+                node,
+                state=state,
+                error=error,
+                ended_at=utc_timestamp(),
+                links=node.links | (links or {}),
+            )
             await asyncio.to_thread(self.store.put_node, refused, epoch, dirty_after=True)
         self.drop_slot(node.run_id, node.key, epoch=epoch)
         saved = await run_blocking_until_complete(self.store.get_node, node.run_id, node.key)
@@ -963,12 +996,12 @@ class WorkflowEngine:
             # one a person's resume asked for, follows none.
             state, refusal, replay = WorkflowRunState.INTERRUPTED, admitted, run.script_run_id is not None
             needs_binding = run_id not in self._budget_bindings
-            budget_reason = None
+            budget_cutoff = None
             if isinstance(admitted, tuple):
                 await self.ensure_run_budget(run)
                 # Recovery can replay cached nodes and return a clean report even at the cap.
-                budget_reason = None if replay else await asyncio.to_thread(budget_exceeded, self.store, run)
-            if isinstance(admitted, tuple) and budget_reason is None:
+                budget_cutoff = None if replay else await asyncio.to_thread(budget_exceeded, self.store, run)
+            if isinstance(admitted, tuple) and budget_cutoff is None:
                 context, limits = admitted
                 try:
                     with entity_ai_policy_scope(context.current_config, run.agent_name):
@@ -1003,8 +1036,8 @@ class WorkflowEngine:
                 else:
                     return await self._begin(run, attempt, limits.max_runtime_hours)
         # The gate is free again, which ending a run takes.
-        if budget_reason is not None:
-            return await self.end_run(run, WorkflowRunState.INTERRUPTED, budget_reason, budget_stop=True)
+        if budget_cutoff is not None:
+            return await self.end_run(run, WorkflowRunState.INTERRUPTED, budget_cutoff.reason, budget_stop=True)
         return await self.end_run(run, state, cast("str", refusal))
 
     async def _begin(self, run: WorkflowRun, attempt: ScriptRunRecord, hours: float) -> WorkflowRun:
@@ -1207,7 +1240,7 @@ class WorkflowEngine:
                 ended = state in TERMINAL_RUN_STATES
                 current = await self._stop_and_reconcile(run, ended=ended)
                 # Reconciliation may have recorded spend from jobs that finished without a watcher.
-                budget_reason = await asyncio.to_thread(budget_exceeded, self.store, current) if budget_stop else None
+                budget_cutoff = await asyncio.to_thread(budget_exceeded, self.store, current) if budget_stop else None
                 if state is WorkflowRunState.COMPLETED:
                     # What the completed script no longer reaches leaves the run's current view.
                     await asyncio.to_thread(self.store.mark_stale, run.run_id, run.epoch)
@@ -1220,8 +1253,6 @@ class WorkflowEngine:
                 def forget(written: asyncio.Future[WorkflowRun]) -> None:
                     if not written.cancelled() and written.exception() is None:
                         self._clear_stop_intent(written.result())
-                        if budget_stop:
-                            mark_workflow_budget_stopped(run.run_id)
                         self.launched.pop(attempt, None)
                         self._wake_run_nodes(run.run_id)
                         if (
@@ -1230,17 +1261,19 @@ class WorkflowEngine:
                         ):
                             self.unbind_run_budget(run.run_id, settled_scope_key=written.result().budget_scope_key)
 
+                # A terminal cutoff supersedes the first node stop atomically with the run ending.
                 commit_end = partial(
                     self.store.update_run,
                     run.run_id,
                     run.epoch,
                     state=state,
-                    error=budget_reason or error,
+                    error=error if budget_cutoff is None else budget_cutoff.reason,
                     finished_at=at,
                     runtime_seconds_left=current.runtime_seconds_left if left is None else left,
                     previous_source_digest=(
                         current.previous_source_digest if previous_source_digest is _UNSET else previous_source_digest
                     ),
+                    **({"budget_stop": budget_cutoff.limit.facts()} if budget_cutoff is not None else {}),
                 )
                 commit_end = partial(commit_end, status_text=None) if state is WorkflowRunState.STARTING else commit_end
                 end = asyncio.ensure_future(asyncio.to_thread(commit_end))
@@ -1410,11 +1443,18 @@ class WorkflowEngine:
             status_text=None,
             result=None,
             error=None,
+            budget_stop=None,
             finished_at=None,
         )
         try:
             async with self.condition(run_id):
                 # Waited for also by a caller that is cancelled here, so the run it finds says whether it took it.
+                if owner is not None and run.owner is not None and run.job_id is None:
+                    report = await self.delivery(run)
+                    kept = await run_blocking_until_complete(
+                        partial(workflow_delivery_envelope, self.store, run, report=report, stop=run.budget_stop),
+                    )
+                    take = partial(take, kept_delivery=kept)
                 reopened = await run_blocking_until_complete(take)
                 self.bind_run_budget(reopened, current_run_cost_budget(), prior_spend_usd=prior_spend_usd)
                 return reopened
@@ -1600,6 +1640,10 @@ class WorkflowEngine:
     async def node_prompt(self, run_id: str, key: str | None, generation: int | None) -> str | None:
         """Return the initial prompt for a live agent node generation, or None once ended/stopped."""
         return await node_prompt(self, run_id, key, generation)
+
+    async def node_work_left(self, run_id: str, key: str, generation: int, job_id: str) -> float | None:
+        """Return the remaining working time of a live agent node job, or None if unbounded or gone."""
+        return await node_work_left(self, run_id, key, generation, job_id)
 
     def poster(self, run: WorkflowRun) -> nio.AsyncClient | None:
         """Return the Matrix client that posts for *run*, or None while the run may not act."""

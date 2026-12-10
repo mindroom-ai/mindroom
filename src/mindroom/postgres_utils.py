@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 __all__ = [
     "PostgresPoolRegistry",
     "PostgresPoolSettings",
+    "PostgresSchemaUpgradeRequiredError",
     "acquire_postgres_pool",
     "advisory_lock_key",
     "close_all_postgres_pools",
@@ -132,7 +133,15 @@ def advisory_lock_key(namespace: str, *parts: str) -> int:
     return int.from_bytes(digest.digest(), "big", signed=True)
 
 
-def ensure_postgres_schema(  # noqa: C901 - Keep bootstrap and ordered metadata checks in one transaction.
+class PostgresSchemaUpgradeRequiredError(ValueError):
+    """A read-only probe found the expected store at an upgradeable version."""
+
+    def __init__(self, schema: str, version: int, label: str) -> None:
+        self.schema = schema
+        super().__init__(f"PostgreSQL {label} schema {version} needs a writable upgrade.")
+
+
+def ensure_postgres_schema(  # noqa: C901, PLR0912 - Keep bootstrap and ordered metadata checks in one transaction.
     raw: Connection[Any],
     *,
     schema: str | None,
@@ -143,11 +152,13 @@ def ensure_postgres_schema(  # noqa: C901 - Keep bootstrap and ordered metadata 
     initialize: bool,
     label: str,
     error_type: type[ValueError],
+    upgrade: Callable[[str, int], Iterable[str] | None] | None = None,
+    upgrade_pinned: bool = False,
 ) -> tuple[str, str] | None:
     """Check one store's metadata, optionally bootstrapping in a READ COMMITTED write transaction."""
     from psycopg.rows import tuple_row  # noqa: PLC0415 - optional postgres extra
 
-    write = initialize and expected is None
+    write = initialize and (expected is None or upgrade_pinned)
     with raw.cursor(row_factory=tuple_row) as cursor:
         if schema is None:
             (schema,) = cursor.execute("SELECT current_schema()").fetchone() or (None,)
@@ -175,10 +186,21 @@ def ensure_postgres_schema(  # noqa: C901 - Keep bootstrap and ordered metadata 
             msg = f"PostgreSQL {label} generation is missing or does not match expected_generation."
             raise error_type(msg)
         if metadata is not None:
-            if metadata[0] != current_version:
-                msg = f"Unsupported PostgreSQL {label} schema {metadata[0]}."
-                raise error_type(msg)
-            return schema, metadata[1]
+            version, generation = metadata
+            if version != current_version:
+                statements = upgrade(schema, version) if initialize and upgrade is not None else None
+                if statements is None:
+                    msg = f"Unsupported PostgreSQL {label} schema {version}."
+                    raise error_type(msg)
+                if not write:
+                    raise PostgresSchemaUpgradeRequiredError(schema, version, label)
+                for statement in statements:
+                    cursor.execute(cast("LiteralString", statement))
+                cursor.execute(
+                    cast("LiteralString", f"UPDATE {table} SET version = %s WHERE singleton = 1"),  # noqa: S608
+                    (current_version,),
+                )
+            return schema, generation
         if not write:
             return None
         if catalog[0] is None:

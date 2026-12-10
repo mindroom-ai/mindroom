@@ -39,6 +39,7 @@ from mindroom.workflow_runs.models import (
     new_workflow_run_id,
     validated_workflow_run_id,
 )
+from mindroom.workflow_runs.postgres_backend import PostgresConnection
 from mindroom.workflow_runs.replay import DIRTY_DIGEST, node_digest
 from mindroom.workflow_runs.store import (
     InvocationCost,
@@ -935,6 +936,37 @@ def test_unknown_price_marks_totals_unknown(open_store: OpenStore, tmp_path: Pat
     }
 
 
+@pytest.mark.parametrize("owner", [None, "inline:owner"], ids=["unowned", "owned"])
+def test_budget_stop_respects_attempt_owner_and_terminal_state(
+    open_backend_store: OpenStore,
+    tmp_path: Path,
+    owner: str | None,
+) -> None:
+    """First node stop wins; a terminal cutoff may replace it only on the same live attempt."""
+    store = open_backend_store(tmp_path / "w.sqlite3")
+    run, _ = store.reserve_run(_run(owner=owner))
+    first, terminal = {"limiting_scope": "explicit_cap"}, {"limiting_scope": "run_cap"}
+    store.note_budget_stop(run.run_id, run.epoch, owner, first, terminal=False)
+    store.note_budget_stop(run.run_id, run.epoch, owner, terminal, terminal=False)
+    assert store.get_run(run.run_id).budget_stop == first
+    store.note_budget_stop(run.run_id, run.epoch, "inline:other", terminal, terminal=True)
+    store.note_budget_stop(run.run_id, run.epoch + 1, owner, terminal, terminal=True)
+    assert store.get_run(run.run_id).budget_stop == first
+    store.note_budget_stop(run.run_id, run.epoch, owner, terminal, terminal=True)
+    ended = store.update_run(run.run_id, run.epoch, state=WorkflowRunState.FAILED)
+    store.note_budget_stop(ended.run_id, ended.epoch, owner, first, terminal=True)
+    assert store.get_run(run.run_id).budget_stop == terminal
+    reopened = store.update_run(
+        run.run_id,
+        ended.epoch,
+        when=TERMINAL_RUN_STATES,
+        state=WorkflowRunState.STARTING,
+        budget_stop=None,
+    )
+    store.note_budget_stop(run.run_id, run.epoch, owner, first, terminal=True)
+    assert store.get_run(reopened.run_id).budget_stop is None
+
+
 def test_legacy_spend_is_charged_only_to_the_sole_original_owner(open_backend_store: OpenStore, tmp_path: Path) -> None:
     """An existing store gains attribution on upgrade; legacy usage is withheld when ownership is ambiguous."""
     path = tmp_path / "w.sqlite3"
@@ -954,6 +986,8 @@ def test_legacy_spend_is_charged_only_to_the_sole_original_owner(open_backend_st
     store.add_usage(_RUN_B, "@0", 1, 1, 1, {"cost_usd": 0.125})
     with store.write_transaction() as connection:
         connection.execute("DROP TABLE workflow_usage_owners")
+        if isinstance(connection, PostgresConnection):
+            connection.execute("UPDATE workflow_schema SET version = 1")
     store.close()
     store = open_backend_store(path)
     assert store.invocation_cost(_RUN_A, "first") == InvocationCost(0.375, False)
@@ -1210,7 +1244,7 @@ def test_migrations_run_in_order_from_version_zero(
     path = tmp_path / "w.sqlite3"
     store = open_store(path)
     store.reserve_run(_run())
-    assert _schema_version(path) == store_module.SCHEMA_VERSION == 6
+    assert _schema_version(path) == store_module.SCHEMA_VERSION == 7
 
     calls: list[str] = []
 
@@ -1647,6 +1681,19 @@ def test_usage_summary_scopes_by_node_to_current_generations_while_keeping_total
     assert scoped.by_node["@1"]["cost_usd"] == pytest.approx(0.10)
     # Default (current_generations=None) preserves full per-key sum.
     assert store.usage_summary(_RUN_A).by_node["@0"]["cost_usd"] == pytest.approx(0.75)
+
+
+def test_node_usage_is_scoped_to_one_generation(open_backend_store: OpenStore, tmp_path: Path) -> None:
+    """A node read sums only the turns of that generation, including any unknown costs."""
+    store, _ = _store_with_node(open_backend_store, tmp_path)
+    store.add_usage(_RUN_A, "@0", 1, 1, 1, {"input_tokens": 100, "cost_usd": 0.50})
+    store.add_usage(_RUN_A, "@0", 2, 1, 2, {"input_tokens": 50, "cost_usd": 0.25})
+    store.add_usage(_RUN_A, "@0", 2, 2, 2, {"input_tokens": 10, "cost_usd": None})
+    store.add_usage(_RUN_A, "@1", 2, 1, 2, {"input_tokens": 20, "cost_usd": 0.10})
+
+    usage = store.node_usage(_RUN_A, "@0", 2)
+    assert (usage["input_tokens"], usage["cost_usd"], usage["cost_unknown"]) == (60, 0.25, True)
+    assert store.node_usage(_RUN_A, "@0", 3) == {}
 
 
 def test_node_previews_extracts_bounded_text_shell_and_json_and_skips_state_and_large_blobs(

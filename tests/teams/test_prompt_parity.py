@@ -14,6 +14,7 @@ from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.agent_loop.prompt import (
     _MATRIX_MARKDOWN_OUTPUT_FORMAT,
     _MATRIX_TOOL_FOLDING_FORMAT,
+    CONTEXT_METER_INSTRUCTIONS,
     MARKDOWN_OUTPUT_FORMAT,
 )
 from mindroom.config.agent import AgentConfig
@@ -75,7 +76,7 @@ def test_the_leader_prompt_keeps_its_roster_stable_and_its_date_in_the_turn_part
 
     assert monday[0].content == tuesday[0].content
     assert str(monday[0].content).startswith("<your_role>\nYou are Squad.\n</your_role>\n\n<team>\n")
-    assert str(monday[0].content).endswith("</team>")
+    assert str(monday[0].content).endswith(f"</team>\n\n{CONTEXT_METER_INSTRUCTIONS}")
     assert (monday[1].content, tuesday[1].content) == ("Monday.", "Tuesday.")
 
 

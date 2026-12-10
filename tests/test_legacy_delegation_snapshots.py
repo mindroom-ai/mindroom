@@ -66,6 +66,9 @@ _MODEL_DEFAULTED_CHILD_FIELDS: dict[str, object] = {
     "workflow_generation": None,
     "max_cost_usd": None,
     "budget_stopped": False,
+    "node_timeout_seconds": None,
+    "budget_status": None,
+    "runtime_facts": {},
 }
 _CHILD_FIELDS = {field.name for field in fields(DelegationChild)} - set(_MODEL_DEFAULTED_CHILD_FIELDS)
 _PAUSED_NOTICE = "I have tools to execute, but I need confirmation."

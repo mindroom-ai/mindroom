@@ -10,6 +10,7 @@ import asyncio
 import json
 from dataclasses import replace
 from threading import Event
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -19,6 +20,7 @@ from mindroom.approval import manager as approval_manager
 from mindroom.delegation import continuation
 from mindroom.delegation.background import delegation_child
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
+from mindroom.llm.messages import is_context_gauge_message
 from mindroom.script_runs import manager as manager_module
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.models import ScriptRunState
@@ -132,6 +134,41 @@ async def test_running_agent_is_continued_not_restarted_and_its_node_attaches(st
         1,
     )
     assert "<interrupted_task>\nDo the long task\n</interrupted_task>" in _sent(stack)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("time_bound", [197.0, None], ids=["bounded", "unbounded"])
+async def test_restarted_workflow_agent_keeps_only_remaining_work_time(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    time_bound: float | None,
+) -> None:
+    """A continuation uses the retained deadline, not a fresh timeout, and invents no unbounded limit."""
+    clock = [1_000_000.0]
+    monkeypatch.setattr(agent_nodes, "time", SimpleNamespace(time=lambda: clock[0]))
+    meta = {} if time_bound is None else {"timeout": time_bound}
+    first = stack.child_script([Await(asyncio.Event().wait), *answer("never")])
+    await stack.submit("@0", "agent", _PROMPT, meta)
+    await stack.until(lambda: len(first.requests) == 1)
+
+    clock[0] += 107
+    await _restarted(
+        stack,
+        *(calls(tool_call("read_peer_messages", f"peer-{i}"), metrics=usage(1000, 1)) for i in range(3)),
+        answer("done"),
+    )
+
+    assert await stack.result("@0", "agent", _PROMPT, meta) == "done"
+    assert delegation_child(stack.node_job("@0")).node_timeout_seconds == (90.0 if time_bound is not None else None)
+    [meter] = [
+        message.get_content_string()
+        for message in stack.models["watcher"].requests[-1].messages
+        if is_context_gauge_message(message) and not message.from_history
+    ]
+    if time_bound is None:
+        assert " | node " not in meter
+    else:
+        assert "s/1.5m" in meter.partition(" | node ")[2]
 
 
 @pytest.mark.asyncio

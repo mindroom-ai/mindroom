@@ -41,6 +41,8 @@ from mindroom.delegation.state import TERMINAL_CHILD_STATUSES, DelegationChild, 
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.llm.events import ReportedCall, RunFinished, ToolCallOrigin, ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import RunMetrics, TokenCounts
@@ -846,7 +848,7 @@ async def test_a_delegated_child_reports_running_text_tools_then_completed(
     last = await seen.wait_for_status("completed")
     assert seen.snapshots[0].status == "running"
     assert last is seen.snapshots[-1]
-    assert last.result_preview == f"password={REDACTED}"
+    assert last.result_preview == "Three"
     assert [item.kind for item in last.items] == ["text", "tool", "text"]
     assert last.items[1].tool is not None
     assert (last.items[1].tool.tool_name, last.items[1].state) == ("calculate", "done")
@@ -1268,18 +1270,18 @@ async def test_a_run_the_child_does_not_own_reports_no_usage(seen: _Sink) -> Non
     before_request = lifecycle.child_usage_hook(config)
     used = RunMetrics(tokens=TokenCounts(input_tokens=7, output_tokens=3))
 
-    def record(run_id: str) -> SimpleNamespace:
-        return SimpleNamespace(record=RunRecord(run_id=run_id, session_id=child.session_id, metrics=used))
+    def state(run_id: str) -> SimpleNamespace:
+        return SimpleNamespace(record=RunRecord(run_id=run_id, session_id=child.session_id, metrics=used), messages=[])
 
     # The hook reads no audit.
     token = lifecycle._CHILD_RUN.set(lifecycle.ChildRunObservation(child, None))  # type: ignore[arg-type]
     try:
-        await before_request(record("another-run"))  # type: ignore[arg-type]
+        await before_request(state("another-run"))  # type: ignore[arg-type]
         # Longer than the window a change goes out in.
         await asyncio.sleep(2 * activity_module._FLUSH_INTERVAL_SECONDS)
         shown = len(seen.snapshots)
         assert seen.snapshots[-1].usage == {"input_tokens": 0, "output_tokens": 0, "tool_calls": 0}
-        await before_request(record(child.run_id))  # type: ignore[arg-type]
+        await before_request(state(child.run_id))  # type: ignore[arg-type]
     finally:
         lifecycle._CHILD_RUN.reset(token)
     assert (await seen.wait_for(shown + 1)).usage == {"input_tokens": 7, "output_tokens": 3, "tool_calls": 0}
@@ -1735,6 +1737,7 @@ async def test_observe_child_event_forwards_tool_progress_without_auditing(
             session_id=ctx.session_id,
             status=RunStatus.completed,
             content="done",
+            messages=[Message(role="assistant", content="done", meta=MessageMeta(model=ModelProvenance("m", "p")))],
         )
         await lifecycle.observe_child_event(RunFinished(done_record))
         return TurnResult("done")

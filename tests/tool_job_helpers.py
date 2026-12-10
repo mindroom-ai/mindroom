@@ -727,6 +727,7 @@ def settle_stopped_subagent(
     """Return the cancel cleanup that settles a stopped subagent job's child as the job coordinator does."""
     return partial(
         reconcile_delegation,
+        config=config,
         cleanup=partial(interrupt_stopped_child, config=config, runtime_paths=runtime_paths),
         runtime_paths=runtime_paths,
     )

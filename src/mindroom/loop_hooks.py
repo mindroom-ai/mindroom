@@ -29,13 +29,16 @@ from mindroom.agent_loop.output_limit import OutputLimitPolicy
 from mindroom.agent_loop.tools import PlannedCall, decline_planned_call, failed_answer
 from mindroom.ai_policy import refresh_active_ai_policy_scope, restricted_ai_policy_scope
 from mindroom.approval.receipt import approval_receipt_hook
+from mindroom.budgets.run_budget import current_run_cost_budget
 from mindroom.config.models import ModelTable
 from mindroom.custom_tools.read_tool_output import READ_TOOL_OUTPUT_NAME
 from mindroom.delegation.lifecycle import (
     child_steering_before_request_hook,
     child_steering_continue_hook,
     child_usage_hook,
+    running_child_run,
 )
+from mindroom.history.context_gauge import ChildMeterLimits
 from mindroom.history.message_content import has_in_turn_fallback, prune_in_turn_tool_images
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.native_compaction_hook import native_compaction_after_turn_hook
@@ -88,6 +91,7 @@ if TYPE_CHECKING:
     from mindroom.hooks.registry import HookRegistry
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest, ModelSelected, StopReason
+    from mindroom.llm.runs import AnyRunRecord
     from mindroom.participation import ParticipationGate
     from mindroom.run_storage import RunStorage
     from mindroom.teams.members import BuiltTeam
@@ -269,6 +273,26 @@ def _pinned_models_with_live_policy(pinned: Config, live: Config) -> Config:
     return pinned.model_copy(update={"ai_policy": live.ai_policy, "models": ModelTable(models)})
 
 
+def _child_meter_limits(record: AnyRunRecord) -> ChildMeterLimits | None:
+    observation = running_child_run()
+    if observation is None or not observation.owns(record):
+        return None
+    child = observation.child
+    workflow_node = child.workflow_run_id is not None
+    work_time = None
+    if workflow_node and (seconds := child.node_timeout_seconds) is not None:
+        work_time = (observation.work_elapsed_seconds(now=time.monotonic()), seconds)
+    budget = current_run_cost_budget()
+    cap, partial = budget.child_cap_meter(child.delegation_id) if budget is not None else (None, False)
+    return ChildMeterLimits(
+        workflow_node=workflow_node,
+        cap=cap,
+        cap_partial=partial,
+        work_time=work_time,
+        scope_key=child.delegation_id,
+    )
+
+
 def _loop_hooks(
     turn: HookTurn,
     *,
@@ -349,6 +373,7 @@ def _loop_hooks(
             pruned_tool_output_version=turn.pruned_tool_output_version,
             on_handoff_folded=clear_turn_start_job_notes,
             show_tool_limit=show_tool_limit,
+            child_limits=_child_meter_limits,
         ),
     )
     checkpoint = checkpoint_hooks(turn.storage, on_saved=acknowledge_saved_run) if turn.checkpoints else None

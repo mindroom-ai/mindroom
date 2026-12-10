@@ -328,7 +328,9 @@ async def test_hidden_delegation_uses_native_child_owner(
     assert receipt["status"] == ("completed" if allowed else "failed"), receipt
     assert len(children) == int(allowed)
     if allowed:
-        assert receipt["outcome"].startswith("child done\n\nDelegation")
+        delivery = json.loads(receipt["outcome"])
+        assert delivery["result"] == "child done"
+        assert delivery["receipt"].startswith("Delegation ")
         child = children[0]
         assert child.model_name == (model or "default")
         assert child.parent_tool_call_id == str(call_id)

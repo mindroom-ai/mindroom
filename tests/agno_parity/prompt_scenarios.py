@@ -14,7 +14,7 @@ import asyncio
 import base64
 import json
 import re
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
@@ -88,6 +88,7 @@ if TYPE_CHECKING:
     from mindroom.agent_modes import AgentMode
     from mindroom.constants import RuntimePaths
     from mindroom.knowledge.read_protocol import SearchHit
+    from mindroom.llm.messages import Message
     from mindroom.llm.provider import (
         ModelProvider,
         ModelRequest,
@@ -270,11 +271,27 @@ def _output_schema_dict(schema: type[BaseModel] | None) -> dict[str, Any] | None
     return {"json_schema": schema.model_json_schema(), "model": f"{schema.__module__}:{schema.__qualname__}"}
 
 
+def _stable_turn_message(message: Message) -> dict[str, Any]:
+    """Pin telemetry shape, not how fast the recorded child ran on this host."""
+    view = turn_message(message)
+    content = view.get("content")
+    if message.role == "tool" and isinstance(content, str) and content.startswith('{"result":'):
+        with suppress(ValueError):
+            payload = json.loads(content)
+            if isinstance(payload, dict) and {"result", "runtime", "receipt"} <= payload.keys():
+                runtime = payload["runtime"]
+                assert isinstance(runtime, dict)
+                assert type(runtime.get("elapsed_seconds")) in (float, int)
+                runtime["elapsed_seconds"] = 0.0
+                view["content"] = json.dumps(payload, ensure_ascii=False)
+    return view
+
+
 def call_dict(call: ModelCall) -> dict[str, Any]:
     """Return one recorded request as the prompt goldens record it."""
     return {
         "model": {"id": call.model_id, "provider": call.model_provider},
-        "messages": [turn_message(message) for message in call.messages],
+        "messages": [_stable_turn_message(message) for message in call.messages],
         "tools": [tool_definition(tool) for tool in call.tools],
         "tool_choice": call.tool_choice,
         "output_schema": _output_schema_dict(call.output_schema),

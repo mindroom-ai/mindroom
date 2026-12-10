@@ -108,7 +108,12 @@ def checkpoint_hooks(
             await on_saved(run)
 
     async def before_request(state: LoopState) -> RequestDecision:
-        if state.request_index > 0 or state.record.tools or (state.record.content or "").strip():
+        if (
+            state.request_index > 0
+            or state.record.tools
+            or (state.record.content or "").strip()
+            or (isinstance(state.record, RunRecord) and state.record.child_budget_stop is not None)
+        ):
             await checkpoint(state)
         return SendRequest()
 
@@ -347,6 +352,7 @@ def recover_interrupted_turn(
                     owner_run,
                     fulfilled=owner_run.fulfilled or restored.fulfilled,
                     objective=owner_run.objective or restored.objective,
+                    goal_status=owner_run.goal_status if owner_run.fulfilled else restored.goal_status,
                 )
             )
         # Reruns can have only the original sources in storage. Source overlap can recover history, not consent.

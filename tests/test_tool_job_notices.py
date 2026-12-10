@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from ast import literal_eval
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Never
@@ -180,6 +182,93 @@ async def test_jobs_that_end_between_steps_are_reported_once_together(tmp_path: 
         assert "`job_a`" in first
         assert "`job_b`" in first
         assert second == "nothing"
+    finally:
+        await conversation.runtime.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_name", "envelope"),
+    [
+        pytest.param(
+            "workflow_write",
+            {
+                "run_id": "workflow-1",
+                "status": "completed",
+                "report": '{"ok": true}',
+                "runtime": {"status": "completed"},
+                "nodes": [],
+                "notice": "1 call failed, handled by script (n1)",
+            },
+            id="workflow-with-caught-failure",
+        ),
+        pytest.param(
+            "workflow_write",
+            {"run_id": "workflow-2", "status": "completed", "report": {"ok": True}, "runtime": {}},
+            id="headless-workflow",
+        ),
+        pytest.param(
+            "workflow_write",
+            {"run_id": "workflow-3", "status": "failed", "error": "Workflow failed", "runtime": {}},
+            id="failed-headless-workflow",
+        ),
+        pytest.param(
+            "run_subagent",
+            {
+                "result": '{"ok": true}',
+                "runtime": {"status": "completed"},
+                "receipt": "Subagent ID: child-1",
+                "handoff": "Subagent notes:\n- update: Check the second file.",
+            },
+            id="delegation",
+        ),
+        pytest.param(
+            "continue_subagent",
+            {
+                "mindroom_tool_output": {
+                    "status": "saved_to_file",
+                    "path": "report.txt",
+                    "bytes": 12,
+                    "format": "text",
+                    "runtime": {"status": "completed"},
+                    "subagent_receipt": "Subagent ID: child-1",
+                    "handoff": "Subagent artifacts (use attachment to open):\n- att_example: diagram.png",
+                },
+            },
+            id="delegation-file",
+        ),
+        pytest.param(
+            "write_report",
+            {"mindroom_tool_output": {"status": "saved_to_file", "path": "report.txt", "bytes": 12, "format": "text"}},
+            id="ordinary-file",
+        ),
+    ],
+)
+async def test_background_notice_keeps_structured_delivery_json(
+    tmp_path: Path,
+    tool_name: str,
+    envelope: dict[str, object],
+) -> None:
+    """A separate job ending does not alter a structured report, receipt, or child's handoff."""
+    conversation = await _conversation(tmp_path)
+
+    async def deliver() -> str | dict[str, object]:
+        """Deliver a result after an unrelated job finishes."""
+        await conversation.end("job_a")
+        return envelope if tool_name == "write_report" else json.dumps(envelope)
+
+    model = ScriptedModel([calls(tool_call(tool_name, "structured")), answer("done")])
+    generated = (replace(adapt_callable(deliver), name=tool_name),)
+    try:
+        await conversation.start("job_a")
+        with tool_runtime_context(conversation.context), job_notice_context(JobNotices()):
+            response = await run_job_turn(job_actor(), model, "work", generated=generated)
+        [message] = _tool_results(response)
+        delivery = literal_eval(message) if tool_name == "write_report" else json.loads(message)
+        notice = delivery.get("mindroom_tool_output", delivery).pop("notices")
+        assert "`job_a`" in notice
+        assert BACKGROUND_JOBS_ENDED_NOTICE in notice
+        assert delivery == envelope
     finally:
         await conversation.runtime.shutdown()
 

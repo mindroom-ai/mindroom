@@ -27,8 +27,8 @@ from mindroom.delegation.job_approvals import request_child_approvals
 from mindroom.delegation.lifecycle import (
     authorize_delegation,
     budget_for_child_admission,
-    child_budget_result,
     child_run_context,
+    child_tool_result,
     child_tool_runtime_context,
     delegation_cost_limit,
     finish_child_turn,
@@ -125,7 +125,7 @@ if TYPE_CHECKING:
     from mindroom.llm.usage import RunMetrics
     from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
-    from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, JobSpec, ToolJobRuntime
+    from mindroom.tool_jobs.runtime import BackgroundOutcome, JobSpec, ToolJobRuntime
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -736,37 +736,6 @@ def _prepare_delegation_output(
     return json.dumps(request) if isinstance(request, dict) else request
 
 
-def _delegation_output_request(request: ToolOutputFileRequest | None, *, failed: bool) -> ToolOutputFileRequest | None:
-    if failed and request is not None and request.path is not None:
-        return replace(request, path=None)
-    return request
-
-
-def _finalize_delegation_output(result: str, request: ToolOutputFileRequest | None, *, failed: bool) -> str:
-    """Apply the shared file policy once and keep the child's result text-serializable."""
-    request = _delegation_output_request(request, failed=failed)
-    formatted = finalize_tool_output_file(request, result) if request is not None else result
-    return formatted if isinstance(formatted, str) else json.dumps(formatted)
-
-
-def _finalize_managed_delegation_output(
-    text: str,
-    request: ToolOutputFileRequest | None,
-    job: BackgroundJob | None,
-    *,
-    failed: bool,
-) -> str:
-    """Save the handoff with any file, but grant it only when a caller reads the job."""
-    request = _delegation_output_request(request, failed=failed)
-    if request is None:
-        return text
-    state = parent_channel(job) if job is not None else ParentChannelState()
-    handoff = parent_channel_result(replace(state, delivered_seq=0), text, grant=False)
-    finalized = finalize_tool_output_file(request, handoff)
-    # When nothing was saved, leave the text undecorated for collection to render the unread notes.
-    return text if isinstance(finalized, str) else json.dumps(finalized)
-
-
 def _resolve_delegation_requirement(
     requirement: RunRequirement,
     result: str,
@@ -787,11 +756,11 @@ def _resolve_delegation_requirement(
     return result
 
 
-def _child_result_text(child: DelegationChild, receipt: str) -> str:
+def _child_result_text(child: DelegationChild) -> str:
     result = child.result or "Agent completed the task but returned no content."
     if child.status != "completed":
         result = f"Delegation to '{child.child_agent_name}' {child.status}: {result}"
-    return child_budget_result(child, result, receipt)
+    return result
 
 
 def _require_interactive_approval(owner: ToolExecutionIdentity) -> None:
@@ -814,14 +783,14 @@ async def _run_job_child(  # noqa: C901
     prompt: str | None,
     paused: _ChildOutcome | None = None,
     carried_cost: SubagentCost | None = None,
-) -> tuple[DelegationTerminalStatus, str]:
-    """Start, run, and settle a child inside its job, which asks for its approvals; return its status and text.
+) -> tuple[DelegationTerminalStatus, str, str]:
+    """Settle a child inside its job, returning its status, result text, and audit receipt separately.
 
     With ``paused``, the turn of a workflow run's agent that waited for approvals when a restart came, nothing
     starts: the job asks about that turn's calls again, on the cards they have, and resumes it.
     """
 
-    def failed_unsettled(primary_error: str, stage: str, error: Exception) -> tuple[DelegationTerminalStatus, str]:
+    def failed_unsettled(primary_error: str, stage: str, error: Exception) -> tuple[DelegationTerminalStatus, str, str]:
         logger.warning(
             f"Subagent job {stage} failed after execution failure",
             delegation_id=child.delegation_id,
@@ -830,8 +799,11 @@ async def _run_job_child(  # noqa: C901
         )
         return (
             "failed",
-            f"{primary_error}\n\nDelegation {stage} did not complete; recovery may still be required: "
-            f"{redact_sensitive_text(failure_text(error))}",
+            (
+                f"{primary_error}\n\nDelegation {stage} did not complete; recovery may still be required: "
+                f"{redact_sensitive_text(failure_text(error))}"
+            ),
+            "",
         )
 
     run = partial(
@@ -960,10 +932,10 @@ async def _run_job_child(  # noqa: C901
         status = child.status
         assert status != "running"
         assert status != "paused"
-        return status, _child_result_text(child, receipt)
+        return status, _child_result_text(child), receipt
 
 
-def delegation_call_job(
+def delegation_call_job(  # noqa: C901 - Native workflow file receipts and ordinary child results differ.
     child: DelegationChild,
     *,
     job_id: str,
@@ -1021,7 +993,7 @@ def delegation_call_job(
             await after_delegation(hook_state, config=config, runtime_paths=runtime_paths, result=None)
             return delegation_outcome("failed", hook_state.blocked_result)
         try:
-            status, text = await _run_job_child(
+            status, text, receipt = await _run_job_child(
                 child,
                 job_id=job_id,
                 owner=owner,
@@ -1044,34 +1016,45 @@ def delegation_call_job(
                 error=error,
             )
             raise
+        summary = text
         if child.workflow_run_id is None:
-            result = _finalize_managed_delegation_output(
+            # A saved receipt carries every handed-off note. Inline collection still renders only unread notes.
+            def saved_handoff() -> str:
+                retained = runtime.retained_job(job_id)
+                channel = replace(parent_channel(retained), delivered_seq=0) if retained else ParentChannelState()
+                return parent_channel_result(channel, "", grant=False)
+
+            formatted = await child_tool_result(
+                child,
                 text,
-                output_request,
-                runtime.retained_job(job_id),
+                receipt,
+                request=output_request,
                 failed=status != "completed",
+                saved_handoff=saved_handoff,
             )
-        elif (
-            status == "completed"
-            and output_request is not None
-            and (record := await read_child_run(child, config, runtime_paths)) is not None
-        ):
-            formatted = finalize_tool_output_file(output_request, record.handover_content or "")
-            receipt = formatted.get("mindroom_tool_output") if isinstance(formatted, dict) else None
-            if isinstance(receipt, dict) and receipt.get("status") == "error":
+            result = formatted if isinstance(formatted, str) else json.dumps(formatted)
+            if isinstance(formatted, dict):
+                summary = result  # Do not expose redirected file bytes through the job summary.
+        elif status == "completed" and output_request is not None:
+            formatted = finalize_tool_output_file(output_request, text)
+            file_receipt = formatted.get("mindroom_tool_output") if isinstance(formatted, dict) else None
+            if isinstance(file_receipt, dict) and file_receipt.get("status") == "error":
                 status = "failed"
-                result = str(receipt.get("error") or json.dumps(formatted))
+                result = str(file_receipt.get("error") or json.dumps(formatted))
             else:
                 result = formatted if isinstance(formatted, str) else json.dumps(formatted)
+            summary = result
         else:
             result = text
         await after_delegation(hook_state, config=config, runtime_paths=runtime_paths, result=result)
-        return delegation_outcome(status, result)
+        return delegation_outcome(status, summary, delivery=result)
 
     job = delegation_job(
         child,
         operation,
         cleanup=partial(interrupt_stopped_child, config=config, runtime_paths=runtime_paths),
+        config=config,
+        runtime_paths=runtime_paths,
     )
     if (output_path := arguments.get(OUTPUT_PATH_ARGUMENT)) is not None:
         # Saved with the job, so a continuation after a restart writes the child's answer where the call asked.
@@ -1218,8 +1201,8 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
     except ValueError as error:
         return resolve_result(str(error), failed=True)
     args = application_arguments(tool.tool_args)
-    budget, remaining = budget_for_child_admission(config, record=response)
-    budget_refusal = budget.child_refusal() if budget is not None and remaining <= 0 else None
+    budget, remaining, scope_key = budget_for_child_admission(config, record=response)
+    budget_refusal = budget.child_refusal(scope_key) if budget is not None and remaining <= 0 else None
     if retained is None and budget_refusal is not None:
         return resolve_result(budget_refusal, failed=True)
     try:
@@ -1452,12 +1435,16 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
     # The turn the parent call's answer reaches receives what the child cost.
     receive_subagent_cost(child.delegation_id, child.cost_usd, unknown=child.cost_unknown)
     failed = child.status != "completed"
+    formatted = await child_tool_result(
+        child,
+        _child_result_text(child),
+        receipt,
+        request=output_request,
+        handoff=parent_channel_result(channel, ""),
+        failed=failed,
+    )
     result = resolve_result(
-        _finalize_delegation_output(
-            parent_channel_result(channel, _child_result_text(child, receipt)),
-            output_request,
-            failed=failed,
-        ),
+        formatted if isinstance(formatted, str) else json.dumps(formatted),
         failed=failed,
     )
     await after_delegation(

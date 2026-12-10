@@ -6,7 +6,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 from mindroom.script_runs.models import utc_timestamp
@@ -14,6 +14,8 @@ from mindroom.turn_restrictions import TurnRestrictions
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
+
+    from mindroom.budgets.run_budget import BudgetStatus
 
 __all__ = [
     "ATTEMPT_DURABLE_WAITS",
@@ -149,8 +151,8 @@ class WorkflowRun:
     """The invocation the run is now: its job's ID, or the key of the call that waits for it itself."""
     depth: int = 0
     """How deep in a chain of subagents the agent that started the run is; the agents the run runs are one deeper."""
-    claims: dict[str, str | None] = field(default_factory=dict)
-    """Each invocation that took the run when it had ended, with the report of a call that waited for it itself."""
+    claims: dict[str, str | dict[str, Any] | None] = field(default_factory=dict)
+    """Each invocation that took the run, with the bounded delivery of the previous inline owner."""
     card_event_id: str | None = None
     card_epoch: int | None = None
     """The epoch the run's final card was delivered for: the card of an ended run is final once this is its epoch."""
@@ -163,6 +165,8 @@ class WorkflowRun:
     turn_restrictions: TurnRestrictions = field(default_factory=TurnRestrictions)
     description: str | None = None
     status_text: str | None = None
+    budget_stop: BudgetStatus | None = None
+    """Binding decision facts for this managed invocation, never the receiving caller's headroom."""
 
     @property
     def budget_scope_key(self) -> str:

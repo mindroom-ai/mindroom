@@ -19,7 +19,7 @@ from mindroom.agent_cli.response_owner import bind_response_owner, tool_catalog
 from mindroom.agent_cli.session import headless_agent_cli_endpoint
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.agent_loop.build import prompt_for_turn
-from mindroom.agent_loop.prompt import join_sections
+from mindroom.agent_loop.prompt import CONTEXT_METER_INSTRUCTIONS, join_sections
 from mindroom.error_handling import MinimalModeUnavailableError, minimal_mode_failure_message
 from mindroom.failure_text import failure_text
 from mindroom.hooks.enrichment import (
@@ -175,7 +175,7 @@ def minimal_turn(
         )
         turn = join_sections((build.prompt.turn_context, render_system_enrichment_block(owner_enrichment)))
         return MinimalTurn(
-            system_messages=tuple(Message(role="system", content=text) for text in (bootstrap, turn) if text),
+            system_messages=_minimal_system_messages(bootstrap, turn),
             transient_context="",
             context_documents={},
         )
@@ -195,7 +195,7 @@ def minimal_turn(
     required = [item for item in system_enrichment if item.minimal_required]
     turn = join_sections((build.prompt.turn_context, render_system_enrichment_block((*required, *owner_enrichment))))
     return MinimalTurn(
-        system_messages=tuple(Message(role="system", content=text) for text in (bootstrap, turn) if text),
+        system_messages=_minimal_system_messages(bootstrap, turn),
         transient_context=render_transient_context(
             (render_enrichment_block([item for item in transient_enrichment if item.minimal_required]),),
         ),
@@ -205,6 +205,11 @@ def minimal_turn(
             enrichment=[*system_enrichment, *transient_enrichment],
         ),
     )
+
+
+def _minimal_system_messages(bootstrap: str, turn: str) -> tuple[Message, ...]:
+    stable = f"{bootstrap}\n\n{CONTEXT_METER_INSTRUCTIONS}"
+    return tuple(Message(role="system", content=text) for text in (stable, turn) if text)
 
 
 def _minimal_direct_toolkits(build: AgentBuild) -> tuple[AdaptedToolkit, ...]:

@@ -107,6 +107,7 @@ from mindroom.tool_system.owner_tools import (
 )
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.skills import SKILL_FUNCTION_NAMES, build_skills_toolkit
+from mindroom.tool_system.tool_environment import current_shell_scratch
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, AdaptedToolkit, ToolGate, ToolOutcome
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware, run_sync_tool_entrypoint
 from mindroom.tool_system.toolkit_connections import run_connection
@@ -239,6 +240,7 @@ class _AgentToolAssembly:
     worker_routed_tool_names: tuple[str, ...]
     cli_deferred: tuple[DeferredAgentToolkit, ...]
     cli_shell: bool
+    private_shell_scratch: bool
     named_workers: bool
     prompt_tools: _PromptToolCapabilities
     skills: SkillsToolkit | None
@@ -1777,11 +1779,25 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             cli_shell=cli_shell,
         )
     )
+    private_shell_scratch = False
+    if not sandboxed and "shell" in local_tool_names and current_shell_scratch() is not None:
+        private_shell_scratch = any(
+            getattr(entry.toolkit, "uses_private_scratch", False)
+            for entry in offered
+            if any(fn.registered_toolkit == "shell" for fn in entry.adapted.functions)
+        )
+        if (lazy_shell := deferred_configs.get("shell")) is not None:
+            private_shell_scratch = agent_tools.deferred_shell_uses_private_scratch(
+                lazy_shell,
+                runtime_paths,
+                agent_runtime.execution.worker_target,
+            )
     assembly = _AgentToolAssembly(
         entries=offered,
         instructions=toolkit_instructions(entry.adapted for entry in offered),
         cli_deferred=tuple(cli_deferred),
         cli_shell=cli_shell,
+        private_shell_scratch=private_shell_scratch,
         named_workers=False
         if sandboxed
         else (
@@ -1813,14 +1829,20 @@ def _subagent_context(
     depth: int,
     toolkit_names: Sequence[str],
     *,
+    channel: ExecutionChannel,
     minimal: bool = False,
+    private_shell_scratch: bool = False,
 ) -> str:
     """Describe the immediate caller and the private channel this particular child can use."""
     if depth == 0:
         return ""
     obs = running_child_run()
     caller = f"`{obs.child.caller_agent_name}`" if obs is not None else "your calling agent"
-    guidance = "Return your result in your final answer, not in the inherited Matrix conversation."
+    guidance = (
+        "Return your result in your final answer, not in the inherited Matrix conversation."
+        if channel == "matrix"
+        else "Return your result in your final answer."
+    )
     if "subagent" in toolkit_names:
         guidance += (
             ' Use `mindroom-agent tools call subagent.notify_parent \'{"message":"...","kind":"update"}\'` '
@@ -1834,6 +1856,11 @@ def _subagent_context(
             if minimal
             else ' Use `workflow_peers.send_peer_message(to="script", ...)` to message the script.'
         )
+    if private_shell_scratch and (scratch := current_shell_scratch()) is not None:
+        retention = (
+            "pruned with the workflow run" if obs and obs.child.workflow_run_id else "retained with the child session"
+        )
+        guidance += f"\nUnsandboxed shell uses private scratch `TMPDIR` `{scratch}`; it survives continuations and is {retention}."
     return config.render_prompt(
         "SUBAGENT_IDENTITY_CONTEXT_TEMPLATE",
         display_name=config.agents[agent_name].display_name,
@@ -2214,7 +2241,8 @@ def _create_sandbox_agent(
         max_tool_calls_per_turn=agent.max_tool_calls_per_turn,
         max_model_calls_per_turn=agent.max_model_calls_per_turn,
     )
-    subagent_context = _subagent_context(config, agent_name, delegation_depth, ())
+    channel = execution_channel(execution_identity)
+    subagent_context = _subagent_context(config, agent_name, delegation_depth, (), channel=channel)
     prompt = PromptSpec(
         persona=persona_prompt,
         role=_render_sandbox_system_role(
@@ -2653,7 +2681,14 @@ def create_agent(
         and not (tool_assembly.local_tool_names or tool_assembly.worker_routed_tool_names),
         file_access=agent.file_access,
         include_identity=persona is None,
-        subagent_context=_subagent_context(config, agent_name, delegation_depth, tool_assembly.local_tool_names),
+        subagent_context=_subagent_context(
+            config,
+            agent_name,
+            delegation_depth,
+            tool_assembly.local_tool_names,
+            channel=channel,
+            private_shell_scratch=tool_assembly.private_shell_scratch,
+        ),
     )
     prompt = PromptSpec(
         persona=persona_prompt,
@@ -2702,7 +2737,9 @@ def create_agent(
                 agent_name,
                 delegation_depth,
                 tool_assembly.local_tool_names,
+                channel=channel,
                 minimal=True,
+                private_shell_scratch=tool_assembly.private_shell_scratch,
             ),
             toolkit_names=tuple(dict.fromkeys(roster)),
             memory_root=(
