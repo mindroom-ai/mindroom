@@ -8572,9 +8572,11 @@ matrix_space:
 | `name` | string | `"MindRoom"` | Space display name; cannot be empty |
 
 Rooms added later are linked into the Space automatically, and the name follows the configured value on every startup.
-Every user in any managed room's `invite_users` is invited to the Space, without Space admin power.
+Every user in any managed room's effective `invite_users` is invited to the Space; an invitation alone does not grant Space admin power.
+MindRoom grants every user in `room_defaults.admins` Matrix admin power (level 100) in the Space on startup and config reload.
+Neither `rooms.<key>.admins` nor `administrators` grants Space admin power.
 Room `admins`, `administrators`, and other access settings do not cause Space invitations.
-MindRoom never removes existing Space admins, and adding, removing, or reordering Space children in a Matrix client requires sufficient power in the Space; manage those permissions in a Matrix client.
+MindRoom never removes existing Space admins, and adding, removing, or reordering Space children in a Matrix client requires sufficient power in the Space.
 Setting `enabled: false` stops maintaining the Space but does not delete it or remove its child links.
 The Space avatar is described in [Managed Avatars](https://docs.mindroom.chat/matrix/#managed-avatars).
 
@@ -20184,8 +20186,7 @@ The static runner shares the pod network, but a native sidecar reserves the API 
 Paused subagents' attachment grants and pending handoffs are stored in primary-only `subagent_sessions/`; worker-writable run metadata cannot grant access to an attachment.
 Read-only child run inspection (`read_child_run`) probes existing session storage without creating databases, directories, or schemas, or registering or promoting private-instance owner records.
 Rollback-mode databases create no sidecars during inspection, while SQLite attaches its standard `-wal` and `-shm` sidecars when reading an existing WAL-mode database.
-Opening a conversation store still refuses linked session paths; a separate `MINDROOM_SESSION_STORAGE_PATH` must not be the storage root or point into a worker-mounted tree.
-The runtime images link SQLite 3.53.3 or later instead of Debian's 3.46, which plays back a journal file planted beside a database and deletes whatever file the journal names as its super-journal; the newer library deletes only real super-journals, so a journal written beside a database the primary opens through Python's `sqlite3` cannot make the primary delete other files.
+A separate `MINDROOM_SESSION_STORAGE_PATH` must not be the storage root or point into a worker-mounted tree.
 Team memory lives in `team_memory/`, which no worker mounts; the one-time merge of the per-member team copies earlier releases kept below `agents/` runs after the files move into `agent_state/`, and opens only the Mem0 stores the runtime itself opens, and only when they hold nothing but directories and regular files.
 It merges a team's copies only from its members, the stores each member read, so what any member's copy held, including anything that member's dedicated worker wrote there while releases mounted its state root, becomes the team's memory, which each member reads through its own backend.
 Every team's Mem0 records share one store, so the merge moves only records of the embedding size the team store's own records or the configured embedder give, never a size inferred from the old member records, and a planted record of another size cannot make that store refuse other teams' records.
@@ -21061,6 +21062,7 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](https://docs.mindroom.chat/hooks/) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
+Plugin API 1.63 adds [idempotent EventSource notices](#idempotent-notices).
 Plugin API 1.62 adds `function_action_toggles`, `disabled_function_rules`, and `FunctionDisableRule` to [tool registration](#decorator-fields).
 Plugin API 1.61 adds the optional `access_verifier` argument to `OAuthProvider`, along with `OAuthAccessVerificationContext` and `OAuthAccessVerificationResult`.
 Plugin API 1.60 adds [EventSource delivery receipt lookup](#delivery-receipts).
@@ -22586,6 +22588,40 @@ A `not_delivered` receipt means MindRoom reached a terminal firing status (`tria
 Finished firings are eligible for pruning 30 days after their last update (`retention_seconds`); disabling or expiring a trigger does not erase its receipts, but deleting it does.
 The lookup remains available while reactive delivery is disabled and does not recheck live delivery or payload access.
 An inactive emitter raises `EventSourceInactiveError`, and an unavailable ledger raises `EventSourceReceiptReadError`; the HTTP helper answers 503 for either rather than reporting `"unknown"`.
+
+### Idempotent notices
+
+`await emitter.deliver_notice(owner_user_id=..., room_id=..., event_id=..., text=..., thread_id=None, content=None)` posts a plain-text `m.notice` and returns its Matrix event ID.
+It uses the room's neutral MindRoom poster, including in encrypted rooms, and does not mention anyone or wake an agent.
+It does not require a trigger subscription or enabled reactive triggers.
+Optional `content` adds strict JSON metadata under namespaced keys, subject to the same Matrix, MindRoom, and other-plugin key restrictions as `RoomMessenger.notice`.
+Metadata numbers must be integers from `-(2**53 - 1)` to `2**53 - 1`, including inside nested objects and arrays.
+The text and metadata must fit in one Matrix event, including any room encryption overhead.
+MindRoom does not upload an attachment or truncate an oversized notice.
+
+The plugin owns enrollment and authorization: authenticate the incoming event and resolve the owner and destination from trusted enrollment, not from untrusted request data.
+In a plugin route, obtain the emitter with `event_source_emitter(request, source_id)`.
+`deliver_notice` does not call `check_delivery_access` or any subscription hook. Before each send or pending replay, MindRoom checks that the owner is a human who is still joined to the room.
+
+Choose one stable `event_id` per logical notice.
+The key is scoped to the source, its registering plugin (or built-in scope), the owner (including equivalent requester IDs), and the resolved room.
+Retry with the same text, thread and extra content. A delivered key returns its saved Matrix event ID without contacting Matrix. A pending key reuses the frozen payload and the same Matrix transaction ID, sender and device.
+This recovers an acceptance lost before the local receipt was written, without a second visible notice while the homeserver still recognizes the transaction ID.
+If that sender or device is unavailable, delivery fails closed rather than switching accounts or devices.
+If the room becomes encrypted while a plaintext delivery is pending, retrying fails closed and the receipt stays pending rather than risking a duplicate.
+If the homeserver accepts a notice but the owner leaves the room before the receipt is recorded, retrying raises `owner_not_joined` (`retry=False`) and the receipt stays `pending`.
+
+`await emitter.notice_receipt(owner_user_id=..., room_id=..., event_id=...)` reads one payload-free `EventSourceNoticeReceipt`: `pending` (delivery not yet confirmed), `delivered` (with the Matrix event ID), or `unknown` (no retained row, not proof that no notice was sent).
+Delivered receipts become eligible for pruning 30 days after confirmation (`retention_seconds`). Pending rows survive pruning, but the homeserver's transaction replay window can be shorter; reconcile promptly rather than assuming an indefinite exactly-once guarantee.
+
+Both methods raise `ValueError` for invalid arguments and `EventSourceInactiveError` if the emitter was revoked. An unreadable receipt ledger raises `EventSourceReceiptReadError`, not `unknown`.
+Delivery refusals raise `EventSourceNoticeError` with `retry=False` and reason `owner_not_human`, `owner_not_joined`, `payload_conflict`, or `payload_too_large`.
+For `payload_too_large`, a local inline size rejection creates no reservation, while a homeserver `M_TOO_LARGE` rejection leaves the notice `pending`.
+Operational failures use the same exception with `retry=True` and reason `poster_unavailable`, `pinned_sender_unavailable`, `room_state_unreadable`, `store_unavailable`, or `send_failed`. Retry using the original key and payload.
+
+On cold startup, plugin lifespans start before bots are created, and startup and reload holds close admission to new work.
+A lifespan can read `notice_receipt(...)` before `yield` to reconcile, but should defer `deliver_notice(...)` to background work that retries once a poster is available and admission is open.
+During reload, an in-flight send from the previous emitter can also cause `send_failed` until it settles.
 
 ## Worker services
 

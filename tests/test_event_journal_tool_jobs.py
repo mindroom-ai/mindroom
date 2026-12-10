@@ -226,6 +226,20 @@ def _legacy_row(job_id: str, **overrides: object) -> tuple[str, str]:
     return job_id, json.dumps(payload)
 
 
+@pytest.mark.asyncio
+async def test_load_cold_ids_filters_by_length_and_includes_inline_jobs(journal_store: EventJournalStore) -> None:
+    """The recovery projection includes cold legacy keys even if their results were returned inline."""
+    jobs = journal_store.tool_jobs("owner")
+    await jobs.take_ownership()
+    legacy_inline, legacy_detached = "a" * 64, "b" * 64
+    await jobs.accept(*_legacy_row("c" * 16))
+    await jobs.accept(*_legacy_row("d" * 64, consumed=False))
+    assert await jobs.load_cold_ids(length=64) == set()
+    await jobs.accept(*_legacy_row(legacy_inline, returned_inline=True))
+    await jobs.accept(*_legacy_row(legacy_detached))
+    assert await jobs.load_cold_ids(length=64) == {legacy_inline, legacy_detached}
+
+
 def _create_legacy_tool_jobs_table(tx: Transaction) -> None:
     tx.execute("DROP TABLE tool_jobs")
     tx.execute(
@@ -476,6 +490,7 @@ def test_tool_jobs_cold_queries_use_targeted_indexes_without_stat1(tmp_path: Pat
     pk_idx = "USING INDEX sqlite_autoindex_tool_jobs_1"
     cases: tuple[tuple[str, Callable[[Transaction], object], str, int], ...] = (
         ("load_startup", ej.load_startup, "USING INDEX tool_jobs_startup", 1),
+        ("load_cold_ids", partial(ej.load_cold_ids, length=64), "USING INDEX tool_jobs_expiry", 1),
         ("load_ended_rooms", ej.load_ended_rooms, "USING INDEX tool_jobs_ended_rooms", 1),
         (
             "list_room",

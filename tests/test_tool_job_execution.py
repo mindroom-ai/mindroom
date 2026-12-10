@@ -14,6 +14,7 @@ from contextlib import suppress
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Never
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -22,6 +23,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig
 from mindroom.custom_tools.job import JobTools
+from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.hooks.context import HookBindings, ToolBeforeCallContext, ToolResultTransformContext
 from mindroom.hooks.decorators import hook
@@ -33,7 +35,7 @@ from mindroom.llm.runs import RunStatus
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.shell.background_scope import current_shell_background_scope
-from mindroom.tool_jobs import execution, results
+from mindroom.tool_jobs import approvals, execution, results
 from mindroom.tool_jobs.consumption import (
     ConsumptionOwner,
     consume_tool_job,
@@ -65,7 +67,9 @@ from mindroom.tool_jobs.runtime import (
     JobAccessError,
     JobSpec,
     ManagedJobToolkit,
+    call_job_id,
     job_summary,
+    legacy_call_job_id,
     register_background_runtime,
 )
 from mindroom.tool_system.authoring import Toolkit
@@ -416,7 +420,8 @@ _LEADER_TOUCH_OWNER = {
     "account_id": None,
     "transport_agent_name": "leader",
 }
-_LEADER_TOUCH_JOB_ID = "ad48a334cdcae4deee1dac610cb0ba48a9f3c1da6cd9f274533c1ec369f5c5a0"
+_LEGACY_LEADER_TOUCH_JOB_ID = "ad48a334cdcae4deee1dac610cb0ba48a9f3c1da6cd9f274533c1ec369f5c5a0"
+_LEADER_TOUCH_JOB_ID = _LEGACY_LEADER_TOUCH_JOB_ID[:16]
 
 
 @pytest.mark.asyncio
@@ -454,6 +459,7 @@ async def test_an_agent_s_job_is_owned_by_the_agent_in_its_conversation(
     assert asdict(job.owner) == _LEADER_TOUCH_OWNER
     assert (job.adapter["run_id"], job.adapter["tool_call_id"]) == ("run-1", "call-touch")
     assert job.job_id == _LEADER_TOUCH_JOB_ID
+    assert legacy_call_job_id(identity, "run-1", "call-touch") == _LEGACY_LEADER_TOUCH_JOB_ID
 
 
 @pytest.mark.asyncio
@@ -936,6 +942,104 @@ async def test_exact_call_reattachment_rejects_changed_arguments(tmp_path: Path)
         assert invocations == ["first"]
     finally:
         await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True], ids=["current", "legacy"])
+async def test_managed_review_reattaches_without_store_reads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    legacy: bool,
+) -> None:
+    """In-job review accepts both ID formats; replaying the same call keeps its outcome and never asks again."""
+    context, runtime = await _managed_context(tmp_path)
+    load = AsyncMock(side_effect=AssertionError("Hot reattach and new admission must not read by ID"))
+    monkeypatch.setattr(type(runtime._store), "load_by_id", load)
+    decisions: list[str] = []
+
+    async def approve(job_id: str, *_args: object, **_kwargs: object) -> BackgroundApprovalDecision:
+        decisions.append(job_id)
+        return BackgroundApprovalDecision("approved", None)
+
+    monkeypatch.setattr(approvals, "_decide", approve)
+
+    async def review() -> str:
+        status, reason = await approvals.ask_tool_call_review(
+            {"change": "edit"},
+            approver="@alice:test",
+            timeout_seconds=10,
+        )
+        return reason or status
+
+    tool = job_tool(review)
+    actor = job_actor(replace(tool, function=replace(tool.function, reviews_in_job=True)))
+    digest = legacy_call_job_id if legacy else call_job_id
+    job_id = digest(context.execution_identity, "run", "call")
+    try:
+        async with execution_resources():
+            with tool_runtime_context(context):
+                with monkeypatch.context() as patch:
+                    if legacy:
+                        patch.setattr(execution, "JOB_ID_LENGTH", 64)  # Admit with the pre-upgrade ID.
+                    first = await call_job_tool(actor, "review")
+                again = await call_job_tool(actor, "review")
+        assert first.content == again.content == "approved"
+        assert [job.job_id for job in runtime.retained_jobs()] == [job_id]
+        assert decisions == [job_id]
+        load.assert_not_awaited()
+    finally:
+        await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_managed_call_reattaches_to_consumed_legacy_job_after_restart(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Replaying a cold legacy call returns the saved result without executing the body a second time."""
+    executions = 0
+
+    async def count() -> str:
+        nonlocal executions
+        executions += 1
+        return f"execution {executions}"
+
+    context, runtime = await _managed_context(tmp_path)
+    owner = context.execution_identity
+    actor = job_actor(job_tool(count))
+    legacy_id = legacy_call_job_id(owner, "run", "call")
+    try:
+        async with execution_resources():
+            with tool_runtime_context(context), monkeypatch.context() as patch:
+                patch.setattr(execution, "JOB_ID_LENGTH", 64)
+                first = await call_job_tool(actor, "count")
+        assert first.content == "execution 1"
+        waited = await runtime.wait(legacy_id, owner=owner, depth=0)
+        await runtime.acknowledge_wait(legacy_id, waited.claim, returned_inline=True)
+    finally:
+        await runtime.shutdown()
+
+    restored = await tool_job_runtime(tmp_path)
+    register_background_runtime(context.runtime_paths, restored)
+    try:
+        await restored.recover()
+        assert restored.retained_job(legacy_id) is None
+        async with execution_resources():
+            with tool_runtime_context(context):
+                # Even with a cold legacy row in this conversation, a fresh call needs no point lookup.
+                load = AsyncMock(side_effect=AssertionError("Fresh admission must not read by ID"))
+                with monkeypatch.context() as patch:
+                    patch.setattr(type(restored._store), "load_by_id", load)
+                    fresh = await call_job_tool(actor, "count", call_id="new-call")
+                assert fresh.content == "execution 2"
+                load.assert_not_awaited()
+                assert restored.retained_job(legacy_id) is None
+                replay = await call_job_tool(actor, "count")
+        assert replay == first
+        assert executions == 2
+        assert set(await saved_jobs(tmp_path)) == {legacy_id, call_job_id(owner, "run", "new-call")}
+    finally:
+        await restored.shutdown()
 
 
 @pytest.mark.asyncio

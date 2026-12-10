@@ -25,7 +25,12 @@ from mindroom.reply_scope import current_reply_event_id
 from mindroom.tool_jobs.control import current_job_id, job_checkpoint, job_stopped_by_shutdown
 from mindroom.tool_jobs.execution_authority import check_current_execution_authority, current_job_call
 from mindroom.tool_jobs.instances import get_background_runtime
-from mindroom.tool_jobs.runtime import PRE_EXECUTION_APPROVAL_KEY, BackgroundOutcome, call_job_id
+from mindroom.tool_jobs.runtime import (
+    PRE_EXECUTION_APPROVAL_KEY,
+    BackgroundOutcome,
+    call_job_id,
+    legacy_call_job_id,
+)
 from mindroom.tool_system.context_scope import current_tool_call, get_tool_runtime_context
 from mindroom.tool_system.tool_function import (
     EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
@@ -183,7 +188,11 @@ async def ask_tool_call_review(
         or runtime is None
         or job_id is None
         or not (call_id := active.context.call_id)
-        or job_id != call_job_id(context.execution_identity, active.context.run_id, call_id)
+        or job_id
+        not in {
+            call_job_id(context.execution_identity, active.context.run_id, call_id),
+            legacy_call_job_id(context.execution_identity, active.context.run_id, call_id),
+        }
     ):
         return "error", "This call needs a managed conversation job."
     owner, paths = context.execution_identity, context.runtime_paths

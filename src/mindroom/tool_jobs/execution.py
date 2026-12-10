@@ -10,7 +10,7 @@ MindRoom agent's included, keeps the synchronous leaves it starts owned by the j
 from __future__ import annotations
 
 import asyncio
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
@@ -53,7 +53,7 @@ from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_jobs.provenance import function_provenance
 from mindroom.tool_jobs.resources import current_execution_resources
 from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload, encode_tool_result
-from mindroom.tool_jobs.runtime import BackgroundOutcome, JobSpec, ManagedJobToolkit, call_job_id
+from mindroom.tool_jobs.runtime import JOB_ID_LENGTH, BackgroundOutcome, JobSpec, ManagedJobToolkit, legacy_call_job_id
 from mindroom.tool_jobs.settings import toolkit_is_background_excluded
 from mindroom.tool_system.agent_tool_calls import cli_dispatch_active
 from mindroom.tool_system.call_record import record_call
@@ -74,7 +74,7 @@ from mindroom.tool_system.tool_hooks import owned_sync_tool_completion
 from mindroom.tool_system.toolkits import requires_connect
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.agent_loop.model_loop import BeforeRequestHook, LoopState
@@ -540,6 +540,31 @@ async def _call_job(
     )
 
 
+@asynccontextmanager
+async def _managed_admission(
+    runtime: ToolJobRuntime,
+    call: JobCall,
+    job_id: str,
+    legacy_id: str,
+) -> AsyncIterator[str]:
+    """Hold the selected ID's admission lock from job preparation through the runtime's answer."""
+    job_id = runtime.admission_job_id(job_id, legacy_id=legacy_id)
+    toolkit = call.tool.toolkit
+    async with runtime.admission(job_id):
+        if isinstance(toolkit, ManagedJobToolkit) and job_id != legacy_id and runtime.retained_job(job_id) is None:
+            # LEGACY_COMPAT: Full-digest workflow reservations.
+            # Legacy format: a 64-hex workflow reservation may outlive or predate its job row.
+            # Last legacy release: v2026.12.351; this branch reserves new workflows with 16-hex job IDs.
+            # Handling: hold both admission locks, current first, so recovery cannot delete either intent.
+            # Coverage: tests/test_workflow_owner.py::test_pass_deletes_no_intent_whose_start_is_being_admitted_again
+            # and tests/test_workflow_tool.py::test_replay_of_expired_resume_does_not_rerun_a_node.
+            async with runtime.admission(legacy_id):
+                if await toolkit.has_job_reservation(call.tool.function.name, call.arguments, job_id=legacy_id):
+                    yield legacy_id
+                    return
+        yield job_id
+
+
 async def _run_managed_call(
     inner: Sequence[ToolMiddleware],
     function: ToolFunction,
@@ -561,7 +586,8 @@ async def _run_managed_call(
     if not run_id or not call_id:
         msg = "Managed tool execution requires an exact run and tool-call identity"
         raise ValueError(msg)
-    job_id = call_job_id(owner, run_id, call_id)
+    legacy_id = legacy_call_job_id(owner, run_id, call_id)
+    job_id = legacy_id[:JOB_ID_LENGTH]
     detached = _detached(job_call)
     # The reply records the call before its job starts, as an inline call's hooks do; the job body runs unrecorded.
     record_return = await record_call(function.name, dict(detached.arguments))
@@ -570,8 +596,7 @@ async def _run_managed_call(
     job: JobSpec | None = None
     reference: ExecutionResourceReference | None = None
     try:
-        # Deliveries of one call take turns from preparing the job to the runtime's answer.
-        async with runtime.admission(job_id):
+        async with _managed_admission(runtime, detached, job_id, legacy_id) as job_id:
             job = await _call_job(
                 inner,
                 function,

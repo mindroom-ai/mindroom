@@ -24,7 +24,7 @@ from mindroom.session_storage.agent_storage import prepare_conversation_database
 from mindroom.session_storage.legacy_agno3_conversion import convert_conversation_database
 from mindroom.session_storage.legacy_usage_totals import add_pre_ledger_baselines
 from mindroom.session_storage.schema import LOG_VERSION, TableNames, meta_version
-from mindroom.session_storage.store import ConversationStore, connect_by_name
+from mindroom.session_storage.store import ConversationStore, connect_conversation_database
 from mindroom.session_storage.types import ConversationSession
 from mindroom.usage.stats import collect_admin_usage
 from tests.session_storage.agno_layout import write_agno_database
@@ -401,7 +401,7 @@ def test_converting_an_agno_database_adds_its_baselines(tmp_path: Path) -> None:
     with closing(sqlite3.connect(database)) as connection, connection:
         connection.execute("UPDATE code_sessions SET session_data = ?", (json.dumps({"session_metrics": _totals(10)}),))
 
-    with ExitStack() as descriptors, closing(connect_by_name(database)) as connection:
+    with ExitStack() as descriptors, closing(connect_conversation_database(database)) as connection:
         convert_conversation_database(connection, database, names, descriptors, owner=_AGENT)
 
     store = _store(tmp_path)

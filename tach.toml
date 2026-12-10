@@ -1519,7 +1519,6 @@ expose = [
     "BUSY_TIMEOUT_SECONDS",
     "ConversationStore",
     "SaveOutcome",
-    "connect_by_name",
     "connect_conversation_database",
     "database_owner",
     "delete_runs_in_transaction",
@@ -5690,7 +5689,7 @@ visibility = ["mindroom.session_storage.agent_storage"]
 
 [[interfaces]]
 from = ["mindroom.session_storage.store"]
-expose = ["connect_read_only_by_name"]
+expose = ["connect_read_only_conversation_database"]
 visibility = ["mindroom.session_storage.agent_storage", "mindroom.session_storage.legacy_agno3_conversion"]
 
 [[modules]]
@@ -6536,6 +6535,7 @@ visibility = [
 path = "mindroom.response_admission"
 depends_on = []
 visibility = [
+    "mindroom.reactive_triggers.notices",
     "mindroom.turn_rerun",
     "mindroom.api.external_triggers",
     "mindroom.bot_runtime_view",
@@ -7566,6 +7566,7 @@ path = "mindroom.matrix.client_delivery"
 depends_on = [
     "mindroom.constants",
     "mindroom.llm",
+    "mindroom.matrix.client_session",
     "mindroom.matrix.guarded_rooms",
     "mindroom.matrix.inline_media",
     "mindroom.matrix.provenance",
@@ -7579,6 +7580,7 @@ depends_on = [
     "mindroom.timing",
 ]
 visibility = [
+    "mindroom.reactive_triggers.notices",
     "mindroom.commands.encryption_commands",
     "mindroom.bot_room_lifecycle",
     "mindroom.call_transcripts.call_room",
@@ -7756,6 +7758,7 @@ depends_on = [
 ]
 visibility = [
     "mindroom.bot",
+    "mindroom.matrix.client_delivery",
     "mindroom.matrix.large_messages",
     "mindroom.cli.doctor",
     "mindroom.desktop.session",
@@ -12245,6 +12248,7 @@ expose = [
 from = ["mindroom.matrix.client_session"]
 visibility = [
     "mindroom.matrix._owned_session",
+    "mindroom.matrix.client_delivery",
     "mindroom.matrix.typing",
     "mindroom.desktop.session",
     "mindroom.matrix.olm_to_device",
@@ -12259,6 +12263,11 @@ from = ["mindroom.matrix.client_session"]
 visibility = ["mindroom.matrix.large_messages"]
 
 [[interfaces]]
+expose = ["MatrixRoomSendAbortedError"]
+from = ["mindroom.matrix.client_session"]
+visibility = ["mindroom.matrix.client_delivery"]
+
+[[interfaces]]
 expose = ["MatrixToDeviceSendAbortedError"]
 from = ["mindroom.matrix.client_session"]
 visibility = ["mindroom.matrix.olm_to_device"]
@@ -12271,6 +12280,7 @@ from = ["mindroom.matrix.provenance"]
 expose = ["FrozenContent"]
 from = ["mindroom.matrix.provenance"]
 visibility = [
+    "mindroom.reactive_triggers.notices",
     "mindroom.approval.transport",
     "mindroom.custom_tools.matrix_message_idempotency",
     "mindroom.delivery_gateway",
@@ -12285,12 +12295,17 @@ from = ["mindroom.matrix.source_provenance"]
 [[interfaces]]
 expose = ["TurnSource"]
 from = ["mindroom.matrix.source_provenance"]
-visibility = ["mindroom.external_triggers.executor", "mindroom.reactive_triggers.dispatch", "mindroom.router.relay"]
+visibility = [
+    "mindroom.external_triggers.executor",
+    "mindroom.reactive_triggers.dispatch",
+    "mindroom.router.relay",
+]
 
 [[interfaces]]
 expose = ["send_frozen_outcome"]
 from = ["mindroom.matrix.client_delivery"]
 visibility = [
+    "mindroom.reactive_triggers.notices",
     "mindroom.approval.transport",
     "mindroom.custom_tools.matrix_message_idempotency",
     "mindroom.delivery_gateway",
@@ -13451,7 +13466,6 @@ visibility = ["mindroom.private_storage.legacy_private_storage"]
 [[modules]]
 path = "mindroom.session_storage.preflight"
 depends_on = [
-    "mindroom.path_confinement",
     "mindroom.session_storage.schema",
     "mindroom.durable_write",
     "mindroom.file_locks",
@@ -14821,6 +14835,8 @@ depends_on = []
 visibility = [
     "mindroom.custom_tools.matrix_api",
     "mindroom.plugin_http",
+    "mindroom.event_sources",
+    "mindroom.reactive_triggers.notices",
 ]
 
 # Plugins read it through mindroom.plugin_api.
@@ -17623,6 +17639,8 @@ depends_on = [
     "mindroom.reactive_triggers.matching",
     "mindroom.reactive_triggers.models",
     "mindroom.logging_config",
+    "mindroom.matrix.reserved_content",
+    "mindroom.matrix_identifiers",
 ]
 
 [[modules]]
@@ -17761,6 +17779,28 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.reactive_triggers.notices"
+depends_on = [
+    "mindroom.background_tasks",
+    "mindroom.constants",
+    "mindroom.event_sources",
+    "mindroom.matrix.client_delivery",
+    "mindroom.matrix.message_builder",
+    "mindroom.matrix.provenance",
+    "mindroom.matrix.reserved_content",
+    "mindroom.matrix.state",
+    "mindroom.reactive_triggers.matching",
+    "mindroom.reactive_triggers.script_check",
+    "mindroom.reactive_triggers.store",
+    "mindroom.requester_identity",
+    "mindroom.response_admission",
+    "mindroom.room_steward",
+    "mindroom.tool_system.plugins",
+    "mindroom.turn_restrictions",
+]
+visibility = ["mindroom.reactive_triggers.service"]
+
+[[modules]]
 path = "mindroom.reactive_triggers.service"
 depends_on = [
     "mindroom.event_journal",
@@ -17774,6 +17814,7 @@ depends_on = [
     "mindroom.reactive_triggers.script_check_poller",
     "mindroom.reactive_triggers.matching",
     "mindroom.reactive_triggers.models",
+    "mindroom.reactive_triggers.notices",
     "mindroom.reactive_triggers.store",
     "mindroom.reactive_triggers.triage",
     "mindroom.thread_tags",

@@ -7,12 +7,12 @@ from __future__ import annotations
 
 import ast
 import asyncio
-import hashlib
 import json
 import sqlite3
 import textwrap
 import threading
 from dataclasses import asdict, replace
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal
@@ -38,12 +38,13 @@ from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
 from mindroom.script_runs import manager as manager_module
 from mindroom.script_runs.manager import ScriptRunManagerError
 from mindroom.script_runs.models import ScriptRunState
+from mindroom.tool_jobs import execution as job_execution
 from mindroom.tool_jobs import runtime as job_runtime_module
 from mindroom.tool_jobs.execution import assembled_job_tools
 from mindroom.tool_jobs.follow_ups import follow_up_turn_restrictions
 from mindroom.tool_jobs.publication import _job_state
 from mindroom.tool_jobs.resources import execution_resources
-from mindroom.tool_jobs.runtime import BackgroundJob
+from mindroom.tool_jobs.runtime import BackgroundJob, call_job_id, legacy_call_job_id
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.output_files import ToolOutputFilePolicy, with_output_files
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -131,8 +132,7 @@ async def _waits_for_admission(stack: WorkflowStack) -> None:
 
 def _job_id(stack: WorkflowStack, call_id: str) -> str:
     """Return the ID of the job a managed call of the stack's owner with *call_id* runs as."""
-    identity = {"owner": asdict(stack.context.execution_identity), "run_id": "run", "tool_call_id": call_id}
-    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    return call_job_id(stack.context.execution_identity, "run", call_id)
 
 
 async def _refused(stack: WorkflowStack, name: str, /, **options: object) -> str:
@@ -634,6 +634,7 @@ async def test_a_repeated_inline_call_waits_for_the_run_the_first_one_started(st
     first = await _inline(stack, call_id="call-1")
     second = await _inline(stack, call_id="call-1")
     [run] = stack.store.list_runs()
+    assert run.origin_job_id == "inline:" + legacy_call_job_id(stack.context.execution_identity, "run", "call-1")
     stack.run_id = run.run_id
     await stack.finish_attempt(result="the report")
 
@@ -1656,6 +1657,65 @@ async def test_resume_runs_an_edited_script_and_the_calls_rerun_names(stack: Wor
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True], ids=["current", "legacy"])
+@pytest.mark.parametrize("superseded", [False, True], ids=["owner", "past-claim"])
+async def test_replay_of_expired_resume_does_not_rerun_a_node(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    superseded: bool,
+    legacy: bool,
+) -> None:
+    """A run remembers which resume calls took it even after their jobs expire, with either ID format."""
+    run_id = (await _failed(stack))["run_id"]
+    options = {"action": "resume", "run_id": run_id, "call_id": "one-resume", "rerun": ["n1"]}
+    with monkeypatch.context() as patch:
+        if legacy:
+            patch.setattr(job_execution, "JOB_ID_LENGTH", 64)
+        handle = json.loads(await stack.call("workflow_write", **options))
+    digest = legacy_call_job_id if legacy else call_job_id
+    job_id = digest(stack.context.execution_identity, "run", "one-resume")
+    assert handle["job_id"] == job_id
+    await stack.until(lambda: stack.store.get_run(run_id).attempt == 2)
+    assert await stack.result("@0", "tool", tool_args("counter", "append", line="a")) == "appended"
+    await stack.finish_attempt(result="resumed")
+
+    async def source_finished(job: BackgroundJob) -> bool:
+        return job.job_id == job_id
+
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await wait_for_status(stack.jobs, job_id, "completed")
+    expired = await stack.jobs.expire_ended(
+        now=datetime.now(UTC) + timedelta(days=365),
+        source_finished=source_finished,
+    )
+    assert [job.job_id for job in expired] == [job_id]
+
+    if superseded:
+        later = json.loads(await stack.call("workflow_write", action="resume", run_id=run_id))
+        await stack.until(lambda: stack.store.get_run(run_id).attempt == 3)
+        await stack.finish_attempt(result="resumed again")
+        assert (await _ended_job(stack, later["job_id"])).status == "completed"
+        assert stack.store.get_run(run_id).claims[job_id] is None
+
+    replayed = json.loads(await stack.call("workflow_write", **options))
+    assert (replayed["job_id"], replayed["run_id"]) == (job_id, run_id)
+    job = await _ended_job(stack, job_id)
+    delivery = await stack.collect(job, envelope=True)
+    if superseded:
+        assert (job.status, delivery) == ("failed", f"Run {run_id} was resumed by another call.")
+    else:
+        assert job.status == "completed"
+        envelope = json.loads(str(delivery))
+        assert (envelope["run_id"], envelope["runtime"]["status"], envelope["report"]) == (
+            run_id,
+            "completed",
+            "resumed",
+        )
+    assert stack.store.get_run(run_id).attempt == (3 if superseded else 2)
+    assert stack.counting_tool.lines == ["a", "a"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("source", "error"),
     [
@@ -1891,7 +1951,7 @@ async def test_node_timing_agrees_in_list_and_detail_views(stack: WorkflowStack)
     read = partial(stack.call, "workflow_read", run_id=stack.run_id)
 
     try:
-        await stack.until(lambda: stack.store.get_node(stack.run_id, "@2").state is WorkflowNodeState.RUNNING)
+        await stack.until(lambda: stack.counting_tool.lines == ["waiting"])
         settled, immediate, active = json.loads(await read(action="get", nodes="all"))["nodes"]
         [listed_active] = json.loads(await read(action="get", nodes="active"))["nodes"]
         [listed_failed] = json.loads(await read(action="get", nodes="failed"))["nodes"]
@@ -1910,6 +1970,7 @@ async def test_node_timing_agrees_in_list_and_detail_views(stack: WorkflowStack)
         assert settled["duration_seconds"] >= 0.0
         assert immediate["started_at"] == immediate["ended_at"]
         assert immediate["duration_seconds"] == 0.0
+        assert active["runtime"]["status"] == "running"
         assert active["started_at"] is not None
         assert active["ended_at"] is None
         assert active["duration_seconds"] is None

@@ -47,6 +47,7 @@ __all__ = [
     "THREAD_KEY_TTL_SECONDS",
     "ClaimCheckResult",
     "ClaimResult",
+    "EventSourceNoticeKey",
     "ReactiveTriggerDuplicateError",
     "ReactiveTriggerLimitError",
     "ReactiveTriggerStore",
@@ -60,7 +61,7 @@ __all__ = [
 
 logger = get_logger(__name__)
 
-_SCHEMA_VERSION = 7
+_SCHEMA_VERSION = 8
 _DB_FILENAME = "reactive_triggers.db"
 _TRIGGER_ID_LOCK_FILENAME = ".trigger_id_creation.lock"
 _FINISHED_FIRING_STATUSES = ("triaged_no", "delivered", "failed", "skipped")
@@ -76,6 +77,8 @@ _SAFE_TO_PRUNE_TRIGGER = """
     AND NOT EXISTS (SELECT 1 FROM trigger_health_notices WHERE trigger_id = reactive_triggers.trigger_id
                     AND (failure_sent_at IS NULL OR recovered_at IS NOT NULL))
 """
+# Source, canonical owner, room, and plugin-supplied event ID.
+type EventSourceNoticeKey = tuple[str, str, str, str]
 type _PrDue = tuple[ReactiveTriggerRecord, GitHubPRCheckpoint | None]
 type _ScriptCheckDue = tuple[ReactiveTriggerRecord, ScriptCheckCheckpoint]
 _ONE_HOUR_SECONDS = 3600.0
@@ -215,6 +218,30 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         UNIQUE(trigger_id, streak_id)
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS event_source_notices (
+        source_id TEXT NOT NULL,
+        owner_user_id TEXT NOT NULL,
+        room_id TEXT NOT NULL,
+        event_id TEXT NOT NULL,
+        owner_plugin TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL,
+        payload_digest TEXT NOT NULL,
+        sender_user_id TEXT NOT NULL,
+        device_id TEXT NOT NULL,
+        transaction_id TEXT NOT NULL,
+        frozen_content_json TEXT,
+        matrix_event_id TEXT,
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL,
+        PRIMARY KEY (source_id, owner_plugin, owner_user_id, room_id, event_id),
+        CHECK (
+            (status = 'pending' AND frozen_content_json IS NOT NULL AND matrix_event_id IS NULL)
+            OR (status = 'delivered' AND frozen_content_json IS NULL AND matrix_event_id IS NOT NULL)
+        )
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_event_source_notices_prune ON event_source_notices(status, updated_at)",
     "CREATE INDEX IF NOT EXISTS idx_trigger_health_notices_due ON trigger_health_notices(next_retry_at, id)",
     "CREATE INDEX IF NOT EXISTS idx_reactive_triggers_owner ON reactive_triggers(owner_user_id)",
     "CREATE INDEX IF NOT EXISTS idx_reactive_triggers_source_type ON reactive_triggers(source_type, enabled)",
@@ -1282,6 +1309,86 @@ class ReactiveTriggerStore:
                 receipts.append(_delivery_receipt_from_row(row, resolved_room))
         return tuple(receipts)
 
+    def get_event_source_notice(
+        self,
+        key: EventSourceNoticeKey,
+        owner_user_ids: Collection[str],
+        owner_plugin: str | None,
+        *,
+        receipt_only: bool = False,
+    ) -> sqlite3.Row | None:
+        """Read the unique notice in this source, equivalent owner IDs, room, event and plugin scope."""
+        with self._read_connection() as conn:
+            return _find_event_source_notice(conn, key, owner_user_ids, owner_plugin, receipt_only=receipt_only)
+
+    def reserve_event_source_notice(
+        self,
+        key: EventSourceNoticeKey,
+        owner_user_ids: Collection[str],
+        owner_plugin: str | None,
+        *,
+        payload_digest: str,
+        sender_user_id: str,
+        device_id: str,
+        transaction_id: str,
+        frozen_content_json: str,
+    ) -> tuple[sqlite3.Row, bool]:
+        """Atomically reuse the existing alias row or reserve the first frozen payload and sender."""
+        with self._write_transaction() as conn:
+            if (existing := _find_event_source_notice(conn, key, owner_user_ids, owner_plugin)) is not None:
+                return existing, False
+            now = time.time()
+            row = conn.execute(
+                """
+                INSERT INTO event_source_notices (
+                    source_id, owner_user_id, room_id, event_id, owner_plugin, status, payload_digest,
+                    sender_user_id, device_id, transaction_id, frozen_content_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?) RETURNING *
+                """,
+                (
+                    *key,
+                    _owner_plugin_scope(owner_plugin),
+                    payload_digest,
+                    sender_user_id,
+                    device_id,
+                    transaction_id,
+                    frozen_content_json,
+                    now,
+                    now,
+                ),
+            ).fetchone()
+            assert row is not None
+            return row, True
+
+    def mark_event_source_notice_delivered(
+        self,
+        key: EventSourceNoticeKey,
+        owner_plugin: str | None,
+        transaction_id: str,
+        matrix_event_id: str,
+    ) -> None:
+        """Record the Matrix acceptance and discard the frozen payload, without changing a settled receipt."""
+        with self._write_transaction() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE event_source_notices SET status = 'delivered', matrix_event_id = ?, frozen_content_json = NULL,
+                    updated_at = CASE WHEN status = 'pending' THEN ? ELSE updated_at END
+                WHERE source_id = ? AND owner_user_id = ? AND room_id = ? AND event_id = ?
+                    AND owner_plugin = ? AND transaction_id = ? AND (status = 'pending' OR matrix_event_id = ?)
+                """,
+                (
+                    matrix_event_id,
+                    time.time(),
+                    *key,
+                    _owner_plugin_scope(owner_plugin),
+                    transaction_id,
+                    matrix_event_id,
+                ),
+            )
+            if cursor.rowcount != 1:
+                msg = "Event source notice no longer matches its reserved delivery"
+                raise ReactiveTriggerStoreError(msg)
+
     def mark_triaged_no(self, firing_id: int, reason: str | None = None) -> bool:
         """Mark a pending firing as rejected by triage without consuming once=True or rate limits."""
         now = time.time()
@@ -1740,6 +1847,7 @@ class ReactiveTriggerStore:
                 """,
                 (*_FINISHED_FIRING_STATUSES, cutoff),
             )
+            conn.execute("DELETE FROM event_source_notices WHERE status = 'delivered' AND updated_at < ?", (cutoff,))
             conn.execute("DELETE FROM trigger_thread_keys WHERE updated_at < ?", (thread_key_cutoff,))
             # As in the delivery service, discard expired notices; only unexpired retired rules can be pinned.
             conn.execute(
@@ -1863,7 +1971,7 @@ def _read_schema_version(conn: sqlite3.Connection) -> int | None:
     if row is None:
         return None
     version = int(row["version"])
-    if version not in (1, 2, 3, 4, 5, 6, _SCHEMA_VERSION):
+    if version not in (1, 2, 3, 4, 5, 6, 7, _SCHEMA_VERSION):
         msg = f"Unsupported reactive triggers schema version: {row['version']}"
         raise ReactiveTriggerStoreError(msg)
     return version
@@ -1878,6 +1986,34 @@ def _connect(db_path: Path) -> sqlite3.Connection:
         conn.close()
         raise
     return conn
+
+
+def _owner_plugin_scope(owner_plugin: str | None) -> str:
+    """Use the empty string, which the registry disallows for plugins, for built-in sources."""
+    return "" if owner_plugin is None else owner_plugin
+
+
+def _find_event_source_notice(
+    conn: sqlite3.Connection,
+    key: EventSourceNoticeKey,
+    owner_user_ids: Collection[str],
+    owner_plugin: str | None,
+    *,
+    receipt_only: bool = False,
+) -> sqlite3.Row | None:
+    source_id, canonical_owner, room_id, event_id = key
+    owners = sorted({canonical_owner, *owner_user_ids})
+    placeholders = ", ".join("?" for _ in owners)
+    columns = "status, matrix_event_id, created_at, updated_at" if receipt_only else "*"
+    rows = conn.execute(
+        f"SELECT {columns} FROM event_source_notices WHERE source_id = ? AND room_id = ? AND event_id = ? "  # noqa: S608
+        f"AND owner_plugin = ? AND owner_user_id IN ({placeholders}) LIMIT 2",
+        (source_id, room_id, event_id, _owner_plugin_scope(owner_plugin), *owners),
+    ).fetchall()
+    if len(rows) > 1:
+        msg = "Ambiguous event source notice across equivalent owner IDs"
+        raise ReactiveTriggerStoreError(msg)
+    return rows[0] if rows else None
 
 
 def _live_rule_uid(conn: sqlite3.Connection, trigger_id: str) -> str | None:

@@ -240,16 +240,19 @@ async def test_read_child_from_sqlite_session_database(tmp_path: Path, journal_m
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("entry", ["database", "sessions", "state"])
-async def test_read_child_refuses_linked_storage(tmp_path: Path, entry: str) -> None:
-    """A read refuses links at the database, sessions directory, or out of the shared agents namespace."""
+async def test_read_child_never_creates_a_missing_link_target(tmp_path: Path, entry: str) -> None:
+    """A dangling database or sessions link reads as missing; a state root outside the namespace is refused."""
     config, paths, child = _config(), test_runtime_paths(tmp_path), _child()
     path = agent_session_database_path("child", config, paths, _identity("child", child.session_id))
     link = {"database": path, "sessions": path.parent, "state": path.parents[1]}[entry]
     link.parent.mkdir(parents=True)
     link.symlink_to(tmp_path / "missing", target_is_directory=entry != "database")
 
-    with pytest.raises(ValueError, match="link"):
-        await read_child_run(child, config, paths)
+    if entry == "state":
+        with pytest.raises(ValueError, match="link"):
+            await read_child_run(child, config, paths)
+    else:
+        assert await read_child_run(child, config, paths) is None
     assert not (tmp_path / "missing").exists()
 
 

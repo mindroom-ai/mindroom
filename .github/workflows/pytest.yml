@@ -90,7 +90,19 @@ jobs:
       ${{
         github.repository == 'mindroom-ai/mindroom'
         && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        && (matrix.tier == '4vcpu' && 'blacksmith-4vcpu-ubuntu-2404' || matrix.tier == '8vcpu' && 'blacksmith-8vcpu-ubuntu-2404' || 'blacksmith-16vcpu-ubuntu-2404')
+        && (
+          github.run_attempt == '1'
+          && (
+            matrix.tier == '4vcpu' && fromJSON('["self-hosted", "linux", "x64", "aws-4vcpu-spot"]')
+            || matrix.tier == '8vcpu' && fromJSON('["self-hosted", "linux", "x64", "aws-8vcpu-spot"]')
+            || fromJSON('["self-hosted", "linux", "x64", "aws-16vcpu-spot"]')
+          )
+          || (
+            matrix.tier == '4vcpu' && fromJSON('["self-hosted", "linux", "x64", "aws-4vcpu"]')
+            || matrix.tier == '8vcpu' && fromJSON('["self-hosted", "linux", "x64", "aws-8vcpu"]')
+            || fromJSON('["self-hosted", "linux", "x64", "aws-16vcpu"]')
+          )
+        )
         || 'ubuntu-latest'
       }}
     timeout-minutes: 60
@@ -108,6 +120,11 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v7
 
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
       - name: Set up Python
         run: uv python install "$UV_PYTHON"
 
@@ -124,6 +141,7 @@ jobs:
 
       # Content-bundle init scripts must also run with BusyBox applets; those tests fail in CI without it.
       # The voice message tests need ffmpeg and ffprobe and are skipped without them.
+      # The desktop native input tests need Xvfb and the XKB tools and are skipped without them.
       - name: Detect missing system tools
         id: missing_tools
         run: |
@@ -143,6 +161,10 @@ jobs:
           command -v git-lfs >/dev/null || packages+=(git-lfs)
           command -v rg >/dev/null || packages+=(ripgrep)
           command -v lsof >/dev/null || packages+=(lsof)
+          command -v Xvfb >/dev/null || packages+=(xvfb)
+          if ! command -v xkbcomp >/dev/null || ! command -v setxkbmap >/dev/null; then
+            packages+=(x11-xkb-utils)
+          fi
           if ((${#packages[@]} == 0)); then
             printf 'packages=\ncache_key=\n' >> "$GITHUB_OUTPUT"
             exit 0
@@ -186,6 +208,11 @@ jobs:
                 busybox) busybox_usable || return 1 ;;
                 ripgrep) tool=rg ;;
                 ffmpeg) command -v ffprobe >/dev/null || return 1 ;;
+                xvfb) tool=Xvfb ;;
+                x11-xkb-utils)
+                  command -v xkbcomp >/dev/null && command -v setxkbmap >/dev/null || return 1
+                  continue
+                  ;;
               esac
               command -v "$tool" >/dev/null || return 1
             done
@@ -236,7 +263,7 @@ jobs:
           key: playwright-chromium-${{ runner.os }}-${{ runner.arch }}-${{ runner.environment }}-${{ steps.playwright_config.outputs.version }}
 
       # The live unpacked extension test needs full Chromium, not branded Chrome or the headless shell.
-      # Blacksmith's Ubuntu image already has the Chromium runtime libraries; skip the slow APT pass from --with-deps.
+      # The self-hosted Ubuntu AMI already has the Chromium runtime libraries; skip the slow APT pass from --with-deps.
       - name: Install Playwright Chromium for unpacked extension tests
         if: steps.playwright_cache.outputs.cache-hit != 'true'
         run: uv run playwright install --no-shell chromium
@@ -300,7 +327,11 @@ jobs:
       ${{
         github.repository == 'mindroom-ai/mindroom'
         && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        && 'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-latest'
+        && (
+          github.run_attempt == '1' && fromJSON('["self-hosted", "linux", "x64", "aws-4vcpu-spot"]')
+          || fromJSON('["self-hosted", "linux", "x64", "aws-4vcpu"]')
+        )
+        || 'ubuntu-latest'
       }}
     timeout-minutes: 60
     env:

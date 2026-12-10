@@ -6053,7 +6053,7 @@
         },
         "admins": {
           "default": [],
-          "description": "Matrix users granted administrator power in every managed room",
+          "description": "Matrix users granted administrator power in every managed room, the root Space, and the server emoji room",
           "items": {
             "type": "string"
           },

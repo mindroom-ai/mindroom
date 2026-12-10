@@ -563,6 +563,27 @@ async def test_content_holds_only_the_plugins_own_keys(world: _World, kind: str,
     transport.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content", "detail"),
+    [
+        ({"m.relates_to": {}, "body": "different"}, "content must not set Matrix's own keys (body, m.relates_to)."),
+        (
+            {"com.example.asker.card": {"com.example.cards.card": True}},
+            "content must not set keys MindRoom or another plugin reserves (com.example.cards.card).",
+        ),
+        ({"com.example.asker.card": {1: "not a string key"}}, "content keys must be strings."),
+    ],
+)
+async def test_notice_content_error_detail(world: _World, content: dict[str, Any], detail: str) -> None:
+    """Shared validation preserves the HTTP error contract for Matrix and plugin keys."""
+    messenger = await world.messenger(CAROL)
+    with _transport() as transport, pytest.raises(HTTPException) as refused:
+        await messenger.notice("hello", content=content)
+    assert (refused.value.status_code, refused.value.detail) == (400, detail)
+    transport.assert_not_awaited()
+
+
 # Plugins ``asker`` and ``twin`` share a namespace, ``twin`` reserves one more, and ``narrow`` a narrower one inside it.
 _SHARED = {
     PLUGIN: ["com.example.shared."],

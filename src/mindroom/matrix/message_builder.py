@@ -753,6 +753,8 @@ def build_message_content(
     reply_to_event_id: str | None = None,
     latest_thread_event_id: str | None = None,
     extra_content: dict[str, Any] | None = None,
+    *,
+    plain_text: bool = False,
 ) -> dict[str, Any]:
     """Build a complete Matrix message content dictionary.
 
@@ -771,17 +773,15 @@ def build_message_content(
         reply_to_event_id: Optional event ID to reply to
         latest_thread_event_id: Optional latest event in thread (for MSC3440 fallback)
         extra_content: Optional extra content fields to merge into the message
+        plain_text: Omit the formatted HTML body
 
     Returns:
         Complete content dictionary ready for room_send
 
     """
-    content: dict[str, Any] = {
-        "msgtype": "m.text",
-        "body": body,
-        "format": "org.matrix.custom.html",
-        "formatted_body": formatted_body or markdown_to_html(body),
-    }
+    content: dict[str, Any] = {"msgtype": "m.text", "body": body}
+    if not plain_text:
+        content.update(format="org.matrix.custom.html", formatted_body=formatted_body or markdown_to_html(body))
 
     # Add mentions if any
     if mentioned_user_ids:

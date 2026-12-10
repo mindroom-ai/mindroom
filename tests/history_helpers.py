@@ -895,8 +895,13 @@ def trace_store_statements(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     statements: list[str] = []
     connect = store_module.connect_conversation_database
 
-    def traced_connect(path: Path) -> sqlite3.Connection:
-        connection = connect(path)
+    def traced_connect(
+        path: Path,
+        *,
+        timeout: float = store_module.BUSY_TIMEOUT_SECONDS,
+        create: bool = True,
+    ) -> sqlite3.Connection:
+        connection = connect(path, timeout=timeout, create=create)
         connection.set_trace_callback(statements.append)
         return connection
 

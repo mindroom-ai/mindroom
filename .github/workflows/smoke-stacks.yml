@@ -38,7 +38,10 @@ jobs:
       ${{
         github.repository == 'mindroom-ai/mindroom'
         && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        && 'blacksmith-8vcpu-ubuntu-2404'
+        && (
+          github.run_attempt == '1' && fromJSON('["self-hosted", "linux", "x64", "aws-8vcpu-spot"]')
+          || fromJSON('["self-hosted", "linux", "x64", "aws-8vcpu"]')
+        )
         || 'ubuntu-latest'
       }}
     timeout-minutes: 90
@@ -82,13 +85,6 @@ jobs:
           sudo mv kind /usr/local/bin/kind
           kind version
 
-      - name: Set up Blacksmith Docker builder
-        if: runner.environment == 'self-hosted'
-        uses: useblacksmith/setup-docker-builder@9657a6e02ca6445e6d6ce5ffaf370f4828dea50d # v2.4.0
-        with:
-          cache-key: smoke-stacks
-          platforms: linux/amd64
-
       - name: Free runner disk space
         if: runner.environment != 'self-hosted'
         run: |
@@ -124,7 +120,6 @@ jobs:
         env:
           BUILD_MINDROOM_IMAGES: "1"
           BUILD_PLATFORM_IMAGES: "1"
-          USE_DOCKER_BUILDX: ${{ runner.environment == 'self-hosted' && '1' || '0' }}
 
       - name: Probe runtime images
         run: |

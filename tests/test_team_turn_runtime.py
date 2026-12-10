@@ -12,7 +12,6 @@ record after the loop stored its own terminal record.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import re
 import threading
@@ -64,7 +63,7 @@ from mindroom.teams.spec import TeamMode
 from mindroom.tool_jobs.consumption import finalize_consumption as consumption_finalize_consumption
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.resources import execution_resources
-from mindroom.tool_jobs.runtime import register_background_runtime
+from mindroom.tool_jobs.runtime import call_job_id, register_background_runtime
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.call_record import recording_tool_calls
 from mindroom.tool_system.context_scope import get_tool_runtime_context
@@ -723,8 +722,7 @@ def _assert_member_touch_job(team: TeamTurn, job: BackgroundJob, *, agent_name: 
     # The member's run ID is random, so the ID is pinned as the hash of the pinned owner with the member's run.
     _, [member] = team.stored_runs()
     assert (job.adapter["run_id"], job.adapter["tool_call_id"]) == (member.run_id, "call-touch")
-    hashed = {"owner": owner, "run_id": member.run_id, "tool_call_id": "call-touch"}
-    assert job.job_id == hashlib.sha256(json.dumps(hashed, sort_keys=True).encode()).hexdigest()
+    assert job.job_id == call_job_id(job.owner, member.run_id, "call-touch")
 
 
 @pytest.mark.asyncio

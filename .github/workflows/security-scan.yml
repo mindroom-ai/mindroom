@@ -11,13 +11,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   scan:
-    runs-on: >-
-      ${{
-        github.repository == 'mindroom-ai/mindroom'
-        && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        && 'blacksmith-4vcpu-ubuntu-2404'
-        || 'ubuntu-latest'
-      }}
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
