@@ -178,6 +178,7 @@ def test_bun_external_source_fails_closed(tmp_path: Path, capsys: pytest.Capture
         ("LicenseRef-scancode-adobe-dng-spec-patent", True),
         ("GPL-2.0+", False),
         ("GPL-3.0-with-GCC-exception", False),
+        ("BSD-3-Clause-No-Military-License", False),
         ("eCos-2.0", False),
         ("LGPL-2.1+", True),
         ("AGPL-3.0", False),
@@ -362,19 +363,13 @@ def test_unversioned_legacy_denied(name: str) -> None:
             {"license": "MIT) OR (GPL-3.0-only", "classifiers": ["License :: GNU General Public License v3 (GPLv3)"]},
             False,
         ),
-        ({"license": "Apache License\nVersion 2.0, January 2004\nThis boilerplate mentions GPL."}, True),
+        ({"license": "License: MIT\nOR BSD-3-Clause"}, True),
+        ({"license": "SPDX-License-Identifier: MIT"}, True),
         ({"license": "GNU General Public License v3, June 2007\nBundled software\nLicense: MIT"}, False),
         ({"license": "BaKoMa Fonts Licence"}, True),
         ({"license": "MIT", "classifiers": ["License :: MIT WITH Commons-Clause"]}, False),
-        (
-            {
-                "license": "Copyright (c) Example\nRedistribution and use in source and binary forms are permitted.\nGPL is mentioned here.",
-            },
-            True,
-        ),
-        ({"license": "MIT License\n\nExample mentions GPL as a separate project."}, True),
-        ({"license": "License: MIT\nLicense: BSD-3-Clause"}, True),
-        ({"license": "License: MIT\n\n\u201cCommons Clause\u201d License Condition v1.0"}, False),
+        ({"license": "License: MIT\nLicense: BSD-3-Clause"}, False),
+        ({"license": "MIT\n\n\u201cCommons Clause\u201d License Condition v1.0"}, False),
         (
             {
                 "license": "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007",
@@ -402,7 +397,6 @@ def test_unversioned_legacy_denied(name: str) -> None:
         ),
         ({"license": "GNU AFFERO GENERAL PUBLIC LICENSE\nVersion 3, 19 November 2007"}, False),
         ({"license": "Server Side Public License\nVERSION 1, OCTOBER 16, 2018"}, False),
-        ({"license": "Boost Software License - Version 1.0\nPermission is hereby granted, free of charge"}, True),
         (
             {
                 "license": "Business Source License 1.1\nNot a permissive license.",
@@ -417,25 +411,64 @@ def test_unversioned_legacy_denied(name: str) -> None:
     ],
 )
 def test_pypi_metadata(info: dict[str, object], allowed: bool) -> None:
-    """Prefer SPDX and use specific legacy declarations rather than mentions in prose."""
+    """Prefer SPDX and reconcile complete legacy declarations with classifiers."""
     assert checker.license_allowed(checker._pypi_license(info)) is allowed
 
 
+# Canonical SPDX text, with line wrapping: https://spdx.org/licenses/BSD-3-Clause-No-Military-License.html
+BSD_NO_MILITARY_TEXT = """\
+Copyright (c) year copyright holder. All Rights Reserved.
+
+Redistribution and use in source and binary forms, with or without modification, are permitted provided
+that the following conditions are met:
+
+1.
+Redistribution of source code must retain the above copyright notice, this list of conditions and the
+following disclaimer.
+
+2.
+Redistribution in binary form must reproduce the above copyright notice, this list of conditions and
+the following disclaimer in the documentation and/or other materials provided with the distribution.
+
+3.
+Neither the name of the copyright holder nor the names of its contributors may be used to endorse or
+promote products derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED
+WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR
+TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF
+ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+YOU ACKNOWLEDGE THAT THIS SOFTWARE IS NOT DESIGNED, LICENSED OR INTENDED FOR USE IN THE DESIGN,
+CONSTRUCTION, OPERATION OR MAINTENANCE OF ANY MILITARY FACILITY.
+"""
+
+
 @pytest.mark.parametrize(
-    ("component", "allowed"),
+    "text",
     [
-        ("License: BSD-3-Clause", True),
-        ("License: GPL-3.0-with-GCC-exception", False),
-        ("SPDX-License-Identifier: Apache-2.0 AND AGPL-3.0-only", False),
-        ("License: BSD-3-Clause Copyright of vendor. License: GPL-3.0-only", False),
+        pytest.param(BSD_NO_MILITARY_TEXT, id="bsd-no-military-full-text"),
+        pytest.param(
+            "Licensed under AGPL-3.0-only\n\nCopyright 2025 Example\n"
+            "Redistribution and use in source and binary forms are permitted.",
+            id="bsd-after-primary-license",
+        ),
+        pytest.param(
+            "Permission is hereby granted, free of charge, to any person obtaining a copy of this software.\n\n"
+            "Commercial use is prohibited.",
+            id="mit-opening-with-extra-restriction",
+        ),
+        pytest.param("MIT\n\nGNU GENERAL PUBLIC LICENSE\nVersion 3", id="mit-heading-with-second-license"),
     ],
 )
-def test_pypi_flattened_bundle(component: str, allowed: bool) -> None:
-    """Recognize inline component declarations or keep ambiguous text for review."""
-    text = f"Copyright (c) Example. Redistribution and use in source and binary forms are permitted. {component}"
-    expression = checker._pypi_license({"license": text})
-    assert expression != "BSD"
-    assert checker.license_allowed(expression) is allowed
+def test_pypi_rejects_restrictive_prose_despite_permissive_fragment(text: str) -> None:
+    """A permissive fragment cannot override the rest of the declaration."""
+    info = {"license": text, "classifiers": ["License :: OSI Approved :: BSD License"]}
+    assert not checker.license_allowed(checker._pypi_license(info))
 
 
 def test_pypi_spdx_preserves_authoritative_expression() -> None:
@@ -599,7 +632,7 @@ def test_cli_unversioned_allowlist_and_lookup_failure(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Match exceptions by ecosystem, normalized name and expression, never by failed lookup."""
-    monkeypatch.setattr(checker, "ALLOWLIST", {("pypi", "build-tool"): "GPL-2.0-only"})
+    monkeypatch.setattr(checker, "ALLOWLIST", {"pypi": {"build-tool": "GPL-2.0-only"}})
     lock = _lock(tmp_path, "uv.lock", _uv("Build_Tool") + _uv("build-tool", version="2.0"))
 
     def fetch(package: checker.Package) -> dict[str, object]:
@@ -639,7 +672,7 @@ def test_allowlist_matches_exact_non_spdx_declaration(
         declaration += " (© Example)"
     reviewed = f"sha256:{sha256(declaration.encode()).hexdigest()}" if fingerprint else declaration
     lock = _lock(tmp_path, "uv.lock", _uv("build-tool"))
-    monkeypatch.setattr(checker, "ALLOWLIST", {("pypi", "build-tool"): reviewed})
+    monkeypatch.setattr(checker, "ALLOWLIST", {"pypi": {"build-tool": reviewed}})
     classifiers = ["License :: GNU General Public License v2 (GPLv2)"]
     if extra_classifier:
         classifiers.append(extra_classifier)
@@ -648,8 +681,27 @@ def test_allowlist_matches_exact_non_spdx_declaration(
     captured = capsys.readouterr()
     if extra_classifier:
         assert "AGPL-3.0" in captured.err
+        reconciled = f"{{{declaration}}} AND (AGPL-3.0)"
+        assert f"sha256:{sha256(reconciled.encode()).hexdigest()}" in captured.err
     else:
         assert "Allowlist: pypi:build-tool@1.2.3" in captured.out
+
+
+@pytest.mark.parametrize("use_pin_as_declaration", [False, True], ids=["changed-license", "hash-as-license"])
+def test_cli_reports_changed_digest_pin(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    use_pin_as_declaration: bool,
+) -> None:
+    """A stale pin fails with the new digest, even for a short declaration."""
+    reviewed = f"sha256:{sha256(b'MIT').hexdigest()}"
+    text, reconciled = (reviewed, reviewed) if use_pin_as_declaration else ("GPL v3", "GPL-3.0")
+    lock = _lock(tmp_path, "uv.lock", _uv("build-tool"))
+    monkeypatch.setattr(checker, "ALLOWLIST", {"pypi": {"build-tool": reviewed}})
+    monkeypatch.setattr(checker, "fetch_metadata", lambda _: {"license": text})
+    assert checker.main([str(lock)]) == 1
+    assert f"sha256:{sha256(reconciled.encode()).hexdigest()}" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(

@@ -62,7 +62,8 @@ jobs:
              git rev-parse --verify --quiet HEAD^2 >/dev/null &&
              git diff --no-ext-diff --quiet HEAD^1 HEAD -- \
                ':(glob)**/uv.lock' ':(glob)**/bun.lock' \
-               .github/scripts/check_dependency_licenses.py .github/workflows/security-scan.yml; then
+               .github/scripts/check_dependency_licenses.py .github/scripts/dependency-license-allowlist.toml \
+               .github/workflows/security-scan.yml; then
             run_check=false
           fi
           printf 'run=%s\n' "$run_check" >> "$GITHUB_OUTPUT"

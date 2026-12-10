@@ -40,19 +40,8 @@ type RegistryMetadata = dict[str, object]
 type Cache = dict[str, RegistryMetadata]
 type References = dict[Package, set[Path]]
 
-# Exceptions are tied to reviewed declarations; sha256: pins a long declaration byte-for-byte.
-ALLOWLIST: dict[tuple[str, str], str] = {
-    ("pypi", "docutils"): "(BSD) AND (GPL) AND (Public-Domain)",  # GPL covers the rst.el editor mode.
-    # PSF-derived license terms and bundled component notices as published on PyPI.
-    ("pypi", "matplotlib"): "sha256:f5b9d39c398a485c2386192b6b549a35146cd59140608a27699ff0e093563571",
-    ("pypi", "pyinstaller"): "GPLv2-or-later with a special exception which allows to use PyInstaller "
-    "to build and distribute non-free programs (including commercial ones)",
-    # The runtime hooks shipped in executables are Apache-2.0; GPL covers the build-time collection.
-    ("pypi", "pyinstaller-hooks-contrib"): "(Apache-2.0) AND (GPL-2.0)",
-    # SciPy is BSD; its bundled GCC runtime libraries carry the GCC runtime exception.
-    ("pypi", "scipy"): "(BSD) AND (BSD-3-Clause) AND (BSD-3-Clause-Open-MPI) AND "
-    "(GPL-3.0-or-later WITH GCC-exception-3.1) AND (LGPL-2.1-or-later)",
-}
+with Path(__file__).with_name("dependency-license-allowlist.toml").open("rb") as allowlist:
+    ALLOWLIST: dict[str, dict[str, str]] = tomllib.load(allowlist)
 
 VERSION = r"(?:,? (?:version |v)?(?P<version>\d+(?:\.\d+)*))?"
 LATER = r"(?: \(or later\)| or (?:any )?later(?: version)?\b)"
@@ -152,15 +141,7 @@ REF = re.compile(r"(?:documentref-[a-z0-9.-]+:)?licenseref-([a-z0-9.-]+)")
 LICENSE_ID = re.compile(rf"{REF.pattern}|(?!licenseref-|documentref-)[a-z0-9][a-z0-9.-]*\+?")
 # boolean.py can accept trailing operators or adjacent operands after a closing parenthesis.
 INVALID_OPERATORS = re.compile(r"(?ai)\)\s*(?!(?:AND|OR)(?=\s|\(|$))[^)\s]|(?:^|[\s)])(?:AND|OR)\s*$")
-OPERATOR = r"(?:AND|OR|WITH)\b"
 HEADER_PREFIX = r"(?:license|spdx-license-identifier):[ \t]*"
-# PyPI can flatten component headers into a line of prose. Keep any ambiguous suffix for review.
-HEADER = re.compile(rf"(?i)(?<![\w-]){HEADER_PREFIX}([^\n]*(?:\n[^\S\n]*{OPERATOR}[^\n]*)*)")
-BSD_TEXT = re.compile(
-    r"(?im)^\s*(?:copyright [^\n]+(?:\s+all rights reserved\.)?\s+redistribution and use in source and binary forms|"
-    r"BSD license \(see license\.[a-z]+ for details\), copyright)",
-)
-MIT_TEXT = re.compile(r"(?is)^(?:MIT\s+)?(?:copyright .{1,400}?\s+)?permission is hereby granted, free of charge")
 NPM_NAME = re.compile(r"(?:@[a-z0-9_~][a-z0-9_~.-]*/)?[a-z0-9_~][a-z0-9_~.-]*", re.IGNORECASE | re.ASCII)
 NPM_VERSION = re.compile(r"\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?(?:\+[a-z0-9.-]+)?", re.IGNORECASE | re.ASCII)
 PYPI_REGISTRY = re.compile(r"https://pypi\.org(?::443)?(?:/simple)?/?", re.IGNORECASE | re.ASCII)
@@ -334,37 +315,6 @@ def _text(value: object) -> str:
     return value.strip(" \t\r\n") if isinstance(value, str) else ""
 
 
-def _restrictive_heading(text: str) -> bool:
-    first = text.partition(" ")[0].rstrip(",;").lower()
-    return first in PLACEHOLDERS or LICENSE_RESULTS.get(first) == DISALLOWED or _family(first) in RESTRICTED_FAMILIES
-
-
-def _legacy_declarations(text: str) -> list[str]:
-    if not text or text.lower() in {"unknown", "dual license", "n/a"}:
-        return []
-    # Try the whole declaration first, including expressions wrapped across lines.
-    unlabelled = re.sub(rf"(?i)^{HEADER_PREFIX}", "", text)
-    declaration = _normalize(unlabelled)
-    if _expression(declaration) is not None:
-        return [declaration]
-
-    first, _, body = unlabelled.partition("\n")
-    heading = _normalize(first)
-    if re.match(rf"(?i)(?:\(|\S+ {OPERATOR})", heading) or re.match(rf"(?i)\s*(?:\(|{OPERATOR})", body):
-        return [declaration]  # Don't discard part of an apparent expression.
-    headers = [_normalize(m[1]) for m in HEADER.finditer(text) if m[1].strip()]
-    if re.search(r"""(?im)^[ \t]*["'\u201c\u201d\u2018\u2019]?(?:the )?commons clause\b""", text):
-        headers.append("Commons-Clause")
-    # A later BSD notice in a bundle may describe a component rather than the primary license.
-    if _restrictive_heading(heading) or (body and _expression(heading) is not None):
-        declaration = heading
-    elif (bsd := BSD_TEXT.search(text)) and (not headers or bsd.start() == 0):
-        declaration = "BSD"
-    elif MIT_TEXT.match(text) or MIT_TEXT.match(heading):
-        declaration = "MIT"
-    return [declaration, *headers]
-
-
 def _families(text: str) -> set[tuple[str, int]]:
     if symbols := SPDX.license_symbols(_expression(text), decompose=False):
         return {(_family(next(symbol.decompose()).key), _evaluate(symbol)) for symbol in symbols}
@@ -376,18 +326,22 @@ def _classifier_license(label: str) -> str:
     if license_id := OSI_CLASSIFIER_IDS.get(label.removeprefix("License :: OSI Approved :: ")):
         return license_id
     title = _normalize(label.rsplit(" :: ", 1)[-1])
-    if (match := re.fullmatch(r"(.+) \(([^()]*)\)", title)) and _expression(match[2]) is not None:
-        # A parenthetical can clarify a prose title, but cannot replace a declared license term.
-        prefix = match[1]
-        return prefix if _restrictive_heading(prefix) or _expression(prefix) is not None else match[2]
-    return title
+    if not (match := re.fullmatch(r"(.+) \(([^()]*)\)", title)) or _expression(match[2]) is None:
+        return title
+    # A parenthetical can clarify a prose title, but cannot replace a declared license term.
+    head = match[1].partition(" ")[0].rstrip(",;").lower()
+    blocked = head in PLACEHOLDERS or LICENSE_RESULTS.get(head) == DISALLOWED or _family(head) in RESTRICTED_FAMILIES
+    return match[1] if blocked or _expression(match[1]) is not None else match[2]
 
 
 def _pypi_license(info: RegistryMetadata) -> str:
     if expression := _text(info.get("license_expression")):
         return expression if _expression(expression) is not None else _normalize(expression)
-    legacy = _text(info.get("license"))
-    terms = _legacy_declarations(legacy)
+    terms = []
+    if (legacy := _text(info.get("license"))) and legacy.lower() not in {"unknown", "dual license", "n/a"}:
+        normalized = _normalize(re.sub(rf"(?i)^{HEADER_PREFIX}", "", legacy))
+        # Only normalize a whole expression. Keep all other prose intact for review.
+        terms.append(normalized if _expression(normalized) is not None else legacy)
     families = {family for term in terms for family in _families(term)}
     classifiers = info.get("classifiers")
     for label in classifiers if isinstance(classifiers, list) else ():
@@ -471,19 +425,13 @@ def _collect(paths: list[Path]) -> tuple[References, list[str]]:
     return references, errors
 
 
-def _matches_reviewed(expression: str, reviewed: str) -> bool:
-    if reviewed.startswith("sha256:"):
-        return reviewed.removeprefix("sha256:") == sha256(expression.encode(errors="surrogatepass")).hexdigest()
-    return expression.isascii() and reviewed.lower() == expression.lower()
-
-
 def _check(references: References, cache: Cache) -> tuple[Cache, list[str], list[str], list[str], int, int]:
     entries, errors, exceptions, neutral, undeclared = {}, [], [], [], 0
     missing = (pkg for pkg in references if not pkg.source_issue and pkg.key not in cache)
     with ThreadPoolExecutor(max_workers=20) as executor:
         pending = {pkg: executor.submit(fetch_metadata, pkg) for pkg in missing}
         for package, paths in sorted(references.items()):
-            key, issue, expression = package.key, package.source_issue, ""
+            key, issue = package.key, package.source_issue
             if not issue:
                 try:
                     entries[key] = metadata = pending[package].result() if package in pending else cache[key]
@@ -499,12 +447,17 @@ def _check(references: References, cache: Cache) -> tuple[Cache, list[str], list
                         if result == NEUTRAL:
                             neutral.append(key)
                         continue
-                    reviewed = ALLOWLIST.get((package.ecosystem, package.name), "")
-                    if _matches_reviewed(expression, reviewed):
+                    reviewed = ALLOWLIST.get(package.ecosystem, {}).get(package.name, "").lower()
+                    hashed = reviewed.startswith("sha256:")
+                    fingerprint = "sha256:" + sha256(expression.encode(errors="surrogatepass")).hexdigest()
+                    if (hashed or expression.isascii()) and reviewed == (fingerprint if hashed else expression.lower()):
                         exceptions.append(key)
                         continue
                     issue = "malformed license declaration" if result is None else "license not permitted by policy"
-            errors.append(f"{key} [{', '.join(map(str, sorted(paths)))}]: {issue}; license: {expression[:300]!r}")
+                    issue += f"; license: {expression[:300]!r}"
+                    if result is None or len(expression) > 300 or hashed:
+                        issue += f"; {fingerprint}"
+            errors.append(f"{key} [{', '.join(map(str, sorted(paths)))}]: {issue}")
     return entries, errors, exceptions, neutral, undeclared, len(pending)
 
 
