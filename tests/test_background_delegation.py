@@ -941,7 +941,7 @@ async def test_a_delegated_child_s_job_is_owned_by_the_agent_that_delegated(
     }
     child = job.adapter["child"]
     assert (child["parent_tool_call_id"], child["caller_agent_name"]) == ("call-child", "leader")
-    assert re.fullmatch(r"[0-9a-f]{64}", job.job_id)
+    assert re.fullmatch(r"[0-9a-f]{16}", job.job_id)
 
 
 def _prepared_child(paths: RuntimePaths) -> tuple[Config, ToolExecutionIdentity, DelegationChild]:

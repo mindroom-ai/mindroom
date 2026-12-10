@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import json
+import re
 import sqlite3
 from contextlib import asynccontextmanager, closing
 from dataclasses import asdict, replace
@@ -36,13 +37,18 @@ from mindroom.tool_jobs.consumption import ConsumptionOwner
 from mindroom.tool_jobs.control import job_checkpoint, pending_human_messages_context
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
+from mindroom.tool_jobs.notices import _job_notice_text
 from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload, read_result_payload
 from mindroom.tool_jobs.runtime import (
     BackgroundJob,
     BackgroundOutcome,
     JobAccessError,
     ToolJobRuntime,
+    call_job_id,
+    describe_job,
     format_job_handle,
+    job_summary,
+    legacy_call_job_id,
     register_background_runtime,
 )
 from mindroom.tool_system.progress import report_tool_progress
@@ -3021,6 +3027,48 @@ async def _finish_and_ack(
     )
     waited = await runtime.wait(job_id, owner=owner, depth=0)
     await runtime.acknowledge_wait(job_id, waited.claim, returned_inline=returned_inline, adapter=ack_adapter)
+
+
+@pytest.mark.asyncio
+async def test_current_and_legacy_job_ids_survive_restart(tmp_path: Path) -> None:
+    """New handles use 16 hex characters while both stored formats support lookup and access checks."""
+    owner = job_owner()
+    current = call_job_id(owner, "run", "new-call")
+    legacy = legacy_call_job_id(owner, "run", "old-call")
+    assert re.fullmatch(r"[a-f0-9]{16}", current)
+    assert current == legacy_call_job_id(owner, "run", "new-call")[:16]
+    assert re.fullmatch(r"[a-f0-9]{64}", legacy)
+
+    async with _open_runtime(tmp_path) as runtime:
+        await _finish_and_ack(runtime, current, owner=owner)
+        await _start_done(runtime, legacy, owner)
+    assert set(await saved_jobs(tmp_path)) == {current, legacy}
+
+    grant: runtime_module.JobGrant = "allowed"
+    restored = await tool_job_runtime(tmp_path, grant=lambda _job: grant)
+    try:
+        await restored.recover()
+        assert restored.retained_job(current) is None  # A consumed job is cold after restart.
+        assert restored.retained_job(legacy) is not None
+        for job_id in (current, legacy):
+            job = await lookup(restored, job_id, owner=owner, depth=0)
+            assert job.job_id == json.loads(format_job_handle(job))["job_id"] == job_summary(job)["job_id"] == job_id
+            assert describe_job(job, short=True) == f"`{job_id[:8]}` (tool)"
+            assert f"`{job_id}` (tool) completed" in _job_notice_text([job], "Collect it.")
+            for length in range(8, len(job_id)):
+                assert (await lookup(restored, job_id[:length], owner=owner, depth=0)).job_id == job_id
+
+        grant = "pending"
+        for job_id in (current, legacy):
+            waited = await restored.wait(job_id, owner=owner, depth=0, timeout=0)
+            assert (waited.job.job_id, waited.job.result, waited.claim, waited.access_pending) == (
+                job_id,
+                None,
+                None,
+                True,
+            )
+    finally:
+        await restored.shutdown()
 
 
 @pytest.mark.asyncio

@@ -53,7 +53,7 @@ from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_jobs.provenance import function_provenance
 from mindroom.tool_jobs.resources import current_execution_resources
 from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload, encode_tool_result
-from mindroom.tool_jobs.runtime import BackgroundOutcome, JobSpec, ManagedJobToolkit, call_job_id
+from mindroom.tool_jobs.runtime import JOB_ID_LENGTH, BackgroundOutcome, JobSpec, ManagedJobToolkit, legacy_call_job_id
 from mindroom.tool_jobs.settings import toolkit_is_background_excluded
 from mindroom.tool_system.agent_tool_calls import cli_dispatch_active
 from mindroom.tool_system.call_record import record_call
@@ -561,7 +561,8 @@ async def _run_managed_call(
     if not run_id or not call_id:
         msg = "Managed tool execution requires an exact run and tool-call identity"
         raise ValueError(msg)
-    job_id = call_job_id(owner, run_id, call_id)
+    legacy_id = legacy_call_job_id(owner, run_id, call_id)
+    job_id = legacy_id[:JOB_ID_LENGTH]
     detached = _detached(job_call)
     # The reply records the call before its job starts, as an inline call's hooks do; the job body runs unrecorded.
     record_return = await record_call(function.name, dict(detached.arguments))
@@ -570,6 +571,9 @@ async def _run_managed_call(
     job: JobSpec | None = None
     reference: ExecutionResourceReference | None = None
     try:
+        # Reattach to retained legacy jobs without querying the journal on a new admission.
+        if runtime.retained_job(job_id) is None and runtime.retained_job(legacy_id) is not None:
+            job_id = legacy_id
         # Deliveries of one call take turns from preparing the job to the runtime's answer.
         async with runtime.admission(job_id):
             job = await _call_job(

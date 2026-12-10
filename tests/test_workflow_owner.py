@@ -7,9 +7,7 @@ deletes, launches and prunes nothing that an owner it cannot rule out still need
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
-from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -20,6 +18,7 @@ from mindroom.orchestration import tool_job_runtime as coordinator_module
 from mindroom.script_runs import manager as manager_module
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.script_runs.reasons import RUNTIME_RESTARTED
+from mindroom.tool_jobs.runtime import call_job_id
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs.limits import WorkflowLimits
 from mindroom.workflow_runs.models import WorkflowRunState
@@ -243,8 +242,7 @@ async def test_pass_deletes_no_intent_whose_start_is_being_admitted_again(
         await accept(store, job_id, job_json)
 
     start = {"call_id": "one-start", "source": SCRIPT}
-    identity = {"owner": asdict(stack.context.execution_identity), "run_id": "run", "tool_call_id": "one-start"}
-    job_id = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    job_id = call_job_id(stack.context.execution_identity, "run", "one-start")
     # As a kill between the two writes left it: the intent is saved, and no job with its ID is.
     intent = stack.reserve(SCRIPT, origin_job_id=job_id, job_id=job_id)
     await stack.restart(kill=True)

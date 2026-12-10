@@ -83,6 +83,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "FOLLOW_UP_ID_PREFIX",
+    "JOB_ID_LENGTH",
     "JOB_TURN_RESTRICTIONS_KEY",
     "PRE_EXECUTION_APPROVAL_KEY",
     "SOURCE_TURN_FIELDS",
@@ -107,6 +108,7 @@ __all__ = [
     "job_summary",
     "job_turn_restrictions",
     "job_visible_to_current_follow_up",
+    "legacy_call_job_id",
     "parent_channel",
     "register_background_runtime",
     "saved_jobs",
@@ -125,8 +127,18 @@ type _OutcomeStatus = Literal["completed", "failed", "cancelled", "denied", "int
 type _BackgroundStatus = Literal["running", "awaiting_approval", "cancel_requested"] | _OutcomeStatus
 
 
+JOB_ID_LENGTH = 16
+
+
 def call_job_id(owner: ToolExecutionIdentity, run_id: str, call_id: str) -> str:
     """Return the deterministic job ID for one tool call of *owner* in *run_id*."""
+    return legacy_call_job_id(owner, run_id, call_id)[:JOB_ID_LENGTH]
+
+
+# LEGACY_COMPAT: v2026.12.347 uses the full digest for jobs; keep it for reattachment and in-job review
+# (tests/test_tool_job_execution.py), and for stable inline workflow origins (tests/test_workflow_tool.py).
+def legacy_call_job_id(owner: ToolExecutionIdentity, run_id: str, call_id: str) -> str:
+    """Return the full digest historically used for a tool call's job ID."""
     identity = {"owner": asdict(owner), "run_id": run_id, "tool_call_id": call_id}
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 

@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import ast
 import asyncio
-import hashlib
 import json
 import sqlite3
 import textwrap
@@ -43,7 +42,7 @@ from mindroom.tool_jobs.execution import assembled_job_tools
 from mindroom.tool_jobs.follow_ups import follow_up_turn_restrictions
 from mindroom.tool_jobs.publication import _job_state
 from mindroom.tool_jobs.resources import execution_resources
-from mindroom.tool_jobs.runtime import BackgroundJob
+from mindroom.tool_jobs.runtime import BackgroundJob, call_job_id, legacy_call_job_id
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.output_files import ToolOutputFilePolicy, with_output_files
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -131,8 +130,7 @@ async def _waits_for_admission(stack: WorkflowStack) -> None:
 
 def _job_id(stack: WorkflowStack, call_id: str) -> str:
     """Return the ID of the job a managed call of the stack's owner with *call_id* runs as."""
-    identity = {"owner": asdict(stack.context.execution_identity), "run_id": "run", "tool_call_id": call_id}
-    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    return call_job_id(stack.context.execution_identity, "run", call_id)
 
 
 async def _refused(stack: WorkflowStack, name: str, /, **options: object) -> str:
@@ -608,6 +606,7 @@ async def test_a_repeated_inline_call_waits_for_the_run_the_first_one_started(st
     first = await _inline(stack, call_id="call-1")
     second = await _inline(stack, call_id="call-1")
     [run] = stack.store.list_runs()
+    assert run.origin_job_id == "inline:" + legacy_call_job_id(stack.context.execution_identity, "run", "call-1")
     stack.run_id = run.run_id
     await stack.finish_attempt(result="the report")
 
