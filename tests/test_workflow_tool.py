@@ -1706,7 +1706,11 @@ async def test_replay_of_expired_resume_does_not_rerun_a_node(
     else:
         assert job.status == "completed"
         envelope = json.loads(str(delivery))
-        assert (envelope["run_id"], envelope["runtime"]["status"], envelope["report"]) == (run_id, "completed", "resumed")
+        assert (envelope["run_id"], envelope["runtime"]["status"], envelope["report"]) == (
+            run_id,
+            "completed",
+            "resumed",
+        )
     assert stack.store.get_run(run_id).attempt == (3 if superseded else 2)
     assert stack.counting_tool.lines == ["a", "a"]
 
