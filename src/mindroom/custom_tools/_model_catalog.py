@@ -4,31 +4,40 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from mindroom.budgets.pricing import model_prices
+from mindroom.providers.identity import model_identity
 from mindroom.turn_model import ModelScope, resolve_turn_model
 
 if TYPE_CHECKING:
     from mindroom.config.main import Config
-    from mindroom.config.models import ModelConfig
+    from mindroom.config.models import ModelConfig, ModelPricing
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = ["format_model_catalog"]
 
 
-def _model_choice(name: str, model: ModelConfig, *, is_default: bool) -> str:
-    """Show an alias and its configured routing and pricing facts."""
+def _model_choice(
+    name: str,
+    model: ModelConfig,
+    model_id: str,
+    pricing: ModelPricing | None,
+    *,
+    is_default: bool,
+) -> str:
+    """Show an alias, its routed model ID, and its effective rates."""
     choice = name
     if reasoning := model.reasoning:
         levels = "|".join(f"*{level}" if level == reasoning.default else level for level in reasoning.levels)
         choice = f"{name}[{levels}]"
-    if model.id != name:
-        choice += f" ({model.id or 'unknown ID'})"
+    if model_id != name:
+        choice += f" ({model_id or 'unknown ID'})"
     if is_default:
         choice += " [self-copy default]"
     window = model.context_window
     context = "unknown" if window is None else (str(window) if window % 1000 else f"{window // 1000}k")
     rates = "unknown rates"
-    if pricing := model.pricing:
+    if pricing is not None:
         values = (pricing.input, pricing.output, pricing.cache_read_price, pricing.cache_write_price)
         rates = "/".join(str(value).removesuffix(".0") for value in values)
     return f"{choice}: {context} ctx, {rates}"
@@ -72,12 +81,14 @@ def format_model_catalog(
     if any(model.reasoning for model in filtered.values()):
         prefix += " (append @<level> for reasoning effort; * = default)"
     alias = default_model.partition("@")[0] if default_model is not None else None
-    choices = "; ".join(
-        _model_choice(name, model, is_default=name == alias) for name, model in sorted(filtered.items())
-    )
-    units = (
-        " (rates in USD/1M tokens: input/output/cache-read/cache-write)"
-        if any(model.pricing is not None for model in filtered.values())
-        else ""
-    )
-    return f"{prefix}: {choices}{units}."
+    prices = model_prices(config)
+    choices = []
+    has_rates = False
+    for name, model in sorted(filtered.items()):
+        identity = model_identity(model)
+        priced = prices.get((identity.provider, identity.id))
+        pricing = priced.pricing if priced is not None else None
+        has_rates |= pricing is not None
+        choices.append(_model_choice(name, model, identity.id, pricing, is_default=name == alias))
+    units = " (rates in USD/1M tokens: input/output/cache-read/cache-write)" if has_rates else ""
+    return f"{prefix}: {'; '.join(choices)}{units}."

@@ -583,7 +583,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         # An inherited request belongs to the wrapper's tool, not an in-process call from another toolkit.
         if request is not None and request.tool_name != function_name:
             request = None
-        formatted = child_tool_result(
+        formatted = await child_tool_result(
             child,
             result.text,
             result.receipt,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from ast import literal_eval
 from dataclasses import replace
 from typing import TYPE_CHECKING
@@ -28,6 +29,7 @@ from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.tool_jobs.control import pending_human_messages_context
 from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
 from mindroom.tool_jobs.runtime import register_background_runtime
+from mindroom.tool_system import output_files
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolValue
@@ -79,6 +81,20 @@ async def test_native_delegation_obeys_output_file_policy(  # noqa: C901, PLR091
 ) -> None:
     """Persisted child approvals must not bypass path validation, redirection, or automatic saving."""
     paths = _runtime_paths(tmp_path)
+    write_threads: list[int] = []
+    publish = output_files.publish_output_stream
+
+    def observe_publish(
+        policy: output_files.ToolOutputFilePolicy,
+        tool_name: str,
+        *args: object,
+        **kwargs: object,
+    ) -> dict[str, object]:
+        if tool_name == "run_subagent":
+            write_threads.append(threading.get_ident())
+        return publish(policy, tool_name, *args, **kwargs)
+
+    monkeypatch.setattr(output_files, "publish_output_stream", observe_publish)
     config = Config(
         background_tool_jobs=BackgroundToolJobsConfig(
             enabled=execution != "inline",
@@ -221,6 +237,8 @@ async def test_native_delegation_obeys_output_file_policy(  # noqa: C901, PLR091
             assert receipt.get("auto_saved", False) == (mode == "automatic")
             assert receipt["runtime"]["status"] == "completed"
             assert receipt["runtime"]["steps"] == 2
+            assert write_threads
+            assert threading.get_ident() not in write_threads
     finally:
         release.set()
         if runtime is not None:

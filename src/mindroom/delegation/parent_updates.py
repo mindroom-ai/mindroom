@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass, fields, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.attachments.storage import load_attachment
+from mindroom.delegation.state import DELEGATION_FUNCTIONS
 from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.runtime_context import append_tool_runtime_attachment_id
@@ -23,7 +24,7 @@ __all__ = [
     "PARENT_CHANNEL_KEY",
     "ParentChannelState",
     "ParentUpdate",
-    "append_result_handoff",
+    "append_result_note",
     "can_wake_for_blocker",
     "grant_parent_attachments",
     "has_unseen_blocker",
@@ -189,29 +190,48 @@ def render_parent_handoff(
     return "\n".join(lines)
 
 
-def append_result_handoff(text: str, handoff: str) -> str | None:
-    """Put handoff notes beside a delegation answer, file receipt, or workflow report."""
-    if not text.startswith("{"):
+def append_result_note(
+    text: str,
+    note: str,
+    *,
+    field: Literal["handoff", "notices"],
+    tool_name: str | None = None,
+    saved_output: dict[str, object] | None = None,
+) -> str | None:
+    """Put notes beside the tool's answer, distinguishing its own handoff from other jobs' notices."""
+    if not text.lstrip().startswith("{"):
         return None
     with suppress(ValueError, RecursionError):
-        envelope = json.loads(text)
+        # Some tools render their typed saved file receipt with str(dict), not as JSON.
+        receipt_repr = saved_output is not None and text == str(saved_output)
+        envelope = saved_output if receipt_repr else json.loads(text)
         if not isinstance(envelope, dict):
             return None
         output = envelope.get("mindroom_tool_output")
-        if isinstance(output, dict) and {"runtime", "subagent_receipt"} <= output.keys():
-            delivery = output
-        elif {"result", "runtime", "receipt"} <= envelope.keys() or {
-            "run_id",
-            "status",
-            "report",
-            "runtime",
-        } <= envelope.keys():
+        if (
+            envelope.keys() == {"mindroom_tool_output"}
+            and isinstance(output, dict)
+            and output.get("status") in ("saved_to_file", "error")
+        ):
+            delivery = dict(output)
+            envelope = {"mindroom_tool_output": delivery}
+        elif not isinstance(envelope.get("runtime"), dict):
+            return None
+        elif (
+            tool_name in ("workflow_write", "job")
+            and isinstance(envelope.get("run_id"), str)
+            and isinstance(envelope.get("status"), str)
+            and ("report" in envelope or "error" in envelope)
+        ) or (
+            (field == "handoff" or tool_name in ("job", *DELEGATION_FUNCTIONS))
+            and all(isinstance(envelope.get(key), str) for key in ("result", "receipt"))
+        ):
             delivery = envelope
         else:
             return None
-        previous = delivery.get("handoff")
-        delivery["handoff"] = f"{previous}\n\n{handoff}" if isinstance(previous, str) and previous else handoff
-        return json.dumps(envelope, ensure_ascii=False)
+        previous = delivery.get(field)
+        delivery[field] = f"{previous}\n\n{note}" if isinstance(previous, str) and previous else note
+        return str(envelope) if receipt_repr else json.dumps(envelope, ensure_ascii=False)
     return None
 
 
@@ -224,6 +244,6 @@ def parent_channel_result(
 ) -> str:
     """Return an outcome with unread notes and all its explicitly handed-off artifacts."""
     handoff = render_parent_handoff(undelivered_updates(state), state.attachment_ids, grant=grant)
-    if handoff and delegation_envelope and (envelope := append_result_handoff(text, handoff)) is not None:
+    if handoff and delegation_envelope and (envelope := append_result_note(text, handoff, field="handoff")) is not None:
         return envelope
     return "\n\n".join(filter(None, (text, handoff)))

@@ -11,7 +11,12 @@ from unittest.mock import Mock
 import pytest
 
 from mindroom.budgets.run_budget import RunCostBudget
-from mindroom.history.context_gauge import ContextMeterTelemetry, context_gauge, should_emit_periodic_meter
+from mindroom.history.context_gauge import (
+    ChildMeterLimits,
+    ContextMeterTelemetry,
+    context_gauge,
+    should_emit_periodic_meter,
+)
 from mindroom.history.request_size import RequestSize
 from mindroom.history.summary_message import compaction_summary_message
 from mindroom.hooks.enrichment import runtime_enrichment_message
@@ -161,26 +166,33 @@ def test_cost_meter_does_not_show_exact_headroom_for_fully_unknown_spend() -> No
 
 
 @pytest.mark.parametrize(
-    ("timeout", "cap", "suffix"),
+    ("workflow_node", "time_bound", "cap", "suffix"),
     [
-        (None, None, ""),
-        (4800, None, " | node 10m/80m"),
-        (None, 2, " | node $0.11/$2.00"),
-        (4800, 2, " | node 10m/80m $0.11/$2.00"),
+        (True, None, None, ""),
+        (True, (3, 45), None, " | node 3s/45s"),
+        (True, None, 0.10, " | node $0.05/$0.10"),
+        (True, (3, 45), 0.10, " | node 3s/45s $0.05/$0.10"),
+        (False, None, 0.10, " | cap $0.05/$0.10"),
     ],
+    ids=["unbounded-node", "node-time", "node-cap", "node-time-and-cap", "ordinary-delegate-cap"],
 )
-def test_child_meter_names_only_explicit_bounds(timeout: float | None, cap: float | None, suffix: str) -> None:
+def test_child_meter_names_only_explicit_bounds(
+    time_bound: tuple[float, float] | None,
+    cap: float | None,
+    suffix: str,
+    *,
+    workflow_node: bool,
+) -> None:
     telemetry = ContextMeterTelemetry(
         step=4,
         elapsed_seconds=600,
-        cost_usd=0.08,
+        cost_usd=0.02,
         subagents_usd=0.03,
-        node_timeout_seconds=timeout,
-        node_max_cost_usd=cap,
+        child_limits=ChildMeterLimits(workflow_node=workflow_node, work_time=time_bound, max_cost_usd=cap),
     )
     _assert_meter_line(
         _meter(*_PERIODIC, limit=None, snapshot=telemetry),
-        f"[meter] ctx 100 | step 4 | 10m | $0.08 (+$0.03 sub){suffix}",
+        f"[meter] ctx 100 | step 4 | 10m | $0.02 (+$0.03 sub){suffix}",
     )
 
 

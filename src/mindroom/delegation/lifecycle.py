@@ -10,6 +10,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from math import inf
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
@@ -23,6 +24,7 @@ from mindroom.budgets.limits import validate_max_cost_usd
 from mindroom.budgets.pricing import model_prices, price_run_usage
 from mindroom.budgets.run_budget import (
     RunCostBudget,
+    caller_budget_headroom,
     current_run_cost_budget,
     lookup_workflow_budget_binding,
     mark_workflow_budget_stopped,
@@ -86,7 +88,7 @@ from mindroom.run_telemetry import prior_provider_calls
 from mindroom.shell.background_scope import shell_background_scope
 from mindroom.tool_jobs.control import job_stopped_by_shutdown
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
-from mindroom.tool_system.output_files import finalize_tool_output_file
+from mindroom.tool_system.output_files import finalize_tool_output_file_async
 from mindroom.tool_system.progress import append_bounded_text, report_tool_progress, structured_tool_result
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import attachment_id_available_in_tool_runtime_context
@@ -106,6 +108,7 @@ if TYPE_CHECKING:
     from mindroom.agent_modes import AgentMode
     from mindroom.bot import AgentBot
     from mindroom.budgets.monitor import BudgetMonitor
+    from mindroom.budgets.run_budget import BudgetStatus
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.activity import SubagentSink
@@ -160,6 +163,7 @@ __all__ = [
     "start_child_turn",
     "workflow_call_prompt",
     "workflow_runs_agent",
+    "workflow_work_left",
 ]
 
 logger = get_logger(__name__)
@@ -200,6 +204,8 @@ class ChildRunObservation:
     subagent_cost: SubagentCost = field(default_factory=SubagentCost)
     caller_budget: RunCostBudget | None = None
     caller_budget_key: str | None = None
+    # This working leg only, even when the resumed record's duration carries earlier legs.
+    started_monotonic: float = field(default_factory=monotonic)
 
     def restore_approval_spend(self, carried_cost: SubagentCost | None) -> None:
         """Charge settled descendants of this paused run, excluding receipts already deducted at restart."""
@@ -481,14 +487,17 @@ def child_terminal_answer(response: RunRecord) -> str | None:
 
 
 def _restore_budget_outcome(child: DelegationChild, response: RunRecord) -> Literal["wrap_up", "stop"] | None:
-    """Project the saved decision; live settlement may already have more current spend figures."""
+    """Project the saved decision; live settlement may already have more current caller headroom."""
     decision = response.child_budget_stop
     child.budget_stopped = decision is not None
     if decision is not None and child.budget_status is None:
-        saved_stop = (response.metadata or {}).get(CHILD_BUDGET_STOP)
-        if isinstance(saved_stop, dict) and isinstance(facts := saved_stop.get("facts"), dict):
-            child.budget_status = facts
+        child.budget_status = _saved_budget_facts(response)
     return decision
+
+
+def _saved_budget_facts(response: RunRecord) -> BudgetStatus | None:
+    stop = (response.metadata or {}).get(CHILD_BUDGET_STOP)
+    return facts if isinstance(stop, dict) and isinstance(facts := stop.get("facts"), dict) else None
 
 
 def _response_facts(response: RunRecord, reason: str | None) -> dict[str, int | float | str]:
@@ -683,15 +692,19 @@ def child_usage_hook(config: Config) -> BeforeRequestHook:
         if budget is None:
             return SendRequest()
         _record_child_spend(budget, child, record, config)
-        decision = budget.child_limit_decision(child.delegation_id, request_index=state.request_index)
-        if decision == "allow":
+        decision, stop = budget.child_limit_decision(child.delegation_id, request_index=state.request_index)
+        if stop is None:
             return SendRequest()
+        workflow_id = child.workflow_run_id
+        facts = (
+            budget.format_budget_status(stop=stop)
+            if workflow_id is None
+            else mark_workflow_budget_stopped(workflow_id, stop, budget=budget)
+        )
         record.metadata = {
             **(record.metadata or {}),
-            CHILD_BUDGET_STOP: {"decision": decision, "facts": _child_budget_facts(budget, observation)},
+            CHILD_BUDGET_STOP: {"decision": decision, "facts": facts | _child_budget_headroom(observation)},
         }
-        if child.workflow_run_id is not None:
-            mark_workflow_budget_stopped(child.workflow_run_id, scope_key=child.delegation_id)
         if decision == "stop":
             return EndRun("interrupted")
         state.no_tools = True
@@ -718,18 +731,13 @@ def delegation_cost_limit(value: object, *, remaining_usd: float) -> float | Non
     return min(limit, remaining_usd) if limit is not None and remaining_usd > 0 else limit
 
 
-def _child_budget_facts(
-    budget: RunCostBudget,
-    observation: ChildRunObservation,
-) -> dict[str, float | bool | str | None]:
-    """Report the binding stop and the receiving caller's separate admission headroom."""
-    facts = budget.format_budget_status(stopped=True, scope_key=observation.child.delegation_id)
+def _child_budget_headroom(observation: ChildRunObservation) -> BudgetStatus:
     caller = observation.caller_budget
     remaining = caller.remaining_for_child(observation.caller_budget_key) if caller is not None else None
-    return facts | {"child_remaining_usd": remaining, "can_admit_children": remaining is None or remaining > 0}
+    return caller_budget_headroom(remaining)
 
 
-def child_tool_result(
+async def child_tool_result(
     child: DelegationChild,
     text: str,
     receipt: str,
@@ -747,7 +755,10 @@ def child_tool_result(
         {"budget_stopped": child.budget_status or {"cost_unknown": child.cost_unknown}} if child.budget_stopped else {}
     )
     if request is not None:
-        saved = finalize_tool_output_file(replace(request, path=None) if failed else request, text)
+        # Drain an accepted file write before a cancelled delegation's cleanup can publish the terminal outcome.
+        saved = await run_coroutine_until_complete(
+            finalize_tool_output_file_async(replace(request, path=None) if failed else request, text),
+        )
         if isinstance(saved, dict):
             notes = saved_handoff() if saved_handoff is not None else handoff
             return {
@@ -907,6 +918,7 @@ async def child_run_context(
     as interrupted when a shutdown stopped it. ``carried_cost`` is what a job's continuation after a restart starts from
     having received; an attempt that resumes a stored run adds what that run's row holds (``_execute_child``).
     """
+    started = monotonic()
     audit = await open_child_audit(child, config=config, runtime_paths=runtime_paths)
     parent = _CHILD_RUN.get()
     # The caller's context is current until the child's run rebinds it. A nested child's caller is a child, whose context
@@ -934,6 +946,7 @@ async def child_run_context(
         subagent_cost=received,
         parent_channel=retained.parent_channel,
         retained_attachment_ids=retained.attachment_ids,
+        started_monotonic=started,
     )
     _open_feed(observation, context)
     budget = _register_child_budget(observation)
@@ -1026,8 +1039,8 @@ def _finish_budget_attempt(budget: RunCostBudget | None, observation: ChildRunOb
         record = observation.current_record() or observation.running
         if observation.owns(record):
             _record_child_spend(budget, observation.child, record, config)
-            if record.child_budget_stop is not None:
-                observation.child.budget_status = _child_budget_facts(budget, observation)
+            if record.child_budget_stop is not None and (facts := _saved_budget_facts(record)) is not None:
+                observation.child.budget_status = facts | _child_budget_headroom(observation)
     finally:
         budget.unregister_child(key)
 
@@ -1429,6 +1442,15 @@ async def workflow_call_prompt(child: DelegationChild) -> str | None:
         child.workflow_node_key,
         child.workflow_generation,
     )
+
+
+async def workflow_work_left(child: DelegationChild, job_id: str) -> float | None:
+    """Return the remaining working time the workflow will give this job's next leg."""
+    context = get_tool_runtime_context()
+    branch = child.workflow_branch
+    if branch is None or context is None or context.orchestrator is None:
+        return None
+    return await context.orchestrator.workflow_engine.node_work_left(*branch, job_id)
 
 
 async def original_prompt(child: DelegationChild) -> str:

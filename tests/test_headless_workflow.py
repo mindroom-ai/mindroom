@@ -2201,7 +2201,10 @@ def main(args):
     assert result.text == "Done"
     report = json.loads(_last_tool_result(lead.requests[-1]))
     assert (report["status"], report["report"]) == ("completed", ["count stopped", "Sibling findings"])
-    assert report["budget_stopped"]["child_spend_usd"] == pytest.approx(0.74)
+    stop = report["budget_stopped"]
+    assert stop["limiting_scope"] == "branch_share"
+    assert stop["child_spend_usd"] == pytest.approx(0.42)
+    assert stop["child_remaining_usd"] == pytest.approx(0.01)
 
 
 @pytest.mark.asyncio

@@ -16,6 +16,7 @@ from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.custom_tools.workflow import WorkflowTools
 from mindroom.delegation.sessions import load_subagent
 from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.model_defaults import CODEX_GPT_ALIAS, CODEX_GPT_ENDPOINT
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.thread_models import resolve_thread_model_override, set_thread_model_override
 from mindroom.tool_jobs.instances import background_runtime_scope
@@ -78,21 +79,41 @@ def restricted_config() -> Config:
 
 
 @pytest.mark.asyncio
-async def test_allowed_model_catalogs(tmp_path: Path, restricted_config: Config) -> None:
-    """Only reasoning levels on offered aliases can add the catalog's reasoning hint."""
+@pytest.mark.parametrize("authored_price", [None, ModelPricing(input=1, output=2)], ids=["inherited", "conflicting"])
+async def test_allowed_model_catalogs(
+    tmp_path: Path,
+    restricted_config: Config,
+    authored_price: ModelPricing | None,
+) -> None:
+    """Show only allowed aliases, but use the ID and price their provider requests actually get."""
     caller = restricted_config.agents["leader"]
     caller.allowed_subagent_models, caller.default_subagent_model = ["plain"], "plain"
+    restricted_config.models["plain"] = ModelConfig(
+        provider="codex",
+        id=f"openai-codex/{CODEX_GPT_ALIAS}",
+        pricing=authored_price,
+    )
+    restricted_config.models["private-codex"] = ModelConfig(
+        provider="codex",
+        id=CODEX_GPT_ENDPOINT,
+        pricing=ModelPricing(input=2, output=8, cache_read=0.2),
+    )
     delegate = DelegateTools("leader", _runtime_paths(tmp_path), restricted_config, tmp_path)
     workflow = WorkflowTools(restricted_config, "leader")
     run = toolkit_offers(delegate, "run_subagent").parameters["properties"]["model"]["description"]
     write = toolkit_offers(workflow, "workflow_write").parameters["properties"]["source"]["description"]
     help_text = await workflow.workflow_read(action="help")
-    choice = "plain [self-copy default]: unknown ctx, unknown rates."
+    choice = (
+        f"plain ({CODEX_GPT_ENDPOINT}) [self-copy default]: unknown ctx, 2/8/0.2/2 "
+        "(rates in USD/1M tokens: input/output/cache-read/cache-write)."
+    )
     assert f"Available models: {choice}" in run
     assert f"Available models: {choice}" in write
     assert f"\nModels: {choice}\n" in help_text
     for text in (run, write, help_text):
-        assert all(leak not in text for leak in ("default (lead)", "default[", "fast[", "append @<level>"))
+        assert all(
+            leak not in text for leak in ("default (lead)", "default[", "fast[", "append @<level>", "private-codex")
+        )
 
 
 @pytest.mark.asyncio

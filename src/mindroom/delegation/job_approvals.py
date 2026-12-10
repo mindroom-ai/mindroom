@@ -6,7 +6,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from mindroom.approval.response import identify_approval_tools, plan_approval_calls
-from mindroom.delegation.lifecycle import live_delegation_config, report_child_approval_wait
+from mindroom.delegation.lifecycle import live_delegation_config, report_child_approval_wait, workflow_work_left
 from mindroom.delegation.state import APPROVAL_TOOLKITS_KEY, child_card_id
 from mindroom.event_journal.approval_calls import ApprovalDecision
 from mindroom.response_turn import paused_attempt_from_response
@@ -95,6 +95,7 @@ async def request_child_approvals(
         report_child_approval_wait(child, awaiting=False)
     if child.workflow_run_id is not None:
         await runtime.save_adapter(job_id, wait=None)
+        child.node_timeout_seconds = await workflow_work_left(child, job_id)
     return tuple(
         replace(
             call,

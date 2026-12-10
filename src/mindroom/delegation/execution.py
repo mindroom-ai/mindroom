@@ -1025,7 +1025,7 @@ def delegation_call_job(  # noqa: C901 - Native workflow file receipts and ordin
                 channel = replace(parent_channel(retained), delivered_seq=0) if retained else ParentChannelState()
                 return parent_channel_result(channel, "", grant=False)
 
-            formatted = child_tool_result(
+            formatted = await child_tool_result(
                 child,
                 text,
                 receipt,
@@ -1441,7 +1441,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
     # The turn the parent call's answer reaches receives what the child cost.
     receive_subagent_cost(child.delegation_id, child.cost_usd, unknown=child.cost_unknown)
     failed = child.status != "completed"
-    formatted = child_tool_result(
+    formatted = await child_tool_result(
         child,
         _child_result_text(child),
         receipt,

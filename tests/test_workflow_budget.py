@@ -322,10 +322,14 @@ async def test_schema_retries_share_explicit_node_cap(stack: WorkflowStack, firs
 
 
 @pytest.mark.asyncio
-async def test_inline_workflow_reports_budget_stop_between_nodes(stack: WorkflowStack) -> None:
-    """A durable refusal from the script's next call reports a stop across the budget binding."""
+@pytest.mark.parametrize("caller_cap", [1, None], ids=["capped-caller", "uncapped-caller"])
+async def test_inline_workflow_reports_budget_stop_between_nodes(
+    stack: WorkflowStack,
+    caller_cap: float | None,
+) -> None:
+    """The workflow's exhausted cap is not the receiving caller's admission headroom."""
     model = stack.child_script(_turn(0.10))
-    budget = RunCostBudget(1)
+    budget = RunCostBudget(caller_cap) if caller_cap is not None else None
     async with asyncio.TaskGroup() as tasks:
         with run_cost_budget_scope(budget):
             tool_result = tasks.create_task(
@@ -349,8 +353,54 @@ async def test_inline_workflow_reports_budget_stop_between_nodes(stack: Workflow
     report = json.loads(tool_result.result())
     assert len(model.requests) == 1
     assert report["status"] == "interrupted"
-    assert report["budget_stopped"]["child_spend_usd"] == pytest.approx(0.10)
-    assert report["budget_stopped"]["limiting_scope"] == "explicit_cap"
+    facts = report["budget_stopped"]
+    assert facts["child_spend_usd"] == pytest.approx(0.10)
+    assert facts["limiting_scope"] == "explicit_cap"
+    assert (facts["binding_spend_usd"], facts["binding_cap_usd"], facts["binding_remaining_usd"]) == (0.10, 0.10, 0)
+    remaining = pytest.approx(0.65) if caller_cap is not None else None
+    assert facts["child_remaining_usd"] == remaining
+    assert facts["can_admit_children"] is True
+
+
+@pytest.mark.asyncio
+async def test_inline_workflow_reports_branch_share_at_wrap_up(stack: WorkflowStack) -> None:
+    """The original share and spend survive sibling detachment and are distinct from caller headroom."""
+    first, sibling = asyncio.Event(), asyncio.Event()
+    model = stack.child_script(
+        [Await(first.wait), *calls(tool_call("text", "inspect", size=1), metrics=_usd(1.6))],
+        [Await(sibling.wait), *answer("Sibling")],
+        answer("Wrapped"),
+    )
+    budget = RunCostBudget(4)
+    async with asyncio.TaskGroup() as tasks:
+        with run_cost_budget_scope(budget):
+            tool_result = tasks.create_task(
+                stack.call("workflow_write", depth=1, action="start", source="def main(args): return 1"),
+            )
+        await stack.until(
+            lambda: tool_result.done() or any(run.state is WorkflowRunState.RUNNING for run in stack.store.list_runs()),
+        )
+        (run,) = stack.store.list_runs()
+        stack.run_id = run.run_id
+        assert await _agent(stack, 0) == "running"
+        await stack.until(lambda: len(model.requests) == 1)
+        assert await _agent(stack, 1) == "running"
+        await stack.until(lambda: len(model.requests) == 2)
+        first.set()
+        await _settled(stack, "@0")
+        assert len(model.requests) == 3
+        assert not model.requests[-1].tools
+        sibling.set()
+        await _settled(stack, "@1")
+        await stack.finish_attempt(result="Finished")
+
+    report = json.loads(tool_result.result())
+    assert report["status"] == "completed"
+    facts = report["budget_stopped"]
+    assert facts["limiting_scope"] == "branch_share"
+    assert (facts["binding_spend_usd"], facts["binding_cap_usd"], facts["binding_remaining_usd"]) == (1.6, 1.5, 0)
+    assert facts["child_remaining_usd"] == pytest.approx(1.40)
+    assert facts["can_admit_children"] is True
 
 
 @pytest.mark.asyncio
@@ -385,8 +435,11 @@ async def test_workflow_admission_refusal_supersedes_an_earlier_node_wrap_up(sta
     facts = json.loads(tool_result.result())["budget_stopped"]
     assert facts["limiting_scope"] == "child_pool"
     assert facts["child_spend_usd"] == pytest.approx(0.75)
+    assert facts["binding_spend_usd"] == pytest.approx(0.75)
+    assert (facts["binding_cap_usd"], facts["binding_remaining_usd"]) == (0.75, 0)
+    assert facts["child_remaining_usd"] == 0
     assert facts["can_admit_children"] is False
-    assert "explicit_cap_usd" not in facts
+    assert not {"explicit_cap_usd", "explicit_spend_usd", "explicit_remaining_usd"} & facts.keys()
 
 
 @pytest.mark.parametrize(

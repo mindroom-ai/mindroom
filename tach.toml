@@ -1826,6 +1826,7 @@ depends_on = [
     "mindroom.approval.receipt",
     "mindroom.config.models",
     "mindroom.delegation.lifecycle",
+    "mindroom.history.context_gauge",
     "mindroom.history.message_content",
     "mindroom.history.mid_turn_compaction",
     "mindroom.history.native_compaction_hook",
@@ -2834,7 +2835,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.custom_tools._model_catalog"
-depends_on = ["mindroom.turn_model"]
+depends_on = ["mindroom.turn_model", "mindroom.budgets.pricing", "mindroom.providers.identity"]
 visibility = ["mindroom.custom_tools.delegate", "mindroom.custom_tools.workflow"]
 
 [[modules]]
@@ -4281,6 +4282,7 @@ expose = [
     "load_follow_up_child",
     "node_prompt",
     "node_waits",
+    "node_work_left",
     "schema_failure",
     "settle_agent",
     "unreadable_turn_usage",
@@ -4382,6 +4384,7 @@ depends_on = [
 [[interfaces]]
 from = ["mindroom.workflow_runs.limits"]
 expose = [
+    "WorkflowBudgetCutoff",
     "WorkflowLimits",
     "budget_exceeded",
     "ceiling",
@@ -10454,6 +10457,7 @@ depends_on = [
     "mindroom.constants",
     "mindroom.goal_mode",
     "mindroom.run_telemetry",
+    "mindroom.budgets.pricing",
     "mindroom.budgets.run_budget",
     "mindroom.tool_jobs.conversation",
     "mindroom.tool_system.context_scope",
@@ -15258,6 +15262,7 @@ depends_on = [
     "mindroom.tool_jobs.results",
     "mindroom.tool_jobs.runtime",
     "mindroom.event_journal",
+    "mindroom.logging_config",
 ]
 visibility = [
     "mindroom.delegation.execution",
@@ -16100,7 +16105,10 @@ depends_on = ["mindroom.budgets.limits"]
 [[interfaces]]
 from = ["mindroom.budgets.run_budget"]
 expose = [
+    "BudgetLimit",
+    "BudgetStatus",
     "DEFAULT_CHILD_BUDGET_FRACTION",
+    "caller_budget_headroom",
     "RunCostBudget",
     "RunCostMeterSnapshot",
     "WallTimeBudget",
@@ -16117,6 +16125,7 @@ expose = [
     "validate_child_budget_fraction",
     "wall_time_budget_scope",
     "workflow_budget_reporting",
+    "workflow_budget_status",
     "workflow_budget_stopped",
 ]
 
@@ -17118,7 +17127,7 @@ depends_on = [
     "mindroom.llm",
     "mindroom.token_counting.counts",
 ]
-visibility = ["mindroom.history.mid_turn_compaction"]
+visibility = ["mindroom.history.mid_turn_compaction", "mindroom.loop_hooks"]
 
 [[modules]]
 path = "mindroom.history.summary_focus"
@@ -21426,6 +21435,7 @@ path = "mindroom.delegation.parent_updates"
 depends_on = [
     "mindroom.tool_system.runtime_context",
     "mindroom.redaction",
+    "mindroom.delegation.state",
     "mindroom.attachments.storage",
     "mindroom.tool_system.context_scope",
 ]

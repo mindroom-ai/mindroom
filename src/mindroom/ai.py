@@ -867,6 +867,7 @@ def _turn_system_messages(build: AgentBuild, ctx: ResponseTurnContext, session_p
         build,
         session_preamble,
         _render_system_enrichment_context(ctx.system_enrichment_items) if ctx.system_enrichment_items else "",
+        meter_enabled=True,
     )
 
 

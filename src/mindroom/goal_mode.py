@@ -41,11 +41,11 @@ def recorded_goal_status(value: object) -> GoalStatus | None:
 
 
 def successful_goal_call(record: AnyRunRecord) -> ToolExecution | None:
-    """Only the native tool can record a goal outcome for its own run."""
+    """Read the last successful native completion in the owner's tool call order."""
     if record.parent_run_id is not None:
         return None
     return next(
-        (tool for tool in record.tools or () if tool.owner_run_option == "goal" and tool.is_error is False),
+        (tool for tool in reversed(record.tools or ()) if tool.owner_run_option == "goal" and tool.is_error is False),
         None,
     )
 

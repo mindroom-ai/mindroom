@@ -97,6 +97,7 @@ def test_sections_render_as_a_stable_part_and_a_turn_part() -> None:
         role="Role.",
         instructions=("One.", "Two."),
         markdown=True,
+        meter_enabled=True,
         tool_instructions=("Toolkit guidance.\n", "More guidance."),
         turn_context="<context>\n",
         skills_block="<skills_system>\n</skills_system>",
@@ -119,20 +120,15 @@ def test_a_changed_turn_context_leaves_the_stable_part_byte_identical() -> None:
     monday = render_system_messages(spec)
     tuesday = render_system_messages(PromptSpec(role="Role.", instructions=("One.",), turn_context="Tuesday."))
 
-    assert (
-        monday[0].content
-        == tuesday[0].content
-        == f"<your_role>\nRole.\n</your_role>\n\nOne.\n\n{CONTEXT_METER_INSTRUCTIONS}"
-    )
+    assert monday[0].content == tuesday[0].content == "<your_role>\nRole.\n</your_role>\n\nOne."
     assert (monday[1].content, tuesday[1].content) == ("Monday.", "Tuesday.")
 
 
 def test_empty_sections_and_parts_add_nothing() -> None:
     """An empty skills block or a blank role adds no section, and a prompt without turn context sends one message."""
     [stable] = render_system_messages(PromptSpec(role="Role.", skills_block="", instructions=()))
-    assert stable.content == f"<your_role>\nRole.\n</your_role>\n\n{CONTEXT_METER_INSTRUCTIONS}"
-    stable, turn = render_system_messages(PromptSpec(role=" ", instructions=(), turn_context="Today."))
-    assert stable.content == CONTEXT_METER_INSTRUCTIONS
+    assert stable.content == "<your_role>\nRole.\n</your_role>"
+    [turn] = render_system_messages(PromptSpec(role=" ", instructions=(), turn_context="Today."))
     assert turn.content == "Today."
 
 

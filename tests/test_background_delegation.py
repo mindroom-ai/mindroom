@@ -1769,7 +1769,8 @@ async def test_a_follow_up_waits_until_the_earlier_turns_job_has_ended(
             answered, failed = await follow_up(handle["subagent_id"], "later")
             envelope = json.loads(answered)
             assert envelope["result"] == "Follow-up answer"
-            assert "whose output you do not need" in envelope["handoff"]
+            assert "whose output you do not need" in envelope["notices"]
+            assert "handoff" not in envelope
             assert not failed
     finally:
         release.set()

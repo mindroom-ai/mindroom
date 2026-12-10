@@ -17,6 +17,7 @@ from mindroom.budgets.limits import limit_reached
 from mindroom.budgets.run_budget import (
     current_run_cost_budget,
     workflow_budget_reporting,
+    workflow_budget_status,
     workflow_budget_stopped,
 )
 from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
@@ -107,6 +108,7 @@ if TYPE_CHECKING:
 
     import nio
 
+    from mindroom.budgets.run_budget import BudgetStatus
     from mindroom.tool_jobs.runtime import BackgroundJob, ToolJobRuntime
     from mindroom.tool_system.runtime_context import ToolExecutionContext
     from mindroom.tool_system.tool_function import ToolFunction
@@ -365,15 +367,12 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             assert host is not None
             resume = partial(self._reopen_headless, arguments) if action == "resume" else None
             report = await host.execute(context, arguments, self.limits, resume)
-            if budget is not None:
-                payload = json.loads(report)
-                if workflow_budget_stopped(payload["run_id"]):
-                    payload["budget_stopped"] = budget.format_budget_status(
-                        stopped=True,
-                        workflow_run_id=payload["run_id"],
-                    )
-                    return json.dumps(payload, ensure_ascii=False)
-            return report
+            payload = json.loads(report)
+            stop = _received_workflow_budget_stop(context.config, payload["run_id"])
+            if stop is None:
+                return report
+            payload["budget_stopped"] = stop
+            return json.dumps(payload, ensure_ascii=False)
         return await (self._start(arguments) if action == "start" else self._resume(arguments))
 
     async def _start(self, arguments: dict[str, Any]) -> str:
@@ -761,7 +760,7 @@ async def _attend_inline(
 ) -> str:
     try:
         run = await engine.attend(origin, reserve, context, limits)
-        return await _inline_delivery(engine, run, nested=nested)
+        return await _inline_delivery(engine, run, context.config, nested=nested)
     except asyncio.CancelledError:
         if not nested:
             with suppress(WorkflowRunStoreError):
@@ -775,17 +774,25 @@ async def _attend_inline(
         raise
 
 
-async def _inline_delivery(engine: WorkflowEngine, run: WorkflowRun, *, nested: bool) -> str:
+def _received_workflow_budget_stop(config: Config, run_id: str) -> BudgetStatus | None:
+    if not workflow_budget_stopped(run_id):
+        return None
+    outer = _outer_call()
+    # A script receives the result in its own workflow scope; a model receives it in its own turn.
+    caller, remaining, _ = budget_for_child_admission(config, parent_workflow_id=outer[0] if outer else None)
+    return workflow_budget_status(run_id, caller_remaining_usd=None if caller is None else remaining)
+
+
+async def _inline_delivery(engine: WorkflowEngine, run: WorkflowRun, config: Config, *, nested: bool) -> str:
     report = await engine.delivery(run)
     await receive_workflow_attempt_cost(engine.store, run, nested=nested)
-    budget = current_run_cost_budget()
-    stopped = budget is not None and workflow_budget_stopped(run.run_id)
+    stop = _received_workflow_budget_stop(config, run.run_id)
     # A script invoking another workflow as a tool still passes the report value back to that script.
-    if nested and running_child_run() is None and not stopped:
+    if nested and running_child_run() is None and stop is None:
         return report
     result = await _workflow_delivery(engine, run, report)
-    if budget is not None and stopped:
-        result["budget_stopped"] = budget.format_budget_status(stopped=True, workflow_run_id=run.run_id)
+    if stop is not None:
+        result["budget_stopped"] = stop
     return json.dumps(result, ensure_ascii=False)
 
 

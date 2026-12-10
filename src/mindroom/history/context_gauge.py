@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from mindroom.session_storage.types import ConversationSession
 
 __all__ = [
+    "ChildMeterLimits",
     "ContextMeterTelemetry",
     "context_gauge",
     "should_emit_periodic_meter",
@@ -36,6 +37,15 @@ _PERIODIC_ANSWER_INTERVAL = 3
 _PERIODIC_SECONDS = 120
 _METER_PREFIX = "[meter] "
 _CROSSING_LINE = re.compile(rf"^{re.escape(_METER_PREFIX)}ctx \S+ (\d+)% \((?:lim [^)]+|[58]0%\+)\)", re.MULTILINE)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ChildMeterLimits:
+    """A child's explicit cost cap and, for a timed node, elapsed and allotted work in its current leg."""
+
+    workflow_node: bool
+    max_cost_usd: float | None
+    work_time: tuple[float, float] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,8 +64,7 @@ class ContextMeterTelemetry:
     wall_elapsed_seconds: float | None = None
     wall_limit_seconds: float | None = None
     budget: RunCostMeterSnapshot | None = None
-    node_timeout_seconds: float | None = None
-    node_max_cost_usd: float | None = None
+    child_limits: ChildMeterLimits | None = None
 
 
 def context_gauge(
@@ -92,7 +101,7 @@ def context_gauge(
         _step_part(snapshot),
         _wall_part(snapshot),
         _spend_part(snapshot) if snapshot.budget is None else _budget_part(snapshot.budget),
-        _node_part(snapshot),
+        _child_limits_part(snapshot),
     )
     text = _METER_PREFIX + " | ".join(filter(None, parts))
     notice = runtime_enrichment_message(key=CONTEXT_GAUGE_KEY, text=text, event="notice")
@@ -310,13 +319,17 @@ def _spend_part(telemetry: ContextMeterTelemetry) -> str:
     return f"{own} (+{sub_label} sub)" if sub_label else own
 
 
-def _node_part(telemetry: ContextMeterTelemetry) -> str:
+def _child_limits_part(telemetry: ContextMeterTelemetry) -> str:
+    limits = telemetry.child_limits
+    if limits is None:
+        return ""
     parts = []
-    if (seconds := telemetry.node_timeout_seconds) is not None:
-        parts.append(f"{format_duration(telemetry.elapsed_seconds or 0.0)}/{format_duration(seconds)}")
-    if (cap := telemetry.node_max_cost_usd) is not None:
+    if limits.work_time is not None:
+        elapsed, seconds = limits.work_time
+        parts.append(f"{format_duration(elapsed)}/{format_duration(seconds)}")
+    if (cap := limits.max_cost_usd) is not None:
         known = (telemetry.cost_usd or 0.0) + (telemetry.subagents_usd or 0.0)
         partial = telemetry.cost_partial or telemetry.subagents_partial
         label = "?" if partial and not known else format_usd(known, partial=partial)
         parts.append(f"{label}/{format_usd(cap)}")
-    return "node " + " ".join(parts) if parts else ""
+    return " ".join(["node" if limits.workflow_node else "cap", *parts]) if parts else ""

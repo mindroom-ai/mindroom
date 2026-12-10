@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.budgets.limits import limit_reached, validate_max_cost_usd
-from mindroom.budgets.run_budget import lookup_workflow_budget_binding, workflow_budget_stopped
+from mindroom.budgets.run_budget import BudgetLimit, lookup_workflow_budget_binding, workflow_budget_stopped
 from mindroom.delegation.cost import receive_subagent_cost
 from mindroom.delegation.state import SubagentPersona
 from mindroom.workflow_runs.graph import AGENT_KINDS, redacted_title
@@ -430,19 +430,33 @@ def workflow_cost_limit(value: object) -> float | None:
         raise WorkflowRunStoreError(str(exc)) from exc
 
 
-def budget_exceeded(store: WorkflowRunStore, run: WorkflowRun) -> str | None:
-    """Return the stop reason when the run, an ancestor, or a bound ledger has reached its cap."""
+@dataclass(frozen=True, slots=True)
+class WorkflowBudgetCutoff:
+    """The evidence for a workflow cutoff, including durable spend from earlier attempts."""
+
+    limit: BudgetLimit
+
+    @property
+    def reason(self) -> str:
+        """Keep the human-readable error paired with the spend and cap that caused it."""
+        return _OVER_BUDGET.format(spent=usd(self.limit.spent_usd), limit=usd(self.limit.cap_usd))
+
+
+def budget_exceeded(store: WorkflowRunStore, run: WorkflowRun) -> WorkflowBudgetCutoff | None:
+    """Return the reached cap of the run, an ancestor, or a bound ledger."""
     current: WorkflowRun | None = run
     while current is not None:
         if current.max_cost_usd is not None:
             spent = run_usage(store, current.run_id)["cost_usd"]
             if limit_reached(spent, current.max_cost_usd):
-                return _OVER_BUDGET.format(spent=usd(spent), limit=usd(current.max_cost_usd))
+                return WorkflowBudgetCutoff(BudgetLimit("explicit_cap", spent, current.max_cost_usd))
         # A ledger created for the workflow's own durable ceiling is not an additional cap.
-        if (binding := lookup_workflow_budget_binding(current.run_id)) is not None and binding.has_outer_cap:
-            meter = binding.budget.meter_snapshot()
-            if meter.spent_usd is not None and limit_reached(meter.spent_usd, meter.limit_usd):
-                return _OVER_BUDGET.format(spent=usd(meter.spent_usd), limit=usd(meter.limit_usd))
+        if (
+            (binding := lookup_workflow_budget_binding(current.run_id)) is not None
+            and binding.has_outer_cap
+            and (stop := binding.budget.exhausted_run_limit()) is not None
+        ):
+            return WorkflowBudgetCutoff(stop)
         current = store.get_run(current.parent_run_id) if current.parent_run_id is not None else None
     return None
 

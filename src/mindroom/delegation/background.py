@@ -13,6 +13,7 @@ from mindroom.delegation.lifecycle import child_tool_result
 from mindroom.delegation.sessions import SubagentSessionError, subagent_recovery_lock
 from mindroom.delegation.state import TERMINAL_CHILD_STATUSES, DelegationChild, interrupted_by_restart
 from mindroom.event_journal.tool_jobs import job_delegation_id_from_payload
+from mindroom.logging_config import get_logger
 from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload
 from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, JobRecoveryBlockedError, JobSpec
 
@@ -34,6 +35,7 @@ __all__ = [
 ]
 
 DELEGATION_VETOED_KEY = "delegation_vetoed"
+logger = get_logger(__name__)
 
 
 def child_snapshot(child: DelegationChild) -> dict[str, Any]:
@@ -98,8 +100,16 @@ async def _terminal(
     if child.workflow_run_id is None:
         receipt = f"Subagent ID: {child.subagent_id}"
         if config is not None and runtime_paths is not None:
-            receipt = await child_record_receipt(child, config=config, runtime_paths=runtime_paths)
-        delivery = child_tool_result(child, child.result, receipt, failed=child.status != "completed")
+            try:
+                receipt = await child_record_receipt(child, config=config, runtime_paths=runtime_paths)
+            except Exception as exc:
+                # Failure to reopen the optional audit record must not replace a known terminal outcome.
+                logger.warning(
+                    "delegation_record_receipt_unavailable",
+                    delegation_id=child.delegation_id,
+                    error_type=type(exc).__name__,
+                )
+        delivery = await child_tool_result(child, child.result, receipt, failed=child.status != "completed")
     outcome = delegation_outcome(cast("DelegationTerminalStatus", child.status), child.result, delivery=delivery)
     if interrupted_by_restart(child):
         # A turn a restart cut short interrupts its job, which the runtime may continue; any other end is the job's.

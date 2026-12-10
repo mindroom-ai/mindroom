@@ -79,6 +79,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.model_loop import BeforeRequestHook, LoopState, RequestDecision
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.history.context_gauge import ChildMeterLimits
     from mindroom.history.request_size import RequestSize, RequestSizer
     from mindroom.history.summary_call import SummaryUsageRecorder
     from mindroom.history.turn_recorder import TurnRecorder
@@ -134,7 +135,7 @@ class _MidTurnCompaction:
     pruned_tool_output_version: int
     on_handoff_folded: Callable[[], None] | None = None
     show_tool_limit: bool = True
-    node_limits: Callable[[AnyRunRecord], tuple[float | None, float | None]] | None = None
+    child_limits: Callable[[AnyRunRecord], ChildMeterLimits | None] | None = None
     last_meter_at: float | None = None
     # Don't retry failed or ineffective automatic folds until a reload or a new hook on approval resume.
     stopped_config: Config | None = None
@@ -210,7 +211,6 @@ class _MidTurnCompaction:
         )
         wall = current_wall_time_budget()
         budget = current_run_cost_budget()
-        timeout, cap = self.node_limits(record) if self.node_limits is not None else (None, None)
         return ContextMeterTelemetry(
             step=(record.model_calls or 0) + 1,
             max_steps=state.model_call_budget.limit if state.model_call_budget is not None else None,
@@ -224,8 +224,7 @@ class _MidTurnCompaction:
             wall_elapsed_seconds=wall.elapsed_seconds() if wall is not None else None,
             wall_limit_seconds=wall.seconds if wall is not None else None,
             budget=budget.meter_snapshot() if budget is not None else None,
-            node_timeout_seconds=timeout,
-            node_max_cost_usd=cap,
+            child_limits=self.child_limits(record) if self.child_limits is not None else None,
         )
 
     def meter_elapsed(self, state: LoopState) -> float:
@@ -318,7 +317,7 @@ def mid_turn_compaction_hook(
     pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION,
     on_handoff_folded: Callable[[], None] | None = None,
     show_tool_limit: bool = True,
-    node_limits: Callable[[AnyRunRecord], tuple[float | None, float | None]] | None = None,
+    child_limits: Callable[[AnyRunRecord], ChildMeterLimits | None] | None = None,
 ) -> BeforeRequestHook:
     """Return the pre-request hook that compacts one run's long turn before a request that would exceed its window.
 
@@ -347,7 +346,7 @@ def mid_turn_compaction_hook(
         pruned_tool_output_version=pruned_tool_output_version,
         on_handoff_folded=on_handoff_folded,
         show_tool_limit=show_tool_limit,
-        node_limits=node_limits,
+        child_limits=child_limits,
     )
 
     async def hook(state: LoopState) -> RequestDecision:

@@ -27,6 +27,7 @@ from mindroom.tool_system.tool_access import InvalidToolArgumentsError, validate
 from mindroom.tool_system.tool_function import (
     SERVICE_ARGUMENT,
     SERVICE_REQUIRES_MANAGED_CALL,
+    ToolOutcome,
     check_turn_restrictions,
     read_service,
     turn_restrictions_refusal,
@@ -564,6 +565,7 @@ def tool_result_message(execution: ToolExecution, media: ToolValue | None = None
         tool_args=execution.tool_args,
         tool_call_error=execution.is_error,
         stop_after_tool_call=execution.stop_after_call,
+        saved_tool_output=media.saved_output if isinstance(media, ToolOutcome) else None,
         images=images,
         audio=audio,
         videos=videos,

@@ -19,6 +19,7 @@ from mindroom.budgets.run_budget import (
     run_cost_budget_scope,
     unregister_workflow_budget,
     workflow_budget_reporting,
+    workflow_budget_status,
     workflow_budget_stopped,
 )
 
@@ -76,7 +77,7 @@ def test_observed_spend_is_a_floor_only_on_the_outer_ledger() -> None:
     assert session.total_spend_usd == pytest.approx(1.1)
     assert session.child_spend_usd == send.child_spend_usd == 0.1
     assert session.meter_snapshot().unattributed_usd == 0.0
-    assert send.child_limit_decision("node", request_index=1) == "stop"
+    assert send.child_limit_decision("node", request_index=1)[0] == "stop"
 
 
 def test_meter_finds_the_exhausted_pool_separately_from_the_run_ledger() -> None:
@@ -92,7 +93,7 @@ def test_meter_finds_the_exhausted_pool_separately_from_the_run_ledger() -> None
     assert (meter.self_usd, meter.subagents_usd) == (0.25, 0.25)
     assert (meter.child_pool_spent_usd, meter.child_pool_usd) == (1, 1)
     assert meter.child_remaining_usd == send.remaining_child_usd == 0
-    status = send.format_budget_status(stopped=True)
+    status = send.format_budget_status(stop=send.child_admission_limit(None))
     assert status["limiting_scope"] == "child_pool"
     assert (status["child_spend_usd"], status["child_pool_cap_usd"], status["child_remaining_usd"]) == (1, 1, 0)
 
@@ -176,13 +177,13 @@ def test_fair_share_includes_grandchildren_and_moves_when_siblings_finish() -> N
     budget.record_spend("left", 0.15, is_child=True)
     budget.record_spend("grandchild", 0.24, is_child=True)
     assert not budget.children_exhausted
-    assert budget.child_limit_decision("grandchild", request_index=1) == "wrap_up"
-    assert budget.child_limit_decision("grandchild", request_index=2) == "stop"
-    assert budget.child_limit_decision("left", request_index=1) == "wrap_up"
-    assert budget.child_limit_decision("right", request_index=0) == "allow"
+    assert budget.child_limit_decision("grandchild", request_index=1)[0] == "wrap_up"
+    assert budget.child_limit_decision("grandchild", request_index=2)[0] == "stop"
+    assert budget.child_limit_decision("left", request_index=1)[0] == "wrap_up"
+    assert budget.child_limit_decision("right", request_index=0)[0] == "allow"
     budget.unregister_child("left")
     budget.record_spend("right", 0.35, is_child=True)
-    assert budget.child_limit_decision("right", request_index=1) == "allow"
+    assert budget.child_limit_decision("right", request_index=1)[0] == "allow"
 
 
 def test_explicit_cap_limits_only_its_own_subtree() -> None:
@@ -196,8 +197,8 @@ def test_explicit_cap_limits_only_its_own_subtree() -> None:
     assert budget.remaining_for_child("leaf") == pytest.approx(0.02)
     budget.record_spend("leaf", 0.03, is_child=True)
     assert budget.remaining_for_child("capped") == 0
-    assert budget.child_limit_decision("leaf", request_index=1) == "stop"
-    assert budget.child_limit_decision("branch", request_index=1) == "allow"
+    assert budget.child_limit_decision("leaf", request_index=1)[0] == "stop"
+    assert budget.child_limit_decision("branch", request_index=1)[0] == "allow"
     refused = json.loads(budget.child_refusal("leaf"))["budget_stopped"]
     assert refused["limiting_scope"] == "explicit_cap"
     assert refused["explicit_cap_usd"] == 0.1
@@ -219,15 +220,15 @@ def test_workflow_cap_spans_parallel_nodes_without_taking_a_branch_share() -> No
     budget.register_child("right", None, None, workflow_branch=right, cap_parent="inner")
     budget.register_child("grandchild", "right", None)
     budget.record_spend("left", 0.31, is_child=True)
-    assert budget.child_limit_decision("left", request_index=1) == "allow"
+    assert budget.child_limit_decision("left", request_index=1)[0] == "allow"
     assert budget.remaining_for_child("left") == pytest.approx(0.09)
     assert budget.remaining_for_child("grandchild") == pytest.approx(0.29)
 
     budget.record_spend("grandchild", 0.29, is_child=True)
     assert session.remaining_for_child("inner") == 0
-    assert budget.child_limit_decision("left", request_index=1) == "stop"
-    assert budget.child_limit_decision("grandchild", request_index=1) == "stop"
-    assert budget.workflow_correction_exhausted(right, parent=None, scope_key="inner")
+    assert budget.child_limit_decision("left", request_index=1)[0] == "stop"
+    assert budget.child_limit_decision("grandchild", request_index=1)[0] == "stop"
+    assert budget.child_admission_limit("inner").remaining_usd == 0
 
 
 @pytest.mark.parametrize(
@@ -239,15 +240,16 @@ def test_full_child_pool_wraps_below_the_hard_cap(spend: float, request_index: i
     budget = RunCostBudget(0.10, child_budget_fraction=1)
     budget.register_child("child", None, 0.10)
     budget.record_spend("child", spend, is_child=True)
-    assert budget.child_limit_decision("child", request_index=request_index) == expected
+    decision, stop = budget.child_limit_decision("child", request_index=request_index)
+    assert decision == expected
     if expected != "allow":
-        status = budget.format_budget_status(stopped=True, scope_key="child")
+        status = budget.format_budget_status(stop=stop, scope_key="child")
         assert status["limiting_scope"] == "explicit_cap"
         assert status["explicit_cap_usd"] == 0.10
         assert status["explicit_spend_usd"] == spend
         assert status["explicit_remaining_usd"] == pytest.approx(0.10 - spend)
     if expected == "wrap_up":
-        assert budget.child_limit_decision("child", request_index=request_index + 1) == "stop"
+        assert budget.child_limit_decision("child", request_index=request_index + 1)[0] == "stop"
 
 
 def test_restoring_receipts_skips_subtrees_the_ledger_already_tracks() -> None:
@@ -279,7 +281,7 @@ def test_explicit_cap_stops_even_when_outer_run_has_headroom(spend: float, expec
     session.register_child("child", None, None, cap_parent="scope")
     session.record_spend("child", spend, is_child=True)
     send = session.for_send(0.4, 0.75)
-    assert send.child_limit_decision("child", request_index=1) == expected
+    assert send.child_limit_decision("child", request_index=1)[0] == expected
 
 
 def test_explicit_wrap_reports_the_cap_that_triggered_it() -> None:
@@ -290,8 +292,9 @@ def test_explicit_wrap_reports_the_cap_that_triggered_it() -> None:
     send = session.for_send(0.5, 1)
     send.register_child("child", "parent", 0.005)
 
-    assert send.child_limit_decision("child", request_index=1) == "wrap_up"
-    status = send.format_budget_status(stopped=True, scope_key="child")
+    decision, stop = send.child_limit_decision("child", request_index=1)
+    assert decision == "wrap_up"
+    status = send.format_budget_status(stop=stop, scope_key="child")
     assert status["limiting_scope"] == "explicit_cap"
     assert (status["explicit_cap_usd"], status["explicit_spend_usd"]) == (0.10, 0.092)
     assert status["explicit_remaining_usd"] == pytest.approx(0.008)
@@ -308,8 +311,9 @@ def test_outer_explicit_hard_stop_takes_precedence_over_inner_branch_share() -> 
     send.register_child("sibling", None, None)
     send.record_spend("child", 0.125, is_child=True)
 
-    assert send.child_limit_decision("child", request_index=1) == "stop"
-    status = send.format_budget_status(stopped=True, scope_key="child")
+    decision, stop = send.child_limit_decision("child", request_index=1)
+    assert decision == "stop"
+    status = send.format_budget_status(stop=stop, scope_key="child")
     assert status["limiting_scope"] == "explicit_cap"
     assert status["explicit_cap_usd"] == 0.4
     assert status["explicit_spend_usd"] == pytest.approx(0.475)
@@ -324,6 +328,9 @@ def test_budget_refusal_explains_the_pool_and_lead_headroom_without_guidance() -
     assert budget.format_budget_status()["limiting_scope"] == "none"
     assert json.loads(budget.child_refusal())["budget_stopped"] == {
         "limiting_scope": "child_pool",
+        "binding_spend_usd": 3,
+        "binding_cap_usd": 3,
+        "binding_remaining_usd": 0,
         "run_spend_usd": 3,
         "run_cap_usd": 4,
         "run_remaining_usd": 1,
@@ -358,37 +365,52 @@ def test_workflow_report_retains_a_branch_stop_with_general_headroom() -> None:
             budget.register_child("left", None, None)
             budget.register_child("right", None, None)
             budget.record_spend("left", 1.6, is_child=True)
-            assert budget.child_limit_decision("left", request_index=1) == "wrap_up"
-            mark_workflow_budget_stopped("workflow", scope_key="left")
+            decision, stop = budget.child_limit_decision("left", request_index=1)
+            assert decision == "wrap_up"
+            assert stop is not None
+            mark_workflow_budget_stopped("workflow", stop)
             budget.unregister_child("right")
+            budget.record_spend("left", 1.7, is_child=True)
         finally:
             unregister_workflow_budget("workflow", token)
         assert workflow_budget_stopped("workflow")
-        status = budget.format_budget_status(stopped=True, workflow_run_id="workflow")
+        status = workflow_budget_status("workflow", caller_remaining_usd=budget.remaining_child_usd)
+        assert status is not None
         assert status["limiting_scope"] == "branch_share"
+        assert (status["binding_spend_usd"], status["binding_cap_usd"], status["binding_remaining_usd"]) == (
+            1.6,
+            1.5,
+            0,
+        )
+        assert status["child_spend_usd"] == 1.6
+        assert status["child_remaining_usd"] == pytest.approx(1.3)
         assert status["can_admit_children"] is True
     assert not workflow_budget_stopped("workflow")
 
 
 def test_workflow_report_keeps_node_cap_details_and_workflow_headroom_separate() -> None:
-    """The node that wrapped is not the receiving workflow scope used for admission."""
+    """Node wrap-up facts don't change after more spend and use the actual receiving scope for headroom."""
     budget = RunCostBudget(1)
-    budget.register_workflow_scope("scope", parent=None, explicit_cap_usd=0.5)
+    budget.register_child("caller", None, 0.5)
+    budget.register_workflow_scope("scope", parent="caller", explicit_cap_usd=0.2)
     with workflow_budget_reporting():
         token = register_workflow_budget("workflow", budget, scope_key="scope")
         try:
-            budget.register_child("node", None, 0.1, cap_parent="scope")
+            budget.register_child("node", "caller", 0.1, cap_parent="scope")
             budget.record_spend("node", 0.092, is_child=True)
-            assert budget.child_limit_decision("node", request_index=1) == "wrap_up"
-            mark_workflow_budget_stopped("workflow", scope_key="node")
+            decision, stop = budget.child_limit_decision("node", request_index=1)
+            assert decision == "wrap_up"
+            assert stop is not None
+            mark_workflow_budget_stopped("workflow", stop)
             budget.record_spend("node", 0.095, is_child=True)
             budget.unregister_child("node")
         finally:
             unregister_workflow_budget("workflow", token)
-        status = budget.format_budget_status(stopped=True, workflow_run_id="workflow")
+        status = workflow_budget_status("workflow", caller_remaining_usd=budget.remaining_for_child("caller"))
+        assert status is not None
         assert status["limiting_scope"] == "explicit_cap"
-        assert (status["explicit_cap_usd"], status["explicit_spend_usd"]) == (0.1, 0.095)
-        assert status["explicit_remaining_usd"] == pytest.approx(0.005)
+        assert (status["explicit_cap_usd"], status["explicit_spend_usd"]) == (0.1, 0.092)
+        assert status["explicit_remaining_usd"] == pytest.approx(0.008)
         assert status["child_remaining_usd"] == pytest.approx(0.405)
         assert status["can_admit_children"] is True
 

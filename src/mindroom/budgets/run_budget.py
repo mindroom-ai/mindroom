@@ -6,11 +6,10 @@ import json
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from math import inf
 from sys import float_info
 from threading import Lock
 from time import monotonic
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Literal
 
 from mindroom.budgets.limits import limit_reached, remaining_cost_usd, validate_max_cost_usd
 
@@ -19,9 +18,12 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DEFAULT_CHILD_BUDGET_FRACTION",
+    "BudgetLimit",
+    "BudgetStatus",
     "RunCostBudget",
     "RunCostMeterSnapshot",
     "WallTimeBudget",
+    "caller_budget_headroom",
     "current_run_cost_budget",
     "current_wall_time_budget",
     "format_duration",
@@ -35,6 +37,7 @@ __all__ = [
     "validate_child_budget_fraction",
     "wall_time_budget_scope",
     "workflow_budget_reporting",
+    "workflow_budget_status",
     "workflow_budget_stopped",
 ]
 
@@ -42,8 +45,50 @@ DEFAULT_CHILD_BUDGET_FRACTION = 0.75
 
 type _WorkflowBranch = tuple[str, str, int]
 type _BranchKey = str | _WorkflowBranch
-type _LimitingScope = Literal["none", "child_pool", "run_cap", "explicit_cap", "branch_share", "session_cap"]
-type _WorkflowBudgetReport = dict[str, _WorkflowBudgetStop]
+type _RunScope = Literal["run_cap", "session_cap"]
+type _LimitingScope = Literal["child_pool", "run_cap", "explicit_cap", "branch_share", "session_cap"]
+type _ChildDecision = Literal["allow", "wrap_up", "stop"]
+type BudgetStatus = dict[str, float | bool | str | None]
+type _WorkflowBudgetReport = dict[str, BudgetStatus]
+
+
+@dataclass(frozen=True, slots=True)
+class BudgetLimit:
+    """The spend and matching cap observed at a decision, before the ledger or active cohort can change."""
+
+    scope: _LimitingScope
+    spent_usd: float
+    cap_usd: float
+
+    @property
+    def remaining_usd(self) -> float:
+        """Known headroom under this bound, rather than headroom for the receiving caller."""
+        return remaining_cost_usd(self.spent_usd, self.cap_usd)
+
+    def facts(self) -> BudgetStatus:
+        """Expose the binding figures, retaining the existing explicit-cap field names as aliases."""
+        facts: BudgetStatus = {
+            "limiting_scope": self.scope,
+            "binding_spend_usd": self.spent_usd,
+            "binding_cap_usd": self.cap_usd,
+            "binding_remaining_usd": self.remaining_usd,
+        }
+        if self.scope == "explicit_cap":
+            facts.update(
+                explicit_cap_usd=self.cap_usd,
+                explicit_spend_usd=self.spent_usd,
+                explicit_remaining_usd=self.remaining_usd,
+            )
+        return facts
+
+
+def _tighter(left: BudgetLimit, right: BudgetLimit) -> BudgetLimit:
+    return right if right.remaining_usd < left.remaining_usd else left
+
+
+def caller_budget_headroom(remaining_usd: float | None) -> BudgetStatus:
+    """An uncapped receiving caller has no dollar bound, not an exhausted child pool."""
+    return {"child_remaining_usd": remaining_usd, "can_admit_children": remaining_usd is None or remaining_usd > 0}
 
 
 def validate_child_budget_fraction(value: float) -> None:
@@ -112,7 +157,7 @@ class RunCostBudget:
         self._explicit_caps: dict[str, float] = {}
         self._workflow_scopes: dict[str, bool] = {}
         self._active: set[str] = set()
-        self._wrapped: dict[str, _LimitingScope] = {}
+        self._wrapped: dict[str, BudgetLimit] = {}
         self._unknown_sources: set[tuple[Literal["own", "receipts"], str]] = set()
         self._observed_total_usd: float | None = None
 
@@ -230,11 +275,6 @@ class RunCostBudget:
         own = sum(self._spend.values(), 0.0)
         return max(own + children, self._observed_total_usd or 0.0), children, own
 
-    def _remaining(self, run: float, children: float, *, standalone: bool = False) -> tuple[float, float]:
-        remaining_run = remaining_cost_usd(run, self.max_cost_usd)
-        remaining_pool = remaining_run if standalone else remaining_cost_usd(children, self.child_pool_usd)
-        return remaining_run, min(remaining_run, remaining_pool)
-
     @property
     def total_spend_usd(self) -> float:
         """Aggregate spend of the root and all descendants, including the observed floor."""
@@ -299,82 +339,78 @@ class RunCostBudget:
             yield key
             key = self._parents.get(key)
 
-    def _explicit_usage(self, key: str) -> Iterator[tuple[float, float]]:
+    def _ledgers(self) -> Iterator[tuple[RunCostBudget, _RunScope]]:
+        yield self, "run_cap"
+        session = self._session
+        while session is not None:
+            yield session, "session_cap"
+            session = session._session
+
+    def _explicit_limits(self, key: str | None) -> Iterator[BudgetLimit]:
         """Yield known spend and each cap in the child's ancestry, with the lock held."""
         for ancestor in self._ancestors(key):
             cap = self._explicit_caps.get(ancestor)
             if cap is not None:
                 spent = sum(usd for child, usd in self._child_spend.items() if ancestor in self._ancestors(child))
-                yield spent, cap
+                yield BudgetLimit("explicit_cap", spent, cap)
 
-    def _explicit_headroom(self, key: str) -> float:
-        return min((remaining_cost_usd(spent, cap) for spent, cap in self._explicit_usage(key)), default=inf)
+    def _run_pool_limits(self, scope: _RunScope) -> tuple[BudgetLimit, BudgetLimit]:
+        """Read matching spend and cap pairs, with the lock held."""
+        run, children, _ = self._totals()
+        return BudgetLimit(scope, run, self.max_cost_usd), BudgetLimit("child_pool", children, self.child_pool_usd)
 
-    def _explicit_stop_facts(self, key: str) -> dict[str, float]:
-        """Describe the tightest explicit cap that crossed its wrap-up or hard-stop threshold."""
-        facts: dict[str, float] = {}
-        least_remaining = inf
-        ledger: RunCostBudget | None = self
-        while ledger is not None:
+    def exhausted_run_limit(self) -> BudgetLimit | None:
+        """Return the reached run or session cap, excluding pool and subtree limits."""
+        for ledger, scope in self._ledgers():
             with ledger._lock:
-                for spent, cap in ledger._explicit_usage(key):
-                    remaining = remaining_cost_usd(spent, cap)
-                    if remaining < least_remaining and limit_reached(spent, 0.90 * cap):
-                        least_remaining = remaining
-                        facts = {
-                            "explicit_cap_usd": cap,
-                            "explicit_spend_usd": spent,
-                            "explicit_remaining_usd": remaining,
-                        }
-            ledger = ledger._session
-        return facts
+                run, _ = ledger._run_pool_limits(scope)
+                if run.remaining_usd <= 0:
+                    return run
+        return None
 
-    def _scoped_remaining(self, run: float, children: float, key: str | None) -> tuple[float, _LimitingScope]:
-        """Return scoped child headroom and its binding limit, with the ledger lock held."""
-        run_remaining, remaining = self._remaining(run, children, standalone=self._is_standalone_scope(key))
-        if key is not None and (explicit := self._explicit_headroom(key)) <= remaining:
-            return explicit, "explicit_cap"
-        return remaining, "run_cap" if run_remaining == remaining else "child_pool"
+    def child_admission_limit(self, key: str | None) -> BudgetLimit:
+        """Read the tightest child admission bound for this scope (without fair-share scheduling)."""
+        with self._lock:
+            run, pool = self._run_pool_limits("run_cap")
+            general = run if self._is_standalone_scope(key) else _tighter(run, pool)
+            local = min((*self._explicit_limits(key), general), key=lambda limit: limit.remaining_usd)
+        if self._session is None:
+            return local
+        outer = self._session.child_admission_limit(key)
+        if outer.scope == "run_cap":
+            outer = replace(outer, scope="session_cap")
+        return _tighter(local, outer)
 
     def remaining_for_child(self, key: str | None) -> float:
         """Return headroom for child work under the given scope, or the general reserve without one."""
-        with self._lock:
-            run, children, _ = self._totals()
-            remaining, _ = self._scoped_remaining(run, children, key)
-        return remaining if self._session is None else min(remaining, self._session.remaining_for_child(key))
+        return self.child_admission_limit(key).remaining_usd
 
     def _branch_owner(self, root: _BranchKey, parent: str | None) -> _BranchKey:
         return root if parent is None else self._branch.get(parent, parent)
 
-    def workflow_correction_exhausted(
+    def workflow_correction_stop(
         self,
         branch: _WorkflowBranch,
         *,
         parent: str | None,
         scope_key: str | None = None,
-    ) -> bool:
-        """Check a node's cumulative share before starting another attempt of the same generation."""
-        cap_parent = scope_key or parent
-        with self._lock:
-            owner = self._branch_owner(branch, parent)
-            standalone = self._is_standalone_scope(cap_parent)
-            run, children, _ = self._totals()
-            _, remaining = self._remaining(run, children, standalone=standalone)
-            exhausted = (
-                remaining <= 0
-                or (cap_parent is not None and self._explicit_headroom(cap_parent) <= 0)
-                or (not standalone and self._share_exhausted(owner, remaining))
-            )
-        return exhausted or (
-            self._session is not None
-            and self._session.workflow_correction_exhausted(branch, parent=parent, scope_key=scope_key)
-        )
+    ) -> BudgetLimit | None:
+        """Capture a node's exhausted share before starting another turn of the same generation."""
+        for ledger, scope in self._ledgers():
+            with ledger._lock:
+                if ledger._is_standalone_scope(scope_key or parent):
+                    continue
+                run, pool = ledger._run_pool_limits(scope)
+                share = ledger._share_limit(ledger._branch_owner(branch, parent), _tighter(run, pool).remaining_usd)
+                if share.remaining_usd <= 0:
+                    return share
+        return None
 
     def _is_standalone_scope(self, key: str | None) -> bool:
         return any(self._workflow_scopes.get(ancestor, False) for ancestor in self._ancestors(key))
 
-    def _share_exhausted(self, branch: _BranchKey, remaining: float) -> bool:
-        """Test the branch's share of the pool, including it in the cohort even before admission."""
+    def _share_limit(self, branch: _BranchKey, remaining: float) -> BudgetLimit:
+        """Price the share with the branch in the active cohort, including before admission."""
         active = {self._branch[key] for key in self._active} | {branch}
         branch_spend, active_spend = 0.0, 0.0
         for child, spent in self._child_spend.items():
@@ -384,119 +420,78 @@ class RunCostBudget:
             if owner in active:
                 active_spend += spent
         # Add back the active branches' charges before dividing: each branch can spend its own share once.
-        return limit_reached(branch_spend, (remaining + active_spend) / len(active))
+        return BudgetLimit("branch_share", branch_spend, (remaining + active_spend) / len(active))
 
-    def _child_limits(self, key: str) -> tuple[bool, _LimitingScope | None, bool, bool, bool]:
+    def _child_limits(
+        self,
+        key: str,
+        scope: _RunScope,
+    ) -> tuple[BudgetLimit | None, BudgetLimit | None, BudgetLimit | None, BudgetLimit | None, bool]:
         with self._lock:
-            run, children, _ = self._totals()
-            wrap_threshold = 0.90 * self.max_cost_usd
-            branch = self._branch.get(key, key)
+            run, pool = self._run_pool_limits(scope)
             standalone = self._is_standalone_scope(key)
-            run_remaining, remaining = self._remaining(run, children, standalone=standalone)
-            hard_stop = run_remaining <= 0
-            explicit_wrap = False
-            for spent, cap in self._explicit_usage(key):
-                hard_stop |= limit_reached(spent, cap)
-                explicit_wrap |= limit_reached(spent, 0.90 * cap)
-            pool_over: _LimitingScope | None = None
-            if remaining <= 0:
-                pool_over = "run_cap" if run_remaining <= 0 else "child_pool"
-            elif not standalone and self._share_exhausted(branch, remaining):
-                pool_over = "branch_share"
-            pool_wrap = (standalone or self.child_pool_usd >= wrap_threshold) and run >= wrap_threshold
-            return hard_stop, pool_over, explicit_wrap, pool_wrap, run < wrap_threshold
+            explicit = min(
+                (limit for limit in self._explicit_limits(key) if limit_reached(limit.spent_usd, 0.90 * limit.cap_usd)),
+                key=lambda limit: limit.remaining_usd,
+                default=None,
+            )
+            hard = explicit if explicit is not None and explicit.remaining_usd <= 0 else None
+            if hard is None and run.remaining_usd <= 0:
+                hard = run
+            over = None
+            if not standalone:
+                if pool.remaining_usd <= 0:
+                    over = pool
+                else:
+                    share = self._share_limit(self._branch.get(key, key), _tighter(run, pool).remaining_usd)
+                    if share.remaining_usd <= 0:
+                        over = share
+            threshold = 0.90 * run.cap_usd
+            at_wrap = run.spent_usd >= threshold
+            run_wrap = run if at_wrap and (standalone or pool.cap_usd >= threshold) else None
+            return hard, over, explicit, run_wrap, not at_wrap
 
-    def child_limit_decision(
-        self,
-        child_key: str,
-        *,
-        request_index: int,
-    ) -> Literal["allow", "wrap_up", "stop"]:
-        """Allow a request, one tool-free wrap-up if safe, or no further requests for a registered child."""
-        hard_stop, pool_over, explicit_wrap, pool_wrap, can_wrap = self._child_limits(child_key)
-        wrap_scope: _LimitingScope = "run_cap" if pool_wrap else "session_cap"
-        outer = self._session
-        while outer is not None:
-            outer_stop, outer_over, outer_explicit, outer_pool, outer_can_wrap = outer._child_limits(child_key)
-            hard_stop |= outer_stop
-            if pool_over is None:
-                pool_over = outer_over
-            explicit_wrap |= outer_explicit
-            pool_wrap |= outer_pool
-            can_wrap &= outer_can_wrap
-            outer = outer._session
+    def child_limit_decision(self, child_key: str, *, request_index: int) -> tuple[_ChildDecision, BudgetLimit | None]:
+        """Allow a request, one tool-free wrap-up if safe, or no further requests, with the binding limit."""
+        hard = over = explicit = run_wrap = None
+        can_wrap = True
+        for ledger, scope in self._ledgers():
+            local_hard, local_over, local_explicit, local_wrap, local_can_wrap = ledger._child_limits(child_key, scope)
+            hard = hard or local_hard
+            over = over or local_over
+            if local_explicit is not None:
+                explicit = local_explicit if explicit is None else _tighter(explicit, local_explicit)
+            run_wrap = run_wrap or local_wrap
+            can_wrap &= local_can_wrap
         with self._lock:
-            if hard_stop or child_key in self._wrapped:
-                return "stop"
-            if explicit_wrap or (pool_wrap and not pool_over) or (pool_over and request_index > 0 and can_wrap):
-                self._wrapped[child_key] = (
-                    "explicit_cap" if explicit_wrap else (pool_over if pool_over is not None else wrap_scope)
-                )
-                return "wrap_up"
-            return "stop" if pool_over else "allow"
+            if (stop := hard or self._wrapped.get(child_key)) is not None:
+                return "stop", stop
+            wrap = explicit or (run_wrap if over is None else over if request_index > 0 and can_wrap else None)
+            if wrap is not None:
+                self._wrapped[child_key] = wrap
+                return "wrap_up", wrap
+            return ("stop", over) if over is not None else ("allow", None)
 
-    def format_budget_status(
-        self,
-        *,
-        stopped: bool = False,
-        scope_key: str | None = None,
-        limiting_scope: _LimitingScope | None = None,
-        workflow_run_id: str | None = None,
-    ) -> dict[str, float | bool | str]:
-        """Return JSON-ready spend diagnostics with child headroom for the caller's scope."""
-        stopped_key = scope_key
-        if workflow_run_id is not None and (report := _REPORT.get()) is not None:
-            with _WORKFLOW_LOCK:
-                if (stop := report.get(workflow_run_id)) is not None:
-                    limiting_scope, scope_key, stopped_key = stop.limiting_scope, stop.caller_key, stop.stopped_key
+    def format_budget_status(self, *, stop: BudgetLimit | None = None, scope_key: str | None = None) -> BudgetStatus:
+        """Capture ledger facts and an optional binding decision, with scoped child admission headroom."""
         meter = self.meter_snapshot()
-        child_remaining = inf
-        cause: _LimitingScope = "none"
-        share_exhausted = False
-        ledger: RunCostBudget | None = self
-        while ledger is not None:
-            with ledger._lock:
-                run, children, _ = ledger._totals()
-                _, general = ledger._remaining(run, children)
-                scoped, binding = ledger._scoped_remaining(run, children, scope_key)
-                child_remaining = min(child_remaining, scoped)
-                if stopped and cause == "none":
-                    if scope_key is not None and scope_key in ledger._wrapped:
-                        cause = ledger._wrapped[scope_key]
-                    elif scoped <= 0:
-                        cause = "session_cap" if ledger is not self and binding == "run_cap" else binding
-                    elif (
-                        scope_key is not None
-                        and scope_key in ledger._branch
-                        and not ledger._is_standalone_scope(scope_key)
-                        and ledger._share_exhausted(ledger._branch[scope_key], general)
-                    ):
-                        share_exhausted = True
-            ledger = ledger._session
-        if stopped and limiting_scope not in (None, "none"):
-            cause = limiting_scope
-        elif cause == "none" and share_exhausted:
-            # A fair share can call for wrap-up; it does not cause a hard stop under an outer cap.
-            cause = "branch_share"
-        explicit = self._explicit_stop_facts(stopped_key) if cause == "explicit_cap" and stopped_key is not None else {}
         return {
-            "limiting_scope": cause,
+            "limiting_scope": "none",
             "run_spend_usd": meter.spent_usd or 0.0,
             "run_cap_usd": meter.limit_usd,
             "run_remaining_usd": meter.remaining_usd,
             "child_spend_usd": meter.child_pool_spent_usd,
             "child_pool_cap_usd": meter.child_pool_usd,
-            "child_remaining_usd": child_remaining,
             # A subtree cap doesn't reserve extra headroom for the lead.
             "lead_remaining_usd": meter.remaining_usd - meter.child_remaining_usd,
             "cost_unknown": meter.headroom_partial,
-            "can_admit_children": child_remaining > 0,
-            **explicit,
+            **caller_budget_headroom(self.remaining_for_child(scope_key)),
+            **(stop.facts() if stop is not None else {}),
         }
 
-    def child_refusal(self, scope_key: str | None = None, *, limiting_scope: _LimitingScope | None = None) -> str:
-        """Return the structured refusal for a caller trying to start more child work."""
-        status = self.format_budget_status(stopped=True, scope_key=scope_key, limiting_scope=limiting_scope)
+    def child_refusal(self, scope_key: str | None = None, *, stop: BudgetLimit | None = None) -> str:
+        """Return a structured refusal for the scope trying to start more child work."""
+        status = self.format_budget_status(stop=stop or self.child_admission_limit(scope_key), scope_key=scope_key)
         return json.dumps({"budget_stopped": status})
 
 
@@ -576,13 +571,6 @@ class _WorkflowBudgetRegistration:
     has_outer_cap: bool = True
 
 
-@dataclass(frozen=True, slots=True)
-class _WorkflowBudgetStop:
-    limiting_scope: _LimitingScope
-    caller_key: str | None
-    stopped_key: str | None
-
-
 _CURRENT: ContextVar[RunCostBudget | None] = ContextVar("run_cost_budget", default=None)
 _REPORT: ContextVar[_WorkflowBudgetReport | None] = ContextVar("workflow_budget_report", default=None)
 _WORKFLOWS: dict[str, _WorkflowBudgetRegistration] = {}
@@ -644,32 +632,32 @@ def workflow_budget_reporting() -> Iterator[None]:
 
 def mark_workflow_budget_stopped(
     run_id: str,
+    stop: BudgetLimit,
     *,
-    scope_key: str | None = None,
-    limiting_scope: _LimitingScope | None = None,
-    default_scope: _LimitingScope = "none",
+    budget: RunCostBudget | None = None,
     terminal: bool = False,
-) -> None:
-    """Report a cost stop across RPCs, preferring workflow cutoffs to individual node stops."""
+) -> BudgetStatus:
+    """Capture facts across RPCs, preferring workflow cutoffs to individual node stops in the report."""
     with _WORKFLOW_LOCK:
         entry = _WORKFLOWS.get(run_id)
         report = _REPORT.get() if entry is None else entry.report
-    if report is None:
-        return
-    budget = current_run_cost_budget() if entry is None else entry.budget
-    reporting_scope = scope_key if entry is None else entry.scope_key or entry.parent_child_id
-    if scope_key is None:
-        scope_key = reporting_scope
-    if limiting_scope is None and budget is not None:
-        status = budget.format_budget_status(stopped=True, scope_key=scope_key)
-        limiting_scope = cast("_LimitingScope", status["limiting_scope"])
+    if budget is None:
+        budget = current_run_cost_budget() if entry is None else entry.budget
+    facts = stop.facts() if budget is None else budget.format_budget_status(stop=stop)
+    if report is not None:
+        with _WORKFLOW_LOCK:
+            if terminal or run_id not in report:
+                report[run_id] = facts
+    return facts
+
+
+def workflow_budget_status(run_id: str, *, caller_remaining_usd: float | None) -> BudgetStatus | None:
+    """Deliver the captured stop with the receiving caller's current admission headroom."""
     with _WORKFLOW_LOCK:
-        if terminal or run_id not in report or report[run_id].limiting_scope == "none":
-            report[run_id] = _WorkflowBudgetStop(
-                limiting_scope if limiting_scope not in (None, "none") else default_scope,
-                caller_key=reporting_scope,
-                stopped_key=scope_key,
-            )
+        report = _REPORT.get()
+        if report is None or (facts := report.get(run_id)) is None:
+            return None
+        return facts | caller_budget_headroom(caller_remaining_usd)
 
 
 def workflow_budget_stopped(run_id: str) -> bool:

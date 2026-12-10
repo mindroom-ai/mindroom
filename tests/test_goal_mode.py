@@ -120,7 +120,8 @@ async def _run_goal(
 
 
 @pytest.mark.asyncio
-async def test_goal_continues_across_prose_and_tools_until_complete() -> None:
+@pytest.mark.parametrize("finish_args", [{}, {"status": None}], ids=["omitted", "explicit-null"])
+async def test_goal_continues_across_prose_and_tools_until_complete(finish_args: dict[str, None]) -> None:
     """Progress remains separate prose, and only a successful native receipt ends the goal."""
     model = ScriptedModel(
         [
@@ -133,7 +134,10 @@ async def test_goal_continues_across_prose_and_tools_until_complete() -> None:
             ],
             calls(tool_call("complete_goal", "invalid", unexpected=True)),
             answer("Still checking.", chunk=100),
-            calls(tool_call("complete_goal", "finish"), tool_call("boom", "probe", reason="Unreachable")),
+            calls(
+                tool_call("complete_goal", "finish", **finish_args),
+                tool_call("boom", "probe", reason="Unreachable"),
+            ),
             answer("Healthy.", chunk=100),
         ],
     )
@@ -177,18 +181,24 @@ async def test_goal_continues_across_prose_and_tools_until_complete() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", ["achieved", "partial", "blocked"])
 async def test_goal_records_the_native_status_after_invalid_values(status: str) -> None:
-    """A strict schema rejects bad values; only the valid successful receipt records an outcome."""
+    """Reject bad values and persist the last success in call order when a batch closes more than once."""
+    earlier = "partial" if status == "achieved" else "achieved"
     model = ScriptedModel(
         [
-            calls(tool_call("complete_goal", str(index), status=value))
-            for index, value in enumerate(("done", "", False, None, status))
-        ]
-        + [answer("My final answer.")],
+            calls(tool_call("complete_goal", "invalid-type", status=False)),
+            calls(
+                tool_call("complete_goal", "invalid-empty", status=""),
+                tool_call("complete_goal", "earlier", status=earlier),
+                tool_call("complete_goal", "last", status=status),
+                tool_call("complete_goal", "invalid-value", status="done"),
+            ),
+            answer("My final answer."),
+        ],
     )
     _, record = await _run_goal(model)
-    assert [result.is_error for result in record.tools or ()] == [True] * 4 + [False]
     assert record.tools is not None
-    assert re.fullmatch(rf"Goal closed as {status} at \d+(?:\.\d+)?[sm]", record.tools[-1].result or "")
+    assert [result.is_error for result in record.tools] == [True, True, False, False, True]
+    assert re.fullmatch(rf"Goal closed as {status} at \d+(?:\.\d+)?[sm]", record.tools[-2].result or "")
     assert (record.metadata or {})[OWNER_RUN_METADATA_KEY]["goal_status"] == status
     restored = restore_owner_run(replace(record, tools=[], messages=[]))
     assert restored is not None
@@ -214,6 +224,37 @@ async def test_goal_receipt_reports_fresh_budgets_and_job_counts(monkeypatch: py
         "active jobs: 2, uncollected jobs: 1"
     )
     jobs.active_job_count.assert_awaited_once_with("this conversation")
+
+
+@pytest.mark.asyncio
+async def test_capped_goal_receipt_prices_current_attempt_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Replace the precharged amount with live usage through the closing request, preserving child spend."""
+    jobs = AsyncMock()
+    jobs.active_job_count.return_value = 0
+    monkeypatch.setattr(owner_run_options, "current_conversation", lambda: (jobs, "this conversation"))
+    monkeypatch.setattr(owner_run_options, "current_ended_jobs", AsyncMock(return_value=()))
+    reply = _reply(
+        tmp_path,
+        monkeypatch,
+        [
+            answer("Checking.", usage(1_000, 0)),
+            calls(tool_call("complete_goal", "close"), metrics=usage(0, 2_000)),
+            answer("Final.", usage(0, 3_000)),
+        ],
+        tools=(),
+    )
+    model = reply.config.models["default"]
+    model.pricing = ModelPricing(input=10, output=20)
+    reply.model.identity = model_identity(model)
+    budget = RunCostBudget(1)
+    budget.record_spend("capped", 0.01, is_child=False)
+    budget.record_spend("child", 0.20, is_child=True)
+
+    with run_cost_budget_scope(budget):
+        await _stream(reply, prompt=_GOAL, run_id="capped", owner_run=_OWNER)
+
+    [receipt] = [message for message in reply.model.requests[-1].messages if message.tool_call_id == "close"]
+    assert receipt.get_content_string().endswith(", $0.25/$1.00 ($0.75 left); active jobs: 0")
 
 
 @pytest.mark.asyncio

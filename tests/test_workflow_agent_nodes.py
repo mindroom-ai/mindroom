@@ -15,7 +15,7 @@ from datetime import timedelta
 from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
@@ -25,6 +25,7 @@ from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.approval import manager as approval_manager
 from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.delegation.background import DELEGATION_VETOED_KEY, delegation_child
+from mindroom.delegation.lifecycle import running_child_run
 from mindroom.delegation.recovery import read_child_run
 from mindroom.delegation.state import SPENT_RUNS_KEY
 from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
@@ -910,22 +911,39 @@ async def test_a_stopped_agent_that_made_a_call_is_not_run_again_without_rerun(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("wrote", "lines"), [(True, ["sent"]), (False, ["sent"])])
+@pytest.mark.parametrize(
+    ("wrote", "payload_missing"),
+    [(True, False), (False, False), (False, True)],
+    ids=["unsafe-replay", "safe-replay", "missing-payload"],
+)
 async def test_agent_that_failed_after_it_called_a_tool_is_not_run_again_without_rerun(
     stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
     wrote: bool,
-    lines: list[str],
+    payload_missing: bool,
 ) -> None:
     """A provider error after the agent's write leaves the write made: only an agent that had called no tool reruns.
 
     The reproducer of the second full review (Astra B5).
     """
-    lost = [raising(ProviderError("The request failed.", provider="Synthetic"))]
+    suffix = "The provider aborted synthesis."
+    diagnostic = "The request failed. " + "Synthetic detail. " * 30 + suffix
+    lost = [raising(ProviderError(diagnostic, provider="Synthetic"))]
     stack.child_script(*([calls(tool_call("append", "c1", line="sent"))] if wrote else []), lost)
+    if payload_missing:
+        monkeypatch.setattr(
+            stack.jobs,
+            "read_payload",
+            AsyncMock(side_effect=tool_job_runtime.JobUnavailableError("Result expired.")),
+        )
     with pytest.raises(NodeFailed) as failed:
         await stack.result("@0", "agent", _PROMPT)
+    job = stack.node_job("@0")
+    assert (job.status, job.summary_truncated) == ("failed", True)
+    assert suffix not in (job.result or "")
     assert failed.value.kind == ("indeterminate" if wrote else "failed")
-    assert "The request failed." in str(failed.value)
+    assert diagnostic in str(failed.value)
     assert "cause" not in (failed.value.receipt.error or {})
 
     await stack.end_attempt(ScriptRunState.FAILED)
@@ -934,7 +952,7 @@ async def test_agent_that_failed_after_it_called_a_tool_is_not_run_again_without
     with suppress(NodeFailed):
         await stack.result("@0", "agent", _PROMPT)
 
-    assert (stack.counting_tool.lines, _node(stack).generation) == (lines, 1 if wrote else 2)
+    assert (stack.counting_tool.lines, _node(stack).generation) == (["sent"], 1 if wrote else 2)
 
 
 @pytest.mark.asyncio
@@ -1513,15 +1531,23 @@ async def test_approval_wait_does_not_exhaust_schema_correction_working_time(
     monkeypatch.setattr(engine_module, "time", SimpleNamespace(time=lambda: clock[0], monotonic=time.monotonic))
     monkeypatch.setattr(agent_nodes, "time", SimpleNamespace(time=lambda: clock[0]))
     correction_started, release_correction = asyncio.Event(), asyncio.Event()
+    leg_bounds: list[float] = []
+
+    async def observe_bound() -> None:
+        observation = running_child_run()
+        assert observation is not None
+        assert observation.child.node_timeout_seconds is not None
+        leg_bounds.append(observation.child.node_timeout_seconds)
 
     async def hold_correction() -> None:
+        await observe_bound()
         correction_started.set()
         await release_correction.wait()
 
     schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}
     gated.child_script(
         calls(tool_call("append", "c1", line="a")),
-        answer("not json"),
+        [Await(observe_bound), *answer("not json")],
         [Await(hold_correction), *answer('```json\n{"ok": true}\n```')],
     )
     receipt = await gated.submit("@0", "agent", _PROMPT | {"schema": schema}, {"timeout": 5.0})
@@ -1533,6 +1559,9 @@ async def test_approval_wait_does_not_exhaust_schema_correction_working_time(
             and node.handle.work_left is not None
         ),
     )
+    paused_handle = _node(gated).handle
+    assert paused_handle is not None
+    assert paused_handle.work_left is not None
     # Advance the wall clock past turn 1's original deadline while waiting for approval.
     clock[0] += 10.0
     cards.decision.set_result(BackgroundApprovalDecision("approved", None))
@@ -1542,6 +1571,7 @@ async def test_approval_wait_does_not_exhaust_schema_correction_working_time(
     assert handle is not None
     assert handle.work_until is not None
     assert handle.work_until > clock[0] + 1.0
+    assert leg_bounds == pytest.approx([paused_handle.work_left, handle.work_until - clock[0]])
     release_correction.set()
 
     while receipt.state in ("running", "waiting"):

@@ -17,9 +17,10 @@ from mindroom.ai import run_delegated_child_response
 from mindroom.ai_policy import entity_ai_policy_scope
 from mindroom.ai_run_metadata import merge_usage, prior_usage_by_run, turn_usage
 from mindroom.background_tasks import run_blocking_until_complete
-from mindroom.budgets.limits import remaining_cost_usd, validate_max_cost_usd
+from mindroom.budgets.limits import validate_max_cost_usd
 from mindroom.budgets.pricing import model_prices, price_provider_calls, price_run_usage
 from mindroom.budgets.run_budget import (
+    BudgetLimit,
     current_run_cost_budget,
     lookup_workflow_budget_binding,
     mark_workflow_budget_stopped,
@@ -126,6 +127,7 @@ __all__ = [
     "load_follow_up_child",
     "node_prompt",
     "node_waits",
+    "node_work_left",
     "schema_failure",
     "settle_agent",
     "unreadable_turn_usage",
@@ -513,16 +515,17 @@ async def _admit_node_budget(
     if budget is None:
         return None, None
     cap_parent = scope_key or parent
-    if budget.remaining_for_child(cap_parent) <= 0:
-        mark_workflow_budget_stopped(run.run_id, scope_key=cap_parent, terminal=True)
-        raise AgentNodeError(budget.child_refusal(cap_parent))
-    if is_correction and budget.workflow_correction_exhausted(
-        (run.run_id, node.key, node.generation),
-        parent=parent,
-        scope_key=scope_key,
+    limit = budget.child_admission_limit(cap_parent)
+    if limit.remaining_usd <= 0:
+        mark_workflow_budget_stopped(run.run_id, limit, budget=budget, terminal=True)
+        raise AgentNodeError(budget.child_refusal(cap_parent, stop=limit))
+    branch = (run.run_id, node.key, node.generation)
+    if (
+        is_correction
+        and (stop := budget.workflow_correction_stop(branch, parent=parent, scope_key=scope_key)) is not None
     ):
-        mark_workflow_budget_stopped(run.run_id, scope_key=cap_parent, limiting_scope="branch_share")
-        raise AgentNodeError(budget.child_refusal(cap_parent, limiting_scope="branch_share"))
+        mark_workflow_budget_stopped(run.run_id, stop, budget=budget)
+        raise AgentNodeError(budget.child_refusal(cap_parent, stop=stop))
     return budget, cap_parent
 
 
@@ -657,7 +660,7 @@ async def launch_child(
     return node
 
 
-async def await_child(  # noqa: C901
+async def await_child(
     run: WorkflowRun,
     node: WorkflowNode,
     runtime: AgentRuntime,
@@ -690,9 +693,7 @@ async def await_child(  # noqa: C901
     handle, loop = node.handle, asyncio.get_running_loop()
     # The reason an earlier waiter showed, which this one must see change or end.
     waiting_reason = (node.waiting_on or "approval") if node.state is WorkflowNodeState.WAITING else None
-    left = handle.work_left
-    if waiting_reason is None and handle.work_until is not None:
-        left = handle.work_until - time.time()
+    left = handle.work_left if waiting_reason is not None else _work_left(handle)
     while True:
         since = loop.time()
         waiting = waiting_reason is not None
@@ -801,18 +802,15 @@ def _timed_out_indeterminate(diagnostic: str) -> _ChildOutcome:
 
 
 async def _job_result(job: BackgroundJob, jobs: ToolJobRuntime) -> str | None:
-    """Use the full cancellation settlement for a deadline if the job summary cut it short."""
-    if (
-        job.status == "cancelled"
-        and job.adapter.get(_WORKFLOW_TIMED_OUT_KEY) is True
-        and job.summary_truncated
-        and job.has_result_payload
-    ):
-        with suppress(JobUnavailableError):
+    """Read the complete failure or cancellation, deferring to the run if only a truncated summary remains."""
+    if job.status not in ("failed", "cancelled") or not job.summary_truncated:
+        return job.result
+    if job.has_result_payload:
+        with suppress(JobUnavailableError, OSError, ValueError, sqlite3.OperationalError):
             payload = await read_result_payload(jobs, job)
             if isinstance(payload.value, str):
                 return payload.value
-    return job.result
+    return None
 
 
 def _deadline_outcome(
@@ -835,7 +833,7 @@ def _deadline_outcome(
             text = record.unfinished_handoff(_TIMED_OUT) if record is not None else _TIMED_OUT
         return _ChildOutcome(kind, text, cause="timeout")
     if job.status == "failed" and could_have_written:
-        return _timed_out_indeterminate(job.result or text)
+        return _timed_out_indeterminate(text)
     return None
 
 
@@ -929,7 +927,7 @@ def _read_child_end(
     if job.status in ("failed", "cancelled") and result and not stopped:
         text = result
     else:
-        text = (record.unfinished_handoff(stopped) if record is not None else result) or _NO_ANSWER
+        text = (record.unfinished_handoff(stopped) if record is not None else job.result) or _NO_ANSWER
     # An unread run may have written; a call still waiting for approval has not started.
     made = any(
         not tool.read_only and (tool.confirmed or not _never_started(tool))
@@ -1366,19 +1364,20 @@ async def _correct(
     cap = validate_max_cost_usd(source.get("max_cost_usd"))
     if cap is not None:
         spent = await asyncio.to_thread(_node_generation_spend_usd, engine.store, run.run_id, node)
-        cap = remaining_cost_usd(spent, cap)
+        limit = BudgetLimit("explicit_cap", spent, cap)
+        cap = limit.remaining_usd
         if cap <= 0:
-            mark_workflow_budget_stopped(run.run_id, limiting_scope="explicit_cap")
+            mark_workflow_budget_stopped(run.run_id, limit)
             failed: Outcome = WorkflowNodeState.FAILED, None, {"kind": "schema", "message": _BUDGET_SCHEMA_FAILURE}
             return unless_proven(node, made, failed, _BUDGET_SCHEMA_FAILURE)
     while True:
-        left = handle.work_left if handle.work_until is None else max(0.0, handle.work_until - time.time())
+        left = _work_left(handle)
         try:
             current_run = await asyncio.to_thread(engine.store.get_run, node.run_id)
-            reason = await asyncio.to_thread(budget_exceeded, engine.store, current_run)
-            if reason is not None:
-                mark_workflow_budget_stopped(run.run_id, default_scope="explicit_cap")
-                stopped: Outcome = WorkflowNodeState.CANCELLED, None, {"kind": "cancelled", "message": reason}
+            cutoff = await asyncio.to_thread(budget_exceeded, engine.store, current_run)
+            if cutoff is not None:
+                mark_workflow_budget_stopped(run.run_id, cutoff.limit)
+                stopped: Outcome = WorkflowNodeState.CANCELLED, None, {"kind": "cancelled", "message": cutoff.reason}
                 return unless_proven(node, made, stopped)
             return await launch_child(
                 engine,
@@ -1426,6 +1425,20 @@ async def node_waits(
         )
     await engine.stamp(node, epoch, ignore=True, **changes)
     await engine.notify(node.run_id)
+
+
+def _work_left(handle: DispatchHandle) -> float | None:
+    left = handle.work_left if handle.work_until is None else handle.work_until - time.time()
+    return max(0.0, left) if left is not None else None
+
+
+async def node_work_left(engine: WorkflowEngine, run_id: str, key: str, generation: int, job_id: str) -> float | None:
+    """Read the working time remaining for exactly this job, frozen if the node is waiting for a person."""
+    node = await asyncio.to_thread(engine.store.get_node, run_id, key)
+    if node is None or node.generation != generation or node.state not in LIVE_NODE_STATES:
+        return None
+    handle = node.handle
+    return _work_left(handle) if handle is not None and handle.kind == "job" and handle.ref == job_id else None
 
 
 async def node_prompt(engine: WorkflowEngine, run_id: str, key: str | None, generation: int | None) -> str | None:

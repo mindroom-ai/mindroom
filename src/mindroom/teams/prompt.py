@@ -111,6 +111,7 @@ def render_leader_system_messages(
             role=identity,
             markdown=markdown,
             markdown_format=markdown_format,
+            meter_enabled=True,
             instructions=(team,),
             tool_instructions=tuple(tool_instructions),
             turn_context=turn_context,

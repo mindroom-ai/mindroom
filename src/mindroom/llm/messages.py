@@ -177,6 +177,8 @@ class Message:
     is_turn_context: bool = False
     # An otherwise model-only prompt augmentation should not enter the next turn's history.
     history_content: str | None = field(default=None, repr=False)
+    # Only the live batch's hooks need the typed file receipt; the stored message has its presentation text.
+    saved_tool_output: dict[str, object] | None = field(default=None, repr=False, compare=False)
 
     def for_history(self) -> Message:
         """Snapshot the caller's message without its optional model-only augmentation."""
