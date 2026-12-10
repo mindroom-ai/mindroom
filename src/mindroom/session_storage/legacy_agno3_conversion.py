@@ -209,6 +209,19 @@ def _path_mode(path: Path) -> int:
         return 0
 
 
+def _is_startup_database(path: Path) -> bool:
+    """Skip missing or linked databases, but report unexpected file types before opening them."""
+    if not stat.S_ISDIR(_path_mode(path.parent)):
+        return False
+    mode = _path_mode(path)
+    if not mode or stat.S_ISLNK(mode):
+        return False
+    if not stat.S_ISREG(mode):
+        msg = f"Refusing to open non-regular conversation database: {path}"
+        raise ValueError(msg)
+    return True
+
+
 # LEGACY_COMPAT: Released conversation DBs whose names or owners the directory sweep cannot infer.
 # Legacy format and last releases: Agno 3 until v2026.10.608 and older owned layouts through v2026.10.725.
 # Handling: After config loads, resolve each verified agent instance's or configured team's canonical DB path.
@@ -226,7 +239,7 @@ def _migrate_configured_databases(
     for agent, identity in agent_execution_instances(config, runtime_paths, config.agents):
         try:
             path = database_path(agent, config, runtime_paths, identity)
-            if stat.S_ISDIR(_path_mode(path.parent)) and stat.S_ISREG(_path_mode(path)):
+            if _is_startup_database(path):
                 _prepare_at_startup(
                     path,
                     TableNames(agent),
@@ -247,7 +260,7 @@ def _migrate_configured_databases(
                 runtime_paths,
             )
             path = names.database_path(state_root)
-            if stat.S_ISDIR(_path_mode(path.parent)) and stat.S_ISREG(_path_mode(path)):
+            if _is_startup_database(path):
                 _prepare_at_startup(path, names, scope, blockers, defer=defer)
         except Exception as exc:
             if blockers is not None:
@@ -283,7 +296,7 @@ def _migrate_databases(runtime_paths: RuntimePaths, blockers: list[str] | None, 
         path = names.database_path(directory)
         try:
             # A store that never wrote has no database to convert; its first open creates one.
-            if stat.S_ISDIR(_path_mode(path.parent)) and stat.S_ISREG(_path_mode(path)):
+            if _is_startup_database(path):
                 _prepare_at_startup(path, names, owner, blockers, defer=defer)
         except Exception as error:
             # An unreadable, locked, or malformed store should fail on its own, not stop all of startup.

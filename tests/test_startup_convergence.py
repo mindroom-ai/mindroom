@@ -1252,6 +1252,24 @@ async def test_progress_does_not_guess_the_owner_when_a_removed_agents_database_
     assert flush.read_bytes() == before[flush]
 
 
+async def test_directory_at_legacy_database_path_withholds_stamp(tmp_path: Path) -> None:
+    """A malformed database blocks the stamp even without cursors that would try to read it."""
+    paths = _paths(tmp_path)
+    config = Config(agents={"demo": AgentConfig(display_name="Demo")})
+    relative = Path("agents/demo/sessions/demo.db")
+    (paths.storage_root / relative).mkdir(parents=True)
+
+    pre = await prepare_runtime_storage(paths)
+    post = await prepare_configured_storage(paths, config)
+    [volume] = finalize_storage_format(paths, blockers=(*pre, *post))
+
+    database = paths.storage_root / "agent_state" / relative
+    assert database.is_dir()
+    assert not volume.stamp_path.exists()
+    assert pre == (f"conversation_storage: skipped {database}",)
+    assert post == ("conversation_storage: skipped agent demo: ValueError",)
+
+
 @pytest.mark.parametrize("refusal", ["database-directory", "sessions-file", "reopen", "sessions-stat"])
 async def test_refused_live_database_preserves_both_cursors_and_withholds_stamp(
     tmp_path: Path,
