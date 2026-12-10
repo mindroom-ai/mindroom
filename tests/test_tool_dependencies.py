@@ -606,6 +606,43 @@ def test_install_via_uv_returns_false_when_uv_is_unavailable(monkeypatch: pytest
     assert _install_via_uv_sync(["browser"]) is False
 
 
+def test_uv_tool_install_round_trips_legacy_index(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """An exported legacy index must survive multiple optional installs without gaining another index alias."""
+    prefix = tmp_path / "mindroom"
+    prefix.mkdir()
+    receipt = prefix / "uv-receipt.toml"
+    mirror = "https://index.example/simple"
+
+    def write_receipt(extras: set[str], default_index: str | None = None) -> None:
+        contents = (
+            f'[tool]\nrequirements = [{{ name = "mindroom", extras = {json.dumps(sorted(extras))} }}]\n'
+            f'{_uv_tool_entrypoints(tmp_path / "bin" / "mindroom")}\n[tool.options]\nindex-url = "{mirror}"\n'
+        )
+        if default_index is not None:
+            # uv records both settings, even if they refer to the same index.
+            contents += f'index = [{{ url = "{default_index}", default = true }}]\n'
+        receipt.write_text(contents, encoding="utf-8")
+
+    def fake_run(cmd: list[str], *, env: dict[str, str], **_kwargs: object) -> SimpleNamespace:
+        if cmd[2] == "install":
+            assert env["UV_INDEX_URL"] == mirror
+            write_receipt(Requirement(cmd[3]).extras, env.get("UV_DEFAULT_INDEX"))
+        return SimpleNamespace(returncode=0, stdout="mindroom v1.0\n")
+
+    write_receipt(set())
+    monkeypatch.setenv("UV_INDEX_URL", mirror)
+    monkeypatch.delenv("UV_DEFAULT_INDEX", raising=False)
+    monkeypatch.setattr(sys, "prefix", str(prefix))
+    monkeypatch.setattr(dependencies, "_find_uv_binary", lambda: "/custom/bin/uv")
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    assert _install_optional_extras(["browser"])
+    assert _install_optional_extras(["website"])
+    tool = tomllib.loads(receipt.read_text(encoding="utf-8"))["tool"]
+    assert tool["options"] == {"index-url": mirror}
+    assert tool["requirements"][0]["extras"] == ["browser", "website"]
+
+
 def test_uv_tool_install_stops_if_uv_cannot_list_the_tool(monkeypatch: pytest.MonkeyPatch) -> None:
     """Let uv reject invalid receipts that pass MindRoom's narrower checks."""
 

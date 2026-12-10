@@ -327,7 +327,8 @@ def _uv_tool_bin_dir(entrypoints: object) -> Path:
 def _uv_tool_option_env(options: object) -> dict[str, str]:
     """Replay common uv settings without exposing recorded index URLs in commands or hints."""
     msg = "Cannot preserve the uv tool options from the receipt."
-    scalar_options = {"link-mode": "UV_LINK_MODE", "index-url": "UV_DEFAULT_INDEX"}
+    # Replaying a legacy index as UV_DEFAULT_INDEX would record a second index if UV_INDEX_URL is still exported.
+    scalar_options = {"link-mode": "UV_LINK_MODE", "index-url": "UV_INDEX_URL"}
     if (
         not isinstance(options, dict)
         or options.keys() - {*scalar_options, "index"}
@@ -338,7 +339,7 @@ def _uv_tool_option_env(options: object) -> dict[str, str]:
     indexes = options.get("index", [])
     if indexes == []:
         return overrides
-    if not isinstance(indexes, list) or len(indexes) != 1 or "UV_DEFAULT_INDEX" in overrides:
+    if not isinstance(indexes, list) or len(indexes) != 1 or "index-url" in options:
         raise ValueError(msg)
     [index] = indexes
     # A single ordinary CLI index can be replayed without rebuilding uv's index configuration.
