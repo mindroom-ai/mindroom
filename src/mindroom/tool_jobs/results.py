@@ -37,6 +37,7 @@ class ToolResultPayload:
     state_delta: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
     counts_as_tool_failure: bool = True
+    project_workflow_budget_stop: bool = True
 
 
 def _size_error() -> ValueError:
@@ -178,7 +179,10 @@ def encode_tool_result(value: Any) -> dict[str, Any]:  # noqa: ANN401 - Public S
 
 def encode_result_payload(payload: ToolResultPayload) -> EncodedResultPayload:
     """Encode a whole job result in one envelope, so one limit covers every field."""
-    return encode_tool_result(vars(payload))
+    fields = vars(payload).copy()
+    if payload.project_workflow_budget_stop:
+        del fields["project_workflow_budget_stop"]  # Preserve the default wire format.
+    return encode_tool_result(fields)
 
 
 def _decode_result_payload(envelope: EncodedResultPayload) -> ToolResultPayload:

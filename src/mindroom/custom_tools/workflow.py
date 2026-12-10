@@ -6,11 +6,13 @@ import asyncio
 import hashlib
 import json
 from collections import Counter
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import replace
-from functools import partial
+from functools import partial, wraps
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
+
+from pydantic import ValidationError
 
 from mindroom.background_tasks import run_blocking_or_compensate, run_blocking_until_complete
 from mindroom.budgets.limits import limit_reached
@@ -26,6 +28,7 @@ from mindroom.delegation.state import child_execution_identity
 from mindroom.matrix.event_types import WORKFLOW_ANSWER_EVENT_TYPE
 from mindroom.matrix.state import resolve_room_aliases
 from mindroom.tool_jobs.control import job_stopped_by_shutdown
+from mindroom.tool_jobs.detached import ManagedWorkflowToolkit, current_detached_job_turn
 from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload
 from mindroom.tool_jobs.runtime import (
@@ -33,7 +36,6 @@ from mindroom.tool_jobs.runtime import (
     JOB_TURN_RESTRICTIONS_KEY,
     BackgroundOutcome,
     JobSpec,
-    ManagedJobToolkit,
     legacy_call_job_id,
     workflow_job_standing,
 )
@@ -51,7 +53,7 @@ from mindroom.tool_system.runtime_context import (
     tool_runtime_context,
     with_derived_turn_restrictions,
 )
-from mindroom.tool_system.tool_schema import closed_parameters
+from mindroom.tool_system.tool_schema import closed_parameters, validated_entrypoint
 from mindroom.tool_system.worker_routing import durable_conversation_scope
 from mindroom.tools.native_helpers import validate_action_params
 from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - the tool schema reads it at runtime.
@@ -87,6 +89,7 @@ from mindroom.workflow_runs.start import (
     preflight_source,
     reserve_workflow,
     start_workflow_hooks,
+    validate_max_concurrent,
     workflow_jobs_enabled,
     workflow_limits,
     workflow_resource_profiles_available,
@@ -126,6 +129,7 @@ Run durable Python. `start` with one of `source`, `path`, or saved `name` (optio
         return spawn("editor", system_prompt="Edit the report").ask(str([notes, checks]))
 
 agent(task, *, agent_name=None, title=None, name=None, model=None, system_prompt=None, schema=None, minimal=False, output_path=None, ...): fresh copy by default; title only labels, name addresses peers. shell(cmd) -> .ok, .exit_code, .output. tool("kit.fn", **kwargs) calls tools. status(text) updates live run progress. Return text or JSON; MindRoom calls main(args). Resume replays Python and reuses saved calls: write via shell/tool/agent; check indeterminate effects before rerun.
+Managed root starts/resumes return a job handle when background_after is omitted, null, or 0; headless waits for the run to bind. A positive background_after bounds the wait for the result, including headless setup. A headless handle omits run_id if the wait ends before binding. Nested calls stay inline; omit background_after. Headless jobs are cancelled and drained when the send ends: wait or collect before answering.
 Call workflow_read(action="help") for advanced features (peers, shared state, schemas), saved workflows, and available agents and models.
 """
 _WORKFLOW_SDK_GUIDE = """\
@@ -141,7 +145,7 @@ Advanced workflow reference
 - Unsandboxed children have send_peer_message(to, text), read_peer_messages(wait_seconds=0), list_peers(), get_shared_state(key=None), set_shared_state(key, value, expected_version=None), and ask_user(question, options=None). Name peers in prompts; use "*" for unfinished agents or "script" for the parent. Mail to unstarted peers queues. Reads return unread {messages: [{from, text, sent_at}], note?}; waits free a lane until mail or timeout. Use bounded loops of short waits (10-30s).
 - In scripts, use send(to, text), inbox(wait_seconds=0), state.get(key, default=None) for the value, or state.get_versioned(key) for {found, value, version}, as in get_shared_state(key) (which also returns key; omit key for the full dict). Pass JSON values directly to state.set(key, value, expected_version=...). Omit expected_version for last-write-wins (state.set returns None), use 0 to create only if absent, or use the read version to update only on a match. On conflict the write returns {key, saved: false, conflict: true, version}; read again with state.get_versioned(key) or get_shared_state(key) before retrying. ask_user(question, options=None) waits without blocking other lanes. Headless runs cannot request input or tool approval.
 - phase(title) labels calls (also a context manager); log(text) appends a progress line. status(text) replaces live run progress; status(None) or status("") clears it. now() and random() are remembered across resumes (UTC datetime and float in [0, 1)). tool and shell accept cached=False to repeat external checks on resume.
-- Resume reuses results until a changed call (unchanged fan-out branches are retained). Only proven-unstarted effects auto-retry; indeterminate calls may have written. Inspect workflow_read(action="node") and verify effects before authorizing rerun=["n4"]. workflow_read(action="get") shows status, usage and logs. At max_cost_usd, active calls finish and a script whose calls all settled successfully may still return its report; any further work or blocking wait is refused and interrupts the run once idle. Resume with a higher cap to do more work. Top-level room starts normally return jobs; nested/headless calls wait for the report. Room approvals pause the waiting lane.
+- Resume reuses results until a changed call (unchanged fan-out branches are retained). Only proven-unstarted effects auto-retry; indeterminate calls may have written. Inspect workflow_read(action="node") and verify effects before authorizing rerun=["n4"]. workflow_read(action="get") shows status, usage and logs. At max_cost_usd, active calls finish and a script whose calls all settled successfully may still return its report; any further work or blocking wait is refused and interrupts the run once idle. Resume with a higher cap to do more work. Managed root starts and resumes return jobs; nested calls wait for the report. Room approvals pause the waiting lane.
 - Pass mindroom_output_path="..." to workflow_read(action="node") to save the full node detail as JSON.
 - Save by run_id and name (1-64 chars, [a-z0-9][a-z0-9_-]{0,63}); document with module docstring and ARGS mapping. Start a saved name, or use run(name, args=None) within a script. Use short 3-6 word titles. For model=, use a listed name or name@level, not the ID in parentheses.
 """
@@ -184,10 +188,6 @@ _ALLOWED_BY_FUNCTION: dict[str, dict[str, frozenset[str]]] = {
     _WORKFLOW_READ: _READ_ALLOWED,
     _WORKFLOW_WRITE: _WRITE_ALLOWED,
 }
-_SIBLING_BY_FUNCTION: dict[str, tuple[str, dict[str, frozenset[str]]]] = {
-    _WORKFLOW_READ: (_WORKFLOW_WRITE, _WRITE_ALLOWED),
-    _WORKFLOW_WRITE: (_WORKFLOW_READ, _READ_ALLOWED),
-}
 _REQUIRED_PARAMS: dict[str, tuple[str, ...]] = {
     "get": ("run_id",),
     "node": ("run_id", "node_id"),
@@ -197,19 +197,16 @@ _REQUIRED_PARAMS: dict[str, tuple[str, ...]] = {
 }
 
 
-def _validate_workflow_params(
-    function_name: str,
-    action: object,
-    arguments: Mapping[str, Any],
-) -> str:
+def _validate_workflow_params(function_name: str, action: object, arguments: Mapping[str, Any]) -> None:
     """Validate workflow action and action-specific parameters, or raise WorkflowRunStoreError."""
+    sibling = _WORKFLOW_WRITE if function_name == _WORKFLOW_READ else _WORKFLOW_READ
     if (
         error := validate_action_params(
             function_name,
             action,
             _ALLOWED_BY_FUNCTION[function_name],
             arguments,
-            sibling=_SIBLING_BY_FUNCTION[function_name],
+            sibling=(sibling, _ALLOWED_BY_FUNCTION[sibling]),
         )
     ) is not None:
         raise WorkflowRunStoreError(error)
@@ -219,10 +216,9 @@ def _validate_workflow_params(
         if not isinstance(value, str) or not value.strip():
             msg = f"`{key}` is required for action={action!r}."
             raise WorkflowRunStoreError(msg)
-    return action
 
 
-class WorkflowTools(Toolkit, ManagedJobToolkit):
+class WorkflowTools(Toolkit, ManagedWorkflowToolkit):
     """Start, inspect, cancel, resume, list, and save workflow runs for one agent and requester."""
 
     def __init__(
@@ -304,15 +300,15 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         - `node`: request and result or error for one call (`run_id`, `node_id` such as `n4`).
         """
         params = {key: value for key, value in locals().items() if key not in {"self", "action"}}
-        validated = _validate_workflow_params(_WORKFLOW_READ, action, params)
-        if validated == "help":
+        _validate_workflow_params(_WORKFLOW_READ, action, params)
+        if action == "help":
             return await self._help()
         async with _storage() as (store, context):
-            if validated == "list":
+            if action == "list":
                 return await self._list(store, context)
             assert run_id is not None
             run = await _current_owned_run(store, context, run_id)
-            if validated == "node":
+            if action == "node":
                 assert node_id is not None
                 return await self._node(store, run, node_id)
             return await self._get(
@@ -341,10 +337,10 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
     ) -> str:
         """Start, cancel, resume, or save durable background Python workflows."""
         arguments: dict[str, Any] = {k: v for k, v in locals().items() if k not in {"self", "action"}}
-        validated = _validate_workflow_params(_WORKFLOW_WRITE, action, arguments)
-        if validated in ("start", "resume"):
-            return await self._run_write(validated, arguments)
-        if validated == "cancel":
+        _validate_workflow_params(_WORKFLOW_WRITE, action, arguments)
+        if action in ("start", "resume"):
+            return await self._run_write(action, arguments)
+        if action == "cancel":
             assert run_id is not None
             return await self._cancel(run_id)
         assert run_id is not None
@@ -353,8 +349,20 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             run = await run_blocking_until_complete(_owned, store, owner, run_id)
             return await self._save(owner, run, name, description)
 
+    @validated_entrypoint
+    @wraps(workflow_write, updated=())  # Share the signature, not the @tool mark.
+    def _write_arguments(self, **arguments: Any) -> dict[str, Any]:  # noqa: ANN401 - The signature above supplies types.
+        return arguments
+
     async def _run_write(self, action: str, arguments: dict[str, Any]) -> str:
         if (context := _headless_context()) is not None:
+            if (
+                (turn := context.authority.job_host) is not None
+                and context.execution_identity == turn.session.lead
+                and (turn.frozen or not workflow_jobs_enabled(context.config, context.runtime_paths))
+            ):
+                msg = "This turn cannot start or resume managed workflows."
+                raise WorkflowRunStoreError(msg)
             host = context.authority.workflow_host
             assert host is not None
             resume = partial(self._reopen_headless, arguments) if action == "resume" else None
@@ -539,9 +547,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         if (detached := _headless_context()) is not None:
             async with _detached_store(detached) as store:
                 run = await _current_owned_run(store, detached, run_id)
-                if run.state not in TERMINAL_RUN_STATES:
-                    msg = "Cancel the awaiting tool call or headless send to stop a live workflow."
-                    raise WorkflowRunStoreError(msg)
+                run = await _cancel_detached_workflow(detached, store, run)
                 return json.dumps({"run_id": run.run_id, "status": run.state.value})
         engine, context = _runtime()
         run = await asyncio.to_thread(_owned, engine.store, context, run_id)
@@ -655,7 +661,10 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         return json.dumps({"name": name, "path": f"workflows/{name}.py"})
 
     async def has_job_reservation(self, function_name: str, arguments: Mapping[str, Any], *, job_id: str) -> bool:
-        """A workflow can keep an intent before job admission or a resume claim after job expiry."""
+        """A room workflow can keep an intent before job admission or a claim after job expiry."""
+        # Detached workflows have a private job journal and use separate inline workflow owners.
+        if get_tool_runtime_context() is None:
+            return False
         action = arguments.get("action")
         if function_name != _WORKFLOW_WRITE or action not in ("start", "resume"):
             return False
@@ -671,7 +680,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             return False  # Leave validation and its error reporting to managed_job().
         return job_id == run.owner or job_id in run.claims
 
-    async def managed_job(
+    async def managed_job(  # noqa: C901, PLR0911 - The two hosts prepare distinct kinds of admission.
         self,
         function_name: str,
         arguments: dict[str, Any],
@@ -679,11 +688,9 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         job_id: str,
         runtime: ToolJobRuntime,
     ) -> JobSpec | str | None:
-        """Return the job of the run a managed `workflow_write(action="start"|"resume")` call starts, or why not.
+        """Prepare a managed start or resume, return a refusal, or leave other actions inline.
 
-        Nothing runs here: a start writes its intent, a resume is only checked, and the job's operation, which runs
-        only once the runtime admitted the job, takes a resumed run and launches every attempt. Other actions run
-        as any tool's call does (None).
+        Room starts reserve an intent here; headless starts and all resumes take ownership in the job operation.
         """
         if function_name != _WORKFLOW_WRITE:
             return None
@@ -696,6 +703,20 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
                 action,
                 {k: v for k, v in arguments.items() if k != "action"},
             )
+            # Check numeric limits before Pydantic can coerce booleans or strings to numbers.
+            workflow_cost_limit(arguments.get("max_cost_usd"))
+            if (concurrency := arguments.get("max_concurrent")) is not None:
+                validate_max_concurrent(concurrency)
+            validated = self._write_arguments(**arguments)
+            arguments = {key: validated[key] for key in arguments}
+            if (detached := _headless_context()) is not None:
+                turn = current_detached_job_turn(detached.runtime_paths, detached.execution_identity, depth=0)
+                if turn is None or turn.session.runtime is not runtime:
+                    return "This call does not own detached workflow admission."
+                host = detached.authority.workflow_host
+                assert host is not None
+                resume = partial(self._reopen_headless, arguments) if action == "resume" else None
+                return host.prepare_job(detached, arguments, self.limits, resume, job_id, runtime)
             engine, context = _runtime()
             after = await start_workflow_hooks(context, arguments)
             if action == "resume":
@@ -707,9 +728,15 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
                 if deleted:
                     engine.unbind_run_budget(run.run_id)
                 return deleted
+        except ValidationError as exc:
+            details = "\n".join(
+                f"{'.'.join(map(str, error['loc']))}: {error['msg']}"
+                for error in exc.errors(include_input=False, include_url=False)
+            )
+            return f"Invalid workflow_write arguments:\n{details}"
         except ValueError as exc:
             return str(exc)
-        return _run_job(engine, run, job_id, context, self.limits, after=after, refused=refused)
+        return _run_job(engine, run, job_id, context, self.limits, after=after, refused=refused, runtime=runtime)
 
     async def _continue_child(
         self,
@@ -865,7 +892,9 @@ async def _resume_job(
     known = runtime.retained_job(job_id)
     accepted = known.adapter.get("resume") if known is not None else None
     run, request = await _resumption(engine, context, arguments, limits, accepted, owner=job_id)
-    return _run_job(engine, run, job_id, context, limits, after=after, resume=request)
+    baseline = await asyncio.to_thread(engine.store.settlement_revision, run.run_id) if known is None else None
+    spec = _run_job(engine, run, job_id, context, limits, after=after, resume=request, runtime=runtime)
+    return replace(spec, progress_revision=baseline)
 
 
 async def _resumption(
@@ -1000,6 +1029,7 @@ def _run_job(
     after: Callable[..., Awaitable[object]] | None = None,
     refused: Callable[[], Awaitable[object]] | None = None,
     resume: dict[str, Any] | None = None,
+    runtime: ToolJobRuntime | None,
 ) -> JobSpec:
     """Return the job of *run*: it starts each attempt the run waits for, and ends as the run ends.
 
@@ -1017,7 +1047,18 @@ def _run_job(
         try:
             if resume is not None:
                 await engine.reopen(run_id, context, limits=limits, owner=job_id, job_id=job_id, **resume)
-            outcome = await _workflow_job_outcome(engine, await engine.wait(run_id, launch, job_id))
+            progress = (
+                nullcontext()
+                if runtime is None
+                else engine.publish_settlements(
+                    run_id,
+                    partial(runtime.publish_progress_revision, job_id),
+                    revision=runtime.workflow_progress_revision(job_id),
+                )
+            )
+            async with progress:
+                ended = await engine.wait(run_id, launch, job_id)
+            outcome = await _workflow_job_outcome(engine, ended)
         except WorkflowRunStoreError as exc:
             # Another call took the run: this job owns nothing of it, waits for none of its reports, and says so.
             return BackgroundOutcome("failed", str(exc), encode_result_payload(ToolResultPayload(value=str(exc))))
@@ -1026,7 +1067,15 @@ def _run_job(
         return outcome
 
     def handle(job: BackgroundJob) -> str:
-        return json.dumps({"job_id": job.job_id, "run_id": run_id, "status": job.status, "title": run.title})
+        return json.dumps(
+            {
+                "job_id": job.job_id,
+                "run_id": run_id,
+                "status": job.status,
+                "title": run.title,
+                "progress_revision": job.progress_revision,
+            },
+        )
 
     adapter = {"workflow_job": job_id, "workflow": run_id} | ({"resume": resume} if resume is not None else {})
     if (policy := context.turn_restrictions.to_dict()) is not None:
@@ -1084,7 +1133,15 @@ async def continued_workflow_job(job: BackgroundJob) -> JobSpec | BackgroundOutc
         return await _workflow_job_outcome(engine, run)
     await engine.ensure_run_budget(run)
     limits = workflow_limits(context, run.agent_name)
-    return _run_job(engine, run, job.job_id, context, limits, resume=job.adapter.get("resume"))
+    return _run_job(
+        engine,
+        run,
+        job.job_id,
+        context,
+        limits,
+        resume=job.adapter.get("resume"),
+        runtime=get_background_runtime(context.runtime_paths),
+    )
 
 
 async def _workflow_job_outcome(engine: WorkflowEngine, run: WorkflowRun) -> BackgroundOutcome:
@@ -1240,6 +1297,36 @@ async def _current_owned_run(store: WorkflowRunStore, context: ToolExecutionCont
         assert host is not None
         (run,) = await host.recover(context, store, [run])
     return run
+
+
+async def _cancel_detached_workflow(
+    context: DetachedToolRuntime,
+    store: WorkflowRunStore,
+    run: WorkflowRun,
+) -> WorkflowRun:
+    turn = current_detached_job_turn(context.runtime_paths, context.execution_identity, depth=0)
+    if turn is not None and (runtime := turn.session.runtime) is not None:
+        session = turn.session
+        for job in runtime.retained_jobs():
+            if (
+                job.is_terminal
+                or job.owner != session.lead
+                or (job.adapter.get("workflow"), job.adapter.get("workflow_owner")) != (run.run_id, run.owner)
+            ):
+                continue
+            reserved = session.reserve_notices((job,))
+            try:
+                await runtime.cancel(job.job_id, owner=session.lead, depth=0, drain=True)
+                ended = await run_blocking_until_complete(_owned, store, context, run.run_id)
+            except BaseException:
+                session.finish_notices(reserved, delivered=False)
+                raise
+            session.finish_notices(reserved, delivered=True)
+            return ended
+    if run.state in TERMINAL_RUN_STATES:
+        return run
+    msg = "Cancel the awaiting tool call or headless send that owns this live workflow."
+    raise WorkflowRunStoreError(msg)
 
 
 def _outer_call() -> tuple[str, str, int] | None:

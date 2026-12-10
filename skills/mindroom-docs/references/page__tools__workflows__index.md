@@ -46,7 +46,7 @@ background_tool_jobs:
 | `max_concurrent_agents` | none | Ceiling for the `max_concurrent` a call asks for: a start that asks for more gets this many |
 | `large_run_notice_usd` | `10` | Projected cost at which a run is marked as large, `0` for never by cost; see [Cost Limit](#cost-limit) |
 
-A run is a background job, so `workflow_write(action="start", ...)` needs `background_tool_jobs.enabled: true` and `workflow` must not be in `background_tool_jobs.exclude_toolkits`.
+In a room, a run is a background job, so `workflow_write(action="start", ...)` needs `background_tool_jobs.enabled: true` and `workflow` must not be in `background_tool_jobs.exclude_toolkits`.
 Otherwise a call from the agent's own reply fails with `Workflows need background tool jobs. Set background_tool_jobs.enabled: true and do not exclude workflow.`
 An operator [`tool_approval`](https://docs.mindroom.chat/tool-approval/) rule for `workflow_write` asks before anything starts, as for any other call (timed grants are scoped per `action`).
 A plugin's `tool:before_call` or `tool:environment` hook that declines `workflow_write` (`action="start"` or `action="resume"`) also starts nothing, and `tool:after_call` hooks receive the run's report when it ends.
@@ -55,11 +55,11 @@ Do not rely on an after-call hook running exactly once for a workflow call.
 
 ### Headless turns
 
-With [headless turns](https://docs.mindroom.chat/headless/#let-an-agent-run-a-workflow), a `workflow` grant allows a standard or minimal agent to start and resume workflows inline.
-These calls wait for `{run_id, status, report}` (or `error`) instead of starting background jobs, and require local process supervision on Linux or macOS.
-Only the exact owning headless conversation can read, save, resume, or check a run's status with `cancel`.
-To stop a live headless run, cancel the task awaiting the tool call or turn; `cancel` only returns the existing status of an ended run.
-Workflow nodes and Code Mode cannot call the workflow toolkit.
+In a standard [headless turn](https://docs.mindroom.chat/headless/#let-an-agent-run-a-workflow) with managed workflows enabled, `workflow_write(action="start")` and `action="resume"` create session-owned background jobs. By default, they return a handle as soon as the run binds. If a positive `background_after` wait expires or steering releases the call before binding, the handle has a `job_id` but no `run_id` yet. Use `job(action="list")` to check the binding, `job(action="wait", job_id=...)` to await a result, or `job(action="collect")` to read ended results.
+
+`workflow_write(action="cancel", run_id=...)` cancels and drains just that run's job; `job(action="cancel", job_id=...)` does the same by job ID, even before binding. Ending, interrupting, or cancelling the send cancels and drains **all** its active jobs. Ended jobs remain accessible in the same open session, so wait or collect before answering if you need an active job's result.
+
+Minimal and nested headless calls stay inline: they wait for `{run_id, status, report}` (or `error`), and cancelling the task awaiting an inline call stops its live run. Headless workflows need local process supervision on Linux or macOS. Only the owning headless conversation can inspect, save, resume, or cancel its runs. Workflow nodes and Code Mode cannot call the workflow toolkit.
 
 ## Functions
 
@@ -76,7 +76,7 @@ workflow_write(action="resume", run_id=..., source=None, path=None, rerun=None, 
 workflow_write(action="save", run_id=..., name=..., description=None)
 ```
 
-- `action="start"` takes exactly one of `source` (inline Python), `path` (a file in the agent's workspace), or `name` (a saved workflow under `workflows/<name>.py`) and returns `{job_id, run_id, status, title}` at once.
+- `action="start"` takes exactly one of `source` (inline Python), `path` (a file in the agent's workspace), or `name` (a saved workflow under `workflows/<name>.py`) and by default returns `{job_id, run_id, status, title, progress_revision}` for a room run.
   `description` explains the goal on the run card and defaults to the first non-empty line of the script's module docstring.
   The report reaches the agent through the [background job](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs) of the run, in full; a failed run delivers the last 4 KiB of the script's output and traceback.
   `max_cost_usd` limits when the run can start new work; see [Cost Limit](#cost-limit).

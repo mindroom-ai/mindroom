@@ -82,7 +82,7 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
     from mindroom.script_runs.models import ScriptCallRecord, ScriptRunRecord
-    from mindroom.tool_jobs.runtime import BackgroundJob
+    from mindroom.tool_jobs.runtime import BackgroundJob, _JobWait
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.workflow_runs.limits import WorkflowLimits
@@ -127,10 +127,18 @@ async def _started(stack: WorkflowStack, **arguments: object) -> dict[str, str]:
     return handle
 
 
-async def _ended_job(stack: WorkflowStack, job_id: str) -> BackgroundJob:
-    owner = stack.context.execution_identity
+async def _woken(stack: WorkflowStack, job_id: str, *, after_revision: int | None = None) -> _JobWait:
     async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
-        return (await stack.jobs.wait(job_id, owner=owner, depth=0)).job
+        return await stack.jobs.wait(
+            job_id,
+            owner=stack.context.execution_identity,
+            depth=0,
+            after_revision=after_revision,
+        )
+
+
+async def _ended_job(stack: WorkflowStack, job_id: str) -> BackgroundJob:
+    return (await _woken(stack, job_id)).job
 
 
 async def _killed_at(stack: WorkflowStack, barrier: Path, name: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -172,6 +180,25 @@ async def test_crash_after_the_write_and_its_receipt_copies_the_result_and_write
     receipt = await stack.submit("@0", "tool", _A)
 
     assert (receipt.state, receipt.result, receipt.cached) == ("completed", "appended", True)
+    running, release = asyncio.Event(), asyncio.Event()
+
+    async def pause_second() -> None:
+        running.set()
+        await release.wait()
+
+    stack.counting_tool.after_effect = pause_second
+    try:
+        second = await stack.submit("@1", "tool", _B)
+        await stack.until(running.is_set)
+        waited = await stack.call("job", action="wait", job_id=handle["job_id"], after_revision=0, wait_timeout=2)
+        wake = json.loads(waited)
+        assert (wake["wake_reason"], wake["progress_revision"]) == ("progress", 1), wake
+        node = stack.store.get_node(stack.run_id, "@1")
+        assert node is not None
+        assert node.state is WorkflowNodeState.RUNNING
+    finally:
+        release.set()
+    assert (await stack.settled(second)).result == "appended"
     await stack.finish_attempt(result="report")
     await wait_for_status(stack.jobs, handle["job_id"], "completed")
     run = stack.store.get_run(stack.run_id)
@@ -195,7 +222,7 @@ async def test_crash_after_the_write_and_its_receipt_copies_the_result_and_write
 
     assert [job.job_id for job in stack.jobs.retained_jobs()] == [handle["job_id"]]
     assert (stack.store.get_run(stack.run_id).attempt, len(stack.script_store.list_runs())) == (2, 2)
-    assert stack.counting_tool.lines == ["a"]
+    assert stack.counting_tool.lines == ["a", "b"]
 
 
 @pytest.mark.asyncio
@@ -303,15 +330,19 @@ async def test_restart_keeps_the_job_running_and_delivers_one_report(stack: Work
     """An orderly restart: the run gets its next attempt, reuses what finished, and its one job delivers the report."""
     restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
     stack.context = replace(stack.context, turn_restrictions=restrictions)
-    handle = await _started(stack)
+    job_id = (await _started(stack))["job_id"]
     assert await stack.result("@0", "tool", _A) == "appended"
+    settled = await _woken(stack, job_id, after_revision=0)
+    assert settled.wake_reason == "progress"
+    assert settled.job.progress_revision == 1
     first = stack.attempt.run_id
 
     await stack.restart()
     saved = stack.jobs.awaiting_continuation()
+    assert [job.progress_revision for job in saved] == [1]
     await stack.next_primary()
 
-    assert [(job.job_id, job.status) for job in saved] == [(handle["job_id"], "running")]
+    assert [(job.job_id, job.status) for job in saved] == [(job_id, "running")]
     assert stack.script_store.get_run(first).cancellation_reason == RUNTIME_SHUTDOWN
     run = stack.store.get_run(stack.run_id)
     assert (run.state, run.attempt, run.idle_resumes) == (WorkflowRunState.RUNNING, 2, 1)
@@ -319,11 +350,37 @@ async def test_restart_keeps_the_job_running_and_delivers_one_report(stack: Work
     assert run.turn_restrictions == stack.attempt.turn_restrictions == restrictions
     assert (await stack.submit("@0", "tool", _A)).cached
     assert await stack.result("@1", "tool", _B) == "appended"
+    continued = await _woken(stack, job_id, after_revision=1)
+    assert continued.wake_reason == "progress"
+    assert continued.job.progress_revision == 2
     assert stack.store.get_run(stack.run_id).idle_resumes == 0
     await stack.finish_attempt(result="the report")
-    job = await _ended_job(stack, handle["job_id"])
+    job = await _ended_job(stack, job_id)
     assert (job.status, await stack.collect(job), stack.counting_tool.lines) == ("completed", "the report", ["a", "b"])
-    assert [job.job_id for job in stack.jobs.retained_jobs()] == [handle["job_id"]]
+    assert [job.job_id for job in stack.jobs.retained_jobs()] == [job_id]
+
+
+@pytest.mark.asyncio
+async def test_progress_write_failure_does_not_change_the_workflow_outcome(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A progress cursor is best effort, not part of the workflow's result commit."""
+    writes: set[int] = set()
+
+    async def refuse_progress(_job_id: str, revision: int) -> None:
+        writes.add(revision)
+        msg = "Test progress write refusal"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(stack.jobs, "publish_progress_revision", refuse_progress)
+    job_id = (await _started(stack))["job_id"]
+    assert await stack.result("@0", "tool", _A) == "appended"
+    await stack.finish_attempt(result="the report")
+    job = await _ended_job(stack, job_id)
+    assert writes == {1}
+    assert job.status == "completed"
+    assert await stack.collect(job) == "the report"
 
 
 @pytest.mark.asyncio
@@ -899,8 +956,15 @@ async def test_rerun_names_a_call_for_one_attempt_only(stack: WorkflowStack) -> 
     await stack.result("@0", "tool", _A)
     node = stack.store.get_node(stack.run_id, "@0")
     assert node is not None
-    await _resumed_by_a_person(stack, rerun=[f"n{node.seq}"])
+    resumed = await _resumed_by_a_person(stack, rerun=[f"n{node.seq}"])
+    assert resumed["progress_revision"] == 1
     await stack.result("@0", "tool", _A)
+    rerun = stack.store.get_node(stack.run_id, "@0")
+    assert rerun is not None
+    assert rerun.generation == 2
+    wake = await _woken(stack, resumed["job_id"], after_revision=1)
+    assert (wake.wake_reason, wake.job.progress_revision) == ("progress", 2)
+    assert stack.store.settlement_revision(stack.run_id) == 2
     await _interrupt(stack, PLUGIN_TOOLS_CHANGED)
 
     await _next_attempt(stack)
@@ -909,13 +973,56 @@ async def test_rerun_names_a_call_for_one_attempt_only(stack: WorkflowStack) -> 
     assert stack.counting_tool.lines == ["a", "a"]
 
 
-async def _resumed_by_a_person(stack: WorkflowStack, **arguments: object) -> None:
+async def _resumed_by_a_person(stack: WorkflowStack, **arguments: object) -> dict[str, Any]:
     """End the attempt with a report and, once its job delivered it, resume the run as its owner's call does."""
     await stack.finish_attempt(result="the report")
     await _ended_job(stack, str(stack.store.get_run(stack.run_id).job_id))
     attempt = stack.store.get_run(stack.run_id).attempt
-    await stack.call("workflow_write", action="resume", run_id=stack.run_id, **arguments)
+    handle = json.loads(await stack.call("workflow_write", action="resume", run_id=stack.run_id, **arguments))
     await stack.until(lambda: stack.store.get_run(stack.run_id).attempt == attempt + 1)
+    return handle
+
+
+@pytest.mark.asyncio
+async def test_edited_resume_keeps_progress_when_a_work_node_becomes_a_fan_out(stack: WorkflowStack) -> None:
+    """Replacing a settled key with a structural group cannot hide the first new branch's settlement."""
+    await _started(stack)
+    assert await stack.result("@0", "tool", _A) == "appended"
+    resumed = await _resumed_by_a_person(
+        stack,
+        source="""\
+from mindroom.workflow import parallel, tool
+
+def main(args):
+    return parallel([
+        lambda: tool("counter", "append", line="a"),
+        lambda: tool("counter", "append", line="b"),
+    ])
+""",
+    )
+    assert resumed["progress_revision"] == 1
+    await stack.submit("@0", "group", {"op": "parallel"}, {"members": ["/0:0", "/0:1"]})
+    assert await stack.result("/0:0@0", "tool", _A) == "appended"
+    running, release = asyncio.Event(), asyncio.Event()
+
+    async def pause_slow() -> None:
+        running.set()
+        await release.wait()
+
+    stack.counting_tool.after_effect = pause_slow
+    try:
+        slow = await stack.submit("/0:1@0", "tool", _B)
+        await stack.until(running.is_set)
+        waited = await stack.call("job", action="wait", job_id=resumed["job_id"], after_revision=1, wait_timeout=2)
+        wake = json.loads(waited)
+        assert (wake["wake_reason"], wake["progress_revision"]) == ("progress", 2), wake
+        node = stack.store.get_node(stack.run_id, "/0:1@0")
+        assert node is not None
+        assert node.state is WorkflowNodeState.RUNNING
+    finally:
+        release.set()
+    assert (await stack.settled(slow)).result == "appended"
+    await stack.finish_attempt(result="report")
 
 
 async def _interrupted_and_resumed(stack: WorkflowStack) -> None:

@@ -1057,6 +1057,37 @@ async def test_workflow_store_error_never_fails_the_script_runtime_pass(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("persistent", [False, True], ids=["retry-while-live", "stop-during-backoff"])
+async def test_progress_publish_retries_without_new_settlements(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    persistent: bool,
+) -> None:
+    """A failed revision is retried on its own, but shutdown does not wait out a retry delay."""
+    attempts: list[int] = []
+    failed, published = asyncio.Event(), asyncio.Event()
+    if persistent:
+        monkeypatch.setattr(engine_module, "_STOP_POLL_SECONDS", 30.0)
+
+    async def publish(revision: int) -> None:
+        attempts.append(revision)
+        if persistent or len(attempts) == 1:
+            failed.set()
+            msg = "Could not persist the workflow revision"
+            raise OSError(msg)
+        published.set()
+
+    async with asyncio.timeout(5), stack.engine.publish_settlements(stack.run_id, publish, revision=0):
+        assert await stack.result("@0", "tool", _APPEND) == "appended"
+        await failed.wait()
+        if not persistent:
+            await published.wait()
+            assert attempts == [1, 1]
+
+    assert attempts == [1, 1]
+
+
+@pytest.mark.asyncio
 async def test_waiter_returns_when_the_pass_that_ended_its_run_timed_out_at_the_commit(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
