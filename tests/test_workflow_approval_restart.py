@@ -16,7 +16,7 @@ import pytest
 import pytest_asyncio
 
 from mindroom.approval import manager as approval_manager
-from mindroom.budgets.run_budget import lookup_workflow_budget_binding
+from mindroom.budgets.run_budget import BudgetLimit, RunCostBudget, binding_budget_facts, lookup_workflow_budget_binding
 from mindroom.config.models import ModelPricing
 from mindroom.delegation import continuation, recovery
 from mindroom.delegation.background import delegation_child
@@ -472,6 +472,44 @@ async def test_sibling_can_exhaust_workflow_while_card_is_open(gated: WorkflowSt
     facts = delegation_child(gated.node_job("@0")).budget_status
     assert facts is not None
     assert (facts["binding_spend_usd"], facts["binding_cap_usd"]) == pytest.approx((1.05, 1.0))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared", [True, False], ids=["shared-child-pool", "node-only"])
+async def test_post_approval_stop_supersedes_prior_node_stop_only_for_shared_scope(
+    gated: WorkflowStack,
+    shared: bool,
+) -> None:
+    """The caller's pool can be exhausted below the run cap; the saved stop must report the right bound."""
+    run = gated.store.get_run(gated.run_id)
+    budget = RunCostBudget(2.0, child_budget_fraction=0.5)
+    gated.engine.bind_run_budget(run, budget, prior_spend_usd=0)
+    earlier = BudgetLimit("explicit_cap", 0.12, 0.10)
+    await gated.engine.note_node_budget_stop(run, earlier)
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    model = gated.child_script(
+        calls(tool_call("append", "held", line="never written"), metrics=usage(400_000, 0)),
+        answer("sibling used the rest of the pool", usage(650_000, 0)),
+    )
+    args = _PROMPT if shared else {**_PROMPT, "max_cost_usd": 0.35}
+    held = await gated.submit("@0", "agent", args)
+    await gated.until(lambda: cards.asked == ["held"])
+    if shared:
+        assert await gated.result("@1", "agent", _PROMPT) == "sibling used the rest of the pool"
+    await cards.decide("held")
+    assert (await gated.settled(held)).state == "cancelled"
+    assert gated.counting_tool.lines == []
+    assert len(model.requests) == (2 if shared else 1)
+
+    child_stop = delegation_child(gated.node_job("@0")).budget_status
+    assert child_stop is not None
+    assert child_stop["limiting_scope"] == ("child_pool" if shared else "explicit_cap")
+    assert (child_stop["binding_spend_usd"], child_stop["binding_cap_usd"]) == pytest.approx(
+        (1.05, 1.0) if shared else (0.40, 0.35),
+    )
+    saved = gated.store.get_run(run.run_id).budget_stop
+    assert saved is not None
+    assert saved == (binding_budget_facts(child_stop) if shared else earlier.facts())
 
 
 @pytest.mark.asyncio

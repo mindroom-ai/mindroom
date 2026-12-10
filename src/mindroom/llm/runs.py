@@ -503,6 +503,12 @@ class RunRecord(_RunRecordCommon):
         return "stop" if decision == "stop" else None
 
     @property
+    def child_workflow_budget_stop(self) -> bool:
+        """Whether the saved child refusal exhausted a shared scope rather than just the node's cap."""
+        stop = (self.metadata or {}).get(CHILD_BUDGET_STOP)
+        return isinstance(stop, dict) and stop.get("workflow_scope") is True
+
+    @property
     def loop_stop_reason(self) -> str | None:
         """Return the runtime stop that prevented a normal model completion, if recorded."""
         reason = (self.metadata or {}).get(RUN_LOOP_STOP_REASON)

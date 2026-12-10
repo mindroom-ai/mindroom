@@ -272,7 +272,7 @@ class WorkflowEngine:
         parent_child_id = scope_parent = running_child_id() if budget is not None else None
         has_outer_cap = budget is not None
         if (
-            (parent_child_id is None or outer_run_id is not None)
+            parent_child_id is None
             and (outer_id := outer_run_id or run.parent_run_id) is not None
             and (outer := lookup_workflow_budget_binding(outer_id)) is not None
         ):
@@ -281,7 +281,7 @@ class WorkflowEngine:
             parent_child_id = outer.parent_child_id
             scope_parent = outer.scope_key or parent_child_id
         cap = run.max_cost_usd
-        if has_outer_cap and cap is not None:
+        if budget is not None and cap is not None:
             cap = remaining_cost_usd(prior_spend_usd, cap) or None
         standalone = standalone and parent_child_id is None and run.parent_run_id is None
         if standalone or budget is None:
@@ -327,9 +327,9 @@ class WorkflowEngine:
             lineage.append(self.store.get_run(parent))
         return lineage[::-1]
 
-    def _budget_tree(self, run: WorkflowRun) -> list[tuple[WorkflowRun, str | None]]:
+    def _budget_tree(self, run: WorkflowRun, outer_run_id: str | None) -> list[tuple[WorkflowRun, str | None]]:
         """Visit scopes outer first, carrying the closest live ancestor through terminal runs."""
-        tree = [(run, run.parent_run_id)]
+        tree = [(run, outer_run_id)]
         for ancestor, scope in tree:
             outer = scope if ancestor.state in TERMINAL_RUN_STATES else ancestor.run_id
             tree.extend((child, outer) for child in self.store.child_runs(ancestor.run_id))
@@ -342,35 +342,39 @@ class WorkflowEngine:
             if self.closed or lineage[-1].state in TERMINAL_RUN_STATES:
                 return
             caller = current_run_cost_budget()
-            needs_ledger = False
+            outer_run_id = None
             for ancestor in lineage:
                 if ancestor.state in TERMINAL_RUN_STATES:
                     continue
                 if lookup_workflow_budget_binding(ancestor.run_id) is not None:
                     self.bind_run_budget(ancestor, caller, prior_spend_usd=0)
-                    needs_ledger = True
+                    outer_run_id = ancestor.run_id
                 elif (
-                    needs_ledger
+                    outer_run_id is not None
                     or ancestor.max_cost_usd is not None
                     or (caller is not None and ancestor.run_id == run.run_id)
                 ):
-                    await self._rebuild_budget_tree(ancestor, caller if ancestor.run_id == run.run_id else None)
+                    await self._rebuild_budget_tree(
+                        ancestor,
+                        caller if ancestor.run_id == run.run_id else None,
+                        outer_run_id,
+                    )
                     return
 
     async def _rebuild_budget_tree(  # noqa: C901, PLR0912 - scan the whole tree before publishing any charges
         self,
         root: WorkflowRun,
         caller: RunCostBudget | None,
+        outer_run_id: str | None,
     ) -> None:
-        tree = await asyncio.to_thread(self._budget_tree, root)
+        tree = await asyncio.to_thread(self._budget_tree, root, outer_run_id)
         new_scopes = {
             target.run_id
             for target, _ in tree
             if target.state not in TERMINAL_RUN_STATES and lookup_workflow_budget_binding(target.run_id) is None
         }
         settled, checkpoints, prior = {}, [], {}
-        outer = lookup_workflow_budget_binding(root.parent_run_id) if root.parent_run_id else None
-        has_outer_cap = caller is not None if outer is None else outer.has_outer_cap
+        cold = caller is None and outer_run_id is None
         runtime = self.agents()
         for target, outer_id in tree:
             live = target.state not in TERMINAL_RUN_STATES
@@ -378,7 +382,7 @@ class WorkflowEngine:
             if scope not in new_scopes:
                 continue
             if live:
-                if has_outer_cap and target.max_cost_usd is not None:
+                if not cold and target.max_cost_usd is not None:
                     prior[target.run_id] = (await asyncio.to_thread(run_usage, self.store, target.run_id))["cost_usd"]
                 for node in await asyncio.to_thread(self.store.nodes, target.run_id, light=True):
                     if node.state not in LIVE_NODE_STATES or node.handle is None or node.handle.kind != "job":
@@ -393,8 +397,16 @@ class WorkflowEngine:
             return
         # Publish and seed without yielding. A retry must not find a binding from an incomplete scan.
         for target, outer_id in tree:
-            self.bind_run_budget(target, caller, prior_spend_usd=prior.get(target.run_id, 0), outer_run_id=outer_id)
-        if not has_outer_cap:
+            self.bind_run_budget(
+                target,
+                # Only the root is invoked by this caller. Descendants inherit the enclosing workflow scope.
+                caller if target.run_id == root.run_id else None,
+                prior_spend_usd=prior.get(target.run_id, 0),
+                outer_run_id=outer_id,
+            )
+        # On a live ledger, prior spend either belongs to existing scopes or predates the caller.
+        # It reduces the new scope's cap but must not be posted as another charge.
+        if cold:
             for run_id, (scope, summary) in settled.items():
                 if (binding := lookup_workflow_budget_binding(scope)) is not None:
                     binding.budget.record_spend(
@@ -446,9 +458,14 @@ class WorkflowEngine:
             return NodeAdmissionRefusal(RUN_ENDED)
         await self.ensure_run_budget(run)
         runtime = self.agents()
-        # With a live caller, historical spend reduced the explicit cap but was not debited to that ledger.
+        # A scope added to a live ledger may have omitted its cap because durable spend already exhausted it.
         cutoff = None
-        if is_correction or (binding := lookup_workflow_budget_binding(run_id)) is None or binding.has_outer_cap:
+        if (
+            is_correction
+            or run.parent_run_id is not None
+            or (binding := lookup_workflow_budget_binding(run_id)) is None
+            or binding.has_outer_cap
+        ):
             cutoff = await asyncio.to_thread(budget_exceeded, self.store, run)
         checkpoints = await runtime.budget_checkpoints(node, paused=paused) if paused and runtime else ()
         latest, current = await asyncio.to_thread(

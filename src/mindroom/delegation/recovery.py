@@ -241,6 +241,7 @@ async def interrupt_child(  # noqa: C901 - recover and persist the exact child t
     reason: str,
     status: Literal["cancelled", "failed"] = "cancelled",
     budget_stop: BudgetLimit | None = None,
+    workflow_budget_stop: bool = False,
     undispatched_call_ids: frozenset[str] = frozenset(),
 ) -> RunRecord | None:
     """Settle retained descendants and preserve any already completed child outcome."""
@@ -286,7 +287,11 @@ async def interrupt_child(  # noqa: C901 - recover and persist the exact child t
             if budget_stop is not None:
                 response.metadata = {
                     **(response.metadata or {}),
-                    CHILD_BUDGET_STOP: {"decision": "stop", "facts": budget_stop.facts()},
+                    CHILD_BUDGET_STOP: {
+                        "decision": "stop",
+                        "facts": budget_stop.facts(),
+                        **({"workflow_scope": True} if workflow_budget_stop else {}),
+                    },
                 }
             for tool in response.tools or ():
                 undispatched = not tool.external_execution_required and (

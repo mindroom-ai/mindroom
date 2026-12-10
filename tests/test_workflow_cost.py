@@ -894,6 +894,44 @@ async def test_continuation_with_no_cut_usage_keeps_current_attempt_cost(
 
 
 @pytest.mark.asyncio
+async def test_nested_reopen_keeps_settled_spend_in_live_parent_ledger_once(stack: WorkflowStack) -> None:
+    """Reopening an already charged subtree keeps both the parent cap and the child's cumulative cap."""
+    parent = stack.store.get_run(stack.run_id)
+    stack.store.update_run(parent.run_id, parent.epoch, max_cost_usd=1.0)
+    await stack.engine.ensure_run_budget(parent)
+    binding = lookup_workflow_budget_binding(parent.run_id)
+    assert binding is not None
+    stack.child_script(answer("initial", _usd(0.60)), answer("resumed", _usd(0.15)))
+
+    source = "def main(args): return 'nested'"
+    nested = tool_args("workflow", "workflow_write", action="start", source=source, max_cost_usd=0.85)
+    start = await stack.submit("@0", "tool", nested)
+    await stack.until(lambda: any(r.state is WorkflowRunState.RUNNING for r in stack.store.child_runs(parent.run_id)))
+    [child] = stack.store.child_runs(parent.run_id)
+    stack.run_id = child.run_id
+    assert await stack.result("@0", "agent", _PROMPT) == "initial"
+    await stack.finish_attempt(result="first report")
+    stack.run_id = parent.run_id
+    assert (await stack.settled(start)).state == "completed"
+    assert binding.budget.total_spend_usd == pytest.approx(0.60)
+
+    resume = tool_args("workflow", "workflow_write", action="resume", run_id=child.run_id, rerun=["n1"])
+    await stack.submit("@1", "tool", resume)
+    await stack.until(lambda: stack.store.get_run(child.run_id).state is WorkflowRunState.RUNNING)
+    reopened = lookup_workflow_budget_binding(child.run_id)
+    assert reopened is not None
+    assert reopened.budget is binding.budget
+    assert binding.budget.total_spend_usd == pytest.approx(0.60)
+    assert binding.budget.remaining_for_child(binding.scope_key) == pytest.approx(0.40)
+    assert binding.budget.remaining_for_child(reopened.scope_key) == pytest.approx(0.25)
+
+    stack.run_id = child.run_id
+    assert await stack.result("@0", "agent", _PROMPT) == "resumed"
+    await stack.finish_attempt(result="second report")
+    assert binding.budget.total_spend_usd == run_usage(stack.store, parent.run_id)["cost_usd"] == pytest.approx(0.75)
+
+
+@pytest.mark.asyncio
 async def test_cold_nested_scope_binds_outer_cap_and_counts_terminal_descendant_once(stack: WorkflowStack) -> None:
     """Recover an inner agent first; its parent and the parent's ended workflow contribute to the same cap."""
     parent = stack.store.get_run(stack.run_id)

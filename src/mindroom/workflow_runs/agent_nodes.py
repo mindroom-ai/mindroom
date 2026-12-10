@@ -191,6 +191,7 @@ class _ChildOutcome:
     budget_stopped: bool = False
     stop_reason: str | None = None
     budget_status: BudgetStatus | None = None
+    workflow_budget_stop: bool = False
 
 
 class AgentNodeError(Exception):
@@ -986,7 +987,12 @@ async def _job_outcome(
     result = await _job_result(job, runtime.jobs)
     outcome = _read_child_end(job, node, child, record, tool_evidence, unread=unread, result=result)
     if child.budget_stopped:
-        outcome = replace(outcome, budget_stopped=True, budget_status=child.budget_status)
+        outcome = replace(
+            outcome,
+            budget_stopped=True,
+            budget_status=child.budget_status,
+            workflow_budget_stop=record is not None and record.child_workflow_budget_stop,
+        )
     return outcome, usage
 
 
@@ -1422,7 +1428,7 @@ async def _settle_turn(
             else:
                 state, result, error = outcome
                 if (budget_stop := child_outcome.budget_status) is not None:
-                    await engine.note_node_budget_stop(run, budget_stop)
+                    await engine.note_node_budget_stop(run, budget_stop, terminal=child_outcome.workflow_budget_stop)
                 stop = (
                     stop_override
                     or child_outcome.cause

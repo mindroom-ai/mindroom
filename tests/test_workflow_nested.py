@@ -18,7 +18,7 @@ import pytest
 import pytest_asyncio
 
 from mindroom.approval.tool_approval import ToolApprovalDecision
-from mindroom.budgets.run_budget import RunCostBudget, run_cost_budget_scope
+from mindroom.budgets.run_budget import RunCostBudget, lookup_workflow_budget_binding, run_cost_budget_scope
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.models import ModelPricing
 from mindroom.custom_tools.attachment_helpers import resolve_context_thread_id
@@ -635,12 +635,13 @@ async def test_schema_retry_counts_nested_workflow_spend_in_explicit_node_cap(st
 
 @pytest.mark.asyncio
 async def test_resume_inside_outer_workflow_counts_nested_spend_once(stack: WorkflowStack) -> None:
-    """A node can resume its nested run without receiving a second copy of its spend."""
-    await stack.start()
+    """New spend from the resumed run counts once, against both the workflow and its invoking node."""
+    await stack.start(max_cost_usd=1.0)
     parent = stack.run_id
     model = stack.child_script(calls(_START, metrics=usage(50_000, 0)), answer("first", usage(300_000, 0)))
-    receipt = await stack.submit("@0", "agent", _PROMPT)
+    receipt = await stack.submit("@0", "agent", {**_PROMPT, "max_cost_usd": 0.90})
     child = await _nested(stack, parent)
+    caller_id = delegation_child(stack.node_job("@0")).delegation_id
     resume = tool_call("workflow_write", "c2", action="resume", run_id=child.run_id, rerun=["n1"])
     model.turns.extend(
         [
@@ -653,7 +654,12 @@ async def test_resume_inside_outer_workflow_counts_nested_spend_once(stack: Work
     assert await stack.result("@0", "agent", {"prompt": "Work"}) == "first"
     await stack.finish_attempt(result="initial report")
     await stack.until(lambda: stack.store.get_run(child.run_id).attempt == 2)
+    binding = lookup_workflow_budget_binding(child.run_id)
+    assert binding is not None
+    assert binding.parent_child_id == caller_id
+    assert binding.budget.remaining_for_child(caller_id) == pytest.approx(0.50)
     assert await stack.result("@0", "agent", {"prompt": "Work"}) == "second"
+    assert binding.budget.remaining_for_child(caller_id) == pytest.approx(0.30)
     await stack.finish_attempt(result="resumed report")
 
     stack.run_id = parent

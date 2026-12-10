@@ -241,13 +241,18 @@ class ChildRunObservation:
         }
         budget.restore_child_receipts(parent, receipts, unknown=self.subagent_cost.unknown)
 
-    def approval_budget_stop(self, record: RunRecord, config: Config) -> BudgetLimit | None:
-        """Check headroom before dispatch without spending the child's tool-free wrap-up."""
+    def approval_budget_stop(self, record: RunRecord, config: Config) -> tuple[BudgetLimit, bool] | None:
+        """Check shared workflow headroom first, then the node cap, without consuming a wrap-up."""
         if (budget := current_run_cost_budget()) is not None:
             _record_child_spend(budget, self.child, record, config)
+            if (
+                self.caller_budget is not None
+                and (limit := self.caller_budget.child_admission_limit(self.caller_budget_key)).remaining_usd <= 0
+            ):
+                return limit, True
             limit = budget.child_admission_limit(self.child.delegation_id)
             if limit.remaining_usd <= 0:
-                return limit
+                return limit, False
         return None
 
     def owns(self, record: AnyRunRecord | None) -> TypeGuard[RunRecord]:

@@ -416,12 +416,14 @@ async def _execute_child(  # noqa: C901 - fresh and retained child turns share o
     if child.workflow_run_id is not None and (stop := observation.approval_budget_stop(persisted, config)) is not None:
         if job_stopped_by_shutdown():
             raise asyncio.CancelledError
+        limit, workflow_scope = stop
         refused = await interrupt_child(
             child,
             config=config,
             runtime_paths=runtime_paths,
             reason="Child stopped at its cost limit before executing approved tools.",
-            budget_stop=stop,
+            budget_stop=limit,
+            workflow_budget_stop=workflow_scope,
             undispatched_call_ids=frozenset(
                 tool.tool_call_id
                 for tool in persisted.tools or ()
