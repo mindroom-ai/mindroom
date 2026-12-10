@@ -36,6 +36,7 @@ from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
+    from typing import TextIO
 
     from starlette.types import ASGIApp
 
@@ -65,6 +66,19 @@ def test_ad_hoc_provider_id_skips_unrelated_config(cli: Cli, monkeypatch: pytest
     run = run_state(cli.invoke("run", "hello", "-m", "openai:scripted"))
     assert run["text"] == "standalone"
     assert json.loads((cli.directory(run) / "session.json").read_bytes())["config_path"] is None
+
+
+@pytest.mark.parametrize("model", ["default", "openai:scripted"])
+def test_ad_hoc_respects_selected_config_ai_policy(cli: Cli, monkeypatch: pytest.MonkeyPatch, model: str) -> None:
+    """The selected config can deny model calls even on a synthetic ad-hoc agent."""
+    path = cli.config(configured_agent() | {"ai_policy": {"default": []}})
+    adapter = ScriptedModel([answer("must not reach the provider")])
+    monkeypatch.setattr(registry, "_build_adapter", lambda *_args, **_kwargs: adapter)
+
+    run = run_state(cli.invoke("run", "hello", "-c", str(path), "-m", model), 1)
+    assert "blocked for chat" in run["error"]["message"]
+    assert run["model_calls"] == 0
+    assert not adapter.requests
 
 
 @pytest.mark.parametrize("target", [(), ("-a", "coder")])
@@ -169,7 +183,54 @@ def test_detached_resume_reports_publication_error(cli: Cli, monkeypatch: pytest
     assert path.read_bytes() == before
 
 
-@pytest.mark.parametrize("boundary", ["sdk-import", "first-write", "run-written", "worker-spawn"])
+@pytest.mark.parametrize("options", [(), ("--detach",)])
+def test_new_session_publication_error_leaves_no_orphan(
+    cli: Cli,
+    monkeypatch: pytest.MonkeyPatch,
+    options: tuple[str, ...],
+) -> None:
+    """A failed starting snapshot removes the new session, including its already written settings."""
+    original = headless_runs.write_json
+
+    def disk_full(path: Path, document: headless_runs.Run) -> None:
+        if path.name == "run.json":
+            assert (path.parent / "session.json").is_file()
+            msg = "No space left on device"
+            raise OSError(errno.ENOSPC, msg)
+        original(path, document)
+
+    monkeypatch.setattr(headless_runs, "write_json", disk_full)
+    run = run_state(cli.invoke("run", "hello", "-m", "openai:scripted", *options), 2)
+    assert "No space left on device" in run["error"]["message"]
+    assert not list((cli.root / "sessions").iterdir())
+
+
+def test_detach_returns_accepted_snapshot(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A fast worker's later result cannot replace its accepted turn in the launcher response."""
+    path = cli.config(configured_agent() | {"ai_policy": {"default": []}})
+    load = json.load
+
+    def receive_after_settlement(pipe: TextIO) -> headless_runs.Run:
+        message = load(pipe)
+        (directory,) = (cli.root / "sessions").iterdir()
+        settled, code = headless_runs.wait_run(directory, 10)
+        assert code == 1
+        assert settled["status"] == "finished"
+        return message
+
+    monkeypatch.setattr(headless_worker.json, "load", receive_after_settlement)
+    accepted = run_state(cli.invoke("run", "hello", "-a", "coder", "-c", str(path), "--detach"))
+    assert accepted["status"] == "running"
+    assert accepted["ok"] is None
+    settled = run_state(cli.invoke("wait", accepted["session_id"]), 1)
+    assert (accepted["pid"], accepted["turn"], accepted["events_path"]) == (
+        settled["pid"],
+        settled["turn"],
+        settled["events_path"],
+    )
+
+
+@pytest.mark.parametrize("boundary", ["sdk-import", "first-write", "start-published", "worker-spawn"])
 def test_sigterm_during_startup_settles_before_running(cli: Cli, boundary: str) -> None:
     """SIGTERM before SDK setup or worker creation prints and persists an interrupted snapshot."""
     script = """\
@@ -179,13 +240,14 @@ import signal
 import subprocess
 import sys
 
-from mindroom.cli import headless_runs, headless_turn
+from mindroom.cli import headless_runs, headless_turn, headless_worker
 from mindroom.cli.main import main
 
 boundary = sys.argv.pop(1)
 original_import = builtins.__import__
 original_popen = subprocess.Popen
 original_write_json = headless_runs.write_json
+original_publish_start = headless_worker.publish_start
 
 def import_with_interrupt(name, globals=None, locals=None, fromlist=(), level=0):
     if name == "mindroom" and "headless" in (fromlist or ()):
@@ -203,17 +265,21 @@ def unexpected_turn(*args, **kwargs):
     raise AssertionError("turn setup ran before the startup interrupt was handled")
 
 def write_with_interrupt(path, document):
-    if boundary == "first-write" and path.name in {"run.json", "session.json"} and document.get("status") != "finished":
+    if path.name == "session.json":
         os.kill(os.getpid(), signal.SIGTERM)
     original_write_json(path, document)
-    if boundary == "run-written" and path.name == "run.json" and document["status"] == "starting":
-        os.kill(os.getpid(), signal.SIGTERM)
+
+def publish_with_interrupt(*args):
+    original_publish_start(*args)
+    os.kill(os.getpid(), signal.SIGTERM)
 
 headless_turn._turn_config = unexpected_turn
 if boundary == "sdk-import":
     builtins.__import__ = import_with_interrupt
 elif boundary == "worker-spawn":
     subprocess.Popen = spawn_with_interrupt
+elif boundary == "start-published":
+    headless_worker.publish_start = publish_with_interrupt
 else:
     headless_runs.write_json = write_with_interrupt
 main()

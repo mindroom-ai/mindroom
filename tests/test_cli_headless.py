@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 import yaml
+from click.testing import _NamedTextIOWrapper
 from typer.testing import CliRunner
 
 from mindroom.cli.main import app
@@ -123,8 +124,6 @@ def test_tty_is_never_read(cli: Cli, monkeypatch: pytest.MonkeyPatch, arg: list[
         pytest.fail("attempted to read the live terminal")
 
     # Click swaps stdin for its own TextIOWrapper subclass.
-    from click.testing import _NamedTextIOWrapper  # noqa: PLC0415
-
     monkeypatch.setattr(_NamedTextIOWrapper, "isatty", lambda _self: True)
     monkeypatch.setattr(_NamedTextIOWrapper, "read", read)
     assert _run(cli.invoke("run", *arg), 2)["status"] == "rejected"

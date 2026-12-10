@@ -109,7 +109,9 @@ def _turn_config(launch: Launch, raw: Run) -> Run:
             msg = "Specify --model as an exact config alias or provider:id (for example ollama:llama3:8b)."
             raise RunError(msg, "model_error")
         if launch.kind == "ad_hoc":
+            policy = {key: raw[key] for key in ("ai_policy",) if key in raw}
             raw = build_ad_hoc_agent_config(model, "", launch.instructions, tools, requester_id=None)
+            raw.update(policy)
             if alias is not None:
                 raw["models"] = models
                 raw["router"] = {"model": name}

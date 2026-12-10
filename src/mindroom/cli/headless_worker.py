@@ -54,17 +54,21 @@ def _stop_worker(worker: subprocess.Popen[bytes]) -> None:
 
 
 def _interrupted_run(directory: Path, pending: Run) -> Run:
+    interrupted = {
+        "status": "finished",
+        "ok": False,
+        "stop_reason": "interrupted",
+        "error": {"type": "interrupted", "message": "Turn interrupted."},
+    }
+    if not directory.is_dir():
+        # Failed publication already removed the new session; don't recreate it when locking.
+        pending.update(interrupted, session_id=None, events_path=None)
+        return pending
     path = directory / "run.json"
     if (lock := try_exclusive_file_lock(directory / "lock")) is None:
         return read_json(path)
     with lock:
         run = read_json(path) if path.is_file() else {}
-        interrupted = {
-            "status": "finished",
-            "ok": False,
-            "stop_reason": "interrupted",
-            "error": {"type": "interrupted", "message": "Turn interrupted."},
-        }
         if run.get("turn", 0) < pending["turn"]:
             # The starting snapshot was never published. Leave a prior turn untouched.
             pending.update(interrupted, events_path=None)
@@ -153,7 +157,7 @@ def detach_run(  # noqa: C901, PLR0912 - one owner for publication, handoff, and
         assert worker is not None
         if message["ok"]:
             worker.poll()
-            return read_json(directory / "run.json"), 0
+            return message["run"], 0
         worker.wait()
         run = message["result"]
     if (
@@ -190,7 +194,7 @@ def _main() -> int:
                 return
             try:
                 with pipe:
-                    json.dump({"ok": True}, pipe)
+                    json.dump({"ok": True, "run": dict(run)}, pipe)
             except OSError as exc:
                 # No one received the handoff. Unwind startup before dispatching any model work.
                 raise asyncio.CancelledError from exc

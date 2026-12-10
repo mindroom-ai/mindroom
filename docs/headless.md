@@ -6,7 +6,8 @@ icon: lucide/code
 
 A headless run answers a prompt with a MindRoom agent or team from the terminal or another Python program, with no Matrix homeserver and no `mindroom run`.
 Use it for scripts and CI jobs that hand an agent a task, for evaluation harnesses that compare agents and models on the same tasks, and for embedding an agent in another application.
-The agent runs with its configured instructions, model, tools, memory, and subagents, in the calling process and on the caller's event loop.
+The agent runs with its configured instructions, model, tools, memory, and subagents.
+SDK runs and blocking CLI runs stay in the calling process, while `mindroom headless run --detach` starts a worker subprocess.
 
 ## Terminal and CI
 
@@ -245,7 +246,7 @@ The next `send()` starts a new turn with a fresh budget.
 Close the original session before reopening it: only one session for a given session database and ID can be open in a process.
 Omit `session_id` for a fresh conversation; `run_turn()` always starts one.
 
-`HeadlessSession` and `run_team()` accept `config_path` to tell tools which file the mapping came from and default `config_dir` to its parent.
+`HeadlessSession` and `run_team()` accept `config_path` to tell tools which file the mapping came from and default `config_dir` to the resolved config file's parent.
 
 Call `session.steer("Focus on short names")` from another task on the same loop **while a send is active**. Steering joins the next request as a user message. If the model is about to finish with text, queued steering can cause another request if the budget permits. Blank notes, notes longer than 4,000 characters after trimming, and notes that exceed the channel limit raise `ValueError`. Notes already included in a started request remain in the persisted conversation if the turn is interrupted. Unread notes are returned in `undelivered_steers` and are not carried into the next send.
 
@@ -334,7 +335,7 @@ The checks cover the agent or team roster and every agent they can reach through
 | Refused | Why |
 |---|---|
 | A team as `agent` | Use `run_team(team=...)` instead. |
-| Tools that run in a worker, through `worker_tools` or the sandbox settings | Every tool of a headless run runs in the calling process. |
+| Tools that run in a worker, through `worker_tools` or the sandbox settings | Tools run in the process executing the turn, without a sandbox worker. |
 | `shell` without `defaults.allow_shell_without_worker: true` | Without it, every command the agent runs returns an error. |
 | OAuth-backed [MCP](mcp.md) servers | A running MindRoom manages their OAuth connections. |
 | [`knowledge_bases`](knowledge.md), semantic file `memory_search`, and the [knowledge graph](knowledge-graph.md) | A running MindRoom indexes them. |

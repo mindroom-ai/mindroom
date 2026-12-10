@@ -116,9 +116,14 @@ def write_json(path: Path, document: Run) -> None:
 
 def publish_start(directory: Path, run: Run, new_launch: Launch | None) -> None:
     """Publish the starting snapshot only after new session settings exist."""
-    if new_launch is not None:
-        write_json(directory / "session.json", asdict(new_launch))
-    write_json(directory / "run.json", run)
+    try:
+        if new_launch is not None:
+            write_json(directory / "session.json", asdict(new_launch))
+        write_json(directory / "run.json", run)
+    except BaseException:
+        if new_launch is not None:
+            shutil.rmtree(directory, ignore_errors=True)
+        raise
 
 
 def discard_session(directory: Path, run: Run) -> None:
