@@ -122,11 +122,16 @@ def _newest_sessions(sessions: Path) -> list[Path]:
     ranked = []
     for directory in _session_dirs(sessions):
         path = directory / "run.json"
-        with suppress(FileNotFoundError):
+        try:
             info = path.stat()
-            if S_ISREG(info.st_mode):
-                mtime = info.st_mtime_ns
-                ranked.append((_started_at_ns(read_json(path).get("started_at"), mtime), mtime, directory))
+            if not S_ISREG(info.st_mode):
+                continue
+            doc = read_json(path)
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            continue
+        if isinstance(doc, dict):
+            mtime = info.st_mtime_ns
+            ranked.append((_started_at_ns(doc.get("started_at"), mtime), mtime, directory))
     ranked.sort(key=lambda entry: (entry[0], entry[1], entry[2].name), reverse=True)
     return [directory for _, _, directory in ranked]
 
@@ -247,7 +252,7 @@ def status_run(directory: Path) -> Run:
     """Read the latest state without waiting, and reconcile an abandoned turn."""
     path = directory / "run.json"
     run = read_json(path)
-    if run["status"] in ACTIVE and (lock := try_exclusive_file_lock(directory / "lock")) is not None:
+    if run["status"] in ACTIVE and (lock := try_exclusive_file_lock(directory / "lock", create=False)) is not None:
         with lock:
             return reconcile_abandoned_run(directory, read_json(path))
     return run

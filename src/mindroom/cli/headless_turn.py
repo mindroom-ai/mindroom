@@ -195,10 +195,9 @@ def _result_fields(result: HeadlessResult) -> Run:
     cost = metadata.get("cost", {})
     billed = [Decimal(str(cost[key])) for key in ("usd", "subagents_usd", "workflows_usd") if key in cost]
     # The SDK may flag an unpriced model during budget setup, before it makes any calls.
-    cost_unknown = result.model_calls > 0 and (
-        not billed
-        or bool(metadata.get("cost_unknown"))
-        or bool(result.run_metadata.get("run_cost_budget", {}).get("cost_unknown"))
+    cost_unknown = bool(metadata.get("cost_unknown")) or (
+        result.model_calls > 0
+        and (not billed or bool(result.run_metadata.get("run_cost_budget", {}).get("cost_unknown")))
     )
     return {
         "ok": result.completed and not result.failed and result.stop_reason == "completed",

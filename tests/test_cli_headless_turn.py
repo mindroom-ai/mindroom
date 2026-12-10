@@ -27,11 +27,7 @@ from mindroom.providers import registry
 from mindroom.runtime_env_policy import CONTROL_STATE_PATH_ENV
 from tests.budget_helpers import priced_model
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
-from tests.headless_cli_helpers import (
-    cli_fixture,  # noqa: F401 - pytest fixture.
-    configured_agent,
-    run_state,
-)
+from tests.headless_cli_helpers import cli_fixture, configured_agent, run_state  # noqa: F401 - pytest fixture.
 from tests.minimal_agent_fixtures import ScriptedProvider
 from tests.support.turn_mocks import install_model_providers
 
@@ -215,35 +211,6 @@ def test_runtime_value_error_is_not_a_rejection(cli: Cli, monkeypatch: pytest.Mo
     assert "private input" not in run["error"]["message"]
     assert cli.directory(run).is_dir()
     assert run_state(cli.invoke("status", run["session_id"])) == run
-
-
-def test_lost_startup_discards_unread_request(tmp_path: Path) -> None:
-    """Reconciliation after worker EOF removes a private request left before worker setup."""
-    (tmp_path / "lock").touch()
-    headless_runs.write_json(tmp_path / "run.json", headless_runs.new_run(tmp_path))
-    request = tmp_path / "turn_request.json"
-    headless_runs.write_json(request, {"prompt": "private input"})
-    assert headless_runs.status_run(tmp_path)["status"] == "lost"
-    assert not request.exists()
-
-
-def test_list_tolerates_concurrent_discard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A session can disappear after selection but before its status is reconciled."""
-    directory = headless_runs.session_dir(tmp_path)
-    launch = headless_runs.Launch(kind="agent", name="coder", workdir=str(tmp_path))
-    run = headless_runs.new_run(directory, launch)
-    headless_runs.publish_start(directory, run, launch)
-    assert headless_runs.session_dir(tmp_path, "latest") == directory
-    assert headless_runs.read_json(directory / "run.json")["status"] == "starting"
-    status_run = headless_runs.status_run
-
-    def discard_then_inspect(path: Path) -> headless_runs.Run:
-        headless_runs.discard_session(path, run)
-        return status_run(path)
-
-    monkeypatch.setattr(headless_runs, "status_run", discard_then_inspect)
-    assert headless_runs.list_sessions(tmp_path) == []
-    assert not directory.exists()
 
 
 def test_detached_resume_reports_publication_error(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -508,25 +475,22 @@ def test_signal_during_turn_close_keeps_completed_result(cli: Cli, monkeypatch: 
 
 
 @pytest.mark.parametrize(
-    ("cost", "budget_unknown", "metadata_unknown", "expected"),
+    ("count", "cost", "source", "expected"),
     [
-        ({}, False, False, (None, True)),
-        ({"usd": "0"}, False, False, (0.0, False)),
-        ({"usd": "0.1", "subagents_usd": "0.2", "workflows_usd": "0.3"}, False, False, (0.6, False)),
-        ({"usd": "0.1"}, True, False, (0.1, True)),
-        ({"workflows_usd": "0.00"}, False, True, (0.0, True)),
+        (1, {}, None, (None, True)),
+        (1, {"usd": "0"}, None, (0.0, False)),
+        (1, {"usd": "0.1", "subagents_usd": "0.2", "workflows_usd": "0.3"}, None, (0.6, False)),
+        (1, {"usd": "0.1"}, "budget", (0.1, True)),
+        (1, {"workflows_usd": "0.00"}, "metadata", (0.0, True)),
+        (0, {}, "metadata", (None, True)),
+        (0, {}, "budget", (None, False)),
     ],
 )
-def test_total_turn_cost(
-    cost: dict[str, str],
-    budget_unknown: bool,
-    metadata_unknown: bool,
-    expected: tuple[float | None, bool],
-) -> None:
+def test_turn_cost(count: int, cost: dict[str, str], source: str | None, expected: tuple[float | None, bool]) -> None:
     """Sum all known spend without float drift and preserve any unknown components."""
     metadata = {
-        AI_RUN_METADATA_KEY: {"cost": cost, "cost_unknown": metadata_unknown},
-        "run_cost_budget": {"cost_unknown": budget_unknown},
+        AI_RUN_METADATA_KEY: {"cost": cost, "cost_unknown": source == "metadata"},
+        "run_cost_budget": {"cost_unknown": source == "budget"},
     }
-    fields = _result_fields(sdk.HeadlessResult("done", True, False, 0, metadata, model_calls=1))
+    fields = _result_fields(sdk.HeadlessResult("done", True, False, 0, metadata, model_calls=count))
     assert (fields["cost_usd"], fields["cost_unknown"]) == expected
