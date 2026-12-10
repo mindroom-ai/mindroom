@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import signal
 from typing import TYPE_CHECKING
 
 import pytest
@@ -95,6 +96,31 @@ def test_list_and_latest_follow_resumed_turns(cli: Cli, monkeypatch: pytest.Monk
     assert (latest["session_id"], latest["turn"]) == (first["session_id"], 3)
 
 
+def test_cancel_active_session_by_prefix(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A unique prefix can interrupt the turn holding the session lock."""
+    directory, run = _publish_session(cli.root, status="running")
+    run["pid"] = os.getpid()
+    snapshot = directory / "run.json"
+    headless_runs.write_json(snapshot, run)
+    lock = try_exclusive_file_lock(directory / "lock")
+    assert lock is not None
+
+    def interrupt(pid: int, signum: int) -> None:
+        assert (pid, signum) == (run["pid"], signal.SIGINT)
+        run.update(status="finished", ok=False, stop_reason="interrupted")
+        headless_runs.write_json(snapshot, run)
+        lock.close()
+
+    monkeypatch.setattr(os, "kill", interrupt)
+    with lock:
+        stopped = _run(cli.invoke("cancel", directory.name[:8]), 130)
+    assert (stopped["session_id"], stopped["status"], stopped["stop_reason"]) == (
+        run["session_id"],
+        "finished",
+        "interrupted",
+    )
+
+
 def test_list_orders_utc_timestamps_and_falls_back_to_mtime(cli: Cli) -> None:
     """Use nanosecond mtimes for missing/invalid timestamps and break ties deterministically."""
     timestamps = [
@@ -132,11 +158,21 @@ def test_list_orders_utc_timestamps_and_falls_back_to_mtime(cli: Cli) -> None:
 )
 def test_list_and_latest_skip_damaged_snapshots(cli: Cli, contents: bytes, error: str | None) -> None:
     """Discovery skips damage, but requesting the damaged session directly still fails."""
-    _, healthy = _publish_session(cli.root, status="finished")
+    directory, healthy = _publish_session(cli.root, status="finished")
+    del healthy["model"], healthy["target"]
+    headless_runs.write_json(directory / "run.json", healthy)
     damaged, _ = _publish_session(cli.root)
     (damaged / "run.json").write_bytes(contents)
+    malformed, _ = _publish_session(cli.root)
+    path = malformed / "run.json"
+    path.write_text("{}")
+    newer = (directory / "run.json").stat().st_mtime + 1
+    os.utime(path, (newer, newer))
 
     assert _run(cli.invoke("list"))["sessions"] == [healthy]
+    text = cli.invoke("list", "-f", "text")
+    assert (text.exit_code, text.stderr) == (0, "")
+    assert text.stdout == f"{healthy['session_id']} finished turn=1 - - {healthy['started_at']}\n"
     assert _run(cli.invoke("status", "latest")) == healthy
     exact = cli.invoke("status", damaged.name)
     if error is None:

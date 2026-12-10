@@ -366,11 +366,11 @@ def _list(
             typer.echo("No headless sessions found.", err=True)
         else:
             for run in items:
-                target = run["target"]
+                target = run.get("target")
                 label = f"{target['kind']}:{target['name']}" if target else "-"
                 line = (
                     f"{run['session_id']} {run['status']} turn={run['turn']} {label} "
-                    f"{run['model'] or '-'} {run.get('started_at') or '-'}"
+                    f"{run.get('model') or '-'} {run.get('started_at') or '-'}"
                 )
                 print(" ".join(line.splitlines()), file=output, flush=True)
 

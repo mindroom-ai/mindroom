@@ -118,6 +118,25 @@ def _started_at_ns(value: object, fallback: int) -> int:
     return (started - _EPOCH) // timedelta(microseconds=1) * 1_000
 
 
+def _is_valid_snapshot(doc: object) -> bool:
+    if not isinstance(doc, dict):
+        return False
+    turn = doc.get("turn")
+    target = doc.get("target")
+    return (
+        isinstance(doc.get("session_id"), str)
+        and isinstance(doc.get("status"), str)
+        and isinstance(turn, int)
+        and not isinstance(turn, bool)
+        and (
+            target is None
+            or (
+                isinstance(target, dict) and isinstance(target.get("kind"), str) and isinstance(target.get("name"), str)
+            )
+        )
+    )
+
+
 def _newest_sessions(sessions: Path) -> list[Path]:
     ranked = []
     for directory in _session_dirs(sessions):
@@ -129,7 +148,7 @@ def _newest_sessions(sessions: Path) -> list[Path]:
             doc = read_json(path)
         except (OSError, json.JSONDecodeError, UnicodeDecodeError):
             continue
-        if isinstance(doc, dict):
+        if _is_valid_snapshot(doc):
             mtime = info.st_mtime_ns
             ranked.append((_started_at_ns(doc.get("started_at"), mtime), mtime, directory))
     ranked.sort(key=lambda entry: (entry[0], entry[1], entry[2].name), reverse=True)

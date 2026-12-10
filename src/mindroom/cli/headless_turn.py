@@ -194,11 +194,8 @@ def _result_fields(result: HeadlessResult) -> Run:
     model = metadata.get("model", {})
     cost = metadata.get("cost", {})
     billed = [Decimal(str(cost[key])) for key in ("usd", "subagents_usd", "workflows_usd") if key in cost]
-    # The SDK may flag an unpriced model during budget setup, before it makes any calls.
-    cost_unknown = bool(metadata.get("cost_unknown")) or (
-        result.model_calls > 0
-        and (not billed or bool(result.run_metadata.get("run_cost_budget", {}).get("cost_unknown")))
-    )
+    # The budget can flag an unpriced primary before a priced fallback records all spend.
+    cost_unknown = bool(metadata.get("cost_unknown")) or (result.model_calls > 0 and not billed)
     return {
         "ok": result.completed and not result.failed and result.stop_reason == "completed",
         "stop_reason": result.stop_reason,

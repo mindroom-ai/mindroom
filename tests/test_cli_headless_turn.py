@@ -480,7 +480,7 @@ def test_signal_during_turn_close_keeps_completed_result(cli: Cli, monkeypatch: 
         (1, {}, None, (None, True)),
         (1, {"usd": "0"}, None, (0.0, False)),
         (1, {"usd": "0.1", "subagents_usd": "0.2", "workflows_usd": "0.3"}, None, (0.6, False)),
-        (1, {"usd": "0.1"}, "budget", (0.1, True)),
+        pytest.param(1, {"usd": "0.1"}, "budget", (0.1, False), id="priced-fallback"),
         (1, {"workflows_usd": "0.00"}, "metadata", (0.0, True)),
         (0, {}, "metadata", (None, True)),
         (0, {}, "budget", (None, False)),
@@ -488,9 +488,11 @@ def test_signal_during_turn_close_keeps_completed_result(cli: Cli, monkeypatch: 
 )
 def test_turn_cost(count: int, cost: dict[str, str], source: str | None, expected: tuple[float | None, bool]) -> None:
     """Sum all known spend without float drift and preserve any unknown components."""
-    metadata = {
-        AI_RUN_METADATA_KEY: {"cost": cost, "cost_unknown": source == "metadata"},
+    metadata: dict[str, dict[str, object]] = {
+        AI_RUN_METADATA_KEY: {"cost": cost},
         "run_cost_budget": {"cost_unknown": source == "budget"},
     }
+    if source == "metadata":
+        metadata[AI_RUN_METADATA_KEY]["cost_unknown"] = True
     fields = _result_fields(sdk.HeadlessResult("done", True, False, 0, metadata, model_calls=count))
     assert (fields["cost_usd"], fields["cost_unknown"]) == expected
