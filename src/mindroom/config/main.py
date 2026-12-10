@@ -72,7 +72,10 @@ from mindroom.config.models import (
     split_model_reference,
     unsupported_level_message,
 )
-from mindroom.config.personal_agents import PersonalAgentTemplateConfig  # noqa: TC001
+from mindroom.config.personal_agents import (
+    PersonalAgentTemplateConfig,
+    is_possible_unexpanded_personal_agent_name,
+)
 from mindroom.config.personal_rooms import PersonalRoomsConfig  # noqa: TC001
 from mindroom.config.plugin import PluginEntryConfig  # noqa: TC001
 from mindroom.config.resolution import (
@@ -622,13 +625,16 @@ class Config(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def validate_personal_rooms(self) -> Config:
+    def validate_personal_rooms(self, info: ValidationInfo) -> Config:
         """Require a real target and onboarding rooms observed by the router."""
         if self.personal_rooms is not None:
             if self.personal_rooms.agent not in self.agents and self.personal_rooms.agent not in self.personal_agents:
                 msg = "personal_rooms.agent must name a configured agent or personal_agents template"
                 raise ValueError(msg)
-            if set(self.personal_rooms.onboarding_rooms) - self.get_all_configured_rooms():
+            configured_rooms = self.get_all_configured_rooms()
+            if self.personal_agents and _allows_unexpanded_personal_agents(info):
+                configured_rooms.update(self._unexpanded_personal_agent_rooms())
+            if set(self.personal_rooms.onboarding_rooms) - configured_rooms:
                 msg = "personal_rooms.onboarding_rooms must name configured rooms"
                 raise ValueError(msg)
         return self
@@ -805,9 +811,11 @@ class Config(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def validate_membership_access_room_references(self) -> Config:
+    def validate_membership_access_room_references(self, info: ValidationInfo) -> Config:
         """Require membership grants to reference configured managed-room keys."""
         configured_managed_room_keys = self.managed_room_keys()
+        if self.personal_agents and _allows_unexpanded_personal_agents(info):
+            configured_managed_room_keys.update(self._unexpanded_personal_agent_room_keys())
         responder_names = (*self.agents, *self.teams, ROUTER_AGENT_NAME)
         invalid_room_references = sorted(
             f"{entity_name} -> {room_key}"
@@ -842,19 +850,8 @@ class Config(BaseModel):
         return self
 
     def _is_possible_unexpanded_personal_agent_name(self, name: str) -> bool:
-        """Return whether a missing name could belong to an unexpanded personal-agent roster entry.
-
-        Roster entries preserve their onboarded ``agent_name`` even if a template's ``name`` pattern later
-        changes, so rosterless offline validation accepts any valid agent identifier that is not already a
-        team, personal-agent template key, or reserved entity name; production validation (with the roster)
-        remains authoritative.
-        """
-        return (
-            AGENT_NAME_PATTERN.fullmatch(name) is not None
-            and name not in self.teams
-            and name not in self.personal_agents
-            and name not in RESERVED_ENTITY_NAMES
-        )
+        """Return whether a missing name could belong to an unexpanded personal-agent roster entry."""
+        return is_possible_unexpanded_personal_agent_name(name, teams=self.teams, personal_agents=self.personal_agents)
 
     @model_validator(mode="after")
     def validate_team_agents(self, info: ValidationInfo) -> Config:
@@ -1167,16 +1164,20 @@ class Config(BaseModel):
                 raise ValueError(msg)
         return self
 
-    def _unexpanded_personal_agent_room_keys(self) -> set[str]:
-        """Collect managed room keys declared on personal-agent templates and overrides."""
-        room_keys: set[str] = set()
+    def _unexpanded_personal_agent_rooms(self) -> set[str]:
+        """Collect room references declared on personal-agent templates and overrides."""
+        room_refs: set[str] = set()
         for template in self.personal_agents.values():
-            room_keys.update(room for room in template.agent.rooms if is_managed_room_key(room))
+            room_refs.update(template.agent.rooms)
             for overrides in template.users.values():
                 rooms = overrides.get("rooms")
                 if isinstance(rooms, list) and all(isinstance(room, str) for room in rooms):
-                    room_keys.update(room for room in rooms if is_managed_room_key(room))
-        return room_keys
+                    room_refs.update(rooms)
+        return room_refs
+
+    def _unexpanded_personal_agent_room_keys(self) -> set[str]:
+        """Collect managed room keys declared on personal-agent templates and overrides."""
+        return {room for room in self._unexpanded_personal_agent_rooms() if is_managed_room_key(room)}
 
     @model_validator(mode="after")
     def validate_room_references_name_rooms(self, info: ValidationInfo) -> Config:

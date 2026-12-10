@@ -166,10 +166,29 @@ async def test_run_team_with_unrelated_personal_team(tmp_path: Path, monkeypatch
     assert (result.completed, result.text) == (True, "done")
 
 
-def test_personal_call_profile_is_validated(tmp_path: Path) -> None:
-    """Setting aside a personal-agent assignment must still validate the assigned profile's name."""
-    data = _config() | {"calls": _CALLS | {"agents": {"mind_alice": "missing"}}}
+@pytest.mark.parametrize("target", ["mind", "mind_alice"], ids=["template", "unexpanded-agent"])
+def test_personal_call_profile_is_validated(tmp_path: Path, target: str) -> None:
+    """Template and possible roster targets are preserved, but their profiles must exist."""
+    assignments = {target: "voice"}
+    data = _config() | {"calls": _CALLS | {"agents": assignments}}
+    storage = tmp_path / "storage"
+    config = validate_config(data, agent="research", storage=storage)
+    assert config.authored_model_dump()["calls"]["agents"] == assignments
+    assert not config.calls.agents
+
+    assignments[target] = "missing"
     with pytest.raises(ValueError, match=r"calls\.agents references unknown profile\(s\): missing"):
+        validate_config(data, agent="research", storage=storage)
+
+
+@pytest.mark.parametrize("target", ["router", "support_team", "not-an-agent!"])
+def test_impossible_personal_call_targets_are_rejected(tmp_path: Path, target: str) -> None:
+    """Offline expansion must not hide call assignments that cannot target a personal agent."""
+    data = _config() | {
+        "calls": _CALLS | {"agents": {target: "voice"}},
+        "teams": {"support_team": _TEAM | {"agents": ["research"]}},
+    }
+    with pytest.raises(ValidationError, match=re.escape(f"calls.agents references unknown agent(s): {target}")):
         validate_config(data, agent="research", storage=tmp_path / "storage")
 
 
@@ -223,6 +242,51 @@ def test_rooms_declared_only_by_personal_agents(tmp_path: Path) -> None:
     assert config.agents["research"].listen is not None
     assert config.agents["research"].listen.rooms == room_refs
     assert not config.managed_room_keys()
+
+
+def test_personal_onboarding_rooms_declared_only_by_personal_agents(tmp_path: Path) -> None:
+    """Headless onboarding references can name template and override rooms without a roster."""
+    data = _config()
+    template = data["personal_agents"]["mind"]
+    template["agent"]["rooms"] = ["lobby"]
+    template["users"] = {"@alice:example.org": {"rooms": ["!studio:example.org"]}}
+    rooms = ["lobby", "!studio:example.org"]
+    data["personal_rooms"] = {"agent": "mind", "onboarding_rooms": rooms}
+    storage = tmp_path / "storage"
+    config = validate_config(data, agent="research", storage=storage)
+    assert config.personal_rooms is not None
+    assert config.personal_rooms.onboarding_rooms == rooms
+
+    error = r"personal_rooms\.onboarding_rooms must name configured rooms"
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=storage)
+    with pytest.raises(ValidationError, match=error):
+        validate_config_with_runtime(data, paths)
+    data["personal_rooms"]["onboarding_rooms"] = [*rooms, "nowhere"]
+    with pytest.raises(ValidationError, match=error):
+        validate_config(data, agent="research", storage=storage)
+
+
+def test_membership_access_rooms_declared_only_by_personal_agents(tmp_path: Path) -> None:
+    """Headless membership grants can name managed keys from templates and overrides without a roster."""
+    data = _config()
+    template = data["personal_agents"]["mind"]
+    template["agent"]["rooms"] = ["lobby"]
+    template["users"] = {"@alice:example.org": {"rooms": ["studio"]}}
+    rooms = ["lobby", "studio"]
+    data["agents"]["research"]["access"] = {"members_of_rooms": rooms}
+    storage = tmp_path / "storage"
+    config = validate_config(data, agent="research", storage=storage)
+    access = config.agents["research"].access
+    assert access is not None
+    assert access.members_of_rooms == rooms
+
+    error = "members_of_rooms must reference configured managed room keys: research -> lobby, research -> studio"
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=storage)
+    with pytest.raises(ValidationError, match=error):
+        validate_config_with_runtime(data, paths)
+    data["agents"]["research"]["access"]["members_of_rooms"] = [*rooms, "nowhere"]
+    with pytest.raises(ValidationError, match="managed room keys: research -> nowhere"):
+        validate_config(data, agent="research", storage=storage)
 
 
 @pytest.mark.parametrize(
