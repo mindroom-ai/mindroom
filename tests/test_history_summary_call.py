@@ -40,6 +40,7 @@ from mindroom.llm.errors import ProviderError
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import RequestOverrides
+from mindroom.llm.runs import RUN_LOOP_STOP_DETAIL
 from mindroom.llm.usage import MessageMetrics
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.prompts import COMPACTION_SUMMARY_PROMPT
@@ -585,6 +586,7 @@ def test_build_summary_input_normal_run_omits_non_summary_metadata() -> None:
         "mindroom_direct_child_runs": {"child": {"execution_identity": {}, "storage_bindings": {}}},
         "workflow_peer_ack_seqs": [1, 2],
         "workflow_peer_continued": True,
+        RUN_LOOP_STOP_DETAIL: "Runtime-only failure diagnostic",
         "workflow_peer_continued_answer": "Internal copy of the final answer",
         "model_params": {"temperature": 0.2},
         PRIOR_USAGE_RUN_METADATA_KEY: {"input_tokens": 100, "output_tokens": 5},
@@ -604,6 +606,8 @@ def test_build_summary_input_normal_run_omits_non_summary_metadata() -> None:
     assert "mindroom_received_delegations" not in summary_input
     assert "mindroom_direct_child_runs" not in summary_input
     assert "workflow_peer_" not in summary_input
+    assert RUN_LOOP_STOP_DETAIL not in summary_input
+    assert "Runtime-only failure diagnostic" not in summary_input
     assert "Internal copy of the final answer" not in summary_input
     assert "storage_bindings" not in summary_input
     assert "model_params" not in summary_input

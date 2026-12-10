@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 CHILD_BUDGET_STOP = "mindroom_child_budget_stop"
 CHILD_CONTEXT_PEAK = "mindroom_child_context_peak"
 RUN_LOOP_STOP_REASON = "mindroom_loop_stop_reason"
+RUN_LOOP_STOP_DETAIL = "mindroom_loop_stop_detail"
 _PARTIAL_HANDOFF_SEPARATOR = "\n\nPartial text (not a final answer):\n"
 
 
@@ -503,6 +504,12 @@ class RunRecord(_RunRecordCommon):
         reason = (self.metadata or {}).get(RUN_LOOP_STOP_REASON)
         return reason if isinstance(reason, str) else None
 
+    @property
+    def loop_stop_detail(self) -> str | None:
+        """Return the diagnostic the runtime appended to the transcript, if recorded."""
+        detail = (self.metadata or {}).get(RUN_LOOP_STOP_DETAIL)
+        return detail if isinstance(detail, str) else None
+
     def terminal_answer(self, *, folded_answer: str | None = None) -> str | None:
         """Project the final own assistant message, never skipping a tool call or cut-off to find older text."""
         if self.status is not RunStatus.completed or self.error is not None or self.loop_stop_reason is not None:
@@ -528,7 +535,8 @@ class RunRecord(_RunRecordCommon):
             and (legacy := legacy_failure_text(self.content))
         ):
             return cause or legacy
-        cause = cause or self.error
+        detail = self.loop_stop_detail
+        cause = cause or self.error or detail
         if not cause and (stop := self.loop_stop_reason) is not None:
             cause = f"Run stopped: {stop}."
         if not cause:
@@ -541,8 +549,10 @@ class RunRecord(_RunRecordCommon):
             (message.meta.cut_off_text for message in reversed(self.messages) if is_own_model_message(message)),
             None,
         )
-        partial = joined_texts([self.content or "", cut_off or ""])
-        return labeled_partial(cause, partial)
+        partial = self.content or ""
+        if detail:
+            partial = "" if partial == detail else partial.removesuffix(f"{_TEXT_SEPARATOR}{detail}")
+        return labeled_partial(cause, joined_texts([partial, cut_off or ""]))
 
     def to_dict(self) -> dict[str, Any]:
         """Return the stored dict, keys in stored order, which the store splits across its run, message, and tool rows."""
@@ -639,6 +649,7 @@ def run_tool_executions(record: AnyRunRecord) -> list[ToolExecution]:
 __all__ = [
     "CHILD_BUDGET_STOP",
     "CHILD_CONTEXT_PEAK",
+    "RUN_LOOP_STOP_DETAIL",
     "RUN_LOOP_STOP_REASON",
     "AnyRunRecord",
     "FailingTool",

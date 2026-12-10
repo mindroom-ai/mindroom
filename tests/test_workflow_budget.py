@@ -12,6 +12,7 @@ import pytest
 import pytest_asyncio
 
 from mindroom.budgets.run_budget import (
+    BudgetLimit,
     RunCostBudget,
     lookup_workflow_budget_binding,
     run_cost_budget_scope,
@@ -654,6 +655,38 @@ async def test_managed_workflow_retains_decision_facts_across_restart(stack: Wor
     assert facts["child_remaining_usd"] == pytest.approx(headroom)
     assert facts["can_admit_children"] is not scoped
     assert receiver.remaining_for_child(scope) == pytest.approx(headroom)
+
+
+@pytest.mark.asyncio
+async def test_node_timeout_during_budget_wrap_up_retains_binding_stop(stack: WorkflowStack) -> None:
+    """The node reports why it ended while the workflow retains the budget decision that limited it."""
+    wrapping_up = asyncio.Event()
+
+    async def hang_during_wrap_up() -> None:
+        wrapping_up.set()
+        await asyncio.Event().wait()
+
+    model = stack.child_script(
+        calls(tool_call("text", "inspect", size=1), metrics=_usd(0.092)),
+        [Await(hang_during_wrap_up), *_turn(0.005)],
+    )
+    await _managed_budget_run(stack)
+    receipt = await stack.submit("@0", "agent", {"prompt": "Summarize"})
+    await asyncio.wait_for(wrapping_up.wait(), SETTLE_TIMEOUT_SECONDS)
+    assert not model.requests[-1].tools
+    await stack.jobs.request_cancel(
+        stack.node_job("@0").job_id,
+        adapter_patch={agent_nodes._WORKFLOW_TIMED_OUT_KEY: True},
+    )
+    settled = await stack.settled(receipt)
+    child = delegation_child(stack.node_job("@0"))
+    assert child.budget_stopped
+    assert child.budget_status is not None
+    assert settled.error is not None
+    assert settled.error["cause"] == "timeout"
+    detail = json.loads(await stack.call("workflow_read", action="node", run_id=stack.run_id, node_id=receipt.id))
+    assert detail["runtime"]["stop_reason"] == "timeout"
+    assert stack.store.get_run(stack.run_id).budget_stop == BudgetLimit("explicit_cap", 0.092, 0.10).facts()
 
 
 @pytest.mark.asyncio

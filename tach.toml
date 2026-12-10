@@ -16117,6 +16117,7 @@ from = ["mindroom.budgets.run_budget"]
 expose = [
     "BudgetLimit",
     "BudgetStatus",
+    "PendingReceipts",
     "DEFAULT_CHILD_BUDGET_FRACTION",
     "binding_budget_facts",
     "caller_budget_headroom",

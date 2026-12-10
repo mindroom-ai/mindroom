@@ -1683,6 +1683,19 @@ def test_usage_summary_scopes_by_node_to_current_generations_while_keeping_total
     assert store.usage_summary(_RUN_A).by_node["@0"]["cost_usd"] == pytest.approx(0.75)
 
 
+def test_node_usage_is_scoped_to_one_generation(open_backend_store: OpenStore, tmp_path: Path) -> None:
+    """A node read sums only the turns of that generation, including any unknown costs."""
+    store, _ = _store_with_node(open_backend_store, tmp_path)
+    store.add_usage(_RUN_A, "@0", 1, 1, 1, {"input_tokens": 100, "cost_usd": 0.50})
+    store.add_usage(_RUN_A, "@0", 2, 1, 2, {"input_tokens": 50, "cost_usd": 0.25})
+    store.add_usage(_RUN_A, "@0", 2, 2, 2, {"input_tokens": 10, "cost_usd": None})
+    store.add_usage(_RUN_A, "@1", 2, 1, 2, {"input_tokens": 20, "cost_usd": 0.10})
+
+    usage = store.node_usage(_RUN_A, "@0", 2)
+    assert (usage["input_tokens"], usage["cost_usd"], usage["cost_unknown"]) == (60, 0.25, True)
+    assert store.node_usage(_RUN_A, "@0", 3) == {}
+
+
 def test_node_previews_extracts_bounded_text_shell_and_json_and_skips_state_and_large_blobs(
     open_backend_store: OpenStore,
     tmp_path: Path,

@@ -1331,8 +1331,8 @@ async def _settle_turn(
                 state, result, error = outcome
                 if (budget_stop := child_outcome.budget_status) is not None:
                     await engine.note_node_budget_stop(run, budget_stop)
-                stop = (
-                    "cost_limit" if child_outcome.budget_stopped else child_outcome.stop_reason or child_outcome.cause
+                stop = child_outcome.cause or (
+                    "cost_limit" if child_outcome.budget_stopped else child_outcome.stop_reason
                 )
                 links = {"stop_reason": stop} if stop is not None else None
                 settled = await engine.settle_node(node, epoch, state=state, result=result, error=error, links=links)

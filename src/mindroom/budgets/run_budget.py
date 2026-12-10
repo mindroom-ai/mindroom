@@ -21,6 +21,7 @@ __all__ = [
     "DEFAULT_CHILD_BUDGET_FRACTION",
     "BudgetLimit",
     "BudgetStatus",
+    "PendingReceipts",
     "RunCostBudget",
     "RunCostMeterSnapshot",
     "WallTimeBudget",
@@ -46,7 +47,9 @@ type _BranchKey = str | _WorkflowBranch
 type _RunScope = Literal["run_cap", "session_cap"]
 _LimitingScope = Literal["child_pool", "run_cap", "explicit_cap", "branch_share", "session_cap"]
 type _ChildDecision = Literal["allow", "wrap_up", "stop"]
+type _SpendSource = tuple[Literal["own", "receipts"], str]
 type BudgetStatus = dict[str, float | bool | str | None]
+type PendingReceipts = Mapping[str, tuple[float | None, bool]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +80,19 @@ class BudgetLimit:
                 explicit_remaining_usd=self.remaining_usd,
             )
         return facts
+
+
+def _update_spend_completeness(
+    sources: set[_SpendSource],
+    key: str,
+    cost_usd: float | None,
+    *,
+    unknown: bool,
+) -> None:
+    if unknown:
+        sources.add(("own", key))
+    elif cost_usd is not None:
+        sources.discard(("own", key))
 
 
 def _tighter(left: BudgetLimit, right: BudgetLimit) -> BudgetLimit:
@@ -170,7 +186,7 @@ class RunCostBudget:
         self._workflow_scopes: dict[str, bool] = {}
         self._active: set[str] = set()
         self._wrapped: dict[str, BudgetLimit] = {}
-        self._unknown_sources: set[tuple[Literal["own", "receipts"], str]] = set()
+        self._unknown_sources: set[_SpendSource] = set()
         self._observed_total_usd: float | None = None
 
     def for_send(self, max_cost_usd: float | None, child_budget_fraction: float) -> RunCostBudget:
@@ -196,11 +212,7 @@ class RunCostBudget:
                 if is_child and key in budget._workflow_scopes:
                     continue  # A live workflow ledger already accounts for this inclusive receipt.
                 ledger = budget._child_spend if is_child else budget._spend
-                source = ("own", key)
-                if unknown:
-                    budget._unknown_sources.add(source)
-                elif cost_usd is not None:
-                    budget._unknown_sources.discard(source)
+                _update_spend_completeness(budget._unknown_sources, key, cost_usd, unknown=unknown)
                 if cost_usd is not None and cost_usd >= ledger.get(key, 0.0):
                     if parent is not None and key not in budget._branch:
                         budget._parents[key] = parent
@@ -307,22 +319,33 @@ class RunCostBudget:
         """Whether no more child work should be admitted."""
         return self.remaining_child_usd <= 0
 
-    def _pending_spend(self, receipts: Mapping[str, float] | None) -> dict[str, float]:
-        return {
-            key: max(0.0, usd - self._child_spend.get(key, 0.0))
-            for key, usd in (receipts or {}).items()
-            if key not in self._workflow_scopes
-        }
+    def _pending_spend(
+        self,
+        receipts: PendingReceipts | None,
+        *,
+        unknown_sources: set[_SpendSource] | None = None,
+    ) -> dict[str, float]:
+        """Project the known deltas and optionally update a copy of the ledger's completeness markers."""
+        pending = {}
+        for key, (usd, unknown) in (receipts or {}).items():
+            if key in self._workflow_scopes:
+                continue  # As on commit, a live workflow is already accounted for on this ledger.
+            if unknown_sources is not None:
+                _update_spend_completeness(unknown_sources, key, usd, unknown=unknown)
+            if usd is not None:
+                pending[key] = max(0.0, usd - self._child_spend.get(key, 0.0))
+        return pending
 
     def _meter_snapshot(
         self,
         scope_key: str | None,
-        pending_receipts: Mapping[str, float] | None,
+        pending_receipts: PendingReceipts | None,
     ) -> RunCostMeterSnapshot:
         with self._lock:
-            pending = sum(self._pending_spend(pending_receipts).values())
-            spent, children, own = self._totals(pending)
-            partial = bool(self._unknown_sources)
+            unknown_sources = self._unknown_sources.copy() if pending_receipts else None
+            pending = self._pending_spend(pending_receipts, unknown_sources=unknown_sources)
+            spent, children, own = self._totals(sum(pending.values()))
+            partial = bool(self._unknown_sources if unknown_sources is None else unknown_sources)
             unpriced = (
                 partial and not (self._spend or self._child_spend or pending) and self._observed_total_usd is None
             )
@@ -342,7 +365,7 @@ class RunCostBudget:
         self,
         *,
         scope_key: str | None = None,
-        pending_receipts: Mapping[str, float] | None = None,
+        pending_receipts: PendingReceipts | None = None,
     ) -> RunCostMeterSnapshot:
         """Select the tightest run and applicable child-pool bounds for the current scope."""
         meters = [ledger._meter_snapshot(scope_key, pending_receipts) for ledger, _ in self._ledgers()]
@@ -409,7 +432,7 @@ class RunCostBudget:
                 return run
         return None
 
-    def _admission_limit(self, key: str | None, scope: _RunScope, receipts: Mapping[str, float] | None) -> BudgetLimit:
+    def _admission_limit(self, key: str | None, scope: _RunScope, receipts: PendingReceipts | None) -> BudgetLimit:
         with self._lock:
             pending = self._pending_spend(receipts)
             run, pool = self._run_pool_limits(scope, pending_children=sum(pending.values()))
@@ -420,7 +443,7 @@ class RunCostBudget:
         self,
         key: str | None,
         *,
-        pending_receipts: Mapping[str, float] | None = None,
+        pending_receipts: PendingReceipts | None = None,
     ) -> BudgetLimit:
         """Read the tightest child admission bound, optionally projecting uncommitted delivery charges."""
         return min(
@@ -525,10 +548,10 @@ class RunCostBudget:
         stop: BudgetLimit | None = None,
         scope_key: str | None = None,
         admission: BudgetLimit | None = None,
-        pending_receipts: Mapping[str, float] | None = None,
+        pending_receipts: PendingReceipts | None = None,
     ) -> BudgetStatus:
         """Capture ledger facts and an optional binding decision, with scoped child admission headroom."""
-        meter = self.meter_snapshot(pending_receipts=pending_receipts)
+        meter = self.meter_snapshot(scope_key=scope_key, pending_receipts=pending_receipts)
         admission = admission or self.child_admission_limit(scope_key, pending_receipts=pending_receipts)
         return {
             "limiting_scope": "none",
@@ -547,7 +570,7 @@ class RunCostBudget:
     def child_refusal(self, scope_key: str | None = None, *, stop: BudgetLimit | None = None) -> str:
         """Return a structured refusal for the scope trying to start more child work."""
         admission = self.child_admission_limit(scope_key)
-        status = self.format_budget_status(stop=stop or admission, admission=admission)
+        status = self.format_budget_status(stop=stop or admission, scope_key=scope_key, admission=admission)
         return json.dumps({"budget_stopped": status})
 
 

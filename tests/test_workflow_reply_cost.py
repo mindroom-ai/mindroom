@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -12,6 +13,7 @@ import pytest
 import pytest_asyncio
 
 from mindroom.ai import ai_response
+from mindroom.budgets.run_budget import BudgetLimit, RunCostBudget, run_cost_budget_scope
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.models import ModelPricing
 from mindroom.constants import AI_RUN_METADATA_KEY, JOB_ACKNOWLEDGED_BY_KEY, WORKFLOW_RECEIPT_PREFIX
@@ -114,6 +116,40 @@ def _charge(stack: WorkflowStack, usd: float | None, *, unknown: bool = False) -
         {"cost_usd": usd, "cost_unknown": unknown},
         epoch=run.epoch,
     )
+
+
+@pytest.mark.parametrize("usd", [None, 0.5], ids=["unknown-only", "partially-priced"])
+async def test_staged_workflow_budget_stop_reports_incomplete_spend(stack: WorkflowStack, usd: float | None) -> None:
+    """The receiving turn sees projected spend and completeness before its job receipt commits."""
+    handle = await _started(stack)
+    run = stack.store.get_run(stack.run_id)
+    stop = BudgetLimit("explicit_cap", 0.9, 1).facts()
+    await stack.engine.note_node_budget_stop(run, stop)
+    _charge(stack, usd, unknown=True)
+    await stack.finish_attempt("Report")
+    job_id = handle["job_id"]
+    await wait_for_status(stack.jobs, job_id, "completed")
+    receiver = RunCostBudget(1)
+
+    waited = await stack.jobs.wait(job_id, owner=stack.context.execution_identity, depth=0)
+    assert waited.claim is not None
+    staging = StagedConsumptions()
+    with run_cost_budget_scope(receiver):
+        await staging.stage(stack.jobs, waited.job, waited.claim)
+        try:
+            (prepared,) = staging.prepare_values()
+            admitted = json.loads(prepared.value)["budget_stopped"]
+            assert admitted["cost_unknown"] is True
+            assert admitted["run_spend_usd"] == (usd or 0.0)
+            assert admitted["binding_spend_usd"] == 0.9
+            assert receiver.total_spend_usd == 0.0
+            assert not receiver.meter_snapshot().partial
+            await staging.commit()
+        finally:
+            await staging.release()
+
+    assert receiver.meter_snapshot().spent_usd == usd
+    assert receiver.meter_snapshot().partial
 
 
 @pytest.mark.parametrize("action", ["wait", "collect"])

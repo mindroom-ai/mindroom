@@ -888,6 +888,15 @@ class WorkflowRunStore:
         )
         return InvocationCost(math.fsum(costs) if costs else None, unknown)
 
+    def node_usage(self, run_id: str, key: str, generation: int) -> dict[str, Any]:
+        """Sum the recorded usage of just this node generation's turns."""
+        with self.read_connection() as connection:
+            rows = connection.execute(
+                "SELECT usage_json FROM workflow_usage WHERE run_id = ? AND key = ? AND generation = ? ORDER BY turn",
+                (run_id, key, generation),
+            ).fetchall()
+        return sum_usage([json.loads(row["usage_json"]) for row in rows]) if rows else {}
+
     def usage_summary(
         self,
         run_id: str,

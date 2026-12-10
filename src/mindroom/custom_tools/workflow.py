@@ -1090,12 +1090,12 @@ def _node_metadata(node: WorkflowNode) -> dict[str, object]:
 
 
 def _node_detail(store: WorkflowRunStore, node: WorkflowNode) -> dict[str, object]:
-    usage = store.usage_summary(node.run_id, current_generations={node.key: node.generation})
+    usage = store.node_usage(node.run_id, node.key, node.generation)
     return _node_metadata(node) | {
         "state": node.state.value,
         "request": node.request,
         "links": node.links,
-        "runtime": node_runtime_facts(node, usage.by_node.get(node.key, {})),
+        "runtime": node_runtime_facts(node, usage),
     }
 
 

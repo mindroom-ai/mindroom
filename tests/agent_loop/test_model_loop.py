@@ -999,6 +999,8 @@ async def test_a_tool_that_keeps_failing_is_refused_and_a_model_that_keeps_calli
     assert batches == [f"c{index}" for index in range(1, limit + 2)]
     # The refused call's tool events come right before the line, and the reply separates text after a tool event.
     assert [event.text for event in events if isinstance(event, TextDelta)][-1] == stop
+    assert record.loop_stop_reason == "failing_tool"
+    assert record.unfinished_handoff() == f"{stop}\n\nPartial text (not a final answer):\nFetching the file."
     assert record.content == f"Fetching the file.\n\n{stop}"
     assert events[-1] == LoopEnded(paused=False)
     fields = {"log_level": "warning", "entity": "code", "tool_name": "boom"}
@@ -1263,6 +1265,8 @@ async def test_a_batch_that_ignores_a_refusal_and_pauses_ends_the_run_once_its_r
     assert len(model.requests) == 1
     assert [message.content for message in messages if message.role == "tool"][-1] == "Try the mirror."
     stop = f"Stopped: tool boom failed in {MAX_CONSECUTIVE_TOOL_FAILURES} requests with no success in between."
+    assert resumed.loop_stop_reason == "failing_tool"
+    assert resumed.unfinished_handoff() == f"{stop} Its last error: bad"
     assert resumed.content == f"{stop} Its last error: bad"
     assert events[-1] == LoopEnded(paused=False)
     assert [entry["event"] for entry in logs if entry["event"].startswith("failing_tool_")] == [

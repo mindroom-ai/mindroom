@@ -376,6 +376,58 @@ def test_budget_refusal_explains_the_pool_and_lead_headroom_without_guidance() -
     }
 
 
+@pytest.mark.parametrize("refusal", [False, True], ids=["status", "refusal"])
+def test_standalone_workflow_status_has_no_child_pool_or_lead_reserve(*, refusal: bool) -> None:
+    """A standalone workflow can spend the entire cap on its nodes."""
+    budget = RunCostBudget(4)
+    budget.register_workflow_scope("workflow", parent=None, explicit_cap_usd=1, standalone=True)
+    budget.register_child("node", None, None, cap_parent="workflow")
+    budget.record_spend("node", 1, is_child=True)
+
+    status = (
+        json.loads(budget.child_refusal(scope_key="workflow"))["budget_stopped"]
+        if refusal
+        else budget.format_budget_status(scope_key="workflow")
+    )
+
+    assert status["child_pool_cap_usd"] is None
+    assert status["lead_remaining_usd"] == 0.0
+    assert status["child_remaining_usd"] == 0.0
+
+
+@pytest.mark.parametrize(
+    "receipt",
+    [(None, True), (0.0, True), (0.5, True), (None, False), (0.25, False)],
+)
+def test_pending_receipts_match_committed_spend_and_completeness(receipt: tuple[float | None, bool]) -> None:
+    """Only the ledger with a live scope deduplicates the receipt, both before and after delivery."""
+    session = RunCostBudget(2)
+    session.register_workflow_scope("live-workflow", parent=None, explicit_cap_usd=None)
+    send = session.for_send(1, 0.75)
+    send.record_spend("earlier", 0.5, is_child=True, unknown=True)
+    receipts = {"earlier": receipt, "live-workflow": (0.9, True)}
+    before = [ledger.meter_snapshot() for ledger in (send, session)]
+    projected = [ledger.meter_snapshot(pending_receipts=receipts) for ledger in (send, session)]
+    admission = send.child_admission_limit(None, pending_receipts=receipts)
+    assert [ledger.meter_snapshot() for ledger in (send, session)] == before
+
+    for key, (usd, unknown) in receipts.items():
+        send.record_spend(key, usd, is_child=True, unknown=unknown)
+
+    assert projected == [ledger.meter_snapshot() for ledger in (send, session)]
+    assert admission == send.child_admission_limit(None)
+
+
+def test_a_pending_unknown_only_receipt_has_no_priced_spend() -> None:
+    """An unpriced receipt has no subtotal until a priced entry is present, even if its price is zero."""
+    budget = RunCostBudget(1)
+    unknown_only = {"unpriced": (None, True)}
+    assert budget.meter_snapshot(pending_receipts=unknown_only).spent_usd is None
+    priced_zero = budget.meter_snapshot(pending_receipts=unknown_only | {"free": (0.0, False)})
+    assert priced_zero.spent_usd == 0.0
+    assert priced_zero.partial
+
+
 def test_session_cap_is_distinct_from_a_send_cap() -> None:
     """A bounded send can have room of its own while the session cap has already bound it."""
     session = RunCostBudget(4)

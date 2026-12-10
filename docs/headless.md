@@ -113,6 +113,8 @@ Memory and default tools are disabled, and local shell execution is not opted in
 
 Pass `goal=True` to `run_turn()`, `run_agent()`, `HeadlessSession(...)`, or `HeadlessSession.from_agent()` for a task that needs work across multiple model requests.
 Progress text does not end the turn: the agent should call `complete_goal` when it achieves the goal or is genuinely blocked, then give its final response.
+`complete_goal` accepts an optional `status` of `"achieved"`, `"partial"`, or `"blocked"`; omit it to leave the outcome unspecified.
+It returns a receipt with elapsed time, spend, and active jobs when available.
 Each goal turn needs its own completion, even when it reuses a conversation.
 If `max_model_calls` prevents another request, `stop_reason` is `"max_model_calls"`; if the tool budget leaves no room for another goal step after a text reply, the turn ends as `"completed"` even without `complete_goal`.
 `run_workflow()` is separate and does not accept `goal`.

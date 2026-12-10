@@ -98,7 +98,7 @@ from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
 from mindroom.workers.placements import dedicated_worker_placement
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+    from collections.abc import AsyncIterator, Callable, Iterator, Sequence
     from pathlib import Path
     from typing import TypeGuard
 
@@ -108,7 +108,7 @@ if TYPE_CHECKING:
     from mindroom.agent_modes import AgentMode
     from mindroom.bot import AgentBot
     from mindroom.budgets.monitor import BudgetMonitor
-    from mindroom.budgets.run_budget import BudgetStatus
+    from mindroom.budgets.run_budget import BudgetStatus, PendingReceipts
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.activity import SubagentSink
@@ -667,7 +667,7 @@ def receiving_budget_status(
     budget: RunCostBudget | None,
     *,
     scope_key: str | None,
-    pending_receipts: Mapping[str, float] | None = None,
+    pending_receipts: PendingReceipts | None = None,
 ) -> BudgetStatus:
     """Show the receiver's own ledger and scoped admission headroom."""
     if budget is None:

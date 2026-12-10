@@ -505,11 +505,10 @@ class StagedConsumptions:
         caller = {}
         if any(item.job.kind == "workflow" for item in self._items):
             receipts = {
-                key: usd
+                key: (usd, unknown)
                 for item in self._items
                 if item.job.kind == "workflow" and item.subagent_cost is not None
-                for key, usd, _ in (item.subagent_cost,)
-                if usd is not None
+                for key, usd, unknown in (item.subagent_cost,)
             }
             budget = current_run_cost_budget()
             caller = receiving_budget_status(budget, scope_key=running_child_id(), pending_receipts=receipts)

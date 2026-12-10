@@ -2005,6 +2005,26 @@ async def test_node_inspection_returns_request_result_and_error(stack: WorkflowS
 
 
 @pytest.mark.asyncio
+async def test_node_inspection_reads_usage_without_the_run_summary(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A single-node read only needs accounting for its current generation."""
+    await _started(stack)
+    await stack.result("@0", "tool", tool_args("counter", "text", size=3))
+    stack.store.add_usage(stack.run_id, "@0", 1, 2, 1, {"input_tokens": 10, "cost_usd": 0.25})
+    stack.store.add_usage(stack.run_id, "@0", 2, 1, 2, {"input_tokens": 100, "cost_usd": 0.50})
+
+    def unexpected_summary(*_args: object, **_kwargs: object) -> None:
+        msg = "Single-node inspection must not scan the run ledger"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(stack.store, "usage_summary", unexpected_summary)
+    detail = json.loads(await stack.call("workflow_read", action="node", run_id=stack.run_id, node_id="n1"))
+    assert detail["runtime"]["cost_usd"] == 0.25
+
+
+@pytest.mark.asyncio
 async def test_node_inspection_clips_long_error_messages_without_losing_the_kind(stack: WorkflowStack) -> None:
     """The error kind survives while the owner's inspection gets a bounded message."""
     await _started(stack)

@@ -22,6 +22,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from mindroom.agent_loop.tools import MAX_CONSECUTIVE_TOOL_FAILURES
 from mindroom.agents import create_agent as agents_create_agent
 from mindroom.ai import run_delegated_child_response
 from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE, queued_message_signal_context
@@ -1207,6 +1208,52 @@ async def test_a_fresh_child_s_provider_failure_reaches_its_parent_as_the_redact
     assert "example-secret" not in json.dumps(events)
     *_, output = (event for event in events if event["kind"] == "output")
     assert output["data"] == {"content": str(record["error"]).partition("\n\nPartial text")[0]}
+
+
+@pytest.mark.asyncio
+async def test_a_delegated_child_hands_over_the_failing_tool_diagnostic(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Report the breaker as the reason for failure, not as the child's partial answer."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths)
+    config.tool_approval.rules = []
+    identity = _leader_identity()
+    leader = ScriptedModel(
+        [
+            calls(tool_call("run_subagent", "delegate-0", agent_name="code", task="Write report")),
+            answer("parent result"),
+        ],
+    )
+    code = ScriptedModel(
+        [
+            calls(tool_call("write_report", f"report-{i}"), content="I will write it." if i == 0 else None)
+            for i in range(MAX_CONSECUTIVE_TOOL_FAILURES + 2)
+        ],
+    )
+    ScriptedAgents({"leader": leader, "code": code}).install(monkeypatch)
+
+    async def write_report(_self: object) -> str:
+        """Fail to write a report."""
+        msg = "Could not write: api_key=example-secret"
+        raise RuntimeError(msg)
+
+    with registered_report_tool() as report:
+        monkeypatch.setattr(report, "write_report", write_report)
+        await respond("leader", "delegate", config=config, runtime_paths=paths, identity=identity, run_id="parent-run")
+
+    parent = _parent_record(config, paths, identity, "parent-run")
+    [child] = DelegationState.from_metadata(parent.metadata).children
+    assert child.status == "failed"
+    assert child.runtime_facts["stop_reason"] == "failing_tool"
+    result = next(message.content for message in parent.messages if message.tool_call_id == "delegate-0")
+    delivered = json.loads(result)["result"]
+    cause, partial = delivered.split("\n\nPartial text (not a final answer):\n")
+    assert cause.startswith("Delegation to 'code' failed: Stopped: tool write_report failed")
+    assert "Could not write" in cause
+    assert "example-secret" not in result
+    assert partial == "I will write it."
 
 
 @pytest.mark.asyncio
