@@ -162,6 +162,7 @@ __all__ = [
     "report_child_approval_wait",
     "reported_context_peak",
     "reserve_child_turn",
+    "retained_child_own_usage",
     "running_child_id",
     "running_child_run",
     "saved_child_budget_limit",
@@ -243,10 +244,16 @@ class ChildRunObservation:
         }
         budget.restore_child_receipts(parent, receipts, unknown=self.subagent_cost.unknown)
 
-    def approval_budget_stop(self, record: RunRecord, config: Config) -> tuple[BudgetLimit, bool] | None:
+    async def approval_budget_stop(
+        self,
+        record: RunRecord,
+        config: Config,
+        paths: RuntimePaths,
+    ) -> tuple[BudgetLimit, bool] | None:
         """Check shared workflow headroom first, then the node cap, without consuming a wrap-up."""
         if (budget := current_run_cost_budget()) is not None:
-            _record_child_spend(budget, self.child, record, config)
+            _, cost, unknown = await retained_child_own_usage(self.child, record, config, paths)
+            budget.record_spend(self.child.delegation_id, cost, is_child=True, unknown=unknown)
             if (
                 self.caller_budget is not None
                 and (limit := self.caller_budget.child_admission_limit(self.caller_budget_key)).remaining_usd <= 0
@@ -626,16 +633,7 @@ async def price_child(
     paths: RuntimePaths,
 ) -> tuple[tuple[int, int] | None, float | None]:
     """Set the turn's cost from its attempts and received subagents, returning its own usage for the activity feed."""
-
-    def storage() -> ConversationStore:
-        return open_child_storage(
-            delegation_storage_config(config, child.storage_bindings),
-            paths,
-            child_execution_identity(child),
-        )
-
-    earlier_calls = await prior_provider_calls(storage, child.session_id, response.metadata, include_members=False)
-    tokens, own_usd, own_unknown = child_own_usage(response, config, earlier_calls=earlier_calls)
+    tokens, own_usd, own_unknown = await retained_child_own_usage(child, response, config, paths)
     # Keep the larger receipt subtotal: a crash can leave either the snapshot or the run row behind.
     received = SubagentCost.from_metadata(response.metadata)
     costs = (child.subagents_cost_usd, received.usd)
@@ -648,6 +646,25 @@ async def price_child(
     if budget is not None and observation is not None and observation.child is child:
         budget.record_spend(child.delegation_id, own_usd, is_child=True, unknown=own_unknown)
     return tokens, own_usd
+
+
+async def retained_child_own_usage(
+    child: DelegationChild,
+    record: RunRecord,
+    config: Config,
+    paths: RuntimePaths,
+) -> tuple[tuple[int, int] | None, float | None, bool]:
+    """Price a retained turn with its predecessors' billed attempts, which can exceed the carried metrics."""
+
+    def storage() -> ConversationStore:
+        return open_child_storage(
+            delegation_storage_config(config, child.storage_bindings),
+            paths,
+            child_execution_identity(child),
+        )
+
+    earlier_calls = await prior_provider_calls(storage, child.session_id, record.metadata, include_members=False)
+    return child_own_usage(record, config, earlier_calls=earlier_calls)
 
 
 def child_own_usage(

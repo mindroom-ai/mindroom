@@ -7,6 +7,7 @@ agent's model is scripted. A stop is orderly (`restart()`) or a kill (`kill()`),
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass, field, replace
@@ -16,6 +17,7 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 
+from mindroom.ai_run_metadata import prior_usage_by_run
 from mindroom.approval import manager as approval_manager
 from mindroom.budgets.run_budget import BudgetLimit, RunCostBudget, binding_budget_facts, lookup_workflow_budget_binding
 from mindroom.config.models import ModelConfig, ModelPricing
@@ -37,12 +39,14 @@ from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.event_journal.opening import _event_journal_sqlite_path
 from mindroom.history.storage import new_scope_session
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
+from mindroom.llm.usage import ProviderCall
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs.agent_nodes import _never_started, settle_agent
 from mindroom.workflow_runs.limits import node_generation_spend_usd, run_usage
 from mindroom.workflow_runs.models import WorkflowNode, WorkflowNodeState, WorkflowRunState
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
+from tests.providers.golden_support import pipeline_provider
 from tests.tool_job_helpers import (
     _JOB_CARD_PRINCIPAL,
     FakeApprovalTransport,
@@ -674,6 +678,77 @@ async def test_sibling_admission_prices_the_latest_attempt_after_a_model_switch(
     assert gated.node_job("@1").status == "interrupted"
     assert (binding := lookup_workflow_budget_binding(run.run_id)) is not None
     assert binding.budget.total_spend_usd == pytest.approx(1.10)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restart", [True, False], ids=["before-reopen", "before-dispatch"])
+async def test_approval_prices_billed_predecessor_after_a_model_switch(
+    gated: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    restart: bool,
+) -> None:
+    """The previous model's billed attempts can cost more than the metrics carried to the paused run."""
+    run = gated.store.get_run(gated.run_id)
+    gated.store.update_run(run.run_id, run.epoch, max_cost_usd=1.0)
+    config, paths = gated.context.config, gated.context.runtime_paths
+    config.agents["watcher"].tools = [*config.agents["watcher"].tools, "thread_model"]
+    config.agents["watcher"].allowed_subagent_models = ["default", "alternate"]
+    config.models["alternate"] = ModelConfig(provider="openai", id="alternate", pricing=ModelPricing(input=1, output=2))
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    model = gated.child_script(
+        calls(
+            tool_call("thread_model", "switch", action="switch", model_name="alternate", when="after-toolcall"),
+            metrics=usage(50_000, 0),
+        ),
+        calls(tool_call("append", "held", line="never written"), metrics=usage(400_000, 0)),
+        answer("must not resume"),
+    )
+    gated.script_agents(monkeypatch, provider=pipeline_provider)
+    held = await gated.submit("@0", "agent", _PROMPT)
+    await gated.until(lambda: cards.asked == ["held"])
+    child = delegation_child(gated.node_job("@0"))
+    paused = await recovery.paused_for_approval(child, config, paths)
+    assert paused is not None
+    [prior_id] = prior_usage_by_run(paused.metadata)
+    storage = open_child_storage(config, paths, child_execution_identity(child))
+    # Simulate a billed failed attempt retained in the usage ledger, but absent from the carried metrics.
+    call = ProviderCall(
+        provider_attempt_id="billed-retry",
+        provider="openai",
+        started_at=0,
+        duration_ms=20,
+        outcome="failed",
+        cost_usd=0.60,
+        tokens=usage(600_000, 0).tokens,
+    )
+    with storage.transaction(write=True) as connection:
+        connection.execute(
+            f"UPDATE {storage.names.usage} SET usage_data = json_insert(usage_data, '$.provider_calls[#]', json(?)) "  # noqa: S608 - storage table name
+            "WHERE session_id = ? AND run_id = ?",
+            (json.dumps(call.to_dict()), child.session_id, prior_id),
+        )
+
+    assert call in await asyncio.to_thread(
+        storage.run_provider_calls,
+        child.session_id,
+        [prior_id],
+        include_members=False,
+    )
+
+    if restart:
+        await gated.kill()
+        await gated.continue_agents()
+        await gated.until(lambda: len(cards.asked) > 1 or gated.node_job("@0").status == "cancelled")
+        assert cards.asked == ["held"]
+        assert await cards.decision("held") == "denied"
+    else:
+        await cards.decide("held")
+        await gated.settled(held)
+    assert gated.counting_tool.lines == []
+    assert len(model.requests) == 2
+    facts = delegation_child(gated.node_job("@0")).budget_status
+    assert facts is not None
+    assert (facts["binding_spend_usd"], facts["binding_cap_usd"]) == pytest.approx((1.05, 1.0))
 
 
 @pytest.mark.asyncio

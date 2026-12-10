@@ -31,12 +31,12 @@ from mindroom.delegation.lifecycle import (
     DelegationPendingError,
     NodeAdmissionRefusal,
     authorize_delegation,
-    child_own_usage,
     child_terminal_answer,
     delegation_cost_limit,
     prepare_child_turn,
     reload_stopped_child_result,
     reported_context_peak,
+    retained_child_own_usage,
 )
 from mindroom.delegation.recovery import read_child_run, retained_child_attempt
 from mindroom.delegation.state import (
@@ -287,7 +287,7 @@ class AgentRuntime:
             if record is None:
                 continue
             own, sub = _usage_turn_keys(node, turn, final=final)
-            _, cost, unknown = child_own_usage(record, self.config)
+            _, cost, unknown = await retained_child_own_usage(turn, record, self.config, self.paths)
             receipts = SubagentCost.from_metadata(record.metadata)
             key = turn.delegation_id
             if LEGACY_COST_ID in receipts.receipts:

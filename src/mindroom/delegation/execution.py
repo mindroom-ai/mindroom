@@ -414,7 +414,10 @@ async def _execute_child(  # noqa: C901, PLR0912 - fresh and retained child turn
     )
     observation.running = persisted
     observation.restore_approval_spend(carried_cost)
-    if child.workflow_run_id is not None and (stop := observation.approval_budget_stop(persisted, config)) is not None:
+    if (
+        child.workflow_run_id is not None
+        and (stop := await observation.approval_budget_stop(persisted, config, runtime_paths)) is not None
+    ):
         if job_stopped_by_shutdown():
             raise asyncio.CancelledError
         limit, workflow_scope = stop
