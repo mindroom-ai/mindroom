@@ -13,13 +13,14 @@ import pytest
 from mindroom.ai_runtime import queued_message_signal_context
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing
-from mindroom.constants import AI_RUN_METADATA_KEY, TEAM_MEMBERS_CONTENT_KEY, resolve_runtime_paths
+from mindroom.constants import TEAM_MEMBERS_CONTENT_KEY, resolve_runtime_paths
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.llm.usage import MessageMetrics, RunMetrics, TokenCounts
 from mindroom.mid_turn import MidTurnMode
 from mindroom.providers.registry import build_model_provider
 from mindroom.response_lifecycle import _Conversation
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.teams.attempt import TeamAttempt
 from mindroom.teams.presentation import TeamStreamPresentation
 from mindroom.tool_system.events import FailedReply

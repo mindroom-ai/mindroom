@@ -27,17 +27,7 @@ from mindroom.cancellation import current_task_is_process_shutdown, request_task
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, _LargeMessageStrategy
-from mindroom.constants import (
-    ACTING_REQUESTER_KEY,
-    DURABLE_DELIVERY_ID_KEY,
-    ROUTE_EVENT_TYPE,
-    SILENT_SCHEDULE_EVENT_TYPE,
-    SILENT_SCHEDULE_NO_REPLY_TOKEN,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_KEY,
-    TOOL_TRACE_CONTENT_KEY,
-    TURN_RESTRICTIONS_KEY,
-)
+from mindroom.constants import ACTING_REQUESTER_KEY, TURN_RESTRICTIONS_KEY
 from mindroom.delivery_gateway import (
     DeliveryGateway,
     DeliveryGatewayDeps,
@@ -83,6 +73,15 @@ from mindroom.matrix.large_messages import (
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.room_history_reads import UnresolvedOpaqueRoomHistoryError
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
+from mindroom.matrix_content_keys import (
+    DURABLE_DELIVERY_ID_KEY,
+    ROUTE_EVENT_TYPE,
+    SILENT_SCHEDULE_EVENT_TYPE,
+    SILENT_SCHEDULE_NO_REPLY_TOKEN,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_KEY,
+    TOOL_TRACE_CONTENT_KEY,
+)
 from mindroom.message_target import MessageTarget
 from mindroom.reply_lifecycle import NoteKind
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage

@@ -33,7 +33,7 @@ from mindroom.config.memory import MemoryConfig
 from mindroom.config.models import CompactionConfig, DefaultsConfig, ModelConfig, ModelPricing
 from mindroom.config.personal_agents import PersonalAgentRoster, PersonalAgentRosterEntry, personal_agent_roster_path
 from mindroom.config.runtime import validate_config_with_runtime
-from mindroom.constants import AI_RUN_METADATA_KEY, FORK_CONTENT_KEY, MATRIX_EVENT_ID_METADATA_KEY, SKIP_MENTIONS_KEY
+from mindroom.constants import FORK_CONTENT_KEY, SKIP_MENTIONS_KEY
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
 from mindroom.event_journal import journal
 from mindroom.event_journal.approval_signals import PausedReply
@@ -57,6 +57,7 @@ from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.providers import registry
 from mindroom.response_admission import ResponseAdmissionRefusedError
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY, MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.runtime_shutdown import ENTITY_REMOVED_SHUTDOWN, SYNC_RESTART_SHUTDOWN
 from mindroom.session_storage import summary_rows
 from mindroom.session_storage.usage_reader import _stored_usage

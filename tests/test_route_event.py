@@ -11,6 +11,7 @@ import nio  # type: ignore[import-untyped]
 import pytest
 
 from mindroom import constants
+from mindroom import matrix_content_keys as content_keys
 from mindroom.coalescing.batch import PendingEvent, build_prepared_turn, requester_coalescing_key
 from mindroom.config.triggers import GitHubEventSourceConfig
 from mindroom.conversation_resolver import MessageContext
@@ -69,8 +70,8 @@ def test_route_wire_round_trip_matches_the_existing_json() -> None:
         prompt_is_structured=True,
         extra_content={constants.MID_TURN_MODE_KEY: "steer"},
         source_content={
-            constants.ROUTE_REVISION_KEY: [42, "$edit"],
-            constants.ROUTE_DISPOSITION_KEY: SourceDisposition.GOAL_USAGE.value,
+            content_keys.ROUTE_REVISION_KEY: [42, "$edit"],
+            content_keys.ROUTE_DISPOSITION_KEY: SourceDisposition.GOAL_USAGE.value,
         },
         voice_transcripts={"$voice": "Bonjour"},
         max_bytes=MXC_TEXT_MAX_BYTES,
@@ -89,40 +90,50 @@ def test_route_wire_round_trip_matches_the_existing_json() -> None:
         [_ENTITY, _OTHER],
         "$root",
         {
-            constants.ROUTE_EVENT_TYPE: ["$voice", "$text"],
-            constants.ROUTE_HAS_MEDIA_KEY: False,
-            constants.ROUTE_TEAM_OWNER_KEY: _ENTITY,
+            content_keys.ROUTE_EVENT_TYPE: ["$voice", "$text"],
+            content_keys.ROUTE_HAS_MEDIA_KEY: False,
+            content_keys.ROUTE_TEAM_OWNER_KEY: _ENTITY,
         },
         "Réponds à ceci",
         decoded,
     )
     message = _route_as_message(parsed_route(decoded, sender=_OTHER))
-    assert message.source[constants.ROUTE_EVENT_TYPE] == ["$voice", "$text"]
-    assert message.source[constants.ROUTE_TEAM_OWNER_KEY] == _ENTITY
-    assert message.source[constants.ROUTE_HAS_MEDIA_KEY] is False
-    assert message.source["content"][constants.ROUTE_REVISION_KEY] == [42, "$edit"]
+    assert message.source[content_keys.ROUTE_EVENT_TYPE] == ["$voice", "$text"]
+    assert message.source[content_keys.ROUTE_TEAM_OWNER_KEY] == _ENTITY
+    assert message.source[content_keys.ROUTE_HAS_MEDIA_KEY] is False
+    assert message.source["content"][content_keys.ROUTE_REVISION_KEY] == [42, "$edit"]
 
 
 @pytest.mark.parametrize(
     ("content", "error", "match"),
     [
         (None, ValueError, "wrong event type or names nothing"),
-        ({constants.ROUTE_EVENT_TYPE: []}, ValueError, "wrong event type or names nothing"),
-        ({constants.ROUTE_EVENT_TYPE: {"entity": _ENTITY, "event_ids": []}}, TypeError, "does not name its responder"),
+        ({content_keys.ROUTE_EVENT_TYPE: []}, ValueError, "wrong event type or names nothing"),
         (
-            {constants.ROUTE_EVENT_TYPE: {"entity": _ENTITY, "event_ids": ["$text"], "thread_id": 3}},
+            {content_keys.ROUTE_EVENT_TYPE: {"entity": _ENTITY, "event_ids": []}},
             TypeError,
             "does not name its responder",
         ),
         (
-            {constants.ROUTE_EVENT_TYPE: {"entity": _ENTITY, "event_ids": ["$text"], "entities": [_ENTITY, _ENTITY]}},
+            {content_keys.ROUTE_EVENT_TYPE: {"entity": _ENTITY, "event_ids": ["$text"], "thread_id": 3}},
+            TypeError,
+            "does not name its responder",
+        ),
+        (
+            {
+                content_keys.ROUTE_EVENT_TYPE: {
+                    "entity": _ENTITY,
+                    "event_ids": ["$text"],
+                    "entities": [_ENTITY, _ENTITY],
+                },
+            },
             TypeError,
             "team members must be distinct Matrix user IDs",
         ),
         (
             {
-                constants.ROUTE_EVENT_TYPE: {"entity": _ENTITY, "event_ids": ["$text"]},
-                constants.ROUTE_VOICE_TRANSCRIPTS_KEY: {"$text": 3},
+                content_keys.ROUTE_EVENT_TYPE: {"entity": _ENTITY, "event_ids": ["$text"]},
+                content_keys.ROUTE_VOICE_TRANSCRIPTS_KEY: {"$text": 3},
             },
             TypeError,
             "voice transcripts must map event IDs to strings",
@@ -183,7 +194,7 @@ async def test_steward_writer_context_survives_journal_normalization(  # noqa: C
             constants.SOURCE_KIND_KEY: SCHEDULED_SOURCE_KIND,
             constants.PER_FIRE_THREAD_ROOT_KEY: True,
         }
-        extra |= {constants.SCHEDULED_MODEL_KEY: "other", constants.SCHEDULED_HISTORY_LIMIT_KEY: 3}
+        extra |= {content_keys.SCHEDULED_MODEL_KEY: "other", content_keys.SCHEDULED_HISTORY_LIMIT_KEY: 3}
         expected |= extra | {
             constants.SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
             constants.AUTOMATION_ORIGIN_KEY: SCHEDULED_SOURCE_KIND,
@@ -210,20 +221,20 @@ async def test_steward_writer_context_survives_journal_normalization(  # noqa: C
             PreparedVoiceSource.from_content(body, extra, thread_id="$root"),
         )
         if case == "voice":
-            expected[constants.ROUTE_VOICE_TRANSCRIPTS_KEY] = {event.event_id: body}
+            expected[content_keys.ROUTE_VOICE_TRANSCRIPTS_KEY] = {event.event_id: body}
     elif case == "attachment":
         attachment = _thread_upload_event("m.file", event_id="$file", origin_server_ts=1_000)
         assert is_matrix_media_dispatch_event(attachment)
         media.append(attachment)
         client.download.return_value = MagicMock(spec=nio.DownloadResponse, body=b"notes")
     elif case == "edited-steer":
-        event.source["content"][constants.ROUTE_REVISION_KEY] = [1_001, "$edit"]
-        expected[constants.ROUTE_REVISION_KEY] = [1_001, "$edit"]
+        event.source["content"][content_keys.ROUTE_REVISION_KEY] = [1_001, "$edit"]
+        expected[content_keys.ROUTE_REVISION_KEY] = [1_001, "$edit"]
         mode = MidTurnMode.STEER
         expected[constants.MID_TURN_MODE_KEY] = mode.value
     elif case == "too-large":
         body = "x" * (MXC_TEXT_MAX_BYTES + 1)
-        expected[constants.ROUTE_TOO_LARGE_KEY] = True
+        expected[content_keys.ROUTE_TOO_LARGE_KEY] = True
 
     await execute_router_relay(
         steward._turn_dispatcher.deps,
@@ -242,34 +253,34 @@ async def test_steward_writer_context_survives_journal_normalization(  # noqa: C
 
     client.room_send.assert_awaited_once()
     sent = client.room_send.await_args.kwargs
-    assert sent["message_type"] == constants.ROUTE_EVENT_TYPE
+    assert sent["message_type"] == content_keys.ROUTE_EVENT_TYPE
     wire = sent["content"]
     message = _route_as_message(parsed_route(wire, sender=client.user_id))
-    assert message.body == (constants.ROUTE_TOO_LARGE_NOTICE if case == "too-large" else body)
+    assert message.body == (content_keys.ROUTE_TOO_LARGE_NOTICE if case == "too-large" else body)
     normalized = message.source["content"]
     assert {key: normalized.get(key) for key in expected} == expected
     assert constants.HOOK_SOURCE_KEY not in wire
     assert constants.HOOK_SOURCE_KEY not in normalized
     assert (constants.TURN_RESTRICTIONS_KEY in wire) is (case in {"watch", "schedule"})
-    assert normalized[constants.ROUTE_PROMPT_STRUCTURED_KEY] is (case == "edited-steer")
+    assert normalized[content_keys.ROUTE_PROMPT_STRUCTURED_KEY] is (case == "edited-steer")
     assert normalized[constants.ORIGINAL_SENDER_KEY] == "@user:localhost"
-    assert message.source[constants.ROUTE_HAS_MEDIA_KEY] is (case == "attachment")
+    assert message.source[content_keys.ROUTE_HAS_MEDIA_KEY] is (case == "attachment")
     if case == "attachment":
         assert len(normalized[constants.ATTACHMENT_IDS_KEY]) == 1
     if case == "team":
         assert set(normalized["m.mentions"]["user_ids"]) == {healthy.matrix_id.full_id, peer.matrix_id.full_id}
-        assert message.source[constants.ROUTE_TEAM_OWNER_KEY] == wire[constants.ROUTE_EVENT_TYPE]["entity"]
+        assert message.source[content_keys.ROUTE_TEAM_OWNER_KEY] == wire[content_keys.ROUTE_EVENT_TYPE]["entity"]
     else:
-        assert constants.ROUTE_TEAM_OWNER_KEY not in message.source
-    assert {key: normalized[key] for key in wire if key not in {"body", constants.ROUTE_EVENT_TYPE}} == {
-        key: value for key, value in wire.items() if key not in {"body", constants.ROUTE_EVENT_TYPE}
+        assert content_keys.ROUTE_TEAM_OWNER_KEY not in message.source
+    assert {key: normalized[key] for key in wire if key not in {"body", content_keys.ROUTE_EVENT_TYPE}} == {
+        key: value for key, value in wire.items() if key not in {"body", content_keys.ROUTE_EVENT_TYPE}
     }
 
 
 def test_legacy_hidden_watch_route_converts_to_denials_without_a_scope() -> None:
     """A route already in a journal can still carry only the old watch hook field."""
     content = {
-        constants.ROUTE_EVENT_TYPE: {"entity": _ENTITY, "event_ids": ["$text"]},
+        content_keys.ROUTE_EVENT_TYPE: {"entity": _ENTITY, "event_ids": ["$text"]},
         constants.HOOK_SOURCE_KEY: "event_source:github:gh",
     }
     normalized = _route_as_message(parsed_route(content, sender=_OTHER)).source["content"]

@@ -17,7 +17,8 @@ import pytest
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.constants import SCHEDULED_TASK_EVENT_TYPE, resolve_runtime_paths
+from mindroom.constants import resolve_runtime_paths
+from mindroom.matrix_content_keys import SCHEDULED_TASK_EVENT_TYPE
 from mindroom.message_target import MessageTarget
 from mindroom.scheduling import runtime as scheduling_runtime
 from mindroom.scheduling import tasks as scheduling

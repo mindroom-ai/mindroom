@@ -38,14 +38,6 @@ from mindroom.ai_run_metadata import (
 )
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.cancellation import current_task_is_process_shutdown
-from mindroom.constants import (
-    AI_RUN_METADATA_KEY,
-    MATRIX_EVENT_ID_METADATA_KEY,
-    MATRIX_SEEN_EVENT_IDS_METADATA_KEY,
-    MATRIX_SOURCE_EVENT_IDS_METADATA_KEY,
-    MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY,
-    MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY,
-)
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.state import DelegationState
 from mindroom.error_handling import describe_reply_error, model_error_labels
@@ -61,6 +53,14 @@ from mindroom.llm.request_context import bind_llm_request_log_context
 from mindroom.llm.runs import RunRequirement, RunStatus, ToolExecution
 from mindroom.logging_config import get_logger
 from mindroom.owner_run_options import owner_run_metadata
+from mindroom.run_metadata_keys import (
+    AI_RUN_METADATA_KEY,
+    MATRIX_EVENT_ID_METADATA_KEY,
+    MATRIX_SEEN_EVENT_IDS_METADATA_KEY,
+    MATRIX_SOURCE_EVENT_IDS_METADATA_KEY,
+    MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY,
+    MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY,
+)
 from mindroom.tool_jobs.consumption import finalize_consumption, set_consumption_storage
 from mindroom.tool_jobs.execution_scope import owned_tool_execution
 from mindroom.tool_system.context_bound_streams import closing_async_stream, context_bound_async_stream

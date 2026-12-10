@@ -15,7 +15,6 @@ from mindroom.approval.tool_approval import tool_may_require_approval, toolkit_a
 from mindroom.approval.tool_owners import agent_rooms_preserved, check_prepared_catalog_authority
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.background_tasks import run_coroutine_until_complete
-from mindroom.constants import WORKFLOW_PEER_ACK_SEQS, WORKFLOW_PEER_CONTINUED, WORKFLOW_PEER_CONTINUED_ANSWER
 from mindroom.delegation.lifecycle import running_child_run
 from mindroom.delegation.state import child_execution_identity
 from mindroom.history.policy import resolve_history_preparation_inputs
@@ -30,6 +29,11 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import current_execution_identity, live_runtime_config
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.tool_hooks import given_secret_masker, implicit_tool_read_allowed
+from mindroom.workflow_constants import (
+    WORKFLOW_PEER_ACK_SEQS,
+    WORKFLOW_PEER_CONTINUED,
+    WORKFLOW_PEER_CONTINUED_ANSWER,
+)
 from mindroom.workflow_runs import peers
 
 if TYPE_CHECKING:

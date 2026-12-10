@@ -16,9 +16,6 @@ from mindroom.config.main import Config
 from mindroom.constants import (
     ATTACHMENT_IDS_KEY,
     ORIGINAL_SENDER_KEY,
-    ROUTE_EVENT_TYPE,
-    ROUTE_PROMPT_STRUCTURED_KEY,
-    ROUTE_VOICE_TRANSCRIPTS_KEY,
     ROUTER_AGENT_NAME,
     SKIP_MENTIONS_KEY,
     SOURCE_KIND_KEY,
@@ -31,6 +28,7 @@ from mindroom.history.types import HistoryScope
 from mindroom.llm.media import Audio
 from mindroom.matrix.identity import MatrixID
 from mindroom.matrix.thread_history_result import thread_history_result
+from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE, ROUTE_PROMPT_STRUCTURED_KEY, ROUTE_VOICE_TRANSCRIPTS_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.routing_judgment import ResponderSelection
 from mindroom.turn_policy import DispatchPlan

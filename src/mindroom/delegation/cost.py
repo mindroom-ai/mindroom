@@ -11,15 +11,14 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypedDict
 
-from mindroom.constants import (
+from mindroom.run_metadata_keys import (
     DIRECT_CHILD_RUNS_KEY,
     LEGACY_COST_ID,
     RECEIVED_DELEGATIONS_KEY,
     SUBAGENT_COST_RUN_METADATA_KEY,
     SUBAGENT_RECEIPTS_RUN_METADATA_KEY,
-    WORKFLOW_RECEIPT_PREFIX,
-    WORKFLOW_SCOPE_RECEIPT_PREFIX,
 )
+from mindroom.workflow_constants import WORKFLOW_RECEIPT_PREFIX, WORKFLOW_SCOPE_RECEIPT_PREFIX
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Iterator, Mapping

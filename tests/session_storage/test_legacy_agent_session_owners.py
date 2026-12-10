@@ -10,12 +10,13 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY, resolve_runtime_paths
+from mindroom.constants import resolve_runtime_paths
 from mindroom.history.run_visibility import replays_in_scope
 from mindroom.history.storage import remove_history_of_redacted_events
 from mindroom.history.types import HistoryScope, ScopeSummary
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord
+from mindroom.run_metadata_keys import MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.session_storage.agent_storage import create_agent_state_storage, prepare_conversation_database
 from mindroom.session_storage.legacy_agno3_conversion import migrate_conversation_storage
 from mindroom.session_storage.legacy_agno3_schema import AgnoTableNames

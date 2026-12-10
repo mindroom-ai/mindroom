@@ -289,6 +289,7 @@ Matrix sync callback
 | `script_runs/shim.py` | Import-light entry point that verifies a run's snapshot inside the script process and runs its source |
 | `script_runs/wire.py` | The primary-worker script protocol: its version, request and response models, normalized receipts, and error |
 | `script_runs/worker_client.py` | The primary's HTTP client for a worker's script routes |
+| `workflow_constants.py` | Receipt and continuation keys and local workflow storage paths |
 | `workflow_runs/models.py` | Workflow run and node records, their states, dispatch handles, and the run ID |
 | `workflow_runs/store.py` | The SQLite store of workflow runs, nodes, usage entries, and log lines, with versioned migrations, spilled large results, and the epoch that every write of an attempt must name |
 | `workflow_runs/replay.py` | Pure replay rules: a call's digest, lane keys, what a submitted call does with the node saved at its key, dirty lanes, and stale nodes |
@@ -568,6 +569,7 @@ Matrix sync callback
 | `matrix/durable_ingestion.py` | Owned Nio batch validation, journal admission, and acknowledgement |
 | `matrix/sync_continuity.py` | Durable pending join-fence persistence |
 | `matrix/journal_ingress.py` | Typed event classification and replay parsing using Nio provenance |
+| `matrix_content_keys.py` | Matrix wire keys and values for routing, scheduling, stream status, and rich message content |
 | `matrix/message_content.py` | Canonical extraction and sidecar resolution for received Matrix messages and edits |
 | `matrix/message_builder.py` | Message content building helpers |
 | `matrix/inline_dollar_math.py` | Inline dollar math and currency boundary matching for formatted messages |
@@ -739,6 +741,7 @@ Matrix sync callback
 | `agent_loop/helper.py` | `complete_prompt`: one helper request, without the caller's tools, whose system message is its instructions as written, optionally read into a schema, with the call's content-free usage (`HelperUsage`), which the caller records through `helper_usage.py` |
 | `agent_loop/output_limit.py` | `OutputLimitPolicy`: answers cut-off tool calls without running them and retries empty cut-off responses, with a shared per-run retry budget |
 | `constants.py` | Shared constants, paths, and environment variable defaults |
+| `run_metadata_keys.py` | Keys shared by stored run metadata and the Matrix run summary |
 | `error_handling.py` | User-friendly error message extraction |
 | `authorization.py` | Sender and per-agent authorization checks |
 | `room_agent_access.py` | The room access check the worker Computer and plugin routes share, and each admitted agent's workspace root and file and terminal access for one caller in one room |

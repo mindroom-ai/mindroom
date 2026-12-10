@@ -20,12 +20,13 @@ from typing import TYPE_CHECKING, Any
 
 import nio
 
-from mindroom.constants import AGENT_AUTHORED_KEY, ROUTE_REVISION_KEY
+from mindroom.constants import AGENT_AUTHORED_KEY
 from mindroom.logging_config import get_logger
 from mindroom.matrix.media import decrypt_media_bytes, download_mxc_bytes
 from mindroom.matrix.provenance import PROVENANCE_CONTENT_KEYS
 from mindroom.matrix.sidecar_content import sidecar_content_to_resolve, sidecar_mxc_url
 from mindroom.matrix.visible_body import has_trusted_stream_body_metadata, visible_body_from_content
+from mindroom.matrix_content_keys import ROUTE_REVISION_KEY
 from mindroom.matrix_identifiers import has_agent_username
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY
 from mindroom.tool_system.events import tool_markers_in_text

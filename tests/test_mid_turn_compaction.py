@@ -25,11 +25,6 @@ from mindroom.approval.receipt import approval_receipt_hook
 from mindroom.approval.receipt_readers import approval_receipt_context
 from mindroom.automations.steps import AUTOMATION_HOOK_PREFIX
 from mindroom.config.models import CompactionConfig, ModelConfig, ToolConfigEntry
-from mindroom.constants import (
-    HOOK_SOURCE_RUN_METADATA_KEY,
-    MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY,
-    TURN_INTENT_RUN_METADATA_KEY,
-)
 from mindroom.custom_tools.compact_context import CompactContextTools
 from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.event_journal.approval_calls import approval_arguments_digest
@@ -101,6 +96,11 @@ from mindroom.providers.openai.responses_wire import ResponsesWire, conversation
 from mindroom.providers.openai.settings import ResponsesSettings
 from mindroom.providers.session_prompt import answer_of, plan_continuation
 from mindroom.response_turn import TurnSinks
+from mindroom.run_metadata_keys import (
+    HOOK_SOURCE_RUN_METADATA_KEY,
+    MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY,
+    TURN_INTENT_RUN_METADATA_KEY,
+)
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage, create_state_storage
 from mindroom.session_storage.schema import quote_identifier

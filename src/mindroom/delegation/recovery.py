@@ -8,7 +8,6 @@ from functools import partial
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.ai_run_metadata import prior_usage_by_run
-from mindroom.constants import LEGACY_COST_ID
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.hooks import after_delegation
@@ -37,6 +36,7 @@ from mindroom.history.session_context import create_scope_session_storage
 from mindroom.history.storage import new_scope_session
 from mindroom.history.types import HistoryScope
 from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.run_metadata_keys import LEGACY_COST_ID
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.tool_jobs.control import job_stopped_by_shutdown
 from mindroom.tool_jobs.instances import get_background_runtime

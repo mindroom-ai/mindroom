@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from mindroom.agent_loop.output_limit import OutputLimitPolicy
-from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.history import message_content
 from mindroom.history.interrupted_replay import (
     _build_interrupted_replay_run,
@@ -38,6 +37,7 @@ from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message, included_in_summary_input, is_continuation_notice
 from mindroom.llm.runs import AnyRunRecord, RunRecord, RunStatus, TeamRunRecord
 from mindroom.media_inputs import MediaInputs
+from mindroom.run_metadata_keys import MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.session_storage.types import ConversationSession
 from tests.llm.agno_dict_helpers import stored_run_record
 from tests.session_storage.goldens import LEGACY_AGNO3, loaded_sessions

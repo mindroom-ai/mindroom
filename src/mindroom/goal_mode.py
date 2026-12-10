@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 
-from mindroom.constants import OWNER_RUN_METADATA_KEY
+from mindroom.run_metadata_keys import OWNER_RUN_METADATA_KEY
 from mindroom.tool_system.owner_tools import OwnerToolOffer
 from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction, ToolGate, ToolOutcome
 from mindroom.tool_system.tool_schema import closed_parameters

@@ -12,7 +12,8 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
-from mindroom.constants import (
+from mindroom.llm.runs import RunRecord, TeamRunRecord
+from mindroom.run_metadata_keys import (
     MATRIX_EVENT_ID_METADATA_KEY,
     MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
     MATRIX_SEEN_EVENT_IDS_METADATA_KEY,
@@ -20,7 +21,6 @@ from mindroom.constants import (
     MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY,
     MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY,
 )
-from mindroom.llm.runs import RunRecord, TeamRunRecord
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence

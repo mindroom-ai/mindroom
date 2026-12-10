@@ -22,7 +22,6 @@ from nio.crypto.attachments import encrypt_attachment
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.config.main import Config
-from mindroom.constants import STREAM_STATUS_COMPLETED, STREAM_STATUS_KEY, STREAM_STATUS_PENDING
 from mindroom.event_journal import journal, views
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.models import DepartureSource, EventClass, EventKind, HydrationPolicy
@@ -36,6 +35,7 @@ from mindroom.matrix.conversation_hydration import (
 )
 from mindroom.matrix.conversation_reads import ConversationReader
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix_content_keys import STREAM_STATUS_COMPLETED, STREAM_STATUS_KEY, STREAM_STATUS_PENDING
 from mindroom.thread_export import projected_history
 from mindroom.thread_export.models import ThreadExportRoom, ThreadExportSource, ThreadExportTarget
 from mindroom.thread_export.projected_history import (

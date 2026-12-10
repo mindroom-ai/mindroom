@@ -12,13 +12,18 @@ from dataclasses import asdict, dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
-from mindroom import constants
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.event_journal import turn_rows
 from mindroom.event_journal.legacy_ledger import import_legacy_ledger_file, legacy_summary_sources
 from mindroom.history.session_context import load_scope_session_from_storage, load_scrubbed_scope_session
 from mindroom.history.storage import remove_runs_answering
 from mindroom.logging_config import get_logger
+from mindroom.run_metadata_keys import (
+    MATRIX_SOURCE_EVENT_IDS_METADATA_KEY,
+    MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY,
+    MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY,
+    MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY,
+)
 from mindroom.turn_record import (
     PreparedVoiceSource,
     RevisionSnapshotChangedError,
@@ -676,14 +681,14 @@ class TurnStore:
         if not turn_record.source_event_ids:
             return None
         metadata: dict[str, Any] = {
-            constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: list(turn_record.source_event_ids),
+            MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: list(turn_record.source_event_ids),
         }
         if turn_record.discovery_event_ids:
-            metadata[constants.MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY] = list(turn_record.discovery_event_ids)
+            metadata[MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY] = list(turn_record.discovery_event_ids)
         if turn_record.source_event_prompts is not None:
-            metadata[constants.MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY] = dict(turn_record.source_event_prompts)
+            metadata[MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY] = dict(turn_record.source_event_prompts)
         if turn_record.source_event_revisions is not None:
-            metadata[constants.MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY] = {
+            metadata[MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY] = {
                 event_id: list(revision) for event_id, revision in turn_record.source_event_revisions.items()
             }
         if turn_record.requester_id is not None:

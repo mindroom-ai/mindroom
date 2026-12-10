@@ -16,12 +16,13 @@ import aiohttp
 import nio
 
 from mindroom.call_transcripts.service import iso_time
-from mindroom.constants import CALL_CONTENT_KEY, CALL_TRANSCRIPT_CONTENT_KEY, SKIP_MENTIONS_KEY
+from mindroom.constants import SKIP_MENTIONS_KEY
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import build_edit_event_content, send_message_result
 from mindroom.matrix.message_builder import build_message_content
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.room_power import privileged_creators, send_power_level, user_power_level
+from mindroom.matrix_content_keys import CALL_CONTENT_KEY, CALL_TRANSCRIPT_CONTENT_KEY
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping

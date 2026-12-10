@@ -18,10 +18,7 @@ from mindroom.constants import (
     HOOK_MESSAGE_RECEIVED_DEPTH_KEY,
     HOOK_SOURCE_KEY,
     ORIGINAL_SENDER_KEY,
-    ROUTE_EVENT_TYPE,
     ROUTER_AGENT_NAME,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_KEY,
 )
 from mindroom.contacts.turns import contact_admission, contact_room
 from mindroom.dispatch_handoff import dispatch_prompt_for_event
@@ -41,6 +38,7 @@ from mindroom.entity_resolution import entity_identity_registry
 from mindroom.logging_config import get_logger
 from mindroom.matrix.event_info import EventInfo, reply_to_event_id_from_content
 from mindroom.matrix.guarded_rooms import guarded_room
+from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE, STREAM_STATUS_COMPLETED, STREAM_STATUS_KEY
 from mindroom.requester_identity import (
     is_access_checked_requester_id,
     is_historical_managed_entity_id,

@@ -25,7 +25,6 @@ from mindroom.constants import (
     HOOK_SOURCE_KEY,
     ORIGINAL_SENDER_KEY,
     SOURCE_KIND_KEY,
-    TODO_POKE_CONTENT_KEY,
     TURN_RESTRICTIONS_KEY,
 )
 from mindroom.custom_tools.todo import TodoTools
@@ -48,6 +47,7 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.large_messages import prepare_large_message
 from mindroom.matrix.provenance import stamped
+from mindroom.matrix_content_keys import TODO_POKE_CONTENT_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration.todo_poke_runtime import TodoPokeRuntimeCoordinator
 from mindroom.orchestrator import _MultiAgentOrchestrator

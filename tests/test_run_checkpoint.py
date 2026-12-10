@@ -24,12 +24,7 @@ from mindroom.cancellation import request_task_cancel
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.constants import (
-    AI_RUN_METADATA_KEY,
-    CONTINUED_RUNS_METADATA_KEY,
-    MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
-    resolve_runtime_paths,
-)
+from mindroom.constants import resolve_runtime_paths
 from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
 from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT
@@ -78,6 +73,11 @@ from mindroom.providers.claude_wire_blocks import CLAUDE_BLOCKS_KEY
 from mindroom.providers.gemini.wire import MediaRoute, format_contents
 from mindroom.reply_turn.enrichment import interrupted_attempt_model_prompt
 from mindroom.response_turn import TurnSinks, build_matrix_run_metadata
+from mindroom.run_metadata_keys import (
+    AI_RUN_METADATA_KEY,
+    CONTINUED_RUNS_METADATA_KEY,
+    MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
+)
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.store import persist_to

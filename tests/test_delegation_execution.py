@@ -33,7 +33,7 @@ from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, CompactionConfig, DefaultsConfig, ModelConfig, ModelPricing
-from mindroom.constants import SUBAGENT_COST_RUN_METADATA_KEY, subagent_sessions_dir
+from mindroom.constants import subagent_sessions_dir
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation import activity, execution, lifecycle
 from mindroom.delegation.cost import SubagentCost, receipts_metadata, receiving_subagent_cost, stored_receipts
@@ -54,6 +54,7 @@ from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecor
 from mindroom.llm.usage import RunMetrics, TokenCounts
 from mindroom.prompts import QUEUED_MESSAGE_NOTICE_TEXT
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
+from mindroom.run_metadata_keys import SUBAGENT_COST_RUN_METADATA_KEY
 from mindroom.session_storage.agent_storage import create_session_storage, create_state_storage
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.schema import TableNames, quote_identifier

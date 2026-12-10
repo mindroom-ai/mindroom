@@ -11,17 +11,19 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.matrix import MindRoomUserConfig
 from mindroom.constants import (
-    NON_TURN_META_NOTICE_CONTENT_KEYS,
     ROUTER_AGENT_NAME,
     SOURCE_KIND_KEY,
     TEAM_MEMBERS_CONTENT_KEY,
-    THREAD_SUMMARY_CONTENT_KEY,
-    TODO_POKE_CONTENT_KEY,
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
     VOICE_TRANSCRIPT_KEY,
 )
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
+from mindroom.matrix_content_keys import (
+    NON_TURN_META_NOTICE_CONTENT_KEYS,
+    THREAD_SUMMARY_CONTENT_KEY,
+    TODO_POKE_CONTENT_KEY,
+)
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.thread_utils import (
     analyze_message_mentions,

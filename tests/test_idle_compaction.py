@@ -35,7 +35,6 @@ from mindroom.config.models import (
     ModelConfig,
 )
 from mindroom.config.participation import ParticipationConfig
-from mindroom.constants import AI_RUN_METADATA_KEY, MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal.approval_signals import PausedReply
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
@@ -83,6 +82,7 @@ from mindroom.providers.registry import build_model_provider
 from mindroom.response_admission import ResponseAdmissionGate
 from mindroom.response_lifecycle import ResponseLifecycleCoordinator
 from mindroom.response_sources import Owned
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY, MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.session_storage.schema import quote_identifier
 from mindroom.session_storage.types import ConversationSession
 from mindroom.thread_tags import RESOLVED_THREAD_TAG, THREAD_TAGS_EVENT_TYPE

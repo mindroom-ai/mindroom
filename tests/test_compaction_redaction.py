@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from mindroom import constants
+from mindroom import run_metadata_keys
 from mindroom.history.storage import (
     _read_scope_history_event_ids,
     _remove_redacted_event_from_history,
@@ -80,8 +80,8 @@ def _run(run_id: str) -> RunRecord:
         content=f"answer {run_id}",
         messages=[Message(role="user", content=f"question {run_id}")],
         metadata={
-            constants.MATRIX_EVENT_ID_METADATA_KEY: f"${run_id}",
-            constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: [f"${run_id}"],
+            run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: f"${run_id}",
+            run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: [f"${run_id}"],
         },
     )
 
@@ -136,12 +136,12 @@ def test_a_compacted_run_counts_as_seen_what_it_counted_while_loaded(storage: Co
     """
     run = _run("r1")
     assert run.metadata is not None
-    run.metadata[constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY] = ["$coalesced"]
+    run.metadata[run_metadata_keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY] = ["$coalesced"]
     session = seed_session(storage, _agent_session([run, _run("r2")]))
     seen_while_loaded = read_scope_seen_event_ids(storage, _stored(storage))
     compact_runs(storage, session, ["r1"], "summary of r1")
 
-    assert constants.MINDROOM_HISTORY_METADATA_KEY not in (_stored(storage).metadata or {})
+    assert run_metadata_keys.MINDROOM_HISTORY_METADATA_KEY not in (_stored(storage).metadata or {})
     assert read_scope_seen_event_ids(storage, _stored(storage)) == seen_while_loaded == {"$r1", "$r2"}
     assert _redact(storage, _stored(storage), "$coalesced")
     assert _summary(_stored(storage)) is None
@@ -191,7 +191,7 @@ def test_compacted_history_that_read_a_redacted_event_is_found_and_removed(stora
     """A message a compacted run read only as context still marks that history, and its removal syncs the session."""
     run = _run("r1")
     assert run.metadata is not None
-    run.metadata[constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY] = ["$context", "$r1"]
+    run.metadata[run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY] = ["$context", "$r1"]
     session = seed_session(storage, _agent_session([run, _run("r2")]))
     compact_runs(storage, session, ["r1"], "summary that quotes the context")
     loaded = _stored(storage)
@@ -208,7 +208,7 @@ def test_history_event_ids_include_compacted_sources_and_paused_runs(storage: Co
     """Redaction finds a coalesced source compaction folded and a run paused for approval."""
     coalesced = _run("r1")
     assert coalesced.metadata is not None
-    coalesced.metadata[constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY] = ["$coalesced"]
+    coalesced.metadata[run_metadata_keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY] = ["$coalesced"]
     paused = _run("r3")
     paused.status = RunStatus.paused
     session = seed_session(
@@ -311,7 +311,7 @@ def test_retirement_survives_a_later_cut(open_legacy: Callable[[ConversationSess
     cancelled = _run("c1")
     cancelled.status = RunStatus.cancelled
     assert cancelled.metadata is not None
-    cancelled.metadata[constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY] = ["$c1", "$late-redaction"]
+    cancelled.metadata[run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY] = ["$c1", "$late-redaction"]
     legacy = _legacy_session(["r1", "r2", "r3"], "legacy summary", ["$legacy"])
     first, *rest = legacy.runs
     legacy.runs = [first, cancelled, *rest]

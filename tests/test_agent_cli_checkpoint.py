@@ -21,13 +21,13 @@ from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.agent_cli.session import CliTurnOwner
 from mindroom.agent_cli.shell_contract import AgentCliShellEnv
 from mindroom.agent_loop.tools import _NO_OUTPUT_TEXT, PlannedCall
-from mindroom.constants import SUBAGENT_COST_RUN_METADATA_KEY
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT, recover_interrupted_run
 from mindroom.history.run_visibility import is_model_history_visible_run
 from mindroom.llm.media import Audio, Image
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
+from mindroom.run_metadata_keys import SUBAGENT_COST_RUN_METADATA_KEY
 from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.store import ConversationStore, persist_to, write_with_session_state
 from mindroom.session_storage.types import ConversationSession, session_state_snapshot

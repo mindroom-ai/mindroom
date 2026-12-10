@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from mindroom import _headless_workflow, agents, headless
-from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.delegation.cost import received_delegation_ids, stored_receipts
 from mindroom.event_journal.store import EventJournalStore, ToolJobStore
 from mindroom.headless import HeadlessSession
@@ -29,6 +28,7 @@ from mindroom.llm.provider import ModelIdentity
 from mindroom.llm.request_context import bind_llm_request_log_context
 from mindroom.llm.runs import RunStatus
 from mindroom.redaction import REDACTED
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.shell.supervisor import background_script_supervision_supported
 from mindroom.tool_jobs import detached, execution

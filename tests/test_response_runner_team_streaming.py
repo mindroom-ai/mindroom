@@ -19,10 +19,7 @@ from mindroom.cancellation import (
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.constants import (
-    MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
-    ROUTER_AGENT_NAME,
-)
+from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.conversation_state_writer import ConversationStateWriter, ConversationStateWriterDeps
 from mindroom.delivery_gateway import DeliveryGateway
 from mindroom.final_delivery import (
@@ -53,6 +50,7 @@ from mindroom.response_turn import (
     TurnPartialSnapshot,
     stream_response_turn,
 )
+from mindroom.run_metadata_keys import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
 from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN
 from mindroom.session_storage.types import ConversationSession
 from mindroom.streaming import StreamCompletion, StreamingDeliveryError

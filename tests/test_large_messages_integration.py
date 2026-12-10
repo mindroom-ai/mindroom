@@ -11,15 +11,7 @@ import nio
 import pytest
 
 from mindroom.config.models import DefaultsConfig
-from mindroom.constants import (
-    AI_RUN_METADATA_KEY,
-    REASONING_CONTENT_KEY,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_STREAMING,
-    RuntimePaths,
-    resolve_runtime_paths,
-)
-from mindroom.constants import TOOL_TRACE_CONTENT_KEY as _TOOL_TRACE_KEY
+from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.llm.events import ToolCompleted, ToolStarted
 from mindroom.llm.runs import ToolExecution
 from mindroom.matrix.client_delivery import edit_message_result, send_message_result
@@ -33,7 +25,10 @@ from mindroom.matrix.large_messages import (
 from mindroom.matrix.message_builder import markdown_to_html
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
+from mindroom.matrix_content_keys import REASONING_CONTENT_KEY, STREAM_STATUS_KEY, STREAM_STATUS_STREAMING
+from mindroom.matrix_content_keys import TOOL_TRACE_CONTENT_KEY as _TOOL_TRACE_KEY
 from mindroom.message_target import MessageTarget
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.streaming import (
     _StreamingResponse,
     send_streaming_response,

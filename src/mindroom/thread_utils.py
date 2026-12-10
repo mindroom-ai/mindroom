@@ -12,11 +12,8 @@ from mindroom.commands.parsing import command_input, command_parser, goal_has_ta
 from mindroom.constants import (
     COPIED_MENTIONS_KEY,
     EXACT_MENTIONS_KEY,
-    NON_TURN_META_NOTICE_CONTENT_KEYS,
     ROUTER_AGENT_NAME,
     TEAM_MEMBERS_CONTENT_KEY,
-    THREAD_SUMMARY_CONTENT_KEY,
-    TODO_POKE_CONTENT_KEY,
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
     VOICE_TRANSCRIPT_KEY,
     WAKE_MENTIONED_KEY,
@@ -27,6 +24,11 @@ from mindroom.entity_resolution import entity_identity_registry, persisted_owner
 from mindroom.matrix.mentions import resolve_mentioned_user_ids_from_text
 from mindroom.matrix.room_membership import cached_joined_member_ids, room_membership_is_complete
 from mindroom.matrix.visible_body import skips_mentions, visible_content_from_content
+from mindroom.matrix_content_keys import (
+    NON_TURN_META_NOTICE_CONTENT_KEYS,
+    THREAD_SUMMARY_CONTENT_KEY,
+    TODO_POKE_CONTENT_KEY,
+)
 from mindroom.requester_identity import is_human_requester_id, resolve_human_requester_alias
 
 if TYPE_CHECKING:

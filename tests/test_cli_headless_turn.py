@@ -23,10 +23,10 @@ from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.cli import headless_runs, headless_worker
 from mindroom.cli.headless_turn import _result_fields
 from mindroom.config.main import Config
-from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.history.runtime import finalize_history_preparation
 from mindroom.providers import registry
 from mindroom.providers.openai.responses import ResponsesAdapter
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.runtime_env_policy import CONTROL_STATE_PATH_ENV
 from tests.budget_helpers import priced_model
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call

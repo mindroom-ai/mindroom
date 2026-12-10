@@ -55,13 +55,6 @@ from mindroom.attachments.storage import load_attachment, parent_attachment_refs
 from mindroom.authorization import is_sender_allowed_for_entity_replies_in_room
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.cancellation import classify_cancel_source, current_task_is_process_shutdown
-from mindroom.constants import (
-    COMPACTIONS_CONTENT_KEY,
-    RESOLVED_IN_TURN_KEY,
-    STREAM_STATUS_APPROVAL_PENDING,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_PENDING,
-)
 from mindroom.contacts.turns import contact_admission
 from mindroom.delegation.recovery import cancel_approval_delegations
 from mindroom.delivery_gateway import (
@@ -107,6 +100,13 @@ from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.presence import should_use_streaming
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.thread_forks import fork_parent_scopes
+from mindroom.matrix_content_keys import (
+    COMPACTIONS_CONTENT_KEY,
+    RESOLVED_IN_TURN_KEY,
+    STREAM_STATUS_APPROVAL_PENDING,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_PENDING,
+)
 from mindroom.post_response_effects import ResponseOutcome
 from mindroom.reply_lifecycle import ApprovalFailureKind, NoteKind
 from mindroom.reply_presentation import (

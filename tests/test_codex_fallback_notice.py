@@ -17,7 +17,7 @@ from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.models import ModelConfig
 from mindroom.config.participation import ParticipationConfig
-from mindroom.constants import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY, resolve_runtime_paths
+from mindroom.constants import resolve_runtime_paths
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.error_handling import describe_reply_error
 from mindroom.event_journal.approval_calls import CallKey
@@ -39,6 +39,7 @@ from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.reply_lifecycle import SpanOutcome
 from mindroom.response_sources import Owned
 from mindroom.response_turn import CompletedAttempt, TurnResume, TurnSinks
+from mindroom.run_metadata_keys import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
 from mindroom.runtime_shutdown import CONFIG_RELOAD_SHUTDOWN, ShutdownBudget
 from mindroom.turn_origin import TurnIntent, classify_turn_origin
 from tests.bot_helpers import (

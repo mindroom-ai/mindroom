@@ -24,7 +24,6 @@ from mindroom.active_runs import pause_current_active_run
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.constants import ROOM_THREAD_MODE_EVENT_TYPE
 from mindroom.custom_tools.attachment_helpers import resolve_requested_room_id, room_access_allowed
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.custom_tools.matrix_room import MatrixRoomTools
@@ -38,6 +37,7 @@ from mindroom.matrix import room_thread_reads
 from mindroom.matrix.client_visible_messages import RawRoomEventResponse, ResolvedVisibleMessage, latest_visible_sources
 from mindroom.matrix.room_thread_pages import RoomThreadsPageError
 from mindroom.matrix.state import MatrixState
+from mindroom.matrix_content_keys import ROOM_THREAD_MODE_EVENT_TYPE
 from mindroom.message_target import MessageTarget
 from mindroom.reactive_triggers.store import ReactiveTriggerStore
 from mindroom.tool_system.metadata import get_tool_by_name

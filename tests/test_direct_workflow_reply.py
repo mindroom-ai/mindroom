@@ -13,7 +13,7 @@ import pytest
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.models import ModelConfig, ModelPricing
-from mindroom.constants import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY, TURN_RESTRICTIONS_KEY
+from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
 from mindroom.history.run_visibility import replays_in_scope
 from mindroom.hooks.context import ToolAfterCallContext, ToolBeforeCallContext, ToolEnvironmentContext
@@ -31,6 +31,7 @@ from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_run
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.reply_lifecycle import ReplyState, SpanKind
+from mindroom.run_metadata_keys import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
 from mindroom.script_runs.manager import ScriptRuntimeNotReadyError
 from mindroom.script_runs.reasons import RUNTIME_SHUTDOWN
 from mindroom.tool_jobs.instances import tool_job_instance

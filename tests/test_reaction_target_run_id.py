@@ -11,7 +11,6 @@ import pytest
 
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.conversation_resolver import ConversationResolver, ConversationResolverDeps
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.event_journal.identity import journal_principal_id
@@ -27,6 +26,7 @@ from mindroom.matrix.identity import MatrixID
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.matrix.relation_lookup import RelationLookup
 from mindroom.reaction_dispatch import ReactionDispatcher, ReactionDispatcherDeps
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.turns.facts import IngressFacts
 from tests.bot_helpers import _hook_plugin
 from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths

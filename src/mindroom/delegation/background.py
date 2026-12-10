@@ -6,7 +6,6 @@ from dataclasses import asdict, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
-from mindroom.constants import JOB_ACKNOWLEDGED_BY_KEY, LEGACY_COST_ID, WORKFLOW_RECEIPT_PREFIX
 from mindroom.delegation.audit import child_record_receipt
 from mindroom.delegation.cost import SubagentCost, carried_subagent_cost
 from mindroom.delegation.lifecycle import child_tool_result
@@ -14,8 +13,10 @@ from mindroom.delegation.sessions import SubagentSessionError, subagent_recovery
 from mindroom.delegation.state import TERMINAL_CHILD_STATUSES, DelegationChild, interrupted_by_restart
 from mindroom.event_journal.tool_jobs import job_delegation_id_from_payload
 from mindroom.logging_config import get_logger
+from mindroom.run_metadata_keys import LEGACY_COST_ID
 from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload
 from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, JobRecoveryBlockedError, JobSpec
+from mindroom.workflow_constants import JOB_ACKNOWLEDGED_BY_KEY, WORKFLOW_RECEIPT_PREFIX
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence

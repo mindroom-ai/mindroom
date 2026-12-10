@@ -12,7 +12,6 @@ import pytest
 from mindroom.agent_loop.model_loop import LoopHooks
 from mindroom.automations.steps import AUTOMATION_HOOK_PREFIX
 from mindroom.config.models import ModelConfig
-from mindroom.constants import HOOK_SOURCE_RUN_METADATA_KEY, TURN_INTENT_RUN_METADATA_KEY
 from mindroom.history.conversation_text import utterances
 from mindroom.history.native_compaction_hook import native_compaction_after_turn_hook
 from mindroom.history.request_size import RequestSizer
@@ -34,6 +33,7 @@ from mindroom.native_compaction import (
     native_replay,
 )
 from mindroom.prompt_message_tags import render_msg_tag
+from mindroom.run_metadata_keys import HOOK_SOURCE_RUN_METADATA_KEY, TURN_INTENT_RUN_METADATA_KEY
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_origin import TurnIntent
 from tests.agent_loop.helpers import echo, gated, run_loop, spec, toolkit

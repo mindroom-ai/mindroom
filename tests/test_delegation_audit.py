@@ -14,7 +14,6 @@ from mindroom.ai_run_metadata import build_ai_run_metadata_content, with_prior_u
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, AgentPrivateKnowledgeConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.delegation import records
 from mindroom.delegation.audit import finish_child_record, record_child_response, start_child_record
 from mindroom.delegation.lifecycle import (
@@ -38,6 +37,7 @@ from mindroom.llm.messages import Message
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import CHILD_BUDGET_STOP, CHILD_CONTEXT_PEAK, RunRecord, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import MessageMetrics, RunMetrics, TokenCounts
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.worker_routing import (

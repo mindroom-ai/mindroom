@@ -3,13 +3,8 @@
 from collections.abc import Mapping
 from typing import Any
 
-from mindroom.constants import (
-    CONFIG_CONFIRMATION_REACTION_KEY,
-    SILENT_SCHEDULE_CLEARTEXT_KEY,
-    STREAM_STATUS_KEY,
-    SUPPRESS_PUSH_KEY,
-    VISIBLE_ROUTER_VOICE_ECHO_KEY,
-)
+from mindroom.constants import CONFIG_CONFIRMATION_REACTION_KEY, VISIBLE_ROUTER_VOICE_ECHO_KEY
+from mindroom.matrix_content_keys import SILENT_SCHEDULE_CLEARTEXT_KEY, STREAM_STATUS_KEY, SUPPRESS_PUSH_KEY
 
 __all__ = ["encryption_visible_metadata"]
 

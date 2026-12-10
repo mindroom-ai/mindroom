@@ -9,7 +9,6 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
-from mindroom import constants
 from mindroom.ai_runtime import bind_mid_turn_gate, queued_message_signal_context
 from mindroom.background_tasks import create_background_task
 from mindroom.bot_runtime_view import RunPhase
@@ -50,6 +49,7 @@ from mindroom.hooks.types import (
     TurnOutcome,
 )
 from mindroom.logging_config import get_logger
+from mindroom.matrix_content_keys import is_silent_schedule_no_report_response
 from mindroom.message_target import ResponseLifecycleKey
 from mindroom.mid_turn import MidTurnMode, MidTurnOutcome, QueuedMessage, message_text_for_judgment
 from mindroom.post_response_effects import apply_post_response_effects
@@ -1133,7 +1133,7 @@ async def answer_suppression(
         no_report_text = draft.response_text
         if draft.tool_trace:
             no_report_text = strip_matching_visible_tool_markers(no_report_text, draft.tool_trace)
-        if constants.is_silent_schedule_no_report_response(no_report_text):
+        if is_silent_schedule_no_report_response(no_report_text):
             suppression = Suppression.SILENT_NO_REPORT
     if suppression is None and identity.contact_turn:
         suppression = Suppression.CONTACT_TURN
