@@ -21,6 +21,7 @@ from mindroom.requester_identity import is_access_checked_requester_id, resolve_
 
 if TYPE_CHECKING:
     from mindroom.api.app_state import EmbeddedRuntime
+    from mindroom.api.config_lifecycle import ApiSnapshot
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
@@ -63,6 +64,7 @@ def _visible_agents(
         generated = config.generated_agent(name)
         if generated is not None and requester not in (config.generated_agent_owners(name) or ()):
             continue
+        membership_pending = False
         try:
             allowed = is_sender_allowed_for_responder(
                 user_id,
@@ -74,8 +76,8 @@ def _visible_agents(
                 require_resolved_membership=True,
             )
         except ReplyMembershipPendingError:
-            pending = True
-            continue
+            allowed = False
+            membership_pending = True
 
         # Only shared responders can be discovered on the strength of a future room invite.
         if not allowed and (
@@ -84,9 +86,20 @@ def _visible_agents(
             or not resolve_responder_access(config, name).current_room_members
             or not is_inviter_allowed(config, runtime_paths, name, user_id)
         ):
+            pending |= membership_pending
             continue
         agents.append(ClientAgent(user_id=entity_id, kind="team" if team is not None else "agent"))
     return agents, pending
+
+
+async def _refresh_memberships_and_rebind_snapshot(request: Request, embedded: EmbeddedRuntime) -> ApiSnapshot:
+    try:
+        async with asyncio.timeout(_ACCESS_TIMEOUT_SECONDS):
+            await embedded.refresh_agent_reply_memberships_when_needed()
+    except Exception:
+        logger.debug("client_agents_membership_refresh_failed")
+    # A refresh can span a hot reload; binding again would keep the old pinned snapshot.
+    return rebind_current_request_snapshot(request)
 
 
 @router.get("/agents")
@@ -106,15 +119,13 @@ async def list_client_agents(
 
         embedded = app_state(request.app).embedded
         memberships = embedded.agent_reply_memberships if embedded is not None else AgentReplyMembershipIndex()
+        if not refreshed and embedded is not None and memberships.needs_refresh(config):
+            snapshot = await _refresh_memberships_and_rebind_snapshot(request, embedded)
+            refreshed = True
+            continue
         agents, pending = _visible_agents(user.user_id, config, runtime_paths, memberships, embedded)
-        if not refreshed and embedded is not None and (pending or memberships.needs_refresh(config)):
-            try:
-                async with asyncio.timeout(_ACCESS_TIMEOUT_SECONDS):
-                    await embedded.refresh_agent_reply_memberships_when_needed()
-            except Exception:
-                logger.debug("client_agents_membership_refresh_failed")
-            # A refresh can span a hot reload; binding again would keep the old pinned snapshot.
-            snapshot = rebind_current_request_snapshot(request)
+        if pending and not refreshed and embedded is not None:
+            snapshot = await _refresh_memberships_and_rebind_snapshot(request, embedded)
             refreshed = True
             continue
         if pending and embedded is not None and not memberships.knows_joined_rooms():

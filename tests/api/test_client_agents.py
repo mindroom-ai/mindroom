@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -233,7 +233,7 @@ def test_private_workspace_uses_one_shared_identity(paths: RuntimePaths) -> None
 
 @pytest.mark.parametrize("membership", ["ready", "unready", "unknown"])
 def test_room_grants_and_pending_membership(paths: RuntimePaths, membership: str) -> None:
-    """Explicit and inferred room grants follow aliases; pending grants never fall through to invite policy."""
+    """Room grants follow aliases, and unresolved membership only hides responders without another grant."""
     config = Config.model_validate(
         {
             "authorization": {"aliases": {_ALICE: [_ALIAS]}},
@@ -272,10 +272,79 @@ def test_room_grants_and_pending_membership(paths: RuntimePaths, membership: str
         assert response.status_code == 503
     else:
         assert response.status_code == 200
-        names = ["direct", "explicit", "inferred"] if membership == "ready" else ["direct"]
+        names = ["direct", "explicit"]
+        if membership == "ready":
+            names.append("inferred")
         assert response.json() == {
             "agents": [{"user_id": f"@mindroom_{name}:localhost", "kind": "agent"} for name in names],
         }
+
+
+@pytest.mark.parametrize("stale", [False, True], ids=["pending", "stale"])
+def test_discovery_includes_membership_grant_published_during_refresh(paths: RuntimePaths, stale: bool) -> None:
+    """The first response sees the refreshed grant, without scanning responders on known-stale state."""
+    config = Config.model_validate(
+        {
+            "agents": {
+                "helper": {"display_name": "Helper", "rooms": ["lobby"], "access": {"members_of_rooms": ["lobby"]}},
+            },
+        },
+    )
+    persist_offline_entity_accounts(config, paths)
+    publish_api_config(main.app, config)
+    memberships = AgentReplyMembershipIndex()
+    ready = _AgentReplyMembershipSnapshot(
+        policy_signature=_agent_reply_membership_policy_signature(config),
+        rooms=(_GrantRoomMembership("lobby", _ROOM, True, frozenset({_ALICE})),),
+        possible_joined_room_ids=frozenset({_ROOM}),
+        refresh_required=False,
+    )
+    memberships._publish(replace(ready, rooms=(_GrantRoomMembership("lobby", _ROOM, False),), refresh_required=stale))
+
+    async def publish_membership() -> None:
+        memberships._publish(ready)
+
+    refresh = AsyncMock(side_effect=publish_membership)
+    is_disabled = Mock(return_value=False)
+    bind_test_embedded_runtime(
+        main.app,
+        agent_reply_memberships=memberships,
+        refresh_agent_reply_memberships_when_needed=refresh,
+        agent_is_disabled=is_disabled,
+    )
+
+    response = _get(_ALICE)
+    assert response.status_code == 200
+    assert response.json() == {"agents": [{"user_id": "@mindroom_helper:localhost", "kind": "agent"}]}
+    refresh.assert_awaited_once_with()
+    assert is_disabled.call_count == (1 if stale else 2)
+
+
+def test_pending_membership_does_not_hide_inviteable_shared_agent(paths: RuntimePaths) -> None:
+    """A pending room grant does not block discovery based on the independent invite rule."""
+    config = Config.model_validate(
+        {
+            "agents": {
+                "helper": {
+                    "display_name": "Helper",
+                    "rooms": ["lobby"],
+                    "access": {"members_of_rooms": ["lobby"], "current_room_members": True},
+                    "accept_invites": True,
+                },
+            },
+        },
+    )
+    persist_offline_entity_accounts(config, paths)
+    publish_api_config(main.app, config)
+    bind_test_embedded_runtime(
+        main.app,
+        agent_reply_memberships=AgentReplyMembershipIndex(),
+        refresh_agent_reply_memberships_when_needed=AsyncMock(),
+    )
+
+    response = _get(_ALICE)
+    assert response.status_code == 200
+    assert response.json() == {"agents": [{"user_id": "@mindroom_helper:localhost", "kind": "agent"}]}
 
 
 @pytest.mark.parametrize("unavailable", [False, True])
