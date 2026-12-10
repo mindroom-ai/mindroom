@@ -568,17 +568,6 @@ def _failed_workflow_outcome(text: str) -> BackgroundOutcome:
     return BackgroundOutcome("failed", text, encode_result_payload(payload))
 
 
-def _preserves_budget_stop(raw_stop: BudgetStatus | None, checked: str | ToolOutcome) -> bool:
-    """Project headroom only when the result policy left the historical budget facts intact."""
-    if raw_stop is None or not isinstance(checked, str):
-        return False
-    try:
-        decoded = json.loads(checked)
-    except (ValueError, RecursionError):
-        return False
-    return isinstance(decoded, dict) and "run_id" in decoded and decoded.get("budget_stopped") == raw_stop
-
-
 @dataclass(slots=True)
 class _DetachedWorkflowDelivery:
     context: DetachedToolRuntime
@@ -597,19 +586,21 @@ class _DetachedWorkflowDelivery:
         context = self.context
         # An external interrupt can start the drain outside the originating send's hook context.
         with tool_execution_scope(context):
-            checked = await check_external_tool_result(
+            checked, hooks_ran = await check_external_tool_result(
                 execution_identity=context.execution_identity,
                 config=context.config,
                 runtime_paths=context.runtime_paths,
                 tool_name="workflow_write",
                 arguments=dict(self.arguments),
                 result=text,
+                correlation_id=context.correlation_id,
             )
         status = cast('Literal["completed", "failed", "cancelled", "interrupted"]', run.state.value)
         text = checked.content if isinstance(checked, ToolOutcome) else checked
         if isinstance(checked, ToolOutcome) and checked.is_error:
             status = "failed"
-        payload = ToolResultPayload(value=text, project_workflow_budget_stop=_preserves_budget_stop(raw_stop, checked))
+        project_workflow_budget_stop = raw_stop is not None and not hooks_ran and isinstance(checked, str)
+        payload = ToolResultPayload(value=text, project_workflow_budget_stop=project_workflow_budget_stop)
         return BackgroundOutcome(status, text, encode_result_payload(payload))
 
     async def cancelled(self, job: BackgroundJob) -> BackgroundOutcome | None:
