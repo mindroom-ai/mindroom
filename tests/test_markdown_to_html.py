@@ -214,6 +214,13 @@ def test_non_math_markdown_escaping_behavior_is_unchanged() -> None:
         r"2 \oint_C z^2\, dz",
         ".99x^2",
         "1 - 2 = -1",
+        r"2y \, dx + 3x \, dy = 0",
+        r"2 x^2\, dx",
+        "2 e^{x + 1} dx",
+        r"2x \in ]0,\,1[",
+        "1/2",
+        "2x/y",
+        "2 ~",
         "5-10/x",
         "5-10/x + 1",
         r"5-10/hr (x + 1)\, \times 3",
@@ -258,11 +265,14 @@ def test_inline_dollar_match_preserves_math_content(content: str) -> None:
         "$10{$",
         "$10 [__CA$/unit__]",
         "$10 (~~ABC$~~)",
+        "$5, **$/unit**",
+        "$5-10/seat (**CA$/seat**)",
         r"$5 + \\(x$",
         r"$5 \\/$",
         r"$5 \\ per item$",
         r"$5 \n per item$",
         r"$5 \, per item$",
+        "$5(for example)$",
         "$10 for each$",
         "$10 (tax + fees)$",
         "$10(2 + 1) per item$",
@@ -320,6 +330,34 @@ def test_inline_dollar_match_respects_the_parser_range() -> None:
     assert match_inline_dollar(source, -1, 7) is None
     assert match_inline_dollar(source, 7, 7) is None
     assert match_inline_dollar("$x$", 0, 99) == (3, "x")
+
+
+@pytest.mark.parametrize(
+    ("source", "content"),
+    [
+        ("*$2*3$*", "2*3"),
+        ("**$2* (3)$**", "2* (3)"),
+        ("*$2 * (3)$*", "2 * (3)"),
+        ("(**foo**), $5**$", "5**"),
+        ("**foo** $5**$", "5**"),
+        ("foo_bar $5_$", "5_"),
+        ("$10^6$/s", "10^6"),
+        ("$2 + 2$/unit", "2 + 2"),
+        ("$5 — **CA$", "5 — **CA"),
+    ],
+)
+def test_inline_dollar_match_keeps_math_near_formatting_and_units(source: str, content: str) -> None:
+    """Price recognition does not absorb unrelated Markdown context or units after math."""
+    start = source.index("$")
+    assert match_inline_dollar(source, start, len(source)) == (start + len(content) + 2, content)
+
+
+def test_formatted_currency_bridge_respects_the_parser_range() -> None:
+    """A formatted currency bridge only uses suffixes inside the exclusive limit."""
+    source = "$5 — **CA$/unit**"
+    end = source.index("/")
+    assert match_inline_dollar(source, 0, end + 1) == (end, "5 — **CA")
+    assert match_inline_dollar(source, 0, end + 2) is None
 
 
 @pytest.mark.parametrize("price", ["$5", "$5/mo", "$5/month", "$5/unit"])

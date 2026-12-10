@@ -43,6 +43,21 @@
       "html": "<p>Euler $e^{i\\pi}+1=0$ and</p>\n<div>$$\nx^2\n$$</div>\n"
     },
     {
+      "name": "spaced inline differential",
+      "md": "Integrate $2 x^2\\, dx$.",
+      "html": "<p>Integrate $2 x^2\\, dx$.</p>\n"
+    },
+    {
+      "name": "spaced nonterminal inline differentials",
+      "md": "$2y \\, dx + 3x \\, dy = 0$",
+      "html": "<p>$2y \\, dx + 3x \\, dy = 0$</p>\n"
+    },
+    {
+      "name": "inline open interval with TeX spacing",
+      "md": "$2x \\in ]0,\\,1[$",
+      "html": "<p>$2x \\in ]0,\\,1[$</p>\n"
+    },
+    {
       "name": "inline math differential after a braced script",
       "md": "Integrate $2 e^{x\\, + 1} dx$.",
       "html": "<p>Integrate $2 e^{x\\, + 1} dx$.</p>\n"
@@ -186,6 +201,41 @@
       "name": "single billing price followed by bold regional currency",
       "md": "Pay $5/mo (**US$/mo**).",
       "html": "<p>Pay $5/mo (<strong>US$/mo</strong>).</p>\n"
+    },
+    {
+      "name": "bold price label and bold dollar rate",
+      "md": "**Price: $5** — **$/unit**",
+      "html": "<p><strong>Price: $5</strong> — <strong>$/unit</strong></p>\n"
+    },
+    {
+      "name": "italic price label and italic dollar rate",
+      "md": "*Price: $5* — *$/unit*",
+      "html": "<p><em>Price: $5</em> — <em>$/unit</em></p>\n"
+    },
+    {
+      "name": "price followed by a separate bold dollar rate",
+      "md": "Price: $5 — **$/unit**",
+      "html": "<p>Price: $5 — <strong>$/unit</strong></p>\n"
+    },
+    {
+      "name": "price followed by a separate regional dollar rate",
+      "md": "Price: $5 — **CA$/unit**",
+      "html": "<p>Price: $5 — <strong>CA$/unit</strong></p>\n"
+    },
+    {
+      "name": "price followed by a separate bold dollar sign",
+      "md": "Price: $5 — **$**",
+      "html": "<p>Price: $5 — <strong>$</strong></p>\n"
+    },
+    {
+      "name": "bold price followed by a parenthesized dollar rate",
+      "md": "**$5** ($/unit)",
+      "html": "<p><strong>$5</strong> ($/unit)</p>\n"
+    },
+    {
+      "name": "bold price label with an earlier emphasis run",
+      "md": "**Item A** — **Price: *about* $5** ($/unit)",
+      "html": "<p><strong>Item A</strong> — <strong>Price: <em>about</em> $5</strong> ($/unit)</p>\n"
     },
     {
       "name": "nonbreaking space after dollar leaves emphasis intact",
