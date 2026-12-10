@@ -739,7 +739,7 @@ class ToolJobRuntimeCoordinator:
                     else continued_subagent_job(job, runtime, reconcile_run=reconcile_peer_delivery)
                 )
             except DelegationPendingError:
-                # The bot of a run's agent is still starting: a later pass decides.
+                # Its bot or recovered workflow ledger isn't ready: keep the exact job and its cards for retry.
                 return
             except Exception:
                 logger.exception("Subagent job could not continue after a restart", job_id=job.job_id)

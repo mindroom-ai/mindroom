@@ -81,7 +81,7 @@ from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.tool_jobs.background_after import BACKGROUND_AFTER, application_arguments, read_background_after
-from mindroom.tool_jobs.control import job_owns_execution
+from mindroom.tool_jobs.control import job_owns_execution, job_stopped_by_shutdown
 from mindroom.tool_jobs.runtime import parent_channel
 from mindroom.tool_jobs.settings import toolkit_is_background_excluded
 from mindroom.tool_system.context_bound_streams import callback_event_stream, closing_async_stream
@@ -110,6 +110,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 
     from mindroom.approval.resume import ContinueRun, ResumeEvents
+    from mindroom.budgets.run_budget import RunCostBudget
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.lifecycle import ChildRunObservation
@@ -286,6 +287,7 @@ async def _run_child(
     fresh: bool,
     prompt: str | None = None,
     carried_cost: SubagentCost | None = None,
+    resumed_budget: RunCostBudget | None = None,
     steering: SteeringChannel | None = None,
 ) -> _ChildOutcome:
     """Run the reserved child in its execution scope; the caller holds its liveness through settlement.
@@ -300,6 +302,7 @@ async def _run_child(
         config=config,
         runtime_paths=runtime_paths,
         carried_cost=carried_cost,
+        resumed_budget=resumed_budget,
         resume=not fresh,
         steering=steering,
     ) as observation:
@@ -347,7 +350,7 @@ def _require_child_context(
     return context
 
 
-async def _execute_child(
+async def _execute_child(  # noqa: C901 - fresh and retained child turns share one execution boundary
     child: DelegationChild,
     *,
     observation: ChildRunObservation,
@@ -410,6 +413,25 @@ async def _execute_child(
     )
     observation.running = persisted
     observation.restore_approval_spend(carried_cost)
+    if child.workflow_run_id is not None and (stop := observation.approval_budget_stop(persisted, config)) is not None:
+        if job_stopped_by_shutdown():
+            raise asyncio.CancelledError
+        refused = await interrupt_child(
+            child,
+            config=config,
+            runtime_paths=runtime_paths,
+            reason="Child stopped at its cost limit before executing approved tools.",
+            budget_stop=stop,
+            undispatched_call_ids=frozenset(
+                tool.tool_call_id
+                for tool in persisted.tools or ()
+                if tool.requires_confirmation
+                and tool.confirmed is None
+                and any(call.tool_call_id == tool.tool_call_id for call in approved_calls)
+            ),
+        )
+        assert refused is not None
+        return _ChildOutcome(refused, {})
     await settle_child_response(
         child,
         persisted,
@@ -783,6 +805,7 @@ async def _run_job_child(  # noqa: C901
     prompt: str | None,
     paused: _ChildOutcome | None = None,
     carried_cost: SubagentCost | None = None,
+    resumed_budget: RunCostBudget | None = None,
 ) -> tuple[DelegationTerminalStatus, str, str]:
     """Settle a child inside its job, returning its status, result text, and audit receipt separately.
 
@@ -813,6 +836,7 @@ async def _run_job_child(  # noqa: C901
         runtime_paths=runtime_paths,
         refresh_scheduler=refresh_scheduler,
         carried_cost=carried_cost,
+        resumed_budget=resumed_budget,
     )
     # Settlement stays inside this claim, so recovery cannot take a child that failed before its terminal state.
     async with subagent_liveness(child, runtime_paths), AsyncExitStack() as stack:
@@ -951,6 +975,7 @@ def delegation_call_job(  # noqa: C901 - Native workflow file receipts and ordin
     prompt: str | None = None,
     paused: tuple[RunRecord, Sequence[Sequence[str]]] | None = None,
     carried_cost: SubagentCost | None = None,
+    resumed_budget: RunCostBudget | None = None,
 ) -> JobSpec | str:
     """Return the job a prepared subagent call runs as, known as its child, or why the call cannot run.
 
@@ -1006,6 +1031,7 @@ def delegation_call_job(  # noqa: C901 - Native workflow file receipts and ordin
                 prompt=prompt,
                 paused=resumed,
                 carried_cost=carried_cost,
+                resumed_budget=resumed_budget,
             )
         except BaseException as error:
             await after_delegation(
@@ -1047,7 +1073,12 @@ def delegation_call_job(  # noqa: C901 - Native workflow file receipts and ordin
         else:
             result = text
         await after_delegation(hook_state, config=config, runtime_paths=runtime_paths, result=result)
-        return delegation_outcome(status, summary, delivery=result)
+        delivery: str | dict[str, object] = (
+            {"error": result, "budget_stopped": child.budget_status}
+            if child.workflow_run_id is not None and status == "cancelled" and child.budget_stopped
+            else result
+        )
+        return delegation_outcome(status, summary, delivery=delivery)
 
     job = delegation_job(
         child,

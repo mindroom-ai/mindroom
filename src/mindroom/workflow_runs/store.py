@@ -147,6 +147,7 @@ class UsageSummary:
     by_node: dict[str, UsageTotals]
     by_generation: dict[tuple[str, int], UsageTotals]
     turn_costs: list[float]
+    turn_keys: dict[tuple[str, int], set[str]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -915,6 +916,7 @@ class WorkflowRunStore:
         by_key: dict[str, list[dict[str, Any]]] = {}
         by_generation: dict[tuple[str, int], list[dict[str, Any]]] = {}
         turn_costs: list[float] = []
+        turn_keys: dict[tuple[str, int], set[str]] = {}
         for row in rows:
             used = json.loads(row["usage_json"])
             all_entries.append(used)
@@ -922,7 +924,9 @@ class WorkflowRunStore:
                 attempt_entries.append(used)
             if current_generations is None or current_generations.get(row["key"]) == row["generation"]:
                 by_key.setdefault(row["key"], []).append(used)
-            by_generation.setdefault((row["key"], row["generation"]), []).append(used)
+            generation = (row["key"], row["generation"])
+            by_generation.setdefault(generation, []).append(used)
+            turn_keys.setdefault(generation, set()).add(str(row["turn"]))
             if "sub:" not in str(row["turn"]) and (cost := used.get("cost_usd")) is not None:
                 turn_costs.append(cost)
         totals = sum_usage(all_entries)
@@ -933,6 +937,7 @@ class WorkflowRunStore:
             by_node={key: sum_usage(entries) for key, entries in by_key.items()},
             by_generation={key: sum_usage(entries) for key, entries in by_generation.items()},
             turn_costs=turn_costs,
+            turn_keys=turn_keys,
         )
 
     def node_previews(self, run_id: str, *, max_chars: int = _PREVIEW_CHARS) -> dict[str, str]:

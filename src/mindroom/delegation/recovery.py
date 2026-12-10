@@ -36,13 +36,14 @@ from mindroom.history.run_checkpoint import checkpoint_has_settled_usage, is_rec
 from mindroom.history.session_context import create_scope_session_storage
 from mindroom.history.storage import new_scope_session
 from mindroom.history.types import HistoryScope
-from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.llm.runs import CHILD_BUDGET_STOP, RunRecord, RunStatus
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.tool_jobs.control import job_stopped_by_shutdown
 from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload
 
 if TYPE_CHECKING:
+    from mindroom.budgets.run_budget import BudgetLimit
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.cost import DirectChildRun
@@ -232,15 +233,19 @@ async def interrupt_stopped_child(
         child.status, child.result = "cancelled", cancel_reason
 
 
-async def interrupt_child(
+async def interrupt_child(  # noqa: C901 - recover and persist the exact child turn before settling its handle
     child: DelegationChild,
     *,
     config: Config,
     runtime_paths: RuntimePaths,
     reason: str,
     status: Literal["cancelled", "failed"] = "cancelled",
-) -> None:
+    budget_stop: BudgetLimit | None = None,
+    undispatched_call_ids: frozenset[str] = frozenset(),
+) -> RunRecord | None:
     """Settle retained descendants and preserve any already completed child outcome."""
+    if budget_stop is not None:
+        status = "cancelled"
     retained = await load_retained_subagent_turn(child, runtime_paths)
     if retained is not None:
         child.adopt_retained_attempt(retained)
@@ -252,32 +257,48 @@ async def interrupt_child(
             # A settlement saved before a crash stands; only finish projecting it.
             child.status, child.result = retained.status, retained.result
             child.runtime_facts = retained.runtime_facts
+            child.budget_stopped, child.budget_status = retained.budget_stopped, retained.budget_status
             await finish_child_turn(child, config=config, runtime_paths=runtime_paths)
-            return
+            return None
     config = delegation_storage_config(config, child.storage_bindings)
     response = await read_child_run(child, config, runtime_paths)
     # A run recovery already finished did not complete: only its handle is left to settle.
     recovered = response is not None and is_recovered_run(response)
     if response is not None and (
-        response.child_budget_stop == "stop" or (response.status == RunStatus.completed and not recovered)
+        (response.child_budget_stop == "stop" and response.status != RunStatus.paused and budget_stop is None)
+        or (response.status == RunStatus.completed and not recovered)
     ):
         await settle_child_response(child, response, config=config, runtime_paths=runtime_paths)
-        return
-    if response is not None and not recovered:
+        return response
+    if response is not None and (not recovered or budget_stop is not None):
         await _cancel_delegations(response, config=config, runtime_paths=runtime_paths, reason=reason)
 
         def persist(storage: ConversationStore) -> None:
             # The run exists; this rewrites its row through a stand-in session.
             stand_in = new_scope_session(session_id=child.session_id, scope=child_scope(child))
             # A run a restart or a stop cut short keeps its work as a turn the child's follow-ups replay.
-            if recover_interrupted_run(storage, stand_in, response):
+            if budget_stop is None and recover_interrupted_run(storage, stand_in, response):
                 return
             # Keep non-replayable runs hidden, but record any settled usage their checkpoint left out.
             record_usage = checkpoint_has_settled_usage(response)
             response.status = RunStatus.cancelled if status == "cancelled" else RunStatus.error
             response.error = reason
+            if budget_stop is not None:
+                response.metadata = {
+                    **(response.metadata or {}),
+                    CHILD_BUDGET_STOP: {"decision": "stop", "facts": budget_stop.facts()},
+                }
             for tool in response.tools or ():
-                if tool.is_paused:
+                undispatched = not tool.external_execution_required and (
+                    (tool.requires_confirmation and tool.confirmed is None)
+                    or (
+                        (tool.requires_confirmation or tool.result is None)
+                        and tool.tool_call_id in undispatched_call_ids
+                    )
+                )
+                if undispatched:
+                    tool.never_started = True
+                if tool.is_paused or undispatched:
                     tool.result = reason
                     tool.is_error = True
                 tool.requires_confirmation = False
@@ -302,6 +323,8 @@ async def interrupt_child(
         reason=reason,
         interrupted_run=response,
     )
+
+    return response
 
 
 async def _cancel_delegations(

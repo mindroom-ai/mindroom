@@ -16,15 +16,19 @@ import pytest
 import pytest_asyncio
 
 from mindroom.approval import manager as approval_manager
+from mindroom.budgets.run_budget import lookup_workflow_budget_binding
+from mindroom.config.models import ModelPricing
 from mindroom.delegation import continuation, recovery
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.recovery import read_child_run
-from mindroom.delegation.state import child_card_id
+from mindroom.delegation.state import APPROVAL_TOOLKITS_KEY, child_card_id
 from mindroom.event_journal.approval_calls import CallKey, tool_job_run_id
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.event_journal.opening import _event_journal_sqlite_path
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.workflow_runs import engine as engine_module
+from mindroom.workflow_runs.agent_nodes import settle_agent
+from mindroom.workflow_runs.limits import run_usage
 from mindroom.workflow_runs.models import WorkflowNodeState
 from tests.fakes.scripted_model import answer, calls, tool_call, usage
 from tests.tool_job_helpers import (
@@ -113,7 +117,13 @@ class _Cards:
 @pytest_asyncio.fixture
 async def gated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[WorkflowStack]:
     """The harness with the real job runtime and scripted agents; `append` asks for an approval, on `stack.cards`."""
-    with workflow_stack(tmp_path, extra_tools=("workflow",)) as stack:
+    with workflow_stack(
+        tmp_path,
+        extra_tools=("workflow",),
+        other_agents=("helper",),
+        delegate_to=("helper",),
+        pricing=ModelPricing(input=1, output=2),
+    ) as stack:
         monkeypatch.setattr(engine_module, "RECHECK_SECONDS", 0.05)
         stack.continues = lambda job: job.kind == "delegation"
         await stack.open_jobs()
@@ -357,3 +367,127 @@ async def test_ordinary_subagent_approval_wait_at_a_restart_is_unchanged(gated: 
     assert run is not None
     assert (ended.status, run.status, gated.jobs.awaiting_continuation()) == ("interrupted", RunStatus.error, ())
     assert (await cards.decision("c2"), await cards.decision("c3")) == ("denied", "denied")
+
+
+@pytest.mark.parametrize("case", ["workflow", "node", "earlier-write", "unstarted-only", "within-budget"])
+@pytest.mark.asyncio
+async def test_restarted_approval_prices_own_and_received_spend(  # noqa: PLR0915 - assert both sides of the restart
+    gated: WorkflowStack,
+    case: str,
+) -> None:
+    """A stopped approval is admitted on total spend, without executing or charging its calls twice."""
+    run = gated.store.get_run(gated.run_id)
+    if case != "node":
+        gated.store.update_run(run.run_id, run.epoch, max_cost_usd=1.0)
+    args = _PROMPT | ({"max_cost_usd": 1.0} if case == "node" else {})
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    earlier = case == "earlier-write"
+    received = case in ("workflow", "node", "within-budget")
+    prior = [calls(tool_call("append", "first", line="earlier"))] if earlier else []
+    if received:
+        gated.child_script(answer("helped", usage(350_000, 0)), agent="helper")
+        prior.append(
+            calls(tool_call("run_subagent", "help", task="Help", agent_name="helper"), metrics=usage(100_000, 0)),
+        )
+    spent = 150_000 if case == "within-budget" else 600_000 if received else 1_050_000
+    gated.child_script(*prior, calls(tool_call("append", "last", line="new"), metrics=usage(spent, 0)))
+    await gated.submit("@0", "agent", args)
+    if earlier:
+        await gated.until(lambda: cards.asked == ["first"])
+        await cards.decide("first")
+    await gated.until(lambda: "last" in cards.asked and _node(gated).state is WorkflowNodeState.WAITING)
+    job_id = gated.node_job("@0").job_id
+    await gated.restart()
+    assert await cards.decision("last") is None  # Shutdown itself preserves even an over-budget pause.
+    saved_asks = cards.asked.copy()
+    continued = gated.child_script(answer("sent", usage(50_000, 0)))
+    await gated.continue_agents()
+    if case == "within-budget":
+        binding = lookup_workflow_budget_binding(gated.run_id)
+        assert binding is not None
+        assert binding.budget.total_spend_usd == pytest.approx(0.60)
+        await gated.until(lambda: len(cards.asked) == len(saved_asks) + 1)
+        await cards.decide("last")
+        assert await gated.recover() == [gated.run_id]
+        assert await gated.result("@0", "agent", args) == "sent"
+        assert gated.counting_tool.lines == ["new"]
+        assert binding.budget.total_spend_usd == pytest.approx(0.65)
+    else:
+        assert await cards.decision("last") == "denied"
+        assert cards.asked == saved_asks
+        job = gated.node_job("@0")
+        child = delegation_child(job)
+        assert (job.job_id, job.status, child.status) == (job_id, "cancelled", "cancelled")
+        facts = child.budget_status
+        assert facts is not None
+        assert (facts["binding_spend_usd"], facts["binding_cap_usd"]) == pytest.approx((1.05, 1.0))
+        stopped = await _paused_run(gated)
+        assert stopped is not None
+        assert stopped.status is RunStatus.cancelled
+        assert not stopped.requirements
+        assert stopped.child_budget_stop == "stop"
+        assert [tool.tool_call_id for tool in stopped.tools or () if tool.never_started] == ["last"]
+        run = gated.store.get_run(gated.run_id)
+        await settle_agent(gated.engine, run, _node(gated), run.epoch, block=False)
+        # A completed delegation may have written too; only no dispatched calls prove cancellation.
+        assert _node(gated).state == (
+            WorkflowNodeState.INDETERMINATE if earlier or received else WorkflowNodeState.CANCELLED
+        )
+        assert gated.counting_tool.lines == (["earlier"] if earlier else [])
+        assert not continued.requests
+        if case == "node":
+            # A node cap cannot stop an otherwise uncapped workflow.
+            assert await gated.recover() == [gated.run_id]
+            gated.child_script(answer("healthy sibling"))
+            assert await gated.result("@1", "agent", _PROMPT) == "healthy sibling"
+    assert run_usage(gated.store, gated.run_id)["cost_usd"] == pytest.approx(0.65 if case == "within-budget" else 1.05)
+
+
+@pytest.mark.asyncio
+async def test_sibling_can_exhaust_workflow_while_card_is_open(gated: WorkflowStack) -> None:
+    """A real approval is not proof of dispatch; recheck once it is answered, before its tool starts."""
+    run = gated.store.get_run(gated.run_id)
+    gated.store.update_run(run.run_id, run.epoch, max_cost_usd=1.0)
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    model = gated.child_script(
+        calls(tool_call("append", "held", line="never written"), metrics=usage(400_000, 0)),
+        answer("sibling used the remainder", usage(650_000, 0)),
+        answer("the approved call must not run"),
+    )
+    await gated.submit("@0", "agent", _PROMPT)
+    await gated.until(lambda: cards.asked == ["held"])
+    assert await gated.result("@1", "agent", _PROMPT) == "sibling used the remainder"
+    await cards.decide("held")
+    with pytest.raises(NodeFailed) as failed:
+        await gated.result("@0", "agent", _PROMPT)
+    assert failed.value.receipt.state == "cancelled"
+    assert gated.counting_tool.lines == []
+    assert len(model.requests) == 2
+    frame = await _paused_run(gated)
+    assert frame is not None
+    assert frame.status is RunStatus.cancelled
+    assert not frame.requirements
+    assert frame.tools is not None
+    assert frame.tools[0].never_started
+    facts = delegation_child(gated.node_job("@0")).budget_status
+    assert facts is not None
+    assert (facts["binding_spend_usd"], facts["binding_cap_usd"]) == pytest.approx((1.05, 1.0))
+
+
+@pytest.mark.asyncio
+async def test_unresumable_held_approval_cancels_the_turn(gated: WorkflowStack) -> None:
+    """A held pause without its toolkit owners cannot be resumed or left holding its handle."""
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    gated.child_script(calls(tool_call("append", "held", line="never written")))
+    await gated.submit("@0", "agent", _PROMPT)
+    await gated.until(lambda: cards.asked == ["held"])
+    await gated.jobs.save_adapter(gated.node_job("@0").job_id, **{APPROVAL_TOOLKITS_KEY: None})
+    await gated.kill()
+    await gated.continue_agents()
+    assert await cards.decision("held") == "denied"
+    assert delegation_child(gated.node_job("@0")).status == "cancelled"
+    assert not gated.jobs.awaiting_continuation()
+    run = await _paused_run(gated)
+    assert run is not None
+    assert not run.requirements
+    assert run.status is RunStatus.cancelled

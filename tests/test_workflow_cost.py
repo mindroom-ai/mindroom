@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 import pytest_asyncio
 
+from mindroom.budgets.run_budget import lookup_workflow_budget_binding
 from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.llm.provider import TextDelta
 from mindroom.providers.identity import model_identity
@@ -890,3 +891,44 @@ async def test_continuation_with_no_cut_usage_keeps_current_attempt_cost(
     assert node.generation == 1
     assert _ledger(stack) == [("@0", 1, "1")]
     assert _costs(stack) == (pytest.approx(0.20), pytest.approx(0.20), unreadable)
+
+
+@pytest.mark.asyncio
+async def test_cold_nested_scope_binds_outer_cap_and_counts_terminal_descendant_once(stack: WorkflowStack) -> None:
+    """Recover an inner agent first; its parent and the parent's ended workflow contribute to the same cap."""
+    parent = stack.store.get_run(stack.run_id)
+    stack.store.update_run(parent.run_id, parent.epoch, max_cost_usd=1.0)
+    stack.continues = lambda job: job.kind == "delegation"
+    source = "def main(args):\n    return 'done'\n"
+    nested = tool_args("workflow", "workflow_write", action="start", source=source)
+    stack.child_script(answer("outer", _usd(0.10)), answer("terminal nested", _usd(0.25)))
+    assert await stack.result("@0", "agent", _PROMPT) == "outer"
+    await stack.submit("@1", "tool", nested)
+    await stack.until(lambda: any(r.state is WorkflowRunState.RUNNING for r in stack.store.child_runs(parent.run_id)))
+    [first] = stack.store.child_runs(parent.run_id)
+    stack.run_id = first.run_id
+    assert await stack.result("@0", "agent", _PROMPT) == "terminal nested"
+    await stack.finish_attempt(result="finished")
+    stack.run_id = parent.run_id
+    await stack.submit("@2", "tool", nested)
+    await stack.until(lambda: len(stack.store.child_runs(parent.run_id)) == 2)
+    [inner] = [r for r in stack.store.child_runs(parent.run_id) if r.run_id != first.run_id]
+    await stack.until(lambda: stack.store.get_run(inner.run_id).state is WorkflowRunState.RUNNING)
+    stack.run_id = inner.run_id
+    stack.counting_tool.after_effect = asyncio.Event().wait
+    stack.child_script(calls(tool_call("append", "charged", line="inner"), metrics=_usd(0.70)))
+    await stack.submit("@0", "agent", _PROMPT)
+    await stack.until(lambda: stack.counting_tool.lines == ["inner"])
+    await stack.kill()
+    continued = stack.child_script(answer("must not continue"))
+    await stack.continue_agents()
+    stop = stack.store.get_run(inner.run_id).budget_stop
+    assert stop is not None
+    assert (stop["binding_spend_usd"], stop["binding_cap_usd"]) == pytest.approx((1.05, 1.0))
+    outer_binding = lookup_workflow_budget_binding(parent.run_id)
+    inner_binding = lookup_workflow_budget_binding(inner.run_id)
+    assert outer_binding is not None
+    assert inner_binding is not None
+    assert outer_binding.budget is inner_binding.budget
+    assert not continued.requests
+    assert run_usage(stack.store, parent.run_id)["cost_usd"] == pytest.approx(0.35)

@@ -265,6 +265,19 @@ class RunCostBudget:
                 if explicit_cap_usd is not None:
                     budget._explicit_caps[scope_key] = explicit_cap_usd
 
+    def move_workflow_scope(self, old: str, new: str) -> None:
+        """Advance a workflow's epoch without losing its cap, charges, or receipt deduplication."""
+        for budget, _ in self._ledgers():
+            with budget._lock:
+                budget._workflow_scopes[new] = budget._workflow_scopes[old]
+                if (cap := budget._explicit_caps.pop(old, None)) is not None:
+                    budget._explicit_caps[new] = cap
+                for key, parent in tuple(budget._parents.items()):
+                    if parent == old:
+                        budget._parents[key] = new
+                if (parent := budget._parents.pop(old, None)) is not None:
+                    budget._parents[new] = parent
+
     def restore_child_receipts(self, parent: str, receipts: Mapping[str, float], *, unknown: bool) -> None:
         """Restore inclusive receipts only for settled subtrees not already represented in the ledger."""
         for budget, _ in self._ledgers():

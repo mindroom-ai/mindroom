@@ -96,7 +96,7 @@ async def _terminal(
     # A child rebuilt from its saved snapshot has no result, so cleanup must settle it.
     if child.result is None or child.status not in TERMINAL_CHILD_STATUSES:
         return None
-    delivery = None
+    delivery: dict[str, object] | str | None = None
     if child.workflow_run_id is None:
         receipt = f"Subagent ID: {child.subagent_id}"
         if config is not None and runtime_paths is not None:
@@ -110,6 +110,8 @@ async def _terminal(
                     error_type=type(exc).__name__,
                 )
         delivery = await child_tool_result(child, child.result, receipt, failed=child.status != "completed")
+    elif child.status == "cancelled" and child.budget_stopped:
+        delivery = {"error": child.result, "budget_stopped": child.budget_status}
     outcome = delegation_outcome(cast("DelegationTerminalStatus", child.status), child.result, delivery=delivery)
     if interrupted_by_restart(child):
         # A turn a restart cut short interrupts its job, which the runtime may continue; any other end is the job's.

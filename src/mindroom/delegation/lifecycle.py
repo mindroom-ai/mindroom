@@ -23,6 +23,7 @@ from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.budgets.limits import validate_max_cost_usd
 from mindroom.budgets.pricing import model_prices, price_run_usage
 from mindroom.budgets.run_budget import (
+    BudgetLimit,
     RunCostBudget,
     binding_budget_facts,
     caller_budget_headroom,
@@ -129,6 +130,7 @@ if TYPE_CHECKING:
 __all__ = [
     "ChildRunObservation",
     "DelegationPendingError",
+    "NodeAdmissionRefusal",
     "active_delegation_edges",
     "authorize_delegation",
     "bind_child_run",
@@ -161,9 +163,11 @@ __all__ = [
     "reserve_child_turn",
     "running_child_id",
     "running_child_run",
+    "saved_child_budget_limit",
     "settle_child_response",
     "start_child_turn",
     "workflow_call_prompt",
+    "workflow_node_admission",
     "workflow_runs_agent",
     "workflow_work_left",
 ]
@@ -236,6 +240,15 @@ class ChildRunObservation:
             if (current_usd := usd - carried.get(key, 0.0)) > 0
         }
         budget.restore_child_receipts(parent, receipts, unknown=self.subagent_cost.unknown)
+
+    def approval_budget_stop(self, record: RunRecord, config: Config) -> BudgetLimit | None:
+        """Check headroom before dispatch without spending the child's tool-free wrap-up."""
+        if (budget := current_run_cost_budget()) is not None:
+            _record_child_spend(budget, self.child, record, config)
+            limit = budget.child_admission_limit(self.child.delegation_id)
+            if limit.remaining_usd <= 0:
+                return limit
+        return None
 
     def owns(self, record: AnyRunRecord | None) -> TypeGuard[RunRecord]:
         """Return whether a record is of the child's current run and session, the run this context streams."""
@@ -447,16 +460,16 @@ async def settle_child_response(
     stopped = "Child stopped at its cost limit." if decision == "stop" else reloaded
     reason = "cost_limit" if child.budget_stopped else "config_reload" if reloaded else response.loop_stop_reason
     child.runtime_facts = _response_facts(response, reason)
-    if stopped:
+    if response.status == RunStatus.cancelled:
+        child.status = "cancelled"
+        child.result = response.unfinished_handoff()
+    elif stopped:
         child.status, child.result = "failed", response.unfinished_handoff(stopped)
     elif response.status == RunStatus.completed:
         child.status = "completed" if content is not None else "failed"
         child.result = content if content is not None else response.unfinished_handoff()
         if undelivered_steers:
             child.runtime_facts["undelivered_steers"] = undelivered_steers
-    elif response.status == RunStatus.cancelled:
-        child.status = "cancelled"
-        child.result = response.unfinished_handoff()
     elif response.status == RunStatus.error:
         child.status = "failed"
         child.result = response.unfinished_handoff()
@@ -500,6 +513,20 @@ def _restore_budget_outcome(child: DelegationChild, response: RunRecord) -> Lite
     if decision is not None and child.budget_status is None:
         child.budget_status = (_saved_budget_facts(response) or {}) | caller_budget_headroom(None)
     return decision
+
+
+def saved_child_budget_limit(response: RunRecord) -> BudgetLimit | None:
+    """Read the binding pair of a previously persisted child stop."""
+    facts = _saved_budget_facts(response) or {}
+    scope, spend, cap = (facts.get(key) for key in ("limiting_scope", "binding_spend_usd", "binding_cap_usd"))
+    if (
+        isinstance(scope, str)
+        and scope in ("explicit_cap", "run_cap", "session_cap", "child_pool", "branch_share")
+        and isinstance(spend, (int, float))
+        and isinstance(cap, (int, float))
+    ):
+        return BudgetLimit(scope, spend, cap)
+    return None
 
 
 def _saved_budget_facts(response: RunRecord) -> BudgetStatus | None:
@@ -925,6 +952,7 @@ async def child_run_context(
     config: Config,
     runtime_paths: RuntimePaths,
     carried_cost: SubagentCost | None = None,
+    resumed_budget: RunCostBudget | None = None,
     resume: bool = False,
     steering: SteeringChannel | None = None,
 ) -> AsyncIterator[ChildRunObservation]:
@@ -965,7 +993,7 @@ async def child_run_context(
         started_monotonic=started,
     )
     _open_feed(observation, context)
-    budget = _register_child_budget(observation)
+    budget = _register_child_budget(observation, resumed_budget)
     token = _CHILD_RUN.set(observation)
     # What an attempt that settles no outcome is published with; the text its caller is handed for the same exit.
     cancelled, reason = False, "Delegated run ended without a retained terminal outcome."
@@ -1022,7 +1050,10 @@ async def child_run_context(
                 _publish_exit(child, cancelled=cancelled, reason=reason)
 
 
-def _register_child_budget(observation: ChildRunObservation) -> RunCostBudget | None:
+def _register_child_budget(
+    observation: ChildRunObservation,
+    resumed_budget: RunCostBudget | None,
+) -> RunCostBudget | None:
     """Keep workflow nodes under their scope cap, and ordinary delegates under their running parent."""
     child, parent = observation.child, observation.parent
     binding = None if child.workflow_run_id is None else lookup_workflow_budget_binding(child.workflow_run_id)
@@ -1035,7 +1066,7 @@ def _register_child_budget(observation: ChildRunObservation) -> RunCostBudget | 
     if budget is None:
         if child.max_cost_usd is None:
             return None
-        budget = RunCostBudget(child.max_cost_usd, child_budget_fraction=1)
+        budget = resumed_budget or RunCostBudget(child.max_cost_usd, child_budget_fraction=1)
         parent_key = None
     budget.register_child(
         child.delegation_id,
@@ -1462,6 +1493,36 @@ async def workflow_call_prompt(child: DelegationChild) -> str | None:
         child.workflow_run_id,
         child.workflow_node_key,
         child.workflow_generation,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class NodeAdmissionRefusal:
+    """Why a workflow turn must not be launched, with binding figures for a budget refusal."""
+
+    reason: str
+    limit: BudgetLimit | None = None
+    durable_cutoff: bool = False
+
+
+async def workflow_node_admission(
+    child: DelegationChild,
+    job_id: str,
+    *,
+    paused: RunRecord | None,
+) -> tuple[RunCostBudget | None, str | None] | NodeAdmissionRefusal:
+    """Use the workflow's admission authority even before its script is ready to replay."""
+    context = get_tool_runtime_context()
+    branch = child.workflow_branch
+    if branch is None:
+        return NodeAdmissionRefusal("its workflow call has no saved node identity")
+    if context is None or context.orchestrator is None:
+        msg = "The workflow engine is not ready to continue its agent."
+        raise DelegationPendingError(msg)
+    return await context.orchestrator.workflow_engine.admit_node_turn(
+        *branch,
+        job_id=job_id,
+        paused=(child, paused) if paused is not None else None,
     )
 
 

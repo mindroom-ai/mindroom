@@ -1168,6 +1168,9 @@ class WorkflowStack:
         for path in durable:
             _copy_saved(path, saved / path.name)
         self.engine.closed = True
+        # Budget registrations are process-local; a simulated kill must not carry them into the next primary.
+        for run_id in tuple(self.engine._budget_bindings):
+            self.engine.unbind_run_budget(run_id)
         tasks = [
             *self.broker._tasks.values(),
             *self.engine._admissions,
