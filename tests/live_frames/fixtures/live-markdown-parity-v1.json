@@ -53,6 +53,16 @@
       "html": "<p>$2 \\int_0^1 x\\, dx$</p>\n"
     },
     {
+      "name": "inline integral equation preserves TeX spacing",
+      "md": "$2 \\int x\\, dx = x^2 + C$",
+      "html": "<p>$2 \\int x\\, dx = x^2 + C$</p>\n"
+    },
+    {
+      "name": "inline TeX operator with multiletter variables",
+      "md": "$2 \\times xy$",
+      "html": "<p>$2 \\times xy$</p>\n"
+    },
+    {
       "name": "inline arithmetic with a billing unit preserves TeX spacing",
       "md": "Calculate $100 - 10/hr \\, \\times 3$.",
       "html": "<p>Calculate $100 - 10/hr \\, \\times 3$.</p>\n"

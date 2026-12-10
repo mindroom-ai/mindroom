@@ -6,7 +6,6 @@ __all__ = ["match_inline_dollar"]
 
 _ASCII_WHITESPACE = " \t\n\r\f\v"
 _ASCII_WORD = re.compile(r"[A-Za-z]+")
-_INTEGRAL_COMMANDS = frozenset({"int", "iint", "iiint", "oint", "oiint", "oiiint"})
 _SCRIPTED_VARIABLE = re.compile(r"[A-Za-z](?:[\^_](?:[A-Za-z0-9]|\{[^{}]+\}))+")
 _COEFFICIENT_GROUP = re.compile(r"\([ \t]*[A-Za-z0-9]+(?:[ \t]*[-+*/=][ \t]*[A-Za-z0-9]+)+[ \t]*\)")
 _CURRENCY_AMOUNT = r"(?:\.[0-9]+|(?:[0-9]{1,3}(?:[.,][0-9]{3})+|[0-9]+)(?:[.,][0-9]+)?)"
@@ -37,11 +36,9 @@ def _is_backslash_escaped(source: str, pos: int) -> bool:
     return (pos - 1 - before) % 2 == 1
 
 
-def _is_terminal_differential(text: str, pos: int, word_end: int, ws_start: int, *, has_integral: bool) -> bool:
+def _is_terminal_differential(text: str, pos: int, word_end: int, ws_start: int) -> bool:
     if word_end != len(text) or word_end - pos != 2 or text[pos] != "d" or not "a" <= text[pos + 1] <= "z":
         return False
-    if has_integral:
-        return True
     token_start = ws_start
     while token_start > 0 and text[token_start - 1] not in _ASCII_WHITESPACE:
         token_start -= 1
@@ -58,13 +55,14 @@ def _has_loose_prose_word(text: str) -> bool:
     group = _COEFFICIENT_GROUP.match(text)
     pos = group.end() if group else 0
     depth = 0
-    has_integral = False
+    has_prose = False
     while pos < len(text):
         char = text[pos]
         if char == "\\":
             control_word = _ASCII_WORD.match(text, pos + 1)
-            if depth == 0 and control_word and control_word.group() in _INTEGRAL_COMMANDS:
-                has_integral = True
+            # A multi-letter TeX command overrides loose prose, even inside a group.
+            if control_word and control_word.end() - pos > 2:
+                return False
             pos = control_word.end() if control_word else pos + 2
             continue
         if char == "{":
@@ -79,12 +77,12 @@ def _has_loose_prose_word(text: str) -> bool:
             if word:
                 word_end = word.end()
                 if word_end - pos >= 2 and not text.startswith(("(", "_", "^"), word_end):
-                    # A terminal differential needs an integral command or a preceding scripted variable.
-                    return not _is_terminal_differential(text, pos, word_end, ws_start, has_integral=has_integral)
+                    # Without a control word, a terminal differential needs a preceding scripted variable.
+                    has_prose = has_prose or not _is_terminal_differential(text, pos, word_end, ws_start)
                 pos = word_end
             continue
         pos += 1
-    return False
+    return has_prose
 
 
 def _is_currency_like_inline_math(content: str, source: str, start: int) -> bool:
