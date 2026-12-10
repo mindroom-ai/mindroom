@@ -319,7 +319,7 @@ def _uv_tool_bin_dir(entrypoints: object) -> Path:
 
 
 def _uv_tool_install_plan(extras: list[str]) -> tuple[list[str], dict[str, str]]:
-    """Replay the receipt's registry requirements, changing only MindRoom's extras."""
+    """Build install arguments for the current interpreter, changing only MindRoom's extras."""
     prefix = Path(sys.prefix)
     tool = tomllib.loads((prefix / _RECEIPT_NAME).read_text(encoding="utf-8")).get("tool")
     msg = "Cannot preserve this uv tool installation from its receipt."
@@ -331,6 +331,7 @@ def _uv_tool_install_plan(extras: list[str]) -> tuple[list[str], dict[str, str]]
         or tool.keys() - {"requirements", "entrypoints", "python", "options"}
         or not isinstance(options := tool.get("options", {}), dict)
         or options
+        or ("python" in tool and (not isinstance(tool["python"], str) or not tool["python"]))
         or not isinstance(requirements := tool.get("requirements"), list)
         or not requirements
     ):
@@ -344,6 +345,10 @@ def _uv_tool_install_plan(extras: list[str]) -> tuple[list[str], dict[str, str]]
     args = [str(primary)]
     for add_on in add_ons:
         args.extend(("--with", str(add_on)))
+    # Keep the exact interpreter and skip --force so uv updates the environment in place.
+    # A different interpreter or --force would make uv delete the environment before building.
+    base_python = sys._base_executable  # ty: ignore[missing-attribute]  # typeshed omits it
+    args.extend(("--python", base_python))
     return args, {"UV_TOOL_DIR": str(prefix.parent), "UV_TOOL_BIN_DIR": str(bin_dir)}
 
 
@@ -382,13 +387,10 @@ def _find_uv_binary() -> str | None:
     return None
 
 
-def _install_via_uv_tool(requirement_args: list[str], overrides: Mapping[str, str]) -> bool:
+def _install_via_uv_tool(args: list[str], overrides: Mapping[str, str]) -> bool:
     if (uv := _find_uv_binary()) is None:
         return False
-    # Keep the exact interpreter and skip --force so uv updates the environment in place.
-    # A different interpreter or --force would make uv delete the environment before building.
-    base_python = sys._base_executable  # ty: ignore[missing-attribute]  # typeshed omits it
-    cmd = [uv, "tool", "install", *requirement_args, "--python", base_python, "-q"]
+    cmd = [uv, "tool", "install", *args, "-q"]
     env = {**os.environ, **vendor_telemetry_env_values(), **overrides}
     with suppress(FileNotFoundError):
         # Let uv validate its own receipt schema before install, which deletes a tool with an unreadable receipt.
@@ -459,11 +461,11 @@ def _install_optional_extras(extras: list[str]) -> bool:
     with optional_dependency_environment(exclusive=True):
         if _is_uv_tool_install():
             try:
-                requirement_args, overrides = _uv_tool_install_plan(extras)
+                args, overrides = _uv_tool_install_plan(extras)
             except (OSError, ValueError):
                 # Installing with a partial receipt could remove existing dependencies.
                 return False
-            return _install_via_uv_tool(requirement_args, overrides)
+            return _install_via_uv_tool(args, overrides)
         if _has_lockfile() and _in_virtualenv() and (uv := _find_uv_binary()):
             return _install_via_uv_sync(extras, uv=uv)
         return _install_in_environment(extras)

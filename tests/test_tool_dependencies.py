@@ -606,7 +606,7 @@ def test_install_via_uv_returns_false_when_uv_is_unavailable(monkeypatch: pytest
     monkeypatch.setattr(dependencies, "_find_uv_binary", lambda: None)
     monkeypatch.setattr(subprocess, "run", lambda *_args, **_kwargs: pytest.fail("No uv binary to run"))
 
-    assert _install_via_uv_tool(["mindroom[browser]"], {}) is False
+    assert _install_via_uv_tool(["mindroom[browser]", "--python", "/managed/bin/python3.13"], {}) is False
     assert _install_via_uv_sync(["browser"]) is False
 
 
@@ -630,7 +630,7 @@ def test_uv_tool_install_stops_if_uv_cannot_list_the_tool(monkeypatch: pytest.Mo
     monkeypatch.setattr(dependencies, "_find_uv_binary", lambda: "/custom/bin/uv")
     monkeypatch.setattr(subprocess, "run", fake_run)
 
-    assert _install_via_uv_tool(["mindroom[browser]"], {}) is False
+    assert _install_via_uv_tool(["mindroom[browser]", "--python", "/managed/bin/python3.13"], {}) is False
 
 
 _UV_TOOL_REINSTALL_HINT = (
@@ -645,12 +645,13 @@ _UV_TOOL_REINSTALL_HINT = (
         (None, "Install with: pip install 'mindroom[claude_agent]'"),
         (
             '[tool]\nrequirements = [{ name = "mindroom", extras = ["website", "claude-agent"] }]\n',
-            "Install with: {directories} uv tool install 'mindroom[claude_agent,website]'",
+            "Install with: {directories} uv tool install 'mindroom[claude_agent,website]' --python {base_python}",
         ),
         (
-            "[tool]\noptions = {}\n"
+            '[tool]\noptions = {}\npython = "3.13"\n'
             'requirements = [{ name = "mindroom", specifier = "==2026.12.1" }, { name = "sample-plugin" }]\n',
-            "Install with: {directories} uv tool install 'mindroom[claude_agent]==2026.12.1' --with sample-plugin",
+            "Install with: {directories} uv tool install 'mindroom[claude_agent]==2026.12.1'"
+            " --with sample-plugin --python {base_python}",
         ),
         ('[tool]\nrequirements = [{ name = "mindroom" }]\noptions = { link-mode = "copy" }\n', _UV_TOOL_REINSTALL_HINT),
         ("[malformed", _UV_TOOL_REINSTALL_HINT),
@@ -664,18 +665,21 @@ def test_missing_optional_dependency_install_hint_matches_installation(
     receipt: str | None,
     command: str,
 ) -> None:
-    """Uv tool hints preserve receipt extras and directories, or fall back to manual instructions."""
+    """Copying a uv tool hint preserves requirements, directories, and the exact running interpreter."""
     tool_dir = tmp_path / "custom tools"
     bin_dir = tmp_path / "custom launchers"
+    base_python = "/managed/python with spaces/bin/python3.13"
     prefix = tool_dir / "mindroom"
     prefix.mkdir(parents=True)
     monkeypatch.setattr(sys, "prefix", str(prefix))
+    monkeypatch.setattr(sys, "_base_executable", base_python)
+    monkeypatch.setattr(subprocess, "run", lambda *_args, **_kwargs: pytest.fail("Hints must not launch subprocesses"))
     if receipt is not None:
         receipt += _uv_tool_entrypoints(bin_dir / "mindroom")
         (prefix / "uv-receipt.toml").write_text(receipt, encoding="utf-8")
 
     directories = f"UV_TOOL_DIR={shlex.quote(str(tool_dir))} UV_TOOL_BIN_DIR={shlex.quote(str(bin_dir))}"
-    expected = command.format(directories=directories)
+    expected = command.format(directories=directories, base_python=shlex.quote(base_python))
     with pytest.raises(ImportError, match=rf"{re.escape(expected)}$"):
         ensure_optional_deps(["invented-missing-sdk"], "CLAUDE-AGENT", runtime_paths, auto_install=False)
 
@@ -695,6 +699,8 @@ def test_missing_optional_dependency_install_hint_matches_installation(
         'index = [{ url = "https://index.example/simple", default = true }]\n',
         '[tool]\nrequirements = [{ name = "mindroom" }]\n<entrypoints>[tool.options]\nlink-mode = "copy"\n',
         '[tool]\nrequirements = [{ name = "mindroom" }]\noptions = []\n<entrypoints>',
+        '[tool]\nrequirements = [{ name = "mindroom" }]\npython = 42\n<entrypoints>',
+        '[tool]\nrequirements = [{ name = "mindroom" }]\npython = ""\n<entrypoints>',
         '[tool]\nrequirements = [{ name = "mindroom" }]\n',
         '[tool]\nrequirements = [{ name = "mindroom" }]\nentrypoints = [{}]\n',
         '[tool]\nrequirements = [{ name = "mindroom" }]\nentrypoints = [{ name = "mindroom" }]\n',
@@ -710,6 +716,8 @@ def test_missing_optional_dependency_install_hint_matches_installation(
         "default-index",
         "link-mode",
         "non-table-options",
+        "non-string-python",
+        "empty-python",
         "no-entrypoints",
         "empty-entrypoint",
         "no-install-path",

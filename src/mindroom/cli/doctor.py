@@ -726,12 +726,17 @@ def _check_github_copilot(
             resolved = configured_model(config, runtime_paths, name)
             if variable := unset_api_key_variable(resolved, runtime_paths):
                 valid, detail = False, f"{variable} not set"
-            elif sdk_unavailable:
-                continue
             else:
                 try:
-                    provider = build_provider(resolved, runtime_paths, execution_identity=None)
+                    provider = build_provider(
+                        resolved,
+                        runtime_paths,
+                        execution_identity=None,
+                        auto_install=not sdk_unavailable,
+                    )
                 except ImportError:
+                    if sdk_unavailable:
+                        continue
                     sdk_unavailable = True
                     raise
                 asyncio.run(provider.preflight())

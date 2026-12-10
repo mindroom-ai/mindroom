@@ -239,6 +239,33 @@ def test_doctor_handles_a_missing_copilot_sdk(
         assert not cli.entries()
 
 
+def test_doctor_reports_invalid_model_config_after_a_missing_copilot_sdk(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={})
+    model = ModelConfig(provider="github_copilot", id=MODEL_ID)
+    config = Config(
+        models={
+            "default": model,
+            "invalid": model.model_copy(update={"extra_kwargs": {"cli_path": " "}}),
+            "other": model,
+        },
+    )
+    installs: list[list[str]] = []
+    monkeypatch.setattr(dependencies, "check_deps_installed", lambda _: False)
+    monkeypatch.setattr(dependencies, "_install_optional_extras", lambda extras: installs.append(extras) or False)
+
+    assert _check_github_copilot(config, paths, config.models.keys()) == (0, 2, 0)
+
+    output = capsys.readouterr().out
+    assert output.count("Missing dependencies:") == 1
+    assert "github_copilot (default): GitHub Copilot cannot answer (Missing dependencies:" in output
+    assert "github_copilot (invalid): GitHub Copilot cannot answer (cli_path must be a non-blank string)" in output
+    assert installs == [["github_copilot"]]
+
+
 def test_doctor_checks_other_models_after_a_preflight_import_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
