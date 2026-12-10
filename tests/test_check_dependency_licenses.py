@@ -687,6 +687,24 @@ def test_allowlist_matches_exact_non_spdx_declaration(
         assert "Allowlist: pypi:build-tool@1.2.3" in captured.out
 
 
+@pytest.mark.parametrize("classifier", [None, "License :: OSI Approved :: MIT License"], ids=["missing", "mit"])
+def test_cli_dual_license_requires_specific_classifier(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    classifier: str | None,
+) -> None:
+    """A dual-license marker is not an undeclared license or a grant on its own."""
+    lock = _lock(tmp_path, "uv.lock", _uv("example-lib"))
+    metadata: dict[str, object] = {"license": "Dual License"}
+    if classifier is not None:
+        metadata["classifiers"] = [classifier]
+    monkeypatch.setattr(checker, "fetch_metadata", lambda _: metadata)
+    assert checker.main([str(lock)]) == int(classifier is None)
+    if classifier is None:
+        assert f"sha256:{sha256(b'Dual License').hexdigest()}" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("use_pin_as_declaration", [False, True], ids=["changed-license", "hash-as-license"])
 def test_cli_reports_changed_digest_pin(
     tmp_path: Path,

@@ -350,7 +350,7 @@ def _pypi_license(info: RegistryMetadata) -> str:
             if term and term not in {"OSI Approved", "DFSG approved"} and not (set() < _families(term) <= families):
                 terms.append(term)
     # A legacy missing-field marker can defer to actual classifiers, but can't grant permission itself.
-    return _combined(terms) or (legacy if legacy.lower() in PLACEHOLDERS else "")
+    return _combined(terms) or legacy
 
 
 def _npm_license(info: RegistryMetadata) -> str:
