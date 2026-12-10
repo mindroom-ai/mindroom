@@ -54,7 +54,11 @@ def room_steward(bots: Mapping[str, AgentBot], room_id: str) -> AgentBot | None:
 
 
 def http_room_steward(bots: Mapping[str, AgentBot], room_id: str, runtime_paths: RuntimePaths) -> AgentBot | None:
-    """Apply the same power election to joined bots that can answer trusted Matrix HTTP probes."""
+    """Apply the same power election to joined bots that can answer trusted Matrix HTTP probes.
+
+    Keep the username prefix requirement in sync with mindroom-chat's trust checks for ``io.mindroom.server`` and
+    Matrix HTTP peers. Being listed in the room's accounts roster does not confer that trust.
+    """
     return _steward(
         (user_id, bot, room)
         for user_id, bot, room in _joined(bots, room_id)

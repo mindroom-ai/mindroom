@@ -17545,6 +17545,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.matrix.room_accounts"
 depends_on = [
+    "mindroom.constants",
     "mindroom.entity_resolution",
     "mindroom.matrix.client_room_admin",
     "mindroom.matrix.event_types",

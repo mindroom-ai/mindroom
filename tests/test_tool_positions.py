@@ -1020,7 +1020,10 @@ async def test_a_read_puts_markers_back_for_just_the_accounts_a_send_takes_them_
     An agent with a username of its own sends its reply as it was built, so positions in its trace are its own writing.
     """
     paths = test_runtime_paths(tmp_path)
-    agents = {"general": AgentConfig(display_name="General"), "helper": AgentConfig(display_name="Helper")}
+    agents = {
+        "general": AgentConfig(display_name="General"),
+        "helper": AgentConfig(display_name="Helper", matrix_username="helper"),
+    }
     config = bind_runtime_paths(Config(agents=agents, mindroom_user=MindRoomUserConfig()), paths)
     persist_entity_accounts(config, paths, usernames={"helper": "helper"})
     registry = entity_identity_registry(config, paths)
@@ -1034,14 +1037,14 @@ async def test_a_read_puts_markers_back_for_just_the_accounts_a_send_takes_them_
     wire_edit = tool_markers_out_of_text(edit)
     assert wire_edit["m.new_content"] == wire
 
-    async def sends_without_markers(sender: str) -> bool:
+    async def send(sender: str) -> dict[str, Any]:
         client = _client()
         client.user_id = sender
         await send_message_result(client, _ROOM, sent, provenance=SYSTEM_OUTPUT)
-        return _on_the_wire(client) == wire
+        return _on_the_wire(client)
 
-    async def read(sender: str) -> list[object]:
-        event, its_edit = _event(wire, sender=sender), _event(wire_edit, "$edit", sender)
+    async def read(sender: str, reply: dict[str, Any], replacement: dict[str, Any]) -> list[object]:
+        event, its_edit = _event(reply, sender=sender), _event(replacement, "$edit", sender)
         edited = {**_event({"msgtype": "m.text", "body": "Before."}, sender=sender)}
         edited["unsigned"] = {"m.relations": {"m.replace": {"latest_event": its_edit}}}
         views = ingestion_timeline_views(
@@ -1066,11 +1069,12 @@ async def test_a_read_puts_markers_back_for_just_the_accounts_a_send_takes_them_
 
     built = [sent, sent, sent, sent, "After.", "After.", _message_lines([_event(sent), _event(edit, "$edit")])]
     for sender in (agent, _INTERNAL_USER, _ELSEWHERE, _FORMER):
-        assert await sends_without_markers(sender)
-        assert await read(sender) == [*built[:6], [line.replace(_AGENT, sender) for line in built[6]]]
+        assert await send(sender) == wire
+        assert await read(sender, wire, wire_edit) == [*built[:6], [line.replace(_AGENT, sender) for line in built[6]]]
     for sender in (own_name, _PERSON):
-        assert not await sends_without_markers(sender)
-        assert all(content == wire for content in (await read(sender))[:4])
+        assert await send(sender) == sent
+        assert (await read(sender, sent, edit))[:4] == built[:4]
+        assert (await read(sender, wire, wire_edit))[:4] == [wire] * 4
 
 
 @pytest.mark.asyncio

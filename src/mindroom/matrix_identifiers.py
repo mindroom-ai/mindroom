@@ -76,8 +76,9 @@ def unnamespaced_agent_name_from_username_localpart(username_localpart: str) -> 
 def has_agent_username(user_id: object) -> bool:
     """Return whether a Matrix user ID has the username prefix MindRoom gives its agents, on any homeserver.
 
-    A send takes the tool markers out of such an account's text, and every read, here and in MindRoom Chat, puts them
-    back for it and for no other. Anyone can register the name elsewhere, so it trusts the account with nothing.
+    This is a cross-version wire-format convention, not proof of identity. Sends strip tool markers from prefixed
+    accounts' text and reads restore them by the same prefix. Custom-named agents keep markers inline so older
+    servers, older Chat builds, Watch, and foreign guests can read them losslessly.
     """
     return isinstance(user_id, str) and user_id.lower().startswith(f"@{_AGENT_USERNAME_PREFIX}")
 

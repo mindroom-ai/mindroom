@@ -140,7 +140,7 @@ def _matrix(
     )
 
 
-async def test_standalone_classification_uses_relations_redactions_and_trusted_notice_content() -> None:
+async def test_standalone_classification_uses_relations_redactions_and_local_notice_content() -> None:
     """Synthesize actual top-level conversation roots, not replies, redactions or internal notices."""
 
     def edited(root: dict[str, Any], *, shape: str | None = None, **content: object) -> dict[str, Any]:
@@ -155,11 +155,14 @@ async def test_standalone_classification_uses_relations_redactions_and_trusted_n
         for kind in ("m.text", "m.image", "m.audio", "org.example.custom")
     ] + [edited(_message("finished", msgtype="m.notice"), msgtype="m.text")]
     conversation = _message("conversation", msgtype="m.notice", **{CONVERSATION_CONTENT_KEY: True})
+    call = _message("call", msgtype="m.notice", **{CALL_CONTENT_KEY: {"call_id": "call-1"}})
+    custom_sender = "@alerts:example.org"
     accepted = [
         *ordinary,
         conversation,
         {**conversation, "event_id": "$mixed-case-agent", "sender": "@MindRoom_alerts:example.org"},
-        _message("call", msgtype="m.notice", **{CALL_CONTENT_KEY: {"call_id": "call-1"}}),
+        {**conversation, "event_id": "$custom-sender", "sender": custom_sender},
+        {**call, "sender": custom_sender},
     ]
     accepted.extend(
         edited(
@@ -171,11 +174,12 @@ async def test_standalone_classification_uses_relations_redactions_and_trusted_n
         for shape in (None, "event", "latest_event")
     )
     rejected = [
-        _message("status", msgtype="m.notice"),
+        {**_message("status", msgtype="m.notice"), "sender": custom_sender},
         edited(_message("now-status"), msgtype="m.notice"),
-        _message("fake-call", msgtype="m.notice", **{CALL_CONTENT_KEY: {"call_id": ""}}),
+        {**_message("fake-call", msgtype="m.notice", **{CALL_CONTENT_KEY: {"call_id": ""}}), "sender": custom_sender},
         {**conversation, "event_id": "$foreign", "sender": "@mindroom_alerts:elsewhere.org"},
-        {**conversation, "event_id": "$non-agent", "sender": "@alice:example.org"},
+        {**conversation, "event_id": "$foreign-custom", "sender": "@alerts:elsewhere.org"},
+        {**call, "event_id": "$foreign-call", "sender": "@alerts:elsewhere.org"},
         {
             **edited(
                 _message("different-author", msgtype="m.notice"),

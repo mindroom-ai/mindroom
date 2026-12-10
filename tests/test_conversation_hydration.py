@@ -3559,11 +3559,17 @@ class TestRepliesWithToolCalls:
             {**read_as, "body": f"{read_as['body']}\n\n{UNREADABLE_EDIT_NOTICE}"},
         ]
 
-    async def test_a_hydrated_thread_holds_each_reply_of_an_agent_as_it_was_built(self, alice: PrincipalStore) -> None:
+    @pytest.mark.parametrize("sender", [AGENT, "@helper:example.org"], ids=["prefixed", "custom"])
+    async def test_a_hydrated_thread_holds_each_reply_of_an_agent_as_it_was_built(
+        self,
+        alice: PrincipalStore,
+        sender: str,
+    ) -> None:
         """History, summaries, exports, judges and the read tool read these rows with main's code, unchanged."""
         thread = {"m.relates_to": {"rel_type": "m.thread", "event_id": "$root"}}
+        on_wire = _wire if sender == AGENT else _sent
         replies = [
-            {**raw(f"$reply{ts}", "", sender=AGENT, ts=ts), "content": {**_wire(case), **thread}}
+            {**raw(f"$reply{ts}", "", sender=sender, ts=ts), "content": {**on_wire(case), **thread}}
             for ts, case in enumerate(_SENT_CASES, start=2)
         ]
         client = FakeClient(events={"$root": raw("$root", "root")}, relations={"$root": replies})
