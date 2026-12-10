@@ -12,11 +12,11 @@ _DOLLAR_WHITESPACE = (
 _CURRENCY_AMOUNT = r"(?:\.[0-9]{2,}|(?:[0-9]{1,3}(?:[.,][0-9]{3})+|[0-9]+)(?:[.,][0-9]+)?)"
 _CURRENCY_AMOUNT_START = re.compile(_CURRENCY_AMOUNT)
 _RATE_SUFFIX = re.compile(r"/[A-Za-z]{2}[A-Za-z0-9-]*")
-_CURRENCY_WORD = r"(?:USD|EUR|GBP|CAD|AUD|JPY|CHF|CNY|INR|BRL|MXN|bucks?|cents?|dollars?)"
-_CURRENCY_UNIT = re.compile(rf"(?:{_CURRENCY_WORD}|{_RATE_SUFFIX.pattern})", re.IGNORECASE | re.ASCII)
 _CURRENCY_RANGE_START = re.compile(rf"[-\u2013][{_DOLLAR_WHITESPACE}]*\\?\$?{_CURRENCY_AMOUNT}")
-_CURRENCY_RANGE = re.compile(rf"{_CURRENCY_RANGE_START.pattern}(?:{_RATE_SUFFIX.pattern})?")
-_FORMATTED_CURRENCY_WORD = re.compile(rf"[{_DOLLAR_WHITESPACE}]+{_CURRENCY_WORD}\b", re.IGNORECASE | re.ASCII)
+_CURRENCY_WORD_START = re.compile(
+    r"(?:USD|EUR|GBP|CAD|AUD|JPY|CHF|CNY|INR|BRL|MXN|bucks?|cents?|dollars?)\b",
+    re.IGNORECASE | re.ASCII,
+)
 _REGIONAL_DOLLAR_PREFIX = re.compile(
     r"(?:^|[^A-Za-z\\{])(?:US|CA|AU|NZ|HK|SG|MX|NT|TW|USD|CAD|AUD|NZD|HKD|SGD|MXN)$",
 )
@@ -35,7 +35,7 @@ def _is_backslash_escaped(source: str, pos: int) -> bool:
 
 def _completed_formatted_price(source: str, start: int, rest: str) -> bool:
     pos = 0
-    for pattern in (_CURRENCY_RANGE_START, _RATE_SUFFIX, _FORMATTED_CURRENCY_WORD):
+    for pattern in (_CURRENCY_RANGE_START, _RATE_SUFFIX):
         if match := pattern.match(rest, pos):
             pos = match.end()
     if pos == len(rest) or (marker := rest[pos]) not in "*_~":
@@ -60,7 +60,14 @@ def _is_currency_like_inline_math(content: str, source: str, start: int) -> bool
         return False
     after_amount = content[amount.end() :]
     trimmed = after_amount.strip(_DOLLAR_WHITESPACE)
-    if not trimmed or _CURRENCY_UNIT.fullmatch(trimmed) or _CURRENCY_RANGE.fullmatch(trimmed):
+    range_match = _CURRENCY_RANGE_START.match(trimmed)
+    after_range = trimmed[range_match.end() :] if range_match else trimmed
+    after_range_trimmed = after_range.lstrip(_DOLLAR_WHITESPACE)
+    if (
+        not after_range_trimmed
+        or _CURRENCY_WORD_START.match(after_range_trimmed)
+        or _RATE_SUFFIX.fullmatch(after_range)
+    ):
         return True
     last = content[-1]
     return (

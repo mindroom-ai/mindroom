@@ -73,6 +73,13 @@ def test_amounts_units_and_ranges_are_literal(price: str) -> None:
     assert match_inline_dollar(source, 0, len(source)) is None
 
 
+@pytest.mark.parametrize("amount", ["5", "5\u201310"])
+def test_currency_word_does_not_pair_with_a_later_rate(amount: str) -> None:
+    """A currency word after an amount or range can be followed by prose."""
+    source = f"It costs ${amount} USD; rate in **$/unit**."
+    assert match_inline_dollar(source, source.index("$"), len(source)) is None
+
+
 @pytest.mark.parametrize(
     "source",
     ["**$5-10/mo** —$", "***$5 USD**,$", "___$5__,$", "~~$5~~/$", r"\****$5*** +$"],
@@ -111,6 +118,8 @@ def test_whitespace_before_left_bracket_keeps_currency_literal(space: str) -> No
     "content",
     [
         "1 - 2 = -1",
+        "1/xy + 1",
+        r"5\text{ USD}",
         "5-10/x",
         "2x + 3y",
         r"2 \int_0^1 x\, dx",

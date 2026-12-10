@@ -176,6 +176,11 @@
       "name": "algebraic numeric inline math preserved",
       "md": "Surface area $2(ab + bc + ca)\\,\\mathrm{cm}^2$, bounds $1 \\le xyz \\le 8$, interval $2x \\in ]0,\\,1[$, and $1 ft = 30.48 cm$.",
       "html": "<p>Surface area $2(ab + bc + ca)\\,\\mathrm{cm}^2$, bounds $1 \\le xyz \\le 8$, interval $2x \\in ]0,\\,1[$, and $1 ft = 30.48 cm$.</p>\n"
+    },
+    {
+      "name": "currency word followed by bold rate",
+      "md": "It costs $5 USD; rate in **$/unit**.",
+      "html": "<p>It costs $5 USD; rate in <strong>$/unit</strong>.</p>\n"
     }
   ]
 }
