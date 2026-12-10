@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from ast import literal_eval
 from collections.abc import Sequence
 from contextlib import AsyncExitStack, closing
 from dataclasses import replace
@@ -14,10 +15,11 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from mindroom import agents, headless
+from mindroom import _headless_workflow, agents, headless
 from mindroom.event_journal.store import EventJournalStore, ToolJobStore
 from mindroom.headless import HeadlessSession
 from mindroom.hooks.decorators import hook
+from mindroom.redaction import REDACTED
 from mindroom.shell.supervisor import background_script_supervision_supported
 from mindroom.tool_jobs import detached, execution
 from mindroom.tool_jobs.detached import DetachedJobTurn
@@ -28,6 +30,7 @@ from mindroom.tool_jobs.instances import (
     release_background_tool_jobs,
 )
 from mindroom.tool_jobs.resources import ExecutionResources
+from mindroom.tool_jobs.results import read_result_payload
 from mindroom.tool_jobs.runtime import DETACHED_WORKFLOW_ADMISSION, ToolJobRuntime
 from mindroom.tool_system import output_files, tool_hooks
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
@@ -37,6 +40,7 @@ from mindroom.workflow_runs.models import WorkflowRunState
 from mindroom.workflow_runs.store import WorkflowRunStore
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.listener_helpers import record_listener_sockets
+from tests.scripted_agent_helpers import APPLICATION_WAIT_TOOL, ApplicationWaitTools, registered_toolkit
 from tests.support.turn_mocks import install_model_providers
 from tests.test_headless_mcp_minimal import _config
 from tests.test_headless_workflow import _READY_SOURCE, _assert_stopped, _assert_workflow_teardown
@@ -157,12 +161,12 @@ def main(args):
         nonlocal revision
         first = json.loads(_result(request, "fast"))
         assert (first["wake_reason"], first["status"]) == ("progress", "running")
-        assert (revision := first["progress_revision"]) > 0
+        assert (revision := first["progress_revision"]) == 1
         assert not gates["slow"].is_set()
-        return calls(tool_call("calculate", "independent", expression="2+2"), _job("list-progress", "list"))
+        return calls(tool_call("calculate", "independent", action="add", a=2, b=2), _job("list-progress", "list"))
 
     async def poll(request: ModelRequest) -> Sequence[ScriptStep]:
-        assert "4" in _result(request, "independent")
+        assert json.loads(_result(request, "independent")) == {"operation": "addition", "result": 4}
         [listed] = json.loads(_result(request, "list-progress"))
         assert listed["progress_revision"] == revision
         assert listed["run_id"] == json.loads(_result(request, "start"))["run_id"]
@@ -951,3 +955,122 @@ async def test_request_start_does_not_clear_release_for_unstaged_steering(
         await control.before_compaction(state)
         control.request_started()
         assert not control.jobs.released.is_set()
+
+
+async def test_headless_job_host_preserves_application_wait_arguments(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A headless lead with workflows does not parse or strip a native tool's own background_after."""
+    lead = _Lead(
+        calls(
+            tool_call("echo_wait", "value", background_after=-2.5),
+            tool_call("echo_wait", "null", background_after=None),
+        ),
+        answer("Done"),
+    )
+    install_model_providers(monkeypatch, {"default": lead})
+    with registered_toolkit(APPLICATION_WAIT_TOOL, ApplicationWaitTools):
+        async with HeadlessSession(
+            _config("workflow", APPLICATION_WAIT_TOOL),
+            agent="coder",
+            storage=tmp_path,
+        ) as session:
+            assert (await session.send("Echo the app parameter")).text == "Done"
+            assert session._open is not None
+            assert session._open.jobs is not None
+            assert session._open.jobs.runtime is None
+    assert _result(lead.requests[-1], "value") == "application wait: -2.5"
+    assert _result(lead.requests[-1], "null") == "application wait: None"
+
+
+async def test_prebinding_failure_masks_issued_token_in_hooks_and_journal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An exception's issued capabilities are redacted before the after hook, storage, and delivery."""
+    marker = "mrcli_" + "A" * 40
+    after_errors: list[str] = []
+
+    async def reject(*_args: object, **_kwargs: object) -> None:
+        msg = f"Preflight rejected capability {marker}"
+        raise RuntimeError(msg)
+
+    @hook("tool:after_call")
+    async def after(ctx: ToolAfterCallContext) -> None:
+        if ctx.tool_name == "workflow_write":
+            after_errors.append(str(ctx.error))
+
+    monkeypatch.setattr(_headless_workflow, "reserve_workflow", reject)
+    lead = _Lead(calls(_start("start", "def main(args): return 42")), answer("Done"))
+    install_model_providers(monkeypatch, {"default": lead})
+    async with HeadlessSession(_config("workflow"), agent="coder", storage=tmp_path, hooks=[after]) as session:
+        assert (await session.send("Try the workflow")).text == "Done"
+        assert session._open is not None
+        assert session._open.jobs is not None
+        runtime = session._open.jobs.runtime
+        assert runtime is not None
+        [saved] = await runtime._store.load_all()
+        text = f"Preflight rejected capability {REDACTED}"
+        assert json.loads(saved.job_json)["result"] == text
+        assert marker not in saved.job_json
+        assert _result(lead.requests[-1], "start") == text
+        assert after_errors == [text]
+
+
+async def test_resume_masks_the_stored_title_in_its_handle_and_job_journal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mask even a title persisted by an earlier attempt, not just arguments on the current turn."""
+    marker = "mrwin_" + "B" * 30
+    raw_title = f"Prior attempt {marker}"
+    safe_title = f"Prior attempt {REDACTED}"
+    source = "def main(args): return 42"
+
+    async def resume(request: ModelRequest) -> Sequence[ScriptStep]:
+        run_id = json.loads(_result(request, "seed"))["run_id"]
+        return calls(tool_call("workflow_write", "resume", action="resume", run_id=run_id))
+
+    lead = _Lead(calls(_start("seed", source, title=raw_title, background_after=30)), resume, answer("Done"))
+    install_model_providers(monkeypatch, {"default": lead})
+    async with HeadlessSession(_config("workflow"), agent="coder", storage=tmp_path) as session:
+        assert (await session.send("Start and resume")).text == "Done"
+        rendered = _result(lead.requests[-1], "resume")
+        handle = json.loads(rendered)
+        assert handle["title"] == safe_title
+        assert marker not in rendered
+        assert session._open is not None
+        assert session._open.jobs is not None
+        runtime = session._open.jobs.runtime
+        assert runtime is not None
+        saved = await runtime._store.load_by_id(handle["job_id"])
+        assert saved is not None
+        assert json.loads(saved.job_json)["adapter"]["title"] == safe_title
+        assert marker not in saved.job_json
+
+
+async def test_detached_inline_autosave_preserves_the_retained_report(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The fast path saves large output once, without saving the receipt in place of the job report."""
+    config = _config("workflow")
+    config["defaults"]["tool_output_auto_save_threshold_bytes"] = 1024
+    report = "x" * 1030
+    lead = _Lead(calls(_start("start", f"def main(args): return {report!r}", background_after=30)), answer("Done"))
+    install_model_providers(monkeypatch, {"default": lead})
+    async with HeadlessSession(config, agent="coder", storage=tmp_path, workdir=tmp_path) as session:
+        assert (await session.send("Generate the report")).text == "Done"
+        assert session._open is not None
+        assert session._open.jobs is not None
+        runtime = session._open.jobs.runtime
+        assert runtime is not None
+        [job] = runtime.retained_jobs()
+        receipt = literal_eval(_result(lead.requests[-1], "start"))["mindroom_tool_output"]
+        assert receipt["status"] == "saved_to_file"
+        path = Path(receipt["path"])
+        assert json.loads(path.read_text())["report"] == report
+        [saved] = await runtime._store.load_all()
+        assert "saved_to_file" not in saved.job_json
+        assert json.loads((await read_result_payload(runtime, job)).value)["report"] == report

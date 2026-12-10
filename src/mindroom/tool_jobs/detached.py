@@ -81,7 +81,7 @@ class DetachedSessionJobs:
             return self.runtime
 
     def _private_directory(self, stack: AsyncExitStack) -> Path:
-        outside = self._outside()
+        outside = tuple(root.resolve() for root in self._outside())
         candidates = [Path("/var/tmp"), Path.home()]  # noqa: S108 - mkdtemp uses mode 0700.
         with suppress(OSError):
             candidates.insert(0, Path(gettempdir()))

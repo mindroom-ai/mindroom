@@ -305,10 +305,17 @@ async def test_restart_keeps_the_job_running_and_delivers_one_report(stack: Work
     stack.context = replace(stack.context, turn_restrictions=restrictions)
     handle = await _started(stack)
     assert await stack.result("@0", "tool", _A) == "appended"
+    owner = stack.context.execution_identity
+    job_id = handle["job_id"]
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        settled = await stack.jobs.wait(job_id, owner=owner, depth=0, after_revision=0)
+    assert settled.wake_reason == "progress"
+    assert settled.job.progress_revision == 1
     first = stack.attempt.run_id
 
     await stack.restart()
     saved = stack.jobs.awaiting_continuation()
+    assert [job.progress_revision for job in saved] == [1]
     await stack.next_primary()
 
     assert [(job.job_id, job.status) for job in saved] == [(handle["job_id"], "running")]
@@ -319,11 +326,38 @@ async def test_restart_keeps_the_job_running_and_delivers_one_report(stack: Work
     assert run.turn_restrictions == stack.attempt.turn_restrictions == restrictions
     assert (await stack.submit("@0", "tool", _A)).cached
     assert await stack.result("@1", "tool", _B) == "appended"
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        continued = await stack.jobs.wait(job_id, owner=owner, depth=0, after_revision=1)
+    assert continued.wake_reason == "progress"
+    assert continued.job.progress_revision == 2
     assert stack.store.get_run(stack.run_id).idle_resumes == 0
     await stack.finish_attempt(result="the report")
     job = await _ended_job(stack, handle["job_id"])
     assert (job.status, await stack.collect(job), stack.counting_tool.lines) == ("completed", "the report", ["a", "b"])
     assert [job.job_id for job in stack.jobs.retained_jobs()] == [handle["job_id"]]
+
+
+@pytest.mark.asyncio
+async def test_progress_write_failure_does_not_change_the_workflow_outcome(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A progress cursor is best effort, not part of the workflow's result commit."""
+    writes: list[int] = []
+
+    async def refuse_progress(_job_id: str, revision: int) -> None:
+        writes.append(revision)
+        msg = "Test progress write refusal"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(stack.jobs, "publish_progress_revision", refuse_progress)
+    handle = await _started(stack)
+    assert await stack.result("@0", "tool", _A) == "appended"
+    await stack.finish_attempt(result="the report")
+    job = await _ended_job(stack, handle["job_id"])
+    assert set(writes) == {1}
+    assert job.status == "completed"
+    assert await stack.collect(job) == "the report"
 
 
 @pytest.mark.asyncio

@@ -46,6 +46,7 @@ __all__ = [
     "current_tool_output_file_request",
     "current_tool_workdir",
     "finalize_tool_output_file",
+    "finalize_tool_output_file_async",
     "output_error_receipt",
     "prepare_tool_output_file",
     "publish_output_stream",
@@ -679,7 +680,7 @@ def finalize_tool_output_file(
     return _wrap_finalized_outcome(result, finalized)
 
 
-async def _finalize_tool_output_file_async(request: ToolOutputFileRequest, result: object) -> object:
+async def finalize_tool_output_file_async(request: ToolOutputFileRequest, result: object) -> object:
     """Apply explicit redirect or large-result auto-save off the event-loop thread."""
     if isinstance(result, ToolOutputFileHandled):
         return result.result
@@ -717,12 +718,13 @@ def with_output_files(function: ToolFunction, policy: ToolOutputFilePolicy) -> T
         return function
     entrypoint = _handling_output_files(function.entrypoint, policy, tool_name=function.name)
     if not function.offer_output_path:
-        return replace(function, strict=False, entrypoint=entrypoint)
+        return replace(function, strict=False, entrypoint=entrypoint, output_file_policy=policy)
     return replace(
         function,
         parameters=with_optional_output_path(function.parameters, tools_use_workdir=policy.tools_use_workdir),
         strict=False,
         entrypoint=entrypoint,
+        output_file_policy=policy,
     )
 
 
@@ -759,7 +761,7 @@ def _handling_output_files(
                 result = await async_entrypoint(*args, **kwargs)
             finally:
                 _active_output_request.reset(token)
-            return await _finalize_tool_output_file_async(request, result)
+            return await finalize_tool_output_file_async(request, result)
 
         return async_wrapper
 

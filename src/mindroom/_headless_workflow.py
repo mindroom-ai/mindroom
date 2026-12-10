@@ -38,6 +38,7 @@ from mindroom.budgets.run_budget import (
 )
 from mindroom.delegation.lifecycle import bind_child_run, running_child_run
 from mindroom.event_journal.store import EventJournalStore
+from mindroom.failure_text import failure_text
 from mindroom.file_locks import wait_for_exclusive_lock
 from mindroom.logging_config import get_logger
 from mindroom.mcp.toolkit import mcp_server_manager_scope
@@ -69,11 +70,11 @@ from mindroom.tool_system.runtime_context import (
     with_derived_turn_restrictions,
 )
 from mindroom.tool_system.tool_function import ToolOutcome
-from mindroom.tool_system.tool_hooks import check_external_tool_result
+from mindroom.tool_system.tool_hooks import check_external_tool_result, given_secret_masker
 from mindroom.workflow_runs.agent_nodes import AgentRuntime
 from mindroom.workflow_runs.engine import WorkflowEngine
 from mindroom.workflow_runs.limits import receive_workflow_attempt_cost
-from mindroom.workflow_runs.models import LIVE_NODE_STATES, TERMINAL_RUN_STATES, WorkflowRunState
+from mindroom.workflow_runs.models import TERMINAL_RUN_STATES, WorkflowRunState
 from mindroom.workflow_runs.peer_delivery import workflow_peer_engine_scope
 from mindroom.workflow_runs.start import reserve_workflow, start_workflow_hooks, workflow_limits
 from mindroom.workflow_runs.store import (
@@ -574,6 +575,17 @@ async def execute_tool_workflow(
         return json.dumps({"run_id": run.run_id, "status": run.state.value, **outcome}, ensure_ascii=False)
 
 
+def _checked_workflow_outcome(run: WorkflowRun, checked: str | ToolOutcome) -> BackgroundOutcome:
+    status = cast('Literal["completed", "failed", "cancelled", "interrupted"]', run.state.value)
+    if isinstance(checked, ToolOutcome):
+        text = checked.content
+        if checked.is_error:
+            status = "failed"
+    else:
+        text = checked
+    return BackgroundOutcome(status, text, encode_result_payload(ToolResultPayload(value=text)))
+
+
 def prepare_workflow_job(
     context: DetachedToolRuntime,
     arguments: Mapping[str, Any],
@@ -589,52 +601,61 @@ def prepare_workflow_job(
     """Describe the exact call without reserving a run or opening any execution resources."""
     fingerprint = hashlib.sha256(json.dumps(dict(arguments), sort_keys=True).encode()).hexdigest()
 
-    async def admitted(run: WorkflowRun) -> None:
-        await runtime.save_adapter(job_id, workflow=run.run_id, workflow_owner=run.owner, title=run.title)
+    async def admitted(mask: Callable[[str], str], run: WorkflowRun) -> None:
+        title = None if run.title is None else mask(run.title)
+        await runtime.save_adapter(job_id, workflow=run.run_id, workflow_owner=run.owner, title=title)
 
     async def operation() -> BackgroundOutcome:
-        with workflow_budget_reporting():
-            budget = current_run_cost_budget()
-            if budget is not None and budget.children_exhausted:
-                raise WorkflowRunStoreError(budget.child_refusal())
-            after = await start_workflow_hooks(context, dict(arguments))
-            try:
-                async with execute_workflow(
-                    context,
-                    arguments,
-                    workdir=workdir,
-                    mcp=mcp,
-                    headers=headers,
-                    limits=limits,
-                    resume=resume,
-                    on_admitted=admitted,
-                    publish_revision=partial(runtime.publish_progress_revision, job_id),
-                ) as (run, store):
-                    await receive_workflow_attempt_cost(store, run, nested=False)
-                    payload = {"run_id": run.run_id, "status": run.state.value}
-                    payload.update(
-                        {"report": run.result} if run.state is WorkflowRunState.COMPLETED else {"error": run.error},
-                    )
-                    if budget is not None and workflow_budget_stopped(run.run_id):
-                        payload["budget_stopped"] = budget.format_budget_status(stopped=True)
-                    text = json.dumps(payload, ensure_ascii=False)
-                checked = await check_external_tool_result(
-                    execution_identity=context.execution_identity,
-                    config=context.config,
-                    runtime_paths=context.runtime_paths,
-                    tool_name="workflow_write",
-                    arguments=dict(arguments),
-                    result=text,
+        mask = await given_secret_masker(context.execution_identity, context.runtime_paths)
+        try:
+            with workflow_budget_reporting():
+                return await execute(mask)
+        except Exception as error:
+            return BackgroundOutcome("failed", mask(failure_text(error)))
+
+    async def execute(mask: Callable[[str], str]) -> BackgroundOutcome:
+        budget = current_run_cost_budget()
+        if budget is not None and budget.children_exhausted:
+            raise WorkflowRunStoreError(budget.child_refusal())
+        after = await start_workflow_hooks(context, dict(arguments), mask_failure=mask)
+        try:
+            async with execute_workflow(
+                context,
+                arguments,
+                workdir=workdir,
+                mcp=mcp,
+                headers=headers,
+                limits=limits,
+                resume=resume,
+                on_admitted=partial(admitted, mask),
+                publish_revision=partial(runtime.publish_progress_revision, job_id),
+            ) as (run, store):
+                await receive_workflow_attempt_cost(store, run, nested=False)
+                payload = {"run_id": run.run_id, "status": run.state.value}
+                payload.update(
+                    {"report": run.result} if run.state is WorkflowRunState.COMPLETED else {"error": run.error},
                 )
-            except (Exception, asyncio.CancelledError) as error:
-                await after(error=error)
-                raise
-            text = checked.content if isinstance(checked, ToolOutcome) else checked
-            await after(result=text)
-            status = cast('Literal["completed", "failed", "cancelled", "interrupted"]', run.state.value)
-            if isinstance(checked, ToolOutcome) and checked.is_error:
-                status = "failed"
-            return BackgroundOutcome(status, text, encode_result_payload(ToolResultPayload(value=text)))
+                if budget is not None and workflow_budget_stopped(run.run_id):
+                    payload["budget_stopped"] = budget.format_budget_status(stopped=True)
+                text = json.dumps(payload, ensure_ascii=False)
+            checked = await check_external_tool_result(
+                execution_identity=context.execution_identity,
+                config=context.config,
+                runtime_paths=context.runtime_paths,
+                tool_name="workflow_write",
+                arguments=dict(arguments),
+                result=text,
+            )
+        except asyncio.CancelledError:
+            await after(error=asyncio.CancelledError())
+            raise
+        except Exception as error:
+            text = mask(failure_text(error))
+            await after(error=error if text == failure_text(error) else WorkflowRunStoreError(text))
+            return BackgroundOutcome("failed", text)
+        outcome = _checked_workflow_outcome(run, checked)
+        await after(result=outcome.result)
+        return outcome
 
     def handle(job: BackgroundJob) -> str:
         return json.dumps(
@@ -693,8 +714,7 @@ async def _run_root(
 
     try:
         if publish_revision is not None:
-            nodes = await run_blocking_until_complete(partial(engine.store.nodes, run.run_id, light=True))
-            baseline = sum(node.state not in LIVE_NODE_STATES for node in nodes)
+            baseline = await run_blocking_until_complete(engine.store.settled_node_count, run.run_id)
             await publish_revision(baseline)
             await stack.enter_async_context(engine.publish_settlements(run.run_id, publish_revision, revision=baseline))
         if on_admitted is not None:

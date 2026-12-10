@@ -71,6 +71,20 @@ def registered_toolkit(name: str, toolkit: type[Toolkit]) -> Iterator[None]:
         yield
 
 
+APPLICATION_WAIT_TOOL = "application_wait"
+
+
+class ApplicationWaitTools(Toolkit):
+    """An application tool that owns the name of the framework's wait parameter."""
+
+    def __init__(self) -> None:
+        super().__init__(name=APPLICATION_WAIT_TOOL, tools=[self.echo_wait])
+
+    async def echo_wait(self, background_after: float | None) -> str:
+        """Echo the explicitly supplied application argument (including null)."""
+        return f"application wait: {background_after!r}"
+
+
 PROBE_TOOL = "agent_path_probe"
 
 

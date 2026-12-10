@@ -12807,9 +12807,14 @@ from = ["mindroom.tool_system.tool_hooks"]
 visibility = ["mindroom.custom_tools.code_mode"]
 
 [[interfaces]]
-expose = ["given_secret_masker", "implicit_tool_read_allowed"]
+expose = ["implicit_tool_read_allowed"]
 from = ["mindroom.tool_system.tool_hooks"]
 visibility = ["mindroom.workflow_runs.peer_delivery"]
+
+[[interfaces]]
+expose = ["given_secret_masker"]
+from = ["mindroom.tool_system.tool_hooks"]
+visibility = ["mindroom._headless_workflow", "mindroom.workflow_runs.peer_delivery"]
 
 [[modules]]
 path = "mindroom.api.mcp_gateway"
@@ -15561,6 +15566,7 @@ depends_on = [
     "mindroom.tool_system.context_scope",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_jobs.detached",
+    "mindroom.tool_system.output_files",
 ]
 visibility = [
     # Agent assembly admits the calls of agents and team leaders as jobs, and the loop hooks offer their wait budget.
@@ -21521,6 +21527,7 @@ depends_on = [
     "mindroom.tool_jobs.execution_authority",
     "mindroom.tool_system.tool_function",
     "mindroom.tool_system.tool_hooks",
+    "mindroom.failure_text",
 ]
 visibility = ["mindroom._headless_config", "mindroom.headless"]
 
@@ -21547,6 +21554,7 @@ depends_on = [
     "mindroom.delegation.personas",
     "mindroom.turn_restrictions",
     "mindroom.delegation.workers",
+    "mindroom.failure_text",
 ]
 visibility = [
     "mindroom._headless_workflow",

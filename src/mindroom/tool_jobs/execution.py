@@ -62,6 +62,7 @@ from mindroom.tool_system.context_scope import get_detached_requester_context, g
 from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
 from mindroom.tool_system.dynamic_toolkits import search_definition_projection
 from mindroom.tool_system.invocation import JobAdmission, run_tool_call
+from mindroom.tool_system.output_files import ToolOutputFileRequest, finalize_tool_output_file_async
 from mindroom.tool_system.runtime_context import current_execution_identity
 from mindroom.tool_system.tool_function import (
     SERVICE_ARGUMENT,
@@ -420,7 +421,8 @@ async def _admit(actor: JobActor, inner: Sequence[ToolMiddleware], call: ToolCal
     service = read_service(call.function, call.arguments)
     # A call that asks for its approval as its job never runs without becoming one.
     job_approval = call.function.gate is ToolGate.JOB
-    if scope is None and get_detached_requester_context() is not None:
+    authority = get_detached_requester_context()
+    if scope is None and authority is not None and authority.job_host is not None:
         return await _admit_detached(actor, inner, call, call_next, job_call, service=service)
     if scope is None or job_call is None:
         if service:
@@ -477,13 +479,15 @@ async def _admit_detached(
     authority = get_detached_requester_context()
     assert authority is not None
     owner, turn = current_execution_identity(), _detached_turn(actor)
+    application_wait = _declares_background_after(call.function.parameters)
     managed = (
-        turn is not None
+        not application_wait
+        and turn is not None
         and job_call is not None
         and _detached_workflow(job_call.tool)
         and call.arguments.get("action") in ("start", "resume")
     )
-    background_after = read_background_after(call.arguments, owned_execution=False)
+    background_after = None if application_wait else read_background_after(call.arguments, owned_execution=False)
     if background_after is not None and not managed:
         msg = "background_after is only supported for top-level managed workflow starts and resumes here."
         raise ValueError(msg)
@@ -507,7 +511,9 @@ async def _admit_detached(
         if not managed:
             return await _run_here(
                 call_next,
-                application_arguments(call.arguments, offer_service=call.function.offer_service),
+                call.arguments
+                if application_wait
+                else application_arguments(call.arguments, offer_service=call.function.offer_service),
                 unassembled=job_call is None,
             )
     assert owner is not None
@@ -786,6 +792,10 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
                 )
                 retained = True
                 result = job_outcome(waited.job, value, payload)
+                if turn is not None and (policy := function.output_file_policy) is not None:
+                    # Auto-save the originating call's delivery, not the retained policy-checked result.
+                    request = ToolOutputFileRequest(policy=policy, tool_name=function.name, path=None)
+                    result = await finalize_tool_output_file_async(request, result)
         # A released wait's call returned its job handle, which names the job a restart's account points to. A
         # failed call is recorded as failed, with the text the model reads.
         await record_return(result)

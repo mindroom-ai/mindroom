@@ -545,7 +545,11 @@ class WorkflowRunStore:
             _count_progress(connection, node.run_id, node.state)
             if dirty_after:
                 _forget_after(connection, node.run_id, node.key, node.attempt)
-            settled = self._settlement_listener(node.run_id) if node.state in _ENDED_NODE_STATES else None
+            settled = (
+                self._settlement_listener(node.run_id)
+                if node.state in _ENDED_NODE_STATES and node.members is None
+                else None
+            )
             return stored, settled
 
         stored, settled = self.write(save, run_id=node.run_id, changed=node.run_id)
@@ -647,6 +651,17 @@ class WorkflowRunStore:
                 self._cache_put(self._nodes_cache, key, cached, _MAX_CACHED_NODE_LISTS)
             return [_copy_node(node) for node in cached]
 
+    def settled_node_count(self, run_id: str) -> int:
+        """Count actual settled work in a run, excluding already-complete structural fan-out rows."""
+        with self.read_connection() as connection:
+            row = connection.execute(
+                "SELECT count(*) AS count FROM workflow_nodes WHERE run_id = ? AND stale = 0 "
+                "AND members_json = 'null' AND state NOT IN (?, ?, ?)",
+                (run_id, *sorted(LIVE_NODE_STATES)),
+            ).fetchone()
+            assert row is not None
+            return int(row["count"])
+
     def unposted_questions(self, run_id: str) -> list[WorkflowNode]:
         """Return every waiting, non-stale question of *run_id* whose card has no `event_id` yet."""
         if self.is_postgres:
@@ -701,7 +716,8 @@ class WorkflowRunStore:
             _fenced(connection, run_id, epoch)
             pg = isinstance(connection, PostgresConnection)
             saved = connection.execute(
-                "SELECT seq, state, result_file, attempt, links_json FROM workflow_nodes "
+                "SELECT seq, state, result_file, attempt, links_json, members_json = 'null' AS counts_settlement "
+                "FROM workflow_nodes "
                 "WHERE run_id = ? AND key = ? AND generation = ?",
                 (run_id, key, generation),
             ).fetchone()
@@ -735,7 +751,7 @@ class WorkflowRunStore:
             if dirty_after:
                 _forget_after(connection, run_id, key, saved["attempt"])
             # Capture the listener while fenced, not later when a new job could already own this run.
-            return True, self._settlement_listener(run_id)
+            return True, self._settlement_listener(run_id) if saved["counts_settlement"] else None
 
         changed, on_commit = self.write(settle, run_id=run_id, changed=run_id)
         if changed and on_commit is not None:

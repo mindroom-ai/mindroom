@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import ToolExecution
     from mindroom.tool_system.authoring import CapabilityRequirement
     from mindroom.tool_system.invocation import ToolMiddleware
+    from mindroom.tool_system.output_files import ToolOutputFilePolicy
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.turn_restrictions import TurnRestrictions
 
@@ -140,7 +141,8 @@ class ToolFunction:
     ``offer_background_after`` and ``offer_output_path`` control whether the model-facing schema projects the reserved
     ``background_after`` and ``mindroom_output_path`` parameters; runtime job execution and large-result auto-save stay
     active even when a function opts out of advertising them. ``allow_output_files`` controls whether the framework
-    may write a result to the workspace at all, including CLI result projection.
+    may write a result to the workspace at all, including CLI result projection. ``output_file_policy`` carries
+    the configured auto-save policy for a result delivered without running the wrapped entrypoint.
     ``middleware`` is the function's own policy, which every call of it runs inside whatever policy the caller runs.
     ``bind_run``, if set, adds innermost middleware for the duration of a native run.
     ``toolkit`` is the authored toolkit an agent is offered the function from, which approvals, scheduled calls, and
@@ -179,6 +181,7 @@ class ToolFunction:
     offer_service: bool = False
     offer_output_path: bool = True
     allow_output_files: bool = True
+    output_file_policy: ToolOutputFilePolicy | None = None
     # Only tools explicitly proven not to mutate may be replayed after an uncertain outcome.
     read_only: bool = False
     required_capability: CapabilityRequirement = None

@@ -17,6 +17,7 @@ from mindroom.config.resolution import authored_tool_entries
 from mindroom.delegation.lifecycle import budget_for_child_admission, running_child_run
 from mindroom.delegation.personas import persona_allows
 from mindroom.delegation.workers import resource_profiles_available
+from mindroom.failure_text import failure_text
 from mindroom.script_runs.manager import workflow_placement
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled, toolkit_is_background_excluded
 from mindroom.tool_system.agent_tools import room_turn_offers
@@ -90,6 +91,7 @@ async def start_workflow_hooks(
     arguments: dict[str, Any],
     *,
     hidden: bool = False,
+    mask_failure: Callable[[str], str] | None = None,
 ) -> Callable[..., Awaitable[str | None]]:
     """Return the after hook, or close the hook pair before rejecting the call."""
 
@@ -113,9 +115,12 @@ async def start_workflow_hooks(
         declined = await hooks(before=True, registered_toolkit="workflow")
     except (Exception, asyncio.CancelledError) as error:
         with suppress(Exception, asyncio.CancelledError):
-            await after(error=error)
+            report = error if mask_failure is None else WorkflowRunStoreError(mask_failure(failure_text(error)))
+            await after(error=report)
         raise
     if declined is not None:
+        if mask_failure is not None:
+            declined = mask_failure(declined)
         await after(result=declined, blocked=True)
         raise WorkflowRunStoreError(declined)
     return after

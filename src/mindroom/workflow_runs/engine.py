@@ -1444,7 +1444,15 @@ class WorkflowEngine:
                 await changed.wait()
                 changed.clear()
                 current = revision
-                await publish(current)
+                try:
+                    await publish(current)
+                except Exception:
+                    logger.warning(
+                        "Could not publish workflow progress revision",
+                        run_id=run_id,
+                        revision=current,
+                        exc_info=True,
+                    )
                 if stop and revision == current:
                     return
 
