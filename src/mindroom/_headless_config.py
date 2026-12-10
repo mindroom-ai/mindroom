@@ -95,10 +95,9 @@ def build_ad_hoc_agent_config(
     requester_id: str | None,
 ) -> dict[str, Any]:
     """Build the ordinary, roomless config for a standalone SDK agent."""
-    resolved_model = {"provider": provider, "id": model} if isinstance(model, str) else dict(model)
-    config = {
+    return {
         "administrators": ["@local:headless" if requester_id is None else requester_id],
-        "models": {"default": resolved_model},
+        "models": {"default": {"provider": provider, "id": model} if isinstance(model, str) else dict(model)},
         "memory": {"backend": "none"},
         "agents": {
             "agent": {
@@ -110,9 +109,6 @@ def build_ad_hoc_agent_config(
             },
         },
     }
-    if resolved_model.get("context_window") is None:
-        config["defaults"] = {"compaction": {"enabled": False}}
-    return config
 
 
 def headless_storage(storage: str | Path | None) -> AbstractContextManager[str | Path]:

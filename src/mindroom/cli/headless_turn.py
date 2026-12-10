@@ -104,7 +104,7 @@ def _turn_config(launch: Launch, raw: Run) -> tuple[Run, str | None]:
     from mindroom.config.tool_aliases import canonical_tool_names  # noqa: PLC0415
 
     tools = canonical_tool_names(list(launch.tools))
-    synthetic_alias: str | None = None
+    quiet_model: str | None = None
     if launch.kind == "ad_hoc" or launch.model is not None:
         models = _section(raw, "models")
         reference = "default" if launch.model is None else launch.model
@@ -127,15 +127,18 @@ def _turn_config(launch: Launch, raw: Run) -> tuple[Run, str | None]:
             if alias is not None:
                 raw["models"] = models
                 raw["router"] = {"model": name}
+            if model.get("context_window") is None:
+                # History planning keeps any reasoning suffix on the resolved alias.
+                quiet_model = "default" if alias is None else alias
         elif launch.kind == "agent" and alias is None:
-            synthetic_alias = alias = _add_synthetic_model(models, model)
+            quiet_model = alias = _add_synthetic_model(models, model)
         if alias is not None and launch.name in (agents := _section(raw, "agents")):
             _section(agents, launch.name)["model"] = alias
     raw.pop("session_storage", None)
     raw.pop("workflow_runs", None)
     if launch.local_tools or "shell" in tools:
         _enable_local_tools(raw)
-    return raw, synthetic_alias
+    return raw, quiet_model
 
 
 def _enable_local_tools(raw: Run) -> None:
@@ -318,7 +321,7 @@ async def execute_turn(  # noqa: C901, PLR0915 - keep startup, notification and 
                 raw, digest = load_config(config_path) if config_path else ({}, None)
                 if digest != launch.config_digest:
                     run["warnings"].append("Config has changed; using the current config for this turn.")
-                config, synthetic_alias = _turn_config(launch, raw)
+                config, quiet_model = _turn_config(launch, raw)
                 store = directory / "store"
                 options = _SessionOptions(
                     storage=store,
@@ -333,8 +336,8 @@ async def execute_turn(  # noqa: C901, PLR0915 - keep startup, notification and 
                     max_model_calls=request.max_model_calls,
                 )
                 quiet = (
-                    suppress_missing_window_compaction_warning(synthetic_alias)
-                    if synthetic_alias is not None
+                    suppress_missing_window_compaction_warning(quiet_model)
+                    if quiet_model is not None
                     else nullcontext()
                 )
                 with bind_turn_readiness(running), bind_turn_result(remember_result), quiet:
