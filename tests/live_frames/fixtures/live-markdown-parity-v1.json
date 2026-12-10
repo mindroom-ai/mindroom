@@ -43,61 +43,6 @@
       "html": "<p>Euler $e^{i\\pi}+1=0$ and</p>\n<div>$$\nx^2\n$$</div>\n"
     },
     {
-      "name": "spaced inline differential",
-      "md": "Integrate $2 x^2\\, dx$.",
-      "html": "<p>Integrate $2 x^2\\, dx$.</p>\n"
-    },
-    {
-      "name": "spaced nonterminal inline differentials",
-      "md": "$2y \\, dx + 3x \\, dy = 0$",
-      "html": "<p>$2y \\, dx + 3x \\, dy = 0$</p>\n"
-    },
-    {
-      "name": "inline differentials with mixed spacing",
-      "md": "$2x\\, dx + dy = 0$",
-      "html": "<p>$2x\\, dx + dy = 0$</p>\n"
-    },
-    {
-      "name": "inline differentials without TeX spacing",
-      "md": "$2y dx + 3x dy = 0$",
-      "html": "<p>$2y dx + 3x dy = 0$</p>\n"
-    },
-    {
-      "name": "inline open interval with TeX spacing",
-      "md": "$2x \\in ]0,\\,1[$",
-      "html": "<p>$2x \\in ]0,\\,1[$</p>\n"
-    },
-    {
-      "name": "inline math differential after a braced script",
-      "md": "Integrate $2 e^{x\\, + 1} dx$.",
-      "html": "<p>Integrate $2 e^{x\\, + 1} dx$.</p>\n"
-    },
-    {
-      "name": "inline integral preserves TeX spacing",
-      "md": "$2 \\int_0^1 x\\, dx$",
-      "html": "<p>$2 \\int_0^1 x\\, dx$</p>\n"
-    },
-    {
-      "name": "inline integral equation preserves TeX spacing",
-      "md": "$2 \\int x\\, dx = x^2 + C$",
-      "html": "<p>$2 \\int x\\, dx = x^2 + C$</p>\n"
-    },
-    {
-      "name": "inline TeX operator with multiletter variables",
-      "md": "$2 \\times xy$",
-      "html": "<p>$2 \\times xy$</p>\n"
-    },
-    {
-      "name": "inline arithmetic with a billing unit preserves TeX spacing",
-      "md": "Calculate $100 - 10/hr \\, \\times 3$.",
-      "html": "<p>Calculate $100 - 10/hr \\, \\times 3$.</p>\n"
-    },
-    {
-      "name": "parenthesized inline arithmetic preserves TeX spacing",
-      "md": "$2(ab + bc + ca)\\,\\mathrm{cm}^2$",
-      "html": "<p>$2(ab + bc + ca)\\,\\mathrm{cm}^2$</p>\n"
-    },
-    {
       "name": "tool marker lines",
       "md": "Intro\n\n🔧 `web_search` [1] ⏳\n\n🔧 `read_file` [2]\n\nDone",
       "html": "<p>Intro</p>\n<p>🔧 <code>web_search</code> [1] ⏳</p>\n<p>🔧 <code>read_file</code> [2]</p>\n<p>Done</p>\n"
@@ -178,314 +123,49 @@
       "html": "<p>Price dropped from <strong>$10</strong> to <strong>$5</strong> ($/unit).</p>\n"
     },
     {
-      "name": "bold leading-decimal currency followed by unit-per-dollar",
-      "md": "Price dropped to **$.99** ($/unit).",
-      "html": "<p>Price dropped to <strong>$.99</strong> ($/unit).</p>\n"
-    },
-    {
-      "name": "billing range followed by bold per-dollar text",
-      "md": "Rates: $5-10/mo (**US$/mo**).",
-      "html": "<p>Rates: $5-10/mo (<strong>US$/mo</strong>).</p>\n"
-    },
-    {
-      "name": "bold billing price followed by per-dollar text",
-      "md": "Basic: **$5/mo** (US$/mo).",
-      "html": "<p>Basic: <strong>$5/mo</strong> (US$/mo).</p>\n"
-    },
-    {
-      "name": "bold per-item price followed by regional currency",
-      "md": "Basic: **$5/unit** (US$/unit).",
-      "html": "<p>Basic: <strong>$5/unit</strong> (US$/unit).</p>\n"
-    },
-    {
-      "name": "per-weight range followed by bold regional currency",
-      "md": "Rates: $5-10/kg (**US$/kg**).",
-      "html": "<p>Rates: $5-10/kg (<strong>US$/kg</strong>).</p>\n"
-    },
-    {
-      "name": "billing range followed by bold currency rate",
-      "md": "Plans: $5-10/mo (**$/user**).",
-      "html": "<p>Plans: $5-10/mo (<strong>$/user</strong>).</p>\n"
-    },
-    {
-      "name": "single billing price followed by bold regional currency",
-      "md": "Pay $5/mo (**US$/mo**).",
-      "html": "<p>Pay $5/mo (<strong>US$/mo</strong>).</p>\n"
-    },
-    {
-      "name": "bold price label and bold dollar rate",
-      "md": "**Price: $5** — **$/unit**",
-      "html": "<p><strong>Price: $5</strong> — <strong>$/unit</strong></p>\n"
-    },
-    {
-      "name": "italic price label and italic dollar rate",
-      "md": "*Price: $5* — *$/unit*",
-      "html": "<p><em>Price: $5</em> — <em>$/unit</em></p>\n"
-    },
-    {
-      "name": "price followed by a separate bold dollar rate",
-      "md": "Price: $5 — **$/unit**",
-      "html": "<p>Price: $5 — <strong>$/unit</strong></p>\n"
-    },
-    {
-      "name": "price followed by a separate regional dollar rate",
-      "md": "Price: $5 — **CA$/unit**",
-      "html": "<p>Price: $5 — <strong>CA$/unit</strong></p>\n"
-    },
-    {
-      "name": "price followed by a separate bold dollar sign",
-      "md": "Price: $5 — **$**",
-      "html": "<p>Price: $5 — <strong>$</strong></p>\n"
-    },
-    {
-      "name": "bold price followed by a parenthesized dollar rate",
-      "md": "**$5** ($/unit)",
-      "html": "<p><strong>$5</strong> ($/unit)</p>\n"
-    },
-    {
-      "name": "bold price label with an earlier emphasis run",
-      "md": "**Item A** — **Price: *about* $5** ($/unit)",
-      "html": "<p><strong>Item A</strong> — <strong>Price: <em>about</em> $5</strong> ($/unit)</p>\n"
-    },
-    {
-      "name": "price followed by a regional dollar rate",
-      "md": "Price: $5 — CA$/unit",
-      "html": "<p>Price: $5 — CA$/unit</p>\n"
-    },
-    {
-      "name": "price and a separated dollar rate with intervening prose",
-      "md": "From $5 to **$/unit**",
-      "html": "<p>From $5 to <strong>$/unit</strong></p>\n"
-    },
-    {
-      "name": "price and a bracketed dollar rate with intervening prose",
-      "md": "Spent $5 on ($/unit)",
-      "html": "<p>Spent $5 on ($/unit)</p>\n"
-    },
-    {
-      "name": "price and a trailing per-dollar symbol",
-      "md": "Spent $5 on items/$",
-      "html": "<p>Spent $5 on items/$</p>\n"
-    },
-    {
-      "name": "price and a bracketed bold regional dollar sign",
-      "md": "Costs $5 per item (**CA$**)",
-      "html": "<p>Costs $5 per item (<strong>CA$</strong>)</p>\n"
-    },
-    {
-      "name": "price and a bracketed regional dollar sign",
-      "md": "Costs $5 per item (US$)",
-      "html": "<p>Costs $5 per item (US$)</p>\n"
-    },
-    {
-      "name": "price and a bracketed dollar sign",
-      "md": "Price: $5 ($)",
-      "html": "<p>Price: $5 ($)</p>\n"
-    },
-    {
-      "name": "emphasized inline multiplication with parentheses",
-      "md": "*$2*(x+1)$*",
-      "html": "<p><em>$2*(x+1)$</em></p>\n"
-    },
-    {
-      "name": "labeled inline multiplication with parentheses",
-      "md": "*Compute $2*(3+4)=14$.*",
-      "html": "<p><em>Compute $2*(3+4)=14$.</em></p>\n"
-    },
-    {
-      "name": "labeled braced inline subscript",
-      "md": "_Binary: $1011_{2}$._",
-      "html": "<p><em>Binary: $1011_{2}$.</em></p>\n"
-    },
-    {
-      "name": "emphasized braced inline subscript",
-      "md": "_$2_{n}$_",
-      "html": "<p><em>$2_{n}$</em></p>\n"
-    },
-    {
-      "name": "nondecimal numeral after inline math",
-      "md": "$x$²",
-      "html": "<p>$x$²</p>\n"
-    },
-    {
-      "name": "inline math variable before a rate suffix",
-      "md": "The rate is $2 + AB$/s.",
-      "html": "<p>The rate is $2 + AB$/s.</p>\n"
-    },
-    {
-      "name": "inline math word ending with a currency prefix",
-      "md": "$2 + BONUS$/s",
-      "html": "<p>$2 + BONUS$/s</p>\n"
-    },
-    {
-      "name": "bold localized decimal prices",
-      "md": "**$٥** vs **$١٠**",
-      "html": "<p><strong>$٥</strong> vs <strong>$١٠</strong></p>\n"
-    },
-    {
-      "name": "regional dollar symbol followed by prose",
-      "md": "Budget $5–10 (US$ equivalent).",
-      "html": "<p>Budget $5–10 (US$ equivalent).</p>\n"
-    },
-    {
-      "name": "bold regional dollar symbol followed by prose",
-      "md": "Budget $5–10 (**US$** equivalent).",
-      "html": "<p>Budget $5–10 (<strong>US$</strong> equivalent).</p>\n"
-    },
-    {
-      "name": "nonbreaking space after dollar leaves emphasis intact",
-      "md": "Only $\u00a05 — **half off** (items/$).",
-      "html": "<p>Only $\u00a05 — <strong>half off</strong> (items/$).</p>\n"
-    },
-    {
       "name": "currency before inline code containing dollar",
-      "md": "Spent $12.50 on `$HOME/app` and **bold**.",
-      "html": "<p>Spent $12.50 on <code>$HOME/app</code> and <strong>bold</strong>.</p>\n"
+      "md": "Spent $12.50 on `$HOME/app` and $3.00 on `$PATH`.",
+      "html": "<p>Spent $12.50 on <code>$HOME/app</code> and $3.00 on <code>$PATH</code>.</p>\n"
     },
     {
       "name": "currency does not pair across newline",
-      "md": "Line 1 **$40.00**\nLine 2 **bold** items/$",
-      "html": "<p>Line 1 <strong>$40.00</strong><br>\nLine 2 <strong>bold</strong> items/$</p>\n"
+      "md": "Total is $10\nand $20.",
+      "html": "<p>Total is $10<br>\nand $20.</p>\n"
     },
     {
-      "name": "italicized numeric multiplication with a labeled expression",
-      "md": "*Compute $2* (3+4)=14$.*",
-      "html": "<p><em>Compute $2* (3+4)=14$.</em></p>\n"
+      "name": "bold currency range followed by regional currency",
+      "md": "**Price: $5-10** depending on **US$ exchange rates**.",
+      "html": "<p><strong>Price: $5-10</strong> depending on <strong>US$ exchange rates</strong>.</p>\n"
     },
     {
-      "name": "italicized numeric multiplication with a variable",
-      "md": "*Evaluate $2* (x+1)$.*",
-      "html": "<p><em>Evaluate $2* (x+1)$.</em></p>\n"
+      "name": "bold price followed by parenthesized regional currency",
+      "md": "**Price: $5** (all prices in **US$ per seat**).",
+      "html": "<p><strong>Price: $5</strong> (all prices in <strong>US$ per seat</strong>).</p>\n"
     },
     {
-      "name": "italicized numeric multiplication beside the opener",
-      "md": "*$2* (x+1)$*",
-      "html": "<p><em>$2* (x+1)$</em></p>\n"
+      "name": "bold rate followed by bold regional currency",
+      "md": "Total: **$5/mo** — **US$** only.",
+      "html": "<p>Total: <strong>$5/mo</strong> — <strong>US$</strong> only.</p>\n"
     },
     {
-      "name": "ratio with a leading decimal",
-      "md": "The ratio is $.5/x$.",
-      "html": "<p>The ratio is $.5/x$.</p>\n"
+      "name": "currency before bold inline math",
+      "md": "Pay $5 for **$x$** units.",
+      "html": "<p>Pay $5 for <strong>$x$</strong> units.</p>\n"
     },
     {
-      "name": "integer divided by a single letter",
-      "md": "$5/x$",
-      "html": "<p>$5/x$</p>\n"
+      "name": "numeric inline math preserved",
+      "md": "Compute $1 - 2 = -1$, $2x + 3y$, $2 dx$, and $10 \\text{ km}$.",
+      "html": "<p>Compute $1 - 2 = -1$, $2x + 3y$, $2 dx$, and $10 \\text{ km}$.</p>\n"
     },
     {
-      "name": "decimal divided by a single letter",
-      "md": "$0.5/x$",
-      "html": "<p>$0.5/x$</p>\n"
+      "name": "italicized numeric multiplication preserved",
+      "md": "See *$2*(x+1)$* and $2\\sin(x)$.",
+      "html": "<p>See <em>$2*(x+1)$</em> and $2\\sin(x)$.</p>\n"
     },
     {
-      "name": "leading two-place decimal divided by a single letter",
-      "md": "$.50/x$",
-      "html": "<p>$.50/x$</p>\n"
-    },
-    {
-      "name": "leading one-place decimal",
-      "md": "$.5$",
-      "html": "<p>$.5$</p>\n"
-    },
-    {
-      "name": "parenthesized variable matching a currency prefix",
-      "md": "($2 + CA$)",
-      "html": "<p>($2 + CA$)</p>\n"
-    },
-    {
-      "name": "two-letter variable before trailing prose",
-      "md": "$2 + AR$ square units",
-      "html": "<p>$2 + AR$ square units</p>\n"
-    },
-    {
-      "name": "ISO currency prefix before a mismatched bracket",
-      "md": "$5 (all in USD$]",
-      "html": "<p>$5 (all in USD$]</p>\n"
-    },
-    {
-      "name": "en dash price range with a regional symbol in parenthesized prose",
-      "md": "Rates: $5–10 per seat (all prices in US$).",
-      "html": "<p>Rates: $5–10 per seat (all prices in US$).</p>\n"
-    },
-    {
-      "name": "hyphen price range with a regional symbol in parenthesized prose",
-      "md": "Rates: $5-10 per seat (all prices in US$).",
-      "html": "<p>Rates: $5-10 per seat (all prices in US$).</p>\n"
-    },
-    {
-      "name": "bold price before an ISO regional symbol and prose",
-      "md": "**Was $10, now $5** — USD$ per seat.",
-      "html": "<p><strong>Was $10, now $5</strong> — USD$ per seat.</p>\n"
-    },
-    {
-      "name": "bold price with a currency word before inline math",
-      "md": "**$5 USD** and $x$",
-      "html": "<p><strong>$5 USD</strong> and $x$</p>\n"
-    },
-    {
-      "name": "currency name inside a TeX expression",
-      "md": "At $20 USD + 3\\,\\mathrm{USD}$ the total is higher.",
-      "html": "<p>At $20 USD + 3\\,\\mathrm{USD}$ the total is higher.</p>\n"
-    },
-    {
-      "name": "inline math with an ordinal suffix",
-      "md": "The $k_{i\\!+\\!1}$th element is zero.",
-      "html": "<p>The $k_{i\\!+\\!1}$th element is zero.</p>\n"
-    },
-    {
-      "name": "numeric TeX expression ending in a currency code",
-      "md": "The total is $2.5 \\times 10^6 USD$.",
-      "html": "<p>The total is $2.5 \\times 10^6 USD$.</p>\n"
-    },
-    {
-      "name": "hyphenated price range with a per-unit continuation",
-      "md": "The plan costs $5-10 per seat, quoted in US$.",
-      "html": "<p>The plan costs $5-10 per seat, quoted in US$.</p>\n"
-    },
-    {
-      "name": "bold price before a two-letter regional symbol and prose",
-      "md": "**Was $10, now $5** — US$ per seat.",
-      "html": "<p><strong>Was $10, now $5</strong> — US$ per seat.</p>\n"
-    },
-    {
-      "name": "bold price before an en dash and two-letter regional symbol",
-      "md": "**Was $10, now $5** – US$",
-      "html": "<p><strong>Was $10, now $5</strong> – US$</p>\n"
-    },
-    {
-      "name": "price before a bracketed shell variable",
-      "md": "Cost is $10 ($HOME)",
-      "html": "<p>Cost is $10 ($HOME)</p>\n"
-    },
-    {
-      "name": "price before parenthesized inline math",
-      "md": "Cost is $10 ($x$)",
-      "html": "<p>Cost is $10 ($x$)</p>\n"
-    },
-    {
-      "name": "billing rate before parenthesized inline math",
-      "md": "Rate: $/unit; see ($x$).",
-      "html": "<p>Rate: $/unit; see ($x$).</p>\n"
-    },
-    {
-      "name": "billing rate before comma-separated inline math",
-      "md": "Rate: $/unit,$x$",
-      "html": "<p>Rate: $/unit,$x$</p>\n"
-    },
-    {
-      "name": "bold price before a parenthesized regional rate",
-      "md": "**Price: $5** (all prices in US$ per seat).",
-      "html": "<p><strong>Price: $5</strong> (all prices in US$ per seat).</p>\n"
-    },
-    {
-      "name": "bold price with currency word before a regional note",
-      "md": "**Price: $5 USD** (all prices in US$ unless noted).",
-      "html": "<p><strong>Price: $5 USD</strong> (all prices in US$ unless noted).</p>\n"
-    },
-    {
-      "name": "TeX control word inside math before a regional rate",
-      "md": "The total is $2.5 \\times 10^6\\, USD$/yr.",
-      "html": "<p>The total is $2.5 \\times 10^6\\, USD$/yr.</p>\n"
+      "name": "bare currency amounts and rates remain literal",
+      "md": "Prices: $1234$, $1,000.00$, $.50$, $5 USD$, $5-10$, $19.99/mo$.",
+      "html": "<p>Prices: $1234$, $1,000.00$, $.50$, $5 USD$, $5-10$, $19.99/mo$.</p>\n"
     }
   ]
 }

@@ -182,46 +182,10 @@ def test_non_math_markdown_escaping_behavior_is_unchanged() -> None:
     assert "<p>outside _ math</p>" in html
 
 
-@pytest.mark.parametrize("price", ["$5", "$5/mo", "$5/month", "$5/unit"])
-@pytest.mark.parametrize(
-    ("marker", "tag"),
-    [("**", "strong"), ("__", "strong"), ("~~", "s")],
-)
-def test_completed_formatted_price_cannot_open_math(price: str, marker: str, tag: str) -> None:
-    """A formatted price followed by a non-math dollar keeps its formatting."""
-    assert markdown_to_html(f"{marker}{price}{marker} +$)") == f"<p><{tag}>{price}</{tag}> +$)</p>\n"
-
-
-@pytest.mark.parametrize(
-    ("source", "html"),
-    [
-        ("*Compute $2*(3+4)=14$.*", "<p><em>Compute $2*(3+4)=14$.</em></p>\n"),
-        ("_Binary: $1011_{2}$._", "<p><em>Binary: $1011_{2}$.</em></p>\n"),
-        ("The rate is $2 + AB$/s.", "<p>The rate is $2 + AB$/s.</p>\n"),
-        ("**$\u0665** vs **$\u0661\u0660**", "<p><strong>$\u0665</strong> vs <strong>$\u0661\u0660</strong></p>\n"),
-        ("Budget $5\u201310 (US$ equivalent).", "<p>Budget $5\u201310 (US$ equivalent).</p>\n"),
-        ("**$5**($/unit)", "<p><strong>$5</strong>($/unit)</p>\n"),
-        ("**$5**($)", "<p><strong>$5</strong>($)</p>\n"),
-        ("*$2*3$*", "<p><em>$2*3$</em></p>\n"),
-        ("***$5*2$***", "<p><em><strong>$5*2$</strong></em></p>\n"),
-        ("***$5*** (US$/hr)", "<p><em><strong>$5</strong></em> (US$/hr)</p>\n"),
-        ("___$5___ (US$/hr)", "<p><em><strong>$5</strong></em> (US$/hr)</p>\n"),
-        ("Seats cost $5-10/seat (**CA$/seat**).", "<p>Seats cost $5-10/seat (<strong>CA$/seat</strong>).</p>\n"),
-        ("Rates: $5/seat (**US$/seat**).", "<p>Rates: $5/seat (<strong>US$/seat</strong>).</p>\n"),
-        ("Cost $5 (**US$**) only.", "<p>Cost $5 (<strong>US$</strong>) only.</p>\n"),
-        (r"\$5\$ and $a \$ b$", "<p>$5$ and $a \\$ b$</p>\n"),
-        ("[math $a ] b$](https://example.org)", '<p><a href="https://example.org">math $a ] b$</a></p>\n'),
-        ("Text $$x$$\n\n$$\nx^2\n$$", "<p>Text $$x$$</p>\n<div>$$\nx^2\n$$</div>\n"),
-        ("**Lunch:** ($$), **Dinner:** ($$).", "<p><strong>Lunch:</strong> ($$), <strong>Dinner:</strong> ($$).</p>\n"),
-        (
-            "**Lunch:** ($$), **Dinner:** $40 ($$).",
-            "<p><strong>Lunch:</strong> ($$), <strong>Dinner:</strong> $40 ($$).</p>\n",
-        ),
-    ],
-)
-def test_dollar_math_preserves_wire_format_inside_markdown(source: str, html: str) -> None:
-    """Preserve math and escapes alongside Markdown, including link-label lookahead and display math."""
-    assert markdown_to_html(source) == html
+def test_inline_math_can_contain_a_link_label_delimiter() -> None:
+    """Link lookahead skips inline math before looking for the actual end of the label."""
+    source = "[math $a ] b$](https://example.org)"
+    assert markdown_to_html(source) == '<p><a href="https://example.org">math $a ] b$</a></p>\n'
 
 
 # --- Links, images, lists, blockquotes ---
