@@ -352,13 +352,14 @@ def _format_install_hint(extra_name: str) -> str:
     if not _is_uv_tool_install():
         return f"Install with: pip install '{_PACKAGE_NAME}[{resolved_extra}]'"
     try:
-        args, _ = _uv_tool_install_plan([resolved_extra])
+        args, overrides = _uv_tool_install_plan([resolved_extra])
     except (OSError, ValueError):
         return (
             f"Re-run your original uv tool install command with the {resolved_extra} extra, "
             "keeping its existing pin, plugins, options, and directories."
         )
-    return f"Install with: uv tool install {shlex.join(args)}"
+    env_prefix = " ".join(f"{key}={shlex.quote(value)}" for key, value in overrides.items())
+    return f"Install with: {env_prefix} uv tool install {shlex.join(args)}"
 
 
 def _find_uv_binary() -> str | None:
@@ -443,8 +444,10 @@ def _install_in_environment(extras: list[str]) -> bool:
     extras_str = ",".join(extras)
     package_spec = f"{_PACKAGE_NAME}[{extras_str}]"
     cmd = [*install_command_for_current_python(), package_spec]
-    result = subprocess.run(cmd, check=False, capture_output=True, env={**os.environ, **vendor_telemetry_env_values()})
-    return result.returncode == 0
+    env = {**os.environ, **vendor_telemetry_env_values()}
+    with suppress(FileNotFoundError):
+        return subprocess.run(cmd, check=False, capture_output=True, env=env).returncode == 0
+    return False
 
 
 def _install_optional_extras(extras: list[str]) -> bool:

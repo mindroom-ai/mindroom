@@ -6,6 +6,7 @@ import json
 import os
 import queue
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -609,6 +610,16 @@ def test_install_via_uv_returns_false_when_uv_is_unavailable(monkeypatch: pytest
     assert _install_via_uv_sync(["browser"]) is False
 
 
+def test_install_in_environment_returns_false_when_installer_cannot_launch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A missing installer executable or shim interpreter is a failed install, not a crash."""
+
+    def missing_executable(*_args: object, **_kwargs: object) -> None:
+        raise FileNotFoundError
+
+    monkeypatch.setattr(subprocess, "run", missing_executable)
+    assert dependencies._install_in_environment(["browser"]) is False
+
+
 def test_uv_tool_install_stops_if_uv_cannot_list_the_tool(monkeypatch: pytest.MonkeyPatch) -> None:
     """Let uv reject invalid receipts that pass MindRoom's narrower checks."""
 
@@ -634,12 +645,12 @@ _UV_TOOL_REINSTALL_HINT = (
         (None, "Install with: pip install 'mindroom[claude_agent]'"),
         (
             '[tool]\nrequirements = [{ name = "mindroom", extras = ["website", "claude-agent"] }]\n',
-            "Install with: uv tool install 'mindroom[claude_agent,website]'",
+            "Install with: {directories} uv tool install 'mindroom[claude_agent,website]'",
         ),
         (
             "[tool]\noptions = {}\n"
             'requirements = [{ name = "mindroom", specifier = "==2026.12.1" }, { name = "sample-plugin" }]\n',
-            "Install with: uv tool install 'mindroom[claude_agent]==2026.12.1' --with sample-plugin",
+            "Install with: {directories} uv tool install 'mindroom[claude_agent]==2026.12.1' --with sample-plugin",
         ),
         ('[tool]\nrequirements = [{ name = "mindroom" }]\noptions = { link-mode = "copy" }\n', _UV_TOOL_REINSTALL_HINT),
         ("[malformed", _UV_TOOL_REINSTALL_HINT),
@@ -653,15 +664,19 @@ def test_missing_optional_dependency_install_hint_matches_installation(
     receipt: str | None,
     command: str,
 ) -> None:
-    """Uv tool hints preserve receipt extras and still work if the receipt cannot be read."""
-    prefix = tmp_path / "mindroom"
-    prefix.mkdir()
+    """Uv tool hints preserve receipt extras and directories, or fall back to manual instructions."""
+    tool_dir = tmp_path / "custom tools"
+    bin_dir = tmp_path / "custom launchers"
+    prefix = tool_dir / "mindroom"
+    prefix.mkdir(parents=True)
     monkeypatch.setattr(sys, "prefix", str(prefix))
     if receipt is not None:
-        receipt += _uv_tool_entrypoints(tmp_path / "bin" / "mindroom")
+        receipt += _uv_tool_entrypoints(bin_dir / "mindroom")
         (prefix / "uv-receipt.toml").write_text(receipt, encoding="utf-8")
 
-    with pytest.raises(ImportError, match=rf"{re.escape(command)}$"):
+    directories = f"UV_TOOL_DIR={shlex.quote(str(tool_dir))} UV_TOOL_BIN_DIR={shlex.quote(str(bin_dir))}"
+    expected = command.format(directories=directories)
+    with pytest.raises(ImportError, match=rf"{re.escape(expected)}$"):
         ensure_optional_deps(["invented-missing-sdk"], "CLAUDE-AGENT", runtime_paths, auto_install=False)
 
 
