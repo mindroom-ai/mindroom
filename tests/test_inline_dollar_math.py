@@ -73,6 +73,13 @@ def test_inline_dollar_match_preserves_math_content(content: str) -> None:
 @pytest.mark.parametrize(
     "source",
     [
+        "$5\u201310 per item$",
+        "$5 in USD$.",
+        "$5 (all in USD$)",
+        "$5 in USD$\u00a0per seat",
+        "$5 (a (b) in US$)",
+        "$5 (a \\) in US$)",
+        "$5 [a in CA$]",
         "$1234$",
         "$1,000.00$",
         "$1.000,00$",
@@ -123,6 +130,31 @@ def test_inline_dollar_match_rejects_currency_like_spans(source: str) -> None:
     assert match_inline_dollar(source, 0, len(source)) is None
 
 
+@pytest.mark.parametrize("marker", ["***", "___", "**", "__", "~~"])
+@pytest.mark.parametrize("suffix", ["$", " [+3]/$", " (US$/month)", " +$)"])
+def test_adjacent_formatted_price_cannot_open_math(marker: str, suffix: str) -> None:
+    """A complete adjacent emphasis run keeps the price out of math."""
+    source = f"{marker}$2{marker}{suffix}"
+    assert match_inline_dollar(source, len(marker), len(source)) is None
+
+
+@pytest.mark.parametrize(
+    ("source", "start"),
+    [
+        ("Rates: $5\u201310 per seat (all prices in US$).", 7),
+        ("Rates: $5-10 per seat (all prices in US$).", 7),
+        ("**Was $10, now $5** — USD$ per seat.", 15),
+        ("***$10** foo*$", 3),
+        ("\\****$5** foo$", 5),
+        ("**$5/month usd** then xy$", 2),
+        ("**$5-10 DoLLaRs** then xy$", 2),
+    ],
+)
+def test_formatted_price_and_iso_symbol_do_not_open_math(source: str, start: int) -> None:
+    """Price summaries and ISO symbols can occur after other formatting."""
+    assert match_inline_dollar(source, start, len(source)) is None
+
+
 @pytest.mark.parametrize(
     ("source", "start"),
     [
@@ -170,6 +202,26 @@ def test_inline_dollar_match_respects_the_parser_range() -> None:
 @pytest.mark.parametrize(
     ("source", "content"),
     [
+        ("*Compute $2* (3+4)=14$.*", "2* (3+4)=14"),
+        ("*Evaluate $2* (x+1)$.*", "2* (x+1)"),
+        ("*$2* (x+1)$*", "2* (x+1)"),
+        ("The ratio is $.5/x$.", ".5/x"),
+        ("$5/x$", "5/x"),
+        ("$0.5/x$", "0.5/x"),
+        ("$.50/x$", ".50/x"),
+        ("$.5$", ".5"),
+        ("($2 + CA$)", "2 + CA"),
+        ("$2 + AR$ square units", "2 + AR"),
+        ("$5 (all in USD$]", "5 (all in USD"),
+        ("$1/n$", "1/n"),
+        ("$5-10=-5$", "5-10=-5"),
+        ("$2 + CA$", "2 + CA"),
+        ("$5 (a) in US$)", "5 (a) in US"),
+        ("$5 \\(all in USD$)", "5 \\(all in USD"),
+        ("****$5** foo$", "5** foo"),
+        ("\\*****$5** foo$", "5** foo"),
+        ("**Label $5** foo$", "5** foo"),
+        ("**$5 USDT** foo$", "5 USDT** foo"),
         ("*$2*(x+1)$*", "2*(x+1)"),
         ("*Compute $2*(3+4)=14$.*", "2*(3+4)=14"),
         ("_Binary: $1011_{2}$._", "1011_{2}"),
@@ -228,3 +280,16 @@ def test_bracketed_region_prose_must_start_inside_the_parser_range() -> None:
     end = source.index("$", 1) + 1
     assert match_inline_dollar(source, 0, end + 2) == (end, "5 (**US")
     assert match_inline_dollar(source, 0, end + 3) is None
+
+
+def test_regional_currency_suffix_is_limited_by_the_parser_range() -> None:
+    """ISO codes may end the range, but a two-letter prefix needs its matching bracket."""
+    source = "$5 in USD$]"
+    end = source.index("$", 1) + 1
+    assert match_inline_dollar(source, 0, end) is None
+    assert match_inline_dollar(source, 0, end + 1) == (end, "5 in USD")
+
+    source = "$5 (all in US$)"
+    end = source.index("$", 1) + 1
+    assert match_inline_dollar(source, 0, end) == (end, "5 (all in US")
+    assert match_inline_dollar(source, 0, end + 1) is None

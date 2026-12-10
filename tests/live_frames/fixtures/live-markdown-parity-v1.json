@@ -346,6 +346,81 @@
       "name": "currency does not pair across newline",
       "md": "Line 1 **$40.00**\nLine 2 **bold** items/$",
       "html": "<p>Line 1 <strong>$40.00</strong><br>\nLine 2 <strong>bold</strong> items/$</p>\n"
+    },
+    {
+      "name": "italicized numeric multiplication with a labeled expression",
+      "md": "*Compute $2* (3+4)=14$.*",
+      "html": "<p><em>Compute $2* (3+4)=14$.</em></p>\n"
+    },
+    {
+      "name": "italicized numeric multiplication with a variable",
+      "md": "*Evaluate $2* (x+1)$.*",
+      "html": "<p><em>Evaluate $2* (x+1)$.</em></p>\n"
+    },
+    {
+      "name": "italicized numeric multiplication beside the opener",
+      "md": "*$2* (x+1)$*",
+      "html": "<p><em>$2* (x+1)$</em></p>\n"
+    },
+    {
+      "name": "ratio with a leading decimal",
+      "md": "The ratio is $.5/x$.",
+      "html": "<p>The ratio is $.5/x$.</p>\n"
+    },
+    {
+      "name": "integer divided by a single letter",
+      "md": "$5/x$",
+      "html": "<p>$5/x$</p>\n"
+    },
+    {
+      "name": "decimal divided by a single letter",
+      "md": "$0.5/x$",
+      "html": "<p>$0.5/x$</p>\n"
+    },
+    {
+      "name": "leading two-place decimal divided by a single letter",
+      "md": "$.50/x$",
+      "html": "<p>$.50/x$</p>\n"
+    },
+    {
+      "name": "leading one-place decimal",
+      "md": "$.5$",
+      "html": "<p>$.5$</p>\n"
+    },
+    {
+      "name": "parenthesized variable matching a currency prefix",
+      "md": "($2 + CA$)",
+      "html": "<p>($2 + CA$)</p>\n"
+    },
+    {
+      "name": "two-letter variable before trailing prose",
+      "md": "$2 + AR$ square units",
+      "html": "<p>$2 + AR$ square units</p>\n"
+    },
+    {
+      "name": "ISO currency prefix before a mismatched bracket",
+      "md": "$5 (all in USD$]",
+      "html": "<p>$5 (all in USD$]</p>\n"
+    },
+    {
+      "name": "en dash price range with a regional symbol in parenthesized prose",
+      "md": "Rates: $5–10 per seat (all prices in US$).",
+      "html": "<p>Rates: $5–10 per seat (all prices in US$).</p>\n"
+    },
+    {
+      "name": "hyphen price range with a regional symbol in parenthesized prose",
+      "md": "Rates: $5-10 per seat (all prices in US$).",
+      "html": "<p>Rates: $5-10 per seat (all prices in US$).</p>\n"
+    },
+    {
+      "name": "bold price before an ISO regional symbol and prose",
+      "md": "**Was $10, now $5** — USD$ per seat.",
+      "html": "<p><strong>Was $10, now $5</strong> — USD$ per seat.</p>\n"
+    },
+    {
+      "name": "bold price with a currency word before inline math",
+      "md": "**$5 USD** and $x$",
+      "html": "<p><strong>$5 USD</strong> and $x$</p>\n"
     }
   ]
 }

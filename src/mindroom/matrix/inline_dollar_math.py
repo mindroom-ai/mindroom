@@ -1,7 +1,6 @@
 """Inline dollar math boundaries shared with the MindRoom Chat renderer."""
 
 import re
-from string import punctuation
 
 __all__ = ["match_inline_dollar"]
 
@@ -14,16 +13,17 @@ _DOLLAR_REGION_PREFIXES_2 = frozenset(
 _DOLLAR_REGION_PREFIXES_3 = frozenset({"USD", "CAD", "AUD", "NZD", "HKD", "SGD", "TWD", "MXN"})
 _REGIONAL_SYMBOL_FOLLOW_PUNCTUATION = ".,;:!?\u2014\u2013-"
 _FORMATTED_PRICE_FOLLOW = _ASCII_WHITESPACE + _REGIONAL_SYMBOL_FOLLOW_PUNCTUATION + ")]}/"
-_CURRENCY_AMOUNT = r"(?:\.[0-9]+|(?:[0-9]{1,3}(?:[.,][0-9]{3})+|[0-9]+)(?:[.,][0-9]+)?)"
+_CURRENCY_AMOUNT = r"(?:\.[0-9]{2,}|(?:[0-9]{1,3}(?:[.,][0-9]{3})+|[0-9]+)(?:[.,][0-9]+)?)"
 _CURRENCY_AMOUNT_START = re.compile(_CURRENCY_AMOUNT)
-_RATE_SUFFIX = re.compile(r"/[A-Za-z][A-Za-z0-9-]*")
-_CURRENCY_UNIT = re.compile(
-    rf"(?:(?:USD|EUR|GBP|CAD|AUD|JPY|CHF|CNY|INR|BRL|MXN)\b|(?:bucks?|cents?|dollars?)\b|{_RATE_SUFFIX.pattern}$)",
-    re.IGNORECASE | re.ASCII,
-)
+# The tail already accepts more letters; consume only the two required letters up front.
+_RATE_SUFFIX = re.compile(r"/[A-Za-z]{2}[A-Za-z0-9-]*")
+_CURRENCY_WORD = r"(?:USD|EUR|GBP|CAD|AUD|JPY|CHF|CNY|INR|BRL|MXN|bucks?|cents?|dollars?)\b"
+_CURRENCY_UNIT = re.compile(rf"(?:{_CURRENCY_WORD}|{_RATE_SUFFIX.pattern}$)", re.IGNORECASE | re.ASCII)
+_FORMATTED_CURRENCY_WORD = re.compile(rf"[{_ASCII_WHITESPACE}]+{_CURRENCY_WORD}", re.IGNORECASE | re.ASCII)
 # Spell out JavaScript's \s so the two renderers agree at delimiters and inside currency ranges.
 _DOLLAR_WHITESPACE = re.compile(r"[ \t\n\r\f\v\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]")
 _CURRENCY_RANGE_START = re.compile(rf"[-\u2013]{_DOLLAR_WHITESPACE.pattern}*\\?\$?{_CURRENCY_AMOUNT}")
+_EN_DASH_CURRENCY_RANGE = re.compile(rf"\u2013{_DOLLAR_WHITESPACE.pattern}*\\?\$?{_CURRENCY_AMOUNT}")
 _CURRENCY_RANGE = re.compile(
     rf"{_CURRENCY_RANGE_START.pattern}"
     r"(?:/(?:hr|hour|day|wk|week|mo|month|yr|year))?$",
@@ -60,34 +60,20 @@ def _marker_end(text: str, pos: int) -> int:
 
 
 def _completed_formatted_price(source: str, start: int, rest: str) -> bool:
-    size = _marker_end(rest, 0)
-    if not size or rest[size : size + 1] not in _FORMATTED_PRICE_FOLLOW:
+    currency_word = _FORMATTED_CURRENCY_WORD.match(rest)
+    marker_pos = currency_word.end() if currency_word else 0
+    end = _marker_end(rest, marker_pos)
+    size = end - marker_pos
+    after_marker = rest[end : end + 1]
+    if size < 2 or (after_marker and after_marker not in _FORMATTED_PRICE_FOLLOW):
         return False
-    marker = rest[0]
-    pos = start - 1
-    while pos >= 0:
-        char = source[pos]
-        if char in "\n\r$" or (char == "`" and not _is_backslash_escaped(source, pos)):
-            return False
-        if char != marker:
-            pos -= 1
-            continue
-        run_end = pos + 1
-        raw_start = pos
-        while raw_start > 0 and source[raw_start - 1] == marker:
-            raw_start -= 1
-        run_start = raw_start + 1 if _is_backslash_escaped(source, raw_start) else raw_start
-        if run_end - run_start == size:
-            # The nearest matching run must open emphasis, not close it.
-            next_char = source[run_end]
-            if _DOLLAR_WHITESPACE.match(next_char):
-                return False
-            prev_is_word = run_start > 0 and _is_ascii_alphanumeric(source[run_start - 1])
-            if marker == "_" and prev_is_word:
-                return False
-            return not prev_is_word or next_char not in punctuation
-        pos = raw_start - 1
-    return False
+    marker = rest[marker_pos]
+    raw_start = start
+    while raw_start > 0 and start - raw_start < 4 and source[raw_start - 1] == marker:
+        raw_start -= 1
+    open_start = raw_start + 1 if _is_backslash_escaped(source, raw_start) else raw_start
+    open_size = start - open_start
+    return open_size == 2 if marker == "~" else size <= open_size <= 3
 
 
 def _dollar_region_prefix_start(content: str) -> int:
@@ -105,6 +91,22 @@ def _dollar_region_prefix_start(content: str) -> int:
     ):
         return idx
     return len(content)
+
+
+def _has_unmatched_opener(content: str, limit: int, closing: str) -> bool:
+    opening = "([{"[")]}".index(closing)]
+    depth = pos = 0
+    while pos < limit:
+        char = content[pos]
+        if char == "\\":
+            pos += 2
+            continue
+        if char == opening:
+            depth += 1
+        elif char == closing and depth > 0:
+            depth -= 1
+        pos += 1
+    return depth > 0
 
 
 def _closing_dollar_is_currency_symbol(content: str, source: str, end: int, limit: int) -> bool:
@@ -135,15 +137,24 @@ def _closing_dollar_is_currency_symbol(content: str, source: str, end: int, limi
         return bracket >= 0 or (before_is_sep and (bool(marker) or region_len >= 2))
 
     suffix_pos = end + len(marker)
-    if not source.startswith(marker, end, limit) or (bracket >= 0 and suffix_pos >= limit):
+    if suffix_pos > limit or not source.startswith(marker, end, limit):
         return False
+    next_char = source[suffix_pos : suffix_pos + 1] if suffix_pos < limit else ""
+    follows_region = bool(next_char) and (
+        next_char in _REGIONAL_SYMBOL_FOLLOW_PUNCTUATION or _DOLLAR_WHITESPACE.match(next_char) is not None
+    )
     if bracket >= 0:
-        next_char = source[suffix_pos]
-        return next_char == ")]}"[bracket] or (
+        return next_char == ")]}"[bracket] or (region_len >= 2 and follows_region)
+    return before_is_sep and (
+        bool(marker)
+        or (region_len == 3 and (not next_char or follows_region))
+        or (
             region_len >= 2
-            and (next_char in _REGIONAL_SYMBOL_FOLLOW_PUNCTUATION or _DOLLAR_WHITESPACE.match(next_char) is not None)
+            and bool(next_char)
+            and next_char in ")]}"
+            and _has_unmatched_opener(content, idx, next_char)
         )
-    return bool(marker) and before_is_sep
+    )
 
 
 def _is_currency_like_inline_math(content: str, source: str, start: int, end: int, limit: int) -> bool:
@@ -154,7 +165,12 @@ def _is_currency_like_inline_math(content: str, source: str, start: int, end: in
 
     after_amount = content[amount.end() :]
     trimmed = after_amount.strip(_ASCII_WHITESPACE)
-    if not trimmed or _CURRENCY_UNIT.match(trimmed) or _CURRENCY_RANGE.match(trimmed):
+    if (
+        not trimmed
+        or _CURRENCY_UNIT.match(trimmed)
+        or _CURRENCY_RANGE.match(trimmed)
+        or _EN_DASH_CURRENCY_RANGE.match(trimmed)
+    ):
         return True
 
     range_tail = _CURRENCY_RANGE_START.match(after_amount)

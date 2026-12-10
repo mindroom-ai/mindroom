@@ -185,7 +185,7 @@ def test_non_math_markdown_escaping_behavior_is_unchanged() -> None:
 @pytest.mark.parametrize("price", ["$5", "$5/mo", "$5/month", "$5/unit"])
 @pytest.mark.parametrize(
     ("marker", "tag"),
-    [("**", "strong"), ("__", "strong"), ("~~", "s"), ("*", "em"), ("_", "em")],
+    [("**", "strong"), ("__", "strong"), ("~~", "s")],
 )
 def test_completed_formatted_price_cannot_open_math(price: str, marker: str, tag: str) -> None:
     """A formatted price followed by a non-math dollar keeps its formatting."""
