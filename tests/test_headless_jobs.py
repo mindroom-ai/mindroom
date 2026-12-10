@@ -258,7 +258,7 @@ def main(args):
     original_wait = ToolJobRuntime.wait
 
     async def wait(self: ToolJobRuntime, job_id: str, **kwargs: Any) -> object:  # noqa: ANN401 - Spy.
-        if kwargs.get("reserve_endings") is not None:
+        if kwargs.get("has_unnoticed_endings") is not None:
             waiting.set()
         return await original_wait(self, job_id, **kwargs)
 
@@ -333,19 +333,19 @@ def main(args):
 
 
 @pytest.mark.parametrize("delivery", ["normal", "redirect_error", "rewritten"])
-async def test_wait_reports_a_sibling_once_or_releases_its_notice_on_redirect_error(  # noqa: C901
+async def test_sibling_ending_wakes_wait_and_notifies_once_outside_the_tool_result(  # noqa: C901, PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     delivery: str,
 ) -> None:
-    """An annotated wake still delivers its notice; only failed output finalization releases it."""
+    """The next request announces a sibling ending even if the wait result is rewritten or redirection fails."""
     redirect_error = delivery == "redirect_error"
     release = asyncio.Event()
     ids: dict[str, str] = {}
     original_wait = ToolJobRuntime.wait
 
     async def wait(self: ToolJobRuntime, job_id: str, **kwargs: Any) -> object:  # noqa: ANN401 - Spy.
-        if kwargs.get("reserve_endings") is not None and job_id == ids["a"]:
+        if kwargs.get("has_unnoticed_endings") is not None and job_id == ids["a"]:
             release.set()
         return await original_wait(self, job_id, **kwargs)
 
@@ -365,24 +365,29 @@ async def test_wait_reports_a_sibling_once_or_releases_its_notice_on_redirect_er
         out = {"mindroom_output_path": "report.txt"} if redirect_error else {}
         return calls(_job("wait-a", "wait", job_id=ids["a"], **out))
 
-    async def collect(request: ModelRequest) -> Sequence[ScriptStep]:
+    async def check_wake(request: ModelRequest) -> Sequence[ScriptStep]:
         text = _result(request, "wait-a")
+        [notice] = _notice(request)
+        assert f"{ids['b']}: completed" in notice
+        assert ids["a"] not in notice
         if redirect_error:
-            [notice] = _notice(request)
-            assert ids["b"] in notice
             assert "Injected redirect failure" in text
             return calls(_job("failed-claim", "wait", job_id=ids["b"], mindroom_output_path="report.txt"))
-        wake = json.loads(text)
-        assert wake["ended_jobs"] == [{"job_id": ids["b"], "status": "completed"}]
-        assert wake["wake_reason"] == "jobs_ended"
         if delivery == "rewritten":
-            assert wake["annotation"] == "Checked sibling wake"
-        assert not _notice(request)
-        return calls(_job("collect", "collect"))
+            assert json.loads(text) == {"annotation": "Checked sibling wake"}
+        else:
+            wake = json.loads(text)
+            assert wake["wake_reason"] == "jobs_ended"
+            assert "ended_jobs" not in wake
+        # Poll again before collecting B: only the notice ledger can suppress a repeat wake or notice.
+        return calls(_job("poll-a", "wait", job_id=ids["a"], wait_timeout=0))
 
-    async def retry_claim(request: ModelRequest) -> Sequence[ScriptStep]:
-        assert "Injected redirect failure" in _result(request, "failed-claim")
+    async def collect(request: ModelRequest) -> Sequence[ScriptStep]:
         assert not _notice(request)
+        if redirect_error:
+            assert "Injected redirect failure" in _result(request, "failed-claim")
+        else:
+            assert json.loads(_result(request, "poll-a"))["wake_reason"] == "timeout"
         return calls(_job("collect", "collect"))
 
     async def collect_again(request: ModelRequest) -> Sequence[ScriptStep]:
@@ -391,17 +396,18 @@ async def test_wait_reports_a_sibling_once_or_releases_its_notice_on_redirect_er
         return calls(_job("again", "collect"))
 
     @hook("tool:result_transform")
-    async def annotate_sibling(ctx: ToolResultTransformContext) -> str | None:
+    async def rewrite_wake(ctx: ToolResultTransformContext) -> str | None:
         if ctx.tool_name == "job" and "jobs_ended" in ctx.result:
-            return json.dumps({**json.loads(ctx.result), "annotation": "Checked sibling wake"})
+            assert json.loads(ctx.result)["wake_reason"] == "jobs_ended"
+            return json.dumps({"annotation": "Checked sibling wake"})
         return None
 
     source = "from mindroom.workflow import agent\ndef main(args): return agent('Work', model=args['model'])"
     lead = _Lead(
         calls(_start("a", source, args={"model": "blocker"}), _start("b", source, args={"model": "sibling"})),
         wait_a,
+        check_wake,
         collect,
-        *((retry_claim,) if redirect_error else ()),
         collect_again,
         answer("Done"),
     )
@@ -417,7 +423,7 @@ async def test_wait_reports_a_sibling_once_or_releases_its_notice_on_redirect_er
         _workers("blocker", "sibling"),
         agent="coder",
         storage=tmp_path,
-        hooks=[annotate_sibling] if delivery == "rewritten" else (),
+        hooks=[rewrite_wake] if delivery == "rewritten" else (),
     ) as session:
         assert (await session.send("Work in parallel")).text == "Done"
     assert _result(lead.requests[-1], "again") == "No ended background jobs."

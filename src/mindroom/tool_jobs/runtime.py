@@ -625,7 +625,6 @@ class _JobWait:
     claim: JobClaim | None = None
     access_pending: bool = False
     wake_reason: str | None = None
-    ended_jobs: tuple[BackgroundJob, ...] = ()
 
     def handle(self, custom: Callable[[BackgroundJob], str] | None = None) -> str:
         """Render the waited snapshot using the job's custom handle or the default summary."""
@@ -634,8 +633,6 @@ class _JobWait:
         if self.wake_reason is not None:
             summary = job_summary(self.job)
             summary["wake_reason"] = self.wake_reason
-            if self.ended_jobs:
-                summary["ended_jobs"] = [{"job_id": job.job_id, "status": job.status} for job in self.ended_jobs]
             return json.dumps(summary)
         return format_job_handle(self.job, access_pending=self.access_pending)
 
@@ -2018,7 +2015,7 @@ class ToolJobRuntime:
         pause_on_human_wait: Callable[[], AbstractContextManager[None]] | None = None,
         after_revision: int | None = None,
         release: asyncio.Event | None = None,
-        reserve_endings: Callable[[tuple[BackgroundJob, ...]], tuple[BackgroundJob, ...]] | None = None,
+        has_unnoticed_endings: Callable[[tuple[BackgroundJob, ...]], bool] | None = None,
     ) -> _JobWait:
         """Wait without cancelling execution, keeping or taking the outcome's claim unless another waiter has.
 
@@ -2083,12 +2080,11 @@ class ToolJobRuntime:
                         return _JobWait(snapshot, wake_reason="blocker" if after_revision is not None else None)
                     if after_revision is not None and entry.progress_revision > after_revision:
                         return _JobWait(await self._snapshot(entry), wake_reason="progress")
-                    if reserve_endings is not None:
-                        siblings = self._ended_for_owner(owner, depth, exclude=job_id)
-                        if siblings:
-                            snapshot = await self._snapshot(entry)
-                            if ended := reserve_endings(siblings):
-                                return _JobWait(snapshot, wake_reason="jobs_ended", ended_jobs=ended)
+                    if has_unnoticed_endings is not None and has_unnoticed_endings(
+                        self._ended_for_owner(owner, depth, exclude=job_id),
+                    ):
+                        # The next model request delivers the notice independently of this tool result.
+                        return _JobWait(await self._snapshot(entry), wake_reason="jobs_ended")
                     now = asyncio.get_running_loop().time()
                     approval_deadline = _approval_deadline(entry.job, approval_timeout, approval_deadline, now)
                     work_deadline = None if work is None else work.deadline(entry, now)
@@ -2104,7 +2100,7 @@ class ToolJobRuntime:
                         reason = ("released" if early else "timeout") if after_revision is not None or release else None
                         return _JobWait(await self._snapshot(entry), wake_reason=reason)
                     changed = entry.changed
-                    endings = self._endings if reserve_endings is not None else None
+                    endings = self._endings if has_unnoticed_endings is not None else None
                 human_wait_pause.update(awaiting=awaiting)
                 if message is None and human is not None:
                     message = asyncio.ensure_future(human.wait())

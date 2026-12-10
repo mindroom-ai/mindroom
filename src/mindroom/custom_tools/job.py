@@ -178,50 +178,45 @@ async def _wait_or_cancel(
     after_revision: int | None,
 ) -> object:
     session = None if turn is None else turn.session
-    reserved: tuple[BackgroundJob, ...] = ()
+    if action == "wait":
+        with waiting_on_jobs():
+            waited = await runtime.wait(
+                job_id,
+                owner=owner,
+                depth=0,
+                timeout=wait_timeout,
+                after_revision=after_revision,
+                approval_timeout=current_approval_wait_timeout(),
+                pause_on_human_wait=pause_current_active_run,
+                release=None if turn is None else turn.released,
+                has_unnoticed_endings=None if session is None else session.has_unnoticed,
+            )
+        if waited.claim is not None:
+            return await _claimed_result(runtime, waited.job, waited.claim)
+        return waited.handle()
 
-    def reserve(jobs: tuple[BackgroundJob, ...]) -> tuple[BackgroundJob, ...]:
-        nonlocal reserved
-        assert session is not None
-        reserved = session.reserve_notices(jobs)
-        return reserved
+    reserved: tuple[BackgroundJob, ...] = ()
+    delivered = False
 
     def reserve_cancel(job: BackgroundJob) -> None:
-        reserve((job,))
-
-    delivered = False
+        nonlocal reserved
+        assert session is not None
+        reserved = session.reserve_notices((job,))
 
     def mark_delivered() -> None:
         nonlocal delivered
         delivered = True
 
     try:
-        if action == "wait":
-            with waiting_on_jobs():
-                waited = await runtime.wait(
-                    job_id,
-                    owner=owner,
-                    depth=0,
-                    timeout=wait_timeout,
-                    after_revision=after_revision,
-                    approval_timeout=current_approval_wait_timeout(),
-                    pause_on_human_wait=pause_current_active_run,
-                    release=None if turn is None else turn.released,
-                    reserve_endings=None if session is None else reserve,
-                )
-            if waited.claim is not None:
-                return await _claimed_result(runtime, waited.job, waited.claim)
-            result = waited.handle()
-        else:
-            result = format_job_handle(
-                await runtime.cancel(
-                    job_id,
-                    owner=owner,
-                    depth=0,
-                    drain=session is not None,
-                    before_cancel=None if session is None else reserve_cancel,
-                ),
-            )
+        result = format_job_handle(
+            await runtime.cancel(
+                job_id,
+                owner=owner,
+                depth=0,
+                drain=session is not None,
+                before_cancel=None if session is None else reserve_cancel,
+            ),
+        )
         if reserved:
             return await _finish_staged_result(StagedConsumptions(), result, delivered=mark_delivered)
         return result

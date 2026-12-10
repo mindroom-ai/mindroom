@@ -108,9 +108,16 @@ class DetachedSessionJobs:
             else "denied"
         )
 
+    def _is_unnoticed(self, job: BackgroundJob) -> bool:
+        return job.job_id not in self.noticed and job.job_id not in self.reserved
+
+    def has_unnoticed(self, jobs: Iterable[BackgroundJob]) -> bool:
+        """Check for an eligible notice without reserving or delivering it."""
+        return any(map(self._is_unnoticed, jobs))
+
     def reserve_notices(self, jobs: Iterable[BackgroundJob]) -> tuple[BackgroundJob, ...]:
-        """Reserve without yielding, so two waits cannot both announce the same ending."""
-        fresh = tuple(job for job in jobs if job.job_id not in self.noticed and job.job_id not in self.reserved)
+        """Reserve eligible notices for a model request or explicit cancellation result."""
+        fresh = tuple(filter(self._is_unnoticed, jobs))
         self.reserved.update(job.job_id for job in fresh)
         return fresh
 
