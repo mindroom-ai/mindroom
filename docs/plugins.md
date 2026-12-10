@@ -1777,6 +1777,7 @@ Delivered receipts become eligible for pruning 30 days after confirmation (`rete
 
 Both methods raise `ValueError` for invalid arguments and `EventSourceInactiveError` if the emitter was revoked. An unreadable receipt ledger raises `EventSourceReceiptReadError`, not `unknown`.
 Delivery refusals raise `EventSourceNoticeError` with `retry=False` and reason `owner_not_human`, `owner_not_joined`, `payload_conflict`, or `payload_too_large`.
+For `payload_too_large`, a local inline size rejection creates no reservation, while a homeserver `M_TOO_LARGE` rejection leaves the notice `pending`.
 Operational failures use the same exception with `retry=True` and reason `poster_unavailable`, `pinned_sender_unavailable`, `room_state_unreadable`, `store_unavailable`, or `send_failed`. Retry using the original key and payload.
 
 On cold startup, plugin lifespans start before bots are created, and startup and reload holds close admission to new work.

@@ -139,7 +139,7 @@ class EventSourceNotices:
         owners = equivalent_requester_ids(key[1], config, self.runtime_paths)
         plugins = config_plugins(config, self.runtime_paths)
         owner_plugin = registration.owner_plugin
-        extra = validate_plugin_content_keys(content, plugins.reserved_namespaces_except(owner_plugin))
+        extra = validate_plugin_content_keys(content)
         canonical = json.dumps(
             {"text": text, "thread_id": thread_id, "content": extra},
             sort_keys=True,
@@ -161,6 +161,8 @@ class EventSourceNotices:
                     raise EventSourceNoticeError("payload_conflict", retry=False)
                 if row is not None and row["status"] == "delivered":
                     return row["matrix_event_id"]
+                # Current plugin reservations apply to Matrix writes, not delivered retries.
+                validate_plugin_content_keys(extra, plugins.reserved_namespaces_except(owner_plugin))
                 async with self._admitted_poster(emitter, owner, room, config, row) as (poster, client, sender):
                     if row is None:
                         encrypted = await resolve_room_encryption_outcome(

@@ -3017,6 +3017,31 @@ async def test_notice_uses_registration_plugin_namespaces(notice_world: _NoticeW
 
 
 @pytest.mark.asyncio
+async def test_delivered_notice_retry_survives_narrower_plugin_namespace(
+    notice_world: _NoticeWorld,
+    tmp_path: Path,
+) -> None:
+    """A newly reserved namespace blocks new sends, not returning an existing Matrix event ID."""
+    for name, namespace in (("acme", "com.acme."), ("builds", "com.acme.builds.")):
+        root = tmp_path / "plugins" / name
+        root.mkdir(parents=True)
+        (root / "mindroom.plugin.json").write_text(json.dumps({"name": name, "reserved_namespaces": [namespace]}))
+
+    notice_world.config = _with_plugins(notice_world.config, notice_world.paths, "acme")
+    publish_test_plugins(notice_world.config, notice_world.paths)
+    _, emitter = notice_world.service()
+    send = functools.partial(emitter.deliver_notice, **_NOTICE_SCOPE, text="Notice", content={"com.acme.builds.id": 42})
+    matrix_event_id = await send()
+
+    notice_world.config = _with_plugins(notice_world.config, notice_world.paths, "acme", "builds")
+    publish_test_plugins(notice_world.config, notice_world.paths)
+    assert await send() == matrix_event_id
+    with pytest.raises(ValueError, match="another plugin reserves"):
+        await send(event_id="build-43")
+    notice_world.poster.client.room_send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_notice_access_and_store_fail_closed(notice_world: _NoticeWorld) -> None:
     """Unavailable room state and ledger are retryable; a managed owner is refused without Matrix I/O."""
     service, emitter = notice_world.service()
