@@ -284,7 +284,13 @@ def _child_meter_limits(record: AnyRunRecord) -> ChildMeterLimits | None:
         work_time = (time.monotonic() - observation.started_monotonic, seconds)
     budget = current_run_cost_budget()
     cap, partial = budget.child_cap_meter(child.delegation_id) if budget is not None else (None, False)
-    return ChildMeterLimits(workflow_node=workflow_node, cap=cap, cap_partial=partial, work_time=work_time)
+    return ChildMeterLimits(
+        workflow_node=workflow_node,
+        cap=cap,
+        cap_partial=partial,
+        work_time=work_time,
+        scope_key=child.delegation_id,
+    )
 
 
 def _loop_hooks(

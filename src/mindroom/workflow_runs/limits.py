@@ -398,19 +398,20 @@ def node_runtime_facts(node: WorkflowNode, usage: Mapping[str, Any]) -> dict[str
     return facts | ({"stop_reason": stop} if isinstance(stop, str) else {})
 
 
-def workflow_runtime_facts(
-    run: WorkflowRun,
-    usage: Mapping[str, Any],
-    nodes: Iterable[WorkflowNode],
-) -> dict[str, object]:
-    """Select run facts, using current node evidence even after the originating invocation is gone."""
+def workflow_runtime_facts(run: WorkflowRun, usage: Mapping[str, Any]) -> dict[str, object]:
+    """Report what ended the run, independently of any node's advisory budget stop."""
     facts = _runtime_facts(run.state.value, duration_seconds(run.created_at, run.finished_at), usage)
-    if run.budget_stop is not None or any(
-        node.attempt == run.attempt and node.links.get("stop_reason") == "cost_limit" for node in nodes
-    ):
-        facts["stop_reason"] = "cost_limit"
-    elif run.error:
-        facts["stop_reason"] = run.error[:160]
+    if run.error:
+        stop = run.budget_stop or {}
+        spent, cap = stop.get("binding_spend_usd"), stop.get("binding_cap_usd")
+        # A workflow cutoff saves this reason alongside the binding figures, unlike a node wrap-up.
+        cutoff = (
+            run.state is WorkflowRunState.INTERRUPTED
+            and isinstance(spent, (int, float))
+            and isinstance(cap, (int, float))
+            and run.error == _cost_limit_reason(spent, cap)
+        )
+        facts["stop_reason"] = "cost_limit" if cutoff else run.error[:160]
     return facts
 
 
@@ -462,7 +463,7 @@ def workflow_delivery_envelope(
         "run_id": run.run_id,
         "status": run.state.value,
         **outcome,
-        "runtime": workflow_runtime_facts(run, run_usage(store, run.run_id, root_summary=used), nodes),
+        "runtime": workflow_runtime_facts(run, run_usage(store, run.run_id, root_summary=used)),
         "nodes": [
             {"id": f"n{node.seq}", "kind": node.kind, **node_runtime_facts(node, used.by_node.get(node.key, {}))}
             for node in nodes[:_RESULT_NODES]
@@ -481,6 +482,10 @@ def workflow_cost_limit(value: object) -> float | None:
         raise WorkflowRunStoreError(str(exc)) from exc
 
 
+def _cost_limit_reason(spent: float, cap: float) -> str:
+    return _OVER_BUDGET.format(spent=usd(spent), limit=usd(cap))
+
+
 @dataclass(frozen=True, slots=True)
 class WorkflowBudgetCutoff:
     """The evidence for a workflow cutoff, including durable spend from earlier attempts."""
@@ -490,7 +495,7 @@ class WorkflowBudgetCutoff:
     @property
     def reason(self) -> str:
         """Keep the human-readable error paired with the spend and cap that caused it."""
-        return _OVER_BUDGET.format(spent=usd(self.limit.spent_usd), limit=usd(self.limit.cap_usd))
+        return _cost_limit_reason(self.limit.spent_usd, self.limit.cap_usd)
 
 
 def budget_exceeded(store: WorkflowRunStore, run: WorkflowRun) -> WorkflowBudgetCutoff | None:

@@ -211,6 +211,8 @@ class _MidTurnCompaction:
         )
         wall = current_wall_time_budget()
         budget = current_run_cost_budget()
+        child_limits = self.child_limits(record) if self.child_limits is not None else None
+        scope_key = child_limits.scope_key if child_limits is not None else None
         return ContextMeterTelemetry(
             step=(record.model_calls or 0) + 1,
             max_steps=state.model_call_budget.limit if state.model_call_budget is not None else None,
@@ -223,8 +225,8 @@ class _MidTurnCompaction:
             subagents_partial=usage.subagents_cost_unknown,
             wall_elapsed_seconds=wall.elapsed_seconds() if wall is not None else None,
             wall_limit_seconds=wall.seconds if wall is not None else None,
-            budget=budget.meter_snapshot() if budget is not None else None,
-            child_limits=self.child_limits(record) if self.child_limits is not None else None,
+            budget=budget.meter_snapshot(scope_key=scope_key) if budget is not None else None,
+            child_limits=child_limits,
         )
 
     def meter_elapsed(self, state: LoopState) -> float:

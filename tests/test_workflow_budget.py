@@ -446,7 +446,8 @@ async def test_uncapped_workflow_delivers_node_only_budget_stop(stack: WorkflowS
 
     assert not model.requests[-1].tools
     assert report["report"] == "Report"
-    assert report["runtime"]["stop_reason"] == "cost_limit"
+    assert "stop_reason" not in report["runtime"]
+    assert report["nodes"][0]["stop_reason"] == "cost_limit"
     facts = report["budget_stopped"]
     assert facts["limiting_scope"] == "explicit_cap"
     assert (facts["binding_spend_usd"], facts["binding_cap_usd"], facts["binding_remaining_usd"]) == pytest.approx(
@@ -639,7 +640,8 @@ async def test_managed_workflow_retains_decision_facts_across_restart(stack: Wor
             receiver.record_spend(scope, 0.06, is_child=True)
         report = json.loads(await stack.call("job", action="wait", job_id=job_id))
     assert report["report"] == "Recovered report"
-    assert report["runtime"]["stop_reason"] == "cost_limit"
+    assert "stop_reason" not in report["runtime"]
+    assert report["nodes"][0]["stop_reason"] == "cost_limit"
     facts = report["budget_stopped"]
     assert facts["limiting_scope"] == "explicit_cap"
     assert (facts["binding_spend_usd"], facts["binding_cap_usd"], facts["binding_remaining_usd"]) == pytest.approx(
@@ -652,6 +654,36 @@ async def test_managed_workflow_retains_decision_facts_across_restart(stack: Wor
     assert facts["child_remaining_usd"] == pytest.approx(headroom)
     assert facts["can_admit_children"] is not scoped
     assert receiver.remaining_for_child(scope) == pytest.approx(headroom)
+
+
+@pytest.mark.asyncio
+async def test_node_budget_stop_does_not_replace_script_failure_or_carry_into_resumed_run(stack: WorkflowStack) -> None:
+    """A node's cost limit explains that node, not an unrelated script failure or a later cached run."""
+    model = stack.child_script(calls(tool_call("text", "inspect", size=1), metrics=_usd(0.092)), _turn(0.005))
+    await _managed_budget_run(stack, cap=None)
+    request = {"prompt": "Summarize", "max_cost_usd": 0.10}
+    assert await stack.result("@0", "agent", request) == "done"
+    await stack.finish_attempt(error="ValueError: bad report")
+    await stack.until(lambda: stack.store.get_run(stack.run_id).state is WorkflowRunState.FAILED)
+
+    failed = json.loads(await stack.call("workflow_read", action="get", run_id=stack.run_id, nodes="all"))
+    assert failed["runtime"]["status"] == "failed"
+    assert failed["runtime"]["stop_reason"] == "ValueError: bad report"
+    assert failed["budget_stopped"]["binding_cap_usd"] == 0.10
+    assert failed["nodes"][0]["runtime"]["stop_reason"] == "cost_limit"
+
+    await stack.resume(stack.run_id)
+    cached = await stack.submit("@0", "agent", request)
+    assert (cached.cached, cached.result) == (True, "done")
+    await stack.finish_attempt(result="Recovered report")
+    await stack.until(lambda: stack.store.get_run(stack.run_id).state is WorkflowRunState.COMPLETED)
+
+    resumed = json.loads(await stack.call("workflow_read", action="get", run_id=stack.run_id, nodes="all"))
+    assert resumed["runtime"]["status"] == "completed"
+    assert "stop_reason" not in resumed["runtime"]
+    assert "budget_stopped" not in resumed
+    assert resumed["nodes"][0]["runtime"]["stop_reason"] == "cost_limit"
+    assert len(model.requests) == 2
 
 
 @pytest.mark.asyncio

@@ -10,6 +10,7 @@ _._canonical_tool_tags  # Pydantic field validator (src/mindroom/config/ai_polic
 _._require_restrictions  # Pydantic model validator (src/mindroom/config/ai_policy.py)
 _.validate_personal_rooms  # Pydantic model validator (src/mindroom/config/main.py)
 _.validate_personal_agent_templates  # Pydantic model validator (src/mindroom/config/main.py)
+_.children_exhausted  # Public RunCostBudget property used by headless callers (src/mindroom/budgets/run_budget.py)
 _.validate_budgets  # Pydantic model validator (src/mindroom/config/main.py)
 _.validate_model_fallbacks  # Pydantic model validator (src/mindroom/config/main.py)
 _.validate_memory_auto_flush_model  # Pydantic model validator (src/mindroom/config/main.py)

@@ -492,7 +492,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         if run.state in TERMINAL_RUN_STATES:
             # The report, or why there is none, also for a run whose caller is gone.
             status["result"] = run.outcome_text()
-            status["runtime"] = workflow_runtime_facts(run, usage, calls)
+            status["runtime"] = workflow_runtime_facts(run, usage)
             if run.budget_stop is not None:
                 status["budget_stopped"] = binding_budget_facts(run.budget_stop)
         return json.dumps(status, indent=2)

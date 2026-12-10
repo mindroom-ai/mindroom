@@ -6,6 +6,7 @@ import json
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from math import inf
 from sys import float_info
 from threading import Lock
 from time import monotonic
@@ -116,7 +117,7 @@ class RunCostMeterSnapshot:
     self_usd: float
     subagents_usd: float
     partial: bool
-    child_pool_usd: float
+    child_pool_usd: float | None
     child_pool_spent_usd: float
     headroom_partial: bool
 
@@ -132,7 +133,9 @@ class RunCostMeterSnapshot:
 
     @property
     def _child_pool_remaining_usd(self) -> float:
-        return remaining_cost_usd(self.child_pool_spent_usd, self.child_pool_usd)
+        return (
+            inf if self.child_pool_usd is None else remaining_cost_usd(self.child_pool_spent_usd, self.child_pool_usd)
+        )
 
 
 class RunCostBudget:
@@ -294,6 +297,16 @@ class RunCostBudget:
         """Known headroom under all applicable run caps."""
         return min(ledger._run_limit(scope).remaining_usd for ledger, scope in self._ledgers())
 
+    @property
+    def remaining_child_usd(self) -> float:
+        """Known headroom for all further child work, also bounded by the run caps."""
+        return self.remaining_for_child(None)
+
+    @property
+    def children_exhausted(self) -> bool:
+        """Whether no more child work should be admitted."""
+        return self.remaining_child_usd <= 0
+
     def _pending_spend(self, receipts: Mapping[str, float] | None) -> dict[str, float]:
         return {
             key: max(0.0, usd - self._child_spend.get(key, 0.0))
@@ -301,7 +314,11 @@ class RunCostBudget:
             if key not in self._workflow_scopes
         }
 
-    def _meter_snapshot(self, pending_receipts: Mapping[str, float] | None) -> RunCostMeterSnapshot:
+    def _meter_snapshot(
+        self,
+        scope_key: str | None,
+        pending_receipts: Mapping[str, float] | None,
+    ) -> RunCostMeterSnapshot:
         with self._lock:
             pending = sum(self._pending_spend(pending_receipts).values())
             spent, children, own = self._totals(pending)
@@ -316,14 +333,19 @@ class RunCostBudget:
                 self_usd=own,
                 subagents_usd=children,
                 partial=partial,
-                child_pool_usd=self.child_pool_usd,
+                child_pool_usd=None if self._is_standalone_scope(scope_key) else self.child_pool_usd,
                 child_pool_spent_usd=children,
                 headroom_partial=partial,
             )
 
-    def meter_snapshot(self, *, pending_receipts: Mapping[str, float] | None = None) -> RunCostMeterSnapshot:
-        """Select the run and child-pool bounds independently by known-spend headroom."""
-        meters = [ledger._meter_snapshot(pending_receipts) for ledger, _ in self._ledgers()]
+    def meter_snapshot(
+        self,
+        *,
+        scope_key: str | None = None,
+        pending_receipts: Mapping[str, float] | None = None,
+    ) -> RunCostMeterSnapshot:
+        """Select the tightest run and applicable child-pool bounds for the current scope."""
+        meters = [ledger._meter_snapshot(scope_key, pending_receipts) for ledger, _ in self._ledgers()]
         run = min(meters, key=lambda meter: meter.remaining_usd)
         pool = min(meters, key=lambda meter: meter._child_pool_remaining_usd)
         return replace(

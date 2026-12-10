@@ -47,6 +47,7 @@ class ChildMeterLimits:
     cap: BudgetLimit | None = None
     cap_partial: bool = False
     work_time: tuple[float, float] | None = None
+    scope_key: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -300,6 +301,8 @@ def _budget_part(budget: RunCostMeterSnapshot) -> str:
         run += f"; {known}self {format_usd(budget.self_usd)}, subagents {format_usd(budget.subagents_usd)}"
         if budget.unattributed_usd:
             run += f", unattributed {format_usd(budget.unattributed_usd)}"
+    if budget.child_pool_usd is None:
+        return f"{run})"
     pool_spent = format_usd(budget.child_pool_spent_usd)
     pool_cap = format_usd(budget.child_pool_usd)
     child_left = _budget_headroom(budget, budget.child_remaining_usd)

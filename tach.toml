@@ -4251,6 +4251,7 @@ depends_on = [
     "mindroom.delegation.targets",
     "mindroom.delegation.workers",
     "mindroom.llm",
+    "mindroom.redaction",
     "mindroom.runtime_resolution",
     "mindroom.tool_jobs.results",
     "mindroom.tool_jobs.runtime",

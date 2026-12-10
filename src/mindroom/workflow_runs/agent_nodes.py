@@ -60,6 +60,7 @@ from mindroom.llm.messages import is_own_model_message
 from mindroom.llm.runs import RunStatus, labeled_partial, relabel_partial
 from mindroom.llm.usage import TokenCounts
 from mindroom.logging_config import get_logger
+from mindroom.redaction import redact_sensitive_text
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.tool_jobs.results import read_result_payload
@@ -224,7 +225,7 @@ def schema_failure(request: dict[str, object]) -> str | None:
     try:
         check_schema(schema)
     except SchemaError as exc:
-        return str(exc)
+        return redact_sensitive_text(str(exc))
     return None
 
 
@@ -1117,13 +1118,15 @@ def _answer_outcome(
             wrong = _SCHEMA_CUT_OFF if text is None else validation_error(value, node.request["schema"])
         except SchemaError as exc:
             # The schema itself cannot be applied, which no further turn changes.
-            broken: Outcome = WorkflowNodeState.FAILED, None, {"kind": "schema", "message": str(exc)}
-            return unless_proven(node, made, broken, str(exc))
+            message = redact_sensitive_text(str(exc))
+            broken: Outcome = WorkflowNodeState.FAILED, None, {"kind": "schema", "message": message}
+            return unless_proven(node, made, broken, message)
     if wrong is None:
         return WorkflowNodeState.COMPLETED, value, None
     if stopping:
         ended: Outcome = WorkflowNodeState.CANCELLED, None, {"kind": "cancelled", "message": RUN_ENDED}
         return unless_proven(node, made, ended)
+    wrong = redact_sensitive_text(wrong)
     if last:
         said = _NO_MATCH.format(name=node.name or node.label, turns=SCHEMA_TURNS, error=wrong)
     elif budget_stopped:

@@ -89,6 +89,8 @@ def test_meter_finds_the_exhausted_pool_separately_from_the_run_ledger() -> None
     assert (meter.self_usd, meter.subagents_usd) == (0.25, 0.25)
     assert (meter.child_pool_spent_usd, meter.child_pool_usd) == (1, 1)
     assert meter.child_remaining_usd == send.remaining_for_child(None) == 0
+    assert send.remaining_child_usd == 0
+    assert send.children_exhausted
     status = send.format_budget_status(stop=send.child_admission_limit(None))
     assert status["limiting_scope"] == "child_pool"
     assert (status["child_spend_usd"], status["child_pool_cap_usd"], status["child_remaining_usd"]) == (1, 1, 0)
