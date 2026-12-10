@@ -1546,6 +1546,21 @@ def test_a_failed_conversion_leaves_the_database_as_it_was(tmp_path: Path, monke
     assert backup.read_bytes() == original
 
 
+def test_a_database_linked_to_its_backup_is_refused_without_deleting_the_backup(tmp_path: Path) -> None:
+    """Even a writable open must refuse conversion without removing the link target."""
+    database = _agno_database(tmp_path, (_SESSION, "agent", "code"))
+    original = database.read_bytes()
+    backup = database.with_name(f"{database.name}{_BACKUP_SUFFIX}")
+    database.rename(backup)
+    database.symlink_to(backup.name)
+
+    with pytest.raises(OSError, match=r"code\.db"):
+        prepare_conversation_database(database, _NAMES, named_owner(_NAMES))
+
+    assert database.is_symlink()
+    assert backup.read_bytes() == original
+
+
 def test_a_failed_conversion_rolls_back_at_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A failure while a cursor still reads rolls back before the close, which that cursor would leave unfinished.
 

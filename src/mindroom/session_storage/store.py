@@ -171,15 +171,22 @@ def _could_be_conversation_database(path: Path) -> bool:
 def open_prepared_conversation_store(path: Path) -> ConversationStore | None:
     """Read a current, unambiguous progress scope without creating, archiving or upgrading files."""
     try:
-        mode = path.parent.stat().st_mode
+        mode = path.parent.lstat().st_mode
     except FileNotFoundError:
         return None
     if not stat.S_ISDIR(mode):
-        msg = f"Not a sessions directory: {path.parent}"
+        msg = f"Not a real sessions directory: {path.parent}"
         raise ValueError(msg)
     # Legacy progress identifies the scope directory, not the DB name. Another agent's DB can remain after removal.
     if any(sibling.name != path.name and _could_be_conversation_database(sibling) for sibling in path.parent.iterdir()):
         msg = f"Ambiguous conversation database: {path.parent} contains a sibling .db entry"
+        raise ValueError(msg)
+    try:
+        db_mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(db_mode):
+        msg = f"Not a regular conversation database: {path}"
         raise ValueError(msg)
     connection = connect_read_only_conversation_database(path, timeout=_PREPARED_READ_TIMEOUT_SECONDS)
     if connection is None:

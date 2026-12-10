@@ -5,9 +5,9 @@ the current layout, and the startup sweep hands it every such database under the
 one write transaction, after the byte-for-byte backup beside it (``legacy_conversion_backup``), so a crash or an error
 leaves the file as it was and the next open converts it again.
 
-Worker code can write session directories, so every database is untrusted input: the conversion follows no link to the
-file, reads text that is not UTF-8 with replacement characters, decodes each run row on its own, and leaves out a row it
-cannot read, which the backup keeps.
+Legacy databases from earlier releases are untrusted input. Startup discovery follows no links to sessions directories
+or database files. Conversion reads non-UTF-8 text with replacement characters, decodes each run row on its own, and
+leaves out rows it cannot read, which the backup keeps.
 """
 
 from __future__ import annotations
@@ -127,7 +127,7 @@ def convert_conversation_database(
         # the converted file would replace the original's backup.
         if is_current_layout(connection, names):
             return
-        # SQLite keeps whatever bytes worker code stores as text; the conversion's own connection reads them.
+        # SQLite can store invalid UTF-8 as text; the conversion's own connection reads it.
         connection.text_factory = _TEXT_WITH_REPLACEMENT_CHARACTERS
         held_sessions = names.sessions in table_names(connection)
         _convert(connection, AgnoTableNames(names.storage_name), path, descriptors, owner)
@@ -316,7 +316,7 @@ def _shared_agent_databases(directory: Path, blockers: list[str] | None) -> list
     try:
         if stat.S_ISDIR(_path_mode(sessions)):
             for candidate in sessions.iterdir():
-                if not (candidate.suffix == ".db" and stat.S_ISREG(_path_mode(candidate))):
+                if candidate.suffix != ".db":
                     continue
                 name = TableNames.of_database(candidate).storage_name
                 if AGENT_NAME_PATTERN.fullmatch(name) and normalize_worker_dir_part(name) == directory.name:
@@ -382,7 +382,7 @@ def _directories(root: Path, blockers: list[str] | None) -> list[Path]:
         return []
 
 
-# Decodes text that is not UTF-8, which worker code can store, with replacement characters instead of failing the read.
+# Decodes non-UTF-8 text from legacy databases with replacement characters instead of failing the read.
 _TEXT_WITH_REPLACEMENT_CHARACTERS = partial(str, encoding="utf-8", errors="replace")
 
 

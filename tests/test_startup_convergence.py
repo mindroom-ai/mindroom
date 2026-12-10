@@ -1307,7 +1307,29 @@ async def test_linked_legacy_database_on_separate_volume_withholds_both_stamps(
     assert list(outside.iterdir()) == [target]
 
 
-@pytest.mark.parametrize("refusal", ["database-directory", "sessions-file", "reopen", "sessions-stat"])
+@pytest.mark.parametrize("is_link", [False, True], ids=["database-directory", "database-link"])
+async def test_malformed_normalized_sibling_database_withholds_stamp(tmp_path: Path, is_link: bool) -> None:
+    """The directory sweep must report a malformed store even if its name differs from its directory's."""
+    paths = _paths(tmp_path)
+    sessions = paths.storage_root / "agent_state" / "agents" / "demo" / "sessions"
+    sessions.mkdir(parents=True)
+    (sessions / "unrelated.db").mkdir()
+    db = sessions / "demo_.db"
+    if is_link:
+        db.symlink_to(tmp_path / "absent.db")
+    else:
+        db.mkdir()
+
+    blockers = await prepare_runtime_storage(paths)
+
+    assert blockers == (f"conversation_storage: skipped {db}",)
+    assert not finalize_storage_format(paths, blockers=blockers)[0].stamp_path.exists()
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    ["database-directory", "sessions-file", "database-link", "sessions-link", "reopen", "sessions-stat"],
+)
 async def test_refused_live_database_preserves_both_cursors_and_withholds_stamp(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1316,7 +1338,9 @@ async def test_refused_live_database_preserves_both_cursors_and_withholds_stamp(
     """An unreadable active store blocks progress migration at the initial probe or the per-session reopen."""
     paths = _paths(tmp_path)
     config = Config(agents={"demo": AgentConfig(display_name="Demo")})
-    db = create_session_storage("demo", config, paths, None).path
+    storage = create_session_storage("demo", config, paths, None)
+    _seed_turns(storage, "history", "covered", "later")
+    db = storage.path
     flush, graph = _legacy_progress_files(paths, config, "demo", history="covered")
     before = (flush.read_bytes(), graph.read_bytes())
     if refusal == "database-directory":
@@ -1325,6 +1349,10 @@ async def test_refused_live_database_preserves_both_cursors_and_withholds_stamp(
     elif refusal == "sessions-file":
         db.parent.rename(tmp_path / "moved")
         db.parent.touch()
+    elif refusal in {"database-link", "sessions-link"}:
+        link = db if refusal == "database-link" else db.parent
+        moved = link.rename(tmp_path / "moved")
+        link.symlink_to(moved, target_is_directory=refusal == "sessions-link")
     elif refusal == "reopen":
         # Each migration first opens a regular DB, then the per-session reopen finds a non-regular file.
         refusal_error = ValueError("Refusing to open non-regular conversation database")
@@ -1334,14 +1362,14 @@ async def test_refused_live_database_preserves_both_cursors_and_withholds_stamp(
         )
         monkeypatch.setattr(store_module, "connect_read_only_conversation_database", connect)
     else:
-        stat = Path.stat
+        lstat = Path.lstat
 
-        def deny_sessions_stat(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
-            if path == db.parent and follow_symlinks:
+        def deny_sessions_stat(path: Path) -> os.stat_result:
+            if path == db.parent:
                 raise PermissionError(errno.EACCES, "cannot stat sessions directory", path)
-            return stat(path, follow_symlinks=follow_symlinks)
+            return lstat(path)
 
-        monkeypatch.setattr(Path, "stat", deny_sessions_stat)
+        monkeypatch.setattr(Path, "lstat", deny_sessions_stat)
 
     blockers = await prepare_configured_storage(paths, config)
     assert [b.partition(":")[0] for b in blockers if b.startswith(("auto_flush:", "knowledge_graph:"))] == [
