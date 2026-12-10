@@ -395,6 +395,7 @@ async def _run(engine: WorkflowEngine, run: WorkflowRun, wall_deadline: float | 
 class _JobReporting:
     bind: Callable[[WorkflowRun, int], Awaitable[None]]
     publish: Callable[[int], Awaitable[None]]
+    on_cancelled: Callable[[WorkflowRunStore, WorkflowRun], Awaitable[str]]
 
 
 @asynccontextmanager
@@ -576,7 +577,7 @@ def _checked_workflow_outcome(run: WorkflowRun, checked: str | ToolOutcome) -> B
     return BackgroundOutcome(status, text, encode_result_payload(ToolResultPayload(value=text)))
 
 
-def prepare_workflow_job(
+def prepare_workflow_job(  # noqa: C901 - The operation and cancel callback share one job-local delivery.
     context: DetachedToolRuntime,
     arguments: Mapping[str, Any],
     limits: WorkflowLimits,
@@ -590,6 +591,36 @@ def prepare_workflow_job(
 ) -> JobSpec:
     """Describe the exact call without reserving a run or opening any execution resources."""
     fingerprint = hashlib.sha256(json.dumps(dict(arguments), sort_keys=True).encode()).hexdigest()
+    terminal_delivery: tuple[WorkflowRun, str] | None = None
+
+    async def record_delivery(store: WorkflowRunStore, run: WorkflowRun) -> str:
+        nonlocal terminal_delivery
+        await receive_workflow_attempt_cost(store, run, nested=False)
+        stop = received_workflow_budget_stop(context.config, run.budget_stop)
+        text = await run_blocking_until_complete(partial(workflow_delivery, store, run, stop=stop))
+        if run.state in TERMINAL_RUN_STATES:
+            terminal_delivery = run, text
+        return text
+
+    async def checked_outcome(run: WorkflowRun, text: str) -> BackgroundOutcome:
+        checked = await check_external_tool_result(
+            execution_identity=context.execution_identity,
+            config=context.config,
+            runtime_paths=context.runtime_paths,
+            tool_name="workflow_write",
+            arguments=dict(arguments),
+            result=text,
+        )
+        return _checked_workflow_outcome(run, checked)
+
+    async def cancelled_outcome(job: BackgroundJob) -> BackgroundOutcome | None:
+        if terminal_delivery is None or job.adapter.get("workflow") != terminal_delivery[0].run_id:
+            return None
+        try:
+            return await checked_outcome(*terminal_delivery)
+        except Exception as error:
+            mask = await given_secret_masker(context.execution_identity, context.runtime_paths)
+            return _failed_workflow_outcome(mask(failure_text(error)))
 
     async def admitted(mask: Callable[[str], str], run: WorkflowRun, baseline: int) -> None:
         title = arguments.get("title") if resume is None else None
@@ -608,7 +639,11 @@ def prepare_workflow_job(
         if budget is not None and remaining <= 0:
             raise WorkflowRunStoreError(budget.child_refusal(scope_key))
         after = await start_workflow_hooks(context, dict(arguments), mask_failure=mask)
-        reporting = _JobReporting(partial(admitted, mask), partial(runtime.publish_progress_revision, job_id))
+        reporting = _JobReporting(
+            partial(admitted, mask),
+            partial(runtime.publish_progress_revision, job_id),
+            record_delivery,
+        )
         try:
             async with execute_workflow(
                 context,
@@ -620,18 +655,8 @@ def prepare_workflow_job(
                 resume=resume,
                 job_reporting=reporting,
             ) as (run, store):
-                await receive_workflow_attempt_cost(store, run, nested=False)
-                # The originating turn owns the live spend and receipt. Consumption adds the receiving turn's
-                # budget headroom to the persisted binding facts, without charging this workflow a second time.
-                text = await run_blocking_until_complete(partial(workflow_delivery, store, run, stop=run.budget_stop))
-            checked = await check_external_tool_result(
-                execution_identity=context.execution_identity,
-                config=context.config,
-                runtime_paths=context.runtime_paths,
-                tool_name="workflow_write",
-                arguments=dict(arguments),
-                result=text,
-            )
+                text = await record_delivery(store, run)
+            outcome = await checked_outcome(run, text)
         except asyncio.CancelledError:
             await after(error=asyncio.CancelledError())
             raise
@@ -639,7 +664,6 @@ def prepare_workflow_job(
             text, report = masked_failure_error(error, mask)
             await after(error=report)
             return _failed_workflow_outcome(text)
-        outcome = _checked_workflow_outcome(run, checked)
         await after(result=outcome.result)
         return outcome
 
@@ -661,6 +685,7 @@ def prepare_workflow_job(
         toolkit_name="workflow",
         adapter={DETACHED_WORKFLOW_ADMISSION: fingerprint},
         operation=operation,
+        cancel=cancelled_outcome,
         handle=handle,
     )
 
@@ -682,7 +707,10 @@ async def _run_root(
             try:
                 ended = await engine.cancel(run.run_id, owner=run.owner, reason="Headless workflow caller stopped.")
                 if not ran and job_reporting is not None and ended.owner == run.owner:
-                    await receive_workflow_attempt_cost(engine.store, ended, nested=False)
+                    if ended.state in TERMINAL_RUN_STATES:
+                        await job_reporting.on_cancelled(engine.store, ended)
+                    else:
+                        await receive_workflow_attempt_cost(engine.store, ended, nested=False)
             finally:
                 try:
                     await engine.scripts.begin_shutdown()

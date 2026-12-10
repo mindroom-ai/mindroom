@@ -27,7 +27,7 @@ from mindroom.logging_config import get_logger
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.tool_jobs.execution_authority import current_job_call
 from mindroom.tool_jobs.results import read_result_payload
-from mindroom.tool_jobs.runtime import AcknowledgeWait, parent_channel
+from mindroom.tool_jobs.runtime import DETACHED_WORKFLOW_ADMISSION, AcknowledgeWait, parent_channel
 from mindroom.tool_system.output_files import saved_output_envelope
 from mindroom.tool_system.tool_function import ToolValue, tool_outcome
 
@@ -421,9 +421,11 @@ def _receive_cost(item: _StagedPayload) -> None:
 
 
 def _received_value(item: _StagedPayload, caller: BudgetStatus) -> Any:  # noqa: ANN401 - A job's value.
+    # Detached workflows already exposed the projected headroom to the result hook. Preserve its verdict.
     value = item.payload.value
     if (
         item.job.kind == "workflow"
+        and DETACHED_WORKFLOW_ADMISSION not in item.job.adapter
         and isinstance(value, str)
         and (result := decode_result_envelope(value)) is not None
         and "run_id" in result
