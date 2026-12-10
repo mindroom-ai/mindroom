@@ -3030,7 +3030,7 @@ async def _finish_and_ack(
 
 
 @pytest.mark.asyncio
-async def test_current_and_legacy_job_ids_survive_restart(tmp_path: Path) -> None:
+async def test_current_and_legacy_job_ids_survive_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """New handles use 16 hex characters while both stored formats support lookup and access checks."""
     owner = job_owner()
     current = call_job_id(owner, "run", "new-call")
@@ -3044,6 +3044,7 @@ async def test_current_and_legacy_job_ids_survive_restart(tmp_path: Path) -> Non
         await _start_done(runtime, legacy, owner)
     assert set(await saved_jobs(tmp_path)) == {current, legacy}
 
+    monkeypatch.setattr(ToolJobStore, "load_all", AsyncMock(side_effect=AssertionError("Startup read cold snapshots")))
     grant: runtime_module.JobGrant = "allowed"
     restored = await tool_job_runtime(tmp_path, grant=lambda _job: grant)
     try:

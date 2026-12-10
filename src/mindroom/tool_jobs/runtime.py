@@ -1327,14 +1327,9 @@ class ToolJobRuntime:
             await self._store.require_ownership()
             self._cold_ended_rooms = await self._store.load_ended_rooms()
             pending = [saved for saved in await self._store.load_startup() if saved.job_id not in self._entries]
-            hot_ids = self._entries.keys() | {saved.job_id for saved in pending}
-            # LEGACY_COMPAT: v2026.12.347 used full digests. Index cold legacy keys at startup without parsing
-            # their snapshots, so a replay uses its saved key and fresh admissions need no point lookup.
-            self._cold_legacy_ids = {
-                row.job_id
-                for row in await self._store.load_all()
-                if len(row.job_id) == 64 and row.job_id not in hot_ids
-            }
+            # LEGACY_COMPAT: v2026.12.347 used full digests. Read only cold legacy IDs so replays use their saved
+            # key and fresh admissions need no point lookup (tests/test_tool_job_execution.py).
+            self._cold_legacy_ids = await self._store.load_cold_ids(length=64)
             if not pending:
                 return
             for job in await asyncio.to_thread(_parse_saved_jobs, pending):
