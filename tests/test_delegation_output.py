@@ -122,8 +122,12 @@ async def test_native_delegation_obeys_output_file_policy(  # noqa: C901, PLR091
             signal.set()
         await release.wait()
 
+    report_bytes = b'{"result": "Child report"}\n'
     child = ScriptedModel(
-        [[Await(start_child), *calls(tool_call("calculate", "sum", action="add", a=1, b=2))], answer("Child report")],
+        [
+            [Await(start_child), *calls(tool_call("calculate", "sum", action="add", a=1, b=2), content="Draft plan")],
+            answer(report_bytes.decode()),
+        ],
     )
     output_args: dict[str, object] = (
         {} if mode == "automatic" else {"mindroom_output_path": "../escape.txt" if mode == "invalid" else "report.txt"}
@@ -213,8 +217,10 @@ async def test_native_delegation_obeys_output_file_policy(  # noqa: C901, PLR091
             assert len(child.requests) == (0 if mode == "invalid" else 1)
         else:
             assert receipt["status"] == "saved_to_file"
-            assert "Child report" in (relocated_output or workspace / receipt["path"]).read_text()
+            assert (relocated_output or workspace / receipt["path"]).read_bytes() == report_bytes
             assert receipt.get("auto_saved", False) == (mode == "automatic")
+            assert receipt["runtime"]["status"] == "completed"
+            assert receipt["runtime"]["steps"] == 2
     finally:
         release.set()
         if runtime is not None:
@@ -303,7 +309,7 @@ async def test_handoff_is_saved_without_corrupting_the_output_receipt(  # noqa: 
     monkeypatch: pytest.MonkeyPatch,
     execution: str,
 ) -> None:
-    """A saved report includes the handoff, whose attachment grant survives a managed child's approval."""
+    """A saved receipt includes the handoff, whose attachment grant survives a managed child's approval."""
     managed = execution != "inline"
     paths, identity = _runtime_paths(tmp_path), _identity()
     config = delegating_config(
@@ -398,10 +404,10 @@ async def test_handoff_is_saved_without_corrupting_the_output_receipt(  # noqa: 
         receipt = json.loads(result)["mindroom_tool_output"]
         assert receipt["status"] == "saved_to_file"
         report = (agent_workspace_root_path(tmp_path, "leader") / receipt["path"]).read_text()
-        assert "Child report" in report
-        assert "See the chart" in report
-        assert ids["public"] in report
-        assert ids["private"] not in report
+        assert report == "Child report"
+        assert "See the chart" in receipt["handoff"]
+        assert ids["public"] in receipt["handoff"]
+        assert ids["private"] not in receipt["handoff"]
         assert reading_parent.runtime_attachment_ids == [ids["public"]]
         with tool_runtime_context(reading_parent):
             opened = await AttachmentTools().attachment(action="get", attachment_id=ids["public"], view=True)

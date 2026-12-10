@@ -239,6 +239,8 @@ __all__ = [
     "tracking_dir",
     "trusted_tool_runtime_env_values",
     "without_no_report_lines",
+    "workflow_agent_scratch_dir",
+    "workflow_runs_dir",
     "workspace_avatar_path",
     "workspace_home_identity_env",
     "write_startup_manifest",
@@ -1414,6 +1416,17 @@ def encryption_keys_dir(runtime_paths: RuntimePaths) -> Path:
 def subagent_sessions_dir(runtime_paths: RuntimePaths) -> Path:
     """Return the primary-only directory that holds each subagent's session file, ``<subagent_id>.json``."""
     return runtime_paths.storage_root / "subagent_sessions"
+
+
+def workflow_runs_dir(runtime_paths: RuntimePaths) -> Path:
+    """Return the primary's local workflow state directory, even when its database is remote."""
+    assert runtime_paths.control_state_root is not None
+    return runtime_paths.control_state_root / "workflow_runs"
+
+
+def workflow_agent_scratch_dir(directory: Path, run_id: str) -> Path:
+    """Return the directory of agent scratch paths kept until this workflow run is pruned."""
+    return directory / "agent-scratch" / hashlib.sha256(run_id.encode()).hexdigest()
 
 
 def config_relative_path(

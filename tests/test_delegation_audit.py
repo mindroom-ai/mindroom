@@ -33,6 +33,7 @@ from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT, is_recovere
 from mindroom.history.storage import new_scope_session
 from mindroom.history.types import HistoryScope
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
@@ -50,6 +51,8 @@ from tests.support.sessions import record_store_threads
 
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
+
+_CHILD_MODEL = MessageMeta(model=ModelProvenance("test-model", "test-provider"))
 
 
 def _config() -> Config:
@@ -312,7 +315,10 @@ async def test_a_child_recovery_stops_keeps_its_text_and_stores_why_it_stopped_a
         "Half of the report is inspected.",
         "Restarted",
     )
-    assert (child.status, child.result) == (status, "Restarted")
+    assert (child.status, child.result) == (
+        status,
+        "Restarted\n\nPartial text (not a final answer):\nHalf of the report is inspected.",
+    )
     # A settlement that reads the stored row reports why the child stopped, as the recovery did.
     assert stored.handover_content == "Restarted"
 
@@ -336,6 +342,7 @@ async def test_a_child_recovery_settles_a_completed_run_with_the_usage_its_turn_
         agent_id="child",
         status=RunStatus.completed,
         content="Report written.",
+        messages=[Message(role="assistant", content="Report written.", meta=_CHILD_MODEL)],
         metrics=RunMetrics(tokens=TokenCounts(input_tokens=120, output_tokens=9)),
         metadata=with_prior_usage(None, {"run-1": RunMetrics(tokens=TokenCounts(input_tokens=100, output_tokens=5))}),
     )
@@ -381,9 +388,9 @@ async def test_a_child_recovery_reads_and_rewrites_its_run_in_the_database_s_lan
 @pytest.mark.parametrize(
     ("status", "result"),
     [
-        (RunStatus.completed, ("completed", "Agent completed the task but returned no content.")),
-        (RunStatus.cancelled, ("cancelled", "Delegation cancelled.")),
-        (RunStatus.error, ("failed", "Delegation failed.")),
+        (RunStatus.completed, ("failed", "Agent returned no terminal answer.")),
+        (RunStatus.cancelled, ("cancelled", "Run ended with status cancelled.")),
+        (RunStatus.error, ("failed", "Run ended with status error.")),
     ],
 )
 async def test_a_child_run_that_ends_without_text_settles_with_a_note_for_how_it_ended(
@@ -486,6 +493,7 @@ async def test_record_child_response_orders_tools_approval_output_usage_and_fini
         session_id=child.session_id,
         status=RunStatus.completed,
         content="final response",
+        messages=[Message(role="assistant", content="final response", meta=_CHILD_MODEL)],
         tools=[completed_tool, resumed_tool],
         metrics=RunMetrics(tokens=TokenCounts(input_tokens=8, output_tokens=4)),
     )
@@ -567,6 +575,7 @@ async def test_a_childs_record_keeps_each_decision_its_resume_answered_with_the_
         session_id=child.session_id,
         status=RunStatus.completed,
         content="final response",
+        messages=[Message(role="assistant", content="final response", meta=_CHILD_MODEL)],
     )
 
     await settle_child_response(
@@ -619,6 +628,7 @@ async def test_a_childs_usage_is_recorded_as_its_reply_would_publish_it(tmp_path
         session_id=child.session_id,
         status=RunStatus.completed,
         content="final response",
+        messages=[Message(role="assistant", content="final response", meta=_CHILD_MODEL)],
         model="claude-test",
         model_provider="VertexAI",
         metrics=metrics,
@@ -674,6 +684,7 @@ async def test_settlement_finishes_a_full_record_with_its_reserved_terminal_even
         session_id=child.session_id,
         status=status,
         content="final response",
+        messages=[Message(role="assistant", content="final response", meta=_CHILD_MODEL)],
         tools=[ToolExecution(tool_call_id="lookup-call", tool_name="lookup", tool_args={}, result="found")],
         metrics=RunMetrics(tokens=TokenCounts(input_tokens=8, output_tokens=4)),
     )
@@ -710,7 +721,13 @@ async def test_a_child_that_edits_its_exported_log_still_settles(tmp_path: Path)
 
     await settle_child_response(
         child,
-        RunRecord(run_id=child.run_id, session_id=child.session_id, status=RunStatus.completed, content="done"),
+        RunRecord(
+            run_id=child.run_id,
+            session_id=child.session_id,
+            status=RunStatus.completed,
+            content="done",
+            messages=[Message(role="assistant", content="done", meta=_CHILD_MODEL)],
+        ),
         config=config,
         runtime_paths=runtime_paths,
     )
@@ -859,7 +876,13 @@ async def test_a_child_whose_last_buffered_output_fails_to_record_still_settles(
         await append_event(owner, handle, event)
 
     monkeypatch.setattr(DelegationRecordOwner, "append_event", refuse_stream_output)
-    finished = RunRecord(run_id=child.run_id, session_id=child.session_id, status=RunStatus.completed, content="done")
+    finished = RunRecord(
+        run_id=child.run_id,
+        session_id=child.session_id,
+        status=RunStatus.completed,
+        content="done",
+        messages=[Message(role="assistant", content="done", meta=_CHILD_MODEL)],
+    )
 
     async def run_child() -> None:
         async with child_run_context(child, config=config, runtime_paths=runtime_paths):
@@ -891,7 +914,13 @@ async def test_a_child_context_ends_even_when_its_settlement_fails(
         raise OSError(msg)
 
     monkeypatch.setattr(DelegationRecordOwner, "finish", refuse_finish)
-    finished = RunRecord(run_id=child.run_id, session_id=child.session_id, status=RunStatus.completed, content="done")
+    finished = RunRecord(
+        run_id=child.run_id,
+        session_id=child.session_id,
+        status=RunStatus.completed,
+        content="done",
+        messages=[Message(role="assistant", content="done", meta=_CHILD_MODEL)],
+    )
 
     async def run_child() -> None:
         async with child_run_context(child, config=config, runtime_paths=runtime_paths):

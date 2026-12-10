@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.constants import JOB_ACKNOWLEDGED_BY_KEY, LEGACY_COST_ID, WORKFLOW_RECEIPT_PREFIX
 from mindroom.delegation.cost import SubagentCost, carried_subagent_cost
+from mindroom.delegation.lifecycle import child_tool_result
 from mindroom.delegation.sessions import SubagentSessionError, subagent_recovery_lock
 from mindroom.delegation.state import TERMINAL_CHILD_STATUSES, DelegationChild, interrupted_by_restart
 from mindroom.event_journal.tool_jobs import job_delegation_id_from_payload
@@ -82,6 +83,9 @@ def _terminal(child: DelegationChild) -> BackgroundOutcome | None:
     if child.result is None or child.status not in TERMINAL_CHILD_STATUSES:
         return None
     outcome = delegation_outcome(cast("DelegationTerminalStatus", child.status), child.result)
+    if child.workflow_run_id is None:
+        delivery = child_tool_result(child, child.result, "", failed=child.status != "completed")
+        outcome.result_payload = encode_result_payload(ToolResultPayload(value=delivery))
     if interrupted_by_restart(child):
         # A turn a restart cut short interrupts its job, which the runtime may continue; any other end is the job's.
         outcome.status = "interrupted"

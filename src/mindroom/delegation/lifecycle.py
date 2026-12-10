@@ -29,7 +29,16 @@ from mindroom.budgets.run_budget import (
     run_cost_budget_scope,
 )
 from mindroom.config.models import split_model_reference, unsupported_level_message
-from mindroom.constants import LEGACY_COST_ID, MAX_DELEGATION_DEPTH, runtime_matrix_homeserver
+from mindroom.constants import (
+    LEGACY_COST_ID,
+    MAX_DELEGATION_DEPTH,
+    WORKFLOW_PEER_CONTINUED,
+    WORKFLOW_PEER_CONTINUED_ANSWER,
+    runtime_matrix_homeserver,
+    subagent_sessions_dir,
+    workflow_agent_scratch_dir,
+    workflow_runs_dir,
+)
 from mindroom.delegation.activity import ActivityFeed
 from mindroom.delegation.audit import (
     ChildAudit,
@@ -65,26 +74,30 @@ from mindroom.delegation.workers import child_placement
 from mindroom.failure_text import failure_text
 from mindroom.live_frames import subagents as subagent_frames
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
-from mindroom.llm.message_meta import MessageMeta
-from mindroom.llm.messages import Message
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message, is_own_model_message
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.logging_config import get_logger
+from mindroom.model_usage import message_context_tokens
 from mindroom.redaction import REDACTION_FAILED, redact_sensitive_text
 from mindroom.requester_identity import is_access_checked_requester_id
 from mindroom.run_telemetry import prior_provider_calls
 from mindroom.shell.background_scope import shell_background_scope
 from mindroom.tool_jobs.control import job_stopped_by_shutdown
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
+from mindroom.tool_system.output_files import finalize_tool_output_file
 from mindroom.tool_system.progress import append_bounded_text, report_tool_progress, structured_tool_result
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import attachment_id_available_in_tool_runtime_context
+from mindroom.tool_system.tool_environment import shell_scratch_scope
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
 from mindroom.workers.placements import dedicated_worker_placement
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+    from pathlib import Path
     from typing import TypeGuard
 
     import nio
@@ -104,6 +117,7 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.llm.usage import ProviderCall
     from mindroom.session_storage.store import ConversationStore
+    from mindroom.tool_system.output_files import ToolOutputFileRequest
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.workers.models import ScriptResourceProfileName, WorkerSandboxConfig
@@ -117,11 +131,12 @@ __all__ = [
     "bot_in_room",
     "budget_for_child_admission",
     "caller_grants_child",
-    "child_budget_result",
     "child_own_usage",
     "child_run_context",
     "child_steering_before_request_hook",
     "child_steering_continue_hook",
+    "child_terminal_answer",
+    "child_tool_result",
     "child_tool_runtime_context",
     "child_usage_hook",
     "delegation_cost_limit",
@@ -137,6 +152,7 @@ __all__ = [
     "reauthorize_child",
     "reload_stopped_child_result",
     "report_child_approval_wait",
+    "reported_context_peak",
     "reserve_child_turn",
     "running_child_id",
     "running_child_run",
@@ -235,7 +251,7 @@ def bind_child_run(observation: ChildRunObservation | None) -> Iterator[None]:
 @contextmanager
 def detached_child_run_scope() -> Iterator[None]:
     """Begin an independent library invocation without the caller's delegation ancestry."""
-    with bind_child_run(None):
+    with bind_child_run(None), shell_scratch_scope(None):
         yield
 
 
@@ -390,9 +406,8 @@ async def settle_child_response(
 ) -> None:
     """Derive operational state from one exact run, then publish its audit view.
 
-    A finished run's result is what it hands over (``handover_content``), so a failed run's is why it failed, a run
-    recovery cancelled hands over why, and a resumed run's is what it wrote before its pause and since, else the
-    completion note. A finished turn's usage is the run's with that of the turn's earlier runs, which its record
+    A finished run hands over its terminal answer, or why it ended without one. A finished turn's usage is the run's
+    with that of the turn's earlier runs, which its record
     carries (``prior_usage_by_run``), however many pauses and restarts lay between them. The child's cost prices that
     usage and adds what the subagent turns whose results the turn received cost (``price_child``), so settling the
     same run again sets the same cost.
@@ -402,24 +417,24 @@ async def settle_child_response(
         raise ValueError(msg)
     tokens, own_usd = await price_child(child, response, config, runtime_paths)
     _publish(child.delegation_id, lambda feed: feed.usage(tokens, own_usd))
-    content = response.handover_content
-    stopped = _budget_hard_stop(child, content) or reload_stopped_child_result(child, response)
+    content = child_terminal_answer(response)
+    reloaded = reload_stopped_child_result(child, response)
+    stopped = _budget_hard_stop(child, response) or reloaded
+    reason = "cost_limit" if child.budget_stopped else "config_reload" if reloaded else response.loop_stop_reason
+    child.runtime_facts = _response_facts(response, reason)
     if stopped:
-        child.status, child.result = "failed", stopped
+        child.status, child.result = "failed", response.unfinished_handoff(stopped)
     elif response.status == RunStatus.completed:
-        child.status = "completed"
-        child.result = content or "Agent completed the task but returned no content."
+        child.status = "completed" if content is not None else "failed"
+        child.result = content if content is not None else response.unfinished_handoff()
         if undelivered_steers:
-            child.result += (
-                f"\n\nNote: {undelivered_steers} parent steering message(s) arrived too late to be processed "
-                "before this turn ended."
-            )
+            child.runtime_facts["undelivered_steers"] = undelivered_steers
     elif response.status == RunStatus.cancelled:
         child.status = "cancelled"
-        child.result = content or "Delegation cancelled."
+        child.result = response.unfinished_handoff()
     elif response.status == RunStatus.error:
         child.status = "failed"
-        child.result = content or "Delegation failed."
+        child.result = response.unfinished_handoff()
     else:
         child.status = "paused" if response.status == RunStatus.paused else "running"
         child.result = None
@@ -446,11 +461,63 @@ async def settle_child_response(
         )
 
 
-def _budget_hard_stop(child: DelegationChild, content: str | None) -> str | None:
+def child_terminal_answer(response: RunRecord) -> str | None:
+    """Project the terminal answer, recovering an accepted peer answer folded into a summary."""
+    metadata = response.metadata or {}
+    fallback = metadata.get(WORKFLOW_PEER_CONTINUED_ANSWER) if metadata.get(WORKFLOW_PEER_CONTINUED) else None
+    if not isinstance(fallback, str):
+        return response.terminal_answer()
+    # A peer continuation can deliberately close with a successful stop-after-call tool. In that case
+    # its accepted answer (or the revision accompanying a settled tool batch) remains the outcome.
+    deliberately_closed = (
+        response.status is RunStatus.completed
+        and response.error is None
+        and response.loop_stop_reason is None
+        and any(tool.stop_after_call and tool.is_error is False for tool in response.tools or ())
+    )
+    return response.terminal_answer(folded_answer=fallback) or (fallback if deliberately_closed else None)
+
+
+def _response_facts(response: RunRecord, reason: str | None) -> dict[str, int | float | str]:
+    usage = turn_usage(tuple(prior_usage_by_run(response.metadata).values()), response.metrics)
+    elapsed = usage.duration if usage is not None else None
+    peak = reported_context_peak(response)
+    return {
+        **({"elapsed_seconds": round(elapsed, 3)} if elapsed is not None else {}),
+        **({"steps": response.model_calls} if response.model_calls is not None else {}),
+        **({"ctx_peak_tokens": peak} if peak is not None else {}),
+        **({"stop_reason": reason} if reason is not None else {}),
+    }
+
+
+def _budget_hard_stop(child: DelegationChild, response: RunRecord) -> str | None:
     observation = running_child_run()
-    if observation is not None and observation.child is child and observation.budget_hard_stop:
-        return content or "Child stopped at its cost limit."
+    live_stop = observation is not None and observation.child is child and observation.budget_hard_stop
+    if live_stop or (child.budget_stopped and response.loop_stop_reason == "interrupted" and response.error is None):
+        return "Child stopped at its cost limit."
     return None
+
+
+def reported_context_peak(record: RunRecord) -> int | None:
+    """Return the largest reported context among the run's retained own requests."""
+    return max(
+        (
+            context.tokens
+            for message in record.messages
+            if is_own_model_message(message)
+            and isinstance(model := message.meta.model, ModelProvenance)
+            and (
+                context := message_context_tokens(
+                    message,
+                    provider=model.provider,
+                    model_id=model.model_id,
+                    configured_provider=None,
+                )
+            )
+            is not None
+        ),
+        default=None,
+    )
 
 
 async def finish_child_turn(
@@ -460,6 +527,7 @@ async def finish_child_turn(
     runtime_paths: RuntimePaths,
     status: DelegationTerminalStatus | None = None,
     reason: str | None = None,
+    interrupted_run: RunRecord | None = None,
 ) -> str:
     """Settle an interruption without overwriting an already retained terminal outcome.
 
@@ -469,6 +537,14 @@ async def finish_child_turn(
     if status is not None and child.status not in TERMINAL_CHILD_STATUSES:
         child.status = status
         child.result = reason
+        if interrupted_run is not None:
+            child.runtime_facts = _response_facts(
+                interrupted_run,
+                "restart" if reason == RESTART_INTERRUPTION_REASON else status,
+            )
+            # Recovery recognizes the retained restart receipt by its exact cause.
+            if reason != RESTART_INTERRUPTION_REASON:
+                child.result = interrupted_run.unfinished_handoff(reason)
     if child.status not in TERMINAL_CHILD_STATUSES:
         msg = f"Cannot finish active delegation: {child.delegation_id}"
         raise ValueError(msg)
@@ -552,7 +628,7 @@ def budget_for_child_admission(
     *,
     record: AnyRunRecord | None = None,
     parent_workflow_id: str | None = None,
-) -> tuple[RunCostBudget | None, float]:
+) -> tuple[RunCostBudget | None, float, str | None]:
     """Charge the caller's completed request before checking whether it may start more child work.
 
     Tool batches dispatch before the next request hook runs. The native driver passes the paused record it is
@@ -565,10 +641,12 @@ def budget_for_child_admission(
         caller = observation.running if record is None else record
         if observation.owns(caller):
             _record_child_spend(budget, observation.child, caller, config)
-        return budget, budget.remaining_for_child(observation.child.delegation_id)
+        key = observation.child.delegation_id
+        return budget, budget.remaining_for_child(key), key
     if parent_workflow_id is not None and (binding := lookup_workflow_budget_binding(parent_workflow_id)) is not None:
-        return binding.budget, binding.budget.remaining_for_child(binding.scope_key or binding.parent_child_id)
-    return budget, inf if budget is None else budget.remaining_child_usd
+        key = binding.scope_key or binding.parent_child_id
+        return binding.budget, binding.budget.remaining_for_child(key), key
+    return budget, inf if budget is None else budget.remaining_child_usd, None
 
 
 def child_usage_hook(config: Config) -> BeforeRequestHook:
@@ -596,7 +674,7 @@ def child_usage_hook(config: Config) -> BeforeRequestHook:
             return SendRequest()
         child.budget_stopped = True
         if child.workflow_run_id is not None:
-            mark_workflow_budget_stopped(child.workflow_run_id)
+            mark_workflow_budget_stopped(child.workflow_run_id, scope_key=child.delegation_id)
         if decision == "stop":
             observation.budget_hard_stop = True
             return EndRun("interrupted")
@@ -624,21 +702,61 @@ def delegation_cost_limit(value: object, *, remaining_usd: float) -> float | Non
     return min(limit, remaining_usd) if limit is not None and remaining_usd > 0 else limit
 
 
-def child_budget_result(child: DelegationChild, text: str, receipt: str) -> str:
-    """Keep the budget note separate from the answer (workflow nodes read their raw record)."""
+def _child_budget_facts(budget: RunCostBudget, child_key: str, caller_key: str | None) -> dict[str, float | bool | str]:
+    """Name the child's stop but report headroom for new work in the receiving caller's scope."""
+    facts = budget.format_budget_status(stopped=True, scope_key=child_key)
+    remaining = budget.remaining_for_child(caller_key)
+    return facts | {"child_remaining_usd": remaining, "can_admit_children": remaining > 0}
+
+
+def child_tool_result(
+    child: DelegationChild,
+    text: str,
+    receipt: str,
+    *,
+    failed: bool,
+    request: ToolOutputFileRequest | None = None,
+    handoff: str = "",
+    saved_handoff: Callable[[], str] | None = None,
+) -> str | dict[str, object]:
+    """Render facts and handoff notes beside the answer or file receipt, not inside the artifact."""
+    runtime = child.runtime_summary
+    budget_status = child.budget_status
+    if budget_status is None and child.budget_stopped and child.workflow_run_id is None:
+        budget = current_run_cost_budget()
+        budget_status = (
+            _child_budget_facts(budget, child.delegation_id, running_child_id())
+            if budget is not None
+            else {"limiting_scope": "none", "cost_unknown": child.cost_unknown}
+        )
+    if failed:
+        runtime["status"] = "failed" if child.status not in TERMINAL_CHILD_STATUSES else child.status
+    if request is not None:
+        raw = "\n\n".join(filter(None, (text, receipt))) if failed else text
+        saved = finalize_tool_output_file(replace(request, path=None) if failed else request, raw)
+        if isinstance(saved, dict):
+            notes = saved_handoff() if saved_handoff is not None else handoff
+            return {
+                "mindroom_tool_output": saved["mindroom_tool_output"]
+                | {
+                    "runtime": runtime,
+                    "subagent_receipt": receipt,
+                    **({"budget_stopped": budget_status} if budget_status is not None else {}),
+                    **({"handoff": notes} if notes else {}),
+                },
+            }
     if not child.budget_stopped or child.workflow_run_id is not None:
-        return f"{text}\n\n{receipt}" if receipt else text
-    budget = current_run_cost_budget()
-    status = (
-        budget.format_budget_status(stopped=True, scope_key=running_child_id())
-        if budget is not None
-        else {
-            "child_spend_usd": child.cost_usd,
-            "run_remaining_usd": None,
-            "guidance": "The child reached its cost limit; synthesize now from available findings.",
-        }
+        return "\n\n".join(filter(None, (text, f"Runtime: {json.dumps(runtime)}", handoff, receipt)))
+    return json.dumps(
+        {
+            "runtime": runtime,
+            "result": text,
+            "receipt": receipt,
+            "budget_stopped": budget_status,
+            **({"handoff": handoff} if handoff else {}),
+        },
+        ensure_ascii=False,
     )
-    return json.dumps({"result": text, "receipt": receipt, "budget_stopped": status}, ensure_ascii=False)
 
 
 def child_steering_before_request_hook() -> BeforeRequestHook:
@@ -764,6 +882,14 @@ def _publish_exit(child: DelegationChild, *, cancelled: bool, reason: str) -> No
         _publish(child.delegation_id, lambda feed: feed.status("cancelled" if cancelled else "failed", result=reason))
 
 
+def _child_shell_scratch(child: DelegationChild, runtime_paths: RuntimePaths) -> Path:
+    """Share a scratch path across continuations of the same durable session."""
+    if child.workflow_run_id is None:
+        # Ordinary child sessions have no independent close operation; scratch belongs to their handle directory.
+        return subagent_sessions_dir(runtime_paths) / f"{child.subagent_id}.scratch"
+    return workflow_agent_scratch_dir(workflow_runs_dir(runtime_paths), child.workflow_run_id) / child.subagent_id
+
+
 @asynccontextmanager
 async def child_run_context(
     child: DelegationChild,
@@ -824,6 +950,7 @@ async def child_run_context(
                 run_cost_budget_scope(budget),
                 team_ai_policy_scope(live, (child.caller_agent_name, child.child_agent_name)),
                 dedicated_worker_placement(child.session_id, placement),
+                shell_scratch_scope(_child_shell_scratch(child, runtime_paths) if placement is None else None),
                 receiving_subagent_cost(observation.subagent_cost),
                 structured_tool_result(enabled=False),
             ):
@@ -895,6 +1022,9 @@ def _finish_budget_attempt(budget: RunCostBudget | None, observation: ChildRunOb
         record = observation.current_record() or observation.running
         if observation.owns(record):
             _record_child_spend(budget, observation.child, record, config)
+        if observation.child.budget_stopped:
+            caller = observation.parent.child.delegation_id if observation.parent is not None else None
+            observation.child.budget_status = _child_budget_facts(budget, key, caller)
     finally:
         budget.unregister_child(key)
 

@@ -197,6 +197,16 @@ class Message:
             return json.dumps(self.content, ensure_ascii=False)
         return ""
 
+    def authored_text(self) -> str:
+        """Return all text blocks in order, without serializing non-text blocks as prose."""
+        if isinstance(self.content, list):
+            return "\n\n".join(
+                block["text"]
+                for block in self.content
+                if isinstance(block, dict) and isinstance(block.get("text"), str)
+            )
+        return self.content or ""
+
     def to_dict(self) -> dict[str, Any]:
         """Return the stored dict: None and empty values dropped, media as dicts, ``created_at`` always.
 

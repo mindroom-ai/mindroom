@@ -66,6 +66,7 @@ from mindroom.tool_system.progress import report_tool_metadata, report_tool_prog
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tool_system.tool_environment import (
     current_primary_shell_broker_environment,
+    current_shell_scratch,
     current_tool_environment,
 )
 from mindroom.tool_system.tool_function import ToolGate, ToolOutcome
@@ -515,7 +516,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             interactive: bool = False,
         ) -> dict[str, str]:
             """Return the environment a command runs with, from ``process_environ`` (by default this process's)."""
-            return shell_subprocess_env(
+            env = shell_subprocess_env(
                 self._runtime_env,
                 # The call's own environment: plugin hooks' changes and the response's CLI grant.
                 call_environment=current_tool_environment(),
@@ -527,6 +528,13 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 in_sandbox_request=self._in_sandbox_request,
                 sandbox=self._sandbox,
             )
+            # Local OS-sandboxed commands build their own environment instead of calling this method.
+            if (scratch := current_shell_scratch()) is not None and not (
+                self._in_worker or self._runs_in_worker or self._in_sandbox_request or self._sandbox
+            ):
+                scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
+                env["TMPDIR"] = str(scratch)
+            return env
 
         def _resolve_workdir(self, workdir: str | None, env: Mapping[str, str]) -> str | None:
             """Resolve a command's cwd without restricting it to the workspace."""

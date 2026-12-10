@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from time import monotonic
 from typing import TYPE_CHECKING, Literal
+from unittest.mock import AsyncMock
 
 import pytest
 
+from mindroom import owner_run_options
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks
 from mindroom.agent_loop.run import run_agent
 from mindroom.ai_runtime import queued_message_signal_context, reply_ended_for_follow_up
+from mindroom.budgets.run_budget import RunCostBudget, WallTimeBudget, run_cost_budget_scope, wall_time_budget_scope
 from mindroom.cancellation import request_task_cancel
 from mindroom.constants import OWNER_RUN_METADATA_KEY
 from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT, START_GOAL_TOOL_OFFER
@@ -150,14 +154,57 @@ async def test_goal_continues_across_prose_and_tools_until_complete() -> None:
         ("probe", True),
     ]
     receipt = next(message for message in record.messages if message.tool_call_id == "finish")
-    assert receipt.content == "Goal marked complete. You may now send your final response to the user."
+    assert receipt.content == "Goal closed"
     restored = restore_owner_run(RunRecord.from_dict(record.to_dict()))
     assert restored is not None
     assert restored.fulfilled
+    assert restored.goal_status is None
     # A later fold can remove the assistant tool call and result while leaving the receipt durable.
     compacted = restore_owner_run(replace(record, messages=[]))
     assert compacted is not None
     assert compacted.fulfilled
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["achieved", "partial", "blocked"])
+async def test_goal_records_the_native_status_after_invalid_values(status: str) -> None:
+    """A strict schema rejects bad values; only the valid successful receipt records an outcome."""
+    model = ScriptedModel(
+        [
+            calls(tool_call("complete_goal", str(index), status=value))
+            for index, value in enumerate(("done", "", False, None, status))
+        ]
+        + [answer("My final answer.")],
+    )
+    _, record = await _run_goal(model)
+    assert [result.is_error for result in record.tools or ()] == [True] * 4 + [False]
+    assert record.tools is not None
+    assert record.tools[-1].result == f"Goal closed as {status}"
+    assert (record.metadata or {})[OWNER_RUN_METADATA_KEY]["goal_status"] == status
+    restored = restore_owner_run(replace(record, tools=[], messages=[]))
+    assert restored is not None
+    assert restored.fulfilled
+    assert restored.goal_status == status
+
+
+@pytest.mark.asyncio
+async def test_goal_receipt_reports_fresh_budgets_and_job_counts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Read facts without collecting jobs or adding a turn."""
+    jobs = AsyncMock()
+    jobs.active_job_count.return_value = 2
+    monkeypatch.setattr(owner_run_options, "current_conversation", lambda: (jobs, "this conversation"))
+    monkeypatch.setattr(owner_run_options, "current_ended_jobs", AsyncMock(return_value=(object(),)))
+    model = ScriptedModel([calls(tool_call("complete_goal", "close", status="partial")), answer("Final.")])
+    budget = RunCostBudget(45)
+    budget.record_observed_total_usd(12.1)
+    with run_cost_budget_scope(budget), wall_time_budget_scope(WallTimeBudget(monotonic() - 5590, 7080)):
+        _, record = await _run_goal(model)
+    assert record.tools is not None
+    assert (
+        record.tools[0].result
+        == "Goal closed as partial at 93m/118m (24m left), $12.1/$45.0; active jobs: 2, uncollected jobs: 1"
+    )
+    jobs.active_job_count.assert_awaited_once_with("this conversation")
 
 
 @pytest.mark.asyncio

@@ -2277,6 +2277,21 @@ class ToolJobRuntime:
                     ended.append(entry.job)
             return _ConversationWorkingState(has_active=has_active, ended_jobs=tuple(ended))
 
+    async def active_job_count(self, key: ConversationKey) -> int:
+        """Count this conversation's visible, non-terminal top-level background work without claiming it."""
+        async with self._lock:
+            return sum(
+                entry.job.silent == key.silent
+                and entry.job.status not in TERMINAL_STATUSES
+                and entry.job.depth == 0
+                and not entry.job.is_service
+                and not _returned_inline(entry)
+                and not is_workflow_node_job(entry.job)
+                and self._grant(entry.job) == "allowed"
+                and job_visible_to_current_follow_up(entry.job)
+                for entry in self._by_conversation.get(_owner_bucket(key), {}).values()
+            )
+
     async def expire_ended(
         self,
         *,

@@ -26,6 +26,7 @@ from mindroom.history.conversation_text import spoken_message
 from mindroom.history.message_content import media_payload_snapshot, message_media_entries, render_message_content
 from mindroom.history.request_messages import filter_tool_calls, replayable_messages
 from mindroom.llm.messages import included_in_summary_input, stable_serialize
+from mindroom.llm.runs import RUN_LOOP_STOP_REASON
 from mindroom.timing import timed
 from mindroom.usage.storage import COMPACTED_REQUESTS_METADATA_KEY
 
@@ -63,6 +64,7 @@ _SUMMARY_METADATA_OMIT_KEYS = frozenset(
         WORKFLOW_PEER_ACK_SEQS,
         WORKFLOW_PEER_CONTINUED,
         WORKFLOW_PEER_CONTINUED_ANSWER,
+        RUN_LOOP_STOP_REASON,
         # LEGACY_COMPAT: Run metadata stored with the route's ``model_params``.
         # Legacy format: the metadata of every Matrix agent and team run holds ``model_params``, the route's
         #   non-secret settings, which nothing read.

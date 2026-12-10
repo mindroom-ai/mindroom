@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.budgets.limits import limit_reached, validate_max_cost_usd
-from mindroom.budgets.run_budget import lookup_workflow_budget_binding
+from mindroom.budgets.run_budget import lookup_workflow_budget_binding, workflow_budget_stopped
 from mindroom.delegation.cost import receive_subagent_cost
 from mindroom.delegation.state import SubagentPersona
 from mindroom.workflow_runs.graph import AGENT_KINDS, redacted_title
@@ -32,16 +32,20 @@ __all__ = [
     "ceiling",
     "duration_seconds",
     "fits_ceiling",
+    "node_runtime_facts",
     "receive_workflow_attempt_cost",
     "run_usage",
     "run_usage_with_breakdown",
     "usd",
     "workflow_cost_limit",
+    "workflow_result_metadata",
+    "workflow_runtime_facts",
 ]
 
 _OVER_BUDGET = "Stopped at the cost limit (${spent} of ${limit})."
 _FILTERED_TURN = "A turn that is limited to some of its agent's tools cannot start or resume a workflow."
 _USAGE_COUNTS = ("input_tokens", "output_tokens", "tool_calls")
+_RESULT_NODES = 10
 _EARLIER = "earlier attempts"
 _BUCKET_LIMIT = 20
 type _UsageRow = dict[str, Any]
@@ -365,6 +369,57 @@ def duration_seconds(started_at: str | None, ended_at: str | None) -> float | No
     if start is None or end is None or (start.tzinfo is None) != (end.tzinfo is None):
         return None
     return round(max(0.0, (end - start).total_seconds()), 3)
+
+
+def _runtime_facts(status: str, elapsed: float | None, usage: Mapping[str, Any]) -> dict[str, object]:
+    """Select the scalar facts shown beside a tool result."""
+    return {
+        "status": status,
+        **({"elapsed_seconds": elapsed} if elapsed is not None else {}),
+        **{key: usage[key] for key in ("steps", "cost_usd", "cost_unknown", "ctx_peak_tokens") if key in usage},
+    }
+
+
+def node_runtime_facts(node: WorkflowNode, usage: Mapping[str, Any]) -> dict[str, object]:
+    """Summarize a node without reading its output or preview."""
+    facts = _runtime_facts(node.state.value, duration_seconds(node.started_at, node.ended_at), usage)
+    stop = node.links.get("stop_reason") or (node.error or {}).get("cause") or (node.error or {}).get("kind")
+    return facts | ({"stop_reason": stop} if isinstance(stop, str) else {})
+
+
+def workflow_runtime_facts(
+    run: WorkflowRun,
+    usage: Mapping[str, Any],
+    nodes: Iterable[WorkflowNode],
+) -> dict[str, object]:
+    """Select run facts, using current node evidence even after the originating invocation is gone."""
+    facts = _runtime_facts(run.state.value, duration_seconds(run.created_at, run.finished_at), usage)
+    if workflow_budget_stopped(run.run_id) or any(
+        node.attempt == run.attempt and node.links.get("stop_reason") == "cost_limit" for node in nodes
+    ):
+        facts["stop_reason"] = "cost_limit"
+    elif run.error:
+        facts["stop_reason"] = run.error[:160]
+    return facts
+
+
+def workflow_result_metadata(store: WorkflowRunStore, run: WorkflowRun) -> dict[str, object]:
+    """Summarize the run and a bounded list of its current nodes beside the unmodified report."""
+    nodes = [node for node in store.nodes(run.run_id, light=True) if not node.stale and node.kind != "group"]
+    used = store.usage_summary(
+        run.run_id,
+        attempt=run.attempt,
+        current_generations={node.key: node.generation for node in nodes},
+    )
+    return {
+        "runtime": workflow_runtime_facts(run, run_usage(store, run.run_id, root_summary=used), nodes),
+        "nodes": [
+            {"id": f"n{node.seq}", "kind": node.kind, **node_runtime_facts(node, used.by_node.get(node.key, {}))}
+            for node in nodes[:_RESULT_NODES]
+        ],
+        "node_count": len(nodes),
+        "details": 'Use workflow_read(action="get", nodes="all") or workflow_read(action="node") with this run_id.',
+    }
 
 
 def workflow_cost_limit(value: object) -> float | None:

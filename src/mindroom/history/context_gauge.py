@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from time import time
 from typing import TYPE_CHECKING, Literal
 
+from mindroom.budgets.run_budget import format_duration, format_usd, format_wall_time
 from mindroom.history.replay import scope_visible_runs
 from mindroom.history.summary_message import is_compaction_summary, is_scope_summary
 from mindroom.hooks.enrichment import runtime_enrichment_message
@@ -17,6 +19,7 @@ from mindroom.token_counting.counts import count
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from mindroom.budgets.run_budget import RunCostMeterSnapshot
     from mindroom.history.request_size import RequestSize
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest
@@ -30,6 +33,7 @@ __all__ = [
 
 _Tier = Literal[0, 50, 80]
 _PERIODIC_ANSWER_INTERVAL = 3
+_PERIODIC_SECONDS = 120
 _METER_PREFIX = "[meter] "
 _CROSSING_LINE = re.compile(rf"^{re.escape(_METER_PREFIX)}ctx \S+ (\d+)% \((?:lim [^)]+|[58]0%\+)\)", re.MULTILINE)
 
@@ -49,9 +53,9 @@ class ContextMeterTelemetry:
     subagents_partial: bool = False
     wall_elapsed_seconds: float | None = None
     wall_limit_seconds: float | None = None
-    budget_spent_usd: float | None = None
-    budget_limit_usd: float | None = None
-    budget_partial: bool = False
+    budget: RunCostMeterSnapshot | None = None
+    node_timeout_seconds: float | None = None
+    node_max_cost_usd: float | None = None
 
 
 def context_gauge(
@@ -65,11 +69,12 @@ def context_gauge(
     session: ConversationSession | None,
     telemetry: Callable[[], ContextMeterTelemetry] = ContextMeterTelemetry,
     staged_input: bool = False,
+    since_last_meter: float = 0.0,
 ) -> Message | None:
-    """Return an append-only notice on a new threshold or after three more answers, if it fits."""
+    """Return an append-only notice on a new threshold, after three answers, or after two minutes."""
     if not _can_append(request, model, staged_input=staged_input):
         return None
-    periodic_due, seen, boundary = _meter_history(request, model)
+    periodic_due, seen, boundary = _meter_history(request, model, since_last_meter=since_last_meter)
     tier = _tier(request_size.tokens * 100 // warn_trigger) if warn_trigger is not None and warn_trigger > 0 else 0
     new_tier = tier if tier > seen and tier > _stored_tier(session, boundary) else 0
     if not new_tier and not periodic_due:
@@ -86,8 +91,8 @@ def context_gauge(
         _cache_part(request, request_size),
         _step_part(snapshot),
         _wall_part(snapshot),
-        _spend_part(snapshot),
-        _budget_part(snapshot),
+        _spend_part(snapshot) if snapshot.budget is None else _budget_part(snapshot.budget),
+        _node_part(snapshot),
     )
     text = _METER_PREFIX + " | ".join(filter(None, parts))
     notice = runtime_enrichment_message(key=CONTEXT_GAUGE_KEY, text=text, event="notice")
@@ -111,9 +116,22 @@ def _append_ceiling(request: ModelRequest, model: ModelProvider, ceiling: int | 
     return ceiling
 
 
-def should_emit_periodic_meter(request: ModelRequest, model: ModelProvider, *, staged_input: bool = False) -> bool:
+def should_emit_periodic_meter(
+    request: ModelRequest,
+    model: ModelProvider,
+    *,
+    staged_input: bool = False,
+    since_last_meter: float = 0.0,
+) -> bool:
     """Check whether a request merits even anchor-only sizing when thresholds are disabled."""
-    return _can_append(request, model, staged_input=staged_input) and _meter_history(request, model)[0]
+    return (
+        _can_append(request, model, staged_input=staged_input)
+        and _meter_history(
+            request,
+            model,
+            since_last_meter=since_last_meter,
+        )[0]
+    )
 
 
 def _can_append(request: ModelRequest, model: ModelProvider, *, staged_input: bool) -> bool:
@@ -133,8 +151,17 @@ def _can_append(request: ModelRequest, model: ModelProvider, *, staged_input: bo
     return True
 
 
-def _meter_history(request: ModelRequest, model: ModelProvider) -> tuple[bool, _Tier, Message | None]:
+def _meter_history(
+    request: ModelRequest,
+    model: ModelProvider,
+    *,
+    since_last_meter: float,
+) -> tuple[bool, _Tier, Message | None]:
     messages = request.messages
+    # Restored in-turn messages keep their wall timestamps, including across a long approval wait.
+    last = next((m for m in reversed(messages) if not m.from_history and is_context_gauge_message(m)), None)
+    if last is not None:
+        since_last_meter = time() - last.created_at
     boundary = None
     if (native := request.native_compaction) is not None and not request.strip_encrypted_replay:
         replay = native_replay(messages, native.route, reset_scope=model.capabilities.replay_reset_scope)
@@ -153,7 +180,7 @@ def _meter_history(request: ModelRequest, model: ModelProvider) -> tuple[bool, _
             seen = max(seen, _notice_tier(message.get_content_string()))
         elif not metered and message.role == "assistant" and not message.from_history:
             answers += 1
-    return answers >= _PERIODIC_ANSWER_INTERVAL, seen, boundary
+    return answers >= _PERIODIC_ANSWER_INTERVAL or since_last_meter >= _PERIODIC_SECONDS, seen, boundary
 
 
 def _stored_tier(session: ConversationSession | None, boundary: Message | None) -> _Tier:
@@ -245,42 +272,41 @@ def _step_part(telemetry: ContextMeterTelemetry) -> str:
     return f"{part}, {calls} {'tool' if calls == 1 else 'tools'}" if calls > 0 else part
 
 
-def _elapsed_part(seconds: float | None) -> str:
-    if seconds is None or seconds < 1:
-        return ""
-    if seconds < 60:
-        return f"{int(seconds)}s"
-    if seconds < 600:
-        return f"{seconds / 60:.1f}m"
-    if seconds < 3600:
-        return f"{round(seconds / 60)}m"
-    return f"{seconds / 3600:.1f}h"
-
-
-def _format_usd(value: float, *, partial: bool = False) -> str:
-    precision = 3 if value < 0.01 else 2 if value < 10 else 1
-    return f"${value:.{precision}f}{'+' if partial else ''}"
-
-
 def _wall_part(telemetry: ContextMeterTelemetry) -> str:
     if (limit := telemetry.wall_limit_seconds) is None:
-        return _elapsed_part(telemetry.elapsed_seconds)
-    elapsed = _elapsed_part(telemetry.wall_elapsed_seconds) or "0s"
-    return f"{elapsed}/{_elapsed_part(limit) or f'{limit:g}s'}"
+        elapsed = telemetry.elapsed_seconds
+        return format_duration(elapsed) if elapsed is not None and elapsed >= 1 else ""
+    return "time " + format_wall_time(telemetry.wall_elapsed_seconds or 0.0, limit, show_percentage=True)
 
 
-def _budget_part(telemetry: ContextMeterTelemetry) -> str:
-    if (limit := telemetry.budget_limit_usd) is None:
-        return ""
-    spent = telemetry.budget_spent_usd
-    label = "?" if spent is None else _format_usd(spent, partial=telemetry.budget_partial)
-    return f"budget {label}/{_format_usd(limit)}"
+def _budget_part(budget: RunCostMeterSnapshot) -> str:
+    spent, limit = budget.spent_usd, budget.limit_usd
+    label = "?" if spent is None else format_usd(spent, partial=budget.partial)
+    used = "" if spent is None else f" {round(spent / limit * 100)}%"
+    parts = [f"{format_usd(budget.remaining_usd)} left; self {format_usd(budget.self_usd)}"]
+    if budget.child_pool_usd or budget.subagents_usd:
+        parts.append(f"subagents {format_usd(budget.subagents_usd)} of {format_usd(budget.child_pool_usd)} pool")
+    if budget.unattributed_usd:
+        parts.append(f"unattributed {format_usd(budget.unattributed_usd)}")
+    return f"cost {label}/{format_usd(limit)}{used} ({', '.join(parts)})"
 
 
 def _spend_part(telemetry: ContextMeterTelemetry) -> str:
     sub = telemetry.subagents_usd or 0.0
-    sub_label = _format_usd(sub, partial=telemetry.subagents_partial) if sub > 0 else ""
+    sub_label = format_usd(sub, partial=telemetry.subagents_partial) if sub > 0 else ""
     if telemetry.cost_usd is None:
         return f"{sub_label} sub" if sub_label else ""
-    own = _format_usd(telemetry.cost_usd, partial=telemetry.cost_partial)
+    own = format_usd(telemetry.cost_usd, partial=telemetry.cost_partial)
     return f"{own} (+{sub_label} sub)" if sub_label else own
+
+
+def _node_part(telemetry: ContextMeterTelemetry) -> str:
+    parts = []
+    if (seconds := telemetry.node_timeout_seconds) is not None:
+        parts.append(f"{format_duration(telemetry.elapsed_seconds or 0.0)}/{format_duration(seconds)}")
+    if (cap := telemetry.node_max_cost_usd) is not None:
+        known = (telemetry.cost_usd or 0.0) + (telemetry.subagents_usd or 0.0)
+        partial = telemetry.cost_partial or telemetry.subagents_partial
+        label = "?" if partial and not known else format_usd(known, partial=partial)
+        parts.append(f"{label}/{format_usd(cap)}")
+    return "node " + " ".join(parts) if parts else ""

@@ -1580,9 +1580,9 @@ async def test_child_failure_remains_primary_when_native_interruption_fails(
 
     assert outcome.status == "failed"
     assert "primary execution failed" in (outcome.result or "")
-    assert (outcome.result or "").endswith(
-        f"Delegation cleanup did not complete; recovery may still be required: {cleanup_text}",
-    )
+    diagnostic, _, runtime_facts = (outcome.result or "").partition("\n\nRuntime: ")
+    assert diagnostic.endswith(f"Delegation cleanup did not complete; recovery may still be required: {cleanup_text}")
+    assert json.loads(runtime_facts) == {"status": "failed"}
     finish.assert_not_awaited()
     retained = await load_retained_subagent_turn(child, paths)
     assert retained.status == "running"

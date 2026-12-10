@@ -1500,9 +1500,10 @@ async def test_parallel_subagents_stop_at_the_child_pool_and_leave_root_synthesi
         assert not request.tools
         assert "synthesize your partial findings" in _sent(request, "user")
     assert "left partial" in _sent(lead.requests[1], "tool")
-    refusal = _last_tool_result(lead.requests[-1])
-    assert "budget_stopped" in refusal
-    assert "synthesize now" in refusal
+    refusal = json.loads(_last_tool_result(lead.requests[-1]))["budget_stopped"]
+    assert refusal["limiting_scope"] == "child_pool"
+    assert refusal["can_admit_children"] is False
+    assert "guidance" not in refusal
     status = result.run_metadata["run_cost_budget"]
     assert status["child_spend_usd"] == pytest.approx(0.81)
     assert status["run_spend_usd"] == pytest.approx(0.93)
@@ -1566,7 +1567,7 @@ async def test_child_request_is_charged_before_grandchild_admission(
     refusal = json.loads(_last_tool_result(child.requests[-1]))["budget_stopped"]
     assert refusal["child_spend_usd"] == pytest.approx(0.8)
     assert refusal["run_remaining_usd"] == pytest.approx(0.15)
-    assert "synthesize now" in refusal["guidance"]
+    assert refusal["limiting_scope"] == "child_pool"
 
 
 @pytest.mark.asyncio
@@ -1744,5 +1745,6 @@ async def test_budget_hard_stops_child_without_spending_a_wrap_up(monkeypatch: p
 
     assert (result.stop_reason, result.text, result.model_calls) == ("completed", "Synthesized", 2)
     assert len(model.requests) == 3
-    assert "budget_stopped" in _last_tool_result(model.requests[-1])
-    assert "synthesize now" in _last_tool_result(model.requests[-1])
+    refusal = json.loads(_last_tool_result(model.requests[-1]))["budget_stopped"]
+    assert refusal["limiting_scope"] == "explicit_cap"
+    assert "guidance" not in refusal

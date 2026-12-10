@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -13,9 +14,12 @@ from mindroom.budgets.run_budget import (
     WallTimeBudget,
     current_run_cost_budget,
     lookup_workflow_budget_binding,
+    mark_workflow_budget_stopped,
     register_workflow_budget,
     run_cost_budget_scope,
     unregister_workflow_budget,
+    workflow_budget_reporting,
+    workflow_budget_stopped,
 )
 
 
@@ -41,13 +45,32 @@ def test_observed_spend_is_a_floor_only_on_the_outer_ledger() -> None:
     send.record_spend("node", 0.1, is_child=True, unknown=True)
     send.record_observed_total_usd(0.6)
     send.record_observed_total_usd(0.5)
-    assert send.meter_snapshot() == RunCostMeterSnapshot(0.1, 0.4, True)
+    assert send.meter_snapshot() == RunCostMeterSnapshot(
+        spent_usd=0.1,
+        limit_usd=0.4,
+        remaining_usd=pytest.approx(0.3),
+        self_usd=0.0,
+        subagents_usd=0.1,
+        child_pool_usd=0.4,
+        unattributed_usd=0.0,
+        partial=True,
+    )
     assert send.remaining_for_child("node") == pytest.approx(0.2)
     send.record_observed_total_usd(0.9)
-    assert send.meter_snapshot() == RunCostMeterSnapshot(0.9, 1, True)
+    assert send.meter_snapshot() == RunCostMeterSnapshot(
+        spent_usd=0.9,
+        limit_usd=1,
+        remaining_usd=pytest.approx(0.1),
+        self_usd=0.0,
+        subagents_usd=0.1,
+        child_pool_usd=0.75,
+        unattributed_usd=0.8,
+        partial=True,
+    )
     send.record_spend("root", 1, is_child=False)
     assert session.total_spend_usd == pytest.approx(1.1)
     assert session.child_spend_usd == send.child_spend_usd == 0.1
+    assert session.meter_snapshot().unattributed_usd == 0.0
     assert send.child_limit_decision("node", request_index=1) == "stop"
 
 
@@ -55,9 +78,31 @@ def test_meter_distinguishes_unpriced_spend_from_observed_zero() -> None:
     """Unknown spend still reports the cap; a zero observation is not the absence of one."""
     budget = RunCostBudget(1)
     budget.record_spend("root", None, is_child=False, unknown=True)
-    assert budget.meter_snapshot() == RunCostMeterSnapshot(None, 1, True)
+    assert budget.meter_snapshot().spent_usd is None
     budget.record_observed_total_usd(0)
-    assert budget.meter_snapshot() == RunCostMeterSnapshot(0.0, 1, True)
+    assert budget.meter_snapshot().spent_usd == 0.0
+    assert budget.meter_snapshot().partial
+
+
+def test_partial_spend_clears_only_when_its_source_reconciles() -> None:
+    """A stale subtotal, a no-usage observation, and another key cannot clear a partial cost."""
+    budget = RunCostBudget(1)
+    budget.record_spend("root", 0.1, is_child=False, unknown=True)
+    budget.record_spend("root", 0.05, is_child=False)
+    budget.record_spend("root", None, is_child=False)
+    budget.record_spend("child", 0.2, is_child=True)
+    assert budget.meter_snapshot().partial
+    budget.record_spend("root", 0.1, is_child=False)
+    assert not budget.meter_snapshot().partial
+
+    budget.record_spend("root", 0.1, is_child=False, unknown=True)
+    budget.record_spend("child", None, is_child=True, unknown=True)
+    budget.record_spend("child", 0.3, is_child=True)
+    assert budget.meter_snapshot().partial
+    budget.record_spend("root", 0.1, is_child=False)
+    meter = budget.meter_snapshot()
+    assert not meter.partial
+    assert (meter.spent_usd, meter.self_usd, meter.subagents_usd) == (0.4, 0.1, 0.3)
 
 
 @pytest.mark.parametrize(("start", "seconds"), [(True, 1), (float("inf"), 1), (0, True), (0, 0), (0, float("nan"))])
@@ -117,6 +162,9 @@ def test_explicit_cap_limits_only_its_own_subtree() -> None:
     assert budget.remaining_for_child("capped") == 0
     assert budget.child_limit_decision("leaf", request_index=1) == "stop"
     assert budget.child_limit_decision("branch", request_index=1) == "allow"
+    refused = json.loads(budget.child_refusal("leaf"))["budget_stopped"]
+    assert refused["limiting_scope"] == "explicit_cap"
+    assert refused["can_admit_children"] is False
 
 
 def test_workflow_cap_spans_parallel_nodes_without_taking_a_branch_share() -> None:
@@ -167,9 +215,11 @@ def test_restoring_receipts_skips_subtrees_the_ledger_already_tracks() -> None:
     budget.unregister_child("child")
 
     receipts = {"child": 0.3, "recovered": 0.4}
-    budget.restore_child_receipts("parent", receipts, unknown=False)
+    budget.restore_child_receipts("parent", receipts, unknown=True)
+    assert budget.meter_snapshot().partial
     budget.restore_child_receipts("parent", receipts, unknown=False)
 
+    assert not budget.meter_snapshot().partial
     assert budget.child_spend_usd == pytest.approx(0.9)
     assert budget.remaining_for_child("parent") == pytest.approx(0.1)
 
@@ -183,6 +233,60 @@ def test_explicit_cap_stops_even_when_outer_run_has_headroom(spend: float, expec
     session.record_spend("child", spend, is_child=True)
     send = session.for_send(0.4, 0.75)
     assert send.child_limit_decision("child", request_index=1) == expected
+
+
+def test_budget_refusal_explains_the_pool_and_lead_headroom_without_guidance() -> None:
+    """A full child pool does not spend the headroom still available to the lead."""
+    budget = RunCostBudget(4)
+    budget.record_spend("child", 3, is_child=True)
+
+    assert budget.format_budget_status()["limiting_scope"] == "none"
+    assert json.loads(budget.child_refusal())["budget_stopped"] == {
+        "limiting_scope": "child_pool",
+        "run_spend_usd": 3,
+        "run_cap_usd": 4,
+        "run_remaining_usd": 1,
+        "child_spend_usd": 3,
+        "child_pool_cap_usd": 3,
+        "child_remaining_usd": 0,
+        "lead_remaining_usd": 1,
+        "cost_unknown": False,
+        "can_admit_children": False,
+    }
+
+
+def test_session_cap_is_distinct_from_a_send_cap() -> None:
+    """A bounded send can have room of its own while the session cap has already bound it."""
+    session = RunCostBudget(4)
+    session.record_spend("earlier", 4, is_child=False)
+    send = session.for_send(1, 0.75)
+
+    status = json.loads(send.child_refusal())["budget_stopped"]
+    assert status["limiting_scope"] == "session_cap"
+    assert (status["run_spend_usd"], status["run_cap_usd"], status["run_remaining_usd"]) == (4, 4, 0)
+    assert status["can_admit_children"] is False
+    assert json.loads(session.child_refusal())["budget_stopped"]["limiting_scope"] == "run_cap"
+
+
+def test_workflow_report_retains_a_branch_stop_with_general_headroom() -> None:
+    """The workflow retains the cause after live branch or RPC state is released."""
+    budget = RunCostBudget(4)
+    with workflow_budget_reporting():
+        token = register_workflow_budget("workflow", budget)
+        try:
+            budget.register_child("left", None, None)
+            budget.register_child("right", None, None)
+            budget.record_spend("left", 1.6, is_child=True)
+            assert budget.child_limit_decision("left", request_index=1) == "wrap_up"
+            mark_workflow_budget_stopped("workflow", scope_key="left")
+            budget.unregister_child("right")
+        finally:
+            unregister_workflow_budget("workflow", token)
+        assert workflow_budget_stopped("workflow")
+        status = budget.format_budget_status(stopped=True, workflow_run_id="workflow")
+        assert status["limiting_scope"] == "branch_share"
+        assert status["can_admit_children"] is True
+    assert not workflow_budget_stopped("workflow")
 
 
 @pytest.mark.asyncio

@@ -472,7 +472,7 @@ async def test_a_direct_child_runs_placed_in_its_own_worker(tmp_path: Path) -> N
             dedicated_worker=True,
         )
 
-    assert direct_failure_text(result).startswith("done")
+    assert "Partial text (not a final answer):\ndone" in direct_failure_text(result)
     [placement] = seen
     assert placement is not None
     assert placement.resource_profile is None

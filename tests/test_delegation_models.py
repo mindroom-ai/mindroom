@@ -11,7 +11,7 @@ import pytest
 from mindroom.ai import run_delegated_child_response
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.config.models import DefaultsConfig, ModelConfig, ReasoningConfig
+from mindroom.config.models import DefaultsConfig, ModelConfig, ModelPricing, ReasoningConfig
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.custom_tools.workflow import WorkflowTools
 from mindroom.delegation.sessions import load_subagent
@@ -87,9 +87,10 @@ async def test_allowed_model_catalogs(tmp_path: Path, restricted_config: Config)
     run = toolkit_offers(delegate, "run_subagent").parameters["properties"]["model"]["description"]
     write = toolkit_offers(workflow, "workflow_write").parameters["properties"]["source"]["description"]
     help_text = await workflow.workflow_read(action="help")
-    assert "Available models: plain." in run
-    assert "Available models: plain." in write
-    assert "\nModels: plain.\n" in help_text
+    choice = "plain [self-copy default]: unknown ctx, unknown rates."
+    assert f"Available models: {choice}" in run
+    assert f"Available models: {choice}" in write
+    assert f"\nModels: {choice}\n" in help_text
     for text in (run, write, help_text):
         assert all(leak not in text for leak in ("default (lead)", "default[", "fast[", "append @<level>"))
 
@@ -526,7 +527,7 @@ async def test_subagent_model_selection(
 
 
 def test_run_subagent_offers_model_aliases_with_ids_and_reasoning_levels(tmp_path: Path) -> None:
-    """The override stays an alias, with a distinct configured model ID shown for reference."""
+    """The alias has its ID, reasoning levels, default marker, and configured context and rates."""
     config = Config(
         agents={"leader": AgentConfig(display_name="Leader", delegate_to=["leader"])},
         models={
@@ -534,6 +535,8 @@ def test_run_subagent_offers_model_aliases_with_ids_and_reasoning_levels(tmp_pat
                 provider="openrouter",
                 id="openai/gpt-6.2-sol",
                 reasoning=ReasoningConfig(levels=["low", "high"], default="high"),
+                context_window=200_000,
+                pricing=ModelPricing(input=2, output=8, cache_read=0.2),
             ),
             "devstral": ModelConfig(provider="ollama", id="devstral"),
             "default": ModelConfig(provider="anthropic", id="claude-opus-5-5"),
@@ -548,7 +551,11 @@ def test_run_subagent_offers_model_aliases_with_ids_and_reasoning_levels(tmp_pat
     assert function.parameters["properties"]["model"]["description"] == (
         "Model name or name@level override. "
         "Available models (append @<level> for reasoning effort; * = default): "
-        "default (claude-opus-5-5), devstral, sol[low|*high] (openai/gpt-6.2-sol), unspecified."
+        "default (claude-opus-5-5) [self-copy default]: unknown ctx, unknown rates; "
+        "devstral: unknown ctx, unknown rates; "
+        "sol[low|*high] (openai/gpt-6.2-sol): 200k ctx, 2/8/0.2/2; "
+        "unspecified (unknown ID): unknown ctx, unknown rates "
+        "(rates in USD/1M tokens: input/output/cache-read/cache-write)."
     )
 
 
@@ -630,8 +637,8 @@ async def test_run_subagent_description_fits_when_all_options_are_offered(tmp_pa
     assert "verifier: Checks correctness" in properties["profile"]["description"]
     model_description = properties["model"]["description"]
     assert (
-        "Available models (append @<level> for reasoning effort; * = default): default (gpt-6-astra), "
-        in model_description
+        "Available models (append @<level> for reasoning effort; * = default): "
+        "default (gpt-6-astra) [self-copy default]: unknown ctx, unknown rates; " in model_description
     )
     for name in reasoning_models:
         assert f"{name}[*low|high] (gpt-6.2-sol)" in model_description

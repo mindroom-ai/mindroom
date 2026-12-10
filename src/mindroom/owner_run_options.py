@@ -7,15 +7,27 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, get_args
 
 from mindroom.agent_loop.model_loop import ContinueText, PassText
 from mindroom.approval.tool_approval import resolve_tool_approval_approver
+from mindroom.budgets.run_budget import current_run_cost_budget, current_wall_time_budget, format_usd, format_wall_time
 from mindroom.constants import MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY, OWNER_RUN_METADATA_KEY
-from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT, GOAL_INSTRUCTIONS, GOAL_TOOL_OFFER
+from mindroom.goal_mode import (
+    GOAL_CONTINUATION_NOTICE_TEXT,
+    GOAL_INSTRUCTIONS,
+    GoalStatus,
+    recorded_goal_status,
+    successful_goal_call,
+)
 from mindroom.hooks.enrichment import continuation_notice_message
 from mindroom.hooks.types import EnrichmentItem
 from mindroom.tool_jobs.control import job_owns_execution
+from mindroom.tool_jobs.conversation import current_conversation, current_ended_jobs
+from mindroom.tool_system.context_scope import current_tool_call
+from mindroom.tool_system.owner_tools import OwnerToolOffer
+from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction, ToolOutcome
+from mindroom.tool_system.tool_schema import closed_parameters
 
 if TYPE_CHECKING:
     from mindroom.agent_loop.model_loop import ContinueAfterTextHook, LoopState, TextContinuation
@@ -23,7 +35,6 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.llm.provider import TurnCompleted
     from mindroom.llm.runs import AnyRunRecord
-    from mindroom.tool_system.owner_tools import OwnerToolOffer
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.turn_origin import TurnOrigin
 
@@ -54,6 +65,7 @@ class OwnerRun:
     invocation: str
     fulfilled: bool = False
     objective: str | None = None
+    goal_status: GoalStatus | None = None
 
     def observe(self, record: AnyRunRecord | None) -> OwnerRun:
         """Only a successful native call by this invocation's owner can fulfill its option."""
@@ -64,10 +76,10 @@ class OwnerRun:
             and metadata.get("invocation") == self.invocation
             and metadata.get("option") == self.option
             and record is not None
-            and record.parent_run_id is None
-            and any(tool.owner_run_option == self.option and tool.is_error is False for tool in record.tools or ())
+            and (completed := successful_goal_call(record)) is not None
         ):
-            return replace(self, fulfilled=True)
+            status = recorded_goal_status((completed.tool_args or {}).get("status"))
+            return replace(self, fulfilled=True, goal_status=status)
         return self
 
 
@@ -112,6 +124,7 @@ def owner_run_metadata(metadata: Mapping[str, Any] | None, owner: OwnerRun | Non
             "option": owner.option.value,
             "invocation": owner.invocation,
             "fulfilled": owner.fulfilled,
+            "goal_status": owner.goal_status,
             **({"objective": owner.objective} if owner.objective is not None else {}),
         }
     return result
@@ -127,11 +140,13 @@ def restore_owner_run(record: AnyRunRecord) -> OwnerRun | None:
     if option is None or not isinstance(invocation, str) or not invocation:
         return None
     objective = value.get("objective")
+    fulfilled = value.get("fulfilled") is True
     return OwnerRun(
         option,
         invocation,
-        fulfilled=value.get("fulfilled") is True,
+        fulfilled=fulfilled,
         objective=objective if isinstance(objective, str) and objective.strip() else None,
+        goal_status=recorded_goal_status(value.get("goal_status")) if fulfilled else None,
     ).observe(record)
 
 
@@ -145,6 +160,58 @@ class OwnerRunEffects:
 
 
 NO_OWNER_EFFECTS = OwnerRunEffects()
+
+
+async def _complete_goal(status: GoalStatus | None = None) -> str | ToolOutcome:
+    """Close the current goal with its outcome before the final response."""
+    call = current_tool_call()
+    supplied = status is not None or (call is not None and "status" in call.arguments)
+    if supplied and recorded_goal_status(status) is None:
+        return ToolOutcome(content="status must be achieved, partial, or blocked, or omitted.", is_error=True)
+    receipt = "Goal closed" if status is None else f"Goal closed as {status}"
+    facts: list[str] = []
+    if (wall := current_wall_time_budget()) is not None:
+        facts.append(format_wall_time(wall.elapsed_seconds(), wall.seconds))
+    if (budget := current_run_cost_budget()) is not None:
+        meter = budget.meter_snapshot()
+        spent = "?" if meter.spent_usd is None else format_usd(meter.spent_usd, partial=meter.partial)
+        facts.append(f"{spent}/{format_usd(meter.limit_usd)}")
+    if facts:
+        receipt += " at " + ", ".join(facts)
+    if (current := current_conversation()) is not None:
+        runtime, key = current
+        receipt += f"; active jobs: {await runtime.active_job_count(key)}"
+        if ended := await current_ended_jobs():
+            receipt += f", uncollected jobs: {len(ended)}"
+    return receipt
+
+
+_GOAL_TOOL_OFFER = OwnerToolOffer(
+    toolkit=AdaptedToolkit(
+        name="goal",
+        functions=(
+            ToolFunction(
+                name="complete_goal",
+                description=_complete_goal.__doc__,
+                parameters=closed_parameters(
+                    _complete_goal,
+                    {
+                        "type": "object",
+                        "properties": {"status": {"type": "string", "enum": list(get_args(GoalStatus))}},
+                    },
+                ),
+                entrypoint=_complete_goal,
+                direct_only=True,
+                owner_run_option="goal",
+                offer_background_after=False,
+                offer_output_path=False,
+                allow_output_files=False,
+            ),
+        ),
+        instructions=None,
+    ),
+    minimal_wire_policy="always",
+)
 
 
 def resolve_owner_run(owner: OwnerRun | None = None, *, record: AnyRunRecord | None = None) -> OwnerRunEffects:
@@ -176,4 +243,4 @@ def resolve_owner_run(owner: OwnerRun | None = None, *, record: AnyRunRecord | N
                 minimal_required=True,
             ),
         )
-    return OwnerRunEffects((GOAL_TOOL_OFFER,), enrichment, (continue_after_text,))
+    return OwnerRunEffects((_GOAL_TOOL_OFFER,), enrichment, (continue_after_text,))

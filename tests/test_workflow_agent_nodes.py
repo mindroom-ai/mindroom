@@ -453,7 +453,11 @@ async def test_replayed_agent_uses_current_label_for_schema_correction(
 ) -> None:
     """A new schema-correction job must not republish a label withdrawn on resume."""
     gate = asyncio.Event()
-    stack.child_script([Await(gate.wait), *answer("no JSON")], answer("true"))
+    stack.child_script(
+        [Await(gate.wait), *answer("no JSON")],
+        calls(tool_call("text", "inspect", size=3), content="Checking before final JSON"),
+        answer("true"),
+    )
     request = _PROMPT | {"schema": {"type": "boolean"}}
     await stack.submit("@0", "agent", request, {"label": "Old"})
     await _replayed(stack)
@@ -2166,13 +2170,20 @@ async def test_large_workflow_agent_answer_is_not_auto_saved_to_workspace(
 @pytest.mark.asyncio
 async def test_agent_output_path_writes_exact_raw_answer(stack: WorkflowStack) -> None:
     """Workflow agent output_path holds only the raw answer the script receives, with no receipt or subagent ID."""
-    text = '{"value": 17}'
-    stack.child_script(answer(text))
+    text = '{"value": 17}\n'
+    stack.child_script(
+        calls(tool_call("append", "write", line="a"), content="Draft plan", metrics=usage(200, 10)),
+        answer(text, usage(150, 7)),
+    )
 
     result = await stack.result("@0", "agent", {"prompt": "Give JSON.", "output_path": "object.json"})
 
     (output,) = list(stack.tmp_path.rglob("object.json"))
-    assert output.read_text() == result == text
+    assert output.read_bytes() == text.encode()
+    assert result == text
+    [node] = json.loads(await stack.call("workflow_read", action="get", run_id=stack.run_id, nodes="all"))["nodes"]
+    assert node["runtime"]["steps"] == 2
+    assert node["runtime"]["ctx_peak_tokens"] == 200
 
 
 @pytest.mark.asyncio

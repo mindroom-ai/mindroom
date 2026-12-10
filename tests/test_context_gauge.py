@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from time import time
 from typing import TYPE_CHECKING
 from unittest.mock import Mock
 
 import pytest
 
+from mindroom.budgets.run_budget import RunCostMeterSnapshot
 from mindroom.history.context_gauge import ContextMeterTelemetry, context_gauge, should_emit_periodic_meter
 from mindroom.history.request_size import RequestSize
 from mindroom.history.summary_message import compaction_summary_message
@@ -94,31 +96,50 @@ def test_reported_context_cache_and_usage_share_one_compact_line() -> None:
 
 
 @pytest.mark.parametrize(
-    ("elapsed", "spent", "partial", "expected"),
+    ("elapsed", "expected"),
     [
-        (0.4, None, True, "0s/2.0h | $0.03 | budget ?/$3.50"),
-        (2520, 3.84, True, "42m/2.0h | $0.03 | budget $3.84+/$3.50"),
-        (300, 2.5, False, "5.0m/2.0h | $0.03 | budget $2.50/$3.50"),
+        (5580, "93m/118m 79% (25m left)"),
+        (7070, "117m/118m 100% (10s left)"),
+        (7125, "118m/118m 101% (45s overdue)"),
     ],
 )
-def test_wall_and_budget_windows_leave_turn_spend_separate(
-    elapsed: float,
-    spent: float | None,
-    *,
-    partial: bool,
-    expected: str,
-) -> None:
+def test_wall_and_cost_budgets_report_remaining_and_known_breakdown(elapsed: float, expected: str) -> None:
     telemetry = ContextMeterTelemetry(
         step=4,
-        elapsed_seconds=15,
-        cost_usd=0.03,
+        cost_usd=4.98,
         wall_elapsed_seconds=elapsed,
-        wall_limit_seconds=7200,
-        budget_spent_usd=spent,
-        budget_limit_usd=3.5,
-        budget_partial=partial,
+        wall_limit_seconds=7080,
+        budget=RunCostMeterSnapshot(12.1, 45, 32.9, 4.98, 4.4, 33.75, 2.72, False),
     )
-    _assert_meter_line(_meter(*_PERIODIC, limit=None, snapshot=telemetry), f"[meter] ctx 100 | step 4 | {expected}")
+    _assert_meter_line(
+        _meter(*_PERIODIC, limit=None, snapshot=telemetry),
+        f"[meter] ctx 100 | step 4 | time {expected} | cost $12.1/$45.0 27% "
+        "($32.9 left; self $4.98, subagents $4.40 of $33.8 pool, unattributed $2.72)",
+    )
+
+
+@pytest.mark.parametrize(
+    ("timeout", "cap", "suffix"),
+    [
+        (None, None, ""),
+        (4800, None, " | node 10m/80m"),
+        (None, 2, " | node $0.11/$2.00"),
+        (4800, 2, " | node 10m/80m $0.11/$2.00"),
+    ],
+)
+def test_child_meter_names_only_explicit_bounds(timeout: float | None, cap: float | None, suffix: str) -> None:
+    telemetry = ContextMeterTelemetry(
+        step=4,
+        elapsed_seconds=600,
+        cost_usd=0.08,
+        subagents_usd=0.03,
+        node_timeout_seconds=timeout,
+        node_max_cost_usd=cap,
+    )
+    _assert_meter_line(
+        _meter(*_PERIODIC, limit=None, snapshot=telemetry),
+        f"[meter] ctx 100 | step 4 | 10m | $0.08 (+$0.03 sub){suffix}",
+    )
 
 
 @pytest.mark.parametrize(
@@ -127,7 +148,7 @@ def test_wall_and_budget_windows_leave_turn_spend_separate(
         (840, None, 0.9, None, None, "ctx ~840 | step 4, 1 tool"),
         (4000, 200_000, 59.8, 0.003, None, "ctx ~4k/200k 2% | step 4, 1 tool | 59s | $0.003"),
         (9950, 10_000, 601, None, 0.12, "ctx ~10k/10k 100% | step 4, 1 tool | 10m | $0.12+ sub"),
-        (48_000, None, 5400, 10.5, 0, "ctx ~48k | step 4, 1 tool | 1.5h | $10.5"),
+        (48_000, None, 5400, 10.5, 0, "ctx ~48k | step 4, 1 tool | 90m | $10.5"),
     ],
 )
 def test_periodic_context_time_and_spend_omit_absent_segments(
@@ -286,6 +307,20 @@ def test_periodic_cadence_counts_live_answers_and_restarts_after_any_meter(*, th
         messages.append(_ANSWER)
     assert emitted == ([2, 5, 8] if threshold_at_two else [4, 7, 10])
     assert _meter(*_PERIODIC, snapshot=ContextMeterTelemetry()) is None
+
+
+def test_time_cadence_at_the_next_provider_safe_request_after_a_long_tool() -> None:
+    old_meter = _old("[meter] step 2")
+    assert _meter(old_meter, _ANSWER, _USER) is None
+    old_meter.created_at = int(time()) - 44 * 60
+    result = Message(role="tool", content="Result after 44 minutes")
+    model = ScriptedModel([], capabilities=Capabilities(strict_tool_continuation=True))
+    assert _meter(old_meter, _ANSWER, result, model=model) is None
+    assert _meter(old_meter, _ANSWER, result, _USER, model=model, snapshot=ContextMeterTelemetry()) is None
+    notice = _meter(old_meter, _ANSWER, result, _USER, model=model, limit=None)
+    _assert_meter_line(notice, "[meter] ctx 100 | step 4")
+    assert notice is not None
+    assert _meter(old_meter, _ANSWER, result, _USER, notice, _ANSWER, _USER, model=model) is None
 
 
 @pytest.mark.parametrize("boundary", ["summary", "checkpoint"])

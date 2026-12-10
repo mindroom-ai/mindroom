@@ -35,6 +35,7 @@ from mindroom.delegation.lifecycle import (
     child_steering_before_request_hook,
     child_steering_continue_hook,
     child_usage_hook,
+    running_child_run,
 )
 from mindroom.history.message_content import has_in_turn_fallback, prune_in_turn_tool_images
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
@@ -88,6 +89,7 @@ if TYPE_CHECKING:
     from mindroom.hooks.registry import HookRegistry
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest, ModelSelected, StopReason
+    from mindroom.llm.runs import AnyRunRecord
     from mindroom.participation import ParticipationGate
     from mindroom.run_storage import RunStorage
     from mindroom.teams.members import BuiltTeam
@@ -269,6 +271,13 @@ def _pinned_models_with_live_policy(pinned: Config, live: Config) -> Config:
     return pinned.model_copy(update={"ai_policy": live.ai_policy, "models": ModelTable(models)})
 
 
+def _node_meter_limits(record: AnyRunRecord) -> tuple[float | None, float | None]:
+    observation = running_child_run()
+    if observation is not None and observation.owns(record):
+        return observation.child.node_timeout_seconds, observation.child.max_cost_usd
+    return None, None
+
+
 def _loop_hooks(
     turn: HookTurn,
     *,
@@ -349,6 +358,7 @@ def _loop_hooks(
             pruned_tool_output_version=turn.pruned_tool_output_version,
             on_handoff_folded=clear_turn_start_job_notes,
             show_tool_limit=show_tool_limit,
+            node_limits=_node_meter_limits,
         ),
     )
     checkpoint = checkpoint_hooks(turn.storage, on_saved=acknowledge_saved_run) if turn.checkpoints else None

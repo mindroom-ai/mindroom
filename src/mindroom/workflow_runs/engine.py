@@ -1221,7 +1221,7 @@ class WorkflowEngine:
                     if not written.cancelled() and written.exception() is None:
                         self._clear_stop_intent(written.result())
                         if budget_stop:
-                            mark_workflow_budget_stopped(run.run_id)
+                            mark_workflow_budget_stopped(run.run_id, default_scope="explicit_cap")
                         self.launched.pop(attempt, None)
                         self._wake_run_nodes(run.run_id)
                         if (

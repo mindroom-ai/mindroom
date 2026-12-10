@@ -350,7 +350,7 @@ async def test_inline_workflow_reports_budget_stop_between_nodes(stack: Workflow
     assert len(model.requests) == 1
     assert report["status"] == "interrupted"
     assert report["budget_stopped"]["child_spend_usd"] == pytest.approx(0.10)
-    assert "synthesize now" in report["budget_stopped"]["guidance"]
+    assert report["budget_stopped"]["limiting_scope"] == "explicit_cap"
 
 
 @pytest.mark.parametrize(
@@ -1481,7 +1481,7 @@ async def test_resume_clamps_cumulative_workflow_cap_to_already_spent_plus_child
 
     exhausted = RunCostBudget(1)
     exhausted.record_spend("child", 0.75, is_child=True)
-    with run_cost_budget_scope(exhausted), pytest.raises(CallFailed, match="synthesize now"):
+    with run_cost_budget_scope(exhausted), pytest.raises(CallFailed, match="child_pool"):
         await stack.call("workflow_write", action="resume", run_id=run_id, max_cost_usd=10, call_id="exhausted")
     assert stack.store.get_run(run_id).state is WorkflowRunState.INTERRUPTED
 
@@ -1559,7 +1559,7 @@ async def test_workflow_rpc_charges_the_enclosing_delegated_subtree(stack: Workf
 
         with detached_child_run_scope(), run_cost_budget_scope(None):
             assert running_child_id() is None
-            found, remaining = budget_for_child_admission(config, parent_workflow_id=run.run_id)
+            found, remaining, _ = budget_for_child_admission(config, parent_workflow_id=run.run_id)
             assert found is budget
             assert remaining == pytest.approx(0.04)
             async with stack.http() as client:

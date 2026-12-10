@@ -175,9 +175,9 @@ async def test_inline_handoff_is_explicit(tmp_path: Path, *, failure: bool) -> N
     assert parent.runtime_attachment_ids == [inherited.attachment_id, ids[1]]
     assert parent.runtime_media_attachments == {inherited.attachment_id: inherited}
     assert ("Child failed after notifying" if failure else "Final answer") in result.text
-    assert "See report" in result.text
-    assert ids[1] in result.text
-    assert ids[0] not in result.text
+    assert "See report" in result.handoff
+    assert ids[1] in result.handoff
+    assert ids[0] not in result.handoff
 
 
 @pytest.mark.asyncio

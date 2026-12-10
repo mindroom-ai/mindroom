@@ -261,7 +261,10 @@ async def test_steer_at_text_exit(  # noqa: PLR0915
         if timing == "cap":
             assert notes[-1]["message"] == "Feedback"
             result = (await conversation.job(job_id)).result
-            assert "Note: 1 parent steering message(s) arrived too late" in str(result)
+            facts = next(
+                line.removeprefix("Runtime: ") for line in str(result).splitlines() if line.startswith("Runtime: ")
+            )
+            assert json.loads(facts)["undelivered_steers"] == 1
         assert "status: completed" in await _steer(conversation, subagent_id, "Try later")
     finally:
         await conversation.close()

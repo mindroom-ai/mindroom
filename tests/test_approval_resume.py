@@ -8,6 +8,7 @@ each resume publishes.
 
 from __future__ import annotations
 
+import json
 from copy import deepcopy
 from dataclasses import replace
 from functools import partial
@@ -61,6 +62,17 @@ async def _setup_case(case: AgentResume, tmp_path: Path, monkeypatch: pytest.Mon
     run = await setup_case(case, tmp_path, monkeypatch)
     run.config.background_tool_jobs.enabled = False
     return run
+
+
+def _resumed_child_facts(record: RunRecord) -> str:
+    """Use the settled child's elapsed time while checking the fixed facts in the handoff."""
+    [child] = DelegationState.from_metadata(record.metadata).children
+    facts = child.runtime_facts
+    elapsed = facts["elapsed_seconds"]
+    assert isinstance(elapsed, (float, int))
+    assert elapsed >= 0
+    assert facts["steps"] == 2
+    return json.dumps({"status": "completed", **facts, "cost_unknown": True})
 
 
 def _without_published_metadata(record: RunRecord, *keys: str) -> dict[str, object]:
@@ -155,8 +167,9 @@ async def test_a_paused_delegation_resumes_its_child_and_then_the_parent(
         ),
     )
     # The parent's delegation is answered with the child's answer and its record, as an externally executed result.
+    stored = run.stored()
     handed_over = (
-        f"42\n\nDelegation {child.delegation_id} record: helper:.mindroom/delegations/2027-01-15/{child.delegation_id}"
+        f"42\n\nRuntime: {_resumed_child_facts(stored)}\n\nDelegation {child.delegation_id} record: helper:.mindroom/delegations/2027-01-15/{child.delegation_id}"
         f"\nSubagent ID: {child.subagent_id}"
     )
     call, waiting = waiting_call(run.paused)
@@ -170,14 +183,21 @@ async def test_a_paused_delegation_resumes_its_child_and_then_the_parent(
             model_calls=2,
         ),
     )
-    stored = run.stored()
     assert settled(replace(stored, metadata=None)) == settled(replace(expected, metadata=None))
     # The parent's delegation state settles the child with its answer, ran its after-call hook, and waits on nothing;
     # the rest of its run metadata stays.
     paused_state = DelegationState.from_metadata(run.paused.metadata)
     assert DelegationState.from_metadata(stored.metadata) == replace(
         paused_state,
-        children=[replace(child, status="completed", result="42", own_cost_unknown=True)],
+        children=[
+            replace(
+                child,
+                status="completed",
+                result="42",
+                own_cost_unknown=True,
+                runtime_facts=DelegationState.from_metadata(stored.metadata).children[0].runtime_facts,
+            ),
+        ],
         hooks={call_id: replace(hook, after_called=True) for call_id, hook in paused_state.hooks.items()},
         pending_tools=[],
         pending_tool_sources={},
@@ -264,7 +284,8 @@ async def test_a_resume_sends_each_model_its_stored_request_then_its_decided_res
     else:
         [child] = children
         handed_over = (
-            f"42\n\nDelegation {child.delegation_id} record: helper:.mindroom/delegations/2027-01-15/"
+            f"42\n\nRuntime: {_resumed_child_facts(run.stored())}\n\n"
+            f"Delegation {child.delegation_id} record: helper:.mindroom/delegations/2027-01-15/"
             f"{child.delegation_id}\nSubagent ID: {child.subagent_id}"
         )
         expected = {

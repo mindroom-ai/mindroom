@@ -1,53 +1,67 @@
 """The native goal tools and prompt text for a goal turn."""
 
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Literal, cast, get_args
+
+from mindroom.constants import OWNER_RUN_METADATA_KEY
 from mindroom.tool_system.owner_tools import OwnerToolOffer
 from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction, ToolGate, ToolOutcome
 from mindroom.tool_system.tool_schema import closed_parameters
 
+if TYPE_CHECKING:
+    from mindroom.llm.runs import AnyRunRecord, ToolExecution
+
 __all__ = [
     "GOAL_CONTINUATION_NOTICE_TEXT",
     "GOAL_INSTRUCTIONS",
-    "GOAL_TOOL_OFFER",
     "START_GOAL_TOOL_OFFER",
+    "GoalStatus",
     "is_goal_start",
+    "persist_goal_outcome",
+    "recorded_goal_status",
+    "successful_goal_call",
 ]
 
-_COMPLETE_GOAL_TOOL_NAME = "complete_goal"
+GoalStatus = Literal["achieved", "partial", "blocked"]
+_GOAL_STATUSES = get_args(GoalStatus)
 GOAL_INSTRUCTIONS = (
-    "Goal mode is active. Keep working until you achieve the goal. Call `complete_goal` before your final response. "
-    "Only call `complete_goal` early if you are genuinely blocked and cannot make further progress, "
-    "and explain why in your response."
+    "Goal mode is active. Keep working while you can make progress. Before your final response, call "
+    "`complete_goal` with the honest status: `achieved`, `partial`, or `blocked`."
 )
 GOAL_CONTINUATION_NOTICE_TEXT = (
-    "Goal mode is still active. Keep working on the task, or call `complete_goal` if done or blocked."
+    "Goal mode is still active. Keep working on the task, or call `complete_goal` with its status."
 )
 
 
-def _complete_goal() -> str:
-    """Mark the current goal complete before the final response."""
-    return "Goal marked complete. You may now send your final response to the user."
+def recorded_goal_status(value: object) -> GoalStatus | None:
+    """Read only recognized agent-reported outcomes from durable metadata or tool arguments."""
+    return cast("GoalStatus", value) if isinstance(value, str) and value in _GOAL_STATUSES else None
 
 
-GOAL_TOOL_OFFER = OwnerToolOffer(
-    toolkit=AdaptedToolkit(
-        name="goal",
-        functions=(
-            ToolFunction(
-                name=_COMPLETE_GOAL_TOOL_NAME,
-                description=_complete_goal.__doc__,
-                parameters=closed_parameters(_complete_goal, {"type": "object", "properties": {}}),
-                entrypoint=_complete_goal,
-                direct_only=True,
-                owner_run_option="goal",
-                offer_background_after=False,
-                offer_output_path=False,
-                allow_output_files=False,
-            ),
-        ),
-        instructions=None,
-    ),
-    minimal_wire_policy="always",
-)
+def successful_goal_call(record: AnyRunRecord) -> ToolExecution | None:
+    """Only the native tool can record a goal outcome for its own run."""
+    if record.parent_run_id is not None:
+        return None
+    return next(
+        (tool for tool in record.tools or () if tool.owner_run_option == "goal" and tool.is_error is False),
+        None,
+    )
+
+
+def persist_goal_outcome(record: AnyRunRecord) -> None:
+    """Keep the outcome even if a later fold removes the completion call from the transcript."""
+    metadata = record.metadata or {}
+    owner = metadata.get(OWNER_RUN_METADATA_KEY)
+    if (
+        isinstance(owner, Mapping)
+        and owner.get("option") == "goal"
+        and owner.get("fulfilled") is not True
+        and (completed := successful_goal_call(record)) is not None
+    ):
+        status = recorded_goal_status((completed.tool_args or {}).get("status"))
+        record.metadata = {**metadata, OWNER_RUN_METADATA_KEY: {**owner, "fulfilled": True, "goal_status": status}}
 
 
 def _start_goal(goal: str) -> ToolOutcome:

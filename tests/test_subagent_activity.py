@@ -41,6 +41,8 @@ from mindroom.delegation.state import TERMINAL_CHILD_STATUSES, DelegationChild, 
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.llm.events import ReportedCall, RunFinished, ToolCallOrigin, ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import RunMetrics, TokenCounts
@@ -846,7 +848,7 @@ async def test_a_delegated_child_reports_running_text_tools_then_completed(
     last = await seen.wait_for_status("completed")
     assert seen.snapshots[0].status == "running"
     assert last is seen.snapshots[-1]
-    assert last.result_preview == f"password={REDACTED}"
+    assert last.result_preview == "Three"
     assert [item.kind for item in last.items] == ["text", "tool", "text"]
     assert last.items[1].tool is not None
     assert (last.items[1].tool.tool_name, last.items[1].state) == ("calculate", "done")
@@ -1735,6 +1737,7 @@ async def test_observe_child_event_forwards_tool_progress_without_auditing(
             session_id=ctx.session_id,
             status=RunStatus.completed,
             content="done",
+            messages=[Message(role="assistant", content="done", meta=MessageMeta(model=ModelProvenance("m", "p")))],
         )
         await lifecycle.observe_child_event(RunFinished(done_record))
         return TurnResult("done")

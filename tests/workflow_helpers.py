@@ -1109,9 +1109,15 @@ class WorkflowStack:
         await nodes_module.finish(self.engine, self.attempt, result=result, error=error)
         await self.end_attempt(ScriptRunState.EXITED if error is None else ScriptRunState.FAILED)
 
-    async def collect(self, job: BackgroundJob) -> object:
-        """Return the whole result an ended job delivers to the conversation that started it."""
-        return (await read_result_payload(self.jobs, job)).value
+    async def collect(self, job: BackgroundJob, *, envelope: bool = False) -> object:
+        """Read the delivered report, or the full result envelope when requested."""
+        result = (await read_result_payload(self.jobs, job)).value
+        if not envelope and job.kind == "workflow" and isinstance(result, str):
+            with suppress(json.JSONDecodeError):
+                decoded = json.loads(result)
+                if isinstance(decoded, dict) and "runtime" in decoded:
+                    return decoded["report"]
+        return result
 
     async def restart(self, *, kill: bool = False) -> WorkflowStack:
         """Stop the runtimes and reopen them on the same databases, as a primary restart does.

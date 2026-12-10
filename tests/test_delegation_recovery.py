@@ -30,6 +30,7 @@ from mindroom.delegation.storage import freeze_delegation_storage, open_child_st
 from mindroom.history.request_messages import scope_history_messages
 from mindroom.history.run_checkpoint import save_run_checkpoint
 from mindroom.history.storage import new_scope_session
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.llm.usage import ProviderCall, RunMetrics, TokenCounts
@@ -351,6 +352,13 @@ async def test_restart_cleanup_uses_latest_attempt_of_the_same_delegation(  # no
         user_id=owner.requester_id,
         status=RunStatus.completed,
         content="Previous attempt finished",
+        messages=[
+            Message(
+                role="assistant",
+                content="Previous attempt finished",
+                meta=MessageMeta(model=ModelProvenance("m", "p")),
+            ),
+        ],
     )
     if followup:
         await settle_child_response(child, completed, config=config, runtime_paths=paths)

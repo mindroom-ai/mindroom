@@ -24,9 +24,10 @@ from mindroom.agent_loop.model_loop import NO_HOOKS, LoopEnded, LoopHooks, Model
 from mindroom.agent_loop.tools import NestedToolHost, PreparedTools
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.failure_text import failure_text
+from mindroom.goal_mode import persist_goal_outcome
 from mindroom.llm.events import RunFinished
 from mindroom.llm.messages import is_context_gauge_message, is_own_model_message
-from mindroom.llm.runs import RunRecord, RunStatus, run_tool_executions
+from mindroom.llm.runs import RUN_LOOP_STOP_REASON, RunRecord, RunStatus, run_tool_executions
 from mindroom.llm.usage import RunMetrics
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
@@ -265,7 +266,7 @@ def resumed_record[R: AnyRunRecord](paused: R) -> R:
     """Return the record the resume continues: a running copy of ``paused`` without its messages.
 
     The copy records its content as what the run carried from its pause (``carried_content``), and the loop joins what
-    the model writes after the resume to it: a team leader or delegating parent reads both, while the reply the resume
+    the model writes after the resume to it: a team leader reads both, while the reply the resume
     continues, which already shows the text written before the pause, adds only the rest (``new_handover_content``).
     The copy is deep, so no field it carries is shared with ``paused`` and a refused resume changes nothing; a team
     record keeps its own copy of the member runs that ended before the pause and of its paused member runs.
@@ -383,6 +384,8 @@ async def drive_run[R: AnyRunRecord](
                 async for event in loop:
                     if isinstance(event, LoopEnded):
                         paused = event.paused
+                        if isinstance(record, RunRecord) and event.stop_reason is not None and not paused:
+                            record.metadata = {**(record.metadata or {}), RUN_LOOP_STOP_REASON: event.stop_reason}
                     else:
                         yield event
         finally:
@@ -500,6 +503,7 @@ def _end(record: AnyRunRecord, messages: Sequence[Message], started: float, stat
         )
     ]
     record.status = status
+    persist_goal_outcome(record)
     assert record.metrics is not None
     record.metrics.duration = time.monotonic() - started
 

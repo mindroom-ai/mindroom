@@ -32,9 +32,11 @@ from mindroom.delegation.execution import delegation_call_job
 from mindroom.delegation.lifecycle import (
     DelegationPendingError,
     authorize_delegation,
+    child_terminal_answer,
     delegation_cost_limit,
     prepare_child_turn,
     reload_stopped_child_result,
+    reported_context_peak,
     running_child_id,
 )
 from mindroom.delegation.recovery import read_child_run
@@ -55,7 +57,6 @@ from mindroom.delegation.workers import (
 )
 from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.llm.messages import is_own_model_message
-from mindroom.llm.runs import RunStatus
 from mindroom.llm.usage import TokenCounts
 from mindroom.logging_config import get_logger
 from mindroom.runtime_resolution import resolve_agent_runtime
@@ -73,7 +74,6 @@ from mindroom.workflow_runs.models import (
     WorkflowNode,
     WorkflowNodeState,
 )
-from mindroom.workflow_runs.peer_delivery import peer_continuation_answer
 from mindroom.workflow_runs.replay import (
     NO_AGENTS,
     OWNER_NOT_READY,
@@ -185,6 +185,7 @@ class _ChildOutcome:
     text: str
     cause: str | None = None
     budget_stopped: bool = False
+    stop_reason: str | None = None
 
 
 class AgentNodeError(Exception):
@@ -360,6 +361,7 @@ def _prepare_turn_spec(
     correction_cap_usd: float | None,
     previous: DelegationChild | None,
     remaining_usd: float,
+    node_timeout_seconds: float | None,
 ) -> tuple[DelegationTarget, DelegationChild, JobSpec]:
     """Resolve a fresh or continued child target, authorize it under `workflow`, and build its job spec."""
     config, paths, caller = context.current_config, context.runtime_paths, run.agent_name
@@ -443,6 +445,7 @@ def _prepare_turn_spec(
         max_cost_usd=max_cost_usd,
     )
     child.workflow_run_id, child.workflow_node_key, child.workflow_generation = run.run_id, node.key, node.generation
+    child.node_timeout_seconds = node_timeout_seconds
     orchestrator = context.orchestrator if isinstance(context, ToolRuntimeContext) else None
     run_child = (
         partial(
@@ -507,16 +510,16 @@ async def _admit_node_budget(
     if budget is None:
         return None, None
     cap_parent = scope_key or parent
-    if budget.remaining_for_child(cap_parent) <= 0 or (
-        is_correction
-        and budget.workflow_correction_exhausted(
-            (run.run_id, node.key, node.generation),
-            parent=parent,
-            scope_key=scope_key,
-        )
+    if budget.remaining_for_child(cap_parent) <= 0:
+        mark_workflow_budget_stopped(run.run_id, scope_key=cap_parent)
+        raise AgentNodeError(budget.child_refusal(cap_parent))
+    if is_correction and budget.workflow_correction_exhausted(
+        (run.run_id, node.key, node.generation),
+        parent=parent,
+        scope_key=scope_key,
     ):
-        mark_workflow_budget_stopped(run.run_id)
-        raise AgentNodeError(budget.child_refusal())
+        mark_workflow_budget_stopped(run.run_id, scope_key=cap_parent, limiting_scope="branch_share")
+        raise AgentNodeError(budget.child_refusal(cap_parent, limiting_scope="branch_share"))
     return budget, cap_parent
 
 
@@ -600,6 +603,7 @@ async def launch_child(
             correction_cap_usd=correction_cap_usd,
             previous=previous,
             remaining_usd=inf if budget is None else budget.remaining_for_child(cap_parent),
+            node_timeout_seconds=timeout,
         )
         handle = DispatchHandle(
             "job",
@@ -799,12 +803,13 @@ def _deadline_outcome(
     *,
     stopped: str | None,
     could_have_written: bool,
+    record: RunRecord | None,
 ) -> _ChildOutcome | None:
     if stopped or job.adapter.get(_WORKFLOW_TIMED_OUT_KEY) is not True:
         return None
     if job.status == "cancelled":
         kind = "indeterminate" if could_have_written else "timeout"
-        return _ChildOutcome(kind, _TIMED_OUT, cause="timeout" if could_have_written else None)
+        return _ChildOutcome(kind, record.unfinished_handoff(_TIMED_OUT) if record else _TIMED_OUT, cause="timeout")
     if job.status == "failed" and could_have_written:
         return _timed_out_indeterminate(job.result or text)
     return None
@@ -829,11 +834,6 @@ async def _job_outcome(
         for turn in turns
     ]
     record = records[-1]
-    text = (
-        job.result
-        if job.status != "completed" and record is not None and record.status == RunStatus.completed and job.result
-        else (record.handover_content if record is not None else None) or job.result or _NO_ANSWER
-    )
     usage: _TurnUsage = []
     node_name = redacted_title(node.name or node.key)
     for turn, rec in zip(turns, records, strict=True):
@@ -862,6 +862,11 @@ async def _job_outcome(
                 evidence=tools,
                 cost_unknown=is_final and child.subagents_cost_unknown,
             )
+            # The final record's logical step count already includes the job's earlier runs.
+            if is_final and rec.model_calls is not None:
+                entry["steps"] = rec.model_calls
+            if (peak := reported_context_peak(rec)) is not None:
+                entry["ctx_peak_tokens"] = peak
             usage.append((key, attempt, entry))
         theirs = child.subagents_cost_usd if is_final else SubagentCost(stored_receipts(rec.metadata)).usd
         if theirs is not None:
@@ -872,49 +877,60 @@ async def _job_outcome(
             # A subagent turn it received whose cost nobody knows makes the sum a lower bound, as an unpriced turn
             # does. A delegation that was refused ran no turn, and changes nothing.
             usage.append((f"sub:{child.delegation_id}:unpriced", attempt, {"cost_usd": None, "cost_unknown": True}))
+    unread = None in records[:-1] or (record is None and job.status == "interrupted")
+    outcome = _read_child_end(job, node, child, record, tool_evidence, unread=unread)
+    return outcome, usage
+
+
+def _read_child_end(
+    job: BackgroundJob,
+    node: WorkflowNode,
+    child: DelegationChild,
+    record: RunRecord | None,
+    tool_evidence: ChildToolEvidence,
+    *,
+    unread: bool,
+) -> _ChildOutcome:
     stopped = reload_stopped_child_result(child, record) if record is not None else None
     if job.status == "completed" and not stopped:
-        # A turn that completed without a record to read its answer from did what nobody can say.
-        outcome = (
-            _ChildOutcome("indeterminate", _NO_ANSWER)
-            if record is None
-            else _ChildOutcome(
-                "completed",
-                peer_continuation_answer(record, structured="schema" in node.request),
-                budget_stopped=child.budget_stopped,
-            )
-        )
-        return outcome, usage
+        if record is None:
+            return _ChildOutcome("indeterminate", _NO_ANSWER)
+        if (answer := child_terminal_answer(record)) is not None:
+            return _ChildOutcome("completed", answer, budget_stopped=child.budget_stopped)
+    cause = child.runtime_facts.get("stop_reason")
+    reason = cause if isinstance(cause, str) else None
+    if job.status in ("failed", "cancelled") and job.result and not stopped:
+        text = job.result
+    else:
+        text = (record.unfinished_handoff(stopped) if record is not None else job.result) or _NO_ANSWER
     # An unread run may have written; a call still waiting for approval has not started.
     made = any(
         not tool.read_only and (tool.confirmed or not _never_started(tool))
         for tools in tool_evidence.values()
         for tool in tools
     )
-    unread = None in records[:-1] or (record is None and job.status == "interrupted")
     could_have_written = may_have_written(None if unread else made)
     deadline = _deadline_outcome(
         job,
         text,
         stopped=stopped,
         could_have_written=could_have_written or bool(node.links.get("made")),
+        record=record,
     )
     if deadline is not None:
-        return deadline, usage
+        return deadline
     if could_have_written:
         # The delegation's restart advice does not apply once the workflow node is settled.
         diagnostic = (
             "The agent's turn was interrupted by a runtime restart or shutdown."
             if job.status == "interrupted"
-            else stopped or text
+            else text
         )
-        return _ChildOutcome("indeterminate", diagnostic), usage
-    outcome = (
-        _ChildOutcome(job.status, text)
-        if job.status in ("cancelled", "failed")
-        else _ChildOutcome("interrupted", _INTERRUPTED)
-    )
-    return outcome, usage
+        return _ChildOutcome("indeterminate", diagnostic, stop_reason=reason)
+    kind = "failed" if job.status == "completed" and not stopped else job.status
+    if kind in ("cancelled", "failed"):
+        return _ChildOutcome(kind, text, stop_reason=reason)
+    return _ChildOutcome("interrupted", _INTERRUPTED)
 
 
 def _did_model_work(run: RunRecord, used: RunMetrics | None) -> bool:
@@ -1247,7 +1263,11 @@ async def _settle_turn(
                 further = outcome
             else:
                 state, result, error = outcome
-                settled = await engine.settle_node(node, epoch, state=state, result=result, error=error)
+                stop = (
+                    "cost_limit" if child_outcome.budget_stopped else child_outcome.stop_reason or child_outcome.cause
+                )
+                links = {"stop_reason": stop} if stop is not None else None
+                settled = await engine.settle_node(node, epoch, state=state, result=result, error=error, links=links)
             if claim is not None:
                 await runtime.jobs.acknowledge_wait(node.handle.ref, claim)
     finally:
@@ -1302,7 +1322,7 @@ async def _correct(
         spent = await asyncio.to_thread(_node_generation_spend_usd, engine.store, run.run_id, node)
         cap = remaining_cost_usd(spent, cap)
         if cap <= 0:
-            mark_workflow_budget_stopped(run.run_id)
+            mark_workflow_budget_stopped(run.run_id, limiting_scope="explicit_cap")
             failed: Outcome = WorkflowNodeState.FAILED, None, {"kind": "schema", "message": _BUDGET_SCHEMA_FAILURE}
             return unless_proven(node, made, failed, _BUDGET_SCHEMA_FAILURE)
     while True:
@@ -1311,7 +1331,7 @@ async def _correct(
             current_run = await asyncio.to_thread(engine.store.get_run, node.run_id)
             reason = await asyncio.to_thread(budget_exceeded, engine.store, current_run)
             if reason is not None:
-                mark_workflow_budget_stopped(run.run_id)
+                mark_workflow_budget_stopped(run.run_id, default_scope="explicit_cap")
                 stopped: Outcome = WorkflowNodeState.CANCELLED, None, {"kind": "cancelled", "message": reason}
                 return unless_proven(node, made, stopped)
             return await launch_child(

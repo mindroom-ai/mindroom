@@ -13,6 +13,7 @@ from datetime import datetime
 from threading import Condition, local
 from typing import TYPE_CHECKING, Any, cast
 
+from mindroom.constants import workflow_agent_scratch_dir, workflow_runs_dir
 from mindroom.database_runtime import effective_store_database
 from mindroom.durable_write import create_directory_durable, write_json_file_durable
 from mindroom.postgres_utils import release_postgres_pool, run_with_retry
@@ -1090,8 +1091,9 @@ class WorkflowRunStore:
             return run_ids
 
         run_ids = self.write(delete)
-        if not self.is_postgres:
-            for run_id in run_ids:
+        for run_id in run_ids:
+            shutil.rmtree(workflow_agent_scratch_dir(self.directory, run_id), ignore_errors=True)
+            if not self.is_postgres:
                 shutil.rmtree(self.directory / "results" / run_id, ignore_errors=True)
         return len(run_ids)
 
@@ -1289,9 +1291,7 @@ def open_workflow_run_store(
 ) -> WorkflowRunStore:
     """Use in-force settings if pinned, otherwise resolve the standalone config (defaulting to SQLite)."""
     settings = effective_store_database(runtime_paths, "workflow_runs", config)
-    root = runtime_paths.control_state_root
-    assert root is not None
-    sqlite_path = root / "workflow_runs" / "workflow_runs.sqlite3"
+    sqlite_path = workflow_runs_dir(runtime_paths) / "workflow_runs.sqlite3"
     if require_existing and settings.backend == "sqlite" and not sqlite_path.is_file():
         raise FileNotFoundError(sqlite_path)
     return WorkflowRunStore.from_database(settings, sqlite_path=sqlite_path)
@@ -1712,6 +1712,10 @@ def sum_usage(entries: Iterable[dict[str, Any]]) -> UsageTotals:
     for entry in entries:
         for name in ("input_tokens", "output_tokens", "tool_calls"):
             totals[name] += entry.get(name) or 0
+        if (steps := entry.get("steps")) is not None:
+            totals["steps"] = totals.get("steps", 0) + steps
+        if (peak := entry.get("ctx_peak_tokens")) is not None:
+            totals["ctx_peak_tokens"] = max(totals.get("ctx_peak_tokens", 0), peak)
         if (cost := entry.get("cost_usd")) is not None:
             costs.append(cost)
         cost_unknown |= cost is None or entry.get("cost_unknown") is True

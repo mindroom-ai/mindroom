@@ -546,7 +546,7 @@ async def test_peer_delivery_masks_credentials_before_sending_and_saving(
         answer("done"),
     )
     args = {"prompt": "Review the draft", "name": "reviewer"}
-    assert await stack.result("@0", "agent", args, {"name": "reviewer"}) == "draft\n\ndone"
+    assert await stack.result("@0", "agent", args, {"name": "reviewer"}) == "done"
 
     masked = [f"Values: {REDACTED} and {REDACTED}."]
     assert _delivered_mail(model.requests[1]) == masked
@@ -1544,7 +1544,7 @@ async def test_message_edges_carry_counts_and_the_full_history_is_owner_checked(
     hold.set()
     assert (
         await stack.result("/0:p1@0", "agent", {"prompt": "fe", "name": "frontend"}, meta={"name": "frontend"})
-        == "fe started\n\nfe done"
+        == "fe done"
     )
     await stack.finish_attempt(result="all done")
     await views.show(stack.run_id)
@@ -2005,7 +2005,7 @@ agents:
     assert "MindRoom calls main(args)." in guide
     assert "send(to, text)" in guide
     assert "read_peer_messages" in guide
-    assert "Models: default (claude-test)." in guide
+    assert "Models: default (claude-test) [self-copy default]: unknown ctx, unknown rates." in guide
     assert "Agents you can run with agent_name=: deckhand." in guide
 
     class _FakeProvider:

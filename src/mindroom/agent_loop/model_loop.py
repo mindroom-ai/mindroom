@@ -64,7 +64,7 @@ from mindroom.llm.provider import (
     commits_attempt,
 )
 from mindroom.llm.request_identity import request_prefixes
-from mindroom.llm.runs import RunRecord, RunRequirement, joined_texts
+from mindroom.llm.runs import RUN_LOOP_STOP_REASON, RunRecord, RunRequirement, joined_texts
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.context_scope import turn_disallows_tools
@@ -484,6 +484,13 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
             break
         if not message.tool_calls:
             if (continuation := await _continue_after_text(hooks, state, turn)) is None:
+                # Chat displays this prose as before, but it was cut short, not a terminal child answer.
+                if isinstance(record, RunRecord) and turn.stop_reason in {
+                    "output_limit",
+                    "incomplete",
+                    "content_filter",
+                }:
+                    record.metadata = {**(record.metadata or {}), RUN_LOOP_STOP_REASON: turn.stop_reason}
                 break
             continue
         # From here the batch is admitted and settles even if interrupted during its work.

@@ -28,6 +28,7 @@ from mindroom.delegation.sessions import SubagentSessionError
 from mindroom.delegation.state import child_execution_identity
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.events import RunFinished, ToolStarted
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
@@ -58,6 +59,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.response_turn import ResponseTurnContext, TurnSinks
+
+_CHILD_MODEL = MessageMeta(model=ModelProvenance("test-model", "test-provider"))
 
 
 def _identity() -> ToolExecutionIdentity:
@@ -127,7 +130,7 @@ async def test_direct_delegation_does_not_infer_success_from_unretained_text(tmp
     assert run["source_room_id"] == "!room:example.org"
     assert run["source_thread_id"] == "$thread"
     text = direct_failure_text(result)
-    assert "child answer" in text
+    assert "Partial text (not a final answer):\nchild answer" in text
     assert str(run["delegation_id"]) in text
     assert str(run["record_reference"]) in text
     # The caller reads the child's text, so no Matrix tool display markers belong in it.
@@ -198,7 +201,7 @@ async def test_direct_delegation_records_real_tool_before_provider_error(tmp_pat
     assert tool_result["event_id"] == "run:real-child-run:tool:actual-call:result"
     assert tool_result["data"]["result"] == "found: full query"
     text = direct_failure_text(result)
-    assert "Error generating response: provider failed after tool" in text
+    assert "provider failed after tool" in text
     assert str(run["record_reference"]) in text
 
 
@@ -228,6 +231,7 @@ async def test_real_parent_tool_call_records_direct_provenance_without_schema_fi
                     session_id=ctx.session_id,
                     status=RunStatus.completed,
                     content="child result",
+                    messages=[Message(role="assistant", content="child result", meta=_CHILD_MODEL)],
                 ),
             ),
         )
@@ -334,6 +338,7 @@ async def test_denied_tool_middleware_clears_direct_provenance(
                     session_id=ctx.session_id,
                     status=RunStatus.completed,
                     content="later result",
+                    messages=[Message(role="assistant", content="later result", meta=_CHILD_MODEL)],
                 ),
             ),
         )
@@ -481,6 +486,7 @@ async def test_a_record_of_another_run_does_not_replace_the_child_s_own(tmp_path
                     session_id=ctx.session_id,
                     status=RunStatus.completed,
                     content="Child completed.",
+                    messages=[Message(role="assistant", content="Child completed.", meta=_CHILD_MODEL)],
                 ),
             ),
         )
@@ -618,6 +624,7 @@ async def test_direct_delegation_preserves_completed_outcome_after_envelope_erro
                     session_id=ctx.session_id,
                     status=RunStatus.completed,
                     content="Child completed.",
+                    messages=[Message(role="assistant", content="Child completed.", meta=_CHILD_MODEL)],
                 ),
             ),
         )

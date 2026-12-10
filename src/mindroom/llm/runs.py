@@ -19,9 +19,12 @@ from mindroom.llm.events import ReportedCall
 from mindroom.llm.legacy_run_content import legacy_failure_text
 from mindroom.llm.messages import Message, is_own_model_message
 from mindroom.llm.usage import ProviderCall, RunMetrics
+from mindroom.redaction import redact_sensitive_text
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
+
+RUN_LOOP_STOP_REASON = "mindroom_loop_stop_reason"
 
 
 def _stored_call_id(stored: Mapping[str, Any]) -> str:
@@ -344,7 +347,7 @@ class _RunRecordCommon:
     def handover_content(self) -> str | None:
         """Return what the run shows whoever reads it after it ends: why it failed or was stopped, else its content.
 
-        The run that started it, a team's document of its members, and a delegation's settlement all read this.
+        Chat delivery and a team's document of its members read this. Child handoffs project the terminal answer.
         """
         if self.error is not None:
             return self.error
@@ -471,6 +474,51 @@ class RunRecord(_RunRecordCommon):
     agent_id: str | None = None
     agent_display_name: str | None = None
 
+    @property
+    def loop_stop_reason(self) -> str | None:
+        """Return the runtime stop that prevented a normal model completion, if recorded."""
+        reason = (self.metadata or {}).get(RUN_LOOP_STOP_REASON)
+        return reason if isinstance(reason, str) else None
+
+    def terminal_answer(self, *, folded_answer: str | None = None) -> str | None:
+        """Project the final own assistant message, never skipping a tool call or cut-off to find older text."""
+        if self.status is not RunStatus.completed or self.error is not None or self.loop_stop_reason is not None:
+            return None
+        latest = next((message for message in reversed(self.messages) if is_own_model_message(message)), None)
+        if latest is None:
+            return folded_answer
+        if latest.tool_calls or latest.meta.cut_off_text is not None:
+            return None
+        text = latest.authored_text()
+        return text if text.strip() else None
+
+    def unfinished_handoff(self, cause: str | None = None) -> str:
+        """Describe an unsuccessful handoff, distinguishing any visible partial text from the cause."""
+        if (
+            self.status in (RunStatus.error, RunStatus.cancelled)
+            and self.error is None
+            and not any(map(is_own_model_message, self.messages))
+            and (legacy := legacy_failure_text(self.content))
+        ):
+            return cause or legacy
+        cause = cause or self.error
+        if not cause and (stop := self.loop_stop_reason) is not None:
+            cause = f"Run stopped: {stop}."
+        if not cause:
+            cause = (
+                "Agent returned no terminal answer."
+                if self.status is RunStatus.completed
+                else f"Run ended with status {self.status.name}."
+            )
+        cut_off = next(
+            (message.meta.cut_off_text for message in reversed(self.messages) if is_own_model_message(message)),
+            None,
+        )
+        partial = joined_texts([self.content or "", cut_off or ""])
+        if not partial.strip():
+            return cause
+        return f"{cause}\n\nPartial text (not a final answer):\n{redact_sensitive_text(partial)}"
+
     def to_dict(self) -> dict[str, Any]:
         """Return the stored dict, keys in stored order, which the store splits across its run, message, and tool rows."""
         return {
@@ -564,6 +612,7 @@ def run_tool_executions(record: AnyRunRecord) -> list[ToolExecution]:
 
 
 __all__ = [
+    "RUN_LOOP_STOP_REASON",
     "AnyRunRecord",
     "FailingTool",
     "RunRecord",

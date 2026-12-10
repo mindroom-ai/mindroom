@@ -251,6 +251,7 @@ async def interrupt_child(
         if retained.status in TERMINAL_CHILD_STATUSES:
             # A settlement saved before a crash stands; only finish projecting it.
             child.status, child.result = retained.status, retained.result
+            child.runtime_facts = retained.runtime_facts
             await finish_child_turn(child, config=config, runtime_paths=runtime_paths)
             return
     config = delegation_storage_config(config, child.storage_bindings)
@@ -291,7 +292,14 @@ async def interrupt_child(
     if response is not None:
         # What the cut-short turn spent stands as its cost, which the turn that receives its job's result adds.
         await price_child(child, response, config, runtime_paths)
-    await finish_child_turn(child, config=config, runtime_paths=runtime_paths, status=status, reason=reason)
+    await finish_child_turn(
+        child,
+        config=config,
+        runtime_paths=runtime_paths,
+        status=status,
+        reason=reason,
+        interrupted_run=response,
+    )
 
 
 async def _cancel_delegations(

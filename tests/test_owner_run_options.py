@@ -140,7 +140,12 @@ def test_native_only_tools_are_excluded_from_both_nested_surfaces() -> None:
     assert not direct.offer_output_path
     assert not direct.allow_output_files
     assert completion.minimal_wire_policy == "always"
-    assert direct.parameters == {"type": "object", "properties": {}, "required": [], "additionalProperties": False}
+    assert direct.parameters == {
+        "type": "object",
+        "properties": {"status": {"type": "string", "enum": ["achieved", "partial", "blocked"]}},
+        "required": [],
+        "additionalProperties": False,
+    }
     [instruction] = effects.enrichment
     assert instruction.text == GOAL_INSTRUCTIONS
     assert "complete_goal" in instruction.text

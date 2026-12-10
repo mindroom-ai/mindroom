@@ -63,10 +63,13 @@ from mindroom.workflow_runs.limits import (
     WorkflowLimits,
     ceiling,
     duration_seconds,
+    node_runtime_facts,
     receive_workflow_attempt_cost,
     run_usage,
     run_usage_with_breakdown,
     workflow_cost_limit,
+    workflow_result_metadata,
+    workflow_runtime_facts,
 )
 from mindroom.workflow_runs.models import (
     LIVE_NODE_STATES,
@@ -268,10 +271,13 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         properties = function.parameters["properties"]
         source = properties["source"]
         caller = config.agents.get(agent_name) if agent_name is not None else None
-        allowed = caller.allowed_subagent_models if caller is not None else None
+        catalog = format_model_catalog(
+            config.models,
+            allowed=caller.allowed_subagent_models if caller is not None else None,
+            default_model=(caller.default_subagent_model or caller.model) if caller is not None else None,
+        )
         description = (
-            "For agent(..., model=...), use a configured name or name@level, not the ID in parentheses.\n"
-            f"{format_model_catalog(config.models, allowed=allowed)}"
+            f"For agent(..., model=...), use a configured name or name@level, not the ID in parentheses.\n{catalog}"
         )
         if caller is not None and (default := caller.default_subagent_model) is not None:
             description += f"\nOmit model on self-copies to use {default} unless the profile sets it."
@@ -360,7 +366,10 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             if budget is not None:
                 payload = json.loads(report)
                 if workflow_budget_stopped(payload["run_id"]):
-                    payload["budget_stopped"] = budget.format_budget_status(stopped=True)
+                    payload["budget_stopped"] = budget.format_budget_status(
+                        stopped=True,
+                        workflow_run_id=payload["run_id"],
+                    )
                     return json.dumps(payload, ensure_ascii=False)
             return report
         return await (self._start(arguments) if action == "start" else self._resume(arguments))
@@ -401,6 +410,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             config.models if config is not None else {},
             prefix="Models",
             allowed=caller.allowed_subagent_models if caller is not None else None,
+            default_model=(caller.default_subagent_model or caller.model) if caller is not None else None,
         )
         others = list(caller.delegate_to) if caller is not None else []
         if paths is not None:
@@ -481,6 +491,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
                 | ({"links": node.links} if node.links else {})
                 | ({"preview": previews[node.key]} if node.key in previews else {})
                 | ({"usage": used[node.key]} if node.key in used else {})
+                | {"runtime": node_runtime_facts(node, used.get(node.key, {}))}
                 for node in listed
                 if (node.kind != "group" or "child_run_id" in node.links) and node.state in shown
             ],
@@ -493,6 +504,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         if run.state in TERMINAL_RUN_STATES:
             # The report, or why there is none, also for a run whose caller is gone.
             status["result"] = run.outcome_text()
+            status["runtime"] = workflow_runtime_facts(run, usage, calls)
         return json.dumps(status, indent=2)
 
     async def _node(self, store: WorkflowRunStore, run: WorkflowRun, node_id: str) -> str:
@@ -763,17 +775,14 @@ async def _inline_delivery(engine: WorkflowEngine, run: WorkflowRun, *, nested: 
     report = await engine.delivery(run)
     await receive_workflow_attempt_cost(engine.store, run, nested=nested)
     budget = current_run_cost_budget()
-    if budget is None or not workflow_budget_stopped(run.run_id):
+    stopped = budget is not None and workflow_budget_stopped(run.run_id)
+    # A script invoking another workflow as a tool still passes the report value back to that script.
+    if nested and running_child_run() is None and not stopped:
         return report
-    return json.dumps(
-        {
-            "run_id": run.run_id,
-            "status": run.state.value,
-            "report": report,
-            "budget_stopped": budget.format_budget_status(stopped=True),
-        },
-        ensure_ascii=False,
-    )
+    result = await _workflow_delivery(engine, run, report)
+    if budget is not None and stopped:
+        result["budget_stopped"] = budget.format_budget_status(stopped=True, workflow_run_id=run.run_id)
+    return json.dumps(result, ensure_ascii=False)
 
 
 async def _resume_cost_limit(
@@ -784,11 +793,14 @@ async def _resume_cost_limit(
     *,
     nested: bool = False,
 ) -> float | None:
-    budget, remaining = budget_for_child_admission(config, parent_workflow_id=run.parent_run_id if nested else None)
+    budget, remaining, scope_key = budget_for_child_admission(
+        config,
+        parent_workflow_id=run.parent_run_id if nested else None,
+    )
     if budget is None:
         return requested
     if remaining <= 0:
-        raise WorkflowRunStoreError(budget.child_refusal())
+        raise WorkflowRunStoreError(budget.child_refusal(scope_key))
     if nested:
         return requested
     already = (await run_blocking_until_complete(run_usage, engine.store, run.run_id))["cost_usd"]
@@ -1054,8 +1066,20 @@ async def _workflow_job_outcome(engine: WorkflowEngine, run: WorkflowRun) -> Bac
     if run.state not in TERMINAL_RUN_STATES:
         raise ValueError(run.state)
     status = cast('Literal["completed", "failed", "cancelled", "interrupted"]', run.state.value)
-    text = await engine.delivery(run)
-    return BackgroundOutcome(status, text, encode_result_payload(ToolResultPayload(value=text)))
+    report = await engine.delivery(run)
+    text = json.dumps(await _workflow_delivery(engine, run, report), ensure_ascii=False)
+    return BackgroundOutcome(status, report, encode_result_payload(ToolResultPayload(value=text)))
+
+
+async def _workflow_delivery(engine: WorkflowEngine, run: WorkflowRun, report: str) -> dict[str, object]:
+    raw = run.outcome_text()
+    return {
+        "run_id": run.run_id,
+        "status": run.state.value,
+        "report": raw,
+        **({"notice": report.removesuffix(f"\n\n{raw}")} if report != raw else {}),
+        **await run_blocking_until_complete(workflow_result_metadata, engine.store, run),
+    }
 
 
 def _node_metadata(node: WorkflowNode) -> dict[str, object]:
