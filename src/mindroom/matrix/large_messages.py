@@ -34,7 +34,20 @@ from mindroom.constants import (
 )
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_session import single_attempt_transport
-from mindroom.matrix.content_keys import (
+from mindroom.matrix.encrypted_event_metadata import encryption_visible_metadata
+from mindroom.matrix.inline_media import copy_referenced_inline_media
+from mindroom.matrix.media import (
+    is_retryable_upload_error,
+    prepare_media_upload,
+    transport_closed_for_shutdown,
+    upload_content_uri,
+    upload_http_status,
+    upload_media_bytes,
+)
+from mindroom.matrix.message_builder import markdown_to_html
+from mindroom.matrix.provenance import PROVENANCE_CONTENT_KEYS
+from mindroom.matrix.utf16 import utf16_length
+from mindroom.matrix_content_keys import (
     CALL_TRANSCRIPT_CONTENT_KEY,
     EDIT_REPLACEMENT_ONLY_CONTENT_KEYS,
     INLINE_MEDIA_CONTENT_KEY,
@@ -50,19 +63,6 @@ from mindroom.matrix.content_keys import (
     TODO_POKE_CONTENT_KEY,
     TOOL_TRACE_CONTENT_KEY,
 )
-from mindroom.matrix.encrypted_event_metadata import encryption_visible_metadata
-from mindroom.matrix.inline_media import copy_referenced_inline_media
-from mindroom.matrix.media import (
-    is_retryable_upload_error,
-    prepare_media_upload,
-    transport_closed_for_shutdown,
-    upload_content_uri,
-    upload_http_status,
-    upload_media_bytes,
-)
-from mindroom.matrix.message_builder import markdown_to_html
-from mindroom.matrix.provenance import PROVENANCE_CONTENT_KEYS
-from mindroom.matrix.utf16 import utf16_length
 from mindroom.matrix_identifiers import has_agent_username
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.tool_system.events import has_placeholder_body, html_block_spans, tool_markers_out_of_text

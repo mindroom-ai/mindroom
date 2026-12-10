@@ -22,8 +22,8 @@ from mindroom.config.models import ModelConfig
 from mindroom.custom_tools.scheduler import SchedulerTools
 from mindroom.event_journal.scheduled_approvals import ScheduledCall, ScheduledCallClaim
 from mindroom.hooks.context import HookBindings
-from mindroom.matrix.content_keys import SILENT_SCHEDULE_NO_REPLY_TOKEN
 from mindroom.matrix.room_membership import ensure_room_membership_synced
+from mindroom.matrix_content_keys import SILENT_SCHEDULE_NO_REPLY_TOKEN
 from mindroom.message_target import MessageTarget
 from mindroom.scheduling.errors import ScheduledTaskNotFoundError, SchedulingError
 from mindroom.scheduling.tasks import _extract_mentioned_agents_from_text

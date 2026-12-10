@@ -36,11 +36,11 @@ from mindroom.delegation.storage import freeze_delegation_storage
 from mindroom.event_journal import turn_rows
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import send_message_result
-from mindroom.matrix.content_keys import CONVERSATION_CONTENT_KEY
 from mindroom.matrix.mentions import format_user_mention
 from mindroom.matrix.message_builder import build_message_content, markdown_to_html
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.state import matrix_state_for_runtime
+from mindroom.matrix_content_keys import CONVERSATION_CONTENT_KEY
 from mindroom.matrix_identifiers import is_concrete_matrix_user_id
 from mindroom.message_target import MessageTarget
 from mindroom.requester_identity import is_human_requester_id

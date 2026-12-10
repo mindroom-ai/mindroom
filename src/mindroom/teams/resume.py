@@ -33,7 +33,7 @@ from mindroom.hooks.enrichment import render_system_enrichment_block
 from mindroom.llm.provider import ModelRequest, RequestOverrides
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.loop_hooks import HookTurn, leader_loop_hooks
-from mindroom.matrix.content_keys import is_silent_schedule_no_report_response, without_no_report_lines
+from mindroom.matrix_content_keys import is_silent_schedule_no_report_response, without_no_report_lines
 from mindroom.owner_run_options import resolve_owner_run
 from mindroom.response_turn import CompletedApprovalRun, pause_without_approval_error, paused_attempt_from_response
 from mindroom.run_storage import scope_run_storage

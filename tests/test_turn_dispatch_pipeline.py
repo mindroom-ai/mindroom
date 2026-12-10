@@ -52,12 +52,12 @@ from mindroom.hooks.context import MessageEnvelope
 from mindroom.inbound_turn_normalizer import DispatchPayload, InboundTurnNormalizer, _VoiceNormalizationResult
 from mindroom.interactive_models import InteractiveSelection
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
-from mindroom.matrix.content_keys import STREAM_STATUS_ERROR, STREAM_STATUS_KEY
 from mindroom.matrix.conversation_hydration import HYDRATED_PROMPT_WINDOW_MESSAGES, ConversationReadError
 from mindroom.matrix.conversation_reads import ConversationReader
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.matrix_content_keys import STREAM_STATUS_ERROR, STREAM_STATUS_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnMode, MidTurnOutcome, QueuedMessage
 from mindroom.reply_turn.locked_turn import LockedTurns

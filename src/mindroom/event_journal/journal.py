@@ -26,7 +26,7 @@ from mindroom.event_journal.history_recovery import (
     RoomHistoryRecovery,
 )
 from mindroom.logging_config import get_logger
-from mindroom.matrix.content_keys import ROUTE_REVISION_KEY
+from mindroom.matrix_content_keys import ROUTE_REVISION_KEY
 from mindroom.matrix_identifiers import storable_matrix_id
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.turn_restrictions import TurnRestrictions, from_legacy_hook_source, parse_turn_restrictions

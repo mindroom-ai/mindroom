@@ -24,7 +24,13 @@ from mindroom.llm.events import ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.provider import ReasoningDelta, TextDelta
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import build_edit_event_content, edit_message_result
-from mindroom.matrix.content_keys import (
+from mindroom.matrix.large_messages import should_send_oversized_nonterminal_streaming_edit
+from mindroom.matrix.mentions import format_message_with_mentions, visible_markdown
+from mindroom.matrix.message_builder import markdown_to_html
+from mindroom.matrix.provenance import TurnOutput, stamped
+from mindroom.matrix.room_membership import joined_mention_entity_names
+from mindroom.matrix.utf16 import utf16_length
+from mindroom.matrix_content_keys import (
     COMPACTIONS_CONTENT_KEY,
     REASONING_CONTENT_KEY,
     RESOLVED_IN_TURN_KEY,
@@ -34,12 +40,6 @@ from mindroom.matrix.content_keys import (
     STREAM_VISIBLE_BODY_KEY,
     STREAM_WARMUP_SUFFIX_KEY,
 )
-from mindroom.matrix.large_messages import should_send_oversized_nonterminal_streaming_edit
-from mindroom.matrix.mentions import format_message_with_mentions, visible_markdown
-from mindroom.matrix.message_builder import markdown_to_html
-from mindroom.matrix.provenance import TurnOutput, stamped
-from mindroom.matrix.room_membership import joined_mention_entity_names
-from mindroom.matrix.utf16 import utf16_length
 from mindroom.orchestration.runtime import log_cancelled_response
 from mindroom.reply_presentation import (
     INTERRUPTED_RESPONSE_NOTE,

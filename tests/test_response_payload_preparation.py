@@ -22,8 +22,8 @@ from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_MESSAGE_ENRICH, EnrichmentItem
 from mindroom.inbound_turn_normalizer import DispatchPayload
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
-from mindroom.matrix.content_keys import UNREADABLE_EDIT_NOTICE, UNREADABLE_SIDECAR_NOTICE
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
+from mindroom.matrix_content_keys import UNREADABLE_EDIT_NOTICE, UNREADABLE_SIDECAR_NOTICE
 from mindroom.reply_turn.enrichment import prepare_memory_and_model_context
 from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.reply_turn.request import ResponseRequest

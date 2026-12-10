@@ -31,8 +31,8 @@ from mindroom.custom_tools.thread_model import ThreadModelTools
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.journal_dispatch import _route_as_message
 from mindroom.llm.runs import RunStatus
-from mindroom.matrix.content_keys import ROUTE_EVENT_TYPE
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE
 from mindroom.message_target import MessageTarget
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY
 from mindroom.providers.openai.responses_wire import _tool_dicts

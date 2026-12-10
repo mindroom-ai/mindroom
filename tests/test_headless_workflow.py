@@ -67,8 +67,8 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import DetachedToolRuntime, tool_execution_scope
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, TurnRestrictions
+from mindroom.workflow_constants import workflow_agent_scratch_dir
 from mindroom.workflow_runs import agent_nodes, nodes
-from mindroom.workflow_runs.constants import workflow_agent_scratch_dir
 from mindroom.workflow_runs.engine import WorkflowEngine
 from mindroom.workflow_runs.limits import WorkflowLimits
 from mindroom.workflow_runs.models import (

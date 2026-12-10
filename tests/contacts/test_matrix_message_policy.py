@@ -23,10 +23,10 @@ from mindroom.hooks.context import ContactBeforeSendContext, HookBindings
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_CONTACT_BEFORE_SEND
-from mindroom.matrix.content_keys import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.matrix.guarded_rooms import guarded_room
 from mindroom.matrix.personal_room_store import PersonalRoomRecord, personal_room_record_path, write_personal_room
 from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix_content_keys import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_restrictions import UNRESTRICTED

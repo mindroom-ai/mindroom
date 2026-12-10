@@ -39,11 +39,11 @@ from mindroom.entity_resolution import current_entity_id
 from mindroom.event_journal.models import EventClass, EventKind, RoomMembershipPosition
 from mindroom.journal_dispatch import _route_as_message
 from mindroom.llm.media import Audio
-from mindroom.matrix.content_keys import ROUTE_EVENT_TYPE
 from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnGate, MidTurnMode
 from mindroom.response_lifecycle import ResponseLifecycleCoordinator

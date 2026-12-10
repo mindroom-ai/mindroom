@@ -31,7 +31,7 @@ from mindroom.llm.errors import ProviderError
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunStatus, TeamRunRecord
-from mindroom.matrix.content_keys import SILENT_SCHEDULE_NO_REPLY_TOKEN
+from mindroom.matrix_content_keys import SILENT_SCHEDULE_NO_REPLY_TOKEN
 from mindroom.prompts import BACKGROUND_JOBS_FOLLOW_UP_PROMPT
 from mindroom.providers.identity import model_identity
 from mindroom.response_turn import CompletedApprovalRun, ResponsePausedForApproval, build_matrix_run_metadata

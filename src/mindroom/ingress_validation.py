@@ -36,9 +36,9 @@ from mindroom.dispatch_source import (
 )
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.logging_config import get_logger
-from mindroom.matrix.content_keys import ROUTE_EVENT_TYPE, STREAM_STATUS_COMPLETED, STREAM_STATUS_KEY
 from mindroom.matrix.event_info import EventInfo, reply_to_event_id_from_content
 from mindroom.matrix.guarded_rooms import guarded_room
+from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE, STREAM_STATUS_COMPLETED, STREAM_STATUS_KEY
 from mindroom.requester_identity import (
     is_access_checked_requester_id,
     is_historical_managed_entity_id,

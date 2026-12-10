@@ -14,6 +14,7 @@ import pytest
 from nio import RoomSendResponse
 
 from mindroom import constants
+from mindroom import matrix_content_keys as content_keys
 from mindroom.command_registry import BUILTIN_COMMAND_REGISTRY, CommandRegistry, iter_module_commands
 from mindroom.commands.parsing import CommandType, builtin_command_specs, command_parser, get_command_help
 from mindroom.config.commit import ConfigCommit
@@ -21,7 +22,6 @@ from mindroom.config.main import ConfigRuntimeValidationError
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
 from mindroom.event_journal.models import EventClass, EventKind
-from mindroom.matrix import content_keys
 from mindroom.matrix.journal_ingress import _inbound_event
 from mindroom.matrix.thread_membership import ThreadMembershipLookupError
 from mindroom.matrix.users import AgentMatrixUser

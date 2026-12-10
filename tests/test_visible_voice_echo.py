@@ -20,7 +20,7 @@ from mindroom.constants import (
     VOICE_SOURCE_EVENT_ID_KEY,
 )
 from mindroom.inbound_turn_normalizer import InboundTurnNormalizer, _VoiceNormalizationResult
-from mindroom.matrix.content_keys import ROUTE_EVENT_TYPE
+from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE
 from mindroom.routing_judgment import ResponderSelection
 from mindroom.turn_policy import DispatchPlan, ResponseAction
 from mindroom.voice import visible_voice_echo

@@ -24,9 +24,9 @@ from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_MESSAGE_AFTER_RESPONSE, EVENT_MESSAGE_BEFORE_RESPONSE
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
-from mindroom.matrix.content_keys import TOOL_TRACE_CONTENT_KEY
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
+from mindroom.matrix_content_keys import TOOL_TRACE_CONTENT_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.post_response_effects import PostResponseEffectsDeps, PostResponseEffectsSupport
 from mindroom.reply_presentation import Segment

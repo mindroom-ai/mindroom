@@ -34,18 +34,18 @@ from mindroom.llm.events import ReportedCall, ToolCompleted, ToolStarted
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRequirement, ToolExecution
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, build_edit_event_content, edit_message_result
-from mindroom.matrix.content_keys import (
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_STREAMING,
-    STREAM_VISIBLE_BODY_KEY,
-)
 from mindroom.matrix.identity import MatrixID
 from mindroom.matrix.large_messages import calculate_event_size
 from mindroom.matrix.mentions import format_message_with_mentions
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.matrix_content_keys import (
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_STREAMING,
+    STREAM_VISIBLE_BODY_KEY,
+)
 from mindroom.message_target import MessageTarget
 from mindroom.reply_presentation import (
     _CANCELLED_RESPONSE_NOTE,

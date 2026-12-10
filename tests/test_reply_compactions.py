@@ -24,8 +24,8 @@ from mindroom.history.types import (
     CompactionOutcome,
     PendingIdleCompaction,
 )
-from mindroom.matrix.content_keys import COMPACTIONS_CONTENT_KEY
 from mindroom.matrix.large_messages import prepare_large_message
+from mindroom.matrix_content_keys import COMPACTIONS_CONTENT_KEY
 from tests.history_helpers import RecordingCompactionLifecycle
 from tests.test_large_messages import _UploadClient
 

@@ -18,6 +18,7 @@ from weakref import WeakValueDictionary
 import nio
 
 from mindroom import interactive, run_metadata_keys
+from mindroom import matrix_content_keys as content_keys
 from mindroom import reply_lifecycle as rl
 from mindroom.ai_run_metadata import build_terminal_note_ai_run_metadata_content, model_payload
 from mindroom.background_tasks import run_coroutine_until_complete
@@ -54,7 +55,6 @@ from mindroom.final_delivery import (
 )
 from mindroom.live_frames.frames import LIVE_CHECKPOINT_KEY
 from mindroom.logging_config import get_logger
-from mindroom.matrix import content_keys
 from mindroom.matrix.client_delivery import (
     DeliveredMatrixEvent,
     MatrixDeliveryFailure,

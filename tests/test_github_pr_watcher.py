@@ -45,9 +45,9 @@ from mindroom.event_sources import EventSourceRegistry
 from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
 from mindroom.journal_dispatch import _scheduled_trigger_as_message
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
-from mindroom.matrix.content_keys import SILENT_SCHEDULE_CLEARTEXT_KEY, SILENT_SCHEDULE_EVENT_TYPE
 from mindroom.matrix.provenance import stamped
 from mindroom.matrix.state import MatrixState
+from mindroom.matrix_content_keys import SILENT_SCHEDULE_CLEARTEXT_KEY, SILENT_SCHEDULE_EVENT_TYPE
 from mindroom.message_target import MessageTarget
 from mindroom.reactive_triggers import github_pr
 from mindroom.reactive_triggers.dispatch import check_reactive_source_access

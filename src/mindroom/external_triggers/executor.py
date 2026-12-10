@@ -11,10 +11,10 @@ from mindroom.external_triggers.models import HEARTBEAT_TRIGGER_KIND
 from mindroom.hooks.sender import send_matrix_message
 from mindroom.logging_config import get_logger
 from mindroom.matrix import message_builder
-from mindroom.matrix.content_keys import TRIGGER_HEALTH_KEY, TRIGGER_HEALTH_SOURCE_KIND
 from mindroom.matrix.mentions import format_entity_mention
 from mindroom.matrix.room_reconciliation import read_room_state
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT, TurnSource
+from mindroom.matrix_content_keys import TRIGGER_HEALTH_KEY, TRIGGER_HEALTH_SOURCE_KIND
 from mindroom.requester_identity import equivalent_requester_ids
 from mindroom.thread_tags import ThreadTagsPermissionError, reopen_thread_if_resolved
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions

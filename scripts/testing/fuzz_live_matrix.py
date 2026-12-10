@@ -53,7 +53,7 @@ import mindroom
 from mindroom.event_journal import turn_rows
 from mindroom.event_journal.identity import agent_of_principal, journal_principal_id, matrix_user_of_principal
 from mindroom.event_journal.schema import SQLITE_DIALECT, render
-from mindroom.matrix.content_keys import STREAM_STATUS_KEY
+from mindroom.matrix_content_keys import STREAM_STATUS_KEY
 from mindroom.prompts import AGENT_IDENTITY_CONTEXT_TEMPLATE
 from mindroom.reply_presentation import _RESTART_INTERRUPTED_RESPONSE_NOTE, INTERRUPTED_RESPONSE_NOTE
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY

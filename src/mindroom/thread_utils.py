@@ -21,14 +21,14 @@ from mindroom.constants import (
 from mindroom.contacts.turns import contact_room
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND, source_kind_from_content
 from mindroom.entity_resolution import entity_identity_registry, persisted_owner_matrix_id
-from mindroom.matrix.content_keys import (
+from mindroom.matrix.mentions import resolve_mentioned_user_ids_from_text
+from mindroom.matrix.room_membership import cached_joined_member_ids, room_membership_is_complete
+from mindroom.matrix.visible_body import skips_mentions, visible_content_from_content
+from mindroom.matrix_content_keys import (
     NON_TURN_META_NOTICE_CONTENT_KEYS,
     THREAD_SUMMARY_CONTENT_KEY,
     TODO_POKE_CONTENT_KEY,
 )
-from mindroom.matrix.mentions import resolve_mentioned_user_ids_from_text
-from mindroom.matrix.room_membership import cached_joined_member_ids, room_membership_is_complete
-from mindroom.matrix.visible_body import skips_mentions, visible_content_from_content
 from mindroom.requester_identity import is_human_requester_id, resolve_human_requester_alias
 
 if TYPE_CHECKING:

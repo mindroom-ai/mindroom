@@ -27,9 +27,9 @@ from mindroom.custom_tools.thread_resolution import ThreadResolutionTools
 from mindroom.event_journal.models import AdmissionFacts, IngestionBatchAdmission
 from mindroom.final_delivery import Completed, FinalDeliveryOutcome
 from mindroom.history.reply_compactions import ReplyCompactions
-from mindroom.matrix.content_keys import RESOLVED_IN_TURN_KEY, STREAM_STATUS_KEY, STREAM_STATUS_STREAMING
 from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
+from mindroom.matrix_content_keys import RESOLVED_IN_TURN_KEY, STREAM_STATUS_KEY, STREAM_STATUS_STREAMING
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration.thread_auto_reopen_runtime import ThreadAutoReopenCoordinator
 from mindroom.orchestrator import _MultiAgentOrchestrator

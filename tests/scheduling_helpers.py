@@ -12,9 +12,9 @@ import nio
 from mindroom.bot import AgentBot
 from mindroom.constants import ROUTER_AGENT_NAME, resolve_runtime_paths
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
-from mindroom.matrix.content_keys import SCHEDULED_TASK_EVENT_TYPE
 from mindroom.matrix.identity import MatrixID, managed_account_key
 from mindroom.matrix.state import MatrixState
+from mindroom.matrix_content_keys import SCHEDULED_TASK_EVENT_TYPE
 from mindroom.scheduling import runtime as scheduling_runtime
 from mindroom.scheduling.recurring_schedule import complete_recurring_occurrence
 from mindroom.scheduling.runtime import ScheduledTaskRuntime, _TaskRunner

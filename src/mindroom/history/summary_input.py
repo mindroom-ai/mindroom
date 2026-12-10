@@ -26,7 +26,7 @@ from mindroom.run_metadata_keys import (
 )
 from mindroom.timing import timed
 from mindroom.usage.storage import COMPACTED_REQUESTS_METADATA_KEY
-from mindroom.workflow_runs.constants import (
+from mindroom.workflow_constants import (
     WORKFLOW_PEER_ACK_SEQS,
     WORKFLOW_PEER_CONTINUED,
     WORKFLOW_PEER_CONTINUED_ANSWER,

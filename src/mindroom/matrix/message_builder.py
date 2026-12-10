@@ -19,16 +19,16 @@ from pygments.formatters.html import HtmlFormatter
 from pygments.lexers import get_lexer_by_name
 from pygments.util import ClassNotFound
 
-from mindroom.matrix.content_keys import (
+from mindroom.matrix.event_info import UNQUOTED_REPLY_RELATION_KEY
+from mindroom.matrix.identity import valid_matrix_server_name
+from mindroom.matrix.inline_dollar_math import match_inline_dollar
+from mindroom.matrix_content_keys import (
     EDIT_REPLACEMENT_ONLY_CONTENT_KEYS,
     SILENT_SCHEDULE_CLEARTEXT_KEY,
     SILENT_SCHEDULE_EVENT_TYPE,
     SILENT_SCHEDULE_RUN_CONTENT_KEY,
     SUPPRESS_PUSH_KEY,
 )
-from mindroom.matrix.event_info import UNQUOTED_REPLY_RELATION_KEY
-from mindroom.matrix.identity import valid_matrix_server_name
-from mindroom.matrix.inline_dollar_math import match_inline_dollar
 
 __all__ = [
     "DRAFT_ONLY_WAKE_INSTRUCTION",

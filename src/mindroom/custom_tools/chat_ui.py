@@ -23,12 +23,12 @@ from mindroom.matrix.client_delivery import (
     send_message_result,
     upload_media_bytes_as_mxc,
 )
-from mindroom.matrix.content_keys import UI_ACTION_CONTENT_KEY
 from mindroom.matrix.identity import parse_historical_matrix_user_id
 from mindroom.matrix.large_messages import EDIT_MESSAGE_SIZE_LIMIT, calculate_event_size
 from mindroom.matrix.message_builder import build_message_content
 from mindroom.matrix.message_content import resolve_event_source_content
 from mindroom.matrix.provenance import TurnOutput, stamped
+from mindroom.matrix_content_keys import UI_ACTION_CONTENT_KEY
 from mindroom.path_confinement import read_regular_file_within_root
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.context_scope import get_tool_runtime_context

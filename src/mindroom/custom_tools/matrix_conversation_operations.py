@@ -29,7 +29,6 @@ from mindroom.matrix.client_visible_messages import (
     resolve_latest_visible_messages,
     trusted_visible_sender_ids,
 )
-from mindroom.matrix.content_keys import STREAM_VISIBLE_BODY_KEY, SUPPRESS_PUSH_KEY
 from mindroom.matrix.conversation_reads import complete_thread_history
 from mindroom.matrix.guarded_rooms import allowed_send
 from mindroom.matrix.inline_media import strip_inline_media_from_content
@@ -38,6 +37,7 @@ from mindroom.matrix.message_builder import build_reaction_content
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.thread_fork_access import authorize_cross_room_fork_access
 from mindroom.matrix.thread_forks import with_fork_prefix
+from mindroom.matrix_content_keys import STREAM_VISIBLE_BODY_KEY, SUPPRESS_PUSH_KEY
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.thread_summary.notices import set_initial_thread_summary
 from mindroom.tool_system.events import body_without_tool_markers, has_tool_trace, strip_visible_tool_markers

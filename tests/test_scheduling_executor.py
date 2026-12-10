@@ -19,7 +19,7 @@ from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.hooks.types import EVENT_SCHEDULE_FIRED
 from mindroom.matrix.client_delivery import MatrixDeliveryFailure, MatrixDeliveryFailureKind
-from mindroom.matrix.content_keys import (
+from mindroom.matrix_content_keys import (
     SCHEDULED_HISTORY_LIMIT_KEY,
     SILENT_SCHEDULE_CLEARTEXT_KEY,
     SILENT_SCHEDULE_EVENT_TYPE,

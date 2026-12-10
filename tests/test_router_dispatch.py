@@ -19,9 +19,9 @@ from mindroom.constants import ATTACHMENT_IDS_KEY, ORIGINAL_SENDER_KEY, SOURCE_K
 from mindroom.conversation_resolver import MessageContext
 from mindroom.dispatch_handoff import PreparedIngress, prepare_media_ingress
 from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND
-from mindroom.matrix.content_keys import ROUTE_EVENT_TYPE, SCHEDULED_HISTORY_LIMIT_KEY
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE, SCHEDULED_HISTORY_LIMIT_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnMode
 from mindroom.router.relay import execute_router_relay

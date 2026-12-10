@@ -40,7 +40,7 @@ from mindroom.hooks.context import HookBindings, MessageEnvelope
 from mindroom.hooks.registry import HookRegistry
 from mindroom.ingress_validation import IngressValidator
 from mindroom.journal_dispatch import _route_as_message
-from mindroom.matrix.content_keys import ROUTE_EVENT_TYPE
+from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE
 from mindroom.matrix_rtc.call_tools import _TEXT_CHAT_REQUIRED_MESSAGE, _refuse_text_chat_functions
 from mindroom.message_target import MessageTarget
 from mindroom.reactive_triggers.models import (

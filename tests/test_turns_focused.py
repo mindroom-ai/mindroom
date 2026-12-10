@@ -29,6 +29,7 @@ from pydantic import ValidationError
 from structlog.testing import capture_logs
 
 from mindroom import constants, interactive, run_metadata_keys
+from mindroom import matrix_content_keys as content_keys
 from mindroom.ai_policy import AIPolicyError
 from mindroom.ai_runtime import queued_message_signal_context, queued_notice_after_tool_batch
 from mindroom.authorization import ReplyMembershipPendingError
@@ -116,10 +117,8 @@ from mindroom.journal_dispatch import JournalCallbacks, JournalDispatcher, _rout
 from mindroom.llm.media import Audio
 from mindroom.llm.messages import Message
 from mindroom.logging_config import get_logger
-from mindroom.matrix import content_keys
 from mindroom.matrix.client_delivery import build_edit_event_content
 from mindroom.matrix.client_visible_messages import RawRoomEventResponse
-from mindroom.matrix.content_keys import DURABLE_DELIVERY_ID_KEY
 from mindroom.matrix.conversation_reads import ConversationReader  # noqa: TC001
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.matrix.large_messages import prepare_large_message
@@ -129,6 +128,7 @@ from mindroom.matrix.room_history_reads import UnresolvedOpaqueRoomHistoryError
 from mindroom.matrix.segmented_messages import segment_matrix_content
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.thread_membership import ThreadMembershipLookupError
+from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnGate, MidTurnMode
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage

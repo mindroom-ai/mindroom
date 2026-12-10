@@ -14,7 +14,7 @@ from mindroom.constants import (
     SOURCE_KIND_KEY,
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
 )
-from mindroom.matrix.content_keys import SCHEDULED_HISTORY_LIMIT_KEY, SILENT_SCHEDULE_CLEARTEXT_KEY
+from mindroom.matrix_content_keys import SCHEDULED_HISTORY_LIMIT_KEY, SILENT_SCHEDULE_CLEARTEXT_KEY
 
 __all__ = [
     "ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND",

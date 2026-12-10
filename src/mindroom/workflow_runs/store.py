@@ -25,7 +25,7 @@ from mindroom.turn_restrictions import (
     decode_stored_turn_restrictions,
     encode_stored_turn_restrictions,
 )
-from mindroom.workflow_runs.constants import workflow_agent_scratch_dir, workflow_runs_dir
+from mindroom.workflow_constants import workflow_agent_scratch_dir, workflow_runs_dir
 from mindroom.workflow_runs.models import (
     LIVE_NODE_STATES,
     LIVE_RUN_STATES,

@@ -19,7 +19,6 @@ from mindroom.matrix.client_visible_messages import (
     resolve_visible_event_source,
     thread_root_body_preview,
 )
-from mindroom.matrix.content_keys import ROUTE_REVISION_KEY, STREAM_STATUS_KEY, STREAM_WARMUP_SUFFIX_KEY
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.message_content import (
     _download_mxc_text,
@@ -34,6 +33,7 @@ from mindroom.matrix.visible_body import (
     visible_body_from_event_source,
     visible_content_from_content,
 )
+from mindroom.matrix_content_keys import ROUTE_REVISION_KEY, STREAM_STATUS_KEY, STREAM_WARMUP_SUFFIX_KEY
 from mindroom.tool_system.events import ToolTraceEntry, build_tool_trace_content
 from tests.identity_helpers import persist_entity_accounts
 from tests.matrix_state_helpers import save_matrix_state

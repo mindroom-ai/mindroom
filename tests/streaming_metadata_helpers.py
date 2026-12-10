@@ -21,9 +21,9 @@ from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelIdentity, TextDelta, TurnCompleted, UsageReported
 from mindroom.llm.usage import MessageMetrics
-from mindroom.matrix.content_keys import STREAM_STATUS_KEY
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix.visible_body import visible_content_from_content
+from mindroom.matrix_content_keys import STREAM_STATUS_KEY
 from mindroom.providers.identity import model_identity
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.tool_system.authoring import Toolkit

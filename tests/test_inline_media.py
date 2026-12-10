@@ -27,12 +27,6 @@ from mindroom.matrix.client_delivery import (
     send_message_outcome,
 )
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
-from mindroom.matrix.content_keys import (
-    INLINE_MEDIA_CONTENT_KEY,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_STREAMING,
-    TOOL_TRACE_CONTENT_KEY,
-)
 from mindroom.matrix.encrypted_file import encrypted_file_content_from_values
 from mindroom.matrix.inline_media import _REGISTRY, attach_inline_media, register_inline_media
 from mindroom.matrix.large_messages import prepare_large_message
@@ -41,6 +35,12 @@ from mindroom.matrix.provenance import FrozenContent
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 from mindroom.matrix.segmented_messages import segment_matrix_content
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
+from mindroom.matrix_content_keys import (
+    INLINE_MEDIA_CONTENT_KEY,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_STREAMING,
+    TOOL_TRACE_CONTENT_KEY,
+)
 from mindroom.message_target import MessageTarget
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY

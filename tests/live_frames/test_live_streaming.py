@@ -28,15 +28,15 @@ from mindroom.llm.events import ReportedCall, ToolCompleted, ToolProgress, ToolS
 from mindroom.llm.provider import ReasoningDelta, TextDelta
 from mindroom.llm.provider import TextDelta as ProviderTextDelta
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
-from mindroom.matrix.content_keys import (
+from mindroom.matrix.mentions import visible_markdown
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
+from mindroom.matrix.visible_body import visible_content_from_content
+from mindroom.matrix_content_keys import (
     COMPACTIONS_CONTENT_KEY,
     STREAM_STATUS_COMPLETED,
     STREAM_STATUS_KEY,
     STREAM_STATUS_STREAMING,
 )
-from mindroom.matrix.mentions import visible_markdown
-from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
-from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.message_target import MessageTarget
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import PROGRESS_PLACEHOLDER, Presentation, Segment, after_restart, render_body

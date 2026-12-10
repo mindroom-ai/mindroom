@@ -35,9 +35,9 @@ from mindroom.event_sources import EventSourceAccessDenial, EventSourceRegistry
 from mindroom.interactive_models import InteractivePrompt, interactive_prompt_content
 from mindroom.matrix import room_thread_reads
 from mindroom.matrix.client_visible_messages import RawRoomEventResponse, ResolvedVisibleMessage, latest_visible_sources
-from mindroom.matrix.content_keys import ROOM_THREAD_MODE_EVENT_TYPE
 from mindroom.matrix.room_thread_pages import RoomThreadsPageError
 from mindroom.matrix.state import MatrixState
+from mindroom.matrix_content_keys import ROOM_THREAD_MODE_EVENT_TYPE
 from mindroom.message_target import MessageTarget
 from mindroom.reactive_triggers.store import ReactiveTriggerStore
 from mindroom.tool_system.metadata import get_tool_by_name

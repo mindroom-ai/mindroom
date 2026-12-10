@@ -54,8 +54,8 @@ from mindroom.tool_system.tool_schema import closed_parameters, validated_entryp
 from mindroom.tool_system.worker_routing import durable_conversation_scope
 from mindroom.tools.native_helpers import validate_action_params
 from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - the tool schema reads it at runtime.
+from mindroom.workflow_constants import WORKFLOW_SCOPE_RECEIPT_PREFIX
 from mindroom.workflow_runs.answers import handle_workflow_answer
-from mindroom.workflow_runs.constants import WORKFLOW_SCOPE_RECEIPT_PREFIX
 from mindroom.workflow_runs.limits import (
     WorkflowLimits,
     ceiling,

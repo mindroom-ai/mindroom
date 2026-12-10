@@ -29,12 +29,12 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import current_execution_identity, live_runtime_config
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.tool_hooks import given_secret_masker, implicit_tool_read_allowed
-from mindroom.workflow_runs import peers
-from mindroom.workflow_runs.constants import (
+from mindroom.workflow_constants import (
     WORKFLOW_PEER_ACK_SEQS,
     WORKFLOW_PEER_CONTINUED,
     WORKFLOW_PEER_CONTINUED_ANSWER,
 )
+from mindroom.workflow_runs import peers
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator

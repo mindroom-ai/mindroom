@@ -38,7 +38,8 @@ from mindroom.llm.errors import STREAM_STALLED, ProviderUnavailable
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunStatus
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
-from mindroom.matrix.content_keys import (
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
+from mindroom.matrix_content_keys import (
     STREAM_STATUS_APPROVAL_PENDING,
     STREAM_STATUS_CANCELLED,
     STREAM_STATUS_COMPLETED,
@@ -46,7 +47,6 @@ from mindroom.matrix.content_keys import (
     STREAM_STATUS_PENDING,
     STREAM_STATUS_STREAMING,
 )
-from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.message_target import MessageTarget
 from mindroom.providers.identity import model_identity
 from mindroom.reply_lifecycle import NoteKind

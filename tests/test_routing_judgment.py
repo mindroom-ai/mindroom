@@ -23,7 +23,7 @@ from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.judgment.typesafe import _PINNED_MODEL
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
-from mindroom.matrix.content_keys import THREAD_SUMMARY_CONTENT_KEY
+from mindroom.matrix_content_keys import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.routing_judgment import ResponderSelection, judge_thread_responder
 from mindroom.thread_models import set_thread_model_override
 from mindroom.thread_utils import get_last_thread_responder

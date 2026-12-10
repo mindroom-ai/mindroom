@@ -33,7 +33,8 @@ from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelIdentity, TextDelta, TurnCompleted, UsageReported
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import MessageMetrics, RunMetrics, TokenCounts
-from mindroom.matrix.content_keys import (
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
+from mindroom.matrix_content_keys import (
     STREAM_STATUS_APPROVAL_PENDING,
     STREAM_STATUS_CANCELLED,
     STREAM_STATUS_COMPLETED,
@@ -41,7 +42,6 @@ from mindroom.matrix.content_keys import (
     STREAM_STATUS_PENDING,
     STREAM_STATUS_STREAMING,
 )
-from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.reply_ai_run_progress import ReplyAiRunProgress
@@ -55,7 +55,7 @@ from mindroom.session_storage.types import ConversationSession
 from mindroom.streaming import _StreamingResponse
 from mindroom.teams.leader import seed_team_resume_ai_run
 from mindroom.tool_system.authoring import Toolkit
-from mindroom.workflow_runs.constants import WORKFLOW_RECEIPT_PREFIX
+from mindroom.workflow_constants import WORKFLOW_RECEIPT_PREFIX
 from tests.approval_continuation_helpers import approval_continuation, dispatch_approval
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.response_runner_helpers import _plain_request, _target

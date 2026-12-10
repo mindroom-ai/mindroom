@@ -31,14 +31,6 @@ from mindroom.constants import (
 from mindroom.interactive import parse_and_format_interactive
 from mindroom.matrix.client_delivery import edit_message_result
 from mindroom.matrix.client_session import MindRoomAsyncClient, _MatrixTransportShutdownError
-from mindroom.matrix.content_keys import (
-    CALL_TRANSCRIPT_CONTENT_KEY,
-    ROUTE_EVENT_TYPE,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_STREAMING,
-    STREAM_WARMUP_SUFFIX_KEY,
-)
-from mindroom.matrix.content_keys import TOOL_TRACE_CONTENT_KEY as _TOOL_TRACE_KEY
 from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
 from mindroom.matrix.large_messages import (
     _MATRIX_EVENT_HARD_LIMIT,
@@ -61,6 +53,14 @@ from mindroom.matrix.media import parse_matrix_media_event_source
 from mindroom.matrix.message_builder import markdown_to_html
 from mindroom.matrix.message_content import extract_and_resolve_message
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
+from mindroom.matrix_content_keys import (
+    CALL_TRANSCRIPT_CONTENT_KEY,
+    ROUTE_EVENT_TYPE,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_STREAMING,
+    STREAM_WARMUP_SUFFIX_KEY,
+)
+from mindroom.matrix_content_keys import TOOL_TRACE_CONTENT_KEY as _TOOL_TRACE_KEY
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.tool_system.events import tool_markers_out_of_text
 from tests.runtime_fixture_helpers import (

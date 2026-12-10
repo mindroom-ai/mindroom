@@ -7,8 +7,8 @@ from typing import Any
 
 import pytest
 
-from mindroom.matrix.content_keys import SILENT_SCHEDULE_RUN_CONTENT_KEY, TOOL_TRACE_CONTENT_KEY
 from mindroom.matrix.large_messages import fit_silent_run_content
+from mindroom.matrix_content_keys import SILENT_SCHEDULE_RUN_CONTENT_KEY, TOOL_TRACE_CONTENT_KEY
 
 
 @pytest.mark.parametrize("args_length", [10, 3_000])

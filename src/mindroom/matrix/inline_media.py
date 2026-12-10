@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from threading import Lock
 from typing import Any
 
-from mindroom.matrix.content_keys import INLINE_MEDIA_CONTENT_KEY
+from mindroom.matrix_content_keys import INLINE_MEDIA_CONTENT_KEY
 
 __all__ = [
     "attach_inline_media",

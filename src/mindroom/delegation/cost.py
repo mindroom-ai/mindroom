@@ -18,7 +18,7 @@ from mindroom.run_metadata_keys import (
     SUBAGENT_COST_RUN_METADATA_KEY,
     SUBAGENT_RECEIPTS_RUN_METADATA_KEY,
 )
-from mindroom.workflow_runs.constants import WORKFLOW_RECEIPT_PREFIX, WORKFLOW_SCOPE_RECEIPT_PREFIX
+from mindroom.workflow_constants import WORKFLOW_RECEIPT_PREFIX, WORKFLOW_SCOPE_RECEIPT_PREFIX
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Iterator, Mapping

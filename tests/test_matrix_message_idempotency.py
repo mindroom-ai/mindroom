@@ -18,8 +18,8 @@ from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.delegation.lifecycle import child_run_context, start_child_turn
 from mindroom.durable_write import write_json_file_durable
 from mindroom.file_locks import async_exclusive_file_lock
-from mindroom.matrix.content_keys import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.matrix.state import matrix_state_for_runtime
+from mindroom.matrix_content_keys import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_restrictions import (
     _MALFORMED_TURN_RESTRICTIONS,

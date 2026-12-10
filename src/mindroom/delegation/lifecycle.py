@@ -88,7 +88,7 @@ from mindroom.tool_system.tool_environment import shell_scratch_scope
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
 from mindroom.workers.placements import dedicated_worker_placement
-from mindroom.workflow_runs.constants import (
+from mindroom.workflow_constants import (
     WORKFLOW_PEER_CONTINUED,
     WORKFLOW_PEER_CONTINUED_ANSWER,
     workflow_agent_scratch_dir,

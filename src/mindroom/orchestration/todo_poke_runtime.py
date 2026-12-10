@@ -30,8 +30,8 @@ from mindroom.entity_resolution import (
 from mindroom.logging_config import get_logger
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.client_room_admin import get_joined_rooms
-from mindroom.matrix.content_keys import TODO_POKE_CONTENT_KEY
 from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix_content_keys import TODO_POKE_CONTENT_KEY
 from mindroom.requester_identity import is_human_requester_id, mindroom_user_id
 from mindroom.scheduling.tasks import pending_schedule_thread_ids_from_state
 from mindroom.thread_workflow import suppressed_lifecycle_thread_ids

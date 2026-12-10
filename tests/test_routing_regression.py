@@ -33,10 +33,10 @@ from mindroom.history.types import HistoryScope
 from mindroom.hooks.context import MessageEnvelope
 from mindroom.journal_dispatch import _route_as_message
 from mindroom.knowledge.utils import _KnowledgeResolution
-from mindroom.matrix.content_keys import ROUTE_EVENT_TYPE, ROUTE_PROMPT_STRUCTURED_KEY
 from mindroom.matrix.identity import MatrixID, managed_account_key
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE, ROUTE_PROMPT_STRUCTURED_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration.entity_fleet import EntityStartResults
 from mindroom.orchestrator import _MultiAgentOrchestrator

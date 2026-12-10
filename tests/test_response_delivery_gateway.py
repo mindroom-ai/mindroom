@@ -64,15 +64,6 @@ from mindroom.history.types import CompactionLifecycleFailure, CompactionLifecyc
 from mindroom.hooks.context import ResponseDraft
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, MatrixDeliveryFailure, MatrixDeliveryFailureKind
 from mindroom.matrix.client_session import MindRoomAsyncClient, matrix_client_config
-from mindroom.matrix.content_keys import (
-    DURABLE_DELIVERY_ID_KEY,
-    ROUTE_EVENT_TYPE,
-    SILENT_SCHEDULE_EVENT_TYPE,
-    SILENT_SCHEDULE_NO_REPLY_TOKEN,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_KEY,
-    TOOL_TRACE_CONTENT_KEY,
-)
 from mindroom.matrix.large_messages import (
     _MATRIX_EVENT_HARD_LIMIT,
     _calculate_delivery_event_size,
@@ -82,6 +73,15 @@ from mindroom.matrix.large_messages import (
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.room_history_reads import UnresolvedOpaqueRoomHistoryError
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
+from mindroom.matrix_content_keys import (
+    DURABLE_DELIVERY_ID_KEY,
+    ROUTE_EVENT_TYPE,
+    SILENT_SCHEDULE_EVENT_TYPE,
+    SILENT_SCHEDULE_NO_REPLY_TOKEN,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_KEY,
+    TOOL_TRACE_CONTENT_KEY,
+)
 from mindroom.message_target import MessageTarget
 from mindroom.reply_lifecycle import NoteKind
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage

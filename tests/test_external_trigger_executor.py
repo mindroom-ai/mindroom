@@ -30,16 +30,16 @@ from mindroom.external_triggers.executor import (
 from mindroom.external_triggers.models import ExternalTriggerPayload
 from mindroom.external_triggers.store import ExternalTriggerTarget, TriggerDeliverySnapshot
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
-from mindroom.matrix.content_keys import (
+from mindroom.matrix.identity import managed_account_key
+from mindroom.matrix.provenance import stamped
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
+from mindroom.matrix.state import MatrixState
+from mindroom.matrix_content_keys import (
     SILENT_SCHEDULE_CLEARTEXT_KEY,
     SILENT_SCHEDULE_EVENT_TYPE,
     SILENT_SCHEDULE_RUN_CONTENT_KEY,
     SUPPRESS_PUSH_KEY,
 )
-from mindroom.matrix.identity import managed_account_key
-from mindroom.matrix.provenance import stamped
-from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
-from mindroom.matrix.state import MatrixState
 from mindroom.thread_tags import ThreadTagsError, ThreadTagsPermissionError, reopen_thread_if_resolved
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, turn_restrictions_from_trusted_content
 from tests.matrix_state_helpers import save_matrix_state

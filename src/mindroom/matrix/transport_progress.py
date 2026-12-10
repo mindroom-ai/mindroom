@@ -29,7 +29,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, cast
 
 from mindroom.event_journal.projection import replacement_target, visible_content
-from mindroom.matrix.content_keys import (
+from mindroom.matrix_content_keys import (
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
     STREAM_STATUS_STREAMING,

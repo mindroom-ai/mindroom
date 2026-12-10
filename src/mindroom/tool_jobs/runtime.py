@@ -65,7 +65,7 @@ from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.progress import LatestProgress, shown_progress, tool_progress_reporter
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, parse_tool_execution_identity_payload
 from mindroom.turn_restrictions import TurnRestrictions, from_legacy_hook_source, parse_turn_restrictions
-from mindroom.workflow_runs.constants import (
+from mindroom.workflow_constants import (
     JOB_ACKNOWLEDGED_BY_KEY,
     WORKFLOW_RECEIPT_PREFIX,
     WORKFLOW_SCOPE_RECEIPT_PREFIX,

@@ -59,17 +59,17 @@ from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.hooks.execution import bot_judgment_observation
 from mindroom.judgment.cold_cache import idle_seconds_before_turn, select_cold_cache_model
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
-from mindroom.matrix.content_keys import (
-    COMPACTIONS_CONTENT_KEY,
-    RESOLVED_IN_TURN_KEY,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_PENDING,
-)
 from mindroom.matrix.conversation_hydration import ConversationReadError
 from mindroom.matrix.guarded_rooms import allowed_send, guarded_room
 from mindroom.matrix.presence import should_use_streaming
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT, TurnOutput
 from mindroom.matrix.thread_forks import fork_parent_scopes
+from mindroom.matrix_content_keys import (
+    COMPACTIONS_CONTENT_KEY,
+    RESOLVED_IN_TURN_KEY,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_PENDING,
+)
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn_judgment import create_mid_turn_gate
 from mindroom.orchestration.runtime import log_cancelled_response

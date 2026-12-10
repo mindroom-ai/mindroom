@@ -71,7 +71,10 @@ from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import TextDelta, TurnCompleted, UsageReported
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.llm.usage import MessageMetrics
-from mindroom.matrix.content_keys import (
+from mindroom.matrix.large_messages import fits_one_event
+from mindroom.matrix.users import AgentMatrixUser
+from mindroom.matrix.visible_body import visible_content_from_content
+from mindroom.matrix_content_keys import (
     SILENT_SCHEDULE_CLEARTEXT_KEY,
     SILENT_SCHEDULE_EVENT_TYPE,
     SILENT_SCHEDULE_RUN_CONTENT_KEY,
@@ -82,9 +85,6 @@ from mindroom.matrix.content_keys import (
     SUPPRESS_PUSH_KEY,
     TOOL_TRACE_CONTENT_KEY,
 )
-from mindroom.matrix.large_messages import fits_one_event
-from mindroom.matrix.users import AgentMatrixUser
-from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.message_target import MessageTarget
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_run
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage

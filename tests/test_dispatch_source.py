@@ -26,7 +26,7 @@ from mindroom.dispatch_source import (
     source_kind_allows_trusted_original_sender,
     source_kind_bypasses_coalescing,
 )
-from mindroom.matrix.content_keys import SCHEDULED_HISTORY_LIMIT_KEY
+from mindroom.matrix_content_keys import SCHEDULED_HISTORY_LIMIT_KEY
 
 
 @pytest.mark.parametrize(

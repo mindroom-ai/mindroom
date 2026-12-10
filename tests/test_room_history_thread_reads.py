@@ -14,14 +14,14 @@ import pytest
 from aiohttp import ClientConnectionError
 
 from mindroom.matrix import room_thread_reads as reads
-from mindroom.matrix.content_keys import (
+from mindroom.matrix.room_thread_pages import RoomThreadsPageError, ThreadRootEvent
+from mindroom.matrix.room_thread_reads import enumerate_room_thread_root_ids
+from mindroom.matrix_content_keys import (
     CALL_CONTENT_KEY,
     CONVERSATION_CONTENT_KEY,
     ROOM_THREAD_MODE_EVENT_TYPE,
     ROUTE_EVENT_TYPE,
 )
-from mindroom.matrix.room_thread_pages import RoomThreadsPageError, ThreadRootEvent
-from mindroom.matrix.room_thread_reads import enumerate_room_thread_root_ids
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

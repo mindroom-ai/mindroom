@@ -298,9 +298,9 @@ def test_participation_state_has_no_framework_dependencies() -> None:
 @pytest.mark.parametrize(
     ("module", "forbidden"),
     [
-        ("mindroom.workflow_runs.constants", ("mindroom.constants",)),
+        ("mindroom.workflow_constants", ("mindroom.constants",)),
         ("mindroom.run_metadata_keys", ("mindroom.constants",)),
-        ("mindroom.matrix.content_keys", ("mindroom.constants",)),
+        ("mindroom.matrix_content_keys", ("mindroom.constants",)),
         (
             "mindroom.constants",
             ("mindroom.workflow_runs", "mindroom.run_metadata_keys", "mindroom.matrix"),

@@ -42,7 +42,6 @@ from mindroom.inbound_turn_normalizer import (
     TextNormalizationRequest,
 )
 from mindroom.matrix.client_visible_messages import extract_visible_edit_body
-from mindroom.matrix.content_keys import ROUTE_REVISION_KEY, ROUTE_TEAM_OWNER_KEY
 from mindroom.matrix.event_info import EventInfo, origin_server_ts_from_event_source
 from mindroom.matrix.guarded_rooms import send_refused
 from mindroom.matrix.media import (
@@ -57,6 +56,7 @@ from mindroom.matrix.message_content import is_v2_sidecar_text_preview
 from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.matrix.thread_membership import RelatedEventUnavailableError, ThreadMembershipLookupError
 from mindroom.matrix.transport_progress import is_unfinished_reply
+from mindroom.matrix_content_keys import ROUTE_REVISION_KEY, ROUTE_TEAM_OWNER_KEY
 from mindroom.mid_turn import mid_turn_mode
 from mindroom.model_selection import model_selection_names_runtime, model_selection_targets_other_runtime
 from mindroom.thread_utils import (

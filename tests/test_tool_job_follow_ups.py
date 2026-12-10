@@ -35,8 +35,8 @@ from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.types import HistoryScope
-from mindroom.matrix.content_keys import CONVERSATION_CONTENT_KEY
 from mindroom.matrix.provenance import stamped
+from mindroom.matrix_content_keys import CONVERSATION_CONTENT_KEY
 from mindroom.reply_presentation import Presentation, encode_presentation
 from mindroom.reply_scope import SpanHandle, SpanSlot, _current_slot
 from mindroom.response_lifecycle import ResponseLifecycleCoordinator, _Conversation

@@ -8,11 +8,11 @@ from typing import TYPE_CHECKING, Any
 
 import nio
 
-from mindroom.matrix.content_keys import ROUTE_EVENT_TYPE, SILENT_SCHEDULE_EVENT_TYPE
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.room_thread_pages import (
     ROOM_HISTORY_MESSAGE_TYPES,
 )
+from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE, SILENT_SCHEDULE_EVENT_TYPE
 from mindroom.tool_system.events import tool_markers_in_text
 
 if TYPE_CHECKING:

@@ -18,7 +18,9 @@ from mindroom.constants import (
     VOICE_RAW_AUDIO_FALLBACK_KEY,
     VOICE_TRANSCRIPT_KEY,
 )
-from mindroom.matrix.content_keys import (
+from mindroom.matrix.identity import try_parse_historical_matrix_user_id
+from mindroom.matrix.provenance import stamped
+from mindroom.matrix_content_keys import (
     ROUTE_DISPOSITION_KEY,
     ROUTE_EVENT_TYPE,
     ROUTE_HAS_MEDIA_KEY,
@@ -35,8 +37,6 @@ from mindroom.matrix.content_keys import (
     SILENT_SCHEDULE_RUN_CONTENT_KEY,
     SUPPRESS_PUSH_KEY,
 )
-from mindroom.matrix.identity import try_parse_historical_matrix_user_id
-from mindroom.matrix.provenance import stamped
 from mindroom.turn_record import SourceDisposition
 from mindroom.turn_restrictions import turn_restrictions_from_trusted_content
 

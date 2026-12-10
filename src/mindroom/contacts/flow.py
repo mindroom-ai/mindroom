@@ -58,9 +58,9 @@ from mindroom.matrix.client_room_admin import (
     invite_to_room,
     kick_from_room,
 )
-from mindroom.matrix.content_keys import CONVERSATION_CONTENT_KEY
 from mindroom.matrix.message_builder import build_message_content
 from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix_content_keys import CONVERSATION_CONTENT_KEY
 from mindroom.requester_identity import resolve_human_requester_alias
 from mindroom.turn_restrictions import DENY_ALL, TurnRestrictions
 

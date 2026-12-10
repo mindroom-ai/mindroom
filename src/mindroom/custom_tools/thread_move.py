@@ -24,7 +24,6 @@ from mindroom.matrix.client_delivery import (
     send_message_result,
 )
 from mindroom.matrix.client_room_admin import get_room_members
-from mindroom.matrix.content_keys import INLINE_MEDIA_CONTENT_KEY, TOOL_TRACE_CONTENT_KEY, UNFINISHED_REPLY_STATUSES
 from mindroom.matrix.conversation_reads import complete_thread_history
 from mindroom.matrix.identity import MatrixID
 from mindroom.matrix.inline_media import copy_referenced_inline_media, register_inline_media
@@ -33,6 +32,7 @@ from mindroom.matrix.member_display_names import room_member_display_names
 from mindroom.matrix.message_builder import build_thread_relation
 from mindroom.matrix.provenance import TurnOutput, stamped
 from mindroom.matrix.sidecar_content import holds_unresolved_sidecar
+from mindroom.matrix_content_keys import INLINE_MEDIA_CONTENT_KEY, TOOL_TRACE_CONTENT_KEY, UNFINISHED_REPLY_STATUSES
 from mindroom.requester_identity import is_historical_managed_entity_id
 from mindroom.thread_tags import (
     RESOLVED_THREAD_TAG,

@@ -14,7 +14,7 @@ from mindroom.constants import DEFAULT_TOOL_TRACE_PREVIEW_LIMITS, MAX_TOOL_TRACE
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.provider import ReasoningDelta, TextDelta
 from mindroom.logging_config import get_logger
-from mindroom.matrix.content_keys import (
+from mindroom.matrix_content_keys import (
     DURABLE_DELIVERY_ID_KEY,
     NONTERMINAL_STREAM_STATUSES,
     STREAM_STATUS_KEY,

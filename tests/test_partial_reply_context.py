@@ -22,7 +22,8 @@ from mindroom.history.interrupted_replay import (
     _render_interrupted_replay_content,
 )
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage, _stream_status_from_content
-from mindroom.matrix.content_keys import (
+from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
+from mindroom.matrix_content_keys import (
     COMPACTION_NOTICE_CONTENT_KEY,
     COMPACTIONS_CONTENT_KEY,
     SKILL_REVIEW_NOTICE_CONTENT_KEY,
@@ -36,7 +37,6 @@ from mindroom.matrix.content_keys import (
     THREAD_SUMMARY_CONTENT_KEY,
     UI_ACTION_CONTENT_KEY,
 )
-from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.reply_presentation import (
     _CANCELLED_RESPONSE_NOTE,

@@ -11,6 +11,7 @@ import nio  # type: ignore[import-untyped]
 import pytest
 
 from mindroom import constants
+from mindroom import matrix_content_keys as content_keys
 from mindroom.coalescing.batch import PendingEvent, build_prepared_turn, requester_coalescing_key
 from mindroom.config.triggers import GitHubEventSourceConfig
 from mindroom.conversation_resolver import MessageContext
@@ -22,7 +23,6 @@ from mindroom.dispatch_source import (
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
 )
 from mindroom.journal_dispatch import _route_as_message
-from mindroom.matrix import content_keys
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.media import is_matrix_media_dispatch_event
 from mindroom.matrix.message_content import MXC_TEXT_MAX_BYTES

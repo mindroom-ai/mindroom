@@ -8,8 +8,8 @@ from unittest.mock import AsyncMock
 import pytest
 
 from mindroom.constants import SKIP_MENTIONS_KEY
-from mindroom.matrix.content_keys import CALL_TRANSCRIPT_CONTENT_KEY
 from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix_content_keys import CALL_TRANSCRIPT_CONTENT_KEY
 from mindroom.matrix_rtc import call_writeback
 from mindroom.matrix_rtc.call_origin import CallOrigin
 from mindroom.matrix_rtc.call_writeback import _CallWriteback, format_call_writeback, post_call_writeback

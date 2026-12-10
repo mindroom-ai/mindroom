@@ -78,7 +78,6 @@ from mindroom.inbound_turn_normalizer import (
 )
 from mindroom.llm.media import Audio
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
-from mindroom.matrix.content_keys import STREAM_STATUS_KEY, STREAM_STATUS_STREAMING
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.journal_ingress import _inbound_event
 from mindroom.matrix.media import is_matrix_media_dispatch_event
@@ -90,6 +89,7 @@ from mindroom.matrix.thread_diagnostics import (
 )
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.matrix_content_keys import STREAM_STATUS_KEY, STREAM_STATUS_STREAMING
 from mindroom.message_target import MessageTarget
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.response_payload_preparation import ResponsePayloadPreparer

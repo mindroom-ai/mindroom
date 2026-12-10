@@ -52,7 +52,7 @@ from mindroom.tool_jobs.runtime import (
 )
 from mindroom.tool_system.progress import report_tool_progress
 from mindroom.tool_system.runtime_context import tool_runtime_context
-from mindroom.workflow_runs.constants import JOB_ACKNOWLEDGED_BY_KEY
+from mindroom.workflow_constants import JOB_ACKNOWLEDGED_BY_KEY
 from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths
 from tests.tool_job_helpers import (
     JOB_TEST_TIMEOUT,

@@ -26,9 +26,9 @@ from mindroom.constants import (
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND, VOICE_SOURCE_KIND
 from mindroom.history.types import HistoryScope
 from mindroom.llm.media import Audio
-from mindroom.matrix.content_keys import ROUTE_EVENT_TYPE, ROUTE_PROMPT_STRUCTURED_KEY, ROUTE_VOICE_TRANSCRIPTS_KEY
 from mindroom.matrix.identity import MatrixID
 from mindroom.matrix.thread_history_result import thread_history_result
+from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE, ROUTE_PROMPT_STRUCTURED_KEY, ROUTE_VOICE_TRANSCRIPTS_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.routing_judgment import ResponderSelection
 from mindroom.turn_policy import DispatchPlan

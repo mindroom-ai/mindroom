@@ -14,7 +14,7 @@ from mindroom.approval.continuation_rules import Resumed, next_step
 from mindroom.approval.response import continuation_target
 from mindroom.event_journal.approval_continuations import ApprovalFailure
 from mindroom.final_delivery import Cancelled, approval_failure
-from mindroom.matrix.content_keys import STREAM_STATUS_ERROR, STREAM_STATUS_KEY
+from mindroom.matrix_content_keys import STREAM_STATUS_ERROR, STREAM_STATUS_KEY
 from mindroom.reply_lifecycle import ApprovalFailureKind, NoteKind
 from mindroom.reply_presentation import _RESTART_INTERRUPTED_RESPONSE_NOTE
 from mindroom.runtime_shutdown import ENTITY_REMOVED_SHUTDOWN

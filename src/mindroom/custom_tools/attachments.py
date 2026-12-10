@@ -32,11 +32,11 @@ from mindroom.matrix.client_delivery import (
     send_runtime_encrypted_media_message,
     upload_media_bytes_as_mxc_outcome,
 )
-from mindroom.matrix.content_keys import SUPPRESS_PUSH_KEY
 from mindroom.matrix.inline_media import register_inline_media
 from mindroom.matrix.media import resolve_image_mime_type
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
+from mindroom.matrix_content_keys import SUPPRESS_PUSH_KEY
 from mindroom.media_delivery import image_result, media_error, view_agent_image
 from mindroom.path_confinement import open_regular_file_within_root
 from mindroom.tool_system.authoring import Toolkit

@@ -30,7 +30,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
 from mindroom.interactive_models import INTERACTIVE_PROMPT_KEY
-from mindroom.matrix.content_keys import DURABLE_DELIVERY_ID_KEY
+from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
 from . import approval_signals

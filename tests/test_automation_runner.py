@@ -40,9 +40,9 @@ from mindroom.constants import (
 )
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.hooks.sender import build_hook_message_sender
-from mindroom.matrix.content_keys import SCHEDULED_MODEL_KEY
 from mindroom.matrix.personal_room_store import PersonalRoomRecord, personal_room_record_path, write_personal_room
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
+from mindroom.matrix_content_keys import SCHEDULED_MODEL_KEY
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.thread_tags import ThreadTagsError
 from mindroom.token_counting import families

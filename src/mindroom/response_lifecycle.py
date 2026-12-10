@@ -49,7 +49,7 @@ from mindroom.hooks.types import (
     TurnOutcome,
 )
 from mindroom.logging_config import get_logger
-from mindroom.matrix.content_keys import is_silent_schedule_no_report_response
+from mindroom.matrix_content_keys import is_silent_schedule_no_report_response
 from mindroom.message_target import ResponseLifecycleKey
 from mindroom.mid_turn import MidTurnMode, MidTurnOutcome, QueuedMessage, message_text_for_judgment
 from mindroom.post_response_effects import apply_post_response_effects

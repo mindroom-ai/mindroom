@@ -29,7 +29,7 @@ from mindroom.tool_jobs.results import read_result_payload
 from mindroom.tool_jobs.runtime import AcknowledgeWait, parent_channel
 from mindroom.tool_system.output_files import saved_output_envelope
 from mindroom.tool_system.tool_function import ToolValue, tool_outcome
-from mindroom.workflow_runs.constants import JOB_ACKNOWLEDGED_BY_KEY, WORKFLOW_RECEIPT_PREFIX
+from mindroom.workflow_constants import JOB_ACKNOWLEDGED_BY_KEY, WORKFLOW_RECEIPT_PREFIX
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence

@@ -33,10 +33,10 @@ from mindroom.config.resolution import agent_automations, memory_backend
 from mindroom.constants import ORIGINAL_SENDER_KEY, PER_FIRE_THREAD_ROOT_KEY, SKIP_MENTIONS_KEY, primary_records_dir
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_room_admin import get_room_members
-from mindroom.matrix.content_keys import SCHEDULED_MODEL_KEY
 from mindroom.matrix.personal_room_store import personal_room_record_path, read_personal_room
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.state import resolve_room_id
+from mindroom.matrix_content_keys import SCHEDULED_MODEL_KEY
 from mindroom.requester_identity import (
     agent_instances,
     is_human_requester_id,

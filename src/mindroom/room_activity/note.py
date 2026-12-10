@@ -14,8 +14,8 @@ from mindroom.config.resolution import room_activity
 from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_visible_messages import message_preview, trusted_visible_sender_ids
-from mindroom.matrix.content_keys import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.matrix.conversation_reads import projected_visible_message
+from mindroom.matrix_content_keys import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.thread_summary.state import human_summary_authorizer, summary_state
 from mindroom.tool_system.agent_tools import room_turn_offers
 

@@ -46,8 +46,8 @@ from mindroom.dispatch_source import (
 )
 from mindroom.event_journal.approval_signals import PausedReply
 from mindroom.execution_preparation import _messages_with_current_prompt
-from mindroom.matrix.content_keys import DURABLE_DELIVERY_ID_KEY
 from mindroom.matrix.segmented_messages import SEGMENT_COUNT_KEY
+from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnGate, MidTurnMode, MidTurnOutcome
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY

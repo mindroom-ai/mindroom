@@ -21,11 +21,11 @@ from mindroom.hooks.state import (
 from mindroom.hooks.types import EVENT_SCHEDULE_FIRED
 from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.matrix import client_delivery
-from mindroom.matrix.content_keys import SCHEDULED_HISTORY_LIMIT_KEY, SCHEDULED_MODEL_KEY
 from mindroom.matrix.mentions import format_message_with_mentions
 from mindroom.matrix.message_builder import build_message_content, silent_wake_extra_content, wake_event_type
 from mindroom.matrix.provenance import FrozenContent
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
+from mindroom.matrix_content_keys import SCHEDULED_HISTORY_LIMIT_KEY, SCHEDULED_MODEL_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.scheduling.recurring_schedule import (
     RecurringDeliveryHeldError,

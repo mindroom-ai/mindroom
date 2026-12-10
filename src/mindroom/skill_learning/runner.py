@@ -22,9 +22,9 @@ from mindroom.history.run_visibility import is_model_history_visible_run
 from mindroom.llm.request_context import bind_llm_request_log_context
 from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.matrix.client_delivery import send_message_result
-from mindroom.matrix.content_keys import SKILL_REVIEW_NOTICE_CONTENT_KEY
 from mindroom.matrix.message_builder import build_message_content
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
+from mindroom.matrix_content_keys import SKILL_REVIEW_NOTICE_CONTENT_KEY
 from mindroom.redaction import redact_sensitive_text
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.runtime_resolution import resolve_agent_execution, resolve_agent_storage

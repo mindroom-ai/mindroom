@@ -289,7 +289,7 @@ Matrix sync callback
 | `script_runs/shim.py` | Import-light entry point that verifies a run's snapshot inside the script process and runs its source |
 | `script_runs/wire.py` | The primary-worker script protocol: its version, request and response models, normalized receipts, and error |
 | `script_runs/worker_client.py` | The primary's HTTP client for a worker's script routes |
-| `workflow_runs/constants.py` | Receipt and continuation keys and local workflow storage paths |
+| `workflow_constants.py` | Receipt and continuation keys and local workflow storage paths |
 | `workflow_runs/models.py` | Workflow run and node records, their states, dispatch handles, and the run ID |
 | `workflow_runs/store.py` | The SQLite store of workflow runs, nodes, usage entries, and log lines, with versioned migrations, spilled large results, and the epoch that every write of an attempt must name |
 | `workflow_runs/replay.py` | Pure replay rules: a call's digest, lane keys, what a submitted call does with the node saved at its key, dirty lanes, and stale nodes |
@@ -569,7 +569,7 @@ Matrix sync callback
 | `matrix/durable_ingestion.py` | Owned Nio batch validation, journal admission, and acknowledgement |
 | `matrix/sync_continuity.py` | Durable pending join-fence persistence |
 | `matrix/journal_ingress.py` | Typed event classification and replay parsing using Nio provenance |
-| `matrix/content_keys.py` | Matrix wire keys and values for routing, scheduling, stream status, and rich message content |
+| `matrix_content_keys.py` | Matrix wire keys and values for routing, scheduling, stream status, and rich message content |
 | `matrix/message_content.py` | Canonical extraction and sidecar resolution for received Matrix messages and edits |
 | `matrix/message_builder.py` | Message content building helpers |
 | `matrix/inline_dollar_math.py` | Inline dollar math and currency boundary matching for formatted messages |

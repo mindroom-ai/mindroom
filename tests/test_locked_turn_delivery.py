@@ -17,7 +17,7 @@ from mindroom.matrix.client_delivery import (
     MatrixDeliveryFailureKind,
     MatrixSendOutcome,
 )
-from mindroom.matrix.content_keys import STREAM_STATUS_KEY, STREAM_STATUS_PENDING
+from mindroom.matrix_content_keys import STREAM_STATUS_KEY, STREAM_STATUS_PENDING
 from mindroom.message_target import MessageTarget
 from mindroom.reply_lifecycle import ReplyState, SpanOutcome
 from mindroom.reply_presentation import decode_presentation, render_body

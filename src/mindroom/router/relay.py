@@ -28,16 +28,16 @@ from mindroom.dispatch_source import (
 )
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.logging_config import bound_log_context
-from mindroom.matrix.content_keys import (
+from mindroom.matrix.media import is_matrix_media_dispatch_event
+from mindroom.matrix.message_content import MXC_TEXT_MAX_BYTES
+from mindroom.matrix.room_history_reads import UnresolvedOpaqueRoomHistoryError
+from mindroom.matrix.source_provenance import TurnSource
+from mindroom.matrix_content_keys import (
     ROUTE_DISPOSITION_KEY,
     SILENT_SCHEDULE_CLEARTEXT_KEY,
     SILENT_SCHEDULE_RUN_CONTENT_KEY,
     SUPPRESS_PUSH_KEY,
 )
-from mindroom.matrix.media import is_matrix_media_dispatch_event
-from mindroom.matrix.message_content import MXC_TEXT_MAX_BYTES
-from mindroom.matrix.room_history_reads import UnresolvedOpaqueRoomHistoryError
-from mindroom.matrix.source_provenance import TurnSource
 from mindroom.mid_turn import MidTurnMode
 from mindroom.router.route_event import build_route_content
 from mindroom.routing import suggest_responder_for_message

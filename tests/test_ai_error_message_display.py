@@ -23,8 +23,8 @@ from mindroom.knowledge.utils import _KnowledgeResolution
 from mindroom.llm.errors import RateLimited
 from mindroom.llm.provider import TextDelta
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
-from mindroom.matrix.content_keys import STREAM_STATUS_ERROR, STREAM_STATUS_KEY
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.matrix_content_keys import STREAM_STATUS_ERROR, STREAM_STATUS_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.participation import ParticipationGate
 from mindroom.reply_presentation import _RESTART_INTERRUPTED_RESPONSE_NOTE

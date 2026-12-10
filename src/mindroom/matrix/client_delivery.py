@@ -19,7 +19,6 @@ from nio.exceptions import OlmTrustError
 from mindroom.llm.media import named_mime_type
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_session import MatrixRoomSendAbortedError, MindRoomAsyncClient
-from mindroom.matrix.content_keys import EDIT_REPLACEMENT_ONLY_CONTENT_KEYS
 from mindroom.matrix.guarded_rooms import send_refused
 from mindroom.matrix.inline_media import attach_inline_media
 from mindroom.matrix.large_messages import (
@@ -46,6 +45,7 @@ from mindroom.matrix.state_failures import (
     response_http_status,
     state_failure,
 )
+from mindroom.matrix_content_keys import EDIT_REPLACEMENT_ONLY_CONTENT_KEYS
 from mindroom.matrix_identifiers import has_agent_username
 from mindroom.timing import emit_timing_event
 from mindroom.tool_system.events import tool_markers_out_of_text

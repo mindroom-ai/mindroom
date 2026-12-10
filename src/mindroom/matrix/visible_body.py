@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, cast
 
 from mindroom.constants import SKIP_MENTIONS_KEY
-from mindroom.matrix.content_keys import STREAM_VISIBLE_BODY_KEY, STREAM_WARMUP_SUFFIX_KEY
+from mindroom.matrix_content_keys import STREAM_VISIBLE_BODY_KEY, STREAM_WARMUP_SUFFIX_KEY
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping

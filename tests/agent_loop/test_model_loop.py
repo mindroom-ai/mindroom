@@ -63,7 +63,7 @@ from mindroom.llm.provider import ReasoningDelta as ReasoningEvent
 from mindroom.llm.request_identity import request_prefixes, v2_digest
 from mindroom.llm.runs import FailingTool, RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import MessageMetrics, RunMetrics
-from mindroom.matrix.content_keys import TOOL_TRACE_CONTENT_KEY
+from mindroom.matrix_content_keys import TOOL_TRACE_CONTENT_KEY
 from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.events import build_tool_trace_content, format_tool_completed_event
 from mindroom.tool_system.invocation import MISSING_TOOL_ERROR_TEXT, ToolCall, ToolNext

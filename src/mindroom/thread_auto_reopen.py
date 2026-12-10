@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, cast
 
 from mindroom.constants import VISIBLE_ROUTER_VOICE_ECHO_KEY
 from mindroom.event_journal.projection import replacement_target, thread_root
-from mindroom.matrix.content_keys import NONTERMINAL_STREAM_STATUSES, RESOLVED_IN_TURN_KEY, STREAM_STATUS_KEY
+from mindroom.matrix_content_keys import NONTERMINAL_STREAM_STATUSES, RESOLVED_IN_TURN_KEY, STREAM_STATUS_KEY
 from mindroom.thread_snooze import THREAD_SNOOZE_CONTENT_KEY
 
 if TYPE_CHECKING:

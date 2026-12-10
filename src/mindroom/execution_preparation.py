@@ -42,7 +42,8 @@ from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest
 from mindroom.matrix.client_visible_messages import replace_visible_message
-from mindroom.matrix.content_keys import (
+from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
+from mindroom.matrix_content_keys import (
     NON_TURN_META_NOTICE_CONTENT_KEYS,
     STREAM_STATUS_CANCELLED,
     STREAM_STATUS_COMPLETED,
@@ -52,7 +53,6 @@ from mindroom.matrix.content_keys import (
     STREAM_STATUS_STREAMING,
     THREAD_SUMMARY_CONTENT_KEY,
 )
-from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
 from mindroom.media_inputs import MediaInputs
 from mindroom.memory.prompting import strip_user_turn_time_prefix
 from mindroom.prompt_message_tags import render_msg_tag

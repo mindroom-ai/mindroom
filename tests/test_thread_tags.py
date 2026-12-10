@@ -18,13 +18,13 @@ from structlog.testing import capture_logs
 
 from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.matrix.client_session import MindRoomAsyncClient
-from mindroom.matrix.content_keys import ROOM_THREAD_MODE_EVENT_TYPE
 from mindroom.matrix.room_thread_pages import RoomThreadsPageError
 from mindroom.matrix.room_thread_reads import (
     _MAX_THREAD_ENUMERATION_PAGES,
     enumerate_room_thread_root_ids,
     get_room_threads_listing,
 )
+from mindroom.matrix_content_keys import ROOM_THREAD_MODE_EVENT_TYPE
 from mindroom.thread_tags import (
     COERCED_TAG_MAX_LENGTH,
     THREAD_TAGS_EVENT_TYPE,

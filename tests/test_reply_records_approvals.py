@@ -36,13 +36,13 @@ from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL
 from mindroom.llm.events import ReportedCall, ToolStarted
 from mindroom.llm.runs import RunRequirement, ToolExecution
 from mindroom.matrix.client_delivery import MatrixDeliveryFailure, MatrixDeliveryFailureKind
-from mindroom.matrix.content_keys import (
+from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix_content_keys import (
     COMPACTIONS_CONTENT_KEY,
     STREAM_STATUS_APPROVAL_PENDING,
     STREAM_STATUS_KEY,
     STREAM_STATUS_STREAMING,
 )
-from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.reply_lifecycle import ApprovalFailureKind, NoteKind
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import Segment, decode_presentation, encode_presentation, note_segment, render_body

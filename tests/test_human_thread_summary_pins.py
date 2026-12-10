@@ -13,10 +13,10 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.config.agent import AgentConfig
 from mindroom.entity_resolution import current_internal_sender_ids, entity_identity_registry
-from mindroom.matrix.content_keys import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.matrix.conversation_reads import DeliveredResponse
 from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
+from mindroom.matrix_content_keys import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.thread_summary.automatic import maybe_generate_thread_summary
 from mindroom.thread_summary.notices import ThreadSummaryWriteError, set_manual_thread_summary
 from mindroom.thread_summary.state import SummaryState, current_thread_summary_from_history, human_summary_authorizer

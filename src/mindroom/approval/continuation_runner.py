@@ -97,16 +97,16 @@ from mindroom.hooks.types import (
 from mindroom.interactive import InteractiveMetadata
 from mindroom.llm.runs import RunRecord, TeamRunRecord
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
-from mindroom.matrix.content_keys import (
+from mindroom.matrix.presence import should_use_streaming
+from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix.thread_forks import fork_parent_scopes
+from mindroom.matrix_content_keys import (
     COMPACTIONS_CONTENT_KEY,
     RESOLVED_IN_TURN_KEY,
     STREAM_STATUS_APPROVAL_PENDING,
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
 )
-from mindroom.matrix.presence import should_use_streaming
-from mindroom.matrix.provenance import TurnOutput
-from mindroom.matrix.thread_forks import fork_parent_scopes
 from mindroom.post_response_effects import ResponseOutcome
 from mindroom.reply_lifecycle import ApprovalFailureKind, NoteKind
 from mindroom.reply_presentation import (

@@ -39,7 +39,6 @@ from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.models import ConversationCursor, RefreshRequest, RoomPage, VisibleMessage
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
-from mindroom.matrix.content_keys import STREAM_STATUS_KEY, STREAM_STATUS_STREAMING
 from mindroom.matrix.conversation_reads import ConversationReader
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.matrix.provenance import stamped
@@ -47,6 +46,7 @@ from mindroom.matrix.room_reconciliation import RoomStateSnapshot
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 from mindroom.matrix.source_provenance import TurnSource
 from mindroom.matrix.state import MatrixState
+from mindroom.matrix_content_keys import STREAM_STATUS_KEY, STREAM_STATUS_STREAMING
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration.external_trigger_runtime import ExternalTriggerRuntimeCoordinator
 from mindroom.orchestrator import _MultiAgentOrchestrator

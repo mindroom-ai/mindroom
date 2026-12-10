@@ -42,7 +42,9 @@ from mindroom.live_frames.transport import LiveSendOutcome
 from mindroom.llm.events import ReportedCall, ToolStarted
 from mindroom.llm.media import Image
 from mindroom.matrix.client_delivery import MatrixDeliveryFailure, MatrixDeliveryFailureKind, send_frozen_outcome
-from mindroom.matrix.content_keys import (
+from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix.visible_body import visible_content_from_content
+from mindroom.matrix_content_keys import (
     COMPACTIONS_CONTENT_KEY,
     SILENT_SCHEDULE_RUN_CONTENT_KEY,
     STREAM_STATUS_COMPLETED,
@@ -50,8 +52,6 @@ from mindroom.matrix.content_keys import (
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
 )
-from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
-from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.mid_turn import MidTurnGate
 from mindroom.participation import ParticipationDecision
 from mindroom.reactive_triggers.matching import observed_room_message_denials

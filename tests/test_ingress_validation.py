@@ -41,13 +41,13 @@ from mindroom.dispatch_source import (
 )
 from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
 from mindroom.journal_dispatch import _route_as_message
-from mindroom.matrix.content_keys import (
+from mindroom.matrix.state import MatrixState
+from mindroom.matrix_content_keys import (
     ROUTE_EVENT_TYPE,
     STREAM_STATUS_COMPLETED,
     STREAM_STATUS_KEY,
     TOOL_TRACE_CONTENT_KEY,
 )
-from mindroom.matrix.state import MatrixState
 from mindroom.requester_identity import mindroom_user_id
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_restrictions import (

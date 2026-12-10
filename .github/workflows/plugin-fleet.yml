@@ -24,7 +24,7 @@ on:
       - "src/mindroom/judgment/**"
       - "src/mindroom/llm/provider.py"
       - "src/mindroom/logging_config.py"
-      - "src/mindroom/matrix/content_keys.py"
+      - "src/mindroom/matrix_content_keys.py"
       - "src/mindroom/message_target.py"
       - "src/mindroom/oauth/**"
       - "src/mindroom/path_confinement.py"
@@ -37,7 +37,7 @@ on:
       - "src/mindroom/tool_system/**"
       - "src/mindroom/turn_model.py"
       - "src/mindroom/turn_origin.py"
-      - "src/mindroom/workflow_runs/constants.py"
+      - "src/mindroom/workflow_constants.py"
   push:
     branches: [main]
   schedule:
