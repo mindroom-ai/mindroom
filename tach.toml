@@ -3481,12 +3481,29 @@ from = ["mindroom.api.client_api"]
 expose = ["CLIENT_API_ROUTERS", "create_client_api_app", "install_client_api_routes"]
 
 [[modules]]
+path = "mindroom.api.client_agents"
+depends_on = [
+    "mindroom.access_policy",
+    "mindroom.agent_reply_membership",
+    "mindroom.api.app_state",
+    "mindroom.api.config_lifecycle",
+    "mindroom.authorization",
+    "mindroom.entity_resolution",
+    "mindroom.logging_config",
+    "mindroom.matrix.invited_rooms_store",
+    "mindroom.plugin_http",
+    "mindroom.requester_identity",
+]
+visibility = ["mindroom.api.client_api"]
+
+[[modules]]
 path = "mindroom.api.client_api"
 depends_on = [
     "mindroom.api.agent_profiles",
     "mindroom.api.agent_terminals",
     "mindroom.api.app_state",
     "mindroom.api.auth",
+    "mindroom.api.client_agents",
     "mindroom.api.composer",
     "mindroom.api.dictation",
     "mindroom.api.github_requests",

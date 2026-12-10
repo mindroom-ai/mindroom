@@ -1,0 +1,122 @@
+"""Viewer-scoped Matrix responder discovery for the client invite picker."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import TYPE_CHECKING, Annotated, Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel
+
+from mindroom.access_policy import resolve_responder_access
+from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.api.app_state import app_state
+from mindroom.api.config_lifecycle import bind_current_request_snapshot, rebind_current_request_snapshot
+from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder
+from mindroom.entity_resolution import prepared_entity_names_by_user_id
+from mindroom.logging_config import get_logger
+from mindroom.matrix.invited_rooms_store import is_inviter_allowed
+from mindroom.plugin_http import ClientUser, require_client_user
+from mindroom.requester_identity import is_access_checked_requester_id, resolve_human_requester_alias
+
+if TYPE_CHECKING:
+    from mindroom.api.app_state import EmbeddedRuntime
+    from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
+
+__all__ = ["router"]
+
+router = APIRouter(prefix="/api/client", tags=["client-agents"])
+logger = get_logger(__name__)
+_ACCESS_TIMEOUT_SECONDS = 20.0
+
+
+class ClientAgent(BaseModel):
+    """The public Matrix identity and kind of a discoverable responder."""
+
+    user_id: str
+    kind: Literal["agent", "team"]
+
+
+class ClientAgentsResponse(BaseModel):
+    """The responders visible to the authenticated viewer."""
+
+    agents: list[ClientAgent]
+
+
+def _visible_agents(
+    user_id: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    memberships: AgentReplyMembershipIndex,
+    embedded: EmbeddedRuntime | None,
+) -> tuple[list[ClientAgent], bool]:
+    requester = resolve_human_requester_alias(user_id, config, runtime_paths)
+    agents: list[ClientAgent] = []
+    pending = False
+    for entity_id, name in sorted(prepared_entity_names_by_user_id(config, runtime_paths).items()):
+        team = config.teams.get(name)
+        if name not in config.agents and team is None:
+            continue
+        if embedded is not None and embedded.agent_is_disabled(name):
+            continue
+        generated = config.generated_agent(name)
+        if generated is not None and requester not in (config.generated_agent_owners(name) or ()):
+            continue
+        try:
+            allowed = is_sender_allowed_for_responder(
+                user_id,
+                name,
+                None,
+                config,
+                runtime_paths,
+                memberships,
+                require_resolved_membership=True,
+            )
+        except ReplyMembershipPendingError:
+            pending = True
+            continue
+
+        # Only shared responders can be discovered on the strength of a future room invite.
+        if not allowed and (
+            generated is not None
+            or (team is not None and any(config.generated_agent(member) is not None for member in team.agents))
+            or not resolve_responder_access(config, name).current_room_members
+            or not is_inviter_allowed(config, runtime_paths, name, user_id)
+        ):
+            continue
+        agents.append(ClientAgent(user_id=entity_id, kind="team" if team is not None else "agent"))
+    return agents, pending
+
+
+@router.get("/agents")
+async def list_client_agents(
+    request: Request,
+    user: Annotated[ClientUser, Depends(require_client_user)],
+) -> ClientAgentsResponse:
+    """List prepared agents and teams the viewer may discover, including unjoined responders."""
+    snapshot = bind_current_request_snapshot(request)
+    refreshed = False
+    while True:
+        config, runtime_paths = snapshot.runtime_config, snapshot.runtime_paths
+        if config is None:
+            raise HTTPException(503, "Agent discovery is not available.")
+        if not is_access_checked_requester_id(user.user_id, config, runtime_paths):
+            raise HTTPException(403, "You are not authorized to discover agents on this MindRoom.")
+
+        embedded = app_state(request.app).embedded
+        memberships = embedded.agent_reply_memberships if embedded is not None else AgentReplyMembershipIndex()
+        agents, pending = _visible_agents(user.user_id, config, runtime_paths, memberships, embedded)
+        if not refreshed and embedded is not None and (pending or memberships.needs_refresh(config)):
+            try:
+                async with asyncio.timeout(_ACCESS_TIMEOUT_SECONDS):
+                    await embedded.refresh_agent_reply_memberships_when_needed()
+            except Exception:
+                logger.debug("client_agents_membership_refresh_failed")
+            # A refresh can span a hot reload; binding again would keep the old pinned snapshot.
+            snapshot = rebind_current_request_snapshot(request)
+            refreshed = True
+            continue
+        if pending and embedded is not None and not memberships.knows_joined_rooms():
+            raise HTTPException(503, "Room membership is currently unavailable.")
+        return ClientAgentsResponse(agents=agents)

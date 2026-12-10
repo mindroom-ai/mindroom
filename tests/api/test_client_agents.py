@@ -1,0 +1,298 @@
+"""Exercise invite discovery through the real client auth and responder access policies."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
+
+import pytest
+from fastapi.testclient import TestClient
+
+from mindroom.agent_reply_membership import (
+    AgentReplyMembershipIndex,
+    _agent_reply_membership_policy_signature,
+    _AgentReplyMembershipSnapshot,
+    _GrantRoomMembership,
+)
+from mindroom.api import main
+from mindroom.api.client_sessions import client_session_store
+from mindroom.api.config_lifecycle import require_api_state
+from mindroom.config.agent import AgentConfig
+from mindroom.config.generated_agents import GeneratedAgentInfo
+from mindroom.config.main import Config
+from mindroom.constants import ROUTER_AGENT_NAME, resolve_runtime_paths
+from mindroom.entity_resolution import current_entity_id, persist_offline_entity_accounts
+from mindroom.runtime_resolution import resolve_agent_runtime
+from mindroom.tool_system.worker_routing import build_requester_execution_identity
+from tests.api.conftest import publish_api_config
+from tests.runtime_fakes import bind_test_embedded_runtime
+from tests.support.matrix_http import matrix_http_client, matrix_identity
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from httpx import Response
+
+    from mindroom.constants import RuntimePaths
+
+pytestmark = pytest.mark.usefixtures("enforce_turn_authorization")
+
+_PATH = "/api/client/agents"
+_ORIGIN = "https://chat.example.org"
+_ALICE = "@alice:localhost"
+_ALIAS = "@bridge_alice:localhost"
+_BOB = "@bob:localhost"
+_CAROL = "@carol:localhost"
+_ROOM = "!lobby:localhost"
+
+
+@pytest.fixture
+def paths(tmp_path: Path) -> RuntimePaths:
+    """Publish a fresh runtime context shared by the Direct HTTPS and Matrix HTTP apps."""
+    runtime_paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "storage",
+        process_env={
+            "MATRIX_HOMESERVER": "http://localhost:8008",
+            "MINDROOM_NAMESPACE": "",
+            "MINDROOM_COMPUTER_ALLOWED_ORIGINS": f'["{_ORIGIN}"]',
+        },
+    )
+    main.initialize_api_app(main.app, runtime_paths)
+    return runtime_paths
+
+
+def _get(user_id: str | None, *, olm: bool = False) -> Response:
+    if olm:
+        identity = matrix_identity(user_id) if user_id is not None else None
+        return matrix_http_client(main.client_api_app, identity).get(_PATH)
+    headers = {"Origin": _ORIGIN}
+    if user_id is not None:
+        headers["Authorization"] = f"Bearer {client_session_store(main.app).create(user_id).token}"
+    return TestClient(main.app, base_url="https://mindroom.example.org").get(_PATH, headers=headers)
+
+
+def test_discovery_returns_sorted_prepared_identities_on_both_transports(paths: RuntimePaths) -> None:
+    """A non-admin with no room roster can find an inviteable custom MXID and a shared team, nothing else."""
+    config = Config.model_validate(
+        {
+            "authorization": {"aliases": {_ALICE: [_ALIAS]}},
+            "mindroom_user": {},
+            "agents": {
+                "helper": {
+                    "display_name": "Helper",
+                    "matrix_username": "support",
+                    "rooms": [],
+                    "access": {"current_room_members": True},
+                    "accept_invites": ["@ali*:localhost"],
+                },
+                "closed": {
+                    "display_name": "Closed",
+                    "access": {"current_room_members": True},
+                    "accept_invites": False,
+                },
+                "invite_only": {"display_name": "Invite only", "accept_invites": True},
+                "disabled": {"display_name": "Disabled", "access": {"users": [_ALICE]}},
+                "retired": {"display_name": "Retired", "access": {"users": [_ALICE]}},
+            },
+            "teams": {
+                "devteam": {
+                    "display_name": "Dev Team",
+                    "role": "Development",
+                    "agents": ["helper"],
+                    "access": {"users": ["@ali*:localhost"]},
+                    "accept_invites": False,
+                },
+            },
+        },
+    )
+    persist_offline_entity_accounts(config, paths, usernames={"helper": "support"})
+    del config.agents["retired"]
+    config.agents["unprepared"] = AgentConfig.model_validate({"display_name": "Pending", "access": {"users": [_ALICE]}})
+    publish_api_config(main.app, config)
+    bind_test_embedded_runtime(main.app, agent_is_disabled=lambda name: name == "disabled")
+
+    for olm in (False, True):
+        response = _get(_ALIAS, olm=olm)
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-store"
+        assert response.json() == {
+            "agents": [
+                {"user_id": "@mindroom_devteam:localhost", "kind": "team"},
+                {"user_id": "@support:localhost", "kind": "agent"},
+            ],
+        }
+        assert _get(_BOB, olm=olm).json() == {"agents": []}
+        if not olm:
+            assert response.headers["access-control-allow-origin"] == _ORIGIN
+
+
+@pytest.mark.usefixtures("paths")
+def test_cors_preflight() -> None:
+    """A configured browser origin can send a bearer session, not cookies; other origins are rejected."""
+    client = TestClient(main.app)
+    for origin, status in ((_ORIGIN, 200), ("https://other.example.org", 400)):
+        response = client.options(
+            _PATH,
+            headers={
+                "Origin": origin,
+                "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Headers": "authorization",
+            },
+        )
+        assert response.status_code == status
+        assert response.headers.get("access-control-allow-origin") == (_ORIGIN if status == 200 else None)
+        assert "access-control-allow-credentials" not in response.headers
+        if status == 200:
+            assert response.headers["access-control-allow-headers"] == "authorization"
+
+
+@pytest.mark.parametrize("olm", [False, True], ids=["direct", "olm"])
+def test_discovery_requires_an_access_checked_caller_and_config(paths: RuntimePaths, olm: bool) -> None:
+    """Authentication precedes discovery, and a managed account cannot enumerate agents."""
+    unauthenticated = _get(None, olm=olm)
+    assert unauthenticated.status_code == 401
+    assert unauthenticated.headers["cache-control"] == "no-store"
+    assert _get(_ALICE, olm=olm).status_code == 503
+    config = Config()
+    persist_offline_entity_accounts(config, paths)
+    publish_api_config(main.app, config)
+    assert _get(current_entity_id(ROUTER_AGENT_NAME, paths).full_id, olm=olm).status_code == 403
+
+
+def test_generated_agents_never_discovered_by_non_owners(paths: RuntimePaths) -> None:
+    """Permissive reply and invite policies cannot expose generated agents to guests or even admins."""
+    open_room = {"current_room_members": True}
+    permissive = {
+        "display_name": "Generated",
+        "access": {**open_room, "users": ["@*:localhost"]},
+        "accept_invites": True,
+    }
+    config = Config.model_validate(
+        {
+            "administrators": [_ALICE],
+            "authorization": {"aliases": {_BOB: [_ALIAS]}},
+            "agents": {
+                "personal": permissive,
+                "created": permissive,
+                "restricted": {**permissive, "access": open_room},
+            },
+            "teams": {
+                "open_team": {"display_name": "Open", "role": "Test", "agents": ["personal"], "access": open_room},
+                "granted_team": {
+                    "display_name": "Granted",
+                    "role": "Test",
+                    "agents": ["created"],
+                    "access": {"users": [_BOB]},
+                },
+            },
+        },
+    )
+    config.record_generated_agents(
+        {
+            "personal": GeneratedAgentInfo(created=False, allowed_tools=(), owners=(_BOB,)),
+            "created": GeneratedAgentInfo(created=True, allowed_tools=(), owners=(_BOB, _CAROL)),
+            "restricted": GeneratedAgentInfo(created=True, allowed_tools=(), owners=(_BOB,)),
+        },
+        added_agents_section=False,
+    )
+    persist_offline_entity_accounts(config, paths)
+    publish_api_config(main.app, config)
+
+    assert _get(_ALICE).json() == {"agents": []}
+    created = {"user_id": "@mindroom_created:localhost", "kind": "agent"}
+    assert _get(_CAROL).json() == {"agents": [created]}
+    assert _get(_ALIAS).json() == {
+        "agents": [
+            created,
+            {"user_id": "@mindroom_granted_team:localhost", "kind": "team"},
+            {"user_id": "@mindroom_personal:localhost", "kind": "agent"},
+        ],
+    }
+
+
+def test_private_workspace_uses_one_shared_identity(paths: RuntimePaths) -> None:
+    """The invite picker sees the responder account, independent of anyone's private workspace state."""
+    config = Config.model_validate(
+        {
+            "agents": {
+                "notes": {"display_name": "Notes", "private": {"per": "user"}, "access": {"users": [_ALICE, _BOB]}},
+            },
+        },
+    )
+    persist_offline_entity_accounts(config, paths)
+    publish_api_config(main.app, config)
+    expected = {"agents": [{"user_id": "@mindroom_notes:localhost", "kind": "agent"}]}
+    assert _get(_ALICE).json() == expected
+    execution = build_requester_execution_identity(agent_name="notes", runtime_paths=paths, requester_id=_BOB)
+    resolve_agent_runtime("notes", config, paths, execution, create=True)
+    assert _get(_ALICE).json() == _get(_BOB).json() == expected
+    assert _get(_CAROL).json() == {"agents": []}
+
+
+@pytest.mark.parametrize("membership", ["ready", "unready", "unknown"])
+def test_room_grants_and_pending_membership(paths: RuntimePaths, membership: str) -> None:
+    """Explicit and inferred room grants follow aliases; pending grants never fall through to invite policy."""
+    config = Config.model_validate(
+        {
+            "authorization": {"aliases": {_ALICE: [_ALIAS]}},
+            "agents": {
+                "explicit": {
+                    "display_name": "Explicit",
+                    "access": {"members_of_rooms": ["lobby"], "current_room_members": True},
+                    "accept_invites": True,
+                },
+                "inferred": {"display_name": "Inferred", "rooms": ["lobby"]},
+                "direct": {"display_name": "Direct grant", "access": {"users": [_ALICE]}},
+            },
+        },
+    )
+    persist_offline_entity_accounts(config, paths)
+    publish_api_config(main.app, config)
+    memberships = AgentReplyMembershipIndex()
+    memberships._publish(
+        _AgentReplyMembershipSnapshot(
+            policy_signature=_agent_reply_membership_policy_signature(config),
+            rooms=(_GrantRoomMembership("lobby", _ROOM, membership == "ready", frozenset({_ALIAS})),),
+            possible_joined_room_ids=None if membership == "unknown" else frozenset({_ROOM}),
+            refresh_required=False,
+        ),
+    )
+    refresh = AsyncMock()
+    bind_test_embedded_runtime(
+        main.app,
+        agent_reply_memberships=memberships,
+        refresh_agent_reply_memberships_when_needed=refresh,
+    )
+
+    response = _get(_ALICE)
+    assert refresh.await_count == (0 if membership == "ready" else 1)
+    if membership == "unknown":
+        assert response.status_code == 503
+    else:
+        assert response.status_code == 200
+        names = ["direct", "explicit", "inferred"] if membership == "ready" else ["direct"]
+        assert response.json() == {
+            "agents": [{"user_id": f"@mindroom_{name}:localhost", "kind": "agent"} for name in names],
+        }
+
+
+@pytest.mark.parametrize("unavailable", [False, True])
+def test_membership_refresh_rebinds_config(paths: RuntimePaths, unavailable: bool) -> None:
+    """A replacement publication during refresh must not leak agents from the old config."""
+    config = Config(agents={"helper": AgentConfig(display_name="Helper")}, administrators=[_ALICE])
+    persist_offline_entity_accounts(config, paths)
+    publish_api_config(main.app, config)
+    state = require_api_state(main.app)
+
+    async def reload() -> None:
+        state.snapshot = replace(state.snapshot, runtime_config=None if unavailable else Config())
+
+    refresh = AsyncMock(side_effect=reload)
+    bind_test_embedded_runtime(main.app, refresh_agent_reply_memberships_when_needed=refresh)
+    response = _get(_ALICE)
+    refresh.assert_awaited_once_with()
+    assert response.status_code == (503 if unavailable else 200)
+    if not unavailable:
+        assert response.json() == {"agents": []}
