@@ -8,12 +8,14 @@ import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW_DIR = ROOT / ".github" / "workflows"
+_RETRY_WORKFLOW = "retry-spot-interrupted.yml"
 # A test file a step names relative to its working directory.
 _TEST_PATH = re.compile(r"(?<![\w./-])tests/[\w./-]+\.py\b")
 # Jobs that install or run repository or dependency code chosen by the pushed commit.
@@ -111,6 +113,7 @@ def test_self_hosted_runner_routing_checks_the_pull_request_repository(workflow_
     guards = rf"{repo_guard} && {pr_guard}"
     hosted_runner = r"(?:ubuntu|macos|windows)-(?:latest|\d+(?:\.\d+)?(?:-arm)?)"
     blacksmith_runner = r"blacksmith-[\w-]+"
+    aws_pool = r"\(github\.run_attempt == '1' && 'aws-(?P<tier>4|8|16)vcpu-spot' \|\| 'aws-(?P=tier)vcpu'\)"
     matrix_gate = r"(?:matrix\.[\w-]+ == '[\w.-]+' && )?"
     label_array = r"""fromJSON\('\[[\w.", -]+\]'\)"""
     labels = rf"(?:'[\w.-]+'|{label_array})"
@@ -123,8 +126,9 @@ def test_self_hosted_runner_routing_checks_the_pull_request_repository(workflow_
         job_key = (workflow_path.name, job_name)
         if job_key == ("pytest.yml", "test"):
             pools = re.escape(
-                "(matrix.tier == '4vcpu' && 'blacksmith-4vcpu-ubuntu-2404' || "
-                "matrix.tier == '8vcpu' && 'blacksmith-8vcpu-ubuntu-2404' || 'blacksmith-16vcpu-ubuntu-2404')",
+                "( github.run_attempt == '1' "
+                "&& (matrix.tier == '4vcpu' && 'aws-4vcpu-spot' || matrix.tier == '8vcpu' && 'aws-8vcpu-spot' || 'aws-16vcpu-spot') "
+                "|| (matrix.tier == '4vcpu' && 'aws-4vcpu' || matrix.tier == '8vcpu' && 'aws-8vcpu' || 'aws-16vcpu') )",
             )
             route = rf"{guards} && {pools} \|\| 'ubuntu-latest'"
         elif job_key == ("build-mindroom.yml", "build"):
@@ -148,9 +152,121 @@ def test_self_hosted_runner_routing_checks_the_pull_request_repository(workflow_
         elif isinstance(runs_on, str) and re.fullmatch(hosted_runner, runs_on):
             continue
         else:
-            route = rf"{matrix_gate}{guards} && {labels} \|\| '{hosted_runner}'"
+            route = rf"(?:{matrix_gate}{guards} && {labels}|{guards} && {aws_pool}) \|\| '{hosted_runner}'"
         assert isinstance(runs_on, str), (job_name, runs_on)
         assert re.fullmatch(rf"\$\{{\{{ {route} \}}\}}", " ".join(runs_on.split())), (job_name, runs_on)
+
+
+def test_smoke_stacks_builds_images_locally() -> None:
+    """AWS runners cannot use Blacksmith's Docker builder and already have enough disk space."""
+    workflow = _load_workflow("smoke-stacks.yml")
+    job = workflow["jobs"]["smoke"]
+    assert "useblacksmith" not in (WORKFLOW_DIR / "smoke-stacks.yml").read_text(encoding="utf-8")
+    for scope in (workflow, job, *job["steps"]):
+        assert scope.get("env", {}).get("USE_DOCKER_BUILDX", "0") == "0"
+    cleanup = next(step for step in job["steps"] if step.get("name") == "Free runner disk space")
+    assert cleanup["if"] == "runner.environment != 'self-hosted'"
+
+
+def test_spot_retry_runs_privileged_code_only_from_the_default_branch() -> None:
+    """The write-token workflow never checks out code or interpolates upstream run data into scripts."""
+    workflow = _load_workflow(_RETRY_WORKFLOW)
+    assert workflow["on"] == {
+        "workflow_run": {
+            "workflows": [
+                _load_workflow(name)["name"]
+                for name in ("pytest.yml", "smoke-stacks.yml", "pre-commit.yml", "chat-contract.yml")
+            ],
+            "types": ["completed"],
+        },
+    }
+    assert workflow["permissions"] == _job_permissions(workflow, "retry") == {"actions": "write", "checks": "read"}
+    assert list(workflow["jobs"]) == ["retry"]
+    job = workflow["jobs"]["retry"]
+    assert job["runs-on"] == "ubuntu-latest"
+    assert " ".join(job["if"].split()) == (
+        "github.repository == 'mindroom-ai/mindroom' "
+        "&& github.event.workflow_run.head_repository.full_name == github.repository "
+        "&& github.event.workflow_run.run_attempt == 1 "
+        "&& (github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled')"
+    )
+    [step] = job["steps"]
+    assert "uses" not in job
+    assert "uses" not in step
+    assert "${{" not in step["run"]
+
+
+@pytest.fixture
+def spot_retry_script(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """Import the checked-in workflow's exact Python without running its entry point."""
+    [step] = _load_workflow(_RETRY_WORKFLOW)["jobs"]["retry"]["steps"]
+    script = step["run"].removeprefix("python3 - <<'PY'\n").removesuffix("\nPY\n")
+    monkeypatch.setattr("urllib.request.urlopen", Mock(side_effect=AssertionError("Unexpected live GitHub API call")))
+    namespace: dict[str, Any] = {"__name__": "retry_spot_interrupted"}
+    exec(compile(script, str(WORKFLOW_DIR / _RETRY_WORKFLOW), "exec"), namespace)  # noqa: S102 - fixed, local workflow source.
+    return namespace
+
+
+@pytest.mark.parametrize(
+    ("conclusion", "runner", "message", "extra_failure", "action"),
+    [
+        ("failure", "aws-4vcpu-spot_123", "Lost communication with the server", None, "rerun-failed-jobs"),
+        ("cancelled", "aws-8vcpu-spot_123", "The runner has received a shutdown signal", None, "rerun"),
+        ("cancelled", "aws-8vcpu-spot_123", "The runner has received a shutdown signal", "pytest", "rerun"),
+        ("cancelled", "aws-16vcpu-spot_123", "Canceling since a higher priority request is waiting", None, None),
+        ("failure", "aws-8vcpu-spot_123", "Lost communication with the server", "other shard", None),
+        ("failure", "aws-8vcpu_123", "The runner has received a shutdown signal", None, None),
+    ],
+    ids=[
+        "spot-failure",
+        "spot-cancellation",
+        "spot-cancellation-with-gate",
+        "concurrency-cancellation",
+        "mixed-failures",
+        "on-demand",
+    ],
+)
+def test_spot_retry_only_retries_interrupted_spot_jobs(
+    spot_retry_script: dict[str, Any],
+    *,
+    conclusion: str,
+    runner: str,
+    message: str,
+    extra_failure: str | None,
+    action: str | None,
+) -> None:
+    """Retry cancelled shards in a full rerun, but preserve passed shards where possible."""
+    jobs = [{"id": 1, "name": "test shard", "runner_name": runner, "conclusion": conclusion}]
+    annotations = {1: [{"message": message}]}
+    if extra_failure:
+        extra_runner = "GitHub Actions 2" if extra_failure == "pytest" else "aws-8vcpu-spot_234"
+        jobs.append({"id": 2, "name": extra_failure, "runner_name": extra_runner, "conclusion": "failure"})
+        annotations[2] = [{"message": "Step failed"}]
+    assert spot_retry_script["decide_retry_action"]("pytest", jobs, annotations) == action
+
+
+def test_spot_retry_ignores_superseded_pull_request_runs(
+    spot_retry_script: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A newer run for the same PR branch must stop processing before jobs are fetched or rerun."""
+    for key, value in {
+        "REPO": "mindroom-ai/mindroom",
+        "RUN_ID": "100",
+        "WORKFLOW_ID": "42",
+        "WORKFLOW_NAME": "pytest",
+        "EVENT_NAME": "pull_request",
+        "HEAD_BRANCH": "topic/a+b",
+        "CREATED_AT": "2026-12-09T10:00:00Z",
+    }.items():
+        monkeypatch.setenv(key, value)
+    api_request = Mock(return_value={"workflow_runs": [{"id": 101, "created_at": "2026-12-09T10:01:00Z"}]})
+    monkeypatch.setitem(spot_retry_script, "api_request", api_request)
+
+    assert spot_retry_script["main"]() is None
+    api_request.assert_called_once_with(
+        "/repos/mindroom-ai/mindroom/actions/workflows/42/runs?branch=topic%2Fa%2Bb&event=pull_request&per_page=10",
+    )
 
 
 @pytest.mark.parametrize(("workflow_name", "job"), _CODE_RUNNING_JOBS)
