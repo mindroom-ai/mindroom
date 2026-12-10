@@ -36,7 +36,7 @@ from mindroom._headless_config import (
     validate_config,
     validated_config,
 )
-from mindroom._headless_gateway import agent_cli_scope
+from mindroom._headless_gateway import agent_cli_scope, take_turn_readiness, take_turn_result_callback
 from mindroom._headless_team import run_detached_team
 from mindroom._headless_workflow import (
     execute_tool_workflow,
@@ -796,6 +796,7 @@ async def _turn_scope(
     minimal: bool = False,
 ) -> AsyncIterator[None]:
     config, paths, identity = authority.config, authority.runtime_paths, opened.identity
+    ready = take_turn_readiness()
     async with agent_cli_scope(
         config,
         paths,
@@ -812,6 +813,8 @@ async def _turn_scope(
             background_runtime_scope(paths, None),
             _headers_scope(identity.agent_name, request_headers),
         ):
+            if ready is not None:
+                ready()
             yield
 
 
@@ -873,6 +876,7 @@ class _RunAgentOptions(_AgentOptions, total=False):
 
 
 class _RunTeamOptions(_RuntimeOptions, total=False):
+    config_path: str | Path | None
     toolkits: Sequence[Toolkit] | Mapping[str, Sequence[Toolkit]]
     on_event: EventHandler | None
     include_reasoning: bool
@@ -902,6 +906,7 @@ class HeadlessSession:
         agent: str,
         storage: str | Path | None = None,
         config_dir: str | Path | None = None,
+        config_path: str | Path | None = None,
         toolkits: Sequence[Toolkit] | Mapping[str, Sequence[Toolkit]] = (),
         hooks: Sequence[HookCallback] = (),
         workdir: str | Path | None = None,
@@ -930,6 +935,7 @@ class HeadlessSession:
             config,
             agent=agent,
             config_dir=config_dir,
+            config_path=config_path,
             toolkits=toolkits,
             hooks=hooks,
             workdir=workdir,
@@ -1168,6 +1174,7 @@ class HeadlessSession:
         structured: _StructuredOutput | None,
         cost_budget: RunCostBudget | None = None,
     ) -> HeadlessResult:
+        on_result = take_turn_result_callback()
         _validate_model_call_limit(max_model_calls)
         identity, authority = opened.identity, opened.authority
         agent, config, paths = identity.agent_name, authority.config, authority.runtime_paths
@@ -1175,13 +1182,13 @@ class HeadlessSession:
         limit = self._max_model_calls if max_model_calls is None else max_model_calls
         budget = ModelCallBudget(limit) if limit is not None else None
         effective_headers = self._request_headers if request_headers is None else request_headers
-        headers = partial(_headers_scope, agent, effective_headers)
         task = asyncio.current_task()
         assert task is not None
         cost_budget = cost_budget or self._cost_budget
         control = _TurnControl(task, config, cost_budget)
         self._active = control
         token = _ACTIVE_SENDS.set((*_ACTIVE_SENDS.get(), control))
+        undelivered: tuple[str, ...] | None = None
         try:
             model = resolve_turn_model(config, paths, ModelScope(entity=agent), TurnBudget(None, identity.requester_id))
             if cost_budget is not None:
@@ -1200,7 +1207,12 @@ class HeadlessSession:
                     workflow_host=HeadlessWorkflowHost(
                         lead=identity,
                         correlation_id=turn.correlation_id,
-                        execute=partial(execute_tool_workflow, workdir=opened.workdir, mcp=opened.mcp, headers=headers),
+                        execute=partial(
+                            execute_tool_workflow,
+                            workdir=opened.workdir,
+                            mcp=opened.mcp,
+                            headers=partial(_headers_scope, agent, effective_headers),
+                        ),
                         recover=recover_tool_workflows,
                     ),
                 )
@@ -1238,34 +1250,39 @@ class HeadlessSession:
                         ),
                         on_update=observe if cost_budget is not None else observer,
                     )
+                    undelivered = control.steering.close()
+                    # A tool or request-limit stop can bypass both loop hooks after the last billed call.
+                    control.record_spend(control.record)
+                    metadata = result.run_metadata
+                    error = ai_run_error_from_metadata(metadata) or (
+                        result.failed.error_info if result.failed is not None else None
+                    )
+                    failed = result.stop_reason == "error"
+                    reply = HeadlessResult(
+                        text=result.text,
+                        completed=not failed,
+                        failed=failed,
+                        tool_calls=metadata.get(AI_RUN_METADATA_KEY, {}).get("tools", {}).get("count", 0),
+                        run_metadata=metadata
+                        if cost_budget is None
+                        else {**metadata, "run_cost_budget": cost_budget.format_budget_status()},
+                        stop_reason="max_cost_usd" if control.budget_stopped and not failed else result.stop_reason,
+                        model_calls=result.model_calls,
+                        error=HeadlessError(type=error["kind"], message=error["summary"]) if error else None,
+                        undelivered_steers=undelivered,
+                    )
+                    if structured is not None:
+                        reply = structured.validate(reply, final_text_at_cost_limit=control.final_text_at_cost_limit)
+                    if on_result is not None:
+                        on_result(reply)
         finally:
             _ACTIVE_SENDS.reset(token)
-            undelivered = control.steering.close()
             self._active = None
             control.send_finished.set_result(None)
-            # A tool or request-limit stop can bypass both loop hooks after the last billed call.
-            control.record_spend(control.record)
-        metadata = result.run_metadata
-        error = ai_run_error_from_metadata(metadata) or (
-            result.failed.error_info if result.failed is not None else None
-        )
-        failed = result.stop_reason == "error"
-        reply = HeadlessResult(
-            text=result.text,
-            completed=not failed,
-            failed=failed,
-            tool_calls=metadata.get(AI_RUN_METADATA_KEY, {}).get("tools", {}).get("count", 0),
-            run_metadata=metadata
-            if cost_budget is None
-            else {**metadata, "run_cost_budget": cost_budget.format_budget_status()},
-            stop_reason="max_cost_usd" if control.budget_stopped and not failed else result.stop_reason,
-            model_calls=result.model_calls,
-            error=HeadlessError(type=error["kind"], message=error["summary"]) if error else None,
-            undelivered_steers=undelivered,
-        )
-        if structured is None:
-            return reply
-        return structured.validate(reply, final_text_at_cost_limit=control.final_text_at_cost_limit)
+            if undelivered is None:
+                control.steering.close()
+                control.record_spend(control.record)
+        return reply
 
     def steer(self, message: str) -> None:
         """Queue a note for the active send's next model request."""
@@ -1524,6 +1541,7 @@ async def run_team(
     prompt: str,
     storage: str | Path | None = None,
     config_dir: str | Path | None = None,
+    config_path: str | Path | None = None,
     toolkits: Sequence[Toolkit] | Mapping[str, Sequence[Toolkit]] = (),
     hooks: Sequence[HookCallback] = (),
     workdir: str | Path | None = None,
@@ -1539,6 +1557,7 @@ async def run_team(
     session_id: str | None = None,
 ) -> HeadlessResult:
     """Run one configured team turn; the result's text is only the leader's answer, not the members' prose."""
+    on_result = take_turn_result_callback()
     _validate_goal(goal)
     _validate_model_call_limit(max_model_calls)
     _validate_approval(on_approval, approval_timeout)
@@ -1551,6 +1570,7 @@ async def run_team(
             config,
             agent=team,
             config_dir=config_dir,
+            config_path=config_path,
             toolkits=toolkits,
             hooks=hooks,
             workdir=workdir,
@@ -1577,17 +1597,21 @@ async def run_team(
                 inline_tool_approval=opened.approval_plan(on_approval, approval_timeout, None),
                 owner_run=owner_run,
             )
-        result = HeadlessResult(
-            text=turn.text,
-            completed=turn.error is None,
-            failed=turn.error is not None,
-            tool_calls=turn.metadata.get(AI_RUN_METADATA_KEY, {}).get("tools", {}).get("count", 0),
-            run_metadata=turn.metadata,
-            stop_reason=turn.stop_reason,
-            model_calls=turn.model_calls,
-            error=HeadlessError(*turn.error) if turn.error is not None else None,
-        )
-        return result if structured is None else structured.validate(result)
+            settled = HeadlessResult(
+                text=turn.text,
+                completed=turn.error is None,
+                failed=turn.error is not None,
+                tool_calls=turn.metadata.get(AI_RUN_METADATA_KEY, {}).get("tools", {}).get("count", 0),
+                run_metadata=turn.metadata,
+                stop_reason=turn.stop_reason,
+                model_calls=turn.model_calls,
+                error=HeadlessError(*turn.error) if turn.error is not None else None,
+            )
+            if structured is not None:
+                settled = structured.validate(settled)
+            if on_result is not None:
+                on_result(settled)
+        return settled
     finally:
         await run_coroutine_until_complete(opened.stack.aclose())
 

@@ -4185,7 +4185,7 @@ expose = [
 [[modules]]
 path = "mindroom.workflow_runs.structured"
 depends_on = ["mindroom.json_utils"]
-visibility = ["mindroom.headless", "mindroom.workflow_runs.agent_nodes"]
+visibility = ["mindroom.cli.headless", "mindroom.headless", "mindroom.workflow_runs.agent_nodes"]
 
 [[interfaces]]
 from = ["mindroom.workflow_runs.structured"]
@@ -9337,6 +9337,48 @@ depends_on = [
 visibility = ["mindroom.cli.main"]
 
 [[modules]]
+path = "mindroom.cli.headless"
+depends_on = [
+    "mindroom.cli.headless_runs",
+    "mindroom.cli.headless_turn",
+    "mindroom.cli.headless_worker",
+    "mindroom.constants",
+    "mindroom.file_locks",
+    "mindroom.logging_config",
+    "mindroom.workflow_runs.structured",
+]
+visibility = ["mindroom.cli.main"]
+
+[[modules]]
+path = "mindroom.cli.headless_runs"
+depends_on = ["mindroom.atomic_file", "mindroom.file_locks"]
+visibility = ["mindroom.cli.headless", "mindroom.cli.headless_turn", "mindroom.cli.headless_worker"]
+
+[[modules]]
+path = "mindroom.cli.headless_turn"
+depends_on = [
+    "mindroom._headless_config",
+    "mindroom._headless_gateway",
+    "mindroom.cli.headless_runs",
+    "mindroom.config.models",
+    "mindroom.config.tool_aliases",
+    "mindroom.config.yaml_includes",
+    "mindroom.constants",
+    "mindroom.headless",
+    "mindroom.mcp.errors",
+    "mindroom.providers.live_sessions",
+    "mindroom.providers.names",
+    "mindroom.redaction",
+    "mindroom.runtime_env_policy",
+]
+visibility = ["mindroom.cli.headless", "mindroom.cli.headless_worker"]
+
+[[modules]]
+path = "mindroom.cli.headless_worker"
+depends_on = ["mindroom.cli.headless_runs", "mindroom.cli.headless_turn", "mindroom.file_locks", "mindroom.logging_config"]
+visibility = ["mindroom.cli.headless"]
+
+[[modules]]
 path = "mindroom.cli.main"
 depends_on = [
     "mindroom.storage_format",
@@ -9345,6 +9387,7 @@ depends_on = [
     "mindroom.api.auth",
     "mindroom.api.startup_probes",
     "mindroom.cli.config_bundle",
+    "mindroom.cli.headless",
     "mindroom.cli.config_reload",
     "mindroom.cli.debug_report",
     "mindroom.cli.response_activity",
@@ -14231,7 +14274,7 @@ visibility = ["mindroom.providers.github_copilot.adapter"]
 [[modules]]
 path = "mindroom.providers.live_sessions"
 depends_on = ["mindroom.background_tasks", "mindroom.llm", "mindroom.runtime_shutdown"]
-visibility = ["mindroom.headless", "mindroom.providers.claude_code", "mindroom.providers.github_copilot.session"]
+visibility = ["mindroom.cli.headless_turn", "mindroom.headless", "mindroom.providers.claude_code", "mindroom.providers.github_copilot.session"]
 
 [[modules]]
 path = "mindroom.providers.session_prompt"
@@ -20797,7 +20840,7 @@ depends_on = [
     "mindroom.tool_system.worker_routing",
     "mindroom.hooks.decorators",
 ]
-visibility = ["mindroom.headless"]
+visibility = ["mindroom.cli.headless_turn", "mindroom.headless"]
 
 [[interfaces]]
 from = ["mindroom.headless"]
@@ -21402,7 +21445,7 @@ depends_on = [
     "mindroom.api.agent_cli",
     "mindroom.api.listener",
 ]
-visibility = ["mindroom._headless_workflow", "mindroom.headless"]
+visibility = ["mindroom._headless_workflow", "mindroom.cli.headless_turn", "mindroom.headless"]
 
 [[modules]]
 path = "mindroom._headless_workflow"

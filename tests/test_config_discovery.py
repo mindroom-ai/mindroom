@@ -390,6 +390,19 @@ class TestFindConfigPath:
         assert "~" not in str(result)
 
 
+def test_configured_config_path_preserves_symlink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Explicit discovery expands home without pinning the target of a logical path."""
+    target = tmp_path / "release.yaml"
+    target.touch()
+    link = tmp_path / "config.yaml"
+    link.symlink_to(target)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("MINDROOM_CONFIG_PATH", "  ~/config.yaml  ")
+
+    assert constants_mod.configured_config_path() == link
+    assert constants_mod.configured_config_path({}) is None
+
+
 class TestConfigSearchLocations:
     """Tests for config_search_locations()."""
 

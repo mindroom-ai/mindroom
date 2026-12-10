@@ -192,6 +192,7 @@ __all__ = [
     "build_execution_tool_env",
     "config_relative_path",
     "config_search_locations",
+    "configured_config_path",
     "configured_kubernetes_worker_storage_subpath_prefix",
     "deserialize_runtime_paths",
     "deserialize_startup_manifest",
@@ -747,8 +748,10 @@ def _resolve_runtime_relative_path(raw_value: str, *, base_dir: Path, home_dir: 
     return path.resolve()
 
 
-def _configured_config_path(process_env: Mapping[str, str]) -> Path | None:
-    configured_path = process_env.get("MINDROOM_CONFIG_PATH", "").strip()
+def configured_config_path(process_env: Mapping[str, str] | None = None) -> Path | None:
+    """Return the explicitly configured path, expanding `~` without resolving symlinks."""
+    source = os.environ if process_env is None else process_env
+    configured_path = source.get("MINDROOM_CONFIG_PATH", "").strip()
     if not configured_path:
         return None
     return Path(configured_path).expanduser()
@@ -762,7 +765,7 @@ def config_search_locations(process_env: Mapping[str, str]) -> list[Path]:
     """
     seen: set[Path] = set()
     locations: list[Path] = []
-    if configured_path := _configured_config_path(process_env):
+    if configured_path := configured_config_path(process_env):
         resolved = configured_path.resolve()
         seen.add(resolved)
         locations.append(resolved)
@@ -1528,7 +1531,7 @@ def find_config_path(*, process_env: Mapping[str, str]) -> Path:
     Otherwise the first existing search location wins, falling back to ~/.mindroom/config.yaml.
     """
     locations = config_search_locations(process_env)
-    if _configured_config_path(process_env) is not None:
+    if configured_config_path(process_env) is not None:
         return locations[0]
     return next((path for path in locations if path.exists()), locations[-1])
 
