@@ -17,19 +17,19 @@ from mindroom.budgets.spend import SpendSnapshot, _UnpricedModelUsage, collect_m
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.auth import AuthorizationConfig
 from mindroom.config.main import Config
-from mindroom.config.models import ModelConfig, ModelPricing
+from mindroom.config.models import ModelConfig, ModelPricing, ModelPricingTier
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
-from mindroom.llm.usage import MessageMetrics, ModelMetrics, RunMetrics, TokenCounts
+from mindroom.llm.usage import MessageMetrics, ModelMetrics, ProviderCall, RunMetrics, TokenCounts
 from mindroom.matrix_rtc.call_tools import record_call_token_usage
 from mindroom.matrix_rtc.voice_agent import RealtimeCallUsage, _RealtimeResponseUsage
 from mindroom.providers.registry import build_model_provider
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-from mindroom.usage.stats import collect_admin_usage
+from mindroom.usage.stats import collect_admin_daily_usage_with_entities, collect_admin_usage
 from mindroom.usage.stats_storage import (
     UsageModelMetrics,
     UsageRequestMetrics,
@@ -452,9 +452,14 @@ def _spend_from_admin_report(
     )
 
 
-def _counters(input_tokens: int) -> dict[str, int]:
+def _counters(input_tokens: int, *, cached: bool = False) -> dict[str, int]:
     output_tokens = input_tokens // 4
-    return {"input_tokens": input_tokens, "output_tokens": output_tokens, "total_tokens": input_tokens + output_tokens}
+    return {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": input_tokens + output_tokens,
+        "cache_read_tokens": input_tokens // 2 if cached else 0,
+    }
 
 
 def _requested_run(
@@ -463,12 +468,13 @@ def _requested_run(
     requester_id: str | None = ALICE,
     parent_run_id: str | None = None,
     kind: str = "run",
+    cached: bool = False,
 ) -> UsageRunNode:
     """Return a run whose requests, each a time, a (provider, model) and input tokens, add up to its model totals."""
     by_model: dict[tuple[str, str], dict[str, int]] = {}
     for _, model, input_tokens in requests:
         counters = by_model.setdefault(model, {})
-        for name, value in _counters(input_tokens).items():
+        for name, value in _counters(input_tokens, cached=cached).items():
             counters[name] = counters.get(name, 0) + value
     provider, model = requests[0][1]
     return UsageRunNode(
@@ -489,7 +495,7 @@ def _requested_run(
         requests=tuple(
             UsageRequestMetrics(
                 created_at.timestamp(),
-                MappingProxyType(_counters(input_tokens)),
+                MappingProxyType(_counters(input_tokens, cached=cached)),
                 model_provider=model_provider,
                 model=model_id,
             )
@@ -616,7 +622,68 @@ def test_spend_matches_pricing_the_full_admin_report(tmp_path: Path, monkeypatch
 
     snapshot = collect_monthly_spend(config, paths, NOW, prices)
 
-    assert snapshot == _spend_from_admin_report(config, paths, NOW, prices)
+    expected = _spend_from_admin_report(config, paths, NOW, prices)
+    assert snapshot.spend_usd == pytest.approx(expected.spend_usd)
+    assert replace(snapshot, spend_usd={}) == replace(expected, spend_usd={})
     assert set(snapshot.spend_usd) == {ALICE, BOB}
     assert {(model.provider, model.model) for model in snapshot.unpriced_models} == {local, ("unknown", "unknown")}
     assert (snapshot.scanned_sources, snapshot.unavailable_sources) == (5, 4)
+
+
+@pytest.mark.parametrize(
+    ("evidence", "expected", "savings", "partial"),
+    [
+        ("calls", 0.714, 0.306, False),
+        ("requests", 0.714, 0.306, False),
+        ("unreconciled", 0.21, 0.09, True),
+    ],
+)
+def test_retained_tiers_price_requests_not_daily_totals(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    evidence: str,
+    expected: float,
+    savings: float,
+    *,
+    partial: bool,
+) -> None:
+    config = _config()
+    config.models["astra"].pricing = ModelPricing(
+        input=1,
+        output=2,
+        cache_read=0.1,
+        tiers=[
+            ModelPricingTier(above_input_tokens=100_000, input=5, output=10, cache_read=0.5),
+        ],
+    )
+    key = (_provider(config, tmp_path, "astra"), "gpt-6-astra")
+    run = _requested_run("tiered", (NOW, key, 80_000), (NOW, key, 120_000), cached=True)
+    if evidence == "calls":
+        calls = tuple(
+            ProviderCall(
+                provider_attempt_id=str(n),
+                provider=key[0],
+                model_id=key[1],
+                outcome="completed",
+                started_at=NOW.timestamp(),
+                duration_ms=1,
+                tokens=TokenCounts(**_counters(n, cached=True)),
+            )
+            for n in (80_000, 120_000)
+        )
+        run = replace(run, provider_calls=(*calls, calls[0]), requests=None)
+    elif evidence == "unreconciled":
+        run = replace(run, requests=run.requests[:1] if run.requests else None)
+    source = _source()
+    monkeypatch.setattr("mindroom.usage.stats.discover_admin_usage_sources", lambda **_: (source,))
+    monkeypatch.setattr(
+        "mindroom.usage.stats.iter_usage_storage_rows",
+        lambda *_a, **_kw: iter([_usage_row(source, run)]),
+    )
+    paths = _paths(tmp_path)
+    (day,), _ = collect_admin_daily_usage_with_entities(config=config, runtime_paths=paths)
+    (model,) = day.model_breakdown
+    assert (model.cost_usd, model.cost_unknown) == (pytest.approx(expected), partial)
+    assert model.cache_savings_usd == pytest.approx(savings)
+    assert "cost_usd" not in model.to_dict()
+    assert collect_monthly_spend(config, paths, NOW, model_prices(config)).spend_usd == {ALICE: pytest.approx(expected)}

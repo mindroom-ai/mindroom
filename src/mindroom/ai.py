@@ -161,7 +161,7 @@ if TYPE_CHECKING:
     from mindroom.llm.events import RunEvent
     from mindroom.llm.provider import ModelProvider, ModelRequest, ModelSelected
     from mindroom.llm.runs import AnyRunRecord, ToolExecution
-    from mindroom.llm.usage import RunMetrics
+    from mindroom.llm.usage import ProviderCall, RunMetrics
     from mindroom.media_inputs import MediaInputs
     from mindroom.owner_run_options import OwnerRunEffects
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
@@ -415,6 +415,7 @@ def agent_run_metadata_content(
     status: RunStatus,
     prepared_history: PreparedHistoryState | None,
     prior_usage: Sequence[RunMetrics] = (),
+    prior_provider_calls: Sequence[ProviderCall] = (),
     error_info: Mapping[str, Any] | None = None,
     ended_for_follow_up: bool = False,
 ) -> dict[str, Any]:
@@ -436,6 +437,7 @@ def agent_run_metadata_content(
         answering_model_name=record.model_name if record is not None else None,
         metrics=record.metrics if record is not None else None,
         prior_usage=prior_usage,
+        provider_calls=(*prior_provider_calls, *(record.provider_calls if record is not None else ())),
         context_run=record,
         tool_count=len(record.tools or ()) if record is not None else 0,
         prepared_history=prepared_history,
@@ -451,6 +453,7 @@ def _attempt_run_metadata_builder(
     *,
     run_id: str,
     prior_usage: tuple[RunMetrics, ...],
+    prior_provider_calls: tuple[ProviderCall, ...],
     error_info: Mapping[str, Any] | None = None,
 ) -> Callable[[], dict[str, Any]]:
     """Return how to build the run metadata one ended attempt publishes, from inputs that no longer change.
@@ -468,6 +471,7 @@ def _attempt_run_metadata_builder(
         status=status,
         prepared_history=prepared.prepared_history,
         prior_usage=prior_usage,
+        prior_provider_calls=prior_provider_calls,
         error_info=error_info,
         ended_for_follow_up=reply_ended_for_follow_up(),
     )
@@ -616,6 +620,7 @@ def _prepare_live_ai_run_hook(
     config: Config,
     prepared_run: _PreparedAgentRun,
     prior_usage: Sequence[RunMetrics],
+    prior_provider_calls: Sequence[ProviderCall],
 ) -> TurnProgressHook | None:
     """Seed pre-flight provisional metadata and return the loop hook that updates it as requests settle."""
     if live_ai_run is None:
@@ -625,6 +630,7 @@ def _prepare_live_ai_run_hook(
         prepared_run.runtime_model_name,
         prepared_run.prepared_history,
         prior_usage=prior_usage,
+        prior_provider_calls=prior_provider_calls,
     )
 
     def _note_usage(loop_state: LoopState) -> None:
@@ -1848,6 +1854,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
             config=config,
             prepared_run=prepared_run,
             prior_usage=tuple(run.prior_usage.values()),
+            prior_provider_calls=run.prior_provider_calls,
         )
         state = _StreamingAttemptState(
             tool_tracker=StreamingToolTracker(preview_limits=config.defaults.tool_trace_preview.to_limits()),
@@ -1893,6 +1900,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                             RunStatus.error,
                             run_id=attempt.run_id,
                             prior_usage=tuple(run.prior_usage.values()),
+                            prior_provider_calls=run.prior_provider_calls,
                             error_info=error_info,
                         ),
                         error_info=error_info,
@@ -1959,6 +1967,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                 run_id=record.run_id,
                 attempt_run_id=attempt.run_id,
                 usage=record.metrics,
+                provider_calls=tuple(record.provider_calls),
                 tool_executions=tuple(record.tools or ()),
                 owner_run=restore_owner_run(record),
                 # The reload's stop ends the turn, also when a model switch in the same batch asked for another attempt.
@@ -1970,6 +1979,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                     final_status,
                     run_id=record.run_id,
                     prior_usage=tuple(run.prior_usage.values()),
+                    prior_provider_calls=run.prior_provider_calls,
                     error_info=empty_error_info,
                 ),
             ),

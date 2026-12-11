@@ -545,6 +545,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
                 model_name=model_name,
                 persisted=persisted,
                 subagent_cost=subagent_cost,
+                prior_provider_calls=telemetry.earlier_calls if telemetry is not None else (),
             ),
         )
         resume = TeamResume(
@@ -606,6 +607,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
                     status=continued.status,
                     # The usage of the turn's attempts before the paused run, which its record carries across the pause.
                     prior_usage=tuple(prior_usage_by_run(persisted.metadata).values()),
+                    prior_provider_calls=telemetry.earlier_calls if telemetry is not None else (),
                     ended_for_follow_up=ended_for_follow_up,
                 ),
             )

@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelRequest
     from mindroom.llm.runs import RunRecord, TeamRunRecord
+    from mindroom.llm.usage import ProviderCall
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
     from mindroom.run_storage import RunStorage, TerminalRecord
     from mindroom.teams.members import BuiltTeam
@@ -137,6 +138,7 @@ def _update_team_ai_run_progress(
     leader_messages: Sequence[Message],
     member_runs: Sequence[RunRecord],
     prepared_history: PreparedHistoryState | None,
+    prior_provider_calls: Sequence[ProviderCall] | None = None,
 ) -> None:
     """Refresh ``live_ai_run`` from leader + deduplicated member runs, keeping leader-only model and context."""
     members = tuple({member.run_id: member for member in member_runs}.values())
@@ -148,6 +150,8 @@ def _update_team_ai_run_progress(
         prior_usage=tuple(prior_usage_by_run(leader_record.metadata).values()),
         prepared_history=prepared_history,
         metrics_override=team_run_usage(leader_record.metrics, (member.metrics for member in members)),
+        member_provider_calls=tuple(call for member in members for call in member.provider_calls),
+        prior_provider_calls=prior_provider_calls,
         tool_count_override=len(leader_record.tools or ()) + sum(len(member.tools or ()) for member in members),
     )
 
@@ -186,6 +190,7 @@ def seed_team_resume_ai_run(
     model_name: str,
     persisted: TeamRunRecord,
     subagent_cost: SubagentCost,
+    prior_provider_calls: Sequence[ProviderCall] = (),
 ) -> TeamUsageHook | None:
     """Seed live provisional metadata from a hydrated paused team run and return its resumed usage hook."""
     if live_ai_run is None:
@@ -198,6 +203,7 @@ def seed_team_resume_ai_run(
         leader_record=persisted,
         leader_messages=persisted.messages,
         member_runs=(*persisted.ended_member_runs, *persisted.member_responses),
+        prior_provider_calls=prior_provider_calls,
         prepared_history=None,
     )
     return team_usage_progress_hook(

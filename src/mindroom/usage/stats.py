@@ -8,9 +8,10 @@ from datetime import UTC, datetime
 from functools import cache
 from typing import TYPE_CHECKING, Literal
 
+from mindroom.budgets.pricing import aggregate_cost_usd, cache_savings_usd, cost_usd, model_prices
 from mindroom.llm.usage import TokenCounts
 from mindroom.requester_identity import resolve_human_requester_alias
-from mindroom.usage.legacy_usage_storage import legacy_request_model
+from mindroom.usage.legacy_usage_storage import current_provider_name, legacy_request_model
 from mindroom.usage.stats_storage import (
     UsageRunNode,
     UsageSessionRow,
@@ -26,6 +27,7 @@ from mindroom.usage.storage import SYSTEM_USAGE_ENTITY, stored_token_counts
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
 
+    from mindroom.budgets.pricing import PricedModel
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -161,6 +163,9 @@ class UsageModelBreakdownRow:
     model: str
     totals: TokenCounts
     run_count: int
+    cost_usd: float | None = dataclass_field(default=None, compare=False)
+    cache_savings_usd: float | None = dataclass_field(default=None, compare=False)
+    cost_unknown: bool = dataclass_field(default=False, compare=False)
 
     def to_dict(self) -> dict[str, object]:
         """Return the public model breakdown row."""
@@ -376,6 +381,9 @@ class UsageReport:
 class _Aggregate:
     totals: TokenCounts = dataclass_field(default_factory=TokenCounts)
     count: int = 0
+    cost_usd: float | None = None
+    cache_savings_usd: float | None = None
+    cost_unknown: bool = False
 
     def add(self, totals: TokenCounts, *, count: int = 1) -> None:
         self.totals += totals
@@ -455,6 +463,7 @@ class _UsageAccumulator:
 
 @dataclass(slots=True)
 class _DailyUsageAccumulator:
+    prices: Mapping[tuple[str, str], PricedModel] = dataclass_field(default_factory=dict)
     buckets: dict[str, _Aggregate] = dataclass_field(default_factory=dict)
     model_buckets: dict[str, dict[tuple[str, str], _Aggregate]] = dataclass_field(default_factory=dict)
     unavailable_sources: set[str] = dataclass_field(default_factory=set)
@@ -467,7 +476,11 @@ class _DailyUsageAccumulator:
         *,
         source_path: str,
     ) -> None:
-        requests = _reconciled_request_totals(run, totals, models)
+        requests = (
+            _reconciled_provider_totals(run, models)
+            if run.provider_calls
+            else _reconciled_request_totals(run, totals, models)
+        )
         if requests is not None:
             counted_models: set[tuple[str, str]] = set()
             for index, (created_at, model_key, request_totals) in enumerate(
@@ -480,6 +493,7 @@ class _DailyUsageAccumulator:
                     {model_key: request_totals},
                     count=run.run_count if index == 0 else 0,
                     model_count=run.run_count if model_key not in counted_models else 0,
+                    per_request=True,
                 )
                 counted_models.add(model_key)
             return
@@ -501,9 +515,24 @@ class _DailyUsageAccumulator:
         *,
         count: int,
         model_count: int,
+        per_request: bool = False,
     ) -> None:
         self.buckets.setdefault(date, _Aggregate()).add(totals, count=count)
-        _add_model_totals(self.model_buckets.setdefault(date, {}), models, count=model_count)
+        buckets = self.model_buckets.setdefault(date, {})
+        for key, counters in models.items():
+            bucket = buckets.setdefault(key, _Aggregate())
+            bucket.add(counters, count=model_count)
+            if (priced := self.prices.get(key)) is None:
+                bucket.cost_unknown |= bool(self.prices)
+                continue
+            amount, exact = (cost_usd(counters, priced), True) if per_request else aggregate_cost_usd(counters, priced)
+            bucket.cost_usd = (bucket.cost_usd or 0.0) + amount
+            bucket.cache_savings_usd = (bucket.cache_savings_usd or 0.0) + cache_savings_usd(
+                counters,
+                priced,
+                per_request=per_request,
+            )
+            bucket.cost_unknown |= not exact
 
     def rows(self) -> tuple[UsageDailyBreakdownRow, ...]:
         """Build the same sorted daily rows for overall and per-user usage."""
@@ -570,6 +599,29 @@ class _RequestUsageAccumulator:
                 ),
             ),
         )
+
+
+def _reconciled_provider_totals(
+    run: UsageRunNode,
+    models: Mapping[tuple[str, str], TokenCounts],
+) -> list[tuple[int | float, tuple[str, str], TokenCounts]] | None:
+    """Use attempt boundaries only when the observed counters account for every model's retained usage."""
+    by_model: dict[tuple[str, str], TokenCounts] = {}
+    requests = []
+    calls = {call.provider_attempt_id: call for call in run.provider_calls or ()}
+    for call in calls.values():
+        if call.tokens is None or call.tokens == TokenCounts():
+            continue
+        if call.model_id is None:
+            return None
+        key = (current_provider_name(call.provider), call.model_id)
+        try:
+            datetime.fromtimestamp(call.started_at, tz=UTC)
+        except (OverflowError, OSError, ValueError):
+            return None
+        by_model[key] = by_model.get(key, TokenCounts()) + call.tokens
+        requests.append((call.started_at, key, call.tokens))
+    return requests if requests and by_model == models else None
 
 
 def _reconciled_request_totals(
@@ -870,7 +922,8 @@ def collect_admin_daily_usage_with_entities(
     """
     seen_runs: set[tuple[str, str, str]] = set()
     unavailable_sources: set[str] = set()
-    daily_usage = _DailyUsageAccumulator()
+    prices = model_prices(config)
+    daily_usage = _DailyUsageAccumulator(prices)
     entity_days: dict[str, _DailyUsageAccumulator] = {}
     for discovered in discover_admin_usage_sources(config=config, runtime_paths=runtime_paths):
         if isinstance(discovered, UsageStorageDiagnostic):
@@ -888,7 +941,7 @@ def collect_admin_daily_usage_with_entities(
             )
             if not entries:
                 continue
-            entity_daily = entity_days.setdefault(entity_id, _DailyUsageAccumulator())
+            entity_daily = entity_days.setdefault(entity_id, _DailyUsageAccumulator(prices))
             for run, totals, models in entries:
                 daily_usage.add_run(run, totals, models, source_path=item.source.path_label)
                 entity_daily.add_run(run, totals, models, source_path=item.source.path_label)
@@ -914,6 +967,7 @@ def collect_requester_daily_usage(
     seen_runs: set[tuple[str, str, str]] = set()
     unavailable_sources: set[str] = set()
     requester_days: dict[str | None, _DailyUsageAccumulator] = {}
+    prices = model_prices(config)
     for discovered in discover_admin_usage_sources(config=config, runtime_paths=runtime_paths):
         if isinstance(discovered, UsageStorageDiagnostic):
             unavailable_sources.add(discovered.path_label)
@@ -932,7 +986,7 @@ def collect_requester_daily_usage(
                 seen_runs=seen_runs,
                 unavailable_sources=unavailable_sources,
             ):
-                requester_days.setdefault(run.requester_id, _DailyUsageAccumulator()).add_run(
+                requester_days.setdefault(run.requester_id, _DailyUsageAccumulator(prices)).add_run(
                     run,
                     totals,
                     models,
@@ -1176,7 +1230,15 @@ def _user_breakdown(usage: _ModelUsageAccumulator) -> tuple[UsageUserBreakdownRo
 
 def _model_breakdown(buckets: Mapping[tuple[str, str], _Aggregate]) -> tuple[UsageModelBreakdownRow, ...]:
     return tuple(
-        UsageModelBreakdownRow(provider, model, aggregate.totals, aggregate.count)
+        UsageModelBreakdownRow(
+            provider,
+            model,
+            aggregate.totals,
+            aggregate.count,
+            cost_usd=aggregate.cost_usd,
+            cache_savings_usd=aggregate.cache_savings_usd,
+            cost_unknown=aggregate.cost_unknown,
+        )
         for (provider, model), aggregate in _largest_first(buckets)
     )
 

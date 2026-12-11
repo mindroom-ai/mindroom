@@ -483,6 +483,7 @@ async def _continue_persisted_agent(  # noqa: C901, PLR0912, PLR0915 - settle th
         run_id=response.run_id,
         attempt_run_id=response.run_id,
         usage=response.metrics,
+        provider_calls=tuple(response.provider_calls),
         status=response.status,
         tool_executions=collected.tool_executions,
         owner_run=owner,
@@ -501,6 +502,7 @@ async def _continue_persisted_agent(  # noqa: C901, PLR0912, PLR0915 - settle th
             # An approval resume prepares no history of its own.
             prepared_history=None,
             prior_usage=tuple(spent.values()),
+            prior_provider_calls=storage.telemetry.earlier_calls if storage.telemetry is not None else (),
             ended_for_follow_up=reply_ended_for_follow_up(),
         ),
     )
@@ -611,6 +613,9 @@ async def _stream_continuation_turn(
         config,
         sinks=TurnSinks(
             turn_recorder=turn_recorder,
+            prior_provider_calls=(
+                turn_recorder.telemetry.earlier_calls if turn_recorder is not None and turn_recorder.telemetry else ()
+            ),
             run_metadata_collector=run_metadata,
             on_completed=completed.append,
             on_model_resolved=note_resolved_model,
@@ -831,6 +836,7 @@ class AgentApprovalExecution:
                 model_name=model.model_name,
                 persisted=persisted,
                 subagent_cost=subagent_cost,
+                prior_provider_calls=telemetry.earlier_calls if telemetry is not None else (),
             )
         try:
             async with cli_approval_scope if minimal and cli_approval_scope is not None else nullcontext() as handler:

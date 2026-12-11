@@ -7,12 +7,13 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from typing import TYPE_CHECKING
 
-from mindroom.budgets.pricing import PricedModel, cost_usd
+from mindroom.budgets.pricing import aggregate_cost_usd
 from mindroom.usage.stats import collect_requester_daily_usage
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from mindroom.budgets.pricing import PricedModel
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
@@ -71,7 +72,8 @@ def collect_monthly_spend(
                 if priced is None:
                     unpriced[(row.model_provider, row.model)] += row.totals.total_tokens
                 elif requester_id is not None:
-                    spend[requester_id] += cost_usd(row.totals, priced)
+                    cost = row.cost_usd if row.cost_usd is not None else aggregate_cost_usd(row.totals, priced)[0]
+                    spend[requester_id] += cost
     return SpendSnapshot(
         period_start=start,
         period_end=end,

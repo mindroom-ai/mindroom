@@ -12,16 +12,17 @@ import pytest
 
 from mindroom.ai_runtime import queued_message_signal_context
 from mindroom.config.main import Config
-from mindroom.config.models import ModelConfig, ModelPricing
+from mindroom.config.models import ModelConfig, ModelPricing, ModelPricingTier
 from mindroom.constants import TEAM_MEMBERS_CONTENT_KEY, resolve_runtime_paths
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
-from mindroom.llm.usage import MessageMetrics, RunMetrics, TokenCounts
+from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics, TokenCounts
 from mindroom.mid_turn import MidTurnMode
 from mindroom.providers.registry import build_model_provider
 from mindroom.response_lifecycle import _Conversation
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.teams.attempt import TeamAttempt
+from mindroom.teams.envelope import detached_team_cost_usd
 from mindroom.teams.presentation import TeamStreamPresentation
 from mindroom.tool_system.events import FailedReply
 from tests.fakes.scripted_model import Await, ScriptStep, answer, calls, tool_call, usage
@@ -295,7 +296,13 @@ def test_a_team_reply_on_priced_models_publishes_its_cost_at_each_model_s_prices
                 provider="anthropic",
                 id="claude-opus-5-5",
                 api_key="key",
-                pricing=ModelPricing(input=5, output=25),
+                pricing=ModelPricing(
+                    input=5,
+                    output=25,
+                    tiers=[
+                        ModelPricingTier(above_input_tokens=999, input=10, output=50),
+                    ],
+                ),
             ),
         },
     )
@@ -330,6 +337,17 @@ def test_a_team_reply_on_priced_models_publishes_its_cost_at_each_model_s_prices
             model=member_model.id,
             model_provider=member_model.provider,
             metrics=member_metrics,
+            provider_calls=[
+                ProviderCall(
+                    provider_attempt_id="member-request",
+                    provider=member_model.provider,
+                    model_id=member_model.id,
+                    outcome="completed",
+                    started_at=1,
+                    duration_ms=1,
+                    tokens=member_usage.tokens,
+                ),
+            ],
         ),
     ]
     attempt = TeamAttempt(
@@ -346,5 +364,7 @@ def test_a_team_reply_on_priced_models_publishes_its_cost_at_each_model_s_prices
 
     content = attempt.metadata_content(config, session_id="session-1", status=RunStatus.completed)
 
-    # The leader's 1,000 input and 10 output tokens at 2 and 8 per million, the member's 1,000 and 100 at 5 and 25.
-    assert content[AI_RUN_METADATA_KEY]["cost"] == {"usd": "0.00958"}
+    # The leader pays base rates, while the member's request qualifies for the long-context rates.
+    assert content[AI_RUN_METADATA_KEY]["cost"] == {"usd": "0.01708"}
+    assert "cost_unknown" not in content[AI_RUN_METADATA_KEY]
+    assert detached_team_cost_usd(leader, config) == pytest.approx(0.01708)

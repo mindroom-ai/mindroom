@@ -2515,6 +2515,7 @@ class ResponseRunner:
             response_event_id=current_reply_event_id,
             stopped_by_user=current_span_stopped,
             live_ai_run=handle.ai_run_progress,
+            prior_provider_calls=recorder.telemetry.earlier_calls if recorder.telemetry is not None else (),
         )
 
         def response_stream() -> AsyncIterator[StreamInputChunk]:

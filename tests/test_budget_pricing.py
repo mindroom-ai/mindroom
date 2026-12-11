@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal
 from unittest.mock import MagicMock, patch
@@ -13,15 +14,17 @@ from structlog.testing import capture_logs
 
 from mindroom.budgets.pricing import (
     PricedModel,
+    aggregate_cost_usd,
     cost_usd,
     format_cost_usd,
     model_prices,
+    price_run_usage,
     run_cost_usd,
 )
 from mindroom.config.main import Config
-from mindroom.config.models import ModelConfig, ModelPricing
+from mindroom.config.models import ModelConfig, ModelPricing, ModelPricingTier
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
-from mindroom.llm.usage import ModelMetrics, RunMetrics, TokenCounts
+from mindroom.llm.usage import ModelMetrics, ProviderCall, RunMetrics, TokenCounts
 from mindroom.memory._mem0_usage import counted_mem0_usage, install_mem0_usage_capture, mem0_usage
 from mindroom.providers.registry import build_model_provider
 
@@ -383,3 +386,82 @@ def test_run_without_usage_has_no_cost() -> None:
 )
 def test_format_cost_usd(value: float, expected: str) -> None:
     assert format_cost_usd(value) == expected
+
+
+LONG_CONTEXT = ModelPricing(
+    input=2,
+    output=8,
+    cache_read=0.2,
+    cache_write=3,
+    tiers=[
+        ModelPricingTier(above_input_tokens=100_000, input=10, output=40, cache_read=1, cache_write=15),
+    ],
+)
+
+
+@pytest.mark.parametrize("includes_cache", [True, False])
+def test_tier_prices_the_whole_request_with_each_cache_convention(includes_cache: bool) -> None:
+    priced = PricedModel(LONG_CONTEXT, includes_cache)
+    at = TokenCounts(
+        input_tokens=100_000 if includes_cache else 70_000,
+        output_tokens=5_000,
+        cache_read_tokens=20_000,
+        cache_write_tokens=10_000,
+    )
+    above = replace(at, input_tokens=at.input_tokens + 1)
+    assert cost_usd(at, priced) == pytest.approx(0.214)
+    assert cost_usd(above, priced) == pytest.approx(1.07001)
+    assert aggregate_cost_usd(at, priced) == (pytest.approx(0.214), True)
+    assert aggregate_cost_usd(above, priced) == (pytest.approx(0.214002), False)
+
+
+@pytest.mark.parametrize(
+    ("remainder", "expected", "partial"),
+    [
+        (0, 1.2, False),
+        (25_000, 1.25, False),
+        (100_001, 1.400002, True),
+        (-1, 1.2, True),
+    ],
+)
+def test_run_reconciles_calls_by_billable_tokens_not_dollars(remainder: int, expected: float, *, partial: bool) -> None:
+    priced = {("openai", "long"): PricedModel(LONG_CONTEXT, True)}
+    call = ProviderCall(
+        provider_attempt_id="request",
+        provider="openai",
+        model_id="long",
+        outcome="completed",
+        started_at=0,
+        duration_ms=1,
+        tokens=TokenCounts(input_tokens=120_000),
+    )
+    metrics = RunMetrics(tokens=TokenCounts(input_tokens=120_000 + remainder, total_tokens=120_000 + remainder))
+    args = {"model_provider": "openai", "model_id": "long", "prices": priced}
+    cost, unknown, (settled,) = price_run_usage(metrics, (call, call), **args)
+    assert (cost, unknown, settled.cost_usd) == (pytest.approx(expected), partial, 1.2)
+    replay, _, (settled_again,) = price_run_usage(metrics, (settled, call), **args)
+    assert replay == cost
+    assert settled_again == settled
+    # Reopening records after a config reload must not recost already settled attempts.
+    replay, unknown, _ = price_run_usage(
+        RunMetrics(tokens=call.tokens or TokenCounts()),
+        (settled,),
+        model_provider="openai",
+        model_id="long",
+        prices={},
+    )
+    assert (replay, unknown) == (1.2, False)
+
+
+def test_a_tiered_alias_is_not_lost_to_an_equally_weighted_flat_alias() -> None:
+    config = Config(
+        models={
+            "a": ModelConfig(
+                provider="openai",
+                id="long",
+                pricing=ModelPricing(input=10, output=40, cache_read=1, cache_write=15),
+            ),
+            "z": ModelConfig(provider="openai", id="long", pricing=LONG_CONTEXT),
+        },
+    )
+    assert next(iter(model_prices(config).values())).pricing == LONG_CONTEXT

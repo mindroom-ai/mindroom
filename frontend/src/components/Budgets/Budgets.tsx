@@ -43,12 +43,13 @@ function formatUsd(value: number): string {
   return value > 0 && value < 1 ? SMALL_USD.format(value) : USD.format(value);
 }
 const TOKENS = new Intl.NumberFormat("en-US");
+type PriceField = "input" | "output" | "cache_read" | "cache_write";
 const PRICE_FIELDS = [
   ["input", "Input"],
   ["output", "Output"],
   ["cache_read", "Cache read"],
   ["cache_write", "Cache write"],
-] as const satisfies readonly (readonly [keyof ModelPricing, string])[];
+] as const satisfies readonly (readonly [PriceField, string])[];
 
 function parseUsd(text: string): number | undefined | null {
   if (text.trim() === "") return undefined;
@@ -478,7 +479,7 @@ function ModelPricesCard({
 }) {
   const setPrice = (
     modelName: string,
-    field: keyof ModelPricing,
+    field: PriceField,
     value: number | undefined,
   ) => {
     const next: ModelPricing = { ...(config.models[modelName].pricing ?? {}) };
@@ -487,7 +488,8 @@ function ModelPricesCard({
     } else {
       next[field] = value;
     }
-    const empty = Object.values(next).every((price) => price == null);
+    const empty =
+      !next.tiers?.length && PRICE_FIELDS.every(([key]) => next[key] == null);
     updateConfigValue(
       ["models", modelName, "pricing"],
       empty ? undefined : next,

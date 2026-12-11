@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from mindroom.history.types import PreparedHistoryState
     from mindroom.llm.messages import Message
     from mindroom.llm.runs import AnyRunRecord
-    from mindroom.llm.usage import RunMetrics
+    from mindroom.llm.usage import ProviderCall, RunMetrics
 
 
 def _copy_provisional_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -39,12 +39,13 @@ def _provisional_payload(fields: dict[str, Any], *, tool_count: int | None = Non
 class ReplyAiRunProgress:
     """Live provisional, status-less ``io.mindroom.ai_run`` progress for one reply span."""
 
-    __slots__ = ("_base_payload", "_model", "_own_cost_unknown", "_subagent_cost", "_version")
+    __slots__ = ("_base_payload", "_model", "_own_cost_unknown", "_prior_provider_calls", "_subagent_cost", "_version")
 
     def __init__(self) -> None:
         self._model: dict[str, str] | None = None
         self._base_payload: dict[str, Any] | None = None
         self._own_cost_unknown = False
+        self._prior_provider_calls: tuple[ProviderCall, ...] = ()
         self._subagent_cost: SubagentCost | None = None
         self._version = 0
 
@@ -82,13 +83,16 @@ class ReplyAiRunProgress:
         prepared_history: PreparedHistoryState | None,
         *,
         prior_usage: Sequence[RunMetrics] = (),
+        prior_provider_calls: Sequence[ProviderCall] = (),
     ) -> None:
         """Seed pre-flight context and prior-attempt spend before an attempt's first request settles."""
+        self._prior_provider_calls = tuple(prior_provider_calls)
         fields, self._own_cost_unknown = ai_run_metrics_summary(
             config=config,
             model_name=model_name,
             prices=model_prices(config),
             prior_usage=prior_usage,
+            provider_calls=self._prior_provider_calls,
             prepared_history=prepared_history,
         )
         self._store_payload(_provisional_payload(fields))
@@ -103,9 +107,13 @@ class ReplyAiRunProgress:
         prior_usage: Sequence[RunMetrics] = (),
         prepared_history: PreparedHistoryState | None = None,
         metrics_override: RunMetrics | None = None,
+        member_provider_calls: Sequence[ProviderCall] = (),
+        prior_provider_calls: Sequence[ProviderCall] | None = None,
         tool_count_override: int | None = None,
     ) -> None:
         """Refresh provisional usage, cost, context, tools, and answering model from a live run."""
+        if prior_provider_calls is not None:
+            self._prior_provider_calls = tuple(prior_provider_calls)
         tool_count = len(record.tools or ()) if tool_count_override is None else tool_count_override
         prepared_context_tokens = (
             prepared_context_tokens_from_metadata(record.metadata) if prepared_history is None else None
@@ -119,6 +127,7 @@ class ReplyAiRunProgress:
             prices=model_prices(config),
             metrics=record.metrics if metrics_override is None else metrics_override,
             prior_usage=prior_usage,
+            provider_calls=(*self._prior_provider_calls, *record.provider_calls, *member_provider_calls),
             messages=messages,
             prepared_history=prepared_history,
             prepared_context_tokens=prepared_context_tokens,
@@ -132,6 +141,7 @@ class ReplyAiRunProgress:
         model_name: str,
         persisted: AnyRunRecord,
         subagent_cost: SubagentCost | None = None,
+        prior_provider_calls: Sequence[ProviderCall] = (),
     ) -> None:
         """Seed provisional progress from a persisted paused run before resumed progress edits land."""
         if subagent_cost is not None:
@@ -142,6 +152,7 @@ class ReplyAiRunProgress:
             record=persisted,
             messages=persisted.messages,
             prior_usage=tuple(prior_usage_by_run(persisted.metadata).values()),
+            prior_provider_calls=prior_provider_calls,
             prepared_history=None,
         )
 

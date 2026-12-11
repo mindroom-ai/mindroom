@@ -641,14 +641,17 @@ describe("Budgets", () => {
     );
   });
 
-  it("removes a model's pricing once its last price is cleared", async () => {
+  it.each([
+    { tiers: [] },
+    { tiers: [{ above_input_tokens: 100000, input: 1, output: 5 }] },
+  ])("removes empty pricing only without tiers: $tiers", async ({ tiers }) => {
     setStore(
       budgetConfig({
         models: {
           luna: {
             provider: "openai",
             id: "gpt-6-luna",
-            pricing: { input: 0.2 },
+            pricing: { input: 0.2, tiers },
           },
         } as Config["models"],
       }),
@@ -665,7 +668,7 @@ describe("Budgets", () => {
 
     expect(mockUpdateConfigValue).toHaveBeenLastCalledWith(
       ["models", "luna", "pricing"],
-      undefined,
+      tiers.length ? { tiers } : undefined,
     );
   });
 

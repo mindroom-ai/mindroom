@@ -95,7 +95,7 @@ if TYPE_CHECKING:
     from mindroom.llm.messages import Message
     from mindroom.llm.request_context import RequestAttribution
     from mindroom.llm.runs import AnyRunRecord
-    from mindroom.llm.usage import RunMetrics
+    from mindroom.llm.usage import ProviderCall, RunMetrics
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.media_inputs import MediaInputs
     from mindroom.owner_run_options import OwnerRun
@@ -528,6 +528,7 @@ class TurnSinks:
     subagent_cost: SubagentCost | None = None
     # Receives live provisional io.mindroom.ai_run updates for the reply owning this top-level turn.
     live_ai_run: ReplyAiRunProgress | None = None
+    prior_provider_calls: tuple[ProviderCall, ...] = ()
     model_call_budget: ModelCallBudget | None = None
     loop_control: TurnLoopControl | None = None
     inline_tool_approval: InlineToolApproval | None = None
@@ -598,6 +599,7 @@ class TurnRunState:
     # another; a replay's holds the attempts a restart cut short too.
     prior_completed_tools: tuple[ToolTraceEntry, ...] = ()
     prior_usage: dict[str, RunMetrics] = field(default_factory=dict)
+    prior_provider_calls: tuple[ProviderCall, ...] = ()
     model_call_budget: ModelCallBudget | None = None
     continuation_count: int = 0
     empty_response_retried: bool = False
@@ -645,6 +647,7 @@ class CompletedAttempt:
     attempt_run_id: str | None = None
     # The usage the attempt's runs reported, which the turn's later attempts publish with their own once it is spent.
     usage: RunMetrics | None = None
+    provider_calls: tuple[ProviderCall, ...] = ()
     # The run's own calls, read from its record, and the control calls its hidden CLI calls made.
     tool_executions: tuple[ToolExecution, ...] = ()
     owner_run: OwnerRun | None = None
@@ -1089,6 +1092,7 @@ def _drop_spent_attempt(ctx: ResponseTurnContext, run: TurnRunState, resolution:
     interrupted record, except for the provenance of an unfolded wake. An empty run is no turn, so its retry still does.
     """
     run.prior_completed_tools = (*run.prior_completed_tools, *resolution.completed_tools)
+    run.prior_provider_calls = (*run.prior_provider_calls, *resolution.provider_calls)
     if resolution.login_fallback is not None:
         run.prior_login_fallback = resolution.login_fallback
     if not resolution.is_empty:
@@ -1394,6 +1398,7 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
     run = TurnRunState(
         record=sinks.turn_recorder or TurnRecorder(),
         prior_usage=prior_usage,
+        prior_provider_calls=sinks.prior_provider_calls,
         model_call_budget=sinks.model_call_budget,
         turn_input=TurnInput(prompt_runtime_event=wake_prompt_event(ctx.prompt_meta)),
     )

@@ -49,7 +49,7 @@ if TYPE_CHECKING:
     from mindroom.llm.events import RunEvent
     from mindroom.llm.provider import ModelRequest, ReasoningDelta, TextDelta, ToolSpec
     from mindroom.llm.runs import AnyRunRecord, RunRequirement
-    from mindroom.llm.usage import RunMetrics
+    from mindroom.llm.usage import ProviderCall, RunMetrics
     from mindroom.teams.delegate_tools import MemberRunner
     from mindroom.teams.spec import MemberBuild, TeamMember, TeamSpec
 
@@ -186,6 +186,11 @@ def team_usage_runs(record: TeamRunRecord) -> list[tuple[AnyRunRecord, RunMetric
 def team_usage(record: TeamRunRecord) -> RunMetrics | None:
     """Return the turn's usage, the sum over ``team_usage_runs``, within the leader's duration (``team_run_usage``)."""
     return team_run_usage(record.metrics, (member.metrics for member in record.ended_member_runs))
+
+
+def team_provider_calls(record: TeamRunRecord) -> tuple[ProviderCall, ...]:
+    """Return the leader's and ended members' provider attempts, including ones without usage."""
+    return tuple(call for run in (record, *record.ended_member_runs) for call in run.provider_calls)
 
 
 @dataclass(frozen=True, slots=True)
@@ -533,6 +538,7 @@ __all__ = [
     "continue_team",
     "leader_tool_specs",
     "run_team",
+    "team_provider_calls",
     "team_usage",
     "team_usage_runs",
 ]

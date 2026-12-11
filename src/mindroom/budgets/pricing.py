@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from math import isclose, isfinite
+from math import isfinite
 from typing import TYPE_CHECKING
 
 from mindroom.llm.usage import TokenCounts
@@ -16,16 +16,19 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
 
     from mindroom.config.main import Config
-    from mindroom.config.models import ModelPricing
+    from mindroom.config.models import ModelPricing, _TokenRates
     from mindroom.llm.usage import ProviderCall, RunMetrics
 
 __all__ = [
     "PricedModel",
+    "aggregate_cost_usd",
+    "cache_savings_usd",
     "cost_usd",
     "format_cost_usd",
     "model_prices",
     "price_provider_calls",
     "price_run_usage",
+    "prompt_input_tokens",
     "run_cost_summary",
     "run_cost_usd",
 ]
@@ -41,9 +44,38 @@ class PricedModel:
     input_includes_cache: bool
 
 
+def prompt_input_tokens(totals: TokenCounts, priced: PricedModel) -> int:
+    """Return prompt input including cache, independent of the provider's usage convention."""
+    if priced.input_includes_cache:
+        return totals.input_tokens
+    return totals.input_tokens + totals.cache_read_tokens + totals.cache_write_tokens
+
+
 def cost_usd(totals: TokenCounts, priced: PricedModel) -> float:
-    """Return the USD cost of token counters at the model's per-million prices."""
-    pricing = priced.pricing
+    """Price one request in full at its prompt-length tier."""
+    rates = priced.pricing.rates_for_input_tokens(prompt_input_tokens(totals, priced))
+    return _cost_at_rates(totals, priced, rates)
+
+
+def aggregate_cost_usd(totals: TokenCounts, priced: PricedModel) -> tuple[float, bool]:
+    """Estimate combined usage at base rates, and report whether every request must fit the base tier."""
+    threshold = priced.pricing.first_tier_tokens
+    exact = threshold is None or prompt_input_tokens(totals, priced) <= threshold
+    return _cost_at_rates(totals, priced, priced.pricing), exact
+
+
+def cache_savings_usd(totals: TokenCounts, priced: PricedModel, *, per_request: bool) -> float:
+    """Return the net cache discount, compared to uncached input at the same rates."""
+    rates = (
+        priced.pricing.rates_for_input_tokens(prompt_input_tokens(totals, priced)) if per_request else priced.pricing
+    )
+    return (
+        totals.cache_read_tokens * (rates.input - rates.cache_read_price)
+        + totals.cache_write_tokens * (rates.input - rates.cache_write_price)
+    ) / 1_000_000
+
+
+def _cost_at_rates(totals: TokenCounts, priced: PricedModel, pricing: _TokenRates) -> float:
     uncached_input = totals.input_tokens
     if priced.input_includes_cache:
         uncached_input = max(0, uncached_input - totals.cache_read_tokens - totals.cache_write_tokens)
@@ -86,8 +118,17 @@ def _price_table(config: Config) -> dict[tuple[str, str], PricedModel]:
     return table
 
 
-def _price_weight(pricing: ModelPricing) -> tuple[float, float, float]:
-    return (pricing.input + pricing.output, pricing.cache_read_price, pricing.cache_write_price)
+type _RateWeight = tuple[float, float, float, float, float]
+
+
+def _rate_weight(rates: _TokenRates) -> _RateWeight:
+    return rates.input + rates.output, rates.cache_read_price, rates.cache_write_price, rates.input, rates.output
+
+
+def _price_weight(pricing: ModelPricing) -> tuple[_RateWeight, int, _RateWeight, tuple[tuple[_RateWeight, int], ...]]:
+    base = _rate_weight(pricing)
+    tiers = tuple((_rate_weight(tier), -tier.above_input_tokens) for tier in pricing.tiers)
+    return max((base, *(weight for weight, _ in tiers))), len(tiers), base, tiers
 
 
 # The table is kept for one config object, so a price conflict is logged once per config instead of on every reply.
@@ -165,33 +206,36 @@ def run_cost_summary(
     prices: Mapping[tuple[str, str], PricedModel],
 ) -> tuple[float | None, bool]:
     """Return the known spend and whether any billable run counters were not priced."""
-    if metrics is None:
-        return None, False
-    # A run paused before its route's per-API name was retired resumes with entries under that name.
-    entries = [
-        ((current_provider_name(entry.provider), entry.id), _priced_counts(entry.tokens))
-        for model_type_entries in (metrics.details or {}).values()
-        for entry in model_type_entries
-    ]
-    root = _priced_counts(metrics.tokens)
-    unknown = False
-    if entries:
-        # A carried or member run without per-model details can leave counters outside the breakdown.
-        covered = sum((totals for _, totals in entries), TokenCounts())
-        unknown = any(count > 0 for count in (root - covered).to_dict().values())
-    elif model_provider is not None and model_id is not None:
-        entries = [((model_provider, model_id), root)]
-    else:
-        return None, root != TokenCounts()
-    cost: float | None = None
-    for key, totals in entries:
-        if totals == TokenCounts():
-            continue
-        if (priced := prices.get(key)) is None:
-            unknown = True
-        else:
-            cost = (cost or 0.0) + cost_usd(totals, priced)
+    cost, unknown, _ = price_run_usage(
+        metrics,
+        (),
+        model_provider=model_provider,
+        model_id=model_id,
+        prices=prices,
+    )
     return cost, unknown
+
+
+def _metrics_by_model(
+    metrics: RunMetrics | None,
+    model_provider: str | None,
+    model_id: str | None,
+) -> tuple[dict[tuple[str, str], TokenCounts], bool]:
+    entries: dict[tuple[str, str], TokenCounts] = {}
+    if metrics is None:
+        return entries, False
+    for detail in (metrics.details or {}).values():
+        for entry in detail:
+            key = (current_provider_name(entry.provider), entry.id)
+            entries[key] = entries.get(key, TokenCounts()) + _priced_counts(entry.tokens)
+    root = _priced_counts(metrics.tokens)
+    if entries:
+        # A carried or member run without per-model detail may leave unattributed counters.
+        missing = root - sum(entries.values(), TokenCounts())
+        return entries, any(count > 0 for count in missing.to_dict().values())
+    if model_provider is not None and model_id is not None:
+        return {(current_provider_name(model_provider), model_id): root}, False
+    return entries, root != TokenCounts()
 
 
 def price_run_usage(
@@ -204,13 +248,40 @@ def price_run_usage(
     zero_when_known_empty: bool = True,
 ) -> tuple[float | None, bool, tuple[ProviderCall, ...]]:
     """Price a run's own usage and attempts without adding the same spend twice."""
-    cost, unknown = run_cost_summary(metrics, model_provider=model_provider, model_id=model_id, prices=prices)
-    priced, calls_unknown = price_provider_calls({call.provider_attempt_id: call for call in calls}.values(), prices)
+    unique: dict[str, ProviderCall] = {}
+    for attempt in calls:
+        previous = unique.get(attempt.provider_attempt_id)
+        call = attempt
+        if call.cost_usd is None and previous is not None and previous.cost_usd is not None:
+            call = replace(call, cost_usd=previous.cost_usd)
+        unique[call.provider_attempt_id] = call
+    priced, calls_unknown = price_provider_calls(unique.values(), prices)
+    cost: float | None = None
+    calls_by_model: dict[tuple[str, str | None], TokenCounts] = {}
+    for call in priced:
+        if call.cost_usd is not None:
+            cost = (cost or 0.0) + call.cost_usd
+        if call.tokens is not None:
+            key = (current_provider_name(call.provider), call.model_id)
+            calls_by_model[key] = calls_by_model.get(key, TokenCounts()) + _priced_counts(call.tokens)
+
+    entries, unknown = _metrics_by_model(metrics, model_provider, model_id)
     unknown |= calls_unknown
-    # A request can have a priced provisional report that never made it into the run metrics.
-    calls_usd = sum((call.cost_usd for call in priced if call.cost_usd is not None), 0.0)
-    if calls_usd > (cost or 0.0) and not isclose(calls_usd, cost or 0.0, rel_tol=1e-9, abs_tol=1e-12):
-        return calls_usd, True, priced
+    for provider, model in dict.fromkeys((*entries, *calls_by_model)):
+        expected = entries.get((provider, model), TokenCounts()) if model is not None else TokenCounts()
+        remainder = expected - calls_by_model.get((provider, model), TokenCounts())
+        counters = remainder.to_dict()
+        # Extra reported attempt tokens (e.g. a provisional report) did not make it into the run metrics.
+        unknown |= any(count < 0 for count in counters.values())
+        if not any(count > 0 for count in counters.values()):
+            continue
+        if model is None or (rates := prices.get((provider, model))) is None:
+            unknown = True
+            continue
+        positive = TokenCounts(**{name: max(0, count) for name, count in counters.items()})
+        amount, exact = aggregate_cost_usd(positive, rates)
+        cost = (cost or 0.0) + amount
+        unknown |= not exact
     if cost is None and zero_when_known_empty and priced and not unknown:
         cost = 0.0
     return cost, unknown, priced

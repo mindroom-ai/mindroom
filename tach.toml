@@ -12098,7 +12098,7 @@ expose = ["MemberEvent"]
 from = ["mindroom.teams.runtime"]
 
 [[interfaces]]
-expose = ["TeamDecisions", "TeamUsageHook", "continue_team", "leader_tool_specs", "run_team", "team_usage", "team_usage_runs"]
+expose = ["TeamDecisions", "TeamUsageHook", "continue_team", "leader_tool_specs", "run_team", "team_provider_calls", "team_usage", "team_usage_runs"]
 from = ["mindroom.teams.runtime"]
 visibility = ["mindroom.teams"]
 
@@ -16321,6 +16321,7 @@ depends_on = ["mindroom.llm", "mindroom.native_compaction", "mindroom.token_coun
 [[modules]]
 path = "mindroom.usage.stats"
 depends_on = [
+    "mindroom.budgets.pricing",
     "mindroom.llm",
     "mindroom.usage.legacy_usage_storage",
     "mindroom.usage.storage",
