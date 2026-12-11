@@ -173,7 +173,6 @@ class _Resumable:
     """
 
     build: AgentBuild
-    model: ToolLoopModel
     config: Config
     runtime_paths: RuntimePaths
     store: ConversationStore
@@ -197,13 +196,15 @@ class _Resumable:
 def _resumable(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    model: ToolLoopModel,
+    model: ToolLoopModel | ScriptedModel,
     *,
     context_window: int | None = 4000,
     replays_history: bool = False,
+    with_compaction_tool: bool = False,
 ) -> _Resumable:
+    tools = [RESUME_PROBE_TOOL, "compact_context"] if with_compaction_tool else [RESUME_PROBE_TOOL]
     authored: dict[str, Any] = {
-        "agents": {"test_agent": {"display_name": "Test Agent", "tools": [RESUME_PROBE_TOOL]}},
+        "agents": {"test_agent": {"display_name": "Test Agent", "tools": tools}},
         "defaults": {"tools": [], "compaction": {"model": "summary", "reserve_tokens": 500}},
         "memory": {"backend": "none"},
         "models": {
@@ -222,18 +223,26 @@ def _resumable(
         if replays_history
         else create_session_storage("test_agent", config, paths, execution_identity=None)
     )
+    identity = (
+        replace(
+            build_requester_execution_identity(agent_name="test_agent", runtime_paths=paths, requester_id=None),
+            session_id="session-1",
+        )
+        if with_compaction_tool
+        else None
+    )
     build = agents.create_agent(
         "test_agent",
         config,
         paths,
-        execution_identity=None,
+        execution_identity=identity,
         supports_native_tool_approval=True,
         knowledge=None,
         model=turn_model(config, paths, "test_agent"),
         plugins=config_plugins(config, paths),
     )
     session = store.load_session("session-1") or new_scope_session(session_id="session-1", scope=TEST_AGENT_SCOPE)
-    return _Resumable(build, model, config, paths, store, session, replays_history)
+    return _Resumable(build, config, paths, store, session, replays_history)
 
 
 async def _pause(agent: _Resumable) -> RunRecord:
@@ -295,6 +304,40 @@ async def _resume(agent: _Resumable, paused: RunRecord) -> RunRecord:
 
 def _summaries(messages: Sequence[Message]) -> list[Message]:
     return [message for message in messages if is_compaction_summary(message)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("resume_probe")
+async def test_persisted_approval_resume_replays_honest_compaction_skip(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    summary_calls: SummaryCalls,
+) -> None:
+    model = ScriptedModel(
+        [
+            calls(tool_call("compact_context", "fold", focus="Keep the measurement"), tool_call("approve_me", "gate")),
+            answer("Done"),
+        ],
+    )
+    agent = _resumable(tmp_path, monkeypatch, model, context_window=1_000_000, with_compaction_tool=True)
+    paused = await _pause(agent)
+
+    runner = agent.runner()
+    [stored] = runner.storage.session.runs
+    assert isinstance(stored, RunRecord)
+    assert stored.run_id == paused.run_id
+    finished = await forward_resume(runner.events(stored, _approved(stored)), None, paused=stored)
+
+    assert finished.status is RunStatus.completed
+    assert not summary_calls.inputs
+    first, resumed = model.requests
+    assert [message.get_content_string() for message in resumed.messages[: len(first.messages)]] == [
+        message.get_content_string() for message in first.messages
+    ]
+    [result] = [message for message in resumed.messages if message.tool_call_id == "fold"]
+    assert result.get_content_string() == "Mid-turn compaction skipped: the run paused for tool approval."
+    [execution] = [tool for tool in stored.tools or () if tool.tool_call_id == "fold"]
+    assert execution.result == result.content
 
 
 @pytest.mark.asyncio

@@ -467,6 +467,7 @@ async def _build_from_sources(
 
 type _XmlInput = tuple[str, list[AnyRunRecord], _SummarySource]
 type _XmlBuilder = Callable[[int, Callable[[str], int]], Awaitable[_XmlInput]]
+type _XmlBudget = Literal["each_chunk", "last_chunk", "none"]
 
 
 async def _switch_to_xml_fallback(
@@ -498,7 +499,7 @@ async def summarize_chunk(
     state: ChunkState | None = None,
     max_summary_tokens: int | None = None,
     model: ModelProvider | None = None,
-    xml_budget: Literal["each_chunk", "last_chunk", "none"] = "each_chunk",
+    xml_budget: _XmlBudget = "each_chunk",
 ) -> SummaryChunk | None:
     """Try the warm fork once, else summarize an XML prefix unless the caller requires a fork."""
     st = state if state is not None else ChunkState(summarizer.model, summarizer.fallbacks)
@@ -510,12 +511,15 @@ async def summarize_chunk(
         return chunk
     if st.fork_only:
         return None
-    chunk = await _summarize_xml_chunk(summarizer, previous_summary, runs, st)
-    if chunk is not None and (
-        xml_budget == "each_chunk" or (xml_budget == "last_chunk" and len(chunk.included_runs) == len(runs))
-    ):
-        await _check_summary_budget(chunk.summary, max_summary_tokens, model)
-    return chunk
+    return await _summarize_xml_chunk(
+        summarizer,
+        previous_summary,
+        runs,
+        st,
+        max_summary_tokens=max_summary_tokens,
+        model=model,
+        xml_budget=xml_budget,
+    )
 
 
 async def _start_xml_chunk(
@@ -557,6 +561,10 @@ async def _summarize_xml_chunk(  # noqa: PLR0915
     previous_summary: str | None,
     runs: Sequence[AnyRunRecord],
     st: ChunkState,
+    *,
+    max_summary_tokens: int | None,
+    model: ModelProvider | None,
+    xml_budget: _XmlBudget,
 ) -> SummaryChunk | None:
     original = _SummarySource(previous_summary, runs)
     sources = [src for src in (_after_native_checkpoint(previous_summary, runs), original) if src is not None]
@@ -590,6 +598,8 @@ async def _summarize_xml_chunk(  # noqa: PLR0915
         estimator = summary_model.estimate
         input_est = await asyncio.to_thread(estimator, summary_input)
         covered = len(original.runs) - len(source.runs)
+        folded_count = covered + len(included_runs)
+        check_replay_fit = xml_budget == "each_chunk" or (xml_budget == "last_chunk" and folded_count == len(runs))
         fields = {
             "session_id": summarizer.session_id,
             "scope": summarizer.scope.key,
@@ -623,6 +633,7 @@ async def _summarize_xml_chunk(  # noqa: PLR0915
             finally:
                 serving_name, serving_identity = _serving_model(summarizer, summary_model, selections)
                 fields["model_name"] = serving_name
+            await _check_summary_budget(summary, max_summary_tokens if check_replay_fit else None, model)
         except Exception as exc:
             attempted_models.update(_model_key(selection.identity) for selection in selections)
             logger.warning(
@@ -678,8 +689,7 @@ async def _summarize_xml_chunk(  # noqa: PLR0915
             compaction_strategy="xml",
             duration_ms=_elapsed_ms(started),
         )
-        folded = list(runs[: covered + len(included_runs)])
-        return SummaryChunk(summary, folded, serving_name, serving_identity.id)
+        return SummaryChunk(summary, list(runs[:folded_count]), serving_name, serving_identity.id)
 
 
 async def summarize_runs(

@@ -11564,6 +11564,7 @@ depends_on = [
 path = "mindroom.agent_loop"
 depends_on = [
     "mindroom.goal_mode",
+    "mindroom.history.types",
     "mindroom.tool_system.tool_access",
     "mindroom.llm",
     "mindroom.tool_system.context_bound_streams",

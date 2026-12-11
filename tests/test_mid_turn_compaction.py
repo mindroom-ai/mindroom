@@ -1526,6 +1526,9 @@ async def test_a_fold_whose_summary_the_next_reply_cannot_replay_is_not_stored(
     )
 
     output = await _run(agent, f"Do the task. {context}" if context_in == "prompt" else "Do the task")
+    # The active model can try the same fold if it has a larger input window than the summary model's usable budget.
+    attempts_per_fold = 2 if replay_window_tokens is not None else 1
+    assert len(summary_calls.inputs) == attempts_per_fold
     # The next reply's static prompt carries the same context, here in its prompt.
     next_reply = await prepare_history_for_run_for_test(
         agent_name="test_agent",
@@ -1542,8 +1545,8 @@ async def test_a_fold_whose_summary_the_next_reply_cannot_replay_is_not_stored(
     [failure] = [event for event in lifecycle.events if isinstance(event, CompactionLifecycleFailure)]
     assert failure.failure_reason.startswith("The summary exceeds the history budget")
     assert summary_rows_of(storage, TEST_AGENT_SCOPE.key) == []
-    # The fold stopped compacting for the turn; the next reply refuses the same summary and replays what fits.
-    assert len(summary_calls.inputs) == 2
+    # The fold stopped compacting for the turn; the next reply exhausts the same routes and replays what fits.
+    assert len(summary_calls.inputs) == 2 * attempts_per_fold
     assert next_reply.compaction_reply_outcome == "failed"
 
 

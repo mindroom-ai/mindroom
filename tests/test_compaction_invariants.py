@@ -1123,12 +1123,30 @@ async def test_summary_chunk_exhausting_transient_retry_still_switches_to_fallba
     retry_sleep.assert_awaited_once_with(DEFAULT_SUMMARY_RETRY_POLICY.same_input_retry_delay_seconds)
 
 
-@pytest.mark.parametrize("explicit", [None, "backup"], ids=["active-only", "explicit-then-active"])
 @pytest.mark.asyncio
-async def test_dedicated_summary_model_refusal_on_second_chunk_falls_back_to_active_model(
+async def test_summary_chunk_uses_fallback_when_the_result_exceeds_the_replay_budget() -> None:
+    primary = summary_model("too big " * 800, default=None)
+    fallback = summary_model("A short summary", model_id="backup")
+    summarizer = _summarizer(primary, fallback=SummaryModel(fallback, "backup", 16_000))
+
+    chunk = await summarize_chunk(summarizer, None, [_completed_run("one")], max_summary_tokens=256, model=primary)
+
+    assert chunk is not None
+    assert (chunk.summary, chunk.model_name) == ("A short summary", "backup")
+    [first] = primary.requests
+    [second] = fallback.requests
+    assert first.messages[-1].content == second.messages[-1].content
+
+
+@pytest.mark.parametrize("explicit", [None, "backup"], ids=["active-only", "explicit-then-active"])
+@pytest.mark.parametrize("oversized", [False, True], ids=["refusal", "oversized-result"])
+@pytest.mark.asyncio
+async def test_dedicated_summary_model_failure_on_second_chunk_falls_back_to_active_model(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     explicit: str | None,
+    *,
+    oversized: bool,
 ) -> None:
     config, runtime_paths = _make_config(tmp_path)
     config.models["summary"] = ModelConfig(provider="anthropic", id="summary-model", context_window=14_000)
@@ -1138,7 +1156,14 @@ async def test_dedicated_summary_model_refusal_on_second_chunk_falls_back_to_act
     settings = config.resolve_scope("test_agent").history_settings
     inputs = resolve_history_preparation_inputs(config=config, history_settings=settings, active_model_name="default")
     refusal = ModelSafeguardRefusal(provider="anthropic", usage=MessageMetrics(), model_id="summary-model")
-    primary = summary_model("first chunk summary", refusal, provider="anthropic", default=None)
+    # The replay cap applies to the final chunk, not an intermediate summary carried into the next request.
+    first_summary = "first chunk summary" + (" detail" * 500 if oversized else "")
+    primary = summary_model(
+        first_summary,
+        "too big " * 800 if oversized else refusal,
+        provider="anthropic",
+        default=None,
+    )
     active = summary_model("integrated summary", model_id="test-model", provider="openai")
     backup = summary_model(RuntimeError("summary service unavailable"), model_id="backup-model", provider="anthropic")
     install_model_providers(monkeypatch, {"summary": primary, "backup": backup})
@@ -1154,11 +1179,18 @@ async def test_dedicated_summary_model_refusal_on_second_chunk_falls_back_to_act
     )
     runs = [_completed_run("one", padding=16_000), _completed_run("two", padding=16_000)]
 
-    summary, served = await summarize_runs(summarizer, None, runs)
+    summary, served = await summarize_runs(
+        summarizer,
+        None,
+        runs,
+        max_summary_tokens=256,
+        model=active,
+        enforce_xml_budget=True,
+    )
 
     assert (summary, served, len(primary.requests)) == ("integrated summary", "default", 2)
     [request] = active.requests
-    assert "first chunk summary" in str(request.messages[-1].content)
+    assert first_summary in str(request.messages[-1].content)
     assert "two content" in str(request.messages[-1].content)
     assert "one content" not in str(request.messages[-1].content)
     assert len(backup.requests) == int(explicit is not None)
