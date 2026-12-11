@@ -609,6 +609,56 @@ async def test_auto_disabled_meter_requires_an_anchor_and_reports_the_budget_cou
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reported", [True, False], ids=["anchor", "no-anchor"])
+async def test_anchor_only_meter_warns_on_the_first_request_of_a_replayed_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    reported: bool,
+) -> None:
+    """With compaction off, the next reply can warn using the previous reply's reported input size."""
+    config, paths = _make_config(tmp_path, defaults_compaction=CompactionConfig(enabled=False), context_window=200_000)
+    configured = config.models["default"]
+    configured.pricing = ModelPricing(
+        input=1,
+        output=1,
+        tiers=[ModelPricingTier(above_input_tokens=100_000, input=5, output=5)],
+    )
+    model = ScriptedModel(
+        [answer("First answer", metrics=usage(85_000, 1) if reported else None), answer("Follow-up answer")],
+        identity=model_identity(configured),
+    )
+
+    def full_size(*_args: object) -> RequestSize:
+        pytest.fail("disabled compaction cannot size the whole request")
+
+    monkeypatch.setattr(RequestSizer, "size", full_size)
+
+    async def reply(run_id: str, messages: list[Message]) -> RunRecord:
+        _, record = await collect(
+            run_agent(
+                spec(model),
+                messages,
+                ctx=context(run_id=run_id),
+                hooks=LoopHooks(before_request=(_run_local_hook(config, paths, model),)),
+                persist=None,
+                request_template=EMPTY_REQUEST,
+            ),
+        )
+        return record
+
+    record = await reply("first", [Message(role="user", content="First question")])
+    history = [replace(message, from_history=True) for message in record.messages if message.role != "system"]
+    await reply("second", [*history, Message(role="user", content="Follow-up question")])
+
+    first, second = model.requests
+    assert not any(is_context_gauge_message(message) for message in first.messages)
+    assert is_context_gauge_message(second.messages[-1]) == reported
+    if reported:
+        assert "near >100k (5x)" in unescape(second.messages[-1].get_content_string())
+
+
+@pytest.mark.asyncio
 async def test_anchor_only_meter_sees_a_large_tool_result_cross_the_pricing_cliff(tmp_path: Path) -> None:
     """Price warnings still track fresh tool output without auto-compaction."""
     config, paths = _make_config(tmp_path, defaults_compaction=CompactionConfig(enabled=False))

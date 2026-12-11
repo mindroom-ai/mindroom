@@ -472,10 +472,14 @@ async def _maybe_emit_meter_without_full_size(
     *,
     limit: int | None,
 ) -> None:
-    if not state.record.model_calls or not should_size_meter(
+    pricing = compaction._pricing
+    # Skip periodic-only sizing on the first request, but replayed history can already be near a pricing cliff.
+    if not state.record.model_calls and (pricing is None or not pricing.tiers):
+        return
+    if not should_size_meter(
         request,
         compaction.model,
-        pricing=compaction._pricing,
+        pricing=pricing,
         staged_input=bool(state.staged_message_ids),
         since_last_meter=compaction.meter_elapsed(state),
     ):
