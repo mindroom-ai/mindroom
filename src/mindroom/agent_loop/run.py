@@ -27,7 +27,7 @@ from mindroom.failure_text import failure_text
 from mindroom.goal_mode import persist_goal_outcome
 from mindroom.history.compaction_status import carry_live_compaction_request
 from mindroom.llm.events import RunFinished
-from mindroom.llm.messages import is_compaction_status_message, is_context_gauge_message, is_own_model_message
+from mindroom.llm.messages import is_own_model_message, is_point_in_time_notice
 from mindroom.llm.runs import RUN_LOOP_STOP_REASON, RunRecord, RunStatus, run_tool_executions
 from mindroom.llm.usage import RunMetrics
 from mindroom.logging_config import get_logger
@@ -504,8 +504,7 @@ def _end(record: AnyRunRecord, messages: Sequence[Message], started: float, stat
             not message.is_turn_context
             or not stopped
             or message.meta.compaction_summary_follows
-            or is_context_gauge_message(message)
-            or is_compaction_status_message(message)
+            or is_point_in_time_notice(message)
         )
     ]
     record.status = status

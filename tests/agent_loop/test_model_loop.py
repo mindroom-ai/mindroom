@@ -36,6 +36,7 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.error_handling import describe_reply_error
 from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
 from mindroom.history.request_messages import build_resume_request
+from mindroom.history.types import MID_TURN_COMPACTION_QUEUED_TEXT, HistoryScope, MidTurnCompactionRequest
 from mindroom.llm.errors import (
     ContextWindowExceeded,
     ModelOutputLimitError,
@@ -47,7 +48,7 @@ from mindroom.llm.errors import (
 from mindroom.llm.events import ToolCompleted, ToolStarted
 from mindroom.llm.media import Image
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
-from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT, Message, included_in_summary_input
+from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT, Message, included_in_summary_input, is_compaction_status_message
 from mindroom.llm.provider import (
     DeferredTools,
     ModelRequest,
@@ -1778,6 +1779,53 @@ async def test_optional_input_after_tool_response_is_checkpointable(interrupted_
         if interrupted_reply is not None:
             assert saved.content == interrupted_reply
             assert not saved.tool_calls
+
+
+async def test_discarding_an_interrupted_tool_only_reply_preserves_sent_compaction_results() -> None:
+    interrupted = False
+    control = Mock(spec=TurnLoopControl)
+    control.is_interrupted.side_effect = lambda: interrupted
+    control.stream_steer.return_value = None
+    scope = HistoryScope(kind="agent", scope_id="code")
+
+    def compact_context() -> str:
+        """Return the optimistic result of queuing a fold."""
+        return MID_TURN_COMPACTION_QUEUED_TEXT
+
+    async def queue_fold(state: LoopState) -> SendRequest:
+        if state.request_index == 1:
+            requests = state.run.compaction_requests
+            assert requests is not None
+            requests[scope] = MidTurnCompactionRequest(tool_call_ids=("fold",))
+        return SendRequest()
+
+    async def interrupt_after_completion() -> None:
+        nonlocal interrupted
+        interrupted = True
+
+    model = ScriptedModel(
+        [
+            calls(tool_call("compact_context", "fold")),
+            [*calls(tool_call("compact_context", "unstarted")), Await(interrupt_after_completion)],
+        ],
+    )
+    messages = _prompt()
+    events, record = await run_loop(
+        spec(model, toolkit(compact_context)),
+        messages,
+        hooks=LoopHooks(before_request=(queue_fold,), turn_control=control),
+    )
+
+    assert events[-1] == LoopEnded(paused=False, stop_reason="interrupted")
+    assert len(model.requests) == 2
+    sent_result = model.requests[1].messages[-1]
+    result, notice = messages[-2:]
+    assert result.tool_call_id == sent_result.tool_call_id == "fold"
+    assert record.tools is not None
+    [execution] = record.tools
+    assert execution.result == result.content == sent_result.content == MID_TURN_COMPACTION_QUEUED_TEXT
+    assert is_compaction_status_message(notice)
+    assert "interrupted" in notice.get_content_string()
 
 
 @pytest.mark.parametrize("retried", [False, True], ids=["one-attempt", "retried-sum"])

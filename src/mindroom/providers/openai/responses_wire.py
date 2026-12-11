@@ -604,21 +604,15 @@ def _function_call(item: ResponseFunctionToolCall, arguments: str) -> dict[str, 
     return call
 
 
-def responses_stop_reason(
-    status: str | None,
-    incomplete_reason: str | None,
-    *,
-    tool_calls: bool,
-    refused: bool = False,
-) -> StopReason | None:
+def responses_stop_reason(parts: ResponsesTurnParts) -> StopReason | None:
     """Map a response's terminal status to the normalized stop vocabulary."""
-    if status == "completed":
-        return "tool_use" if tool_calls else "refusal" if refused else "end"
-    if status == "incomplete":
-        if incomplete_reason == "max_output_tokens":
+    if parts.status == "completed":
+        return "tool_use" if parts.tool_calls else "refusal" if parts.refused else "end"
+    if parts.status == "incomplete":
+        if parts.incomplete_reason == "max_output_tokens":
             return "output_limit"
-        return "content_filter" if incomplete_reason == "content_filter" else "incomplete"
-    return None if status is None else "incomplete"
+        return "content_filter" if parts.incomplete_reason == "content_filter" else "incomplete"
+    return None if parts.status is None else "incomplete"
 
 
 def is_heartbeat_event(event: ResponseStreamEvent) -> bool:
@@ -798,6 +792,7 @@ class ResponsesStream:
         self.parts.content = "".join(self._content) or None
         self.parts.reasoning = "".join(self._reasoning) or None
         self.parts.tool_calls = [self._completed_calls[index] for index in sorted(self._completed_calls)]
+        self.parts.refused &= not ((self.parts.content or "").strip() or self.parts.tool_calls)
         return self.parts
 
 

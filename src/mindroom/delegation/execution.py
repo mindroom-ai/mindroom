@@ -484,7 +484,6 @@ async def _execute_child(
             run_child,
             child,
             persisted,
-            identity=identity,
             refresh_scheduler=refresh_scheduler,
             approval_calls=approval_calls,
         )
@@ -596,7 +595,6 @@ async def _continue_child(
     child: DelegationChild,
     persisted: RunRecord,
     *,
-    identity: ToolExecutionIdentity,
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     approval_calls: Sequence[ApprovalCall],
 ) -> RunRecord:
@@ -610,7 +608,7 @@ async def _continue_child(
         run_child=run_child,
         config=runner.config,
         runtime_paths=runner.runtime_paths,
-        execution_identity=identity,
+        execution_identity=runner.execution_identity,
         delegation_depth=child.depth,
         refresh_scheduler=refresh_scheduler,
         approval_calls=driver_calls,

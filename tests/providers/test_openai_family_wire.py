@@ -631,11 +631,15 @@ async def test_chat_stream_skips_null_choices_keepalive(tmp_path: Path) -> None:
     assert len(built.requests) == 1
 
 
+@pytest.mark.parametrize("refusal", [{}, {"refusal": "I can't provide that."}], ids=["reasoning-only", "refusal-delta"])
 @pytest.mark.asyncio
-async def test_openrouter_recitation_finish_reason_maps_to_content_filter_and_logs(tmp_path: Path) -> None:
-    """OpenRouter reasoning-only + finish_reason='error', native_finish_reason='RECITATION' becomes content_filter."""
+async def test_openrouter_recitation_finish_reason_maps_to_content_filter_and_logs(
+    tmp_path: Path,
+    refusal: dict[str, str],
+) -> None:
+    """OpenRouter RECITATION stays a content filter even when the stream contains a refusal delta."""
     reply = _streamed_chat(
-        _openrouter_choice_chunk({"reasoning": "Thinking..."}),
+        _openrouter_choice_chunk({"reasoning": "Thinking...", **refusal}),
         _openrouter_choice_chunk({}, finish_reason="error", native_finish_reason="RECITATION"),
         _DONE,
     )
@@ -5697,25 +5701,31 @@ def _context_meter() -> Message:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("content", ["Rain.", "", [{"type": "text", "text": "Rain."}]], ids=["text", "empty", "parts"])
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ("Rain.", f"Rain.\n\n{_context_meter().get_content_string()}"),
+        ("", _context_meter().get_content_string()),
+        (
+            [{"type": "text", "text": "Rain."}],
+            [{"type": "text", "text": "Rain."}, {"type": "text", "text": _context_meter().get_content_string()}],
+        ),
+    ],
+    ids=["text", "empty", "parts"],
+)
 async def test_chat_merges_a_context_meter_into_the_last_tool_result(
     tmp_path: Path,
     content: str | list[dict[str, Any]],
+    expected: str | list[dict[str, Any]],
 ) -> None:
     built = _Built(tmp_path, _OPENAI_CHAT, _chat_reply())
     assistant = Message(role="assistant", tool_calls=_calls("call_1", "call_2"))
     earlier = Message(role="tool", tool_call_id="call_1", content="Wind.")
     result = Message(role="tool", tool_call_id="call_2", content=deepcopy(content))
-    notice = _context_meter()
+    meter = _context_meter()
 
-    await _adapter_turn(built, ModelRequest(messages=[_user(), assistant, earlier, result, notice]))
+    await _adapter_turn(built, ModelRequest(messages=[_user(), assistant, earlier, result, meter]))
 
-    text = notice.get_content_string()
-    expected = (
-        [*content, {"type": "text", "text": text}]
-        if isinstance(content, list)
-        else "\n\n".join(filter(None, (content, text)))
-    )
     assert built.body()["messages"][2:] == [
         {"role": "tool", "tool_call_id": "call_1", "content": "Wind."},
         {"role": "tool", "tool_call_id": "call_2", "content": expected},

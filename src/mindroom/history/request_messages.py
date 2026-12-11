@@ -16,12 +16,7 @@ from mindroom.history.run_visibility import replays_in_scope
 from mindroom.history.summary_message import compaction_summary_message, is_scope_summary, summary_follows
 from mindroom.history.tool_pruning import apply_pruned_tool_outputs
 from mindroom.history.types import history_scope_state_from_metadata
-from mindroom.llm.messages import (
-    is_compaction_status_message,
-    is_context_gauge_message,
-    is_continuation_notice,
-    is_queued_notice_message,
-)
+from mindroom.llm.messages import is_continuation_notice, is_point_in_time_notice, is_queued_notice_message
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
@@ -98,10 +93,7 @@ def scope_history_messages(
         selected.extend(
             message
             for message in window
-            if not message.is_turn_context
-            or is_continuation_notice(message)
-            or is_context_gauge_message(message)
-            or is_compaction_status_message(message)
+            if not message.is_turn_context or is_continuation_notice(message) or is_point_in_time_notice(message)
         )
     history = [_history_copy(message) for message in selected]
     if pruned_tool_outputs:

@@ -79,6 +79,11 @@ class ResolvedExactTeamMembers:
     execution_identity: ToolExecutionIdentity | None = None
 
 
+def _member_identity(identity: ToolExecutionIdentity | None, agent_name: str) -> ToolExecutionIdentity | None:
+    """The member's toolkits act for the member, still answering through the turn's account."""
+    return replace(identity, agent_name=agent_name) if identity is not None else None
+
+
 @with_ai_policy_scope(
     lambda *, config, requested_agent_names, configured_team_name, **_: team_ai_policy_scope(
         config,
@@ -139,10 +144,7 @@ async def resolve_exact_team_members(
             agent_name,
             config,
             runtime_paths,
-            # The member's toolkits act for the member, still answering through the turn's account.
-            execution_identity=(
-                replace(execution_identity, agent_name=agent_name) if execution_identity is not None else None
-            ),
+            execution_identity=_member_identity(execution_identity, agent_name),
             model=model,
             knowledge=knowledge[agent_name],
             plugins=plugins,
@@ -276,7 +278,6 @@ def _member_build(
     model_name = members.model_names[agent_name]
     build = members.build(agent_name, model_name)
     as_member = _as_member(build.spec.id, model_name)
-    identity = members.execution_identity
     turn = HookTurn(
         config=config,
         runtime_paths=runtime_paths,
@@ -284,7 +285,7 @@ def _member_build(
         storage=None,
         replay_plan=None,
         prompt_id=None,
-        execution_identity=replace(identity, agent_name=agent_name) if identity is not None else None,
+        execution_identity=_member_identity(members.execution_identity, agent_name),
     )
 
     def new_hooks() -> LoopHooks:

@@ -242,20 +242,19 @@ def _resolve_compaction_fallbacks(
     active_context_window: int | None,
 ) -> tuple[CompactionFallbackCandidate, ...]:
     candidates: list[CompactionFallbackCandidate] = []
+
+    def add(name: str, window: int | None, *, authored: bool = False) -> None:
+        budget, reason = _resolve_summary_input_budget(
+            compaction_context_window=window,
+            reserve_tokens=compaction.reserve_tokens,
+        )
+        if budget is not None and reason is None:
+            candidates.append(CompactionFallbackCandidate(name, budget, authored=authored))
+
     if (explicit := compaction.fallback_model) is not None:
-        budget, reason = _resolve_summary_input_budget(
-            compaction_context_window=config.get_model_context_window(explicit),
-            reserve_tokens=compaction.reserve_tokens,
-        )
-        if budget is not None and reason is None:
-            candidates.append(CompactionFallbackCandidate(explicit, budget, authored=True))
+        add(explicit, config.get_model_context_window(explicit), authored=True)
     if primary != active:
-        budget, reason = _resolve_summary_input_budget(
-            compaction_context_window=active_context_window,
-            reserve_tokens=compaction.reserve_tokens,
-        )
-        if budget is not None and reason is None:
-            candidates.append(CompactionFallbackCandidate(active, budget))
+        add(active, active_context_window)
     return tuple(candidates)
 
 

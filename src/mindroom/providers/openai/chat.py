@@ -365,14 +365,16 @@ class ChatAdapter:
             usage=parts.usage,
             stop_reason=stop_reason,
             raw_stop_reason=(
-                parts.native_finish_reason or parts.finish_reason if stop_reason in ABNORMAL_STOP_REASONS else None
+                ("refusal" if stop_reason == "refusal" else parts.native_finish_reason or parts.finish_reason)
+                if stop_reason in ABNORMAL_STOP_REASONS
+                else None
             ),
         ):
             yield event
 
     def _resolve_terminal_stop(self, parts: ChatTurnParts) -> StopReason | None:
         """Log abnormal finishes, raise provider turn errors, and return the normalized stop reason."""
-        stop_reason = chat_stop_reason(parts.finish_reason, parts.native_finish_reason)
+        stop_reason = chat_stop_reason(parts.finish_reason, parts.native_finish_reason, refused=parts.refused)
         turn_error = chat_turn_error(parts, provider=self.identity.provider)
         if turn_error is not None or parts.finish_reason == "error" or stop_reason in ABNORMAL_STOP_REASONS:
             logger.warning(

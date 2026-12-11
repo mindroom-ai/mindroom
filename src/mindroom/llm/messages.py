@@ -93,6 +93,11 @@ def is_compaction_status_message(message: Message) -> bool:
     )
 
 
+def is_point_in_time_notice(message: Message) -> bool:
+    """Return whether the message is a context gauge or compaction status notice."""
+    return is_context_gauge_message(message) or is_compaction_status_message(message)
+
+
 def is_consumable_runtime_event(message: Message) -> bool:
     """Return whether the runtime sent a one-shot event, rather than standing context or live queue state."""
     return message.meta.runtime_event is not None or is_parent_steering_message(message)
@@ -464,6 +469,7 @@ __all__ = [
     "is_media_follow_up",
     "is_own_model_message",
     "is_parent_steering_message",
+    "is_point_in_time_notice",
     "is_queued_notice_message",
     "is_standing_turn_context",
     "media_items",

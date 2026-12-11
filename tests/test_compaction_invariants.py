@@ -89,6 +89,9 @@ from tests.support.turn_mocks import install_model_providers
 from tests.support.turn_preparation import prepare_history_for_run_for_test
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from mindroom.history.types import HistoryPreparationInputs
     from mindroom.llm.provider import ModelProvider, StopReason
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -1139,6 +1142,31 @@ async def test_summary_chunk_uses_fallback_when_the_result_exceeds_the_replay_bu
     assert first.messages[-1].content == second.messages[-1].content
 
 
+def _load_fallback_summarizer(
+    inputs: HistoryPreparationInputs,
+    config: Config,
+    paths: RuntimePaths,
+    *,
+    active_model: ModelProvider | None = None,
+    active_config: Config | None = None,
+    execution_identity: ToolExecutionIdentity | None = None,
+    on_model_attempt: Callable[[str], None] | None = None,
+) -> Summarizer:
+    return load_summarizer(
+        inputs.execution_plan,
+        inputs.history_settings,
+        config=config,
+        runtime_paths=paths,
+        session_id="session-1",
+        scope=_SCOPE,
+        on_usage=None,
+        active_model=active_model,
+        active_config=active_config,
+        execution_identity=execution_identity,
+        on_model_attempt=on_model_attempt,
+    )
+
+
 @pytest.mark.parametrize("explicit", [None, "backup"], ids=["active-only", "explicit-then-active"])
 @pytest.mark.parametrize("rejection", ["refusal", "replay-budget", "rewrite-fit"])
 @pytest.mark.asyncio
@@ -1167,16 +1195,7 @@ async def test_dedicated_summary_model_failure_on_second_chunk_falls_back_to_act
     active = summary_model("integrated summary", model_id="test-model", provider="openai")
     backup = summary_model(RuntimeError("summary service unavailable"), model_id="backup-model", provider="anthropic")
     install_model_providers(monkeypatch, {"summary": primary, "backup": backup})
-    summarizer = load_summarizer(
-        inputs.execution_plan,
-        settings,
-        config=config,
-        runtime_paths=runtime_paths,
-        session_id="session-1",
-        scope=_SCOPE,
-        active_model=active,
-        on_usage=None,
-    )
+    summarizer = _load_fallback_summarizer(inputs, config, runtime_paths, active_model=active)
     runs = [_completed_run("one", padding=16_000), _completed_run("two", padding=16_000)]
 
     checked: list[str] = []
@@ -1224,16 +1243,7 @@ async def test_active_model_takes_over_when_a_later_chunk_outgrows_the_explicit_
     backup = summary_model(handoff, model_id="backup-model", provider="openai", default=None)
     active = summary_model("Final summary", model_id="test-model", provider="openai", default=None)
     install_model_providers(monkeypatch, {"summary": primary, "backup": backup})
-    summarizer = load_summarizer(
-        inputs.execution_plan,
-        settings,
-        config=config,
-        runtime_paths=paths,
-        session_id="session-1",
-        scope=_SCOPE,
-        active_model=active,
-        on_usage=None,
-    )
+    summarizer = _load_fallback_summarizer(inputs, config, paths, active_model=active)
 
     result = await summarize_runs(summarizer, None, [_completed_run(run, padding=6_500) for run in ("one", "two")])
 
@@ -1277,16 +1287,7 @@ async def test_overlapping_provider_fallback_serves_both_chunks_via_outer_compac
     settings = config.resolve_scope("test_agent").history_settings
     inputs = resolve_history_preparation_inputs(config=config, history_settings=settings, active_model_name="default")
     attempts: list[str] = []
-    summarizer = load_summarizer(
-        inputs.execution_plan,
-        settings,
-        config=config,
-        runtime_paths=paths,
-        session_id="session-1",
-        scope=_SCOPE,
-        on_usage=None,
-        on_model_attempt=attempts.append,
-    )
+    summarizer = _load_fallback_summarizer(inputs, config, paths, on_model_attempt=attempts.append)
 
     result = await summarize_runs(summarizer, None, [_completed_run(run, padding=16_000) for run in ("one", "two")])
 
@@ -1349,15 +1350,11 @@ async def test_summary_provider_chain_skips_a_model_that_already_refused(
     settings = config.resolve_scope("test_agent").history_settings
     inputs = resolve_history_preparation_inputs(config=config, history_settings=settings, active_model_name="default")
     attempts: list[str] = []
-    summarizer = load_summarizer(
-        inputs.execution_plan,
-        settings,
-        config=config,
-        runtime_paths=paths,
-        session_id="session-1",
-        scope=_SCOPE,
+    summarizer = _load_fallback_summarizer(
+        inputs,
+        config,
+        paths,
         active_model=registry.build_model_provider(config, paths, "default"),
-        on_usage=None,
         on_model_attempt=attempts.append,
     )
 
@@ -1416,17 +1413,13 @@ def test_authored_fallback_reuses_only_the_same_bound_alias(
     monkeypatch.setattr(registry, "_build_adapter", build_adapter)
     active = registry.build_model_provider(active_config, paths, execution_identity=identity)
     assert builds.pop() == "test-default"
-    summarizer = load_summarizer(
-        inputs.execution_plan,
-        settings,
-        config=config,
-        runtime_paths=paths,
-        session_id="session-1",
-        scope=_SCOPE,
+    summarizer = _load_fallback_summarizer(
+        inputs,
+        config,
+        paths,
         active_model=active,
         active_config=active_config,
         execution_identity=identity,
-        on_usage=None,
     )
 
     [fallback] = summarizer.fallbacks
@@ -1459,15 +1452,11 @@ async def test_denied_authored_alias_does_not_displace_the_authorized_active_mod
     monkeypatch.setattr(registry, "_build_adapter", lambda model, *_args, **_kwargs: adapters[model.id])
     settings = config.resolve_scope("test_agent").history_settings
     inputs = resolve_history_preparation_inputs(config=config, history_settings=settings, active_model_name="default")
-    summarizer = load_summarizer(
-        inputs.execution_plan,
-        settings,
-        config=config,
-        runtime_paths=paths,
-        session_id="session-1",
-        scope=_SCOPE,
+    summarizer = _load_fallback_summarizer(
+        inputs,
+        config,
+        paths,
         active_model=registry.build_model_provider(config, paths),
-        on_usage=None,
     )
 
     assert await summarize_runs(summarizer, None, [_completed_run("one")]) == ("Authorized summary", "default")
@@ -1488,16 +1477,7 @@ async def test_unloadable_dedicated_summary_model_uses_active_model(
     active = summary_model("recovered summary", model_id="test-model", provider="openai")
     install_model_providers(monkeypatch, {})
 
-    summarizer = load_summarizer(
-        inputs.execution_plan,
-        settings,
-        config=config,
-        runtime_paths=runtime_paths,
-        session_id="session-1",
-        scope=_SCOPE,
-        active_model=active,
-        on_usage=None,
-    )
+    summarizer = _load_fallback_summarizer(inputs, config, runtime_paths, active_model=active)
     summary, served = await summarize_runs(summarizer, None, [_completed_run("one")])
     assert (summary, served, len(active.requests)) == ("recovered summary", "default", 1)
 

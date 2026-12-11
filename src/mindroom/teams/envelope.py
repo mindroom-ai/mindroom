@@ -275,7 +275,6 @@ def _leader_run(
     execution_identity: ToolExecutionIdentity | None,
     compaction_lifecycle: CompactionLifecycle | None,
     turn_recorder: TurnRecorder | None,
-    wait_for_connectivity: bool,
     on_usage_updated: TeamUsageHook | None = None,
     on_login_fallback: Callable[[ModelSelected], None] | None = None,
     continue_after_text: tuple[ContinueAfterTextHook, ...] = (),
@@ -307,7 +306,10 @@ def _leader_run(
             ),
         ),
         request_template=with_native_history(
-            ModelRequest(messages=(), overrides=RequestOverrides(wait_for_connectivity=wait_for_connectivity)),
+            ModelRequest(
+                messages=(),
+                overrides=RequestOverrides(wait_for_connectivity=execution_channel(execution_identity) == "matrix"),
+            ),
             history.native_history,
         ),
         model_name=prepared.runtime_model_name,
@@ -504,7 +506,6 @@ async def detached_team_events(
             execution_identity=execution_identity,
             compaction_lifecycle=None,
             turn_recorder=None,
-            wait_for_connectivity=execution_channel(execution_identity) == "matrix",
             continue_after_text=owner_effects.continue_after_text,
             model_call_budget=model_call_budget,
         )
@@ -787,7 +788,6 @@ class _TeamTurn:
             execution_identity=execution_identity,
             compaction_lifecycle=self.ctx.compaction_lifecycle,
             turn_recorder=run.record,
-            wait_for_connectivity=execution_channel(execution_identity) == "matrix",
             on_usage_updated=on_usage_updated,
             continue_after_text=owner_effects.continue_after_text,
             on_login_fallback=attempt.login_fallback.note,

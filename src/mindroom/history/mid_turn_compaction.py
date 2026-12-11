@@ -480,32 +480,8 @@ async def _maybe_emit_meter_without_full_size(
         compaction.maybe_emit_gauge(state, state.request(), size, limit=limit)
 
 
-def _report_manual_compaction(
-    state: LoopState,
-    request: MidTurnCompactionRequest | None,
-    *,
-    strict: bool,
-    failure: str | None = None,
-) -> None:
-    if request is None:
-        return
-    notice = (
-        f"Error: Mid-turn compaction failed ({failure}); context was NOT compacted."
-        if failure is not None
-        else "Mid-turn compaction skipped: nothing new to compact beyond the existing summary."
-    )
-    report_compaction_status(
-        state.messages,
-        state.record,
-        request.tool_call_ids,
-        notice,
-        strict=strict,
-        is_error=failure is not None,
-        results_unsent=not request.results_sent,
-    )
-
-
 async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> None:  # noqa: C901 - fold lifecycle
+    strict = compaction.model.capabilities.strict_tool_continuation
     requests = state.run.compaction_requests
     request = requests.get(compaction.scope) if requests is not None else None
     # Member results can request a fold in another scope of the same live turn.
@@ -514,7 +490,7 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
         state.messages,
         state.record,
         active_call_ids,
-        strict=compaction.model.capabilities.strict_tool_continuation,
+        strict=strict,
     )
 
     inputs, policy = compaction.resolve_live()
@@ -531,11 +507,21 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
         return requests.pop(compaction.scope, None) if requests is not None else None
 
     def report(*, failure: str | None = None) -> None:
-        _report_manual_compaction(
-            state,
-            take_request(),
-            strict=compaction.model.capabilities.strict_tool_continuation,
-            failure=failure,
+        if (taken := take_request()) is None:
+            return
+        notice = (
+            f"Error: Mid-turn compaction failed ({failure}); context was NOT compacted."
+            if failure is not None
+            else "Mid-turn compaction skipped: nothing new to compact beyond the existing summary."
+        )
+        report_compaction_status(
+            state.messages,
+            state.record,
+            taken.tool_call_ids,
+            notice,
+            strict=strict,
+            is_error=failure is not None,
+            results_unsent=not taken.results_sent,
         )
 
     if policy is None or (
@@ -965,7 +951,7 @@ async def _compact_scope(
         prepared = rewritten
         return rewritten_tokens
 
-    def on_commit(_summary: str) -> None:
+    def on_commit() -> None:
         # Runs together with the row's commit, so a stopped or failed reply's record leaves the folded calls out.
         assert prepared is not None
         if compaction.turn_recorder is not None:

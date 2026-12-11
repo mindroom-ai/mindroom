@@ -480,7 +480,6 @@ async def _summarize_next_chunk(
     state: ChunkState,
     max_summary_tokens: int | None,
     model: ModelProvider,
-    fork_only: bool,
     session_id: str,
     scope: HistoryScope,
     compacted_run_count: int,
@@ -495,11 +494,11 @@ async def _summarize_next_chunk(
             model=model,
         )
     except SummaryBudgetExceededError as error:
-        if fork_only or isinstance(error, CompactionSummaryOutputLimitError):
+        if state.fork_only or isinstance(error, CompactionSummaryOutputLimitError):
             raise
         _stop_compaction(error, session_id, scope, compacted_run_count)
         return None
-    if chunk is None and not fork_only:
+    if chunk is None and not state.fork_only:
         logger.warning(
             "Compaction skipped because no run fit the single-pass summary budget",
             session_id=session_id,
@@ -597,7 +596,6 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901
             state=state,
             max_summary_tokens=max_summary_tokens,
             model=model,
-            fork_only=fork_only,
             session_id=persisted_session.session_id,
             scope=scope,
             compacted_run_count=compacted_run_count,
@@ -654,7 +652,7 @@ async def compact_running_turn(
     available_history_budget: int | None,
     max_summary_tokens: int | None,
     model: ModelProvider,
-    on_commit: Callable[[str], None],
+    on_commit: Callable[[], None],
     rewritten_request_tokens: Callable[[str], int],
     complete: Callable[[CompactionOutcome], Awaitable[CompactionOutcome]],
     fork: SummaryFork | None = None,
@@ -709,7 +707,7 @@ async def compact_running_turn(
         transcript=transcript,
         storage=storage,
         write=partial(append_fold, session=session, basis=basis, summary=summary, fold=fold),
-        on_commit=partial(on_commit, summary),
+        on_commit=on_commit,
         hook_mode=hook_mode,
         hook_run_count=outcome.compacted_run_count,
         complete=complete,

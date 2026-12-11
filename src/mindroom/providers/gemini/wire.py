@@ -560,13 +560,12 @@ class GeminiReply:
     parts: list[dict[str, Any]] = field(default_factory=list)
     usage: MessageMetrics | None = None
     finish_reason: str | None = None
-    prompt_blocked: bool = False
     prompt_block_reason: str | None = None
 
     @property
     def finished(self) -> bool:
         """Whether Gemini ended the reply: a candidate carried its finish reason, or the prompt was blocked."""
-        return self.finish_reason is not None or self.prompt_blocked
+        return self.finish_reason is not None or self.prompt_block_reason is not None
 
 
 def read_chunk(reply: GeminiReply, chunk: GenerateContentResponse) -> list[StreamEvent]:
@@ -584,7 +583,6 @@ def read_chunk(reply: GeminiReply, chunk: GenerateContentResponse) -> list[Strea
         if chunk.prompt_feedback is None or chunk.prompt_feedback.block_reason is None:
             return [hosted_tool_started("tool_use_prompt")] if has_tool_prompt else []
         # A blocked prompt gets feedback instead of a candidate, which ends the reply.
-        reply.prompt_blocked = True
         reply.prompt_block_reason = chunk.prompt_feedback.block_reason.value
         if usage_metadata is None:
             return []
@@ -683,7 +681,7 @@ def _usage_metrics(usage: GenerateContentResponseUsageMetadata) -> MessageMetric
 
 def stop_reason(reply: GeminiReply) -> StopReason | None:
     """Return the normalized reason the reply stopped, or None when neither a candidate nor prompt feedback ended it."""
-    if reply.prompt_blocked:
+    if reply.prompt_block_reason is not None:
         return "content_filter"
     if reply.finish_reason is None:
         return None

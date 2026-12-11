@@ -18,11 +18,7 @@ from functools import cache
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.llm.errors import MALFORMED_TOOL_CALL, ProviderError, ProviderUnavailable
-from mindroom.llm.messages import (
-    is_context_gauge_message,
-    tool_result_view,
-    with_joined_system,
-)
+from mindroom.llm.messages import is_context_gauge_message, tool_result_view, with_joined_system
 from mindroom.llm.provider import (
     STRUCTURED_OUTPUT_TOOL,
     ReasoningDelta,
@@ -94,7 +90,6 @@ _CHAT_STOP_REASONS: dict[str, StopReason] = {
     "length": "output_limit",
     "tool_calls": "tool_use",
     "function_call": "tool_use",
-    "content_filter": "content_filter",
 }
 
 
@@ -127,7 +122,7 @@ class ChatTurnParts:
 
     content: str | None = None
     reasoning: str | None = None
-    refusal: str = ""
+    refused: bool = False
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     provider_data: dict[str, Any] = field(default_factory=dict)
     usage: MessageMetrics | None = None
@@ -135,11 +130,20 @@ class ChatTurnParts:
     native_finish_reason: str | None = None
 
 
-def chat_stop_reason(finish_reason: str | None, native_finish_reason: str | None = None) -> StopReason | None:
+def chat_stop_reason(
+    finish_reason: str | None,
+    native_finish_reason: str | None = None,
+    *,
+    refused: bool = False,
+) -> StopReason | None:
     """Map a Chat Completions ``finish_reason`` and native reason to the normalized stop vocabulary."""
     if native_finish_reason in GEMINI_FILTERED_FINISH_REASONS:
         return "content_filter"
     if native_finish_reason == "refusal":
+        return "refusal"
+    if finish_reason == "content_filter":
+        return "content_filter"
+    if refused:
         return "refusal"
     if finish_reason is None:
         return None
@@ -159,6 +163,7 @@ def chat_turn_error(parts: ChatTurnParts, *, provider: str) -> ProviderError | N
         parts.finish_reason == "error"
         and parts.native_finish_reason not in GEMINI_FILTERED_FINISH_REASONS
         and parts.native_finish_reason != "refusal"
+        and not parts.refused
     ):
         detail = f" ({parts.native_finish_reason})" if parts.native_finish_reason else ""
         return ProviderUnavailable(
@@ -365,14 +370,14 @@ def _chat_messages(
         ):
             # A user boundary can make the chat template discard earlier assistant reasoning.
             # Compaction status stays separate: a summary fork may already have sent the preceding tool result.
-            if not (notice_text := message.get_content_string()):
+            if not (meter_text := message.get_content_string()):
                 continue
             content = sent[-1]["content"]
             if isinstance(content, str):
-                sent[-1]["content"] = f"{content}\n\n{notice_text}" if content else notice_text
+                sent[-1]["content"] = f"{content}\n\n{meter_text}" if content else meter_text
                 continue
             if isinstance(content, list):
-                sent[-1]["content"] = [*content, {"type": "text", "text": notice_text}]
+                sent[-1]["content"] = [*content, {"type": "text", "text": meter_text}]
                 continue
         sent.append(
             _chat_message(
@@ -812,8 +817,7 @@ class ChatStream:
             if isinstance(native, str) and native:
                 self.parts.native_finish_reason = native
             if delta is not None:
-                if delta.refusal:
-                    self.parts.refusal += delta.refusal
+                self.parts.refused |= bool(delta.refusal)
                 events.extend(self._add_content(chunk, delta.content))
                 if delta.tool_calls:
                     work = [
@@ -915,6 +919,5 @@ class ChatStream:
             self._calls[index]["function"]["arguments"] = "".join(parts)
         calls = [self._calls[index] for index in sorted(self._calls)]
         self.parts.tool_calls = _completed_tool_calls(calls)
-        if self.parts.refusal and not ((self.parts.content or "").strip() or self.parts.tool_calls):
-            self.parts.native_finish_reason = "refusal"
+        self.parts.refused &= not ((self.parts.content or "").strip() or self.parts.tool_calls)
         return events

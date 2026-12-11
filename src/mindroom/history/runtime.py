@@ -970,8 +970,6 @@ async def run_scope_compaction_with_lifecycle(
         await notify(notices, f"failure:{status}", lambda lifecycle: lifecycle.complete_failure(failure))
 
     async def _progress(event: CompactionLifecycleProgress) -> None:
-        nonlocal serving_summary_model
-        serving_summary_model = event.summary_model
         event = replace(event, notice_event_id=notice_event_id, duration_ms=_elapsed_ms(compaction_start))
         await notify(notices, "progress", lambda lifecycle: lifecycle.progress(event))
 

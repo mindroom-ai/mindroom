@@ -166,6 +166,12 @@ class _SummarySource(NamedTuple):
     runs: Sequence[AnyRunRecord]
 
 
+class _BuiltInput(NamedTuple):
+    text: str
+    included_runs: list[AnyRunRecord]
+    source: _SummarySource
+
+
 @timed("system_prompt_assembly.history_prepare.compaction_model_init")
 def _load_compaction_model(
     config: Config,
@@ -498,7 +504,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
     original = _SummarySource(previous_summary, runs)
     sources = [src for src in (_after_native_checkpoint(previous_summary, runs), original) if src is not None]
 
-    async def build(budget: int, estimate: Callable[[str], int]) -> tuple[str, list[AnyRunRecord], _SummarySource]:
+    async def build(budget: int, estimate: Callable[[str], int]) -> _BuiltInput:
         for source in sources:
             text, included = await asyncio.to_thread(
                 build_summary_input,
@@ -509,12 +515,12 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                 token_estimator=estimate,
             )
             if included or (not source.runs and runs and await asyncio.to_thread(estimate, text) <= budget):
-                return text, included, source
-        return "", [], original
+                return _BuiltInput(text, included, source)
+        return _BuiltInput("", [], original)
 
     first = st.current_model
     last_error: Exception | None = None
-    reusable: tuple[str, list[AnyRunRecord], _SummarySource] | None = None
+    reusable: _BuiltInput | None = None
     for candidate in st._xml_models():
         budget = candidate.input_budget_tokens
         estimate = candidate.estimate
@@ -529,10 +535,10 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
             budget = min(budget, max(st.shrunk_budget_tokens, whole_run))
         xml = (
             reusable
-            if reusable is not None and await asyncio.to_thread(estimate, reusable[0]) <= budget
+            if reusable is not None and await asyncio.to_thread(estimate, reusable.text) <= budget
             else await build(budget, estimate)
         )
-        if not xml[0]:
+        if not xml.text:
             continue
         retry = DEFAULT_SUMMARY_RETRY_POLICY
         if candidate is not first:
@@ -541,7 +547,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
             retry = replace(retry, max_attempts=1)
         st.limit_xml_retry = False
 
-        source = xml[2]
+        source = xml.source
         min_tokens = (
             await asyncio.to_thread(
                 minimum_summary_input_tokens,
@@ -550,7 +556,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                 token_estimator=estimate,
             )
             if source.runs
-            else await asyncio.to_thread(estimate, xml[0])
+            else await asyncio.to_thread(estimate, xml.text)
         )
         attempted: set[tuple[str, str]] = set()
         for attempt in range(1, retry.max_attempts + 1):
@@ -614,7 +620,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                         await asyncio.sleep(retry.same_input_retry_delay_seconds)
                         continue
                     rebuilt = await build(decision.budget, estimate)
-                    if rebuilt[0] and await asyncio.to_thread(estimate, rebuilt[0]) < input_est:
+                    if rebuilt.text and await asyncio.to_thread(estimate, rebuilt.text) < input_est:
                         xml, budget = rebuilt, decision.budget
                         st.shrunk_budget_tokens = budget
                         continue
@@ -632,7 +638,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
     if last_error is not None:
         raise last_error
     unfocused_budget = first.input_budget_tokens + summarizer.focus_tokens
-    if summarizer.focus_tokens and (await build(unfocused_budget, first.estimate))[0]:
+    if summarizer.focus_tokens and (await build(unfocused_budget, first.estimate)).text:
         raise SummaryBudgetExceededError(_FOCUS_BUDGET_ERROR)
     return None
 

@@ -66,11 +66,6 @@ __all__ = [
 logger = get_logger(__name__)
 
 _COMPACTION_CANCEL_DRAIN_TIMEOUT_SECONDS = 1.0
-# ``SummaryRetryPolicy`` alone retries a failed summary, and a one-off summary never reuses its prefix. Leaving out the
-# authored thinking setting keeps a model that thinks only when asked, such as Claude 4.x, from spending the
-# output budget the summary needs; a model that thinks by default still thinks. The transport timeout stays the route's
-# own, so a shorter authored provider timeout still applies; the summary call's wall deadline bounds every request.
-_SUMMARY_OVERRIDES = RequestOverrides(transient_retries="caller", prompt_cache=False, omit_thinking_setting=True)
 
 
 class SummaryUsageRecorder(Protocol):
@@ -443,8 +438,10 @@ async def generate_compaction_summary(
     """
     request = ModelRequest(
         messages=build_summary_request_messages(summary_prompt=summary_prompt, summary_input=summary_input),
-        overrides=replace(
-            _SUMMARY_OVERRIDES,
+        # A one-off summary never reuses its prefix. Omit opt-in thinking by default to leave room for the summary.
+        # The caller controls retries and the wall deadline; the route's shorter transport timeout still applies.
+        overrides=RequestOverrides(
+            prompt_cache=False,
             omit_thinking_setting=not keep_thinking_setting,
             transient_retries="fallback" if allow_transient_fallback else "caller",
             excluded_fallbacks=excluded_fallbacks,

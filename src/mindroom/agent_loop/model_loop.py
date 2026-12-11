@@ -482,7 +482,6 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                 retry_notice = turn.notice
                 continue
             assert turn is not None
-            calls_at_last_answer = record.model_calls
             retry_notice = None
             continuation = None
             message = turn.message
@@ -491,6 +490,7 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                 request = request.without_optional_tail()
             if not await _accept_response(state, progress, tracker, hooks, request, message, steer):
                 break
+            calls_at_last_answer = record.model_calls
             if not message.tool_calls:
                 if isinstance(record, RunRecord):
                     if turn.stop_reason in ("output_limit", "incomplete", "content_filter", "refusal"):

@@ -604,12 +604,7 @@ class ResponsesAdapter:
             # The stream stopped before the response ended, so the turn did not finish.
             return
         parts = accumulator.finish()
-        stop_reason = responses_stop_reason(
-            parts.status,
-            parts.incomplete_reason,
-            tool_calls=bool(parts.tool_calls),
-            refused=parts.refused and not (parts.content or "").strip(),
-        )
+        stop_reason = responses_stop_reason(parts)
         for event in finished_turn(
             self.identity,
             timer,
