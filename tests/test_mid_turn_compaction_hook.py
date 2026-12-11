@@ -28,7 +28,7 @@ from mindroom.history.request_size import RequestSize, RequestSizer
 from mindroom.history.summary_message import is_compaction_summary
 from mindroom.history.types import HistoryScope, ResolvedReplayPlan
 from mindroom.hooks.enrichment import runtime_enrichment_message
-from mindroom.llm.errors import ModelSafeguardRefusal
+from mindroom.llm.errors import ContextWindowExceeded, ModelSafeguardRefusal
 from mindroom.llm.messages import CONTEXT_GAUGE_KEY, Message, is_context_gauge_message
 from mindroom.llm.provider import DeferredTools, ModelRequest, NativeCompactionReplay, TokenCounter, TurnCompleted
 from mindroom.llm.runs import RunRecord, TeamRunRecord
@@ -696,6 +696,54 @@ async def test_pricing_meter_respects_the_optional_input_in_the_final_request(
     else:
         (meter,) = meters
         assert f" | {expected_marker} >" in unescape(meter.get_content_string())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt_tokens", [13_500, 14_000], ids=["meter-fits-retry", "retry-at-cliff"])
+async def test_pricing_meter_respects_the_retry_without_optional_input(tmp_path: Path, prompt_tokens: int) -> None:
+    """Rejecting optional input must not make the meter alone push the retry into a higher pricing tier."""
+    config, paths = _make_config(tmp_path, defaults_compaction=CompactionConfig(threshold_tokens=30_000))
+    configured = config.models["default"]
+    cliff = 14_000
+    configured.pricing = ModelPricing(
+        input=1,
+        output=1,
+        tiers=[ModelPricingTier(above_input_tokens=cliff, input=5, output=5)],
+    )
+    prompt = Message(role="user", content="p" * prompt_tokens)
+    mail = Message(role="user", content="m" * 2000)
+
+    async def optional_input(_state: LoopState) -> Message:
+        return mail
+
+    async def reject_mail() -> None:
+        msg = "Request too large"
+        raise ContextWindowExceeded(msg, provider="scripted")
+
+    model = ScriptedModel(
+        [[Await(reject_mail)], answer("Done.")],
+        identity=model_identity(configured),
+        token_counter=TokenCounter(estimate=len),
+    )
+    _, record = await collect(
+        run_agent(
+            replace(spec(model), system_messages=()),
+            [prompt],
+            ctx=context(),
+            hooks=LoopHooks(before_request=(_run_local_hook(config, paths, model),), optional_input=optional_input),
+            persist=None,
+            request_template=EMPTY_REQUEST,
+        ),
+    )
+
+    attempted, retried = model.requests
+    assert attempted.optional_tail_id == mail.id
+    assert attempted.messages[-1] == mail
+    assert model.request_tokens(attempted) > cliff
+    assert retried == attempted.without_optional_tail()
+    assert model.request_tokens(retried) <= cliff
+    assert any(is_context_gauge_message(message) for message in retried.messages) == (prompt_tokens < cliff)
+    assert [message.id for message in record.messages[:-1]] == [message.id for message in retried.messages]
 
 
 @pytest.mark.asyncio

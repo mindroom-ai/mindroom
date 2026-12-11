@@ -92,7 +92,7 @@ async def context_gauge(
     """Return an append-only notice on a new threshold, after three answers, or after two minutes.
 
     When ``optional_request`` extends the sized request with an optional tail, measure it before choosing the pricing
-    tier and fit the notice just before that tail.
+    tier and fit the notice just before that tail. If the tail can be dropped, the notice must also be safe without it.
     """
     if not _can_append(request, model, staged_input=staged_input):
         return None
@@ -103,6 +103,7 @@ async def context_gauge(
         since_last_meter=since_last_meter,
         price_seen=price_seen,
     )
+    base_request, base_size = request, request_size
     if optional_request is not None:
         tokens = await asyncio.to_thread(_rendered_tokens, optional_request, request, request_size, model)
         request_size = replace(request_size, tokens=tokens)
@@ -144,6 +145,14 @@ async def context_gauge(
         ceiling,
         rendered=next_cliff is not None or optional_request is not None,
     )
+    if (
+        fits
+        and optional_request is not None
+        and not optional_request.requires_optional_tail
+        and pricing is not None
+        and (retry_tier := _next_pricing_tier(base_size.tokens, pricing)) is not None
+    ):
+        fits = await _notice_fits(base_request, base_size, model, notice, retry_tier.above_input_tokens, rendered=True)
     return notice if fits else None
 
 
@@ -311,6 +320,10 @@ def _tier(pct: int) -> _Tier:
     return 50 if pct >= 50 else 0
 
 
+def _next_pricing_tier(tokens: int, pricing: ModelPricing) -> ModelPricingTier | None:
+    return next((tier for tier in pricing.tiers if tokens <= tier.above_input_tokens), None)
+
+
 def _pricing_parts(
     tokens: int,
     pricing: ModelPricing | None,
@@ -319,7 +332,7 @@ def _pricing_parts(
     if pricing is None or seen is None:
         return (), None
     active = next((tier for tier in reversed(pricing.tiers) if tokens > tier.above_input_tokens), None)
-    upcoming = next((tier for tier in pricing.tiers if tokens <= tier.above_input_tokens), None)
+    upcoming = _next_pricing_tier(tokens, pricing)
     parts = []
     if active is not None and (marker := f"tier {_price_label(pricing, active)}") not in seen:
         parts.append(marker)
