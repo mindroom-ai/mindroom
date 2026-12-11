@@ -197,7 +197,9 @@ async def test_cold_tiered_meter_renders_with_loop_progress(tmp_path: Path, monk
         tiers=[ModelPricingTier(above_input_tokens=120_000, input=5, output=5)],
     )
     model = ScriptedModel(
-        [answer("Done.")], identity=model_identity(configured), token_counter=TokenCounter(estimate=len)
+        [answer("Done.")],
+        identity=model_identity(configured),
+        token_counter=TokenCounter(estimate=len),
     )
     loop_progress: list[bool] = []
     monkeypatch.setattr(model, "request_tokens", _noting_loop_progress(model.request_tokens, loop_progress))

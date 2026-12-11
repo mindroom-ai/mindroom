@@ -41,8 +41,7 @@ type _Rates = tuple[float, float, float, float]
 # iterations, but no request_tokens. The counters do not establish that the dispatch was a single request.
 # Last legacy release: v2026.12.375 (replacement: tiered pricing records explicit billable request groups).
 # Handling: Price unsplit totals at the aggregate lower bound for these routes.
-# Coverage: tests/providers/test_anthropic_family_behavior.py;
-#   tests/test_budget_spend.py::test_retained_dispatch_keeps_billable_request_boundaries.
+# Coverage: tests/test_budget_spend.py::test_retained_dispatch_keeps_billable_request_boundaries.
 _POSSIBLY_AGGREGATE_PROVIDERS = frozenset(
     ROUTE_PROVIDERS[route] for route in ("claude_code", "github_copilot", "anthropic", "vertexai_claude")
 )

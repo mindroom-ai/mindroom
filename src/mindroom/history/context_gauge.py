@@ -132,7 +132,8 @@ async def context_gauge(
     if next_cliff is not None:
         fits = await asyncio.to_thread(_rendered_notice_fits, request, request_size, model, notice, ceiling)
     else:
-        fits = request_size.tokens + count(model.token_counter, notice.get_content_string(), upper_bound=True) <= ceiling
+        added = count(model.token_counter, notice.get_content_string(), upper_bound=True)
+        fits = request_size.tokens + added <= ceiling
     return notice if fits else None
 
 

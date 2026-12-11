@@ -248,7 +248,9 @@ async def test_tiered_summary_fallback_retains_its_request_boundaries(tmp_path: 
         provider="github_copilot",
         id="fallback",
         pricing=ModelPricing(
-            input=1, output=0, tiers=[ModelPricingTier(above_input_tokens=100_000, input=5, output=0)]
+            input=1,
+            output=0,
+            tiers=[ModelPricingTier(above_input_tokens=100_000, input=5, output=0)],
         ),
     )
     config.models["fallback"] = copilot
