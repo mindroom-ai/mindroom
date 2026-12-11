@@ -1022,8 +1022,9 @@ async def test_summary_chunk_switches_to_fallback_once_with_unchanged_prompt_and
     assert generated is not None
     assert generated.summary is recovered_summary
     assert generated.included_runs == [run]
-    assert generated.model.model is fallback
-    assert generated.model.name == "fallback-model"
+    assert generated.model_id == fallback.identity.id
+    assert generated.model_name == "fallback-model"
+    assert chunk_state.current_model.model is fallback
     assert not chunk_state.fallbacks
     assert generate_summary.await_count == 2
     assert [call.kwargs["model"] for call in generate_summary.await_args_list] == [primary, fallback]
@@ -1152,7 +1153,7 @@ async def test_dedicated_summary_model_refusal_on_second_chunk_falls_back_to_act
 
     summary, served = await summarize_runs(summarizer, None, runs)
 
-    assert (summary, served.name, len(primary.requests)) == ("integrated summary", "default", 2)
+    assert (summary, served, len(primary.requests)) == ("integrated summary", "default", 2)
     [request] = active.requests
     assert "first chunk summary" in str(request.messages[-1].content)
     assert "two content" in str(request.messages[-1].content)
@@ -1168,17 +1169,23 @@ async def test_summary_does_not_retry_a_model_exhausted_by_the_provider_fallback
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     config, paths = _make_config(tmp_path)
-    config.defaults.compaction = CompactionConfig(model="summary", reserve_tokens=500)
+    config.defaults.compaction = CompactionConfig(model="summary", fallback_model="backup", reserve_tokens=500)
+    config.models["backup"] = ModelConfig(provider="openai", id="provider-overlap-backup", context_window=48_000)
     config.models["summary"] = ModelConfig(
         provider="openai",
         id="summary-model",
         context_window=48_000,
-        fallbacks=["default"],
+        fallbacks=["backup"],
     )
     outage = classify_provider_error("Primary unavailable", provider="OpenAI", status_code=503)
-    active_outage = classify_provider_error("Active model unavailable", provider="OpenAI", status_code=503)
+    backup_outage = classify_provider_error("Backup model unavailable", provider="OpenAI", status_code=503)
     primary = summary_model(outage, outage, provider="OpenAI", default=None)
-    active = summary_model(active_outage, "Should not be retried", provider="OpenAI", model_id="test-model")
+    backup = summary_model(
+        backup_outage,
+        "Should not be retried",
+        provider="OpenAI",
+        model_id="provider-overlap-backup",
+    )
 
     def build_adapter(
         model: ModelConfig,
@@ -1188,7 +1195,7 @@ async def test_summary_does_not_retry_a_model_exhausted_by_the_provider_fallback
         execution_identity: ToolExecutionIdentity | None,
     ) -> ModelProvider:
         assert execution_identity is None
-        return primary if model.id == "summary-model" else active
+        return primary if model.id == "summary-model" else backup
 
     monkeypatch.setattr(registry, "_build_adapter", build_adapter)
     settings = config.resolve_scope("test_agent").history_settings
@@ -1200,36 +1207,46 @@ async def test_summary_does_not_retry_a_model_exhausted_by_the_provider_fallback
         runtime_paths=paths,
         session_id="session-1",
         scope=_SCOPE,
-        active_model=active,
         on_usage=None,
     )
-    with pytest.raises(ProviderError, match="Active model unavailable"):
+    with pytest.raises(ProviderError, match="Backup model unavailable"):
         await summarize_runs(summarizer, None, [_completed_run("one")])
 
-    assert (len(primary.requests), len(active.requests)) == (2, 1)
+    assert (len(primary.requests), len(backup.requests)) == (2, 1)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("backup_fails", [False, True])
 async def test_summary_provider_chain_skips_a_model_that_already_refused(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    backup_fails: bool,
 ) -> None:
     config, paths = _make_config(tmp_path)
     config.defaults.compaction = CompactionConfig(model="summary", reserve_tokens=500)
     config.models["summary"] = ModelConfig(provider="anthropic", id="summary-model", context_window=48_000)
     config.models["summary-alias"] = config.models["summary"].model_copy()
-    config.models["backup"] = ModelConfig(provider="openai", id="backup-model", context_window=48_000)
+    config.models["backup"] = ModelConfig(
+        provider="openai",
+        id=f"reverse-overlap-backup-{backup_fails}",
+        context_window=48_000,
+    )
     config.models["default"] = ModelConfig(
         provider="openai",
-        id="active-model-with-overlap",
+        id=f"active-model-with-overlap-{backup_fails}",
         context_window=48_000,
         fallbacks=["summary-alias", "backup"],
     )
     refusal = ModelSafeguardRefusal(provider="anthropic", usage=MessageMetrics(), model_id="summary-model")
     outage = classify_provider_error("Active model unavailable", provider="OpenAI", status_code=503)
     primary = summary_model(refusal, "Should not be retried", provider="Anthropic")
-    active = summary_model(outage, outage, provider="OpenAI", model_id="active-model-with-overlap", default=None)
-    backup = summary_model("Summary from distinct fallback", provider="OpenAI", model_id="backup-model")
+    active = summary_model(outage, outage, provider="OpenAI", model_id=config.models["default"].id, default=None)
+    backup_outage = classify_provider_error("Backup model unavailable", provider="OpenAI", status_code=503)
+    backup = summary_model(
+        backup_outage if backup_fails else "Summary from distinct fallback",
+        provider="OpenAI",
+        model_id=config.models["backup"].id,
+    )
     adapters = {provider.identity.id: provider for provider in (primary, active, backup)}
 
     def build_adapter(
@@ -1245,6 +1262,7 @@ async def test_summary_provider_chain_skips_a_model_that_already_refused(
     monkeypatch.setattr(registry, "_build_adapter", build_adapter)
     settings = config.resolve_scope("test_agent").history_settings
     inputs = resolve_history_preparation_inputs(config=config, history_settings=settings, active_model_name="default")
+    attempts: list[str] = []
     summarizer = load_summarizer(
         inputs.execution_plan,
         settings,
@@ -1254,11 +1272,16 @@ async def test_summary_provider_chain_skips_a_model_that_already_refused(
         scope=_SCOPE,
         active_model=registry.build_model_provider(config, paths, "default"),
         on_usage=None,
+        on_model_attempt=attempts.append,
     )
 
-    summary, _ = await summarize_runs(summarizer, None, [_completed_run("one")])
-
-    assert summary == "Summary from distinct fallback"
+    if backup_fails:
+        with pytest.raises(ProviderError, match="Backup model unavailable"):
+            await summarize_runs(summarizer, None, [_completed_run("one")])
+    else:
+        summary, served = await summarize_runs(summarizer, None, [_completed_run("one")])
+        assert (summary, served) == ("Summary from distinct fallback", "backup")
+    assert attempts[-1] == "backup"
     assert (len(primary.requests), len(active.requests), len(backup.requests)) == (1, 2, 1)
 
 
@@ -1287,7 +1310,7 @@ async def test_unloadable_dedicated_summary_model_uses_active_model(
         on_usage=None,
     )
     summary, served = await summarize_runs(summarizer, None, [_completed_run("one")])
-    assert (summary, served.name, len(active.requests)) == ("recovered summary", "default", 1)
+    assert (summary, served, len(active.requests)) == ("recovered summary", "default", 1)
 
 
 @pytest.mark.asyncio

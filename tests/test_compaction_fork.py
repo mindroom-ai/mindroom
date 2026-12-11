@@ -1749,7 +1749,7 @@ async def test_fork_fallback_refusal_and_timeout_budget() -> None:
     _, summarizer, fork, runs = _fork_case([_raise_step(refusal)], xml_primary, xml_fallback=xml_fallback)
     with capture_logs() as logs:
         summary, served = await summarize_runs(summarizer, None, runs, fork=fork)
-    assert (summary, served.name, xml_primary.requests, len(xml_fallback.requests)) == (
+    assert (summary, served, xml_primary.requests, len(xml_fallback.requests)) == (
         "xml-from-fallback",
         "fallback",
         [],
@@ -1790,7 +1790,7 @@ async def test_fork_timeout_caps_primary_xml_retries_but_does_not_block_fallback
     summary, served = await summarize_runs(summarizer, None, runs, fork=fork)
 
     assert len(fork_model.requests) == 1
-    assert (summary, served.name, len(primary.requests), len(fallback.requests)) == ("fallback XML", "fallback", 1, 1)
+    assert (summary, served, len(primary.requests), len(fallback.requests)) == ("fallback XML", "fallback", 1, 1)
 
 
 @pytest.mark.asyncio

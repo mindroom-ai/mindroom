@@ -113,7 +113,7 @@ async def _rewrite_single_run(
 
     async def after_persist(chunk: SummaryChunk, _compacted_run_count: int, _remaining: object) -> None:
         if served_models is not None:
-            served_models.append(chunk.model.name)
+            served_models.append(chunk.model_name)
 
     await _rewrite_working_session_for_compaction(
         storage=storage,
@@ -722,8 +722,8 @@ async def test_rewrite_switches_to_fallback_and_uses_it_for_later_chunks(tmp_pat
     ]
     _assert_fold_reported(report, storage, 2)
     chunk, _ = report.await_args.args
-    assert chunk.model.model is fallback
-    assert chunk.model.name == "fallback-model"
+    assert chunk.model_id == fallback.identity.id
+    assert chunk.model_name == "fallback-model"
     assert served_models == ["fallback-model", "fallback-model"]
     persisted = storage.load_session("session-1")
     assert persisted is not None
@@ -2277,7 +2277,7 @@ async def test_run_local_summary_switches_to_fallback_for_later_chunks() -> None
         )
 
     assert summary == "merged summary"
-    assert served_by.name == "fallback-model"
+    assert served_by == "fallback-model"
     assert [call.kwargs["model"] for call in summary_mock.await_args_list] == [primary, fallback, fallback]
     summary_inputs = [call.kwargs["summary_input"] for call in summary_mock.await_args_list]
     assert "RUN1-MARKER" in summary_inputs[1]

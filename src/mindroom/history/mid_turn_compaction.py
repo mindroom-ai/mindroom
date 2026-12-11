@@ -826,7 +826,7 @@ async def _summarize(
                     compaction_summary=summary,
                     kind="run_local",
                     mode=hook_mode,
-                    summary_model=summary_model.name,
+                    summary_model=summary_model,
                     compacted_at=iso_utc_now(),
                     compacted_run_count=compacted_run_count,
                     workspace_root=workspace_root,

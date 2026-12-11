@@ -273,7 +273,7 @@ async def _request_summary(
     request: ModelRequest,
     provider_done: asyncio.Future[None],
     on_usage: SummaryUsageRecorder | None,
-    on_model_selected: Callable[[ModelIdentity], None] | None,
+    on_model_selected: Callable[[ModelSelected], None] | None,
 ) -> ModelTurn:
     """Send a summary in its own attempt scope, then persist its attempts and billed usage."""
     tracker = StreamTracker(model.identity)
@@ -287,7 +287,7 @@ async def _request_summary(
             async for event in events:
                 tracker.observe(event)
                 if isinstance(event, ModelSelected) and on_model_selected is not None:
-                    on_model_selected(event.identity)
+                    on_model_selected(event)
                 if isinstance(event, TurnCompleted):
                     completed = event
     except (Exception, asyncio.CancelledError) as error:
@@ -317,7 +317,7 @@ async def _request_compaction_turn(
     request: ModelRequest,
     timeout_seconds: float,
     on_usage: SummaryUsageRecorder | None,
-    on_model_selected: Callable[[ModelIdentity], None] | None = None,
+    on_model_selected: Callable[[ModelSelected], None] | None = None,
 ) -> ModelTurn:
     """Bound one compaction request and persist usage before the caller validates the result."""
     # Portable summaries build a fresh request, and any fallback may have its own hosted tools.
@@ -377,7 +377,7 @@ async def request_compaction_summary(
     timeout_seconds: float,
     on_usage: SummaryUsageRecorder | None,
     reject_tool_calls: bool = False,
-    on_model_selected: Callable[[ModelIdentity], None] | None = None,
+    on_model_selected: Callable[[ModelSelected], None] | None = None,
 ) -> str:
     """Return a completed text summary, never a provider-native checkpoint."""
     turn = await _request_compaction_turn(
@@ -422,14 +422,14 @@ async def generate_compaction_summary(
     keep_thinking_setting: bool = False,
     allow_transient_fallback: bool = False,
     excluded_fallbacks: frozenset[tuple[str, str]] = frozenset(),
-    on_model_selected: Callable[[ModelIdentity], None] | None = None,
+    on_model_selected: Callable[[ModelSelected], None] | None = None,
 ) -> str:
     """Bound the provider request, then persist returned usage before validating the summary text it returns.
 
     ``keep_thinking_setting`` sends the model's thinking setting, which the request omits otherwise.
     ``allow_transient_fallback`` lets a configured fallback chain take over on transient errors on the final retry.
     ``excluded_fallbacks`` keeps the provider chain off models the caller already exhausted.
-    ``on_model_selected`` observes the identities the provider chain tries so the caller can avoid retrying them.
+    ``on_model_selected`` observes provider-chain dispatches for deduplication and reporting.
     """
     request = ModelRequest(
         messages=build_summary_request_messages(summary_prompt=summary_prompt, summary_input=summary_input),

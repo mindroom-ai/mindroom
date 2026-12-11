@@ -2104,7 +2104,7 @@ async def test_portable_fold_starts_strictly_after_readable_after_checkpoint(
     assert chunk is not None
     assert chunk.included_runs == runs
     served = fallback_model if refusal else model
-    assert chunk.model.model is served
+    assert chunk.model_id == served.identity.id
     summary_input = str(served.requests[0].messages[-1].content)
     assert _SIGNED["content"] in summary_input
     assert "Answer already consumed" not in summary_input

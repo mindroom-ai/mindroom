@@ -303,7 +303,7 @@ async def compact_scope_history(
                 mode=mode,
                 session_id=session.session_id,
                 scope=scope.key,
-                summary_model=chunk.model.name,
+                summary_model=chunk.model_name,
                 before_tokens=before_tokens,
                 after_tokens=after_tokens,
                 history_budget_tokens=available_history_budget,
@@ -318,13 +318,12 @@ async def compact_scope_history(
 
     async def report(chunk: SummaryChunk, compacted_run_count: int) -> None:
         nonlocal outcome
-        summary_model = chunk.model
         logger.info(
             "Compaction summary generated",
             session_id=session.session_id,
             scope=scope.key,
             compacted_runs=compacted_run_count,
-            model=summary_model.model.identity.id,
+            model=chunk.model_id,
         )
         after_tokens = await asyncio.to_thread(estimate_tokens, session=session)
         outcome = await _report_committed(
@@ -333,7 +332,7 @@ async def compact_scope_history(
                 session_id=session.session_id,
                 scope=scope.key,
                 summary=chunk.summary,
-                summary_model=summary_model.name,
+                summary_model=chunk.model_name,
                 before_tokens=before_tokens,
                 after_tokens=after_tokens,
                 window_tokens=replay_window_tokens or 0,
@@ -685,7 +684,7 @@ async def compact_running_turn(
         session_id=session.session_id,
         scope=scope.key,
         summary=summary,
-        summary_model=summary_model.name,
+        summary_model=summary_model,
         before_tokens=before_tokens,
         after_tokens=after_tokens,
         window_tokens=replay_window_tokens or 0,

@@ -517,21 +517,40 @@ def _reasoned_output(label: str, text: str) -> list[dict[str, object]]:
 
 
 @pytest.mark.asyncio
-async def test_compaction_implicit_fallback_uses_the_active_codex_login(
+@pytest.mark.parametrize(
+    ("fallback", "overlap"),
+    [(None, False), ("default", False), ("codex-alias", False), (None, True)],
+    ids=["implicit", "authored", "authored-alias", "provider-overlap"],
+)
+async def test_compaction_fallback_uses_the_active_codex_login(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    fallback: str | None,
+    overlap: bool,
 ) -> None:
     config, paths = _make_config(
         tmp_path,
-        defaults_compaction=CompactionConfig(model="summary", reserve_tokens=500),
+        defaults_compaction=CompactionConfig(model="summary", fallback_model=fallback, reserve_tokens=500),
         models={
             "default": _CODEX.model_copy(update={"context_window": 48_000}),
-            "summary": ModelConfig(provider="anthropic", id="summary-model", context_window=48_000),
+            "codex-alias": _CODEX.model_copy(update={"context_window": 48_000}),
+            "summary": ModelConfig(
+                provider="anthropic",
+                id="summary-model",
+                context_window=48_000,
+                fallbacks=["default"] if overlap else [],
+            ),
         },
     )
     _save_account(paths, "personal")
     identity = build_requester_execution_identity(agent_name="test_agent", runtime_paths=paths, requester_id=_ALICE)
-    primary = summary_model(ModelSafeguardRefusal(provider="anthropic", usage=MessageMetrics()), provider="Anthropic")
+    refusal = ModelSafeguardRefusal(provider="anthropic", usage=MessageMetrics())
+    unavailable = ProviderUnavailable("Summary model unavailable", provider="Anthropic", status_code=503)
+    primary = (
+        summary_model(unavailable, unavailable, provider="Anthropic", default=None)
+        if overlap
+        else summary_model(refusal, provider="Anthropic")
+    )
     storage = seeded_storage(config, paths)
     session = storage.load_session("session-1")
     assert session is not None
@@ -574,7 +593,7 @@ async def test_compaction_implicit_fallback_uses_the_active_codex_login(
             storage=storage,
         )
 
-    assert len(primary.requests) == 1
+    assert len(primary.requests) == (2 if overlap else 1)
     assert prepared.compaction_reply_outcome == "success"
     assert accounts == ["personal", "personal"]
 

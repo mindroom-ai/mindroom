@@ -62,7 +62,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.model_loop import BeforeRequestHook, RequestDecision
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.history.summarizer import Summarizer, SummaryModel
+    from mindroom.history.summarizer import Summarizer
     from mindroom.history.types import HistoryPreparationInputs
     from mindroom.llm.provider import ModelProvider, StreamEvent
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -92,11 +92,11 @@ async def test_a_text_fallback_on_a_native_route_stops_asking_the_provider_to_co
 
     install_model_providers(monkeypatch, {"summary": summary_model()})
 
-    async def summarize(summarizer: Summarizer, *_args: object, **_kwargs: object) -> tuple[str, SummaryModel]:
+    async def summarize(summarizer: Summarizer, *_args: object, **_kwargs: object) -> tuple[str, str]:
         if summary_fails:
             msg = "summary model unavailable"
             raise RuntimeError(msg)
-        return "SUMMARY", summarizer.model
+        return "SUMMARY", summarizer.model.name
 
     monkeypatch.setattr(mid_turn_compaction, "summarize_runs", summarize)
     model = ScriptedModel([calls(tool_call("probe", "call_1")), answer("done")])
@@ -882,7 +882,7 @@ async def test_tools_the_request_defers_stay_out_of_its_size(
     install_model_providers(monkeypatch, {"summary": summary_model()})
     summaries: list[object] = []
 
-    async def summarize(*args: object, **kwargs: object) -> tuple[str, SummaryModel]:
+    async def summarize(*args: object, **kwargs: object) -> tuple[str, str]:
         summaries.append((args, kwargs))
         msg = "summary model unavailable"
         raise RuntimeError(msg)
