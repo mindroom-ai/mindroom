@@ -17828,7 +17828,6 @@ depends_on = [
 [[modules]]
 path = "mindroom.reactive_triggers.script_check"
 depends_on = [
-    "mindroom.script_runs.launch_contract",
     "mindroom.approval.tool_approval",
     "mindroom.matrix.room_reconciliation",
     "mindroom.reactive_triggers.models",
@@ -17841,6 +17840,7 @@ depends_on = [
 path = "mindroom.reactive_triggers.monty_check"
 depends_on = [
     "mindroom.monty_runtime",
+    "mindroom.script_runs.broker",
     "mindroom.script_runs.launch_contract",
     "mindroom.script_sdk",
     "mindroom.reactive_triggers.script_check",

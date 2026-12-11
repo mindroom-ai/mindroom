@@ -105,6 +105,7 @@ __all__ = [
     "ScriptToolCallRequest",
     "WorkflowAttemptRevokedError",
     "drain_script_tool_cleanup",
+    "script_check_receipt_error_code",
 ]
 
 _CALL_UNAVAILABLE = "Background script call is unavailable."
@@ -135,6 +136,12 @@ _INVALID_RESULT_ERROR = {
     "kind": "invalid_tool_result",
     "message": "The tool returned a result that cannot be represented as strict JSON.",
     "retryable": False,
+}
+_SCRIPT_CHECK_RECEIPT_ERROR_CODES = {
+    INVALID_TOOL_ARGUMENTS_KIND: "tool_call_invalid",
+    "approval_denied": "approval_required",
+    "capability_revoked": "tool_denied",
+    "tool_denied": "tool_denied",
 }
 _RESULT_TOO_LARGE_ERROR = {
     "kind": "result_too_large",
@@ -255,9 +262,18 @@ class ScriptCheckTickSlot:
     state_changed: bool = False
     error: str | None = None
     approval_denied: bool = False
-    call_rejected: bool = False
+    tool_error_code: str | None = None
     tool_denied: bool = False
     denial_error: str | None = None
+
+
+def script_check_receipt_error_code(receipt: ScriptCallRecord) -> str | None:
+    """Recognize deterministic failures of the tool call whose error escaped the check."""
+    if receipt.state is ScriptCallState.FAILED and isinstance(receipt.error, dict):
+        kind = receipt.error.get("kind")
+        if isinstance(kind, str):
+            return _SCRIPT_CHECK_RECEIPT_ERROR_CODES.get(kind)
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -668,15 +684,11 @@ class ScriptToolBroker:
     ) -> None:
         """Authenticate a script_check tick and record its final check result idempotently."""
         slot = await asyncio.to_thread(self._authenticate_script_check, run_id, authorization)
-        call_rejected = False
+        tool_error_code = None
         if error is not None and error_call_id is not None:
             with suppress(ScriptCallNotFoundError):
                 receipt = await asyncio.to_thread(self.store.get_call, run_id, error_call_id)
-                call_rejected = (
-                    receipt.state is ScriptCallState.FAILED
-                    and isinstance(receipt.error, dict)
-                    and receipt.error.get("kind") == INVALID_TOOL_ARGUMENTS_KIND
-                )
+                tool_error_code = script_check_receipt_error_code(receipt)
         if self._check_ticks.get(run_id) is not slot:
             raise ScriptBrokerAuthenticationError(_CALL_UNAVAILABLE)
         payload_digest = digest_arguments(
@@ -699,7 +711,7 @@ class ScriptToolBroker:
         slot.state = state
         slot.state_changed = state_changed
         slot.error = error
-        slot.call_rejected = call_rejected
+        slot.tool_error_code = tool_error_code
         slot.done.set()
 
     async def detach_runs(self, run_ids: set[str], *, timeout_seconds: float) -> None:
@@ -865,8 +877,11 @@ class ScriptToolBroker:
         approval_denied = result.status == "denied" and not (
             isinstance(result.value, ToolOutcome) and result.value.refused_by == "turn_restrictions"
         )
+        kind = "approval_denied" if approval_denied else "tool_failure"
+        if run.run_kind == "script_check" and tool_refused and not approval_denied:
+            kind = "tool_denied"
         error: dict[str, object] = {
-            "kind": "approval_denied" if approval_denied else "tool_failure",
+            "kind": kind,
             "message": message,
             "retryable": False,
         }

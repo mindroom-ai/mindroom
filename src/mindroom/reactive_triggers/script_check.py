@@ -22,7 +22,6 @@ from mindroom.reactive_triggers.models import (
 )
 from mindroom.redaction import redact_sensitive_text
 from mindroom.requester_identity import equivalent_requester_ids, is_human_requester_id
-from mindroom.script_runs.launch_contract import INVALID_TOOL_ARGUMENTS_KIND
 from mindroom.script_runs.manager import (
     unsupported_private_script_worker_scope_message,
     unsupported_script_worker_backend_message,
@@ -636,10 +635,8 @@ def script_check_exception_type(error_message: str | None) -> str | None:
     return None
 
 
-def classify_script_check_error_code(error_message: str, *, call_rejected: bool = False) -> str:
+def classify_script_check_error_code(error_message: str) -> str:
     """Classify known check contract failures consistently across both runtimes."""
-    if call_rejected:
-        return "tool_call_invalid"
     if error_message.startswith("ValueError: script_check result "):
         return "invalid_result"
     if error_message.startswith("ValueError: script_check state "):
@@ -792,7 +789,6 @@ from mindroom.script_sdk import MindRoomToolCallError, MindRoomTools
 _MODULE_LOAD_TOOL_ERROR = {SCRIPT_CHECK_MODULE_LOAD_TOOL_ERROR!r}
 _TOOL_SIGNATURE_ERROR = {_SCRIPT_CHECK_TOOL_SIGNATURE_ERROR!r}
 _AGENT_ERROR = {SCRIPT_CHECK_AGENT_ERROR!r}
-_INVALID_TOOL_ARGUMENTS_KIND = {INVALID_TOOL_ARGUMENTS_KIND!r}
 """
     + """\
 _MAX_ERROR_CHARS = 8000
@@ -842,7 +838,7 @@ def _main():
         err = ("".join(traceback.format_exception_only(type(exc), exc)).strip() or repr(exc))[:_MAX_ERROR_CHARS]
         try:
             body = {"result": None, "state": {}, "state_changed": False, "error": err}
-            if isinstance(exc, MindRoomToolCallError) and exc.kind == _INVALID_TOOL_ARGUMENTS_KIND:
+            if isinstance(exc, MindRoomToolCallError) and exc.state == "failed":
                 body["error_call_id"] = exc.call_id
             transport.request_json("POST", f"runs/{run_id}/check-result", body)
         except Exception:

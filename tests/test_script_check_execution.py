@@ -622,13 +622,38 @@ async def test_watch_script_posts_sanitized_unexpected_keyword_failure(tmp_path:
         ("return tool('feed.confirm_op', unexpected='sample-input')", "tool_call_invalid", "auto_wake"),
         ("state['items'] = json.loads(tool('feed.limit_items', limit=1))", None, None),
         ("return tool('feed.limit_items', limit=-1)", "script_error", "passive"),
+        ("return tool('feed.confirm_op')", "approval_required", "auto_wake"),
+        ("return tool('unavailable.read')", "tool_denied", "auto_wake"),
         (
             "try:\n        tool('feed.limit_items', limt=1)\n    except RuntimeError:\n        return tool('feed.flaky_op')",
             "script_error",
             "passive",
         ),
+        (
+            "state.set('dirty', True)\n    try:\n        tool('feed.confirm_op')\n    except RuntimeError:\n"
+            "        return tool('feed.flaky_op')",
+            "script_error",
+            "passive",
+        ),
+        (
+            "state.set('dirty', True)\n    try:\n        tool('unavailable.read')\n    except RuntimeError:\n"
+            "        return tool('feed.flaky_op')",
+            "script_error",
+            "passive",
+        ),
     ],
-    ids=["unknown-keyword", "invalid-type", "before-approval", "valid", "body-validation-error", "network-error"],
+    ids=[
+        "unknown-keyword",
+        "invalid-type",
+        "before-approval",
+        "valid",
+        "body-validation-error",
+        "approval-denial",
+        "tool-denial",
+        "network-error",
+        "network-error-after-approval-denial",
+        "network-error-after-tool-denial",
+    ],
 )
 @pytest.mark.asyncio
 async def test_script_check_classifies_only_the_escaping_tool_rejection(
@@ -639,7 +664,7 @@ async def test_script_check_classifies_only_the_escaping_tool_rejection(
     expected_delivery: str | None,
     worker_routed: bool,
 ) -> None:
-    """Validate at the actual call boundary and wake only for an uncaught invalid tool call."""
+    """Use the escaping tool failure to decide whether to wake, not a previously caught rejection or denial."""
     proxy_calls: list[str] = []
     with registered_toolkit(
         "feed",
@@ -655,7 +680,7 @@ async def test_script_check_classifies_only_the_escaping_tool_rejection(
                 assert await h.service._poll_script_checks_once() == 0
             first = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
             assert first.last_error_code == expected_error, first.last_error_message
-            assert bool(proxy_calls) == (worker_routed and expected_error != "tool_call_invalid")
+            assert bool(proxy_calls) == (worker_routed and expected_error in {None, "script_error"})
             assert h.resolver.approval_requests == 0
             if expected_error == "tool_call_invalid":
                 publish.assert_called_once()
@@ -673,11 +698,15 @@ async def test_script_check_classifies_only_the_escaping_tool_rejection(
             assert (notice.error_code, notice.delivery_mode) == (expected_error, expected_delivery)
             if "flaky_op" in body:
                 assert "HTTP 500 upstream error" in notice.error_message
+                assert await h.service._drain_due_health_notices_once() == 1
+                assert h.send_log[-1]["content"]["msgtype"] == "m.notice"
             if "limt='sample-input'" in body:
                 assert 'Unexpected property "limt"' in notice.error_message
             assert "sample-input" not in notice.error_message
             cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
             assert cp.auto_wake_count == int(expected_delivery == "auto_wake")
+            assert cp.state == {}
+            assert h.trig_store.list_firings(trigger_id=rule.trigger_id) == []
 
 
 @pytest.mark.asyncio

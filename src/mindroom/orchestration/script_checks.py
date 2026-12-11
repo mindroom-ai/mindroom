@@ -17,7 +17,6 @@ from mindroom.logging_config import get_logger
 from mindroom.reactive_triggers.models import ReactiveTriggerRecord, ScriptCheckCheckpoint, ScriptCheckSourceSpec
 from mindroom.reactive_triggers.monty_check import (
     MontyScriptCheckError,
-    MontyScriptCheckToolCallRejectedError,
     MontyScriptCheckUnavailableError,
     run_monty_script_check,
 )
@@ -170,18 +169,18 @@ def _evaluate_outcome(
     *,
     timed_out: bool,
 ) -> ScriptCheckTickOutcome:
-    # Terminal infrastructure failures stay passive even if a tool was denied earlier in the tick.
+    # Classify the actual failure first; a caught denial still vetoes an otherwise successful check.
     error_code = (
         "timeout"
         if timed_out or (final is not None and final.cancellation_reason == MAX_RUNTIME_EXCEEDED)
         else "process_exited_without_result"
         if not slot.submitted
+        else (slot.tool_error_code or classify_script_check_error_code(slot.error))
+        if slot.error is not None
         else "approval_required"
         if slot.approval_denied
         else "tool_denied"
         if slot.tool_denied
-        else classify_script_check_error_code(slot.error, call_rejected=slot.call_rejected)
-        if slot.error is not None
         else None
         if _is_clean_exit(final)
         else "nonzero_exit"
@@ -189,7 +188,7 @@ def _evaluate_outcome(
     if error_code is not None:
         raw_error = slot.error
         if error_code in {"approval_required", "tool_denied"}:
-            raw_error = slot.denial_error or raw_error
+            raw_error = raw_error or slot.denial_error
         elif error_code == "timeout":
             raw_error = raw_error or "Script check exceeded its time limit."
         elif error_code in {"process_exited_without_result", "nonzero_exit"} and final is not None:
@@ -406,7 +405,7 @@ class _ScriptCheckRunner:
                 return _failed_tick("monty_unavailable", str(exc), run_id=run_id)
             except MontyScriptCheckError as exc:
                 slot.error = str(exc)
-                slot.call_rejected = isinstance(exc, MontyScriptCheckToolCallRejectedError)
+                slot.tool_error_code = exc.tool_error_code
             else:
                 slot.result = output["result"]
                 slot.state = cast("dict[str, object]", output["state"])

@@ -17,7 +17,8 @@ from mindroom.reactive_triggers.script_check import (
     parse_script_check_tool_target,
     validate_script_check_source,
 )
-from mindroom.script_runs.launch_contract import INVALID_TOOL_ARGUMENTS_KIND, MAX_SCRIPT_TOOL_REQUEST_BYTES
+from mindroom.script_runs.broker import script_check_receipt_error_code
+from mindroom.script_runs.launch_contract import MAX_SCRIPT_TOOL_REQUEST_BYTES
 from mindroom.script_runs.manager import script_execution_uses_worker
 from mindroom.script_runs.models import ScriptCallState, ScriptToolGrant
 from mindroom.script_sdk import json_wire_arguments
@@ -37,7 +38,6 @@ if TYPE_CHECKING:
 
 __all__ = [
     "MontyScriptCheckError",
-    "MontyScriptCheckToolCallRejectedError",
     "MontyScriptCheckUnavailableError",
     "resolve_script_check_source",
     "run_monty_script_check",
@@ -71,9 +71,9 @@ _encoded_state = _encode_json(state.snapshot(), "state", _MAX_STATE_BYTES)
 class MontyScriptCheckError(ValueError):
     """A Monty check failed without a usable result."""
 
-
-class MontyScriptCheckToolCallRejectedError(MontyScriptCheckError):
-    """An invalid-argument broker receipt was the failure that escaped the check."""
+    def __init__(self, message: str, *, tool_error_code: str | None = None) -> None:
+        super().__init__(message)
+        self.tool_error_code = tool_error_code
 
 
 class MontyScriptCheckUnavailableError(MontyScriptCheckError):
@@ -228,12 +228,12 @@ async def run_monty_script_check(
     broker: ScriptToolBroker,
 ) -> dict[str, object]:
     """Run one check and await its tools through the existing broker."""
-    # Monty transports builtin exceptions by type and message; keep rejection metadata on the host.
-    last_rejected_message: str | None = None
+    # Monty transports builtin exceptions by type and message; keep receipt classification on the host.
+    last_tool_error: tuple[str, str] | None = None
 
     async def call(call_id: str, grant: ScriptToolGrant, arguments: dict[str, object]) -> object:
-        nonlocal last_rejected_message
-        last_rejected_message = None
+        nonlocal last_tool_error
+        last_tool_error = None
         request = {
             "run_id": run.run_id,
             "call_id": call_id,
@@ -254,15 +254,17 @@ async def run_monty_script_check(
             return receipt.result
         detail = receipt.error.get("message") if isinstance(receipt.error, dict) else receipt.error
         message = str(detail or "Script check tool call failed.")
-        if isinstance(receipt.error, dict) and receipt.error.get("kind") == INVALID_TOOL_ARGUMENTS_KIND:
-            last_rejected_message = message
+        if error_code := script_check_receipt_error_code(receipt):
+            last_tool_error = (message, error_code)
         raise RuntimeError(message)
 
     try:
         output = await _run_monty(source, initial_state, timeout_seconds=run.max_runtime_seconds, call=call)
     except MontyScriptCheckError as exc:
-        if last_rejected_message is not None and str(exc) == f"RuntimeError: {last_rejected_message}":
-            raise MontyScriptCheckToolCallRejectedError(last_rejected_message) from None
+        if last_tool_error is not None:
+            message, error_code = last_tool_error
+            if str(exc) == f"RuntimeError: {message}":
+                raise MontyScriptCheckError(message, tool_error_code=error_code) from None
         raise
     assert isinstance(output, dict)
     return {
