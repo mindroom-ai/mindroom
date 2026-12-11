@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Literal
@@ -160,11 +161,14 @@ def _with_child_evidence(
     read_calls = partial(storage.run_provider_calls, session_id, tuple(prior), include_members=False)
     try:
         calls = read_calls(require_all=tools is None or unreadable_runs is not None)
-    except (KeyError, ValueError):
+    except checkpoint_read_errors() as exc:
         if tools is None or unreadable_runs is None:
             raise
         unreadable_runs.add(run.run_id)
-        calls = read_calls()
+        calls = ()
+        if isinstance(exc, (KeyError, ValueError)):
+            with suppress(*checkpoint_read_errors()):
+                calls = read_calls()
     return replace(run, provider_calls=[*calls, *run.provider_calls]) if calls else run
 
 

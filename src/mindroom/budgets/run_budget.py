@@ -320,7 +320,9 @@ class RunCostBudget:
                     budget._parents.pop(fallback_key, None)
                     budget._branch.pop(fallback_key, None)
                     restored = receipts
-                elif any(budget._parents.get(key) == parent for key in budget._child_spend):
+                elif any(
+                    budget._parents.get(key) == parent for key in (*budget._child_spend, *budget._workflow_scopes)
+                ):
                     continue  # This turn's receipts are already represented.
                 else:
                     restored = {fallback_key: retained_fallback_usd} if retained_fallback_usd else {}

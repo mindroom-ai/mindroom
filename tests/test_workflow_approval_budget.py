@@ -397,14 +397,24 @@ async def test_approval_refuses_malformed_predecessor_provider_calls(
 
 
 @pytest.mark.asyncio
-async def test_completed_node_preserves_answer_with_malformed_predecessor_provider_calls(
+@pytest.mark.parametrize("fault", ["malformed", "sqlite-error"])
+async def test_completed_node_preserves_answer_when_predecessor_cost_is_unreadable(
     gated: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
+    fault: str,
 ) -> None:
     """Without a cap, bad cost data must not discard a completed node's saved outcome."""
     child, paused = await _pause_with_billed_predecessor(gated, monkeypatch, (50_000, 400_000), node_cap=False)
-    storage = open_child_storage(gated.context.config, gated.context.runtime_paths, child_execution_identity(child))
-    _corrupt_predecessor_provider_calls(storage, paused)
+    config, paths = gated.context.config, gated.context.runtime_paths
+    if fault == "malformed":
+        _corrupt_predecessor_provider_calls(open_child_storage(config, paths, child_execution_identity(child)), paused)
+    else:
+        read = Mock(side_effect=sqlite3.OperationalError("database is locked"))
+        monkeypatch.setattr(ConversationStore, "run_provider_calls", read)
+        with pytest.raises(DelegationPendingError, match="checkpoint is temporarily unavailable"):
+            await recovery.read_child_checkpoint(child, config, paths, latest=False)
+        read.side_effect = sqlite3.OperationalError("disk I/O error")
+        assert (await recovery.read_child_checkpoint(child, config, paths, latest=False))[1:] == (None, True)
 
     cards: _Cards = gated.cards  # type: ignore[attr-defined]
     await cards.decide("held")

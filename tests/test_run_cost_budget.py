@@ -387,6 +387,19 @@ def test_retained_fallback_does_not_add_to_a_known_receipt() -> None:
     assert budget.total_spend_usd == pytest.approx(0.35)
 
 
+def test_retained_fallback_does_not_rebill_a_workflow_scope() -> None:
+    """A scoped workflow's charges are already attributed to its parent agent."""
+    budget = RunCostBudget(1)
+    budget.register_child("parent", None, None)
+    budget.register_workflow_scope("workflow:resumed", parent="parent", explicit_cap_usd=None)
+    budget.register_child("workflow-node", "parent", None, cap_parent="workflow:resumed")
+    budget.record_spend("workflow-node", 0.35, is_child=True)
+
+    budget.restore_child_receipts("parent", {}, unknown=True, retained_fallback_usd=0.35)
+
+    assert budget.total_spend_usd == pytest.approx(0.35)
+
+
 def test_zero_retained_fallback_does_not_make_unknown_spend_priced() -> None:
     """A fallback snapshot with no known receipt dollars doesn't establish a priced zero."""
     budget = RunCostBudget(1)

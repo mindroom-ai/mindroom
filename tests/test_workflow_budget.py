@@ -46,7 +46,7 @@ from mindroom.shell.supervisor import background_script_supervision_supported
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
-from mindroom.workflow_runs.limits import WorkflowLimits, run_usage
+from mindroom.workflow_runs.limits import WorkflowLimits, receive_workflow_attempt_cost, run_usage
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.start import reserve_workflow
 from mindroom.workflow_runs.structured import SCHEMA_TURNS
@@ -720,6 +720,40 @@ async def test_recovered_continuation_refuses_at_durable_cap_after_runtime_is_re
     assert stop is not None
     assert stop["limiting_scope"] == "explicit_cap"
     assert (stop["binding_spend_usd"], stop["binding_cap_usd"]) == pytest.approx((1.20, 1.00))
+
+
+@pytest.mark.asyncio
+async def test_settlement_counts_inline_resume_and_reclaimed_receipt_once(stack: WorkflowStack) -> None:
+    """An inline resume's live spend is already charged; a reclaimed receipt is not."""
+    previous_owner = "inline:older-call"
+    independent = await stack.start("def main(args): return 1", owner=previous_owner)
+    stack.store.add_usage(independent.run_id, "@1", 1, 1, independent.attempt, {"cost_usd": 0.10})
+    await stack.finish_attempt(result="previous report")
+
+    outer = await stack.start(max_cost_usd=1.0)
+    # Deliver the earlier invocation's receipt as if its caller reclaimed it, without a live scope for that ID.
+    reclaim = partial(
+        receive_workflow_attempt_cost,
+        stack.store,
+        independent,
+        nested=False,
+        receipt_id=f"{independent.budget_scope_key}:{previous_owner}",
+    )
+    resume = tool_call("workflow_write", "resume", action="resume", run_id=independent.run_id)
+    stack.child_script(calls(resume, metrics=_usd(0.05)), _turn(0.45), [Await(reclaim), *_turn(0.10)], _turn(0.30))
+    receipt = await stack.submit("@0", "agent", {"prompt": "Resume the independent workflow"})
+    await stack.until(lambda: stack.store.get_run(independent.run_id).attempt == 2)
+    stack.run_id = independent.run_id
+    assert await stack.result("@0", "agent", {"prompt": "Work in the resumed attempt"}) == "done"
+    await stack.finish_attempt(result="resumed report")
+
+    stack.run_id = outer.run_id
+    assert (await stack.settled(receipt)).result == "done"
+    assert run_usage(stack.store, outer.run_id)["cost_usd"] == pytest.approx(0.70)
+    binding = lookup_workflow_budget_binding(outer.run_id)
+    assert binding is not None
+    assert binding.budget.total_spend_usd == pytest.approx(0.70)
+    assert await stack.result("@1", "agent", {"prompt": "Use the remaining budget"}) == "done"
 
 
 @pytest.mark.asyncio
