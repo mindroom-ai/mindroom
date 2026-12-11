@@ -37,6 +37,7 @@ from mindroom.matrix_content_keys import (
     MEMBER_NOTIFICATION_CONTENT_KEY,
     TOOL_TRACE_CONTENT_KEY,
     UNFINISHED_REPLY_STATUSES,
+    is_member_notification,
 )
 from mindroom.requester_identity import is_historical_managed_entity_id
 from mindroom.thread_tags import (
@@ -114,7 +115,7 @@ def _plan_thread_copy(
         # Copies are history, never requests: no mention in them may wake an agent.
         content[SKIP_MENTIONS_KEY] = True
         content["m.mentions"] = {}
-        if message.content.get(MEMBER_NOTIFICATION_CONTENT_KEY) is True:
+        if is_member_notification(message.content):
             content[MEMBER_NOTIFICATION_CONTENT_KEY] = True
         elif mentioned := mentioned_user_ids(message.content):
             # The copy keeps counting them as mentioned earlier in the thread, so a team the thread formed carries on.

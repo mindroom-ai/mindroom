@@ -38,7 +38,7 @@ from mindroom.matrix.client_visible_messages import replace_visible_message
 from mindroom.matrix.conversation_reads import projected_visible_messages
 from mindroom.matrix.state import resolve_room_aliases
 from mindroom.matrix.transport_progress import is_unfinished_reply
-from mindroom.matrix_content_keys import MEMBER_NOTIFICATION_CONTENT_KEY
+from mindroom.matrix_content_keys import is_member_notification
 from mindroom.response_admission import ResponseAdmissionRefusedError
 
 if TYPE_CHECKING:
@@ -499,9 +499,7 @@ class ListeningService:
         observed_room = bot.client.rooms.get(room_id) if bot.client is not None else None
         heard: list[HeardMessage] = []
         for index, message in enumerate(messages):
-            if message.sender == bot.matrix_id.full_id:
-                continue
-            if message.content.get(MEMBER_NOTIFICATION_CONTENT_KEY) is True:
+            if message.sender == bot.matrix_id.full_id or is_member_notification(message.content):
                 continue
             facts = bot.ingress_validator.classify_source(message.sender, {"content": message.content}, room_id=room_id)
             if facts.sender_entity_name is None and carries_agent_authored_marker(message.content):

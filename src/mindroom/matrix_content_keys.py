@@ -1,6 +1,13 @@
 """Matrix event content conventions for routes, schedules, and replies."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 __all__ = [
     "CALL_CONTENT_KEY",
@@ -57,6 +64,7 @@ __all__ = [
     "UNFINISHED_REPLY_STATUSES",
     "UNREADABLE_EDIT_NOTICE",
     "UNREADABLE_SIDECAR_NOTICE",
+    "is_member_notification",
     "is_silent_schedule_no_report_response",
     "without_no_report_lines",
 ]
@@ -151,7 +159,6 @@ COMPACTIONS_CONTENT_KEY = "io.mindroom.compactions"
 SKILL_REVIEW_NOTICE_CONTENT_KEY = "io.mindroom.skill_review"
 TODO_POKE_CONTENT_KEY = "io.mindroom.todo_poke"
 UI_ACTION_CONTENT_KEY = "io.mindroom.ui_action"
-# A push-capable message for people, visible in context but never dispatched as work.
 MEMBER_NOTIFICATION_CONTENT_KEY = "io.mindroom.member_notification"
 # MindRoom runtime meta notices that are never conversation turns (excludes thread summaries).
 NON_TURN_META_NOTICE_CONTENT_KEYS = (
@@ -174,3 +181,8 @@ RESOLVED_IN_TURN_KEY = "io.mindroom.resolved_in_turn"
 # Outbound notice metadata, not an inbound turn source.
 TRIGGER_HEALTH_SOURCE_KIND = "trigger_health"
 TRIGGER_HEALTH_KEY = "io.mindroom.trigger_health"
+
+
+def is_member_notification(content: Mapping[str, object]) -> bool:
+    """Return whether a content layer is marked as a non-dispatching member notification."""
+    return content.get(MEMBER_NOTIFICATION_CONTENT_KEY) is True

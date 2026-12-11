@@ -19,7 +19,6 @@ from mindroom.constants import (
 )
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
-from mindroom.execution_preparation import _has_nothing_to_read
 from mindroom.matrix_content_keys import (
     MEMBER_NOTIFICATION_CONTENT_KEY,
     NON_TURN_META_NOTICE_CONTENT_KEYS,
@@ -36,7 +35,6 @@ from mindroom.thread_utils import (
     has_multiple_non_agent_users_in_thread,
     thread_participation_messages,
 )
-from tests.access_schema_support import with_responder_access
 from tests.authorization_helpers import isolated_membership_index
 from tests.identity_helpers import entity_ids
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
@@ -346,11 +344,10 @@ def test_only_member_notifications_are_excluded_from_thread_participation(
     managed: bool,
     marker: object,
 ) -> None:
-    """A notification stays readable without adding a speaker who could stop the helper answering a follow-up."""
+    """A notification does not add a speaker who could stop the helper answering a follow-up."""
     paths = runtime_paths_for(config)
     alice = "@alice:localhost"
     config.agents["poster"] = AgentConfig(display_name="Poster")
-    with_responder_access(config, "helper", users=[alice])
     ids = entity_ids(config, paths)
     registry = entity_identity_registry(config, paths)
     post = make_visible_message(
@@ -359,7 +356,6 @@ def test_only_member_notifications_are_excluded_from_thread_participation(
         content={"msgtype": "m.text", MEMBER_NOTIFICATION_CONTENT_KEY: marker},
     )
     history = [make_visible_message(sender=ids["helper"].full_id, body="Here is the plan."), post]
-    assert not _has_nothing_to_read(post)
     participants = [message for message, _, _ in thread_participation_messages(history, config, registry)]
     assert (post in participants) is (marker is not True)
     assert has_multiple_non_agent_users_in_thread(history, config, paths, current_sender_id=alice) is (

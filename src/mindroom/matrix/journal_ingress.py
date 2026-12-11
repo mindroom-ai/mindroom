@@ -30,10 +30,10 @@ from mindroom.matrix.media import (
 )
 from mindroom.matrix.transport_progress import is_transport_progress_revision, is_unfinished_reply
 from mindroom.matrix_content_keys import (
-    MEMBER_NOTIFICATION_CONTENT_KEY,
     ROUTE_EVENT_TYPE,
     ROUTE_REVISION_KEY,
     SILENT_SCHEDULE_EVENT_TYPE,
+    is_member_notification,
 )
 from mindroom.matrix_identifiers import has_agent_username, storable_matrix_id
 from mindroom.router.route_event import ROUTE_CONTENT_FORBIDDEN_KEYS, ROUTE_SOURCE_MARKS
@@ -149,10 +149,8 @@ def _happened_while_member(provenance: nio.TimelineEventProvenance) -> bool:
 
 
 def _is_member_notification(content: Mapping[str, object]) -> bool:
-    return content.get(MEMBER_NOTIFICATION_CONTENT_KEY) is True or (
-        isinstance(new_content := content.get("m.new_content"), Mapping)
-        and new_content.get(MEMBER_NOTIFICATION_CONTENT_KEY) is True
-    )
+    new = content.get("m.new_content")
+    return is_member_notification(content) or (isinstance(new, Mapping) and is_member_notification(new))
 
 
 def _event_class_for(
@@ -180,8 +178,7 @@ def _event_class_for(
     That subsumes the narrower rule this used to carry for this bot's own
     stream frames: those are notices, so they are covered by being notices.
 
-    Member notifications also only provide context, regardless of who sent them,
-    but use push-capable message types instead of ``m.notice``.
+    Member notifications are context-only regardless of sender, but use push-capable message types.
 
     A msgtype nio could not type is another exception, for a plainer reason:
     `RoomMessageUnknown` carries no `body`, so there is no utterance for a turn

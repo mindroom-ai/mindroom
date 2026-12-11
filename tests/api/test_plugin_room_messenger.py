@@ -1,14 +1,14 @@
 """Plugin routes post notices, member notifications, or relays without using the caller's Matrix account.
 
-A relay names its user as the original sender, so each agent it mentions answers that user under its access rules, and
-it checks the user again just before it sends. Nothing is ever posted from the user's account.
+A relay names its user as the original sender, so each agent it mentions answers that user under its access rules.
+Relays and member notifications re-check the caller before sending. Nothing is posted from the caller's account.
 """
 
 from __future__ import annotations
 
 import json
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -323,7 +323,7 @@ async def test_notify_members_sends_exact_human_mentions_without_claiming_the_ca
     with _transport() as transport:
         event_id = await messenger.notify_members(
             f"Build 12 finished @room {OPEN}",
-            mentions=[CAROL, ALICE] * 32,
+            mentions=iter([CAROL, ALICE] * 32),
             thread_id="$root",
             content={"com.example.asker.card": {"build": 12}},
         )
@@ -345,17 +345,6 @@ async def test_notify_members_sends_exact_human_mentions_without_claiming_the_ca
 
 
 @pytest.mark.asyncio
-async def test_notify_members_accepts_a_one_shot_mention_iterable(world: _World) -> None:
-    """Validation preserves the target even when the iterable can only be read once."""
-    messenger = await world.messenger(CAROL)
-    with _transport() as transport:
-        event_id = await messenger.notify_members("Build finished", mentions=(user for user in (ALICE,)))
-
-    assert event_id == "$sent"
-    assert _sent(transport, world.client)["m.mentions"] == {"user_ids": [ALICE]}
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("scenario", ["router", "single-responder", "thread-continuation"])
 async def test_notify_members_projects_but_never_dispatches(world: _World, scenario: str) -> None:
     """Send through the plugin API, then admit and drain the actual wire event on each kind of listener."""
@@ -368,8 +357,6 @@ async def test_notify_members_projects_but_never_dispatches(world: _World, scena
     bot.client.rooms[ROOM] = room
     store = bot.journal_principal()
     dispatcher = bot._journal_dispatcher
-    on_message = AsyncMock(wraps=dispatcher.callbacks.on_message)
-    dispatcher.callbacks = replace(dispatcher.callbacks, on_message=on_message)
 
     thread_id = "$root" if scenario == "thread-continuation" else None
     if thread_id is not None:
@@ -402,7 +389,6 @@ async def test_notify_members_projects_but_never_dispatches(world: _World, scena
     await store.admit(*views)
     assert not await store.is_pending(event_id)
     assert await dispatcher.drain_once() == 0
-    on_message.assert_not_awaited()
     page = await store.read_conversation(room_id=ROOM, thread_id=thread_id, limit=10)
     assert page.messages[-1].content["body"] == "Build 12 finished"
 

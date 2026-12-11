@@ -1032,7 +1032,8 @@ async def test_member_notification_marker_belongs_to_wire_preview(placement: str
     wire = sidecar_event("$long", "Preview", "mxc://server/notification").source
     preview = wire["content"]
     payload: dict[str, Any] = {"msgtype": "m.text", "body": "Full notification"}
-    if placement in {"replacement", "conflicting-edit", "absent-edit"}:
+    is_edit = placement in {"replacement", "conflicting-edit", "absent-edit"}
+    if is_edit:
         wire["content"] = {
             "msgtype": "m.text",
             "body": "* Preview",
@@ -1055,8 +1056,9 @@ async def test_member_notification_marker_belongs_to_wire_preview(placement: str
     with patch("mindroom.matrix.message_content.download_mxc_bytes", return_value=json.dumps(payload).encode()):
         resolved = await resolve_event_source_content(wire, AsyncMock(spec=nio.AsyncClient))
 
-    assert resolved["content"]["body"] == "Full notification"
-    for layer in (resolved["content"], resolved["content"].get("m.new_content", resolved["content"])):
+    content = resolved["content"]
+    assert content["body"] == "Full notification"
+    for layer in (content, content["m.new_content"]) if is_edit else (content,):
         if placement.startswith("absent"):
             assert MEMBER_NOTIFICATION_CONTENT_KEY not in layer
         else:

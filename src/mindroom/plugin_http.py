@@ -50,7 +50,7 @@ from mindroom.matrix.history_visibility import RoomHistory
 from mindroom.matrix.reserved_content import validate_plugin_content_keys
 from mindroom.matrix.room_power import ROOM_ADMIN_POWER_LEVEL, send_power_level, user_power_level
 from mindroom.matrix.room_thread_mode import reconcile_room_thread_mode
-from mindroom.matrix_content_keys import MEMBER_NOTIFICATION_CONTENT_KEY
+from mindroom.matrix_content_keys import MEMBER_NOTIFICATION_CONTENT_KEY, is_member_notification
 from mindroom.oauth.credential_lifecycle import resolve_oauth_credential_context
 from mindroom.oauth.providers import OAuthProviderError
 from mindroom.oauth.service import current_oauth_access_token, oauth_provider_service_account_configured
@@ -601,8 +601,7 @@ class RoomMessenger:
 
         ``mentions`` must name between 1 and 32 distinct joined people by Matrix ID, else it answers 400.
         It checks the caller's session, membership and send power as ``relay()`` does; ``content`` and posting
-        failures are as for ``notice()``. Each person's push settings determine whether they get an alert.
-        It returns the message's event ID.
+        failures are as for ``notice()``. It returns the event ID; client push settings control alerts.
         """
         if isinstance(mentions, (str, bytes)):
             raise HTTPException(400, "Pass Matrix user IDs in an iterable, not a single str or bytes value.")
@@ -616,16 +615,12 @@ class RoomMessenger:
         room = await self._require_sender_room()
         poster = _room_bot(self._request.app, room_poster, self._room_id)
         extra = self._content(poster, content)
-        for mentioned in unique_mentions:
-            if mentioned not in room.members or not is_human_room_trigger_actor(
-                mentioned,
-                poster.config,
-                poster.runtime_paths,
-                room_id=self._room_id,
-            ):
-                raise HTTPException(400, f"A notification mentions only people in this room, not {mentioned}.")
+        config, paths, room_id = poster.config, poster.runtime_paths, self._room_id
+        for target in unique_mentions:
+            if target not in room.members or not is_human_room_trigger_actor(target, config, paths, room_id=room_id):
+                raise HTTPException(400, f"A notification mentions only people in this room, not {target}.")
         extra[MEMBER_NOTIFICATION_CONTENT_KEY] = True
-        return await self._send(poster, text, thread_id, extra, list(unique_mentions), wake_mentioned=False)
+        return await self._send(poster, text, thread_id, extra, unique_mentions)
 
     async def _require_sender_room(self) -> RoomReader:
         room = await require_room_reader(self._request, self._room_id)
@@ -654,9 +649,7 @@ class RoomMessenger:
         text: str,
         thread_id: str | None,
         extra: dict[str, object],
-        mentions: Sequence[str],
-        *,
-        wake_mentioned: bool = True,
+        mentions: Iterable[str],
     ) -> str:
         # One hop into the synthetic chain, as a hook's own send outside a message is, so hooks reacting to it cannot loop.
         extra[HOOK_MESSAGE_RECEIVED_DEPTH_KEY] = 1
@@ -670,7 +663,7 @@ class RoomMessenger:
                     format_hook_source(self._plugin_name, "http"),
                     extra,
                     mentions=list(dict.fromkeys(mentions)),
-                    wake_mentioned=wake_mentioned,
+                    wake_mentioned=not is_member_notification(extra),
                 )
         except (ResponseAdmissionRefusedError, nio.LocalProtocolError):
             event_id = None  # The poster is stopping, or stopped and closed its client.
