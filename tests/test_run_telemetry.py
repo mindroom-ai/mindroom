@@ -6,7 +6,6 @@ from unittest.mock import Mock
 
 import pytest
 
-from mindroom import run_telemetry
 from mindroom.agent_loop.run import resumed_record
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing
@@ -14,7 +13,10 @@ from mindroom.delegation.cost import SubagentCost, receive_subagent_cost, receiv
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.llm.usage import MessageMetrics, ProviderCall, ProviderCallOutcome, RunMetrics, TokenCounts
 from mindroom.run_metadata_keys import PRIOR_USAGE_BY_RUN_METADATA_KEY, RECEIVED_DELEGATIONS_KEY
-from mindroom.run_telemetry import TurnTelemetry, prior_provider_calls, project_run_telemetry, project_turn_usage
+from mindroom.run_telemetry import TurnTelemetry, project_run_telemetry
+from mindroom.usage import turn_storage
+from mindroom.usage.turn import project_turn_usage
+from mindroom.usage.turn_storage import prior_provider_calls
 
 
 @pytest.mark.parametrize("detailed", [False, True], ids=["root-only", "detailed"])
@@ -66,11 +68,10 @@ def test_attempts_with_billable_usage_or_a_missing_report_mark_cost_unknown(
         tokens=tokens,
     )
     run = project_run_telemetry(
-        RunRecord(run_id="run"),
+        RunRecord(run_id="run", prior_provider_calls=(call,)),
         Config(),
         model_name=None,
         budget_fallback_from=None,
-        earlier_calls=(call,),
     )
 
     assert run.provider_calls == (replace(call, cost_unknown=unknown),)
@@ -121,11 +122,10 @@ def test_unpriced_subagent_cost_is_visible_live_and_after_recovery() -> None:
     assert telemetry.run.cost_unknown
 
 
-def test_live_duration_does_not_count_resumed_run_twice(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_live_duration_does_not_count_resumed_run_twice() -> None:
     """The monotonic start on an approval resume already includes active time spent before it paused."""
-    monkeypatch.setattr(run_telemetry, "monotonic", lambda: 1002.0)
     record = RunRecord(run_id="resumed", metrics=RunMetrics(duration=45.0))
-    usage = project_turn_usage(record, Config(), model_provider=None, model_id=None, started_monotonic=955.0)
+    usage = project_turn_usage(record, Config(), scope="turn", live_elapsed_seconds=47.0)
     assert usage.elapsed_seconds == 47.0
 
 
@@ -134,7 +134,7 @@ async def test_malformed_predecessor_metrics_do_not_break_prior_call_recovery(mo
     """Corrupt metrics are logged before the provider-call reader opens any storage."""
     store = Mock()
     logger = Mock()
-    monkeypatch.setattr(run_telemetry, "logger", logger)
+    monkeypatch.setattr(turn_storage, "logger", logger)
     metadata = {PRIOR_USAGE_BY_RUN_METADATA_KEY: {"previous": {"details": {"model": None}}}}
 
     assert await prior_provider_calls(store, "session", metadata, include_members=False) == ()

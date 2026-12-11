@@ -12,7 +12,6 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 import pytest_asyncio
 
-from mindroom.ai_run_metadata import predecessor_run_ids, prior_usage_by_run
 from mindroom.budgets.run_budget import current_run_cost_budget, lookup_workflow_budget_binding
 from mindroom.config.models import ModelConfig, ModelPricing, ModelPricingTier
 from mindroom.delegation import execution, lifecycle, recovery
@@ -40,6 +39,7 @@ from mindroom.run_metadata_keys import (
 )
 from mindroom.session_storage.store import ConversationStore
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.usage.turn import predecessor_run_ids, prior_usage_by_run
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs.agent_nodes import settle_agent
 from mindroom.workflow_runs.limits import run_usage
@@ -418,7 +418,8 @@ async def test_approval_refuses_malformed_checkpoint_provider_calls(
     assert evidence.value is not None
     assert not evidence.complete
     if request_tokens is not None:
-        [call] = [call for call in evidence.value.provider_calls if call.request_tokens == ()]
+        owned_calls = evidence.value.prior_provider_calls if predecessor else evidence.value.provider_calls
+        [call] = [call for call in owned_calls if call.request_tokens == ()]
         assert call.tokens == usage(50_000, 0).tokens
 
     if restart:

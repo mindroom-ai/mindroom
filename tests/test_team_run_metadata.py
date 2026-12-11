@@ -6,6 +6,7 @@ records the leader's and the member's runs stored.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -19,12 +20,15 @@ from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics, TokenCounts
 from mindroom.mid_turn import MidTurnMode
 from mindroom.providers.registry import build_model_provider
+from mindroom.reply_ai_run_progress import ReplyAiRunProgress
 from mindroom.response_lifecycle import _Conversation
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
+from mindroom.run_telemetry import project_run_telemetry
 from mindroom.teams.attempt import TeamAttempt
 from mindroom.teams.envelope import detached_team_cost_usd
 from mindroom.teams.presentation import TeamStreamPresentation
 from mindroom.tool_system.events import FailedReply
+from mindroom.usage.turn import project_turn_usage
 from tests.fakes.scripted_model import Await, ScriptStep, answer, calls, tool_call, usage
 from tests.team_turn_helpers import (
     PROBE_TOOL,
@@ -346,6 +350,7 @@ def test_a_team_reply_on_priced_models_publishes_its_cost_at_each_model_s_prices
                     started_at=1,
                     duration_ms=1,
                     tokens=member_usage.tokens,
+                    request_tokens=(member_usage.tokens,),
                 ),
             ],
         ),
@@ -368,3 +373,19 @@ def test_a_team_reply_on_priced_models_publishes_its_cost_at_each_model_s_prices
     assert content[AI_RUN_METADATA_KEY]["cost"] == {"usd": "0.01708"}
     assert "cost_unknown" not in content[AI_RUN_METADATA_KEY]
     assert detached_team_cost_usd(leader, config) == pytest.approx(0.01708)
+
+    # While the same member run is still live, its cumulative snapshot overrides the paused one.
+    [member] = leader.ended_member_runs
+    live = replace(
+        leader,
+        ended_member_runs=[replace(member, metrics=None, provider_calls=[])],
+        active_member_runs={member.run_id: member},
+    )
+    progress = ReplyAiRunProgress()
+    progress.update_from_run(config, model_name="leader", record=live, messages=leader.messages)
+    assert progress.content()[AI_RUN_METADATA_KEY]["cost"] == content[AI_RUN_METADATA_KEY]["cost"]
+    assert project_turn_usage(live, config, scope="turn").cost_usd == pytest.approx(0.01708)
+    hook = project_run_telemetry(leader, config, model_name="leader", budget_fallback_from=None)
+    assert float(hook.cost_usd or 0) == pytest.approx(0.01708)
+    assert [call.provider_attempt_id for call in hook.provider_calls] == ["member-request"]
+    assert TeamRunRecord.from_dict(live.to_dict()).active_member_runs == {}

@@ -221,7 +221,7 @@ class _Editor:
     async def record_usage(self, usage: HelperUsage, started_at: datetime) -> None:
         await record_system_usage(usage, runtime_paths=self.paths, kind="composer_edit", requester_id=self.requester_id)
         if self.monitor is not None and self.config.budgets is not None:
-            cost, _, _ = price_run_usage(
+            cost, unknown, calls = price_run_usage(
                 usage.metrics,
                 usage.provider_calls,
                 model_provider=usage.provider,
@@ -229,7 +229,11 @@ class _Editor:
                 prices=model_prices(self.config),
                 requests=usage.requests,
             )
-            self.monitor.response_finished(self.requester_id, cost, started_at)
+            self.monitor.response_finished(
+                self.requester_id,
+                0.0 if cost is None and calls and not unknown else cost,
+                started_at,
+            )
 
 
 async def _authorize(request: Request, user: ClientUser, room_id: str | None) -> _Editor:

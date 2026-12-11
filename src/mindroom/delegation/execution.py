@@ -77,7 +77,6 @@ from mindroom.response_turn import (
     pending_approval_requirements,
 )
 from mindroom.run_storage import RunStorage, TerminalRecord
-from mindroom.run_telemetry import prior_approval_provider_calls
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.checkpoint import retry_checkpoint_read
@@ -106,6 +105,7 @@ from mindroom.tool_system.tool_function import (
 )
 from mindroom.turn_continuation import continuation_decision_from_tools, stopped_calls
 from mindroom.turn_model import ModelScope, resolve_turn_model
+from mindroom.usage.turn_storage import prior_approval_provider_calls
 from mindroom.workers.placements import placement_for_session
 
 if TYPE_CHECKING:

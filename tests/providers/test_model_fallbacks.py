@@ -715,16 +715,16 @@ async def test_the_run_records_and_publishes_the_model_that_answered() -> None:
         ("bedrock-id", "Anthropic"),
     ]
     metadata = build_ai_run_metadata_content(
+        record=RunRecord(
+            run_id="run",
+            model=record.model,
+            model_provider=record.model_provider,
+            model_name=record.model_name,
+        ),
         config=config,
         model_name="merlin",
-        run_id="run",
         session_id="session",
         status=RunStatus.completed,
-        model=record.model,
-        model_provider=record.model_provider,
-        answering_model_name=record.model_name,
-        prices={},
-        tool_count=0,
     )[AI_RUN_METADATA_KEY]
     assert metadata["model"] == {
         "config": "bedrock",
@@ -1228,16 +1228,16 @@ async def test_same_id_backup_account_and_level_metadata() -> None:
     record = await _persisted_run(_with_fallbacks(primary, backup), run_id="r1", session_id="s1")
     assert record.model_name == "gpt-backup"
     metadata = build_ai_run_metadata_content(
+        record=RunRecord(
+            run_id="r1",
+            model=record.model,
+            model_provider=record.model_provider,
+            model_name=record.model_name,
+        ),
         config=config,
         model_name="gpt",
-        run_id="r1",
         session_id="s1",
         status=RunStatus.completed,
-        model=record.model,
-        model_provider=record.model_provider,
-        answering_model_name=record.model_name,
-        prices={},
-        tool_count=0,
     )[AI_RUN_METADATA_KEY]
     assert metadata["model"] == {
         "config": "gpt-backup",
@@ -1249,16 +1249,11 @@ async def test_same_id_backup_account_and_level_metadata() -> None:
 
     # 2. @level preserved on fallback metadata.
     level_meta = build_ai_run_metadata_content(
+        record=RunRecord(run_id="r2", model="claude-opus-5-5", model_provider="Anthropic", model_name="backup@xhigh"),
         config=config,
         model_name="opus@xhigh",
-        run_id="r2",
         session_id="s1",
         status=RunStatus.completed,
-        model="claude-opus-5-5",
-        model_provider="Anthropic",
-        answering_model_name="backup@xhigh",
-        prices={},
-        tool_count=0,
     )[AI_RUN_METADATA_KEY]
     assert level_meta["model"] == {
         "config": "backup@xhigh",

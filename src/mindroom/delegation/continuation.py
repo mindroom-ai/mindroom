@@ -6,7 +6,6 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from mindroom.ai import run_delegated_child_response
-from mindroom.ai_run_metadata import prior_usage_by_run
 from mindroom.budgets.limits import remaining_cost_usd
 from mindroom.delegation.background import carried_job_cost, delegation_child, reconcile_delegation
 from mindroom.delegation.cost import SubagentCost
@@ -48,6 +47,7 @@ from mindroom.tool_jobs.runtime import JobRecoveryBlockedError, waited_for_appro
 from mindroom.tool_system.events import format_tool_completed_event
 from mindroom.tool_system.runtime_context import live_plugins, require_tool_runtime_context
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT
+from mindroom.usage.turn import predecessor_run_ids
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -319,7 +319,7 @@ async def _continued_cost(
     if run is not None:
         _, own_usd, usage_unknown = await retained_child_own_usage(child, run, config, runtime_paths)
         own_unknown |= usage_unknown
-        ran = {**dict.fromkeys(prior_usage_by_run(run.metadata)), run.run_id: run.metadata}
+        ran = {**dict.fromkeys(predecessor_run_ids(run.metadata)), run.run_id: run.metadata}
         received = await carried_job_cost(ran, runtime.receipt_jobs)
         cost.add(received.receipts)
         cost.received.update(received.received)

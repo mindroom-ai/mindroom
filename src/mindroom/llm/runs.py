@@ -618,6 +618,8 @@ class TeamRunRecord(_RunRecordCommon):
     team_id: str | None
     member_responses: list[RunRecord] = field(default_factory=list)
     ended_member_runs: list[RunRecord] = field(default_factory=list, compare=False, repr=False)
+    # Runtime-only snapshots override an ended (e.g. paused) view of the same member run.
+    active_member_runs: dict[str, RunRecord] = field(default_factory=dict, compare=False, repr=False)
 
     @property
     def requirements(self) -> list[RunRequirement]:

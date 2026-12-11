@@ -5,7 +5,6 @@ from __future__ import annotations
 from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
-from mindroom.ai_run_metadata import predecessor_run_ids
 from mindroom.config.agent import AgentConfig
 from mindroom.history.session_context import create_scope_session_storage
 from mindroom.history.types import HistoryScope
@@ -13,6 +12,7 @@ from mindroom.llm.runs import RunRecord
 from mindroom.llm.usage import Decoded
 from mindroom.session_storage.agent_storage import probe_agent_storage
 from mindroom.session_storage.checkpoint import checkpoint_read_errors, retry_checkpoint_read
+from mindroom.usage.turn import predecessor_run_ids
 
 if TYPE_CHECKING:
     from collections.abc import Iterable

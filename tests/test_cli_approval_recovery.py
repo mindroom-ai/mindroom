@@ -33,7 +33,6 @@ from mindroom.agent_cli.shell_contract import current_agent_cli_shell_env
 from mindroom.agent_loop.spec import RunContext
 from mindroom.agent_loop.tools import PlannedCall, dispatch_tool_calls
 from mindroom.ai import stream_agent_response as ai_stream_agent_response
-from mindroom.ai_run_metadata import with_prior_usage
 from mindroom.approval import execution as approval_execution
 from mindroom.approval import tool_owners as approval_tools
 from mindroom.approval.receipt_readers import approval_receipt_context
@@ -99,6 +98,7 @@ from mindroom.tool_system.tool_function import AdaptedToolkit, ToolGate, ToolOut
 from mindroom.tool_system.toolkits import adapt_callable, adapt_toolkit
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE, TurnRestrictions
+from mindroom.usage.turn import with_prior_usage
 from tests.access_schema_support import with_responder_access
 from tests.approval_continuation_helpers import (
     RECEIPT_CALLS,

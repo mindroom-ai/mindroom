@@ -16,7 +16,6 @@ import pytest
 import mindroom.approval.execution as approval_execution_module
 from mindroom.agents import create_agent
 from mindroom.ai import ai_response, stream_agent_response
-from mindroom.ai_run_metadata import prior_usage_by_run, with_prior_usage
 from mindroom.approval.execution import (
     AgentApprovalExecution,
     _collect_agent_continuation,
@@ -91,6 +90,7 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import current_execution_identity, tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
 from mindroom.usage.storage import COMPACTED_REQUESTS_METADATA_KEY
+from mindroom.usage.turn import prior_usage_by_run, with_prior_usage
 from tests.approval_continuation_helpers import (
     RECEIPT_CALLS,
     approval_continuation,

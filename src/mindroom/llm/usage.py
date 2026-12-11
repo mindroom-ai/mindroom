@@ -239,7 +239,7 @@ class RunMetrics(_Counts):
     """Usage one run accumulated over all its requests, with a per-model breakdown in ``details``.
 
     ``duration`` covers the same work as the counters: every leg of a run that paused and resumed. A team turn's
-    usage keeps its leader's duration, since its members run inside the leader's run (``teams.runtime.team_usage``).
+    usage keeps its leader's duration, since its members run inside the leader's run (``usage.turn``).
     """
 
     time_to_first_token: float | None = None

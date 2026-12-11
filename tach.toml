@@ -992,7 +992,6 @@ depends_on = [
     "mindroom.turn_model",
     "mindroom.config.resolution",
     "mindroom.delegation.cost",
-    "mindroom.budgets.pricing",
     "mindroom.error_handling",
     "mindroom.logging_config",
     "mindroom.redaction",
@@ -1003,6 +1002,7 @@ depends_on = [
     "mindroom.memory.prompting",
     "mindroom.tool_system.context_scope",
     "mindroom.hooks.enrichment",
+    "mindroom.usage.turn",
 ]
 
 [[modules]]
@@ -1043,6 +1043,7 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.usage.storage",
     "mindroom.tool_system.context_scope",
+    "mindroom.usage.turn",
 ]
 visibility = [
     "mindroom.agent_cli.delegation",
@@ -1076,7 +1077,7 @@ depends_on = [
     "mindroom.providers.identity",
     "mindroom.providers.names",
     "mindroom.budgets.pricing",
-    "mindroom.usage.settlement",
+    "mindroom.usage.turn",
 ]
 
 [[interfaces]]
@@ -1089,15 +1090,10 @@ expose = [
     "build_prepared_history_metadata_content",
     "build_streaming_ai_run_metadata_content",
     "build_terminal_note_ai_run_metadata_content",
-    "merge_usage",
     "model_payload",
-    "predecessor_run_ids",
-    "prior_usage_by_run",
     "prompt_input_tokens",
     "reply_cost_usd",
     "streaming_ai_run_content",
-    "turn_usage",
-    "with_prior_usage",
 ]
 
 [[interfaces]]
@@ -1115,6 +1111,7 @@ depends_on = [
     "mindroom.ai_run_metadata",
     "mindroom.budgets.pricing",
     "mindroom.run_metadata_keys",
+    "mindroom.usage.turn",
 ]
 
 [[interfaces]]
@@ -1790,7 +1787,6 @@ depends_on = [
     "mindroom.reply_scope",
     "mindroom.response_turn",
     "mindroom.run_storage",
-    "mindroom.run_telemetry",
     "mindroom.tool_jobs.consumption",
     "mindroom.tool_jobs.execution_scope",
     "mindroom.tool_jobs.settings",
@@ -1804,6 +1800,7 @@ depends_on = [
     "mindroom.error_handling",
     "mindroom.history.run_checkpoint",
     "mindroom.turn_restrictions",
+    "mindroom.usage.turn_storage",
 ]
 visibility = ["mindroom.approval.continuation_runner"]
 
@@ -1989,6 +1986,7 @@ depends_on = [
     "mindroom.cancellation",
     "mindroom.hooks.context",
     "mindroom.hooks.types",
+    "mindroom.usage.turn_storage",
 ]
 visibility = ["mindroom.bot"]
 
@@ -4275,7 +4273,6 @@ depends_on = [
     "mindroom.budgets.limits",
     "mindroom.ai_policy",
     "mindroom.ai",
-    "mindroom.ai_run_metadata",
     "mindroom.run_metadata_keys",
     "mindroom.delegation.background",
     "mindroom.delegation.cost",
@@ -4306,6 +4303,7 @@ depends_on = [
     "mindroom.tool_system.tool_function",
     "mindroom.budgets.run_budget",
     "mindroom.session_storage.checkpoint",
+    "mindroom.usage.turn",
 ]
 
 [[interfaces]]
@@ -6585,6 +6583,8 @@ depends_on = [
     "mindroom.turn_restrictions",
     "mindroom.cancellation",
     "mindroom.tool_jobs.instances",
+    "mindroom.usage.turn",
+    "mindroom.usage.turn_storage",
 ]
 
 [[modules]]
@@ -6737,7 +6737,6 @@ depends_on = [
     "mindroom.providers.registry",
     "mindroom.response_turn",
     "mindroom.run_storage",
-    "mindroom.run_telemetry",
     "mindroom.tool_jobs.consumption",
     "mindroom.tool_jobs.execution_scope",
     "mindroom.tool_jobs.notices",
@@ -6755,8 +6754,6 @@ depends_on = [
     "mindroom.turn_model",
     "mindroom.delegation.cost",
     "mindroom.shell.background_scope",
-    "mindroom.budgets.pricing",
-    "mindroom.usage.settlement",
     "mindroom.background_tasks",
     "mindroom.error_handling",
     "mindroom.logging_config",
@@ -6765,6 +6762,8 @@ depends_on = [
     "mindroom.timing",
     "mindroom.history.tool_output_lookup",
     "mindroom.hooks.enrichment",
+    "mindroom.usage.turn",
+    "mindroom.usage.turn_storage",
 ]
 visibility = [
     "mindroom._headless_team",
@@ -10577,9 +10576,6 @@ depends_on = [
     "mindroom.agent_loop",
     "mindroom.run_metadata_keys",
     "mindroom.goal_mode",
-    "mindroom.run_telemetry",
-    "mindroom.budgets.pricing",
-    "mindroom.usage.settlement",
     "mindroom.budgets.run_budget",
     "mindroom.tool_jobs.conversation",
     "mindroom.tool_system.context_scope",
@@ -10588,6 +10584,8 @@ depends_on = [
     "mindroom.tool_system.tool_schema",
     "mindroom.hooks.enrichment",
     "mindroom.hooks.types",
+    "mindroom.delegation.cost",
+    "mindroom.usage.turn",
 ]
 visibility = [
     "mindroom.response_runner",
@@ -12100,11 +12098,6 @@ from = ["mindroom.teams"]
 visibility = ["mindroom.api.openai_compat", "mindroom._headless_team"]
 
 [[interfaces]]
-expose = ["attempt.team_run_metadata_content"]
-from = ["mindroom.teams"]
-visibility = ["mindroom._headless_team"]
-
-[[interfaces]]
 expose = ["TeamMode"]
 from = ["mindroom.teams.spec"]
 
@@ -12152,7 +12145,7 @@ expose = ["MemberEvent"]
 from = ["mindroom.teams.runtime"]
 
 [[interfaces]]
-expose = ["TeamDecisions", "TeamUsageHook", "continue_team", "leader_tool_specs", "run_team", "team_provider_calls", "team_usage", "team_usage_runs"]
+expose = ["TeamDecisions", "TeamUsageHook", "continue_team", "leader_tool_specs", "run_team"]
 from = ["mindroom.teams.runtime"]
 visibility = ["mindroom.teams"]
 
@@ -12199,7 +12192,6 @@ expose = [
     "ai_response",
     "stream_agent_response",
     "run_delegated_child_response",
-    "agent_run_metadata_content",
 ]
 from = ["mindroom.ai"]
 
@@ -13846,7 +13838,6 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.delegation.execution"
 depends_on = [
-    "mindroom.run_telemetry",
     "mindroom.agent_loop",
     "mindroom.delegation.audit",
     "mindroom.delegation.steering",
@@ -13891,6 +13882,7 @@ depends_on = [
     "mindroom.workers.placements",
     "mindroom.tool_system.context_scope",
     "mindroom.session_storage.checkpoint",
+    "mindroom.usage.turn_storage",
 ]
 
 [[modules]]
@@ -14048,6 +14040,7 @@ depends_on = [
     "mindroom.delegation.records",
     "mindroom.delegation.state",
     "mindroom.llm",
+    "mindroom.usage.turn",
 ]
 
 [[modules]]
@@ -14061,9 +14054,9 @@ depends_on = [
     "mindroom.history.session_context",
     "mindroom.history.types",
     "mindroom.session_storage.agent_storage",
-    "mindroom.ai_run_metadata",
     "mindroom.llm",
     "mindroom.session_storage.checkpoint",
+    "mindroom.usage.turn",
 ]
 visibility = [
     "mindroom.custom_tools.delegate",
@@ -14551,8 +14544,6 @@ depends_on = [
     "mindroom.delegation.cost",
     "mindroom.tool_jobs.control",
     "mindroom.shell.background_scope",
-    "mindroom.budgets.pricing",
-    "mindroom.usage.settlement",
     "mindroom.workers.placements",
     "mindroom.authorization",
     "mindroom.background_tasks",
@@ -14565,6 +14556,7 @@ depends_on = [
     "mindroom.budgets.limits",
     "mindroom.session_storage.checkpoint",
     "mindroom.session_storage.lanes",
+    "mindroom.usage.turn",
 ]
 visibility = [
     "mindroom.delegation.background",
@@ -14614,11 +14606,11 @@ depends_on = [
     "mindroom.llm",
     "mindroom.history.storage",
     "mindroom.session_storage.lanes",
-    "mindroom.ai_run_metadata",
     "mindroom.tool_system.worker_routing",
     "mindroom.event_journal",
     "mindroom.tool_jobs.instances",
     "mindroom.session_storage.checkpoint",
+    "mindroom.usage.turn",
 ]
 visibility = [
     "mindroom.orchestration.tool_job_runtime",
@@ -15608,7 +15600,6 @@ depends_on = [
     "mindroom.run_metadata_keys",
     "mindroom.delegation.parent_updates",
     "mindroom.ai",
-    "mindroom.ai_run_metadata",
     "mindroom.delegation.background",
     "mindroom.delegation.cost",
     "mindroom.delegation.execution",
@@ -15626,6 +15617,7 @@ depends_on = [
     "mindroom.tool_system.tool_function",
     "mindroom.budgets.limits",
     "mindroom.session_storage.checkpoint",
+    "mindroom.usage.turn",
 ]
 visibility = ["mindroom.orchestration.tool_job_runtime"]
 
@@ -16395,6 +16387,21 @@ depends_on = ["mindroom.llm", "mindroom.providers.names", "mindroom.usage.legacy
 [[modules]]
 path = "mindroom.usage.settlement"
 depends_on = ["mindroom.budgets.pricing", "mindroom.usage.evidence"]
+
+[[modules]]
+path = "mindroom.usage.turn"
+depends_on = [
+    "mindroom.budgets.pricing",
+    "mindroom.delegation.cost",
+    "mindroom.llm",
+    "mindroom.providers.identity",
+    "mindroom.run_metadata_keys",
+    "mindroom.usage.settlement",
+]
+
+[[modules]]
+path = "mindroom.usage.turn_storage"
+depends_on = ["mindroom.llm", "mindroom.logging_config", "mindroom.session_storage.lanes", "mindroom.usage.turn"]
 
 [[modules]]
 path = "mindroom.usage.stats"
@@ -17350,7 +17357,6 @@ depends_on = [
     "mindroom.budgets.pricing",
     "mindroom.budgets.run_budget",
     "mindroom.history.compaction_status",
-    "mindroom.run_telemetry",
     "mindroom.history.message_content",
     "mindroom.history.tool_pruning",
     "mindroom.history.compaction",
@@ -17376,6 +17382,8 @@ depends_on = [
     "mindroom.session_storage.summary_rows",
     "mindroom.hooks.types",
     "mindroom.tool_system.runtime_context",
+    "mindroom.delegation.cost",
+    "mindroom.usage.turn",
 ]
 visibility = [
     "mindroom.ai",
@@ -17387,7 +17395,6 @@ visibility = [
 path = "mindroom.history.run_checkpoint"
 depends_on = [
     "mindroom.agent_loop",
-    "mindroom.ai_run_metadata",
     "mindroom.run_metadata_keys",
     "mindroom.history.interrupted_replay",
     "mindroom.history.run_visibility",
@@ -17398,6 +17405,7 @@ depends_on = [
     "mindroom.session_storage.store",
     "mindroom.session_storage.summary_rows",
     "mindroom.usage.storage",
+    "mindroom.usage.turn",
 ]
 visibility = [
     "mindroom.skill_learning.transcript",
@@ -21063,7 +21071,6 @@ depends_on = [
     "mindroom.background_tasks",
     "mindroom.budgets.monitor",
     "mindroom.budgets.pricing",
-    "mindroom.usage.settlement",
     "mindroom.budgets.run_budget",
     "mindroom.config.database",
     "mindroom.constants",
@@ -21109,6 +21116,7 @@ depends_on = [
     "mindroom.workflow_runs.structured",
     "mindroom.tool_jobs.detached",
     "mindroom.hooks.enrichment",
+    "mindroom.usage.turn",
 ]
 
 [[modules]]
@@ -21769,8 +21777,8 @@ depends_on = [
     "mindroom.delegation.cost",
     "mindroom.llm",
     "mindroom.logging_config",
-    "mindroom.session_storage.lanes",
     "mindroom.run_metadata_keys",
+    "mindroom.usage.turn",
 ]
 
 [[modules]]

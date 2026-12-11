@@ -6,7 +6,6 @@ import asyncio
 from functools import partial
 from typing import TYPE_CHECKING, Literal
 
-from mindroom.ai_run_metadata import predecessor_run_ids
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.hooks import after_delegation
@@ -53,6 +52,7 @@ from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.tool_jobs.control import job_stopped_by_shutdown
 from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload
+from mindroom.usage.turn import predecessor_run_ids
 
 if TYPE_CHECKING:
     from mindroom.budgets.run_budget import BudgetLimit
@@ -197,7 +197,7 @@ async def read_child_evidence(
                 if earlier is not None and earlier.session_id == session_id:
                     tool_evidence[prior] = earlier.tools or []
         calls = read_child_predecessor_calls(storage, run, retry_as=retry_as)
-        run.provider_calls[:0] = calls.value
+        run.prior_provider_calls = calls.value
         return Decoded(run, current.complete and calls.complete)
 
     try:

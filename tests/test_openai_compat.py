@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from mindroom.tool_system.plugins import config_plugins
+from mindroom.usage.turn import with_prior_usage
 from tests.judgment_helpers import install_judgment_post
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.support.plugins import publish_hook_plugin
@@ -96,7 +97,7 @@ from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelIdentity, ModelRequest, StreamEvent, TextDelta, TurnCompleted
 from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
-from mindroom.llm.usage import RunMetrics, TokenCounts
+from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics, TokenCounts
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.memory.functions import MemoryPromptParts
 from mindroom.prompt_message_tags import render_msg_tag
@@ -949,28 +950,28 @@ class TestChatCompletions:
             completed=CompletedAttempt(
                 build_run_metadata=partial(
                     build_ai_run_metadata_content,
-                    prices={},
-                    config=Config(
+                    Config(
                         agents={},
                         models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5-5")},
                         router=RouterConfig(model="default"),
                     ),
-                    model_name="default",
-                    run_id="run-1",
-                    session_id="session-1",
-                    status=RunStatus.completed,
-                    model="claude-sonnet-5-5",
-                    model_provider="Anthropic",
-                    tool_count=0,
-                    metrics=RunMetrics(
-                        tokens=TokenCounts(
-                            input_tokens=40,
-                            output_tokens=200,
-                            total_tokens=240,
-                            cache_read_tokens=30000,
-                            cache_write_tokens=500,
+                    RunRecord(
+                        run_id="run-1",
+                        model="claude-sonnet-5-5",
+                        model_provider="Anthropic",
+                        metrics=RunMetrics(
+                            tokens=TokenCounts(
+                                input_tokens=40,
+                                output_tokens=200,
+                                total_tokens=240,
+                                cache_read_tokens=30000,
+                                cache_write_tokens=500,
+                            ),
                         ),
                     ),
+                    model_name="default",
+                    session_id="session-1",
+                    status=RunStatus.completed,
                 ),
             ),
         )
@@ -2893,6 +2894,62 @@ async def test_an_agent_stream_the_client_left_tells_budgets_its_cost_is_unknown
 
     monitor.response_finished.assert_called_once_with("@alice:localhost", None, cost.started_at)
     assert not completion_lock.locked()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("partial", [True, False], ids=["unknown", "fully-priced"])
+async def test_detached_team_finishes_budget_with_only_a_complete_quote(partial: bool) -> None:
+    """A known subtotal from a predecessor is not the price of an interrupted turn."""
+    prior = ProviderCall(
+        provider_attempt_id="prior",
+        provider="OpenAI",
+        model_id="prior-model",
+        started_at=1,
+        duration_ms=100,
+        outcome="completed",
+        tokens=TokenCounts(input_tokens=1_000),
+        cost_usd=0.25,
+    )
+    spent = RunMetrics()
+    spent.add(MessageMetrics(tokens=TokenCounts(input_tokens=1_000)), model_id=prior.model_id, provider=prior.provider)
+    record = TeamRunRecord(
+        run_id="team",
+        team_id="test-team",
+        status=RunStatus.completed,
+        content="Done.",
+        metadata=with_prior_usage(None, {"prior-run": spent}),
+        prior_provider_calls=(prior,),
+        provider_calls=[
+            replace(prior, provider_attempt_id="uncertain", outcome="interrupted", cost_usd=None, tokens=None),
+        ]
+        if partial
+        else [],
+    )
+
+    async def events() -> AsyncGenerator[RunFinished]:
+        yield RunFinished(record)
+
+    cost = openai_compat._CompletionCost()
+    monitor = MagicMock(spec=BudgetMonitor)
+    lock = asyncio.Lock()
+    await lock.acquire()
+    response = openai_compat._attach_openai_completion_lock_release(
+        await openai_compat._non_stream_team_completion("test-team", "team/test-team", events(), Config(), cost),
+        lock,
+        monitor,
+        "@alice:localhost",
+        cost,
+    )
+
+    async def receive() -> dict[str, str]:
+        return {"type": "http.request"}
+
+    async def send(_message: dict[str, object]) -> None:
+        pass
+
+    await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
+    monitor.response_finished.assert_called_once_with("@alice:localhost", None if partial else 0.25, cost.started_at)
+    assert not lock.locked()
 
 
 def test_a_team_completion_without_a_run_record_has_an_unknown_cost(test_config: Config) -> None:

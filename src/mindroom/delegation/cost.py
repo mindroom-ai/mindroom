@@ -29,14 +29,11 @@ __all__ = [
     "DirectChildRun",
     "SubagentCost",
     "carried_subagent_cost",
+    "descendant_receipts",
     "merge_by_key",
     "receipts_metadata",
     "receive_subagent_cost",
-    "received_cost_breakdown",
     "received_delegation_ids",
-    "received_reply_cost_unknown",
-    "received_subagent_cost_unknown",
-    "received_subagent_cost_usd",
     "receiving_subagent_cost",
     "stored_by_id",
     "stored_direct_runs",
@@ -183,28 +180,16 @@ def receive_subagent_cost(
         cost._record_receipt(delegation_id, usd, unknown=unknown)
 
 
-def received_subagent_cost_usd() -> float | None:
-    """Return what the subagent turns the turn running in this context received cost, None for none of known cost."""
-    cost = _RECEIVING.get()
-    return None if cost is None else cost.usd
-
-
-def received_cost_breakdown() -> tuple[float | None, float | None]:
-    """Return the active turn's receipt costs for final reply metadata."""
-    cost = _RECEIVING.get()
-    return (None, None) if cost is None else (cost.subagents_usd, cost.workflows_usd)
-
-
-def received_reply_cost_unknown(*, has_cost: bool) -> bool:
-    """Return whether final reply metadata should flag omitted spend."""
-    cost = _RECEIVING.get()
-    return cost is not None and cost.reply_cost_unknown(has_cost=has_cost)
-
-
-def received_subagent_cost_unknown() -> bool:
-    """Return whether a subagent turn received in this context lacks a price."""
-    cost = _RECEIVING.get()
-    return cost is not None and cost.unknown
+def descendant_receipts(metadata: Mapping[str, Any] | None = None, *, live: bool = False) -> SubagentCost:
+    """Read descendant spend separately from own usage, preferring the live receipt subtotal when present."""
+    retained = SubagentCost.from_metadata(metadata)
+    if live and (received := _RECEIVING.get()) is not None:
+        # The live collector already carries prior receipts, including any legacy subtotal.
+        if received.receipts:
+            retained.receipts = received.receipts.copy()
+        retained.received.update(received.received)
+        retained.unknown |= received.unknown
+    return retained
 
 
 def stored_receipts(metadata: Mapping[str, Any] | None) -> dict[str, float]:

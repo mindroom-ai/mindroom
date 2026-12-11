@@ -20,7 +20,6 @@ import pytest
 
 from mindroom import ai_runtime
 from mindroom.agents import create_agent
-from mindroom.ai_run_metadata import prior_usage_by_run
 from mindroom.budgets.pricing import format_cost_usd
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
@@ -43,6 +42,7 @@ from mindroom.run_metadata_keys import (
 )
 from mindroom.timing import DispatchPipelineTiming
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT
+from mindroom.usage.turn import prior_usage_by_run
 from tests.delegation_helpers import replay_run_metadata
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
 from tests.history_helpers import _completed_team_run, _team_session

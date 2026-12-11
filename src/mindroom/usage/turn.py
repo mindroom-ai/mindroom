@@ -1,0 +1,194 @@
+"""Compose the own usage of a run or turn, independently of descendant receipts."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from itertools import chain
+from typing import TYPE_CHECKING, Any, Literal
+
+from mindroom.budgets.pricing import model_prices
+from mindroom.delegation.cost import merge_by_key, stored_by_id
+from mindroom.llm.runs import PROVIDER_CALLS_INCOMPLETE, TeamRunRecord
+from mindroom.llm.usage import RunMetrics, team_run_usage
+from mindroom.providers.identity import model_identity
+from mindroom.run_metadata_keys import (
+    CONTINUED_RUNS_METADATA_KEY,
+    LEGACY_COST_ID,
+    PRIOR_USAGE_BY_RUN_METADATA_KEY,
+    PRIOR_USAGE_RUN_METADATA_KEY,
+)
+from mindroom.usage.settlement import price_run_usage
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Mapping, Sequence
+
+    from mindroom.config.main import Config
+    from mindroom.llm.runs import AnyRunRecord, RunRecord
+    from mindroom.llm.usage import ProviderCall
+
+
+type UsageScope = Literal["own_run", "turn"]
+
+
+@dataclass(frozen=True, slots=True)
+class TurnUsage:
+    """Own model usage and its quote, never including received subagent or workflow costs."""
+
+    metrics: RunMetrics | None
+    elapsed_seconds: float | None
+    cost_usd: float | None
+    cost_unknown: bool
+    provider_calls: tuple[ProviderCall, ...]
+
+    @property
+    def ledger_cost_usd(self) -> float | None:
+        """An observed, known-empty dispatch settles at zero without publishing a dollar amount."""
+        if self.cost_usd is None and self.provider_calls and not self.cost_unknown:
+            return 0.0
+        return self.cost_usd
+
+
+def turn_members(record: AnyRunRecord, live_members: Sequence[RunRecord] = ()) -> tuple[RunRecord, ...]:
+    """One snapshot per member run, with live snapshots overriding ended ones until the member settles."""
+    if not isinstance(record, TeamRunRecord):
+        return ()
+    members = {member.run_id: member for member in record.ended_member_runs}
+    members.update(record.active_member_runs)
+    members.update((member.run_id, member) for member in live_members)
+    return tuple(members.values())
+
+
+def attempt_metrics(record: AnyRunRecord, members: Sequence[RunRecord] = ()) -> RunMetrics | None:
+    """One leg's usage, including a team's members but not its predecessors."""
+    return team_run_usage(record.metrics, (member.metrics for member in turn_members(record, members)))
+
+
+def turn_metrics_by_run(
+    record: AnyRunRecord,
+    *,
+    member_overrides: Sequence[RunRecord] = (),
+) -> dict[str, RunMetrics]:
+    """Recover the turn's legs for a continuation, keyed by root run ID (not provider attempt ID)."""
+    return _metrics_by_run(record, attempt_metrics(record, member_overrides))
+
+
+def _metrics_by_run(record: AnyRunRecord, current: RunMetrics | None) -> dict[str, RunMetrics]:
+    prior = prior_usage_by_run(record.metadata)
+    prior.pop(record.run_id, None)
+    if current is not None:
+        prior[record.run_id] = current
+    return prior
+
+
+def turn_metrics(record: AnyRunRecord) -> RunMetrics | None:
+    """Project logical counters without quoting spend."""
+    return _sum_legs(tuple(turn_metrics_by_run(record).values()))
+
+
+def carry_usage(record: AnyRunRecord) -> dict[str, RunMetrics]:
+    """Retain predecessor IDs even when a dispatch never reported counters."""
+    legs = turn_metrics_by_run(record)
+    legs.setdefault(record.run_id, RunMetrics())
+    return legs
+
+
+def carry_provider_calls(record: AnyRunRecord) -> tuple[ProviderCall, ...]:
+    """Carry predecessor and current-leg snapshots into a replacement run, without changing their stored ownership."""
+    return tuple(_calls(record, (record, *turn_members(record))))
+
+
+def _calls(record: AnyRunRecord, runs: Sequence[AnyRunRecord]) -> Iterable[ProviderCall]:
+    return chain(record.prior_provider_calls, *(run.provider_calls for run in runs))
+
+
+def project_turn_usage(
+    record: AnyRunRecord,
+    config: Config,
+    *,
+    scope: UsageScope,
+    model_name: str | None = None,
+    live_elapsed_seconds: float | None = None,
+) -> TurnUsage:
+    """Quote one run or its full turn. Live elapsed time already includes paused legs of the same run."""
+    members = turn_members(record) if scope == "turn" else ()
+    runs = (record, *members)
+    metrics = team_run_usage(record.metrics, (member.metrics for member in members))
+    if scope == "turn":
+        legs = _metrics_by_run(record, metrics)
+        if live_elapsed_seconds is not None:
+            live_elapsed_seconds += sum(leg.duration or 0.0 for key, leg in legs.items() if key != record.run_id)
+        metrics = _sum_legs(tuple(legs.values()))
+    name = record.model_name or model_name
+    configured = config.models.get(name) if name is not None else None
+    identity = model_identity(configured) if configured is not None else None
+    cost, unknown, calls = price_run_usage(
+        metrics,
+        _calls(record, runs) if scope == "turn" else record.provider_calls,
+        model_provider=record.model_provider or (identity.provider if identity else None),
+        model_id=record.model or (identity.id if identity else None),
+        prices=model_prices(config),
+        attempts_complete=not any((run.metadata or {}).get(PROVIDER_CALLS_INCOMPLETE) is True for run in runs),
+    )
+    elapsed = live_elapsed_seconds if live_elapsed_seconds is not None else (metrics.duration if metrics else None)
+    return TurnUsage(metrics, elapsed, cost, unknown, tuple(sorted(calls, key=dispatch_order)))
+
+
+def dispatch_order(call: ProviderCall) -> tuple[float, str]:
+    """Order attempts by dispatch, including calls made by concurrent members."""
+    return call.started_at, call.provider_attempt_id
+
+
+def _sum_legs(attempts: Sequence[RunMetrics]) -> RunMetrics | None:
+    """Add consecutive legs, retaining the first reported time to first token."""
+    if len(attempts) < 2:
+        return attempts[0] if attempts else None
+    total = sum(attempts, RunMetrics())
+    total.time_to_first_token = next(
+        (usage.time_to_first_token for usage in attempts if usage.time_to_first_token is not None),
+        None,
+    )
+    return total
+
+
+def with_prior_usage(metadata: dict[str, Any] | None, prior_usage: Mapping[str, RunMetrics]) -> dict[str, Any] | None:
+    """Return the metadata a run's record stores: ``metadata``, with ``prior_usage``, what its turn spent before it.
+
+    The record keeps that usage summed (``_sum_legs``), so whichever resume continues the run after a pause, even
+    after a restart, reports it with the run's own (``prior_usage_by_run``), and by the run id of each attempt, so a replay
+    that reads several of the turn's runs counts each attempt once. A turn's first run keeps none. ``metadata`` is
+    the turn's, which holds no other run's usage (``without_run_usage``).
+    """
+    usage = _sum_legs(tuple(prior_usage.values()))
+    if usage is None:
+        return metadata
+    by_run = {run_id: attempt.to_dict() for run_id, attempt in prior_usage.items()}
+    return {**(metadata or {}), PRIOR_USAGE_RUN_METADATA_KEY: usage.to_dict(), PRIOR_USAGE_BY_RUN_METADATA_KEY: by_run}
+
+
+def prior_usage_by_run(metadata: Mapping[str, Any] | None) -> dict[str, RunMetrics]:
+    """Return the usage the turn of a run with ``metadata`` spent before it, by the run id of each attempt, in order."""
+    # LEGACY_COMPAT: a run stored without the usage its turn spent before it.
+    # Legacy format: a run record whose metadata has no ``mindroom_prior_usage`` key though its turn spent attempts
+    # before it, such as an empty answer the turn retried or a run a model switch continued; it matters for a run that
+    # is still paused.
+    # Last legacy release: v2026.10.733 stored every run without the key; the next release stores it on each run whose
+    # turn spent earlier attempts.
+    # Handling: such a run reads as its turn's first, so its resume reports the paused run and what follows, as those
+    # releases did; the usage ledger counts the earlier attempts either way.
+    # Coverage: tests/test_approval_turn_continuation.py::test_a_pause_stored_without_its_turn_s_earlier_usage_resumes_publishing_the_paused_run_s.
+    stored = stored_by_id(metadata, PRIOR_USAGE_BY_RUN_METADATA_KEY, PRIOR_USAGE_RUN_METADATA_KEY)
+    return {run_id: RunMetrics.from_dict(usage) for run_id, usage in stored.items() if isinstance(usage, dict)}
+
+
+def predecessor_run_ids(metadata: Mapping[str, Any] | None) -> set[str]:
+    """Identify spent attempts by id, including billed legs that returned no token metrics."""
+    prior = prior_usage_by_run(metadata).keys() - {LEGACY_COST_ID}
+    continued = (metadata or {}).get(CONTINUED_RUNS_METADATA_KEY)
+    if isinstance(continued, list):
+        prior.update(key for key in continued if isinstance(key, str) and key != LEGACY_COST_ID)
+    return prior
+
+
+def merge_usage(*views: Mapping[str, RunMetrics]) -> dict[str, RunMetrics]:
+    """Merge views of one turn's attempts by run id, keeping the record of an attempt that counted more tokens."""
+    return merge_by_key(views, lambda usage: sum(usage.tokens.to_dict().values()))

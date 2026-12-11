@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
 
-from mindroom.ai_run_metadata import build_ai_run_metadata_content, with_prior_usage
+from mindroom.ai_run_metadata import build_ai_run_metadata_content
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, AgentPrivateKnowledgeConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
@@ -44,6 +44,7 @@ from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
     serialize_tool_execution_identity,
 )
+from mindroom.usage.turn import with_prior_usage
 from tests.approval_continuation_helpers import answered_calls
 from tests.fakes.scripted_model import tool_call
 from tests.runtime_fixture_helpers import test_runtime_paths
@@ -375,11 +376,11 @@ async def test_a_child_recovery_reads_and_rewrites_its_run_in_the_database_s_lan
         status=RunStatus.paused,
     )
     assert storage.save_run(session, paused, record_usage=False) == "written"
-    threads = record_store_threads(monkeypatch, "get_run", "save_run")
+    threads = record_store_threads(monkeypatch, "get_run_checkpoint", "save_run")
 
     await interrupt_child(child, config=config, runtime_paths=paths, reason="Restarted", status="failed")
 
-    assert threads["get_run"]
+    assert threads["get_run_checkpoint"]
     assert threads["save_run"]
     assert all(name.startswith("conversation-store") for names in threads.values() for name in names), threads
 
@@ -677,16 +678,11 @@ async def test_a_childs_usage_is_recorded_as_its_reply_would_publish_it(tmp_path
     await settle_child_response(child, response, config=config, runtime_paths=runtime_paths)
 
     published = build_ai_run_metadata_content(
+        record=RunRecord(run_id=child.run_id, model="claude-test", model_provider="VertexAI", metrics=metrics),
         config=config,
         model_name="default",
-        run_id=child.run_id,
         session_id=child.session_id,
         status=RunStatus.completed,
-        model="claude-test",
-        model_provider="VertexAI",
-        prices={},
-        tool_count=0,
-        metrics=metrics,
     )[AI_RUN_METADATA_KEY]["usage"]
     expected = {
         "input_tokens": 8,

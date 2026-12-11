@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING, cast
 
 from mindroom.ai import run_delegated_child_response
 from mindroom.ai_policy import entity_ai_policy_scope
-from mindroom.ai_run_metadata import merge_usage, predecessor_run_ids, prior_usage_by_run, turn_usage
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.budgets.limits import validate_max_cost_usd
 from mindroom.budgets.pricing import model_prices
@@ -65,7 +64,15 @@ from mindroom.tool_jobs.runtime import JobAccessError, JobUnavailableError, wait
 from mindroom.tool_system.runtime_context import DetachedToolRuntime, ToolRuntimeContext, tool_execution_scope
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT
 from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload
-from mindroom.usage.settlement import price_provider_calls, price_run_usage
+from mindroom.usage.settlement import price_provider_calls
+from mindroom.usage.turn import (
+    TurnUsage,
+    carry_provider_calls,
+    merge_usage,
+    predecessor_run_ids,
+    project_turn_usage,
+    turn_metrics_by_run,
+)
 from mindroom.workflow_runs.graph import redacted_title
 from mindroom.workflow_runs.limits import budget_exceeded, run_usage
 from mindroom.workflow_runs.models import (
@@ -106,7 +113,6 @@ if TYPE_CHECKING:
     from mindroom.delegation.cost import DirectChildRun
     from mindroom.delegation.recovery import ChildToolEvidence
     from mindroom.llm.runs import RunRecord, ToolExecution
-    from mindroom.llm.usage import RunMetrics
     from mindroom.tool_jobs.runtime import BackgroundJob, JobClaim, JobSpec, ToolJobRuntime
     from mindroom.tool_system.runtime_context import ToolExecutionContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -1023,15 +1029,15 @@ async def _job_outcome(  # noqa: C901 - one settlement across current and cut-sh
                 never_started = _never_started_without_record(turns, child, job, final=True)
                 usage.extend(unreadable_turn_usage(node, child=child, attempt=attempt, unreadable=not never_started))
             continue
-        used = turn_usage(tuple(prior_usage_by_run(rec.metadata).values()), rec.metrics)
+        own = project_turn_usage(rec, runtime.config, scope="turn")
         predecessors = predecessor_run_ids(rec.metadata)
         usage_unreadable = not evidence.complete
         tools = {run_id: tool_evidence.get(run_id, []) for run_id in (rec.run_id, *predecessors)}
-        worked = any(tools.values()) or _did_model_work(rec, used)
+        worked = any(tools.values()) or _did_model_work(rec, own)
         if usage_unreadable or worked or (is_final and job.status == "completed"):
             entry = await _spent(
                 rec,
-                used,
+                own,
                 runtime,
                 reading.run_id,
                 node_name=redacted_title(node.name or node.key),
@@ -1134,9 +1140,9 @@ def _read_child_end(
     return _ChildOutcome("interrupted", _INTERRUPTED)
 
 
-def _did_model_work(run: RunRecord, used: RunMetrics | None) -> bool:
+def _did_model_work(run: RunRecord, own: TurnUsage) -> bool:
     """Return whether the run shows model work beyond its tool evidence."""
-    if (used is not None and (used.reported or used.details)) or run.content or run.provider_calls:
+    if (own.metrics is not None and (own.metrics.reported or own.metrics.details)) or run.content or own.provider_calls:
         return True
     return any(is_own_model_message(message) or message.meta.cut_off_text is not None for message in run.messages)
 
@@ -1179,7 +1185,7 @@ async def _received_runs(
 
 async def _spent(
     run: RunRecord,
-    used: RunMetrics | None,
+    own: TurnUsage,
     runtime: AgentRuntime,
     workflow: str,
     *,
@@ -1188,7 +1194,7 @@ async def _spent(
     cost_unknown: bool = False,
 ) -> dict[str, object]:
     """Keep content-free evidence separately from the charges already attributed to the child turns."""
-    own_tokens = tokens = used.tokens if used is not None else TokenCounts()
+    own_tokens = tokens = own.metrics.tokens if own.metrics is not None else TokenCounts()
     tool_evidence = evidence.copy()
     # Evidence is keyed by run; each execution in a run counts even if its provider reused the call ID.
     own_tools = [tool for tools in tool_evidence.values() for tool in tools]
@@ -1199,28 +1205,20 @@ async def _spent(
         logger.exception("workflow_child_evidence_unavailable", parent_run_id=run.run_id)
     prior_views = []
     for child in children:
-        prior = prior_usage_by_run(child.metadata)
+        prior = turn_metrics_by_run(child)
         # Legacy sums have no attempt ID and cannot be matched to another child's usage.
         if legacy := prior.pop(LEGACY_COST_ID, None):
             tokens += legacy.tokens
         prior_views.append(prior)
-    own_views = {child.run_id: child.metrics for child in children if child.metrics is not None}
-    for metrics in merge_usage(*prior_views, own_views).values():
+    for metrics in merge_usage(*prior_views).values():
         tokens += metrics.tokens
     tools = [tool for tools in tool_evidence.values() for tool in tools]
-    prices = model_prices(runtime.config)
-    cost, own_unknown, own_calls = price_run_usage(
-        used,
-        run.provider_calls,
-        model_provider=run.model_provider,
-        model_id=run.model,
-        prices=prices,
-    )
     child_calls, children_unknown = price_provider_calls(
-        (call for child in children for call in child.provider_calls),
-        prices,
+        (call for child in children for call in carry_provider_calls(child)),
+        model_prices(runtime.config),
     )
-    unknown = (cost is None, cost_unknown, own_unknown, children_unknown)
+    cost = own.ledger_cost_usd
+    unknown = (cost is None, cost_unknown, own.cost_unknown, children_unknown)
     return {
         "input_tokens": own_tokens.input_tokens,
         "output_tokens": own_tokens.output_tokens,
@@ -1235,9 +1233,9 @@ async def _spent(
             replace(
                 call,
                 workflow_run_id=call.workflow_run_id or workflow,
-                node_name=node_name if own else call.node_name,
+                node_name=node_name if is_own else call.node_name,
             ).to_dict()
-            for own, calls in ((True, own_calls), (False, child_calls))
+            for is_own, calls in ((True, own.provider_calls), (False, child_calls))
             for call in calls
         ],
     }

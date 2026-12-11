@@ -17,17 +17,10 @@ from uuid import uuid4
 from mindroom.agent_cli.session import CONFIG_RELOAD_CALL
 from mindroom.agent_loop.model_loop import ContinueText, EndRun, PassText, SendRequest, StopText
 from mindroom.ai_policy import team_ai_policy_scope
-from mindroom.ai_run_metadata import (
-    model_payload,
-    predecessor_run_ids,
-    prior_usage_by_run,
-    prompt_input_tokens,
-    turn_usage,
-)
+from mindroom.ai_run_metadata import model_payload, prompt_input_tokens
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.budgets.limits import validate_max_cost_usd
-from mindroom.budgets.pricing import model_prices
 from mindroom.budgets.run_budget import (
     BudgetLimit,
     RunCostBudget,
@@ -102,7 +95,7 @@ from mindroom.tool_system.runtime_context import attachment_id_available_in_tool
 from mindroom.tool_system.tool_environment import shell_scratch_scope
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
-from mindroom.usage.settlement import price_run_usage
+from mindroom.usage.turn import predecessor_run_ids, project_turn_usage, turn_metrics
 from mindroom.workers.placements import dedicated_worker_placement
 from mindroom.workflow_constants import (
     WORKFLOW_PEER_CONTINUED,
@@ -529,7 +522,7 @@ async def settle_child_response(
             child,
             config=config,
             runtime_paths=runtime_paths,
-            usage=child_response_usage(response, tuple(prior_usage_by_run(response.metadata).values())),
+            usage=child_response_usage(response),
         )
 
 
@@ -575,7 +568,7 @@ def _saved_budget_facts(response: RunRecord) -> BudgetStatus | None:
 
 
 def _response_facts(response: RunRecord, reason: str | None) -> dict[str, int | float | str]:
-    usage = turn_usage(tuple(prior_usage_by_run(response.metadata).values()), response.metrics)
+    usage = turn_metrics(response)
     elapsed = usage.duration if usage is not None else None
     peak = reported_context_peak(response)
     return {
@@ -744,8 +737,6 @@ def _price_child(
 def child_own_usage(
     record: RunRecord,
     config: Config,
-    *,
-    earlier_calls: Sequence[ProviderCall] = (),
 ) -> tuple[tuple[int, int] | None, float | None, bool]:
     """Return the input and output tokens the turn of ``record``'s run has used, its earlier runs included, and their cost.
 
@@ -753,19 +744,17 @@ def child_own_usage(
     differently compare; the tokens are None for a record without usage. The cost is at ``config``'s prices, None
     when there is no known spend, and leaves out what the turn's subagents cost. The flag marks partial or unknown spend.
     """
-    usage = turn_usage(tuple(prior_usage_by_run(record.metadata).values()), record.metrics)
-    provider, model_id = record.model_provider, record.model
-    cost, unknown, _ = price_run_usage(
-        usage,
-        (*earlier_calls, *record.prior_provider_calls, *record.provider_calls),
-        model_provider=provider,
-        model_id=model_id,
-        prices=model_prices(config),
-    )
-    if usage is None:
-        return None, cost, unknown
-    input_tokens = prompt_input_tokens(usage, provider=provider, model_id=model_id, config=config)
-    return (input_tokens, usage.tokens.output_tokens), cost, unknown
+    usage = project_turn_usage(record, config, scope="turn")
+    tokens = None
+    if usage.metrics is not None:
+        input_tokens = prompt_input_tokens(
+            usage.metrics,
+            provider=record.model_provider,
+            model_id=record.model,
+            config=config,
+        )
+        tokens = (input_tokens, usage.metrics.tokens.output_tokens)
+    return tokens, usage.ledger_cost_usd, usage.cost_unknown
 
 
 def _record_child_spend(
@@ -774,7 +763,7 @@ def _record_child_spend(
     record: RunRecord,
     config: Config,
 ) -> None:
-    _, cost, unknown = child_own_usage(record, config, earlier_calls=observation.earlier_calls)
+    _, cost, unknown = child_own_usage(record, config)
     budget.record_spend(observation.child.delegation_id, cost, is_child=True, unknown=unknown)
 
 
@@ -944,7 +933,7 @@ def _publish_usage(observation: ChildRunObservation, config: Config) -> None:
     if observation.owns(record):
         _publish(
             observation.child.delegation_id,
-            lambda feed: feed.usage(*child_own_usage(record, config, earlier_calls=observation.earlier_calls)[:2]),
+            lambda feed: feed.usage(*child_own_usage(record, config)[:2]),
         )
 
 

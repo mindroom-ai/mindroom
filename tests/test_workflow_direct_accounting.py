@@ -15,7 +15,6 @@ import pytest
 import pytest_asyncio
 
 from mindroom.agent_cli.protocol import ToolCallOperation
-from mindroom.ai_run_metadata import with_prior_usage
 from mindroom.budgets.pricing import model_prices
 from mindroom.budgets.spend import collect_monthly_spend
 from mindroom.config.models import ModelPricing
@@ -47,6 +46,7 @@ from mindroom.tool_jobs.runtime import BackgroundOutcome, JobSpec
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions
+from mindroom.usage.turn import project_turn_usage, with_prior_usage
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs.models import WorkflowRunState
 from mindroom.workflow_runs.saved import save_source
@@ -548,7 +548,7 @@ async def test_received_job_does_not_count_an_attempt_twice_when_final_run_carri
     runtime = agent_nodes.AgentRuntime(stack.jobs, config, paths)
     entry = await agent_nodes._spent(
         parent,
-        None,
+        project_turn_usage(parent, runtime.config, scope="turn"),
         runtime,
         "workflow",
         node_name="node",
@@ -570,7 +570,7 @@ async def test_count_each_tool_execution_when_a_run_reuses_a_call_id(direct: tup
     runtime = agent_nodes.AgentRuntime(stack.jobs, stack.context.config, stack.context.runtime_paths)
     entry = await agent_nodes._spent(
         run,
-        None,
+        project_turn_usage(run, runtime.config, scope="turn"),
         runtime,
         "workflow",
         node_name="node",
@@ -663,7 +663,7 @@ async def test_independent_children_can_reuse_a_tool_call_id(direct: tuple[_Turn
     runtime = agent_nodes.AgentRuntime(stack.jobs, config, paths)
     entry = await agent_nodes._spent(
         parent,
-        None,
+        project_turn_usage(parent, runtime.config, scope="turn"),
         runtime,
         "workflow",
         node_name="node",

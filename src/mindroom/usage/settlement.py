@@ -71,7 +71,6 @@ def price_run_usage(
     model_provider: str | None,
     model_id: str | None,
     prices: _Prices,
-    zero_when_known_empty: bool = True,
     requests: Sequence[RequestUsage] = (),
     attempts_complete: bool = True,
 ) -> tuple[float | None, bool, tuple[ProviderCall, ...]]:
@@ -89,6 +88,6 @@ def price_run_usage(
     amounts.extend(Decimal(str(call.cost_usd)) for call in priced if call.cost_usd is not None)
     unknown |= partial or evidence.counters_incomplete or not evidence.attempts_complete
     if not amounts:
-        return (0.0 if zero_when_known_empty and priced and not unknown else None), unknown, priced
+        return None, unknown, priced
     total = float(sum(amounts, Decimal(0)))
     return (total, unknown, priced) if isfinite(total) else (None, True, priced)

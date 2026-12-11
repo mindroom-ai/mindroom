@@ -19,6 +19,7 @@ from mindroom.agent_loop.model_loop import SendRequest
 from mindroom.budgets.pricing import model_prices
 from mindroom.budgets.run_budget import current_run_cost_budget, current_wall_time_budget
 from mindroom.constants import ROUTER_AGENT_NAME
+from mindroom.delegation.cost import descendant_receipts
 from mindroom.helper_usage import get_helper_usage_owner
 from mindroom.history.compaction import (
     ConversationChangedError,
@@ -68,11 +69,11 @@ from mindroom.run_metadata_keys import (
     PRIOR_USAGE_BY_RUN_METADATA_KEY,
     PRIOR_USAGE_RUN_METADATA_KEY,
 )
-from mindroom.run_telemetry import project_turn_usage
 from mindroom.session_storage.summary_rows import Fold, summarized_tool_call_ids
 from mindroom.token_counting.counts import count, fit_text, utf8_byte_bound
 from mindroom.tool_system.runtime_context import live_runtime_config
 from mindroom.usage.storage import COMPACTED_REQUESTS_METADATA_KEY, carry_request_usage
+from mindroom.usage.turn import project_turn_usage
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -204,17 +205,18 @@ class _MidTurnCompaction:
         return inputs, policy
 
     def _meter_telemetry(self, state: LoopState) -> ContextMeterTelemetry:
-        record, identity = state.record, self.model.identity
-        owns_turn = state.run.history_scope in (None, self.scope)
+        record = state.record
+        owns_turn = record.parent_run_id is None and state.run.history_scope in (None, self.scope)
+        start = state.started_monotonic
         # Match terminal telemetry: only the context budget, not pricing, follows reloads.
         usage = project_turn_usage(
             record,
             self.config,
-            model_provider=identity.provider,
-            model_id=identity.id,
-            started_monotonic=state.started_monotonic,
-            include_subagents=owns_turn,
+            scope="turn" if owns_turn else "own_run",
+            model_name=self.model_name,
+            live_elapsed_seconds=max(0.0, monotonic() - start) if start is not None else None,
         )
+        receipts = descendant_receipts(record.metadata if owns_turn else None, live=owns_turn)
         wall = current_wall_time_budget()
         budget = current_run_cost_budget()
         child_limits = self.child_limits(record) if self.child_limits is not None else None
@@ -227,8 +229,8 @@ class _MidTurnCompaction:
             elapsed_seconds=usage.elapsed_seconds,
             cost_usd=usage.cost_usd,
             cost_partial=usage.cost_unknown,
-            subagents_usd=usage.subagents_usd,
-            subagents_partial=usage.subagents_cost_unknown,
+            subagents_usd=receipts.usd,
+            subagents_partial=receipts.unknown,
             wall_elapsed_seconds=wall.elapsed_seconds() if wall is not None else None,
             wall_limit_seconds=wall.seconds if wall is not None else None,
             budget=budget.meter_snapshot(scope_key=scope_key) if budget is not None else None,
