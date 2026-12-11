@@ -50,12 +50,14 @@ from mindroom.matrix.history_visibility import RoomHistory
 from mindroom.matrix.reserved_content import validate_plugin_content_keys
 from mindroom.matrix.room_power import ROOM_ADMIN_POWER_LEVEL, send_power_level, user_power_level
 from mindroom.matrix.room_thread_mode import reconcile_room_thread_mode
+from mindroom.matrix_content_keys import MEMBER_NOTIFICATION_CONTENT_KEY, is_member_notification
 from mindroom.oauth.credential_lifecycle import resolve_oauth_credential_context
 from mindroom.oauth.providers import OAuthProviderError
 from mindroom.oauth.service import current_oauth_access_token, oauth_provider_service_account_configured
 from mindroom.origins import allowed_client_origins
 from mindroom.plugin_context import PluginContext, build_plugin_context
 from mindroom.plugin_worker_relay import WorkerRelay, open_worker_relay
+from mindroom.reactive_triggers.matching import is_human_room_trigger_actor
 from mindroom.requester_identity import is_access_checked_requester_id, resolve_human_requester_alias
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.room_agent_access import (
@@ -137,6 +139,7 @@ _open_streams: Counter[str] = Counter()
 # The websocket counterpart of HTTP 401, from the private-use range: the client signs in again.
 _SESSION_ENDED_CLOSE_CODE = 4401
 _NOT_A_MEMBER = "Not a member of this room."
+_MAX_NOTIFY_MENTIONS = 32
 
 
 @dataclass(frozen=True)
@@ -577,11 +580,7 @@ class RoomMessenger:
         """
         if not mentions:
             raise HTTPException(400, "A relay mentions at least one agent or team.")
-        room = await require_room_reader(self._request, self._room_id)
-        if not (await room.power()).may_send(room.user.user_id, "m.room.message"):
-            raise HTTPException(403, "Not allowed to send messages in this room.")
-        # The session may have ended while the room was read.
-        await require_client_user(self._request)
+        room = await self._require_sender_room()
         steward = _room_bot(self._request.app, room_steward, self._room_id)
         extra = self._content(steward, content)
         directory = entity_directory(steward.config, steward.runtime_paths)
@@ -592,6 +591,47 @@ class RoomMessenger:
         poster = _room_bot(self._request.app, partial(joined_bot, user_id=mentions[0]), self._room_id)
         extra[ORIGINAL_SENDER_KEY] = room.user.user_id
         return await self._send(poster, f"Sent for {room.user.user_id}:\n\n{text}", thread_id, extra, mentions)
+
+    async def notify_members(
+        self,
+        text: str,
+        *,
+        mentions: Iterable[str],
+        thread_id: str | None = None,
+        content: Mapping[str, object] | None = None,
+    ) -> str:
+        """Post ``text`` as the room poster's ``m.text``, mentioning only the named people and waking no agent.
+
+        ``mentions`` must name between 1 and 32 distinct joined people by Matrix ID, else it answers 400.
+        It checks the caller's session, membership and send power as ``relay()`` does; ``content`` and posting
+        failures are as for ``notice()``. It returns the event ID; client push settings control alerts.
+        """
+        if isinstance(mentions, (str, bytes)):
+            raise HTTPException(400, "Pass Matrix user IDs in an iterable, not a single str or bytes value.")
+        unique_mentions: dict[str, None] = {}
+        for mentioned in mentions:
+            if not isinstance(mentioned, str):
+                raise HTTPException(400, "Each mention must be a Matrix user ID string.")
+            unique_mentions[mentioned] = None
+        if not 1 <= len(unique_mentions) <= _MAX_NOTIFY_MENTIONS:
+            raise HTTPException(400, f"A notification mentions between 1 and {_MAX_NOTIFY_MENTIONS} distinct people.")
+        room = await self._require_sender_room()
+        poster = _room_bot(self._request.app, room_poster, self._room_id)
+        extra = self._content(poster, content)
+        config, paths, room_id = poster.config, poster.runtime_paths, self._room_id
+        for target in unique_mentions:
+            if target not in room.members or not is_human_room_trigger_actor(target, config, paths, room_id=room_id):
+                raise HTTPException(400, f"A notification mentions only people in this room, not {target}.")
+        extra[MEMBER_NOTIFICATION_CONTENT_KEY] = True
+        return await self._send(poster, text, thread_id, extra, unique_mentions)
+
+    async def _require_sender_room(self) -> RoomReader:
+        room = await require_room_reader(self._request, self._room_id)
+        if not (await room.power()).may_send(room.user.user_id, "m.room.message"):
+            raise HTTPException(403, "Not allowed to send messages in this room.")
+        # The session may have ended while the room was read.
+        await require_client_user(self._request)
+        return room
 
     def _content(self, bot: AgentBot, content: Mapping[str, object] | None) -> dict[str, object]:
         """Return a copy of ``content``, answering 400 unless its keys are namespaced and none is reserved for another.
@@ -612,7 +652,7 @@ class RoomMessenger:
         text: str,
         thread_id: str | None,
         extra: dict[str, object],
-        mentions: Sequence[str],
+        mentions: Iterable[str],
     ) -> str:
         # One hop into the synthetic chain, as a hook's own send outside a message is, so hooks reacting to it cannot loop.
         extra[HOOK_MESSAGE_RECEIVED_DEPTH_KEY] = 1
@@ -626,6 +666,7 @@ class RoomMessenger:
                     format_hook_source(self._plugin_name, "http"),
                     extra,
                     mentions=list(dict.fromkeys(mentions)),
+                    wake_mentioned=not is_member_notification(extra),
                 )
         except (ResponseAdmissionRefusedError, nio.LocalProtocolError):
             event_id = None  # The poster is stopping, or stopped and closed its client.
