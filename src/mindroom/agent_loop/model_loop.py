@@ -17,7 +17,6 @@ from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from itertools import chain
-from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from mindroom.agent_loop.output_limit import cut_off_tool_answers
@@ -151,9 +150,6 @@ class LoopState:
     # Input included in request sizing but not yet observed by a lead request.
     staged_message_ids: set[str] = field(default_factory=set)
     started_monotonic: float | None = None
-    # Request preparation may propose a meter; it sizes against the selected optional input, if any.
-    request_meter: Callable[[ModelRequest], Awaitable[ModelRequest]] | None = None
-    last_meter_at: float | None = None
 
     @property
     def history_messages(self) -> Sequence[Message]:
@@ -419,7 +415,6 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
             yield event
     while not (progress.stopped or progress.paused):
         with _stage_retry_notice(state, retry_notice):
-            state.request_meter = None
             decision = await _before_request(hooks, state)
             if isinstance(decision, EndRun):
                 stop_reason = decision.reason
@@ -443,12 +438,11 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
             )
             retrying_without_tail = False
             while True:
-                sent = await state.request_meter(request) if state.request_meter is not None else request
                 tracker = StreamTracker(identity)
                 turn: _TurnResult | None = None
                 events = _stream_turn(
                     model,
-                    sent,
+                    request,
                     state,
                     tracker,
                     hooks,
@@ -484,13 +478,8 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
         continuation = None
         message = turn.message
         earlier_prose = earlier_prose or started_prose or bool(message.get_content_string().strip())
-        request = sent.without_optional_tail() if turn.omitted_optional_tail else sent
-        if turn.omitted_meter_notice:
-            request = request.without_meter_notice()
-        if request.meter_notice_id is not None:
-            at = -2 if request.optional_tail_id is not None else -1
-            state.messages.append(request.messages[at])
-            state.last_meter_at = monotonic()
+        if turn.omitted_optional_tail:
+            request = request.without_optional_tail()
         if not await _accept_response(state, progress, tracker, hooks, request, message, steer):
             break
         if not message.tool_calls:

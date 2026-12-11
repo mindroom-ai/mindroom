@@ -30,7 +30,7 @@ from mindroom.budgets.pricing import format_cost_usd
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
-from mindroom.config.models import CompactionConfig, ModelConfig, ModelPricing
+from mindroom.config.models import CompactionConfig, ModelConfig, ModelPricing, ModelPricingTier
 from mindroom.delegation.lifecycle import running_child_run
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND, ScheduledHistoryBudget
 from mindroom.entity_resolution import entity_identity_registry
@@ -101,6 +101,7 @@ from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer,
 from tests.fakes.summary_model import summary_model
 from tests.history_helpers import RecordingCompactionLifecycle, SummaryCalls
 from tests.identity_helpers import entity_ids
+from tests.providers.golden_support import pipeline_provider
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import streamed_answer
 from tests.runtime_fixture_helpers import (
@@ -2374,6 +2375,41 @@ async def test_the_next_reply_anchors_on_the_tools_job_starts_offer(
     stored = _stored(reply, "run-2").metadata or {}
     compaction = stored[AI_RUN_METADATA_KEY]["compaction"]
     assert 50_000 < compaction["request_tokens"] < 50_500
+
+
+@pytest.mark.asyncio
+async def test_goal_receipt_prices_the_predecessors_tier_after_a_model_switch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An uncapped goal receipt includes exact tiered spend from the predecessor model."""
+    switch = tool_call("thread_model", "switch", action="switch", model_name="large", when="after-toolcall")
+    reply = _reply(tmp_path, monkeypatch, [calls(switch, metrics=usage(120_000, 0))], tools=("thread_model",))
+    with_current_room_member_access(reply.config)
+    reply.config.models["default"].pricing = ModelPricing(
+        input=2,
+        output=1,
+        tiers=[ModelPricingTier(above_input_tokens=100_000, input=10, output=5)],
+    )
+    reply.model.identity = model_identity(reply.config.models["default"])
+    reply.config.models["large"] = ModelConfig(
+        provider="openai",
+        id="large-model",
+        pricing=ModelPricing(input=3, output=1),
+    )
+    large = ScriptedModel(
+        [calls(tool_call("complete_goal", "finish"), metrics=usage(10_000, 0)), answer("Done.")],
+        identity=model_identity(reply.config.models["large"]),
+    )
+    install_model_providers(monkeypatch, {"default": pipeline_provider(reply.model), "large": pipeline_provider(large)})
+
+    await _stream(reply, owner_run=OwnerRun(OwnerRunOption.GOAL, "$goal"))
+
+    _, final = large.requests
+    receipt = next(message.get_content_string() for message in final.messages if message.tool_call_id == "finish")
+    # No run cost cap: complete_goal obtains the full turn's spend from the live run record.
+    assert "Goal closed at " in receipt
+    assert receipt.endswith(", $1.23")  # $1.20 tiered input before the switch, then $0.03.
 
 
 @pytest.mark.asyncio

@@ -399,7 +399,10 @@ class _RequestAttempt:
                 cost_unknown=self.unmetered_work or (self.outcome == "completed" and self.reported.pending is not None),
             )
             if sink is not None and call is not None:
-                sink.record(call)
+                try:
+                    sink.record(call)
+                except Exception:
+                    logger.exception("Failed to record provider call", provider_attempt_id=call.provider_attempt_id)
             # Preserve the request log's historical no-usage marker for all-zero reports.
             usage = received if received is not None and received.reported else None
             _log_usage(

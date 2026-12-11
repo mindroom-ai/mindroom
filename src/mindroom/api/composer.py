@@ -43,6 +43,7 @@ from mindroom.providers.openai.codex_auth import (
 from mindroom.providers.openai.codex_login import CODEX_LOGINS
 from mindroom.requester_identity import canonical_human_requester_id
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
+from mindroom.usage.legacy_usage_storage import current_provider_name
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -246,7 +247,7 @@ class _Editor:
                 and request.metrics.tokens == usage.metrics.tokens
                 and usage.provider is not None
                 and usage.model is not None
-                and (priced := prices.get((usage.provider, usage.model))) is not None
+                and (priced := prices.get((current_provider_name(usage.provider), usage.model))) is not None
             ):
                 cost = cost_usd(request.metrics.tokens, priced)
             else:

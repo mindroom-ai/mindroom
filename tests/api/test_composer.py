@@ -563,9 +563,14 @@ async def test_zero_cap_uses_fallback_without_dispatching_paid_model(api: _Api, 
 @pytest.mark.parametrize("refused", [False, True], ids=["success", "refusal"])
 async def test_billed_rewrite_counts_immediately_and_after_a_restart(api: _Api, *, refused: bool) -> None:
     """Count reported usage once, without reopening access to paid models while the restart scan is pending."""
+    primary = _PRIMARY
+    if refused:
+        # A refusal carries the adapter's provider route and usage in its error rather than a finished turn.
+        api.provider.identity = replace(api.provider.identity, provider="OpenAI Responses")
+        primary = {"provider": "openai", "id": api.provider.identity.id, "api_key": "test-key"}
     config = api.publish(
         models={
-            "default": _PRIMARY
+            "default": primary
             | {
                 "id": api.provider.identity.id,
                 "pricing": {

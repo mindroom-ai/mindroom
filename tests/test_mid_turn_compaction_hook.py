@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from functools import partial
 from html import unescape
-from time import monotonic
+from time import monotonic, time
 from typing import TYPE_CHECKING
 
 import pytest
@@ -19,6 +18,7 @@ from mindroom.ai_run_metadata import with_prior_usage
 from mindroom.budgets.run_budget import RunCostBudget, WallTimeBudget, run_cost_budget_scope, wall_time_budget_scope
 from mindroom.config.models import CompactionConfig, ModelConfig, ModelPricing, ModelPricingTier
 from mindroom.delegation.cost import SubagentCost, receive_subagent_cost, receiving_subagent_cost
+from mindroom.history import context_gauge as gauge_module
 from mindroom.history import mid_turn_compaction
 from mindroom.history.context_gauge import context_gauge
 from mindroom.history.conversation_text import own_thread_message
@@ -28,7 +28,7 @@ from mindroom.history.request_size import RequestSize, RequestSizer
 from mindroom.history.summary_message import is_compaction_summary
 from mindroom.history.types import HistoryScope, ResolvedReplayPlan
 from mindroom.hooks.enrichment import runtime_enrichment_message
-from mindroom.llm.errors import QUOTA_EXHAUSTED, ModelSafeguardRefusal, RateLimited
+from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.messages import CONTEXT_GAUGE_KEY, Message, is_context_gauge_message
 from mindroom.llm.provider import DeferredTools, ModelRequest, NativeCompactionReplay, TurnCompleted
 from mindroom.llm.runs import RunRecord, TeamRunRecord
@@ -38,7 +38,6 @@ from mindroom.providers import registry as provider_registry
 from mindroom.providers.identity import model_identity
 from mindroom.providers.openai.responses_wire import ResponsesWire, request_replay, responses_request_kwargs
 from mindroom.providers.openai.settings import ResponsesSettings
-from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.run_storage import RunStorage
 from mindroom.run_telemetry import project_run_telemetry
@@ -610,64 +609,26 @@ async def test_auto_disabled_meter_requires_an_anchor_and_reports_the_budget_cou
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("route", ["tiered-fallback", "flat-fallback", "primary"])
-async def test_meter_does_not_push_a_fallback_over_its_lower_pricing_cliff(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    route: str,
-) -> None:
-    """A tiered backup must not suppress the primary meter or let the notice raise failover spend."""
-    primary_tier = ModelPricingTier(above_input_tokens=2000, input=5, output=5)
-    primary_pricing = ModelPricing(input=1, output=1, tiers=[primary_tier])
-    backup_tier = ModelPricingTier(above_input_tokens=1000, input=5, output=5)
-    fallback_pricing = ModelPricing(input=1, output=1, tiers=[] if route == "flat-fallback" else [backup_tier])
-    config, paths = _make_config(
-        tmp_path,
-        defaults_compaction=CompactionConfig(enabled=False),
-        models={
-            "default": ModelConfig(provider="openai", id="primary", pricing=primary_pricing, fallbacks=["backup"]),
-            "backup": ModelConfig(provider="openai", id="backup", pricing=fallback_pricing),
-        },
+async def test_anchor_only_meter_sees_a_large_tool_result_cross_the_pricing_cliff(tmp_path: Path) -> None:
+    """Price warnings still track fresh tool output without auto-compaction."""
+    config, paths = _make_config(tmp_path, defaults_compaction=CompactionConfig(enabled=False))
+    configured = config.models["default"]
+    configured.pricing = ModelPricing(
+        input=1,
+        output=1,
+        tiers=[ModelPricingTier(above_input_tokens=2000, input=5, output=5)],
     )
-
-    async def fail() -> None:
-        msg = "quota exhausted"
-        raise RateLimited(msg, provider="OpenAI", code=QUOTA_EXHAUSTED)
-
-    primary = ScriptedModel(
+    model = ScriptedModel(
         [
-            calls(tool_call("probe", "first"), metrics=usage(100, 1)),
-            answer("primary answer") if route == "primary" else [Await(fail)],
+            calls(tool_call("small_probe", "small"), metrics=usage(1700, 1)),
+            calls(tool_call("probe", "large"), metrics=usage(1800, 1)),
+            answer("Done."),
         ],
-        identity=model_identity(config.models["default"]),
+        identity=model_identity(configured),
     )
-    fallback = ScriptedModel([answer("fallback answer")], identity=model_identity(config.models["backup"]))
-
-    def fallback_tokens(request: ModelRequest, *, start: int = 0) -> int:
-        return 1000 + sum(is_context_gauge_message(message) for message in request.messages[start:])
-
-    monkeypatch.setattr(fallback, "request_tokens", fallback_tokens)
-    monkeypatch.setattr(RequestSizer, "size_from_anchor", lambda *_args: RequestSize(tokens=1700, reported=True))
-    model = WrappedProvider(
-        primary,
-        partial(
-            fallback_stream,
-            model_name="default",
-            chain=(
-                ChainModel(
-                    "backup",
-                    4000,
-                    lambda: fallback,
-                    f"meter-backup-{route}",
-                    tuple(tier.above_input_tokens for tier in fallback_pricing.tiers),
-                ),
-            ),
-            cooldown_key=f"meter-primary-{route}",
-        ),
-    )
-    _, record = await collect(
+    await collect(
         run_agent(
-            spec(model, toolkit(probe)),
+            spec(model, toolkit(small_probe, probe)),
             [Message(role="user", content="Try it.")],
             ctx=context(),
             hooks=LoopHooks(before_request=(_run_local_hook(config, paths, model),)),
@@ -675,66 +636,57 @@ async def test_meter_does_not_push_a_fallback_over_its_lower_pricing_cliff(
             request_template=EMPTY_REQUEST,
         ),
     )
-
-    assert "near >2k (5x)" in unescape(primary.requests[-1].messages[-1].get_content_string())
-    if route == "primary":
-        assert record.content == "primary answer"
-        assert not fallback.requests
-    else:
-        assert record.content == "fallback answer"
-        [sent] = fallback.requests
-        assert fallback.request_tokens(sent) == (1000 if route == "tiered-fallback" else 1001)
-    assert any(is_context_gauge_message(message) for message in record.messages or ()) is (route != "tiered-fallback")
+    _, near, crossed = model.requests
+    assert "near >2k (5x)" in unescape(near.messages[-1].get_content_string())
+    assert "tier >2k (5x)" in unescape(crossed.messages[-1].get_content_string())
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mail_tokens", [100, 25], ids=["at-cliff", "safe"])
-async def test_meter_is_checked_after_optional_input_and_never_displaces_it(
+async def test_periodic_meter_clock_starts_before_a_long_metered_stream(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    mail_tokens: int,
 ) -> None:
-    """Keep optional input in both cases, but keep the meter only if it would not cross a cliff."""
+    """A metered stream taking over two minutes makes the next eligible request due."""
     config, paths = _make_config(tmp_path, defaults_compaction=CompactionConfig(enabled=False))
-    configured = config.models["default"]
-    configured.pricing = ModelPricing(
-        input=1,
-        output=1,
-        tiers=[ModelPricingTier(above_input_tokens=1000, input=2, output=2)],
-    )
-    mail = Message(role="user", content="Pending peer message")
+    start, wall_start = monotonic(), time()
+    elapsed = 0
+    monkeypatch.setattr(mid_turn_compaction, "monotonic", lambda: start + elapsed)
+    monkeypatch.setattr(gauge_module, "time", lambda: wall_start + elapsed)
+    emitted = []
 
-    async def optional_input(state: LoopState) -> Message | None:
-        return mail if state.request_index == 1 else None
+    async def observe_before_send(state: LoopState) -> RequestDecision:
+        emitted[:] = [message for message in state.messages if is_context_gauge_message(message)]
+        return SendRequest()
 
+    async def long_stream() -> None:
+        # The clock starts at emission, and the notice is already part of the live replay during the send.
+        assert emitted == [model.requests[-1].messages[-1]]
+        nonlocal elapsed
+        elapsed += 121
+
+    metrics = usage(1000, 1)
+    tool_turns = [calls(tool_call("small_probe", f"call-{i}"), metrics=metrics) for i in range(4)]
     model = ScriptedModel(
-        [calls(tool_call("probe", "first"), metrics=usage(100, 1)), answer("Done")],
-        identity=model_identity(configured),
+        [*tool_turns[:3], [Await(long_stream), *tool_turns[3]], answer("Done.")],
+        identity=model_identity(config.models["default"]),
     )
-    original_tokens = model.request_tokens
-
-    def request_tokens(request: ModelRequest, *, start: int = 0) -> int:
-        return original_tokens(
-            replace(request, messages=tuple(m for m in request.messages if m is not mail)),
-            start=start,
-        ) + (mail_tokens if mail in request.messages[start:] else 0)
-
-    monkeypatch.setattr(model, "request_tokens", request_tokens)
-    monkeypatch.setattr(RequestSizer, "size_from_anchor", lambda *_args: RequestSize(tokens=900, reported=True))
-    _, record = await collect(
+    await collect(
         run_agent(
-            spec(model, toolkit(probe)),
+            spec(model, toolkit(small_probe)),
             [Message(role="user", content="Try it.")],
             ctx=context(),
-            hooks=LoopHooks(before_request=(_run_local_hook(config, paths, model),), optional_input=optional_input),
+            hooks=LoopHooks(before_request=(_run_local_hook(config, paths, model), observe_before_send)),
             persist=None,
             request_template=EMPTY_REQUEST,
         ),
     )
-
-    assert model.requests[-1].messages[-1] is mail
-    assert mail in (record.messages or ())
-    assert any(is_context_gauge_message(message) for message in record.messages or ()) is (mail_tokens < 100)
+    assert [sum(is_context_gauge_message(message) for message in request.messages) for request in model.requests] == [
+        0,
+        0,
+        0,
+        1,
+        2,
+    ]
 
 
 @pytest.mark.asyncio
@@ -798,9 +750,7 @@ async def test_meter_spend_follows_the_run_scope(
         receive_subagent_cost("known", 0.05)
         receive_subagent_cost("unpriced", None)
         await hook(state)
-        assert state.request_meter is not None
-        request = await state.request_meter(state.request())
-        text = request.messages[-1].get_content_string()
+        text = state.messages[-1].get_content_string()
         if not leader:
             assert " | time 0s/120m 0% (120m left) | cost $0.02/$0.05 40% ($0.03 left; self $0.02," in text
             return

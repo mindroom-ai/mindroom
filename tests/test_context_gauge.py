@@ -16,7 +16,7 @@ from mindroom.history.context_gauge import (
     ChildMeterLimits,
     ContextMeterTelemetry,
     context_gauge,
-    should_emit_periodic_meter,
+    should_size_meter,
 )
 from mindroom.history.request_size import RequestSize
 from mindroom.history.summary_message import compaction_summary_message
@@ -443,7 +443,7 @@ def test_append_guards_block_threshold_and_periodic_meters(tail: str) -> None:
     messages = [] if tail == "empty" else [_ANSWER, _ANSWER, _ANSWER, *suffixes[tail]]
     model = ScriptedModel([], capabilities=Capabilities(strict_tool_continuation=True))
     staged = tail == "staged"
-    assert not should_emit_periodic_meter(ModelRequest(messages=messages), model, staged_input=staged)
+    assert not should_size_meter(ModelRequest(messages=messages), model, pricing=_CLIFFS, staged_input=staged)
     assert (
         _meter(
             *messages,

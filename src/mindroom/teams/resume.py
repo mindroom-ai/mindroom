@@ -38,6 +38,7 @@ from mindroom.matrix_content_keys import is_silent_schedule_no_report_response, 
 from mindroom.owner_run_options import resolve_owner_run
 from mindroom.response_turn import CompletedApprovalRun, pause_without_approval_error, paused_attempt_from_response
 from mindroom.run_storage import scope_run_storage
+from mindroom.run_telemetry import prior_approval_provider_calls
 from mindroom.teams.attempt import TeamAttempt
 from mindroom.teams.leader import LeaderRun, seed_team_resume_ai_run
 from mindroom.teams.members import (
@@ -101,9 +102,10 @@ async def _stored_paused_team_run(
         msg = f"Paused team run {run_id!r} is no longer available"
         raise RuntimeError(msg)
     record, ended_ids = hydrate_team_member_runs(persisted, runs)
+    record.prior_provider_calls = await prior_approval_provider_calls(record, scope.storage)
     if telemetry is not None:
         telemetry.model_name = model_name
-        await telemetry.observe_approval_resume(record, scope.storage)
+        telemetry.observe(record)
     return record, ended_ids
 
 
@@ -528,7 +530,6 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
                     checkpoints=False,
                     continue_after_text=owner_effects.continue_after_text,
                     on_login_fallback=attempt.login_fallback.note,
-                    prior_provider_calls=telemetry.earlier_calls if telemetry is not None else (),
                 ),
             ),
             request_template=with_native_history(
@@ -546,7 +547,6 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
                 model_name=model_name,
                 persisted=persisted,
                 subagent_cost=subagent_cost,
-                prior_provider_calls=telemetry.earlier_calls if telemetry is not None else (),
             ),
         )
         resume = TeamResume(
@@ -608,7 +608,6 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
                     status=continued.status,
                     # The usage of the turn's attempts before the paused run, which its record carries across the pause.
                     prior_usage=tuple(prior_usage_by_run(persisted.metadata).values()),
-                    prior_provider_calls=telemetry.earlier_calls if telemetry is not None else (),
                     ended_for_follow_up=ended_for_follow_up,
                 ),
             )

@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.history.types import PreparedHistoryState
     from mindroom.llm.runs import AnyRunRecord
-    from mindroom.llm.usage import ProviderCall, RunMetrics
+    from mindroom.llm.usage import RunMetrics
     from mindroom.teams.members import ResolvedExactTeamMembers
     from mindroom.teams.presentation import TeamStreamPresentation
     from mindroom.teams.runtime import TeamRunEvent
@@ -176,7 +176,6 @@ class TeamAttempt:
         session_id: str,
         status: RunStatus,
         prior_usage: Sequence[RunMetrics] = (),
-        prior_provider_calls: Sequence[ProviderCall] = (),
         error_info: Mapping[str, Any] | None = None,
         ended_for_follow_up: bool = False,
     ) -> dict[str, Any]:
@@ -194,7 +193,6 @@ class TeamAttempt:
             model_name=self.runtime_model_name,
             prepared_history=self.prepared_history,
             prior_usage=prior_usage,
-            prior_provider_calls=prior_provider_calls,
             error_info=error_info,
             ended_for_follow_up=ended_for_follow_up,
         )
@@ -212,7 +210,6 @@ def team_run_metadata_content(
     model_name: str,
     prepared_history: PreparedHistoryState | None = None,
     prior_usage: Sequence[RunMetrics] = (),
-    prior_provider_calls: Sequence[ProviderCall] = (),
     error_info: Mapping[str, Any] | None = None,
     ended_for_follow_up: bool = False,
 ) -> dict[str, Any]:
@@ -229,7 +226,7 @@ def team_run_metadata_content(
         answering_model_name=record.model_name,
         metrics=team_usage(record),
         prior_usage=prior_usage,
-        provider_calls=(*prior_provider_calls, *team_provider_calls(record)),
+        provider_calls=(*record.prior_provider_calls, *team_provider_calls(record)),
         context_run=record,
         tool_count=len(run_tool_executions(record)),
         prepared_history=prepared_history,

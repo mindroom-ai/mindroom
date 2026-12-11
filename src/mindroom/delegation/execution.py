@@ -14,7 +14,6 @@ from uuid import uuid4
 from mindroom.agent_loop.build import tool_owners_by_agent
 from mindroom.agent_loop.model_loop import ModelCallBudget
 from mindroom.agents import create_agent
-from mindroom.ai_run_metadata import prior_usage_by_run
 from mindroom.approval.receipt_readers import add_approval_receipt_reader, approval_receipt_call_ids
 from mindroom.approval.resume import ResumeDecisions, ResumeRunner, approval_decisions, forward_resume
 from mindroom.approval.tool_approval import tool_may_require_approval
@@ -123,7 +122,6 @@ if TYPE_CHECKING:
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.llm.events import RunEvent
     from mindroom.llm.runs import AnyRunRecord
-    from mindroom.llm.usage import RunMetrics
     from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
     from mindroom.tool_jobs.runtime import BackgroundOutcome, JobSpec, ToolJobRuntime
@@ -467,7 +465,7 @@ async def _execute_child(
     )
     toolkit_owners = tool_owners_by_agent(build)
     validate_approval_tool_owners(toolkit_owners, approved_calls, pending_approval_requirements(persisted))
-    observation.earlier_calls = await prior_approval_provider_calls(persisted, store)
+    persisted.prior_provider_calls = await prior_approval_provider_calls(persisted, store)
     runner = ResumeRunner(
         build=build,
         config=config,
@@ -478,7 +476,6 @@ async def _execute_child(
         # A job asks for its child's approvals and resumes each paused row once, so nothing settles from that row and
         # the resume checkpoints as the child's fresh run does: a crash then keeps its work for its continuation.
         checkpoints=job_owns_execution(),
-        prior_provider_calls=observation.earlier_calls,
     )
     with tool_runtime_context(child_tool_runtime_context(context, child, config=config)):
         response = await _continue_child(
@@ -509,8 +506,6 @@ async def _execute_child(
                 model_name=switched_model,
                 requested_model_name=decision.continuation.requested_model_name,
             )
-            spent = {} if response.metrics is None else {response.run_id: response.metrics}
-            observation.earlier_calls = (*observation.earlier_calls, *response.provider_calls)
             return await _start_child_envelope(
                 child,
                 observation,
@@ -519,10 +514,7 @@ async def _execute_child(
                 runtime_paths,
                 prompt=decision.continuation.prompt,
                 refresh_scheduler=refresh_scheduler,
-                # The continuation's runs follow the resumed run and the attempts its turn spent before it.
-                prior_usage=prior_usage_by_run(response.metadata) | spent,
-                model_calls=model_calls,
-                include_folded_tool_outputs=False,
+                predecessor=response,
             )
     return _ChildOutcome(response, toolkit_owners)
 
@@ -536,15 +528,12 @@ async def _start_child_envelope(
     *,
     prompt: str,
     refresh_scheduler: KnowledgeRefreshScheduler | None,
-    prior_usage: Mapping[str, RunMetrics] | None = None,
-    model_calls: int = 0,
-    include_folded_tool_outputs: bool = True,
+    predecessor: RunRecord | None = None,
 ) -> _ChildOutcome:
     """Run the normal response loop in the child's retained conversation scope.
 
     The outcome is the record the stream of the turn's last run ended with, which ``observation`` kept; a turn whose
-    last run handed over none fails with the turn's reply. ``prior_usage`` is the usage of the child's turn before
-    the loop's first run, by run id.
+    last run handed over none fails with the turn's reply.
     """
     result = None
     toolkit_owners = {}
@@ -555,9 +544,7 @@ async def _start_child_envelope(
             config=config,
             runtime_paths=runtime_paths,
             refresh_scheduler=refresh_scheduler,
-            prior_usage=prior_usage,
-            model_calls=model_calls,
-            include_folded_tool_outputs=include_folded_tool_outputs,
+            predecessor=predecessor,
         )
     except ResponsePausedForApproval as suspension:
         # The paused attempt published its run id and model when it started, through ``run_child``.

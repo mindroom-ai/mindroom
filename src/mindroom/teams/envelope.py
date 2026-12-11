@@ -118,7 +118,7 @@ if TYPE_CHECKING:
     from mindroom.knowledge.utils import KnowledgeAvailabilityDetail
     from mindroom.llm.provider import ModelSelected
     from mindroom.llm.runs import AnyRunRecord
-    from mindroom.llm.usage import ProviderCall, RunMetrics
+    from mindroom.llm.usage import RunMetrics
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.owner_run_options import OwnerRun
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
@@ -279,7 +279,6 @@ def _leader_run(
     on_login_fallback: Callable[[ModelSelected], None] | None = None,
     continue_after_text: tuple[ContinueAfterTextHook, ...] = (),
     model_call_budget: ModelCallBudget | None = None,
-    prior_provider_calls: tuple[ProviderCall, ...] = (),
 ) -> LeaderRun:
     """Return how the leader of one prepared turn runs; a fold lands in the scope only when this request replays it."""
     history = prepared.prepared_history
@@ -303,7 +302,6 @@ def _leader_run(
                 continue_after_text=continue_after_text,
                 on_login_fallback=on_login_fallback,
                 model_call_budget=model_call_budget,
-                prior_provider_calls=prior_provider_calls,
             ),
         ),
         request_template=with_native_history(
@@ -792,7 +790,6 @@ class _TeamTurn:
             continue_after_text=owner_effects.continue_after_text,
             on_login_fallback=attempt.login_fallback.note,
             model_call_budget=run.model_call_budget,
-            prior_provider_calls=run.prior_provider_calls,
         )
         request_context = self.request_log_context(
             prompt=continuation_state.active_prompt,
@@ -808,6 +805,7 @@ class _TeamTurn:
                 user_id=self.ctx.requester_id,
                 # The team run's record keeps the usage of the attempts the turn spent before it.
                 metadata=with_prior_usage(prepared.run_metadata, run.prior_usage),
+                prior_provider_calls=run.prior_provider_calls,
                 records=attempt.records,
             )
         events = drive_team_delegations(
@@ -862,7 +860,6 @@ class _TeamTurn:
                         attempt,
                         RunStatus.error,
                         prior_usage,
-                        prior_provider_calls=run.prior_provider_calls,
                         error_info=error_info,
                     ),
                     error_info=error_info,
@@ -907,7 +904,6 @@ class _TeamTurn:
                 attempt,
                 record,
                 prior_usage,
-                prior_provider_calls=run.prior_provider_calls,
                 shown=shown is not None,
                 silent_answer=silent_answer,
                 budget_stopped=run.model_call_budget is not None and run.model_call_budget.stops_response,
@@ -920,7 +916,6 @@ class _TeamTurn:
         status: RunStatus,
         prior_usage: tuple[RunMetrics, ...],
         *,
-        prior_provider_calls: tuple[ProviderCall, ...] = (),
         error_info: Mapping[str, Any] | None = None,
     ) -> Callable[[], dict[str, Any]] | None:
         """Return how to build the attempt's run metadata, or None when the run stored no record.
@@ -935,7 +930,6 @@ class _TeamTurn:
             session_id=self.session_id,
             status=status,
             prior_usage=prior_usage,
-            prior_provider_calls=prior_provider_calls,
             error_info=error_info,
             ended_for_follow_up=reply_ended_for_follow_up(),
         )
@@ -960,7 +954,6 @@ class _TeamTurn:
         record: TeamRunRecord,
         prior_usage: tuple[RunMetrics, ...],
         *,
-        prior_provider_calls: tuple[ProviderCall, ...] = (),
         shown: bool,
         silent_answer: str | None,
         budget_stopped: bool,
@@ -1007,7 +1000,6 @@ class _TeamTurn:
                 attempt,
                 record.status,
                 prior_usage,
-                prior_provider_calls=prior_provider_calls,
             ),
             login_fallback=attempt.login_fallback.notice,
         )

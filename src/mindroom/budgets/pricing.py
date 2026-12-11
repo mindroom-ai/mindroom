@@ -213,12 +213,17 @@ def price_run_usage(
 ) -> tuple[float | None, bool, tuple[ProviderCall, ...]]:
     """Price a run's own usage and attempts without adding the same spend twice."""
     unique: dict[str, ProviderCall] = {}
-    for attempt in calls:
-        previous = unique.get(attempt.provider_attempt_id)
-        call = attempt
-        if call.cost_usd is None and previous is not None and previous.cost_usd is not None:
-            call = replace(call, cost_usd=previous.cost_usd)
-        unique[call.provider_attempt_id] = call
+    for call in calls:
+        previous = unique.get(call.provider_attempt_id)
+        unique[call.provider_attempt_id] = (
+            call
+            if previous is None
+            else replace(
+                call,
+                cost_usd=previous.cost_usd if call.cost_usd is None else call.cost_usd,
+                tokens=previous.tokens if call.tokens is None else call.tokens,
+            )
+        )
     priced, calls_unknown = price_provider_calls(unique.values(), prices)
     cost: float | None = None
     calls_by_model: dict[tuple[str, str | None], TokenCounts] = {}

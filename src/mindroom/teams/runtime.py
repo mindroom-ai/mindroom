@@ -84,6 +84,7 @@ def run_team(
     request_template: ModelRequest,
     on_usage_updated: TeamUsageHook | None = None,
     member_tool_output_readers: dict[str, ToolOutputReader] | None = None,
+    prior_provider_calls: tuple[ProviderCall, ...] = (),
 ) -> AsyncIterator[TeamRunEvent]:
     """Run one team turn: the leader's system messages, then ``run_input`` as the history subsystem built it.
 
@@ -93,7 +94,11 @@ def run_team(
     the stream cancels the members with the leader.
     """
     leader = spec.leader
-    record = TeamRunRecord(**started_run_fields(ctx, leader.model, metadata=ctx.metadata), team_id=leader.id)
+    record = TeamRunRecord(
+        **started_run_fields(ctx, leader.model, metadata=ctx.metadata),
+        team_id=leader.id,
+        prior_provider_calls=prior_provider_calls,
+    )
     messages = [*leader.system_messages, *run_input]
     return _drive_team(
         spec,

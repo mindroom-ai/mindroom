@@ -438,7 +438,9 @@ def agent_run_metadata_content(
         answering_model_name=record.model_name if record is not None else None,
         metrics=record.metrics if record is not None else None,
         prior_usage=prior_usage,
-        provider_calls=(*prior_provider_calls, *(record.provider_calls if record is not None else ())),
+        provider_calls=(
+            (*record.prior_provider_calls, *record.provider_calls) if record is not None else prior_provider_calls
+        ),
         context_run=record,
         tool_count=len(record.tools or ()) if record is not None else 0,
         prepared_history=prepared_history,
@@ -454,7 +456,7 @@ def _attempt_run_metadata_builder(
     *,
     run_id: str,
     prior_usage: tuple[RunMetrics, ...],
-    prior_provider_calls: tuple[ProviderCall, ...],
+    prior_provider_calls: tuple[ProviderCall, ...] = (),
     error_info: Mapping[str, Any] | None = None,
 ) -> Callable[[], dict[str, Any]]:
     """Return how to build the run metadata one ended attempt publishes, from inputs that no longer change.
@@ -654,7 +656,6 @@ def _agent_loop_hooks(
     *,
     on_usage_updated: TurnProgressHook | None = None,
     on_login_fallback: Callable[[ModelSelected], None] | None = None,
-    prior_provider_calls: tuple[ProviderCall, ...] = (),
 ) -> LoopHooks:
     """Return the hooks of one agent run: the turn's gate, lifecycle, recorder, and skill capture around the shared set.
 
@@ -681,7 +682,6 @@ def _agent_loop_hooks(
             allow_tool_output_pruning=prepared.prepared_history.allow_tool_output_pruning,
             pruned_tool_output_version=prepared.prepared_history.pruned_tool_output_version,
             on_usage_updated=on_usage_updated,
-            prior_provider_calls=prior_provider_calls,
             on_login_fallback=on_login_fallback if ctx.delegation_depth == 0 else None,
             execution_identity=ctx.execution_identity,
             continue_after_text=run_context.owner_effects.continue_after_text,
@@ -734,7 +734,6 @@ async def _start_agent_run(
         storage,
         on_usage_updated=on_usage_updated,
         on_login_fallback=on_login_fallback,
-        prior_provider_calls=attempt.prior_provider_calls,
     )
     minimal = build.surface.mode == "minimal"
     cli = not turn_disallows_tools() and (minimal or build.surface.cli_shell)
@@ -768,6 +767,7 @@ async def _start_agent_run(
         persist=persist_into(terminal, storage),
         request_template=run_context.request_template,
         metadata=run.metadata,
+        prior_provider_calls=attempt.prior_provider_calls,
     )
     driven = drive_delegation_stream(
         events,
@@ -1373,9 +1373,7 @@ async def run_delegated_child_response(
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     supports_native_tool_approval: bool = True,
     approval_config: Config | None = None,
-    prior_usage: Mapping[str, RunMetrics] | None = None,
-    model_calls: int = 0,
-    include_folded_tool_outputs: bool = True,
+    predecessor: RunRecord | None = None,
     correlation_id: str | None = None,
     tool_function_filter: Callable[[ToolFunction], bool] | None = None,
 ) -> str:
@@ -1383,8 +1381,8 @@ async def run_delegated_child_response(
 
     The native delegation driver resumes a child that pauses for approval; the direct delegate tool, which cannot,
     passes ``supports_native_tool_approval=False``. A minimal child cannot pause for approval: approval-gated tools
-    stay hidden from it, so no adapter ever has to resume it natively. ``prior_usage`` is the usage of the child's turn
-    before this envelope, by run id: a resumed run a model switch continued, whose continuation this envelope runs.
+    stay hidden from it, so no adapter ever has to resume it natively. ``predecessor`` is the resumed run whose model
+    switch starts this envelope, and carries what the child's turn has used so far.
     A detached caller can supply ``correlation_id`` and ``tool_function_filter`` explicitly; neither grants authority.
     """
     identity = child_execution_identity(child)
@@ -1468,12 +1466,15 @@ async def run_delegated_child_response(
         )
         requested_model_name = None
 
+    prior_usage = prior_usage_by_run(predecessor.metadata) if predecessor is not None else {}
+    if predecessor is not None and predecessor.metrics is not None:
+        prior_usage[predecessor.run_id] = predecessor.metrics
     sinks = TurnSinks(
         # Delegation recovery records a child's interruption.
         persist_interrupted=False,
         on_attempt_start=on_attempt_start,
         on_requested_model=on_requested_model,
-        prior_provider_calls=observation.earlier_calls if observation is not None and prior_usage else (),
+        prior_provider_calls=(*predecessor.prior_provider_calls, *predecessor.provider_calls) if predecessor else (),
         # The child's settlement adds what its subagents cost to its own.
         subagent_cost=None if observation is None else observation.subagent_cost,
     )
@@ -1488,9 +1489,9 @@ async def run_delegated_child_response(
             active_config,
             sinks=sinks,
             resume=TurnResume(
-                prior_usage=prior_usage or {},
-                model_calls=model_calls,
-                include_folded_tool_outputs=include_folded_tool_outputs,
+                prior_usage=prior_usage,
+                model_calls=predecessor.model_calls_before_resume if predecessor is not None else 0,
+                include_folded_tool_outputs=predecessor is None,
             ),
         )
     if observation is not None:
@@ -1906,7 +1907,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                             RunStatus.error,
                             run_id=attempt.run_id,
                             prior_usage=tuple(run.prior_usage.values()),
-                            prior_provider_calls=run.prior_provider_calls,
+                            prior_provider_calls=run.prior_provider_calls if record is None else (),
                             error_info=error_info,
                         ),
                         error_info=error_info,
@@ -1985,7 +1986,6 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                     final_status,
                     run_id=record.run_id,
                     prior_usage=tuple(run.prior_usage.values()),
-                    prior_provider_calls=run.prior_provider_calls,
                     error_info=empty_error_info,
                 ),
             ),

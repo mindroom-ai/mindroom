@@ -19,7 +19,6 @@ from mindroom.ai_policy import (
     rebind_ai_policy_scope,
     refresh_active_ai_policy_scope,
 )
-from mindroom.budgets.pricing import model_prices
 from mindroom.config.models import (
     fallback_references,
     split_model_reference,
@@ -481,7 +480,6 @@ def _fallback_chain(
     """
     bound_scope = current_ai_policy_scope()
     chain: list[ChainModel] = []
-    prices = model_prices(config)
     for reference in fallback_references(config.models, model_name) if references is None else references:
         # Built once per chain, on its first failover, and logged at debug since that happens per request.
         build = cache(
@@ -496,19 +494,10 @@ def _fallback_chain(
                 bound_scope=bound_scope,
             ),
         )
-        model = config.models[reference]
-        identity = model_identity(model)
-        priced = prices.get((identity.provider, identity.id))
-        thresholds = {
-            tier.above_input_tokens
-            for pricing in (model.pricing, priced.pricing if priced is not None else None)
-            if pricing is not None
-            for tier in pricing.tiers
-        }
         chain.append(
             ChainModel(
                 reference,
-                model.context_window,
+                config.models[reference].context_window,
                 build,
                 cooldown_key=_cooldown_key(
                     config,
@@ -516,7 +505,6 @@ def _fallback_chain(
                     runtime_paths=runtime_paths,
                     execution_identity=execution_identity,
                 ),
-                pricing_thresholds=tuple(sorted(thresholds)),
             ),
         )
     return tuple(chain)

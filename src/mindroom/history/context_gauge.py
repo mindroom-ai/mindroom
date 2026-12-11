@@ -31,7 +31,7 @@ __all__ = [
     "ChildMeterLimits",
     "ContextMeterTelemetry",
     "context_gauge",
-    "should_emit_periodic_meter",
+    "should_size_meter",
 ]
 
 _Tier = Literal[0, 50, 80]
@@ -88,7 +88,7 @@ def context_gauge(
     since_last_meter: float = 0.0,
 ) -> Message | None:
     """Return an append-only notice on a new threshold, after three answers, or after two minutes."""
-    if not _can_append(request.without_optional_tail(), model, staged_input=staged_input):
+    if not _can_append(request, model, staged_input=staged_input):
         return None
     price_seen: set[str] | None = set() if pricing is not None and pricing.tiers else None
     periodic_due, seen, boundary = _meter_history(
@@ -124,29 +124,12 @@ def context_gauge(
     )
     text = _METER_PREFIX + " | ".join(filter(None, parts))
     notice = runtime_enrichment_message(key=CONTEXT_GAUGE_KEY, text=text, event="notice")
-    return notice if _notice_fits(request, model, request_size.tokens, notice, ceiling, next_cliff) else None
-
-
-def _notice_fits(
-    request: ModelRequest,
-    model: ModelProvider,
-    tokens: int,
-    notice: Message,
-    ceiling: int | None,
-    next_cliff: int | None,
-) -> bool:
-    if ceiling is None and next_cliff is None:
-        return True
-    added = count(model.token_counter, notice.get_content_string(), upper_bound=True)
-    if ceiling is not None and tokens + added > ceiling:
-        return False
-    if next_cliff is None:
-        return True
-    # Include provider framing or merging with the previous user/tool block, not just notice text.
-    start = len(request.messages) - 1 - (request.optional_tail_id is not None)
-    with_notice = request.with_meter_notice(notice)
-    delta = model.request_tokens(with_notice, start=start) - model.request_tokens(request, start=start)
-    return tokens + max(added, delta) <= next_cliff
+    if ceiling is not None or next_cliff is not None:
+        added = count(model.token_counter, notice.get_content_string(), upper_bound=True)
+        total = request_size.tokens + added
+        if (ceiling is not None and total > ceiling) or (next_cliff is not None and total > next_cliff):
+            return None
+    return notice
 
 
 def _append_ceiling(request: ModelRequest, model: ModelProvider, ceiling: int | None) -> int | None:
@@ -161,22 +144,21 @@ def _append_ceiling(request: ModelRequest, model: ModelProvider, ceiling: int | 
     return ceiling
 
 
-def should_emit_periodic_meter(
+def should_size_meter(
     request: ModelRequest,
     model: ModelProvider,
     *,
+    pricing: ModelPricing | None = None,
     staged_input: bool = False,
     since_last_meter: float = 0.0,
 ) -> bool:
-    """Check whether a request merits even anchor-only sizing when thresholds are disabled."""
-    return (
-        _can_append(request, model, staged_input=staged_input)
-        and _meter_history(
-            request,
-            model,
-            since_last_meter=since_last_meter,
-        )[0]
-    )
+    """Check whether an appendable request merits anchor-only sizing when compaction is off."""
+    if not _can_append(request, model, staged_input=staged_input):
+        return False
+    # New tool output can cross a pricing threshold even when the last request was small.
+    if pricing is not None and pricing.tiers:
+        return True
+    return _meter_history(request, model, since_last_meter=since_last_meter)[0]
 
 
 def _can_append(request: ModelRequest, model: ModelProvider, *, staged_input: bool) -> bool:

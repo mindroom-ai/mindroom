@@ -478,10 +478,7 @@ class _DailyUsageAccumulator:
         *,
         source_path: str,
     ) -> None:
-        retained = _retained_request_totals(run, models)
-        requests = _reconciled_provider_totals(run, models, retained or [])
-        if requests is None and retained is not None and _requests_reconcile(retained, totals, models):
-            requests = retained
+        requests = _reconciled_requests(run, totals, models)
         if requests is not None:
             counted_models: set[tuple[str, str]] = set()
             for index, (created_at, model_key, request_totals) in enumerate(
@@ -568,8 +565,8 @@ class _RequestUsageAccumulator:
             # Usage stored before per-run snapshots has no request detail.
             self.unavailable_sources.add(row.source.path_label)
         for run, totals, models in entries:
-            requests = _retained_request_totals(run, models)
-            if requests is None or not _requests_reconcile(requests, totals, models):
+            requests = _reconciled_requests(run, totals, models)
+            if requests is None:
                 self.unavailable_sources.add(row.source.path_label)
             else:
                 self.requests.extend(
@@ -605,19 +602,28 @@ class _RequestUsageAccumulator:
 type _DatedRequest = tuple[int | float, tuple[str, str], TokenCounts]
 
 
-def _reconciled_provider_totals(
+def _reconciled_requests(
     run: UsageRunNode,
+    totals: TokenCounts,
     models: Mapping[tuple[str, str], TokenCounts],
-    retained: list[_DatedRequest],
 ) -> list[_DatedRequest] | None:
-    """Use attempt boundaries, keeping completion dates for matching ordinary request rows."""
+    """Prefer reconciled attempt boundaries, then fall back to reconciled retained requests."""
+    retained = _retained_request_totals(run, models)
+    attempts = _provider_request_totals(run, retained or [])
+    for requests in (attempts, retained):
+        if requests and _requests_reconcile(requests, totals, models):
+            return requests
+    return None
+
+
+def _provider_request_totals(run: UsageRunNode, retained: list[_DatedRequest]) -> list[_DatedRequest] | None:
+    """Read dated attempt counters, keeping completion dates for matching ordinary request rows."""
     if not run.provider_calls:
         return None
     dates: defaultdict[tuple[tuple[str, str], TokenCounts], deque[int | float]] = defaultdict(deque)
     for created_at, key, tokens in sorted(retained, key=lambda row: row[0]):
         dates[key, tokens].append(created_at)
     calls = {call.provider_attempt_id: call for call in run.provider_calls}
-    by_model: dict[tuple[str, str], TokenCounts] = {}
     requests = []
     for call in sorted(calls.values(), key=lambda call: call.started_at):
         if call.tokens is None or call.tokens == TokenCounts():
@@ -629,10 +635,7 @@ def _reconciled_provider_totals(
             datetime.fromtimestamp(call.started_at, tz=UTC)
         except (OverflowError, OSError, ValueError):
             return None
-        by_model[key] = by_model.get(key, TokenCounts()) + call.tokens
         requests.append((_request_date(call, dates.get((key, call.tokens))), key, call.tokens))
-    if not requests or by_model != models:
-        return None
     # When the sources describe the same requests, use their retained dates regardless of dispatch timing.
     if Counter((key, tokens) for _, key, tokens in requests) == Counter((key, tokens) for _, key, tokens in retained):
         return retained

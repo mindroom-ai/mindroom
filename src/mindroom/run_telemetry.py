@@ -131,7 +131,11 @@ def project_turn_usage(
     metrics = turn_usage(prior, team_run_usage(record.metrics, (member.metrics for member in members)))
     cost, unknown, calls = price_run_usage(
         metrics,
-        (*earlier_calls, *(call for run in (*members, record) for call in run.provider_calls)),
+        (
+            *record.prior_provider_calls,
+            *earlier_calls,
+            *(call for run in (*members, record) for call in run.provider_calls),
+        ),
         model_provider=record.model_provider or model_provider,
         model_id=record.model or model_id,
         prices=model_prices(config),
@@ -281,19 +285,15 @@ def _usd(amount: float | None) -> Decimal | None:
 
 @dataclass(slots=True)
 class TurnTelemetry:
-    """Collect content-free terminal facts; the latest root replaces everything except earlier provider calls."""
+    """Collect content-free terminal facts from the latest root run snapshot."""
 
     config: Config
     model_name: str | None
     budget_fallback_from: str | None
     run: RunTelemetry | None = field(default=None, init=False)
     routing_metadata: dict[str, Any] | None = None
+    # Recovered before a restarted turn has a live record to carry the calls.
     earlier_calls: tuple[ProviderCall, ...] = ()
-
-    async def observe_approval_resume(self, record: AnyRunRecord, store: ConversationStore) -> None:
-        """Seed a resumed turn with the earlier attempts and the run that paused."""
-        self.earlier_calls = await prior_approval_provider_calls(record, store)
-        self.observe(record)
 
     def observe(self, record: AnyRunRecord) -> None:
         """Observe a root snapshot, which already owns the team's member records."""
@@ -305,7 +305,6 @@ class TurnTelemetry:
                 self.config,
                 model_name=self.model_name,
                 budget_fallback_from=self.budget_fallback_from,
-                earlier_calls=self.run.provider_calls if self.run is not None else self.earlier_calls,
                 include_subagents=True,
             )
         except Exception:

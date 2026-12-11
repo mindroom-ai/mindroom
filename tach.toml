@@ -1784,6 +1784,7 @@ depends_on = [
     "mindroom.reply_scope",
     "mindroom.response_turn",
     "mindroom.run_storage",
+    "mindroom.run_telemetry",
     "mindroom.tool_jobs.consumption",
     "mindroom.tool_jobs.execution_scope",
     "mindroom.tool_jobs.settings",
@@ -6688,6 +6689,7 @@ depends_on = [
     "mindroom.providers.registry",
     "mindroom.response_turn",
     "mindroom.run_storage",
+    "mindroom.run_telemetry",
     "mindroom.tool_jobs.consumption",
     "mindroom.tool_jobs.execution_scope",
     "mindroom.tool_jobs.notices",
@@ -13799,7 +13801,6 @@ depends_on = [
     "mindroom.tool_jobs.runtime",
     "mindroom.delegation.parent_updates",
     "mindroom.agent_loop.build",
-    "mindroom.ai_run_metadata",
     "mindroom.delegation.job_approvals",
     "mindroom.delegation.workers",
     "mindroom.tool_system.context_bound_streams",
@@ -14175,7 +14176,6 @@ visibility = ["mindroom.providers.anthropic.prompt_cache", "mindroom.providers.c
 [[modules]]
 path = "mindroom.providers.registry"
 depends_on = [
-    "mindroom.budgets.pricing",
     "mindroom.requester_identity",
     "mindroom.providers.identity",
     "mindroom.token_counting.families",
@@ -16361,6 +16361,7 @@ visibility = [
     "mindroom.budgets.pricing",
     "mindroom.usage.stats",
     "mindroom.usage.stats_storage",
+    "mindroom.api.composer",
 ]
 
 [[modules]]
@@ -17648,6 +17649,7 @@ depends_on = [
     "mindroom.providers.registry",
     "mindroom.requester_identity",
     "mindroom.tool_system.worker_routing",
+    "mindroom.usage.legacy_usage_storage",
 ]
 visibility = ["mindroom.api.client_api"]
 

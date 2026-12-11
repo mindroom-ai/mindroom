@@ -92,7 +92,6 @@ if TYPE_CHECKING:
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest, ModelSelected, StopReason
     from mindroom.llm.runs import AnyRunRecord
-    from mindroom.llm.usage import ProviderCall
     from mindroom.participation import ParticipationGate
     from mindroom.run_storage import RunStorage
     from mindroom.teams.members import BuiltTeam
@@ -128,7 +127,6 @@ class HookTurn:
     memory_copy: Path | None = None
     history_inputs: HistoryPreparationInputs | None = None
     on_usage_updated: TurnProgressHook | None = None
-    prior_provider_calls: tuple[ProviderCall, ...] = ()
     on_login_fallback: Callable[[ModelSelected], None] | None = None
     allow_tool_output_pruning: bool = True
     pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION
@@ -202,7 +200,7 @@ def agent_loop_hooks(
     # First, so a delegated child's usage shows before a compaction the request may wait for.
     hooks = replace(
         hooks,
-        before_request=(child_usage_hook(turn.config, earlier_calls=turn.prior_provider_calls), *hooks.before_request),
+        before_request=(child_usage_hook(turn.config), *hooks.before_request),
         optional_input=optional_input,
         after_turn=(*after_turn, *hooks.after_turn),
     )
@@ -375,7 +373,6 @@ def _loop_hooks(
             on_handoff_folded=clear_turn_start_job_notes,
             show_tool_limit=show_tool_limit,
             child_limits=_child_meter_limits,
-            earlier_calls=turn.prior_provider_calls,
         ),
     )
     checkpoint = checkpoint_hooks(turn.storage, on_saved=acknowledge_saved_run) if turn.checkpoints else None

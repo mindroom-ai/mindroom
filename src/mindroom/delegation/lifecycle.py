@@ -193,7 +193,6 @@ class ChildRunObservation:
     # ends, a cut-off one too; what an attempt that hands over no terminal record, such as a cancelled one, used is
     # read here. Another run's loop in this context, such as a turn one of the child's tools runs, never replaces it.
     running: RunRecord | None = None
-    earlier_calls: tuple[ProviderCall, ...] = ()
     # Keep the original chunks for redaction at the listener: a credential can span multiple text deltas.
     activity: str | None = ""
     # The ID the child's turn carries in its hooks and tool calls, also across a continuation that starts a new run.
@@ -599,6 +598,8 @@ async def retained_child_own_usage(
             child_execution_identity(child),
         )
 
+    if response.prior_provider_calls:
+        return _child_own_usage(response, config)
     earlier_calls = await prior_provider_calls(storage, child.session_id, response.metadata, include_members=False)
     return _child_own_usage(response, config, earlier_calls=earlier_calls)
 
@@ -641,7 +642,7 @@ def _child_own_usage(
     provider, model_id = record.model_provider, record.model
     cost, unknown, _ = price_run_usage(
         usage,
-        (*earlier_calls, *record.provider_calls),
+        (*record.prior_provider_calls, *earlier_calls, *record.provider_calls),
         model_provider=provider,
         model_id=model_id,
         prices=model_prices(config),
@@ -658,7 +659,7 @@ def _record_child_spend(
     record: RunRecord,
     config: Config,
 ) -> None:
-    _, cost, unknown = _child_own_usage(record, config, earlier_calls=observation.earlier_calls)
+    _, cost, unknown = _child_own_usage(record, config)
     budget.record_spend(observation.child.delegation_id, cost, is_child=True, unknown=unknown)
 
 
@@ -702,7 +703,7 @@ def receiving_budget_status(
     return status
 
 
-def child_usage_hook(config: Config, *, earlier_calls: tuple[ProviderCall, ...] = ()) -> BeforeRequestHook:
+def child_usage_hook(config: Config) -> BeforeRequestHook:
     """Return the loop hook that publishes what a child's turn has used so far before each request of its run.
 
     The loop has counted every request that ended by then in the run's record, so a request's usage shows once the
@@ -716,7 +717,6 @@ def child_usage_hook(config: Config, *, earlier_calls: tuple[ProviderCall, ...] 
         if observation is None or not observation.owns(record):
             return SendRequest()
         observation.running = record
-        observation.earlier_calls = earlier_calls
         _publish_usage(observation, config)
         # The next hook can fold away these reports; retain the actual provider peak, not estimated request size.
         peak = _message_context_peak(state.messages)
@@ -835,7 +835,7 @@ def _publish_usage(observation: ChildRunObservation, config: Config) -> None:
     if observation.owns(record):
         _publish(
             observation.child.delegation_id,
-            lambda feed: feed.usage(*_child_own_usage(record, config, earlier_calls=observation.earlier_calls)[:2]),
+            lambda feed: feed.usage(*_child_own_usage(record, config)[:2]),
         )
 
 

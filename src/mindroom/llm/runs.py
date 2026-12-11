@@ -335,6 +335,8 @@ class _RunRecordCommon:
     # The content a resumed run carried from its pause, set by the resume (``resumed_record``); the loop joins what the
     # model writes since to it. Never stored, so a loaded record has none.
     carried_content: str | None = field(default=None, compare=False, repr=False)
+    # Provider calls from earlier attempts of this turn; transient (never stored, so a loaded record has none).
+    prior_provider_calls: tuple[ProviderCall, ...] = field(default=(), compare=False, repr=False)
 
     @property
     def model_calls_before_resume(self) -> int:

@@ -457,6 +457,31 @@ def test_run_reconciles_calls_by_billable_tokens_not_dollars(remainder: int, exp
     assert (replay, unknown) == (1.2, False)
 
 
+def test_duplicate_without_tokens_does_not_reprice_the_run_remainder() -> None:
+    tokens = TokenCounts(input_tokens=120_000)
+    settled = ProviderCall(
+        provider_attempt_id="request",
+        provider="openai",
+        model_id="long",
+        outcome="completed",
+        started_at=0,
+        duration_ms=1,
+        cost_usd=1.2,
+        tokens=tokens,
+    )
+    later = replace(settled, tokens=None, cost_usd=None)
+
+    cost, unknown, calls = price_run_usage(
+        RunMetrics(tokens=tokens),
+        (settled, later),
+        model_provider="openai",
+        model_id="long",
+        prices={("openai", "long"): PricedModel(LONG_CONTEXT, True)},
+    )
+
+    assert (cost, unknown, calls) == (1.2, False, (settled,))
+
+
 def test_a_tiered_alias_is_not_lost_to_an_equally_weighted_flat_alias() -> None:
     config = Config(
         models={
