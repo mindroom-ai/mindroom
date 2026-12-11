@@ -109,10 +109,8 @@ async def test_drain_batches_dispatch_refusal_and_failed_deliveries(paths: Runti
         assert timer.cancelled()
         await target.drain()
 
-    assert logs[0]["event"] == "matrix_http_delivery_failed"
-    assert logs[0]["log_level"] == "debug"
-    assert logs[0]["error_type"] == "OlmToDeviceError"
-    assert logs[1:] == [
+    assert logs == [
+        {"event": "matrix_http_delivery_failed", "log_level": "debug", "error_type": "OlmToDeviceError"},
         {"event": "matrix_http_refusal_delivery_failed", "log_level": "debug", "error_type": "OlmToDeviceError"},
         _failure_summary(
             "warning",
@@ -163,7 +161,7 @@ async def test_dispatch_failure_buckets_use_elapsed_time_without_exception_detai
 
     target = MatrixHttpTarget(app, EPOCH)
     bot = make_bot(target, paths)
-    with capture_logs() as logs:
+    with capture_logs(processors=[merge_contextvars]) as logs, bound_contextvars(path="/private/path", user_id=USER_ID):
         for _ in range(2):
             await bot.receive(GET_REQUEST)
             assert bot.reply()["error"]["code"] == code
