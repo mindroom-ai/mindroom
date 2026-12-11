@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from html import unescape
 from time import time
 from typing import TYPE_CHECKING, Literal
@@ -107,6 +107,8 @@ def context_gauge(
     if not new_tier and not price_parts and not periodic_due:
         return None
     ceiling = _append_ceiling(request, model, fold_trigger if fold_trigger is not None else limit)
+    if next_cliff is not None:
+        ceiling = min(ceiling, next_cliff) if ceiling is not None else next_cliff
     if ceiling is not None and request_size.tokens >= ceiling:
         return None
     snapshot = telemetry()
@@ -124,12 +126,43 @@ def context_gauge(
     )
     text = _METER_PREFIX + " | ".join(filter(None, parts))
     notice = runtime_enrichment_message(key=CONTEXT_GAUGE_KEY, text=text, event="notice")
-    if ceiling is not None or next_cliff is not None:
-        added = count(model.token_counter, notice.get_content_string(), upper_bound=True)
-        total = request_size.tokens + added
-        if (ceiling is not None and total > ceiling) or (next_cliff is not None and total > next_cliff):
-            return None
+    if ceiling is not None and not _notice_fits(
+        request,
+        request_size,
+        model,
+        notice,
+        ceiling,
+        check_rendered=next_cliff is not None,
+    ):
+        return None
     return notice
+
+
+def _notice_fits(
+    request: ModelRequest,
+    size: RequestSize,
+    model: ModelProvider,
+    notice: Message,
+    ceiling: int,
+    *,
+    check_rendered: bool,
+) -> bool:
+    text = notice.get_content_string()
+    if not check_rendered:
+        return size.tokens + count(model.token_counter, text, upper_bound=True) <= ceiling
+    # A cliff check needs the tokenizer: the rendered estimate otherwise falls back to characters / 4.
+    added = model.token_counter.estimate(text)
+    if added is None or size.tokens + added > ceiling:
+        return False
+    # Measure the candidate on the primary route so any separators or merged blocks are included.
+    metered = replace(request, messages=(*request.messages, notice))
+    tokens = model.request_tokens(metered, start=size.anchor_index or 0)
+    if size.anchor_context is not None:
+        tokens += size.anchor_context.tokens
+    elif size.reported:
+        # After pruning, a usage-based size can survive without a directly matching answer.
+        tokens += size.tokens - model.request_tokens(request)
+    return tokens <= ceiling
 
 
 def _append_ceiling(request: ModelRequest, model: ModelProvider, ceiling: int | None) -> int | None:

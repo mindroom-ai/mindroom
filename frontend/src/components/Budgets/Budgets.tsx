@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Save, Wallet } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -65,6 +65,7 @@ function UsdInput({
   onCommit,
   className,
   readOnly,
+  disabledReason,
 }: {
   label: string;
   value: number | null | undefined;
@@ -72,7 +73,9 @@ function UsdInput({
   onCommit: (value: number | undefined) => void;
   className?: string;
   readOnly?: boolean;
+  disabledReason?: string;
 }) {
+  const descriptionId = useId();
   const [text, setText] = useState(value == null ? "" : String(value));
   useEffect(() => {
     const parsed = parseUsd(text);
@@ -84,24 +87,33 @@ function UsdInput({
   }, [value]);
   const invalid = parseUsd(text) === null;
   return (
-    <Input
-      inputMode="decimal"
-      aria-label={label}
-      aria-invalid={invalid}
-      value={text}
-      placeholder={placeholder}
-      readOnly={readOnly}
-      className={cn("aria-invalid:border-destructive", className)}
-      onChange={(event) => {
-        setText(event.target.value);
-        const parsed = parseUsd(event.target.value);
-        if (parsed !== null) onCommit(parsed);
-      }}
-      // An invalid amount is never committed, so leaving the field shows the amount that will be saved.
-      onBlur={() => {
-        if (invalid) setText(value == null ? "" : String(value));
-      }}
-    />
+    <>
+      <Input
+        inputMode="decimal"
+        aria-label={label}
+        aria-invalid={invalid}
+        aria-describedby={disabledReason ? descriptionId : undefined}
+        value={text}
+        placeholder={placeholder}
+        readOnly={readOnly}
+        disabled={!!disabledReason}
+        className={cn("aria-invalid:border-destructive", className)}
+        onChange={(event) => {
+          setText(event.target.value);
+          const parsed = parseUsd(event.target.value);
+          if (parsed !== null) onCommit(parsed);
+        }}
+        // An invalid amount is never committed, so leaving the field shows the amount that will be saved.
+        onBlur={() => {
+          if (invalid) setText(value == null ? "" : String(value));
+        }}
+      />
+      {disabledReason && (
+        <p id={descriptionId} className="mt-1 text-xs text-muted-foreground">
+          {disabledReason}
+        </p>
+      )}
+    </>
   );
 }
 
@@ -553,6 +565,15 @@ function ModelPricesCard({
                           value={model.pricing?.[field]}
                           placeholder={
                             field.startsWith("cache") ? "= input" : "-"
+                          }
+                          disabledReason={
+                            (field === "cache_read" ||
+                              field === "cache_write") &&
+                            model.pricing?.tiers?.some(
+                              (tier) => tier[field] == null,
+                            )
+                              ? "Set this rate for every tier in YAML first."
+                              : undefined
                           }
                           className="w-full sm:w-24"
                           onCommit={(value) =>

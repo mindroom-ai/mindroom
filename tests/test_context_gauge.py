@@ -24,7 +24,7 @@ from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import CONTEXT_GAUGE_KEY, MEDIA_FOLLOW_UP_TEXT, Message, is_context_gauge_message
 from mindroom.llm.prompt_cache import ELASTIC_PROMPT_CACHE, PromptCachePolicy, PromptCacheState, PromptCacheStatus
-from mindroom.llm.provider import Capabilities, ModelRequest, NativeCompactionReplay
+from mindroom.llm.provider import Capabilities, ModelRequest, NativeCompactionReplay, TokenCounter
 from mindroom.model_usage import ContextTokens
 from tests.fakes.scripted_model import ScriptedModel
 from tests.history_helpers import record_native_checkpoint
@@ -554,3 +554,8 @@ def test_pricing_cliffs_report_each_approach_and_crossing_once_without_consuming
 @pytest.mark.parametrize("size", [99_999, 100_000, 199_999, 200_000])
 def test_even_a_periodic_meter_cannot_push_the_request_across_a_pricing_cliff(size: int) -> None:
     assert _meter(*_PERIODIC, size=RequestSize(size, True), pricing=_CLIFFS, limit=400_000) is None
+
+
+def test_meter_does_not_guess_at_rendered_headroom_when_the_tokenizer_is_unavailable() -> None:
+    model = ScriptedModel([], token_counter=TokenCounter(estimate=lambda _: None))
+    assert _meter(*_PERIODIC, size=RequestSize(99_700, True), pricing=_CLIFFS, model=model, limit=None) is None
