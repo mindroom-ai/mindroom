@@ -20,12 +20,14 @@ import nio
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from fastapi.testclient import TestClient
 from nio.durable import DurableSyncConfig, open_durable_sync
 from nio.durable.transport import Transport
 from nio.store.database import DefaultStore, SqliteStore
 from structlog.testing import capture_logs
 from yarl import URL
 
+from mindroom.api import config_lifecycle, main
 from mindroom.constants import (
     ACTING_REQUESTER_KEY,
     CONFIG_CONFIRMATION_REACTION_KEY,
@@ -60,10 +62,57 @@ from mindroom.turn_restrictions import (
     TurnRestrictions,
 )
 from tests.support.delivery import legacy_default_store_client
+from tests.support.matrix_http import matrix_http_client, matrix_identity
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
     from pathlib import Path
+
+_CLIENT_SESSIONS_HEALTH_PATH = "/api/client-sessions/health"
+_CLIENT_ORIGIN = "https://chat.example.org"
+
+
+def test_client_sessions_health_is_public_and_independent_of_matrix_sync(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The direct probe succeeds without credentials or reading Matrix sync health."""
+    sync_health = Mock(side_effect=AssertionError("The liveness probe must not read Matrix sync health"))
+    monkeypatch.setattr(main, "get_matrix_sync_health_snapshot", sync_health)
+
+    response = TestClient(main.app, base_url="https://mindroom.example.org").get(_CLIENT_SESSIONS_HEALTH_PATH)
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/json"
+    assert response.json() == {"status": "ok", "service": "mindroom"}
+    assert response.headers["cache-control"] == "no-store"
+    sync_health.assert_not_called()
+
+
+@pytest.mark.parametrize(("origin", "allowed"), [(_CLIENT_ORIGIN, True), ("https://other.example.org", False)])
+def test_client_sessions_health_cors(
+    origin: str,
+    allowed: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Simple cross-origin GETs use the client allowlist without enabling credentials."""
+    paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path,
+        process_env={"MINDROOM_COMPUTER_ALLOWED_ORIGINS": json.dumps([_CLIENT_ORIGIN])},
+    )
+    monkeypatch.setattr(config_lifecycle.require_api_state(main.app).snapshot, "runtime_paths", paths)
+
+    client = TestClient(main.app, base_url="https://mindroom.example.org")
+    response = client.get(_CLIENT_SESSIONS_HEALTH_PATH, headers={"Origin": origin, "Accept": "application/json"})
+
+    assert response.status_code == 200
+    assert response.headers.get("access-control-allow-origin") == (origin if allowed else None)
+    assert "access-control-allow-credentials" not in response.headers
+
+
+def test_client_sessions_health_is_not_exposed_over_matrix_http() -> None:
+    """Even authenticated Matrix HTTP callers cannot reach the direct probe."""
+    client = matrix_http_client(main.client_api_app, matrix_identity("@alice:example.org"))
+    assert client.get(_CLIENT_SESSIONS_HEALTH_PATH).status_code == 404
 
 
 @pytest.mark.parametrize(
