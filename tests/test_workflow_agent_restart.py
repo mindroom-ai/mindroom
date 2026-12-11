@@ -21,6 +21,7 @@ from mindroom.delegation import continuation
 from mindroom.delegation.background import delegation_child
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.llm.messages import is_context_gauge_message
+from mindroom.llm.usage import Decoded
 from mindroom.script_runs import manager as manager_module
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.models import ScriptRunState
@@ -372,6 +373,10 @@ async def test_recovery_settles_a_pending_timeout_cancellation(
         assert node.error == {"kind": "timeout", "message": agent_nodes._TIMED_OUT}
 
 
+async def _missing_child_evidence(*_args: object, **_options: object) -> Decoded[None]:
+    return Decoded(None)
+
+
 @pytest.mark.asyncio
 async def test_agent_that_cannot_be_continued_and_left_no_record_is_indeterminate(
     stack: WorkflowStack,
@@ -381,10 +386,7 @@ async def test_agent_that_cannot_be_continued_and_left_no_record_is_indeterminat
     await _working(stack, after_append=True)
     await _restarted(stack, continued=False)
 
-    async def missing(*_args: object, **_options: object) -> None:
-        return None
-
-    monkeypatch.setattr(agent_nodes, "read_child_run", missing)
+    monkeypatch.setattr(agent_nodes, "read_child_evidence", _missing_child_evidence)
 
     with pytest.raises(NodeFailed) as stopped:
         await stack.result("@0", "agent", _PROMPT)
@@ -403,7 +405,7 @@ async def test_agent_whose_record_is_missing_at_the_restart_is_not_sent_its_prom
         return None
 
     monkeypatch.setattr(continuation, "read_child_run", missing)
-    monkeypatch.setattr(agent_nodes, "read_child_run", missing)
+    monkeypatch.setattr(agent_nodes, "read_child_evidence", _missing_child_evidence)
     await _restarted(stack, calls(tool_call("append", "c2", line="a")), answer("done"))
 
     with pytest.raises(NodeFailed) as stopped:

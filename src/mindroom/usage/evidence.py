@@ -104,16 +104,18 @@ class BillableEvidence:
 
     def exportable_requests(self) -> tuple[tuple[BillablePiece, ...], bool]:
         """Return proven, dated requests from a reconciled run and whether they cover all its usage."""
-        if not self.attempts_complete or any(attempt.partial for attempt in self.attempts):
+        if not self.attempts_complete:
             return (), False
         pieces = tuple(self.pieces())
         by_model = _totals_by_model(pieces)
         if not pieces or by_model != dict(self.models) or sum(by_model.values(), _ZERO) != self.totals:
             return (), False
+        complete_attempts = tuple(attempt for attempt in self.attempts if not attempt.partial)
+        eligible = chain(chain.from_iterable(attempt.pieces for attempt in complete_attempts), self.residual)
         requests = tuple(
-            p for p in pieces if p.boundary == "request" and p.created_at is not None and "unknown" not in p.model
+            p for p in eligible if p.boundary == "request" and p.created_at is not None and "unknown" not in p.model
         )
-        return requests, len(requests) == len(pieces)
+        return requests, len(requests) == len(pieces) and len(complete_attempts) == len(self.attempts)
 
 
 def usage_model_key(provider: str | None, model: str | None) -> ModelKey:

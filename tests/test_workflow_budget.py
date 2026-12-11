@@ -37,6 +37,7 @@ from mindroom.delegation.lifecycle import (
 from mindroom.delegation.storage import probe_child_storage
 from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.llm.provider import TurnCompleted
+from mindroom.llm.usage import Decoded
 from mindroom.matrix.event_types import WORKFLOW_QUESTION_CONTENT_KEY, WORKFLOW_RUN_CONTENT_KEY
 from mindroom.script_runs import manager as manager_module
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
@@ -920,13 +921,14 @@ async def test_recovery_does_not_rebill_receipts_in_posted_snapshot(
     )
     request = {"prompt": "Delegate and report"}
 
-    async def read_unavailable(*_args: object, **_kwargs: object) -> None:
+    async def read_unavailable(*_args: object, **_kwargs: object) -> Decoded[None]:
         if posting == "unreadable-store":
             msg = "Unreadable child turn"
             raise OSError(msg)
+        return Decoded(None)
 
     with monkeypatch.context() as patch:
-        patch.setattr(agent_nodes, "read_child_run", read_unavailable)
+        patch.setattr(agent_nodes, "read_child_evidence", read_unavailable)
         patch.setattr(stack.engine, "settle_node", _hold_node_settlement)
         if posting.startswith("released-"):
             patch.setattr(agent_nodes, "write_turn_usage", _hold_node_settlement)

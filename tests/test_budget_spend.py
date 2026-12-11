@@ -895,6 +895,8 @@ def test_retained_tiers_price_requests_not_daily_totals(
     ("logical_input", "calls_with_tokens", "expected", "exported_inputs"),
     [
         pytest.param(150, ((150, 10), (150, 0)), 0.0016, (), id="completed-plus-interrupted"),
+        pytest.param(150, ((150, 10), (None, 0)), 0.00085, (150,), id="interrupted-without-tokens"),
+        pytest.param(300, ((150, 10), (150, 0)), 0.00032, (150,), id="interrupted-with-reconciled-tokens"),
         pytest.param(200_000, ((120_000, 0),), 0.68, (120_000,), id="exact-call-plus-bounded-residual"),
         pytest.param(0, ((150, 0),), 0.00075, (), id="attempt-only"),
     ],
@@ -902,7 +904,7 @@ def test_retained_tiers_price_requests_not_daily_totals(
 def test_live_and_scans_keep_attempts_alongside_logical_usage(
     tmp_path: Path,
     logical_input: int,
-    calls_with_tokens: tuple[tuple[int, int], ...],
+    calls_with_tokens: tuple[tuple[int | None, int], ...],
     expected: float,
     exported_inputs: tuple[int, ...],
 ) -> None:
@@ -921,9 +923,13 @@ def test_live_and_scans_keep_attempts_alongside_logical_usage(
             provider=key[0],
             model_id=key[1],
             outcome="completed" if i == 0 and logical_input else "interrupted",
-            started_at=NOW.timestamp(),
+            started_at=NOW.timestamp() + i,
             duration_ms=1000,
-            tokens=TokenCounts(input_tokens=in_tokens, output_tokens=out_tokens).with_totals(),
+            tokens=(
+                None
+                if in_tokens is None
+                else TokenCounts(input_tokens=in_tokens, output_tokens=out_tokens).with_totals()
+            ),
         )
         for i, (in_tokens, out_tokens) in enumerate(calls_with_tokens)
     ]
