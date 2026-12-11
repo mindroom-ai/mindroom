@@ -164,7 +164,7 @@ async def test_publish_control_socket_preserves_error_when_scratch_cleanup_fails
         monkeypatch.context() as patch,
         socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener,
     ):
-        patch.setattr(socket_holder_cli.os, "rmdir", fail_rmdir)
+        patch.setattr(os, "rmdir", fail_rmdir)
         with pytest.raises(OSError, match="Control path must not be a symlink or other non-socket file"):
             socket_holder_cli._publish_control_socket(listener, str(control_socket))
 
