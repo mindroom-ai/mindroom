@@ -160,7 +160,7 @@ async def test_real_client_api_profile_triggers_plugins_composer_and_dictation(
     target = MatrixHttpTarget(create_client_api_app(room.app), EPOCH)
     bot = make_bot(target, room.paths, user=ALICE)
     provider = ScriptedProvider(steps=["Hello!"])
-    monkeypatch.setattr(registry, "build_composer_model_provider", lambda *_args, **_kwargs: provider)
+    monkeypatch.setattr(registry, "_build_composer_model_provider", lambda *_args, **_kwargs: provider)
     for path in (
         f"/api/rooms/{API_ROOM}/agents/{room.ids['assistant']}/profile",
         f"/api/rooms/{API_ROOM}/triggers",

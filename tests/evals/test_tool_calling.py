@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 import json
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import partial
+from threading import Event
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
 import pytest
 
+from evals.tool_calling import run
 from evals.tool_calling.cases import CASES, CASES_BY_ID, CallTrace, EvalCase, _v_calc
 from evals.tool_calling.harness import CaseResult, _collect_traces, evaluate_case, has_shell_argv_syntax
 from evals.tool_calling.run import resolve_provider, run_cli
@@ -524,6 +527,39 @@ async def test_eval_fails_when_the_last_request_hits_the_output_limit() -> None:
     assert result.error is not None
     assert "output token limit while reasoning" in result.error
     assert len(provider.requests) == result.turns == 3
+
+
+@pytest.mark.asyncio
+async def test_run_cli_keeps_provider_temp_root_alive_until_cancelled_build_finishes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Construction runs off-loop, and cancellation waits for it before cleaning up its directory."""
+    loop = asyncio.get_running_loop()
+    entered: asyncio.Future[Path] = loop.create_future()
+    release, finished = Event(), Event()
+
+    def resolve(*_args: object, tmp_dir: Path, **_kwargs: object) -> _ScriptedProvider:
+        loop.call_soon_threadsafe(entered.set_result, tmp_dir.parent)
+        assert release.wait(timeout=5), "the event loop did not release the provider build"
+        assert tmp_dir.parent.is_dir()
+        finished.set()
+        return _ScriptedProvider([])
+
+    monkeypatch.setattr(run, "resolve_provider", resolve)
+    task = asyncio.create_task(run_cli(["--model", "local:test"]))
+    try:
+        root = await asyncio.wait_for(asyncio.shield(entered), timeout=5)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        assert root.is_dir()
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert task.cancelled()
+    assert finished.is_set()
+    assert not root.exists()
 
 
 @pytest.mark.asyncio

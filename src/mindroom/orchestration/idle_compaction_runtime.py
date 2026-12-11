@@ -315,8 +315,7 @@ class IdleCompactionService:
         redactions = partial(bot.redacted_history_events_for_room, room)
 
         with entity_ai_policy_scope(config, entity):
-            model = await asyncio.to_thread(
-                provider_registry.build_model_provider,
+            model = await provider_registry.abuild_model_provider(
                 config,
                 paths,
                 model_name,

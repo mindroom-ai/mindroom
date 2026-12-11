@@ -3466,6 +3466,67 @@ async def test_shutdown_fences_and_drains_compaction_preparation(
 
 
 @pytest.mark.asyncio
+async def test_shutdown_fences_compaction_dispatch_after_provider_build(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A shutdown that begins during provider construction prevents the first inference request."""
+    config, paths = _learner(tmp_path)
+    runner = _runner(paths)
+    markdown = _oversized_recent_skill(_skills_root(config, paths))
+    original = markdown.read_bytes()
+    building, release = asyncio.Event(), Event()
+    model = ScriptedModel([])
+    builder = _pause_compaction_step(MagicMock(return_value=model), building, release)
+    monkeypatch.setattr(provider_registry, "build_model_provider", builder)
+    monkeypatch.setattr(runner_module, "review_conversation", AsyncMock(return_value=True))
+
+    await _complete_compaction_review(runner, config, "first")
+    [(_, task)] = runner._compactions.values()
+    try:
+        await asyncio.wait_for(building.wait(), timeout=5)
+        runner.begin_shutdown()
+    finally:
+        release.set()
+    await task
+    await runner.stop()
+    assert not model.requests
+    assert markdown.read_bytes() == original
+
+
+@pytest.mark.asyncio
+async def test_compaction_reports_cancelled_when_fenced_during_provider_build(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A closed dispatch fence is a normal cancellation outcome, not task cancellation or a planning error."""
+    config, paths = _learner(tmp_path)
+    skills_root = _skills_root(config, paths)
+    _oversized_recent_skill(skills_root)
+    fenced = Event()
+    model = ScriptedModel([])
+
+    def build(*_args: object, **_kwargs: object) -> ScriptedModel:
+        fenced.set()
+        return model
+
+    monkeypatch.setattr(provider_registry, "build_model_provider", build)
+    outcome = await auto_compact.compact_recent_oversized_skill(
+        config,
+        paths,
+        "mind",
+        skills_root=skills_root,
+        model_name="default",
+        session_id="session",
+        identity=None,
+        can_apply=lambda: not fenced.is_set(),
+        timeout_seconds=5,
+    )
+    assert outcome.status == "cancelled"
+    assert not model.requests
+
+
+@pytest.mark.asyncio
 async def test_reload_drains_applied_compaction_and_preserves_workspace_cooldown(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
