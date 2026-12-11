@@ -473,6 +473,7 @@ async def _execute_child(
         model_name=child.model_name,
         storage=RunStorage(store, session, child_scope(child)),
         user_id=identity.requester_id,
+        execution_identity=identity,
         # A job asks for its child's approvals and resumes each paused row once, so nothing settles from that row and
         # the resume checkpoints as the child's fresh run does: a crash then keeps its work for its continuation.
         checkpoints=job_owns_execution(),

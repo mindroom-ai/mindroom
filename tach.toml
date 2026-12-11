@@ -5406,7 +5406,6 @@ depends_on = [
     "mindroom.history.summary_input",
     "mindroom.llm",
     "mindroom.native_compaction",
-    "mindroom.providers.identity",
     "mindroom.providers.names",
     "mindroom.providers.registry",
     "mindroom.token_counting.counts",

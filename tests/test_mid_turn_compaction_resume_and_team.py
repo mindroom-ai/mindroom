@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -23,12 +24,14 @@ from mindroom.agent_loop.spec import RunContext
 from mindroom.approval.resume import ResumeDecisions, ResumeRunner, forward_resume, resume_from_session
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.main import Config
+from mindroom.config.models import ModelConfig
 from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
 from mindroom.history.replay import configured_replay_plan
 from mindroom.history.request_messages import TurnMessages, build_request, replayed_history
 from mindroom.history.storage import new_scope_session
 from mindroom.history.summary_message import is_compaction_summary
 from mindroom.history.types import CompactionOutcome
+from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.events import RunFinished
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import TurnCompleted
@@ -36,6 +39,7 @@ from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks
 from mindroom.media_inputs import MediaInputs
+from mindroom.providers import registry
 from mindroom.response_turn import CompletedApprovalRun, ResponsePausedForApproval
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -43,6 +47,7 @@ from mindroom.session_storage.store import persist_to
 from mindroom.session_storage.summary_rows import folded_tool_call_ids
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from mindroom.usage.stats import collect_admin_usage
 from mindroom.usage.storage import COMPACTED_REQUESTS_METADATA_KEY, run_usage_snapshot
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
@@ -83,6 +88,7 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ModelRequest, StreamEvent
     from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from tests.fakes.scripted_model import ScriptStep
 
 # Metadata a follow-up after an approval resume seeds from the resumed run, including that run's folded usage.
@@ -96,6 +102,29 @@ def summary_calls(monkeypatch: pytest.MonkeyPatch) -> SummaryCalls:
     monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", calls)
     install_model_providers(monkeypatch, {"summary": summary_model()})
     return calls
+
+
+def _personal_fallback(config: Config, monkeypatch: pytest.MonkeyPatch) -> tuple[Mock, ScriptedModel]:
+    alias = "personal-summary"
+    compaction = config.defaults.compaction
+    assert compaction is not None
+    compaction.fallback_model = alias
+    config.models[alias] = ModelConfig(provider="codex", id="gpt-6.2-sol", context_window=100_000)
+    refusal = ModelSafeguardRefusal(provider="openai", usage=MessageMetrics())
+    primary = summary_model(refusal, provider="openai")
+    fallback = summary_model("Summary from personal fallback", model_id="gpt-6.2-sol", provider="codex")
+    install_model_providers(monkeypatch, {"summary": primary, alias: fallback})
+    build_model = Mock(wraps=registry.build_model_provider)
+    monkeypatch.setattr(registry, "build_model_provider", build_model)
+    return build_model, fallback
+
+
+def _fallback_identities(build_model: Mock) -> list[ToolExecutionIdentity | None]:
+    return [
+        call.kwargs["execution_identity"]
+        for call in build_model.call_args_list
+        if call.args[2:] == ("personal-summary",)
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -297,24 +326,27 @@ async def test_folded_request_usage_survives_approval_resume(
 async def test_resumed_run_compacts_before_its_first_request_from_its_paused_response_size(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    summary_calls: SummaryCalls,
 ) -> None:
-    """The response that paused reported a request near the window, so the resume compacts before its first request.
-
-    The resume's first request extends the paused response's request by that response and the approved result, so it
-    is sized from the reported 999,900 tokens and exceeds the 1,000,000 window minus the reserve.
-    """
+    """The paused request size triggers compaction on resume, using the original requester's personal fallback."""
     model = _PausingLoop(
         tool_rounds=5,
         usage=lambda number: MessageMetrics(tokens=TokenCounts(input_tokens=999_900 if number == 5 else 10)),
     )
     agent = _resumable(tmp_path, monkeypatch, model, context_window=1_000_000)
-
+    identity = build_requester_execution_identity(
+        agent_name="test_agent",
+        runtime_paths=agent.runtime_paths,
+        requester_id="@requester:test",
+    )
     paused = await _pause(agent)
-    assert summary_calls.inputs == []
-    await _resume(agent, paused)
+    build_model, fallback = _personal_fallback(agent.config, monkeypatch)
+    # A persisted approval resumes on a build made from the live settings.
+    build = replace(agent.build, history_settings=agent.config.resolve_scope("test_agent").history_settings)
+    runner = replace(agent.runner(), build=build, execution_identity=identity, user_id=identity.requester_id)
+    await forward_resume(runner.events(paused, _approved(paused)), None, paused=paused)
 
-    assert len(summary_calls.inputs) == 1
+    assert _fallback_identities(build_model) == [identity]
+    assert len(fallback.requests) == 1
     assert len(model.requests) == 6
     assert len(_summaries(model.requests[5].messages)) == 1
 
@@ -503,6 +535,36 @@ def _first_compacted(model: ScriptedModel) -> ModelRequest:
 
 def _contents(request: ModelRequest) -> list[str]:
     return [str(message.content) for message in request.messages]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("squad_probe")
+@pytest.mark.parametrize("member", [False, True], ids=["leader", "member"])
+async def test_team_mid_turn_compaction_builds_personal_fallback_with_turn_identity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    member: bool,
+) -> None:
+    team = squad_turn(
+        tmp_path,
+        monkeypatch,
+        leader=[*_delegations(1 if member else 4), answer("Done")],
+        writer=(
+            [*(calls(tool_call("dig", f"dig-{n}")) for n in range(5)), answer("Dug.")] if member else _big_answers(4)
+        ),
+        context_window=4000,
+    )
+    assert team.identity is not None
+    expected = replace(team.identity, agent_name="writer") if member else team.identity
+    build_model, fallback = _personal_fallback(team.config, monkeypatch)
+
+    assert (await team.respond()).endswith("Done")
+
+    assert _fallback_identities(build_model) == [expected]
+    assert len(fallback.requests) == 1
+    [summary] = _summaries(_first_compacted(team.models["writer-model" if member else "default"]).messages)
+    assert "Summary from personal fallback" in summary.get_content_string()
 
 
 @pytest.mark.asyncio

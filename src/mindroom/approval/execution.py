@@ -381,6 +381,7 @@ async def _continue_persisted_agent(  # noqa: C901, PLR0912, PLR0915 - settle th
         model_name=model_name,
         storage=storage,
         user_id=continuation.requester_id,
+        execution_identity=continuation.execution_identity,
         steering=True,
         replay_stored_history=not continuation.history_replay_disabled,
         continue_after_text=continue_after_text,

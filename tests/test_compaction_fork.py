@@ -53,6 +53,7 @@ from mindroom.history.types import HistoryPreparationInputs, ScopeSummary
 from mindroom.hooks.enrichment import is_transient_context
 from mindroom.llm.errors import (
     MALFORMED_TOOL_CALL,
+    QUOTA_EXHAUSTED,
     AuthenticationFailed,
     ContextWindowExceeded,
     ModelSafeguardRefusal,
@@ -90,6 +91,7 @@ from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.media_inputs import MediaInputs
 from mindroom.prompts import CODEX_DEFAULT_INSTRUCTIONS, COMPACTION_SUMMARY_PROMPT
 from mindroom.providers.openai.build import ProviderRuntime, build_provider
+from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.guidance_retry import guidance_retry_stream
 from mindroom.providers.pipeline.prompt_hold import prompt_hold_path
 from mindroom.providers.pipeline.wrapped import WrappedProvider
@@ -1770,6 +1772,45 @@ async def test_fork_fallback_refusal_and_timeout_budget() -> None:
             await summarize_runs(summarizer, None, runs, fork=fork)
         assert len(xml_primary.requests) == 1
         assert any(entry.get("fork_fallback_reason") == expected_reason for entry in logs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        AuthenticationFailed("bad key", provider="openai"),
+        ProviderError("no quota", provider="openai", code=QUOTA_EXHAUSTED),
+    ],
+    ids=["auth", "quota"],
+)
+async def test_warm_fork_reserves_the_outer_fallback_for_xml(error: ProviderError) -> None:
+    primary = summary_model(error, error, model_id=_ID.id, provider=_ID.provider, default=None)
+    fallback = summary_model("Fallback summary", model_id="outer-fallback", provider="openai", default=None)
+    chain = (ChainModel("fallback", None, lambda: fallback, "fork-outer-backup"),)
+    wrapped = WrappedProvider(
+        primary,
+        partial(fallback_stream, model_name="primary", chain=chain, cooldown_key=f"fork-primary:{error}"),
+    )
+    run = _warm_run(primary, ModelRequest(messages=()), 1_000)
+    fork = SummaryFork(
+        RequestSizer(wrapped, "openai"),
+        ModelRequest(messages=(*_SYS, *run.messages)),
+        100_000,
+        4_096,
+        False,
+    )
+    summarizer = replace(
+        _summarizer(wrapped, fallback=fallback),
+        reserved_fallbacks=frozenset({("openai", "outer-fallback")}),
+    )
+
+    assert await summarize_runs(summarizer, None, [run], fork=fork) == ("Fallback summary", "fallback")
+    assert is_transient_context(primary.requests[0].messages[-1].content)
+    [request] = fallback.requests
+    assert "<new_conversation>" in request.messages[-1].get_content_string()
+    assert not request.portable_replay  # Direct XML dispatch, not the primary model's provider fallback.
+    if isinstance(error, AuthenticationFailed):
+        assert len(primary.requests) == 1
 
 
 @pytest.mark.asyncio

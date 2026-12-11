@@ -35,7 +35,6 @@ from mindroom.llm.errors import (
 from mindroom.logging_config import get_logger
 from mindroom.native_compaction import checkpoint_tail, iter_readable_checkpoints, replay_basis
 from mindroom.providers import registry as provider_registry
-from mindroom.providers.identity import model_identity
 from mindroom.providers.names import serving_model_key
 from mindroom.timing import timed
 from mindroom.token_counting.counts import count
@@ -104,7 +103,7 @@ class Summarizer:
         if self.before_request is not None:
             self.before_request()
 
-    def begin_attempt(self, model_name: str) -> None:
+    def _begin_attempt(self, model_name: str) -> None:
         """Check that the caller is still active and record the model dispatching the request."""
         self.check_request_allowed()
         self._note_model_attempt(model_name)
@@ -168,13 +167,6 @@ def _model_key(identity: ModelIdentity) -> tuple[str, str]:
     return serving_model_key(identity.provider, identity.id)
 
 
-def _candidate_key(config: Config, name: str, bound: ModelProvider | None = None) -> tuple[str, str] | None:
-    if bound is not None:
-        return _model_key(bound.identity)
-    configured = config.models.get(name)
-    return _model_key(model_identity(configured)) if configured is not None else None
-
-
 def load_summarizer(
     execution_plan: ResolvedHistoryExecutionPlan,
     history_settings: ResolvedHistorySettings,
@@ -199,19 +191,16 @@ def load_summarizer(
         raise SummaryBudgetExceededError(_FOCUS_BUDGET_ERROR)
     primary = plan.compaction_model_name
     active_config = active_config or config
-    models: list[SummaryModel] = []
+    models: dict[tuple[str, str], SummaryModel] = {}
     primary_error: Exception | None = None
     load = partial(_load_compaction_model, config, runtime_paths, execution_identity=execution_identity)
     with refresh_active_ai_policy_scope(config):
         candidates = _compaction_candidates(plan, config, active_config, active_model, steer, input_budget)
-        for name, budget, bound in candidates:
+        for index, (name, budget, bound) in enumerate(candidates):
             try:
                 provider = bound if bound is not None else load(name)
-                cfg = (active_config if bound is not None else config).models.get(name)
-                keeps = bool(cfg and cfg.reasoning and cfg.reasoning.default == "off")
-                models.append(SummaryModel(provider, name, budget, keeps))
             except Exception as exc:
-                if name == primary:
+                if index == 0:
                     # Keep an AI policy denial fail-closed; only a dedicated summary model can be replaced at load.
                     if plan.active_model_name == primary or len(candidates) == 1 or isinstance(exc, AIPolicyError):
                         raise
@@ -224,22 +213,37 @@ def load_summarizer(
                     model_name=name,
                     error=failure_text(exc),
                 )
+                continue
+            # Deduplicate serving routes only after their aliases load and pass policy checks.
+            key = _model_key(provider.identity)
+            if (prior := models.get(key)) is not None:
+                if prior.name == primary and name == history_settings.compaction_config.fallback_model:
+                    logger.warning(
+                        "Compaction fallback resolves to the primary serving model; skipping duplicate fallback",
+                        compaction_model=primary,
+                        fallback_model=name,
+                    )
+                continue
+            cfg = (active_config if bound is not None else config).models.get(name)
+            keeps = bool(cfg and cfg.reasoning and cfg.reasoning.default == "off")
+            models[key] = SummaryModel(provider, name, budget, keeps)
     if not models:
         assert primary_error is not None
         raise primary_error
+    first, *fallbacks = models.values()
     return Summarizer(
-        models[0],
+        first,
         config.get_prompt("COMPACTION_SUMMARY_PROMPT") + steer,
         plan.compaction_timeout_seconds,
         history_settings,
         session_id,
         scope,
         on_usage,
-        fallbacks=tuple(models[1:]),
+        fallbacks=tuple(fallbacks),
         on_model_attempt=on_model_attempt,
         focus_tokens=plan.summary_input_budget_tokens - input_budget,
         # The outer loop owns these routes' input budgets, retries, and later chunks.
-        reserved_fallbacks=frozenset(_model_key(model.model.identity) for model in models[1:]),
+        reserved_fallbacks=frozenset(_model_key(fallback.model.identity) for fallback in fallbacks),
     )
 
 
@@ -252,7 +256,6 @@ def _compaction_candidates(
     input_budget: int,
 ) -> list[tuple[str, int, ModelProvider | None]]:
     candidates: list[tuple[str, int, ModelProvider | None]] = [(plan.compaction_model_name, input_budget, None)]
-    seen = [(plan.compaction_model_name, _candidate_key(config, plan.compaction_model_name))]
     # Without an implicit candidate, a known window is too small; an unknown window does not cap the authored budget.
     active_budget = next(
         (c.input_budget_tokens for c in plan.compaction_fallbacks if not c.authored),
@@ -278,22 +281,8 @@ def _compaction_candidates(
         elif bound is None:
             continue
         budget = focused_summary_budget(budget, steer)
-        if budget < COMPACTION_SUMMARY_MIN_INPUT_TOKENS:
-            continue
-        key = _candidate_key(config, name, bound)
-        for earlier, prior in seen:
-            same_route = key == prior if key is not None and prior is not None else name == earlier
-            if same_route:
-                if candidate.authored:
-                    logger.warning(
-                        "Compaction fallback resolves to the primary serving model; skipping duplicate fallback",
-                        compaction_model=earlier,
-                        fallback_model=name,
-                    )
-                break
-        else:
+        if budget >= COMPACTION_SUMMARY_MIN_INPUT_TOKENS:
             candidates.append((name, budget, bound))
-            seen.append((name, key))
     return candidates
 
 
@@ -346,7 +335,7 @@ def _serving_model(
 
 def _fork_fallback_reason(state: ChunkState, identity: ModelIdentity, error: Exception) -> str:
     # Fork eligibility matches the primary identity, but dispatch can select an inner fallback.
-    if isinstance(error, ModelSafeguardRefusal):
+    if isinstance(error, (AuthenticationFailed, ModelSafeguardRefusal)):
         state.record_failure(identity, error)
     reason = (
         "timeout"
@@ -384,6 +373,10 @@ async def _try_fork_summary(
             model_name=state.current_model.name,
         )
         return None
+    overrides = fork_request.overrides
+    exclusions = (
+        overrides.excluded_fallbacks if state.fork_only else summarizer.reserved_fallbacks.union(state.failed_models)
+    )
     # A fork-only call cannot make progress when even the minimum replay wrapper will not fit.
     await _check_summary_budget("", max_summary_tokens if state.fork_only else None, model)
 
@@ -412,11 +405,11 @@ async def _try_fork_summary(
         log(event, **fields, **toks, duration_ms=_elapsed_ms(started), **extra, model_name=name)
         return name, identity
 
-    summarizer.begin_attempt(state.current_model.name)
+    summarizer._begin_attempt(state.current_model.name)
     try:
         summary = await request_compaction_summary(
             model=fork.sizer.model,
-            request=fork_request,
+            request=replace(fork_request, overrides=replace(overrides, excluded_fallbacks=exclusions)),
             timeout_seconds=summarizer.timeout_seconds,
             on_usage=on_usage,
             reject_tool_calls=True,
@@ -426,9 +419,9 @@ async def _try_fork_summary(
     except WarmCacheUnavailableError as exc:
         log_outcome("Compaction fork skipped", info=True, compaction_strategy="skipped", fork_skip_reason=str(exc))
         return None
-    except (AuthenticationFailed, asyncio.CancelledError):
-        raise
     except Exception as exc:
+        if isinstance(exc, AuthenticationFailed) and (state.fork_only or not state.fallbacks):
+            raise
         if state.fork_only:
             log_outcome("Compaction fork failed", compaction_strategy="fork", error=failure_text(exc))
             raise
@@ -469,20 +462,24 @@ type _XmlInput = tuple[str, list[AnyRunRecord], _SummarySource]
 type _XmlBuilder = Callable[[int, Callable[[str], int]], Awaitable[_XmlInput]]
 
 
-async def _find_xml_fallback(
+async def _switch_to_xml_fallback(
     st: ChunkState,
     build: _XmlBuilder,
     current: _XmlInput | None,
-) -> tuple[SummaryModel, _XmlInput] | None:
+) -> _XmlInput | None:
     while st.fallbacks:
         model, st.fallbacks = st.fallbacks[0], st.fallbacks[1:]
         if _model_key(model.model.identity) in st.failed_models:
             continue
         if current is not None and await asyncio.to_thread(model.estimate, current[0]) <= model.input_budget_tokens:
-            return model, current
-        rebuilt = await build(model.input_budget_tokens, model.estimate)
-        if rebuilt[0]:
-            return model, rebuilt
+            xml = current
+        else:
+            xml = await build(model.input_budget_tokens, model.estimate)
+        if xml[0]:
+            st.current_model = model
+            st.shrunk_budget_tokens = None
+            st.limit_xml_retry = False
+            return xml
     return None
 
 
@@ -520,15 +517,12 @@ async def _start_xml_chunk(
     source: _SummarySource,
     summarizer: Summarizer,
 ) -> tuple[int, _XmlInput]:
-    # A refused primary is tried with XML only if no distinct outer fallback can fit.
+    # Prefer a distinct XML fallback after a refusal or authentication failure in the fork.
     if (
         _model_key(st.current_model.model.identity) in st.failed_models
-        and (fork_fallback := await _find_xml_fallback(st, build, None)) is not None
+        and (fork_fallback := await _switch_to_xml_fallback(st, build, None)) is not None
     ):
-        st.current_model, initial = fork_fallback
-        st.limit_xml_retry = False
-        st.shrunk_budget_tokens = None
-        return st.current_model.input_budget_tokens, initial
+        return st.current_model.input_budget_tokens, fork_fallback
 
     estimator = st.current_model.estimate
     full_budget = budget = st.current_model.input_budget_tokens
@@ -542,12 +536,12 @@ async def _start_xml_chunk(
         )
         budget = min(budget, max(st.shrunk_budget_tokens, first_tokens))
     initial = await build(budget, estimator)
-    if (
-        not initial[0]
-        and summarizer.focus_tokens
-        and (await build(full_budget + summarizer.focus_tokens, estimator))[0]
-    ):
-        raise SummaryBudgetExceededError(_FOCUS_BUDGET_ERROR)
+    if not initial[0]:
+        # A later model may fit the same accumulated summary and remaining runs without losing work.
+        if (fallback := await _switch_to_xml_fallback(st, build, None)) is not None:
+            return st.current_model.input_budget_tokens, fallback
+        if summarizer.focus_tokens and (await build(full_budget + summarizer.focus_tokens, estimator))[0]:
+            raise SummaryBudgetExceededError(_FOCUS_BUDGET_ERROR)
     return budget, initial
 
 
@@ -602,7 +596,7 @@ async def _summarize_xml_chunk(  # noqa: PLR0915
             "summary_input_budget_tokens": budget,
             "timeout_seconds": summarizer.timeout_seconds,
         }
-        summarizer.begin_attempt(summary_model.name)
+        summarizer._begin_attempt(summary_model.name)
         started = asyncio.get_running_loop().time()
         logger.info("Compaction summary chunk request", **fields)
         selections: list[ModelSelected] = []
@@ -654,10 +648,10 @@ async def _summarize_xml_chunk(  # noqa: PLR0915
             st.record_failure(summary_model.model.identity, exc)
             attempted_models.clear()
             current = xml if budget == summary_model.input_budget_tokens else None
-            fallback = await _find_xml_fallback(st, build, current)
-            if fallback is None:
+            fallback_xml = await _switch_to_xml_fallback(st, build, current)
+            if fallback_xml is None:
                 raise
-            fb, xml = fallback
+            fb, xml = st.current_model, fallback_xml
             logger.info(
                 "Compaction summary failed; switching to fallback model",
                 session_id=summarizer.session_id,
@@ -667,10 +661,8 @@ async def _summarize_xml_chunk(  # noqa: PLR0915
                 fallback_model=fb.name,
                 fallback_summary_input_budget_tokens=fb.input_budget_tokens,
             )
-            st.current_model = fb
             budget = fb.input_budget_tokens
             attempt, retry = 1, default_retry
-            st.shrunk_budget_tokens = None
             min_tokens = await minimum_tokens()
             continue
         logger.info(

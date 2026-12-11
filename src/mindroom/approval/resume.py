@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ModelRequest, ModelSelected
     from mindroom.llm.runs import AnyRunRecord, RunRecord
     from mindroom.run_storage import RunStorage
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 type ResumeEvents = Callable[[RunEvent], None]
 
@@ -271,6 +272,7 @@ class ResumeRunner:
     model_name: str
     storage: RunStorage
     user_id: str | None
+    execution_identity: ToolExecutionIdentity | None = None
     turn_recorder: TurnRecorder | None = None
     replay_stored_history: bool = True
     steering: bool = False
@@ -317,6 +319,7 @@ class ResumeRunner:
                 storage=self.storage,
                 replay_plan=self._replay_plan,
                 prompt_id=None,
+                execution_identity=self.execution_identity,
                 turn_recorder=self.turn_recorder,
                 checkpoints=self.checkpoints,
                 continue_after_text=self.continue_after_text,

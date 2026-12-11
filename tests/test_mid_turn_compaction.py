@@ -3498,6 +3498,7 @@ async def test_gauge_inside_message_limit_replays_in_the_responses_prefix(
 async def test_strict_continuation_gauge_waits_for_user_boundary_and_replays_once(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    summary_calls: SummaryCalls,
 ) -> None:
     config, paths = _meter_config(tmp_path)
     config.agents["test_agent"].tools = ["calculator", "compact_context"]
@@ -3511,8 +3512,8 @@ async def test_strict_continuation_gauge_waits_for_user_boundary_and_replays_onc
         identity=ModelIdentity(provider="OpenAI", id=config.models["default"].id),
         capabilities=Capabilities(strict_tool_continuation=True),
     )
-    # Keep this gauge test uncompacted: the summary route is unavailable and the active alias is the same target.
-    config.models["summary"].id = config.models["default"].id
+    # Keep the replay prefix intact even when compaction is attempted at the next user boundary.
+    summary_calls.fail = True
     install_model_providers(monkeypatch, {"default": model})
 
     def size(_self: RequestSizer, request: ModelRequest, **_kwargs: object) -> RequestSize:

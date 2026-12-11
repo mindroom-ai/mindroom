@@ -76,6 +76,7 @@ class ResolvedExactTeamMembers:
     model_names: dict[str, str]
     plugins: ConfigPlugins = field(repr=False, compare=False)
     build: Callable[[str, str], AgentBuild] = field(repr=False, compare=False)
+    execution_identity: ToolExecutionIdentity | None = None
 
 
 @with_ai_policy_scope(
@@ -163,6 +164,7 @@ async def resolve_exact_team_members(
         model_names=model_names,
         plugins=plugins,
         build=build,
+        execution_identity=execution_identity,
     )
 
 
@@ -274,6 +276,7 @@ def _member_build(
     model_name = members.model_names[agent_name]
     build = members.build(agent_name, model_name)
     as_member = _as_member(build.spec.id, model_name)
+    identity = members.execution_identity
     turn = HookTurn(
         config=config,
         runtime_paths=runtime_paths,
@@ -281,6 +284,7 @@ def _member_build(
         storage=None,
         replay_plan=None,
         prompt_id=None,
+        execution_identity=replace(identity, agent_name=agent_name) if identity is not None else None,
     )
 
     def new_hooks() -> LoopHooks:
