@@ -864,9 +864,7 @@ def unreadable_turn_usage(
     """Keep what is known about dispatched work, using the same own and receipt keys as a readable turn."""
     attempt = node.attempt if attempt is None else attempt
     own = None if child is None else _snapshot_own_cost(child)
-    entry: dict[str, object] = {"cost_usd": own, "cost_unknown": True}
-    if unreadable:
-        entry["cost_unreadable"] = True
+    entry: dict[str, object] = {"cost_usd": own, "cost_unknown": True, "cost_unreadable": unreadable}
     if own is not None:
         entry["provider_calls"] = []  # Own spend only; the unavailable record supplies no call details.
     usage: _TurnUsage = [(int(node.links.get("turn", 1)), attempt, entry)]

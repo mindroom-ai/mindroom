@@ -364,7 +364,7 @@ async def test_failed_node_reruns_on_resume_as_a_new_job(
     if before_run:
         assert not model.requests
         assert DELEGATION_VETOED_KEY not in first.adapter
-        assert stack.tree_usage_entries() == [{"cost_usd": None, "cost_unknown": True}]
+        assert stack.tree_usage_entries() == [{"cost_usd": None, "cost_unknown": True, "cost_unreadable": False}]
     await stack.end_attempt(ScriptRunState.FAILED)
     await stack.resume(stack.run_id)
     stack.child_script(answer("ok"))

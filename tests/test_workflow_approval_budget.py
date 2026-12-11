@@ -940,9 +940,10 @@ async def test_open_approval_refuses_when_a_sibling_outcome_becomes_unreadable(
     ("turn", "used"),
     [
         (1, {"cost_usd": 0.60, "cost_unknown": True}),
+        (1, {"cost_usd": None, "cost_unknown": True}),
         ("cut:legacy", {"cost_usd": 0.60, "cost_unknown": True, "mutation_unknown": True}),
     ],
-    ids=["inclusive", "earlier-turn"],
+    ids=["inclusive", "indeterminate-null", "earlier-turn"],
 )
 async def test_restarted_approval_preserves_legacy_unreadable_spend(
     gated: WorkflowStack,
@@ -960,11 +961,12 @@ async def test_restarted_approval_preserves_legacy_unreadable_spend(
 
     await gated.kill()
     summary = gated.store.usage_summary(run.run_id)
-    assert summary.totals["cost_usd"] == pytest.approx(0.60)
-    assert summary.has_unreadable_usage
+    assert summary.totals["cost_usd"] == pytest.approx(0.0 if used["cost_usd"] is None else 0.60)
     await gated.continue_agents()
+    await gated.until(lambda: len(cards.asked) == 2 or gated.node_job("@0").status == "failed")
 
     assert cards.asked == ["held"]
+    assert summary.has_unreadable_usage
     assert await cards.decision("held") == "denied"
     await settle_agent(gated.engine, run, _node(gated), run.epoch, block=False)
     await _assert_unstarted_approval_failed(gated)
@@ -1037,6 +1039,8 @@ async def test_failed_sibling_blocks_approval_only_if_it_started(
 
     if restart:
         await gated.kill()
+    assert gated.tree_usage_entries() == [{"cost_usd": None, "cost_unknown": True, "cost_unreadable": started}]
+    assert gated.store.usage_summary(gated.run_id).has_unreadable_usage is started
     gated.child_script(answer("sent"))
     if restart:
         await gated.continue_agents()

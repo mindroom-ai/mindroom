@@ -156,7 +156,8 @@ class UsageSummary:
 
 
 # LEGACY_COMPAT: Unreadable agent-turn fallbacks; last legacy release v2026.12.374.
-# Legacy format: Numbered cost_usd/cost_unknown rows included receipts; earlier turns added mutation_unknown.
+# Legacy format: Numbered cost_usd/cost_unknown rows held either a null cost or spend including receipts;
+# earlier turns added mutation_unknown.
 # Handling: Preserve unreadability (now explicit in cost_unreadable); do not rebill inclusive receipts.
 # Coverage: tests/test_workflow_budget.py::test_recovery_does_not_rebill_receipts_in_posted_snapshot
 # and tests/test_workflow_approval_budget.py::test_restarted_approval_preserves_legacy_unreadable_spend.
@@ -164,6 +165,14 @@ def _inclusive_turn_usage(usage: dict[str, object]) -> bool:
     return (
         usage.keys() == {"cost_usd", "cost_unknown"} and usage["cost_unknown"] is True and usage["cost_usd"] is not None
     )
+
+
+def _legacy_unreadable_turn_usage(turn: str, usage: dict[str, object]) -> bool:
+    if usage.get("cost_unknown") is not True:
+        return False
+    if turn.isdecimal():
+        return usage.keys() == {"cost_usd", "cost_unknown"}
+    return usage.keys() == {"cost_usd", "cost_unknown", "mutation_unknown"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -1000,19 +1009,16 @@ class WorkflowRunStore:
         for row in rows:
             used = json.loads(row["usage_json"])
             all_entries.append(used)
-            has_unreadable_usage |= used.get("cost_unreadable") is True
             if attempt is None or row["attempt"] == attempt:
                 attempt_entries.append(used)
             if current_generations is None or current_generations.get(row["key"]) == row["generation"]:
                 by_key.setdefault(row["key"], []).append(used)
             by_generation.setdefault((row["key"], row["generation"]), []).append(used)
             turn = str(row["turn"])
+            has_unreadable_usage |= used.get("cost_unreadable") is True or _legacy_unreadable_turn_usage(turn, used)
             turn_keys[row["key"], row["generation"]].add(turn)
             if turn.isdecimal() and _inclusive_turn_usage(used):
                 inclusive_turn_keys.add((row["key"], row["generation"], turn))
-                has_unreadable_usage = True
-            elif used.keys() == {"cost_usd", "cost_unknown", "mutation_unknown"} and used["cost_unknown"] is True:
-                has_unreadable_usage = True
             if "sub:" not in turn and (cost := used.get("cost_usd")) is not None:
                 turn_costs.append(cost)
         totals = sum_usage(all_entries)
