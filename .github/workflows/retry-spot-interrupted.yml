@@ -44,6 +44,7 @@ jobs:
           import os
           import re
           import sys
+          from http.client import HTTPException, HTTPResponse
           from urllib.error import HTTPError, URLError
           from urllib.parse import urlencode
           from urllib.request import Request, urlopen
@@ -144,7 +145,11 @@ jobs:
                       if not remaining and response.read(1):
                           print(f"Job {job_id} log exceeds the read cap; ignoring it.", file=sys.stderr)
                           return ""
-              except (HTTPError, URLError, TimeoutError, OSError) as error:
+                      # Sized reads may return EOF with Content-Length bytes still outstanding.
+                      if isinstance(response, HTTPResponse) and response.length:
+                          print(f"Job {job_id} log ended before its declared Content-Length; ignoring it.", file=sys.stderr)
+                          return ""
+              except (HTTPException, HTTPError, URLError, TimeoutError, OSError) as error:
                   # Do not print exception URLs or messages; they may contain signed query parameters.
                   detail = f"HTTP {error.code}" if isinstance(error, HTTPError) else type(error).__name__
                   print(f"Could not read job {job_id} log ({detail}).", file=sys.stderr)

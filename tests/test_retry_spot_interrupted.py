@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from http.client import HTTPResponse
 from io import BytesIO
 from typing import Any
 from unittest.mock import Mock
@@ -317,6 +318,35 @@ def test_spot_retry_reads_a_bounded_log_tail(
     else:
         assert len(tail.encode()) == tail_size
         assert action == "rerun-failed-jobs"
+
+
+@pytest.mark.parametrize("chunked", [False, True], ids=["content-length", "chunked"])
+@pytest.mark.parametrize("truncated", [False, True], ids=["complete", "truncated"])
+def test_spot_retry_requires_a_complete_http_log_body(
+    spot_retry_for_pull_request: dict[str, Any],
+    capsys: pytest.CaptureFixture[str],
+    chunked: bool,
+    truncated: bool,
+) -> None:
+    """A shutdown marker in an incomplete HTTP response is not evidence from the log tail."""
+    if chunked:
+        header = b"Transfer-Encoding: chunked"
+        body = f"{len(_SHUTDOWN_LINE):x}\r\n".encode() + _SHUTDOWN_LINE + b"\r\n"
+        if not truncated:
+            body += b"0\r\n\r\n"
+    else:
+        header = f"Content-Length: {len(_SHUTDOWN_LINE) + int(truncated)}".encode()
+        body = _SHUTDOWN_LINE
+    socket = Mock()
+    socket.makefile.return_value = BytesIO(b"HTTP/1.1 200 OK\r\n" + header + b"\r\n\r\n" + body)
+    with HTTPResponse(socket) as response:
+        response.begin()
+        script = spot_retry_for_pull_request
+        script["urlopen"].side_effect = [response]
+        tail = script["fetch_job_log_tail"](f"/repos/{_REPO}", 314)
+
+    assert tail == ("" if truncated else _SHUTDOWN_LINE.decode())
+    assert bool(capsys.readouterr().err) == truncated
 
 
 def test_spot_retry_does_not_forward_authorization_to_log_storage(spot_retry_for_pull_request: dict[str, Any]) -> None:
