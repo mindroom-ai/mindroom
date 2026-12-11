@@ -400,6 +400,22 @@ def test_retained_fallback_does_not_rebill_a_workflow_scope() -> None:
     assert budget.total_spend_usd == pytest.approx(0.35)
 
 
+def test_retained_fallback_charges_only_the_shortfall_under_a_live_workflow() -> None:
+    """A partially represented subtotal can exhaust the run cap without rebilling live spend."""
+    budget = RunCostBudget(0.65, child_budget_fraction=1)
+    budget.register_child("parent", None, None)
+    budget.record_spend("parent", 0.15, is_child=True)
+    budget.register_workflow_scope("workflow:resumed", parent="parent", explicit_cap_usd=None)
+    budget.register_child("workflow-node", "parent", None, cap_parent="workflow:resumed")
+    budget.record_spend("workflow-node", 0.45, is_child=True)
+
+    for _ in range(2):
+        budget.restore_child_receipts("parent", {}, unknown=True, retained_fallback_usd=0.55)
+        assert budget.total_spend_usd == pytest.approx(0.70)
+        assert budget.remaining_run_usd == 0
+        assert budget.remaining_for_child("workflow:resumed") == 0
+
+
 def test_zero_retained_fallback_does_not_make_unknown_spend_priced() -> None:
     """A fallback snapshot with no known receipt dollars doesn't establish a priced zero."""
     budget = RunCostBudget(1)

@@ -306,7 +306,7 @@ class RunCostBudget:
         unknown: bool,
         retained_fallback_usd: float | None = None,
     ) -> None:
-        """Restore inclusive receipts only for settled subtrees not already represented in the ledger."""
+        """Restore missing descendant receipts, treating any retained subtotal as a spend floor."""
         fallback_key = f"{parent}:retained"
         for budget, _ in self._ledgers():
             with budget._lock:
@@ -315,17 +315,19 @@ class RunCostBudget:
                     budget._unknown_sources.add(source)
                 else:
                     budget._unknown_sources.discard(source)
+                budget._child_spend.pop(fallback_key, None)
+                budget._parents.pop(fallback_key, None)
+                budget._branch.pop(fallback_key, None)
                 if retained_fallback_usd is None:
-                    budget._child_spend.pop(fallback_key, None)
-                    budget._parents.pop(fallback_key, None)
-                    budget._branch.pop(fallback_key, None)
                     restored = receipts
-                elif any(
-                    budget._parents.get(key) == parent for key in (*budget._child_spend, *budget._workflow_scopes)
-                ):
-                    continue  # This turn's receipts are already represented.
                 else:
-                    restored = {fallback_key: retained_fallback_usd} if retained_fallback_usd else {}
+                    represented = sum(
+                        usd
+                        for key, usd in budget._child_spend.items()
+                        if key != parent and parent in budget._ancestors(key)
+                    )
+                    shortfall = retained_fallback_usd - represented
+                    restored = {fallback_key: shortfall} if shortfall > 0 else {}
                 for key, usd in restored.items():
                     if key in budget._branch or key in budget._workflow_scopes:
                         continue
