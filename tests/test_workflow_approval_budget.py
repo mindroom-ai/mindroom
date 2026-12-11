@@ -113,7 +113,6 @@ async def _pause_with_billed_predecessor(
     node_cap: bool,
 ) -> tuple[DelegationChild, RunRecord]:
     child, paused = await _pause_after_model_switch(gated, monkeypatch, input_tokens, node_cap=node_cap)
-    assert (lookup_workflow_budget_binding(gated.run_id) is None) == node_cap
     config, paths = gated.context.config, gated.context.runtime_paths
     [prior_id] = prior_usage_by_run(paused.metadata)
     storage = open_child_storage(config, paths, child_execution_identity(child))
@@ -234,15 +233,17 @@ async def test_node_approval_preserves_spend_through_predecessor_read_faults(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("restart", [False, True], ids=["before-execution", "before-card-reopens"])
+@pytest.mark.parametrize("restart_at", [None, "same-approval", "sibling-approval"])
 async def test_missing_predecessor_usage_keeps_approval_over_cap(
     gated: WorkflowStack,
-    billed_predecessor: tuple[DelegationChild, RunRecord],
-    *,
-    restart: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    restart_at: str | None,
 ) -> None:
     """Losing just the usage row cannot turn $1.05 of retained spend into $0.45 of verified spend."""
-    child, paused = billed_predecessor
+    run = gated.store.get_run(gated.run_id)
+    if restart_at == "sibling-approval":
+        gated.store.update_run(run.run_id, run.epoch, max_cost_usd=1.50)
+    child, paused = await _pause_with_billed_predecessor(gated, monkeypatch, (600_000, 450_000), node_cap=True)
     config, paths = gated.context.config, gated.context.runtime_paths
     storage = open_child_storage(config, paths, child_execution_identity(child))
     [prior_id] = recovery.predecessor_run_ids(paused)
@@ -253,29 +254,43 @@ async def test_missing_predecessor_usage_keeps_approval_over_cap(
         )
     assert storage.get_run(prior_id) is not None
     cards: _Cards = gated.cards  # type: ignore[attr-defined]
-    if restart:
+    if restart_at == "same-approval":
         await gated.kill()
         await gated.continue_agents()
         assert cards.asked == ["held"]
         assert await cards.decision("held") == "denied"
         retained, record, unreadable = await recovery.read_child_checkpoint(child, config, paths, latest=False)
         assert (retained.cost_usd, record, unreadable) == (pytest.approx(1.05), None, True)
+        await settle_agent(gated.engine, run, _node(gated), run.epoch, block=False)
     else:
-        async with child_run_context(child, config=config, runtime_paths=paths, resume=True) as observation:
-            stop = await observation.approval_budget_stop(paused, config, paths)
-            assert stop is not None
-            limit, shared = stop
-            assert limit is not None
-            assert not shared
-            assert (limit.spent_usd, limit.cap_usd, child.cost_usd) == pytest.approx((1.05, 1.0, 1.05))
-            assert child.own_cost_unknown
         await cards.decide("held")
         await gated.until(lambda: _node(gated).state not in LIVE_NODE_STATES)
     job = gated.node_job("@0")
     assert job.status == "cancelled"
-    facts = delegation_child(job).budget_status
+    settled = delegation_child(job)
+    facts = settled.budget_status
     assert facts is not None
     assert (facts["binding_spend_usd"], facts["binding_cap_usd"]) == pytest.approx((1.05, 1.0))
+    [entry] = gated.tree_usage_entries()
+    summary = gated.store.usage_summary(run.run_id)
+
+    if restart_at == "sibling-approval":
+        gated.child_script(calls(tool_call("append", "sibling", line="never written"), metrics=usage(550_000, 0)))
+        gated.script_agents(monkeypatch, provider=pipeline_provider)
+        await gated.submit("@1", "agent", _PROMPT)
+        await gated.until(lambda: cards.asked == ["held", "sibling"] and _node(gated, "@1").waiting_on == "approval")
+        await gated.kill()
+        await gated.continue_agents()
+        assert cards.saved()["sibling"][1] == "denied"
+        assert cards.asked == ["held", "sibling"]
+        sibling_stop = delegation_child(gated.node_job("@1")).budget_status
+        assert sibling_stop is not None
+        assert (sibling_stop["binding_spend_usd"], sibling_stop["binding_cap_usd"]) == pytest.approx((1.60, 1.50))
+
+    assert (settled.cost_usd, entry["cost_usd"]) == pytest.approx((1.05, 1.05))
+    assert settled.own_cost_unknown is True
+    assert entry["cost_unknown"] is entry["cost_unreadable"] is summary.has_unreadable_usage is True
+    assert "mutation_unknown" not in entry
     assert gated.counting_tool.lines == []
 
 
@@ -720,6 +735,72 @@ async def test_recovered_approval_clears_only_its_own_checkpoint_fault(
     else:
         assert isinstance(admission, NodeAdmissionRefusal)
         assert admission.limit is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sibling_tokens", "durable_fault", "already_posted"),
+    [(100_000, False, False), (700_000, False, False), (100_000, True, False), (300_000, False, True)],
+    ids=["affordable", "over-cap", "durable-floor", "already-posted"],
+)
+async def test_settled_sibling_replaces_unreadable_checkpoint(
+    gated: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    sibling_tokens: int,
+    *,
+    durable_fault: bool,
+    already_posted: bool,
+) -> None:
+    """Settling a readable sibling charges its spend and clears only its transient fault."""
+    cards = await _pause_under_shared_cap(gated)
+    if durable_fault:
+        await _settle_sibling(gated, monkeypatch, unreadable=True)
+    gated.child_script(answer("Sibling answer", usage(sibling_tokens, 0)), agent="helper")
+    with monkeypatch.context() as patch:
+        # Model the completed run having provider usage but no cost on the retained job/handle snapshots.
+        patch.setattr(lifecycle, "price_child", AsyncMock(return_value=(None, None)))
+        target, method = (gated.engine, "settle_node") if already_posted else (agent_nodes, "write_turn_usage")
+        patch.setattr(target, method, lambda *_args, **_kwargs: asyncio.Event().wait())
+        await gated.submit("@2", "agent", _PROMPT | {"agent": "helper"})
+        await gated.until(lambda: gated.node_job("@2").status == "completed")
+        if already_posted:
+            await gated.until(lambda: gated.store.usage_summary(gated.run_id).totals["cost_usd"] > 0)
+        assert _node(gated, "@2").state in LIVE_NODE_STATES
+        child = delegation_child(gated.node_job("@2"))
+        assert child.cost_usd is None
+        await gated.kill()
+
+    run = gated.store.get_run(gated.run_id)
+    with monkeypatch.context() as patch:
+        _break_sibling_reads(patch, child.session_id)
+        assert await gated.engine.ensure_run_budget(run)
+    binding = lookup_workflow_budget_binding(run.run_id)
+    assert binding is not None
+    assert binding.budget.has_unreadable_spend()
+    await settle_agent(gated.engine, run, _node(gated, "@2"), run.epoch, block=False)
+    sibling = _node(gated, "@2")
+    assert sibling.state is WorkflowNodeState.COMPLETED
+    posted = gated.store.node_usage(run.run_id, sibling.key, sibling.generation)
+    assert posted["cost_usd"] == pytest.approx(sibling_tokens / 1_000_000)
+    assert posted["cost_unknown"] is False
+    assert gated.store.usage_summary(run.run_id).has_unreadable_usage is durable_fault
+    assert binding.budget.has_unreadable_spend() is durable_fault
+    spend = 0.45 + sibling_tokens / 1_000_000 + (0.10 if durable_fault else 0)
+    assert binding.budget.total_spend_usd == pytest.approx(spend)
+
+    await gated.continue_agents()
+    if spend < 1.00 and not durable_fault:
+        await gated.until(lambda: cards.asked == ["held", "held"])
+        assert await cards.decision("held") is None
+    else:
+        assert cards.asked == ["held"]
+        assert await cards.decision("held") == "denied"
+        facts = delegation_child(gated.node_job("@0")).budget_status
+        if durable_fault:
+            assert facts is None
+        else:
+            assert facts is not None
+            assert (facts["binding_spend_usd"], facts["binding_cap_usd"]) == pytest.approx((1.15, 1.00))
 
 
 @pytest.mark.asyncio

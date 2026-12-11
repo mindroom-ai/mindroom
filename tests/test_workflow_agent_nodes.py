@@ -778,15 +778,18 @@ async def test_continued_agent_with_missing_spent_run_is_not_safe_to_replay(
         paths: RuntimePaths,
         *,
         tool_evidence: ChildToolEvidence | None = None,
+        unreadable_runs: set[str] | None = None,
     ) -> RunRecord | None:
-        return None if turn.run_id == spent else await read_child_run(turn, config, paths, tool_evidence=tool_evidence)
+        if turn.run_id == spent:
+            return None
+        return await read_child_run(turn, config, paths, tool_evidence=tool_evidence, unreadable_runs=unreadable_runs)
 
     monkeypatch.setattr(agent_nodes, "read_child_run", read)
     await stack.continue_agents()
     (job,) = _node_jobs(stack)
     assert (job.job_id, job.adapter[SPENT_RUNS_KEY]) == (before.job_id, [spent])
     assert await stack.recover() == [stack.run_id]
-    unknown_spent = {"cost_usd": None, "cost_unknown": True, "mutation_unknown": True}
+    unknown_spent = {"cost_usd": None, "cost_unknown": True, "cost_unreadable": True, "mutation_unknown": True}
     if valid:
         assert await stack.result("@0", "agent", request) is True
         assert _node(stack).state is WorkflowNodeState.COMPLETED

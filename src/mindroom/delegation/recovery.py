@@ -145,6 +145,7 @@ def _with_child_evidence(
     run: RunRecord,
     session_id: str,
     tools: ChildToolEvidence | None,
+    unreadable_runs: set[str] | None = None,
 ) -> RunRecord:
     """Price predecessor calls, and optionally retain tool evidence by originating run."""
     prior = predecessor_run_ids(run)
@@ -156,7 +157,14 @@ def _with_child_evidence(
                 tools[run_id] = earlier.tools or []
     if not prior:
         return run
-    calls = storage.run_provider_calls(session_id, tuple(prior), include_members=False, require_all=tools is None)
+    read_calls = partial(storage.run_provider_calls, session_id, tuple(prior), include_members=False)
+    try:
+        calls = read_calls(require_all=tools is None or unreadable_runs is not None)
+    except KeyError:
+        if tools is None or unreadable_runs is None:
+            raise
+        unreadable_runs.add(run.run_id)
+        calls = read_calls()
     return replace(run, provider_calls=[*calls, *run.provider_calls]) if calls else run
 
 
@@ -183,6 +191,7 @@ async def read_child_run(
     paths: RuntimePaths,
     *,
     tool_evidence: ChildToolEvidence | None = None,
+    unreadable_runs: set[str] | None = None,
     include_predecessor_calls: bool = False,
 ) -> RunRecord | None:
     """Read one exact child run, optionally collecting tool evidence by originating run id."""
@@ -208,7 +217,7 @@ async def read_child_run(
             msg = "Delegation session contains an outcome outside its requester identity"
             raise RuntimeError(msg)
         if tool_evidence is not None or include_predecessor_calls:
-            return _with_child_evidence(storage, response, session_id, tool_evidence)
+            return _with_child_evidence(storage, response, session_id, tool_evidence, unreadable_runs)
         return response
 
     try:

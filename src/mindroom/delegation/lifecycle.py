@@ -666,7 +666,7 @@ async def _price_child(
                 response.metadata,
                 include_members=False,
                 raise_on_error=True,
-                require_all=strict_predecessors,
+                require_all=True,
             )
     except checkpoint_read_errors():
         logger.exception("prior_provider_calls_unavailable", session_id=child.session_id)

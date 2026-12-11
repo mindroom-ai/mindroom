@@ -178,6 +178,7 @@ _WORKFLOW_TIMED_OUT_KEY = "workflow_timed_out"
 
 # Ledger entries one agent turn adds: (ledger_key, attempt, usage_payload).
 type _TurnUsage = list[tuple[int | str, int, dict[str, object]]]
+type _PostedUsage = dict[int | str, dict[str, object]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,7 +214,7 @@ class BudgetCheckpoint:
     own_posted: bool
     receipts_posted: bool
     retained_receipts_usd: float | None = None
-    unreadable: bool = False
+    unreadable: bool | None = False
 
     def restore(self, budget: RunCostBudget, parent: str | None, scope: str | None) -> None:
         """Restore only charges absent from the durable spend floor."""
@@ -233,7 +234,8 @@ class BudgetCheckpoint:
                 unknown=self.receipts.unknown,
                 retained_fallback_usd=self.retained_receipts_usd,
             )
-        budget.set_unreadable(self.key, self.unreadable)
+        if self.unreadable is not None:
+            budget.set_unreadable(self.key, self.unreadable)
         budget.unregister_child(self.key)  # A retained checkpoint is not an active fair-share branch.
 
 
@@ -877,12 +879,15 @@ def _snapshot_own_cost(child: DelegationChild) -> float | None:
     return None if child.cost_usd is None else max(0.0, child.cost_usd - (child.subagents_cost_usd or 0.0))
 
 
-async def write_turn_usage(store: WorkflowRunStore, node: WorkflowNode, epoch: int, usage: _TurnUsage) -> None:
-    """Append this node generation's usage, refusing a superseded attempt's writes."""
+async def write_turn_usage(store: WorkflowRunStore, node: WorkflowNode, epoch: int, usage: _TurnUsage) -> _PostedUsage:
+    """Return newly posted usage; the recovery floor may already include earlier postings."""
     add = partial(store.add_usage, node.run_id, node.key, node.generation, epoch=epoch)
+    posted = {}
     for turn, attempt, entry in usage:
         receipt_for = int(node.links.get("turn", 1)) if str(turn).startswith("sub:") else None
-        await asyncio.to_thread(add, turn, attempt, entry, receipt_for=receipt_for)
+        if await asyncio.to_thread(add, turn, attempt, entry, receipt_for=receipt_for):
+            posted[turn] = entry
+    return posted
 
 
 def _job_turns(job: BackgroundJob) -> list[DelegationChild]:
@@ -958,7 +963,7 @@ def _deadline_outcome(
     return None
 
 
-async def _job_outcome(  # noqa: C901 - one settlement across current and cut-short turns
+async def _job_outcome(  # noqa: C901, PLR0912, PLR0915 - one settlement across current and cut-short turns
     job: BackgroundJob,
     runtime: AgentRuntime,
     reading: WorkflowRun,
@@ -969,16 +974,22 @@ async def _job_outcome(  # noqa: C901 - one settlement across current and cut-sh
     child = turns[-1]
     final_attempt = _final_attempt(job, reading, node)
     tool_evidence: ChildToolEvidence = {}
+    unreadable_runs: set[str] = set()
     vetoed = job.adapter.get(DELEGATION_VETOED_KEY) is True
     records = [
         None
         if turn is child and vetoed
-        else await read_child_run(turn, runtime.config, runtime.paths, tool_evidence=tool_evidence)
+        else await read_child_run(
+            turn,
+            runtime.config,
+            runtime.paths,
+            tool_evidence=tool_evidence,
+            unreadable_runs=unreadable_runs,
+        )
         for turn in turns
     ]
     record = records[-1]
     usage: _TurnUsage = []
-    node_name = redacted_title(node.name or node.key)
     missing_predecessor = False
     for turn, rec in zip(turns, records, strict=True):
         is_final = turn is child
@@ -987,28 +998,38 @@ async def _job_outcome(  # noqa: C901 - one settlement across current and cut-sh
         key, sub_key = _usage_turn_keys(node, turn, final=is_final)
         if rec is None:
             if not is_final:
-                usage.append((key, attempt, {"cost_usd": None, "cost_unknown": True, "mutation_unknown": True}))
+                unavailable: dict[str, object] = {
+                    "cost_usd": None,
+                    "cost_unknown": True,
+                    "cost_unreadable": True,
+                    "mutation_unknown": True,
+                }
+                usage.append((key, attempt, unavailable))
             elif not vetoed:
                 never_started = _never_started_without_record(turns, child, job, final=True)
                 usage.extend(unreadable_turn_usage(node, child=child, attempt=attempt, unreadable=not never_started))
             continue
-        prior = prior_usage_by_run(rec.metadata)
-        used = turn_usage(tuple(prior.values()), rec.metrics)
+        used = turn_usage(tuple(prior_usage_by_run(rec.metadata).values()), rec.metrics)
         predecessors = predecessor_run_ids(rec)
         missing = bool(predecessors - tool_evidence.keys())
+        usage_unreadable = missing or rec.run_id in unreadable_runs
         missing_predecessor |= missing
         tools = {run_id: tool_evidence.get(run_id, []) for run_id in (rec.run_id, *predecessors)}
         worked = any(tools.values()) or _did_model_work(rec, used)
-        if missing or worked or (is_final and job.status == "completed"):
+        if usage_unreadable or worked or (is_final and job.status == "completed"):
             entry = await _spent(
                 rec,
                 used,
                 runtime,
                 reading.run_id,
-                node_name=node_name,
+                node_name=redacted_title(node.name or node.key),
                 evidence=tools,
-                cost_unknown=is_final and child.subagents_cost_unknown,
+                cost_unknown=(is_final and child.subagents_cost_unknown) or usage_unreadable,
             )
+            if usage_unreadable:
+                entry["cost_unreadable"] = True
+                if is_final and (retained := _snapshot_own_cost(child)) is not None:
+                    entry["cost_usd"] = max(cast("float | None", entry["cost_usd"]) or 0.0, retained)
             if missing:
                 entry["mutation_unknown"] = True
             # Approval resumes share a record; restart continuations have their own step counts.
@@ -1400,7 +1421,45 @@ async def settle_agent(
             task.set_name(timed)
 
 
-async def _settle_turn(  # noqa: C901 - settle usage and outcome before acknowledging the job
+async def _post_settled_usage(
+    store: WorkflowRunStore,
+    jobs: ToolJobRuntime,
+    run: WorkflowRun,
+    node: WorkflowNode,
+    usage: _TurnUsage,
+    *,
+    epoch: int,
+) -> None:
+    binding = lookup_workflow_budget_binding(node.run_id)
+    posted = await write_turn_usage(store, node, epoch, usage)
+    # A binding rebuilt during posting reads the durable floor itself.
+    if binding is None or binding is not lookup_workflow_budget_binding(node.run_id):
+        return
+    has_unreadable = any(entry.get("cost_unreadable") is True for _, _, entry in usage)
+    if has_unreadable:
+        binding.budget.set_unreadable(run.budget_scope_key, True)
+    assert node.handle is not None
+    if (job := jobs.retained_job(node.handle.ref)) is not None:
+        turns = _job_turns(job)
+        for child in turns:
+            final = child is turns[-1]
+            own_key, sub_key = _usage_turn_keys(node, child, final=final)
+            own, sub = posted.get(own_key, {}), posted.get(sub_key, {})
+            checkpoint = BudgetCheckpoint(
+                child.delegation_id if final else child.run_id,
+                child,
+                cast("float | None", own.get("cost_usd")),
+                bool(own.get("cost_unknown")),
+                SubagentCost(unknown=final and f"{sub_key}:unpriced" in posted),
+                own_posted=not own,
+                receipts_posted=not sub,
+                retained_receipts_usd=cast("float | None", sub.get("cost_usd")),
+                unreadable=None if has_unreadable else False,
+            )
+            checkpoint.restore(binding.budget, binding.parent_child_id, binding.scope_key)
+
+
+async def _settle_turn(
     engine: WorkflowEngine,
     run: WorkflowRun,
     node: WorkflowNode,
@@ -1423,11 +1482,6 @@ async def _settle_turn(  # noqa: C901 - settle usage and outcome before acknowle
         logger.exception("workflow_agent_outcome_unreadable", run_id=node.run_id, key=node.key)
         # What the turn did is unknown, so its call is not one to run again without being asked to.
         child_outcome, usage, claim = _ChildOutcome("indeterminate", str(exc)), unreadable_turn_usage(node), None
-    if (
-        any(entry.get("cost_unreadable") is True for _, _, entry in usage)
-        and (binding := lookup_workflow_budget_binding(node.run_id)) is not None
-    ):
-        binding.budget.set_unreadable(run.budget_scope_key, True)
     # A further turn keeps whether an earlier one made or may have made a mutating call.
     turn = int(node.links.get("turn", 1))
     made = bool(node.links.get("made")) or any(
@@ -1437,7 +1491,7 @@ async def _settle_turn(  # noqa: C901 - settle usage and outcome before acknowle
     settled = False
     try:
         with suppress(SupersededAttemptError):
-            await write_turn_usage(engine.store, node, epoch, usage)
+            await _post_settled_usage(engine.store, runtime.jobs, run, node, usage, epoch=epoch)
             outcome: Outcome | str | WorkflowNode = _turn_outcome(
                 node,
                 child_outcome,
