@@ -8,6 +8,7 @@ from collections import Counter
 from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
 from functools import partial
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, cast, overload
 
 import nio
@@ -340,6 +341,10 @@ class RoomModes:
     """The reply mode the room uses: its override, else its ``rooms`` entry's, else ``auto``."""
 
 
+def _is_notifiable_human_member(user_id: str, bot: AgentBot, room_id: str) -> bool:
+    return is_human_room_trigger_actor(user_id, bot.config, bot.runtime_paths, room_id=room_id)
+
+
 @dataclass(frozen=True)
 class RoomReader:
     """What a route may read about one room, and change as its admin, once its caller is found joined to it."""
@@ -357,6 +362,20 @@ class RoomReader:
         repr=False,
     )
     _workspace_terminals: Callable[[AgentWorkspace, bool], Awaitable[WorkerTerminals | None]] = field(repr=False)
+
+    def human_members(self) -> Mapping[str, str | None]:
+        """Return the read-only roster of joined people eligible for ``RoomMessenger.notify_members()``.
+
+        It includes the caller when eligible and answers 503 without a running agent in the room.
+        """
+        steward = self._steward()
+        return MappingProxyType(
+            {
+                user_id: display_name
+                for user_id, display_name in self.members.items()
+                if _is_notifiable_human_member(user_id, steward, self._room_id)
+            },
+        )
 
     async def power(self) -> RoomPower:
         """Read the room's power levels now, answering 503 when they cannot be read."""
@@ -618,9 +637,8 @@ class RoomMessenger:
         room = await self._require_sender_room()
         poster = _room_bot(self._request.app, room_poster, self._room_id)
         extra = self._content(poster, content)
-        config, paths, room_id = poster.config, poster.runtime_paths, self._room_id
         for target in unique_mentions:
-            if target not in room.members or not is_human_room_trigger_actor(target, config, paths, room_id=room_id):
+            if target not in room.members or not _is_notifiable_human_member(target, poster, self._room_id):
                 raise HTTPException(400, f"A notification mentions only people in this room, not {target}.")
         extra[MEMBER_NOTIFICATION_CONTENT_KEY] = True
         return await self._send(poster, text, thread_id, extra, unique_mentions)

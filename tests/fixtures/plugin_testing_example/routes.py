@@ -25,13 +25,14 @@ async def hello(user: Annotated[ClientUser, Depends(require_room_member)]) -> di
 
 @router.get("/rooms/{room_id}/about")
 async def about(room: Annotated[RoomReader, Depends(require_room_reader)]) -> dict[str, object]:
-    """Tell the member whether the room is direct, whether they are its admin, its history, agents and thread mode."""
+    """Tell the member about the room, including its joined people and agents."""
     power = await room.power()
     history = await room.history()
     return {
         "direct": await room.is_direct(),
         "admin": power.is_admin(room.user.user_id),
         "history": history.visibility,
+        "human_members": dict(room.human_members()),
         "agents": [agent.name for agent in await room.agents()],
         "thread_mode": room.modes().thread,
     }

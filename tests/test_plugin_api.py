@@ -673,6 +673,7 @@ _MEMBERS = {
         ),
     },
     "mindroom.plugin_http.RoomReader": {
+        "human_members": "(self)",
         "power": "(self)",
         "is_direct": "(self)",
         "agents": "(self)",
@@ -865,7 +866,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 65), "8cb34d9bda1c7b6e68cbb60906a7c3a5e8623525216fd7f544eb3e1589a53c0d")
+_PINNED_VERSION = ((1, 66), "9eaa6e24bec83509efea2cc08e10f8305078d763b6c41b10237792c686f970f5")
 
 
 def _is_enum(obj: object) -> bool:
