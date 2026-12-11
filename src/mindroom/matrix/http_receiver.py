@@ -206,7 +206,11 @@ class MatrixHttpTarget:
         def finished(done: asyncio.Task[None]) -> None:
             self._notices -= 1
             self._tasks.discard(done)
-            if not done.cancelled() and done.exception() is not None:
+            exc = None if done.cancelled() else done.exception()
+            if isinstance(exc, ToDeviceDroppedError):
+                self._record_failure("request", "drop", exc.reason, now)
+            elif exc is not None:
+                Context().run(logger.debug, "matrix_http_refusal_delivery_failed", error_type=type(exc).__name__)
                 self._record_failure("request", "refusal_delivery", "refusal_delivery_failed", now)
 
         task.add_done_callback(finished)

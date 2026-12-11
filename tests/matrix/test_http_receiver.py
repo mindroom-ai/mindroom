@@ -103,22 +103,42 @@ async def test_drain_batches_dispatch_refusal_and_failed_deliveries(paths: Runti
         assert held is not None
         assert bot.schedule(GET_REQUEST) is None
         await held
-        assert len(logs) == 1
-        assert logs[0]["event"] == "matrix_http_delivery_failed"
-        assert logs[0]["log_level"] == "debug"
-        assert logs[0]["error_type"] == "OlmToDeviceError"
         timer = target._summary_timer
         assert timer is not None
         await target.drain()
         assert timer.cancelled()
         await target.drain()
 
+    assert logs[0]["event"] == "matrix_http_delivery_failed"
+    assert logs[0]["log_level"] == "debug"
+    assert logs[0]["error_type"] == "OlmToDeviceError"
     assert logs[1:] == [
+        {"event": "matrix_http_refusal_delivery_failed", "log_level": "debug", "error_type": "OlmToDeviceError"},
         _failure_summary(
             "warning",
             ("request", "delivery", "delivery_failed", {"<1s": 1}),
             ("request", "dispatch", "epoch_mismatch", {"<1s": 1}),
             ("request", "refusal_delivery", "refusal_delivery_failed", {"<1s": 1}),
+            ("request", "reserve", "rate_limited_user_inflight", {"n/a": 1}),
+        ),
+    ]
+
+
+async def test_refusal_drops_when_sender_device_changes_before_reply(paths: RuntimePaths) -> None:
+    target = MatrixHttpTarget(unexpected_asgi, EPOCH)
+    target.request_admission.max_user_in_flight = 0
+    bot = make_bot(target, paths)
+
+    with capture_logs() as logs:
+        assert bot.schedule(GET_REQUEST) is None
+        bot.client.olm.device_store[USER_ID]["DEVICE"].deleted = True
+        await target.drain()
+
+    bot.client.encrypted_to_device.assert_not_awaited()
+    assert logs == [
+        _failure_summary(
+            "info",
+            ("request", "drop", "sender_device_changed", {"<1s": 1}),
             ("request", "reserve", "rate_limited_user_inflight", {"n/a": 1}),
         ),
     ]
