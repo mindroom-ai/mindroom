@@ -20,7 +20,7 @@ from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.logging_config import get_logger
-from mindroom.usage.turn import turn_metrics
+from mindroom.usage.turn import attempt_metrics, turn_metrics
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from mindroom.delegation.steering import SteeringNote
     from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.llm.events import ReportedCall
+    from mindroom.llm.usage import RunMetrics
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = [
@@ -287,7 +288,7 @@ async def _append_response_events(
                 data={"content": content},
             ),
         )
-    usage = child_response_usage(response)
+    usage = _usage_wire(response, attempt_metrics(response))
     if usage:
         await owner.append_event(
             handle,
@@ -302,7 +303,10 @@ async def _append_response_events(
 
 def child_response_usage(response: RunRecord) -> dict[str, object] | None:
     """Return the child's own turn usage in the shape a reply publishes it."""
-    metrics = turn_metrics(response)
+    return _usage_wire(response, turn_metrics(response))
+
+
+def _usage_wire(response: RunRecord, metrics: RunMetrics | None) -> dict[str, object] | None:
     if metrics is None:
         return None
     # The child's configured model is not at hand here; its run names the provider of each model it called.
