@@ -21,7 +21,7 @@ from mindroom.matrix.conversation_hydration import readable_event
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.state_failures import StateFailure, state_failure
 from mindroom.matrix_content_keys import CALL_CONTENT_KEY, CONVERSATION_CONTENT_KEY, ROOM_THREAD_MODE_EVENT_TYPE
-from mindroom.matrix_identifiers import has_agent_username, is_concrete_matrix_user_id
+from mindroom.matrix_identifiers import is_concrete_matrix_user_id
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
@@ -285,8 +285,7 @@ def is_standalone_thread_root(client: nio.AsyncClient, room_id: str, event: nio.
         return True
     user_id = getattr(client, "user_id", None)
     if (
-        not has_agent_username(event.sender)
-        or not isinstance(user_id, str)
+        not isinstance(user_id, str)
         or not is_concrete_matrix_user_id(user_id)
         or event.sender.partition(":")[2] != user_id.partition(":")[2]
     ):
