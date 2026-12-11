@@ -33,7 +33,7 @@ from mindroom.history.summary_message import is_compaction_summary
 from mindroom.history.types import MID_TURN_COMPACTION_QUEUED_TEXT, CompactionOutcome
 from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.events import RunFinished
-from mindroom.llm.messages import Message
+from mindroom.llm.messages import Message, is_compaction_status_message
 from mindroom.llm.provider import TurnCompleted
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import MessageMetrics, TokenCounts
@@ -251,8 +251,8 @@ def _resumable(
     return _Resumable(build, config, paths, store, session, replays_history)
 
 
-async def _pause(agent: _Resumable, *, ctx: RunContext | None = None) -> RunRecord:
-    """Run the first leg of a turn as a reply does and return its stored ``PAUSED`` record."""
+async def _run_first_leg(agent: _Resumable, *, ctx: RunContext | None = None) -> RunRecord:
+    """Run the first leg of a turn as a reply does and return its terminal record."""
     build = agent.build
     turn = TurnMessages(prompt=Message(role="user", content="Do the task"))
     plan = configured_replay_plan(history_settings=build.history_settings, estimated_tokens=0)
@@ -282,8 +282,13 @@ async def _pause(agent: _Resumable, *, ctx: RunContext | None = None) -> RunReco
     finished = [event async for event in events][-1]
     assert isinstance(finished, RunFinished)
     assert isinstance(finished.record, RunRecord)
-    assert finished.record.status is RunStatus.paused
     return finished.record
+
+
+async def _pause(agent: _Resumable, *, ctx: RunContext | None = None) -> RunRecord:
+    paused = await _run_first_leg(agent, ctx=ctx)
+    assert paused.status is RunStatus.paused
+    return paused
 
 
 def _approved(paused: RunRecord) -> ResumeDecisions:
@@ -373,6 +378,29 @@ async def test_persisted_approval_resume_replays_honest_compaction_skip(
     assert saved.run_id == paused.run_id
     assert saved.status is RunStatus.completed
     _assert_compaction_result(saved, _PAUSE_SKIP)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("resume_probe")
+async def test_manual_compaction_at_model_call_limit_is_saved_as_skipped(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    summary_calls: SummaryCalls,
+) -> None:
+    model = ScriptedModel([calls(tool_call("compact_context", "fold"))])
+    agent = _resumable(tmp_path, monkeypatch, model, context_window=1_000_000, with_compaction_tool=True)
+    agent.build = replace(agent.build, spec=replace(agent.build.spec, max_model_calls_per_turn=1))
+
+    finished = await _run_first_leg(agent)
+
+    assert finished.status is RunStatus.completed
+    assert finished.loop_stop_reason == "max_model_calls"
+    assert len(model.requests) == 1
+    assert not summary_calls.inputs
+    [saved] = agent.runner().storage.session.runs
+    assert isinstance(saved, RunRecord)
+    _assert_compaction_result(saved, "Mid-turn compaction skipped: the run ended before compaction could run.")
+    assert not any(is_compaction_status_message(message) for message in saved.messages)
 
 
 @pytest.mark.asyncio
@@ -946,6 +974,7 @@ async def test_team_approval_resume_after_mid_turn_compaction(
     assert isinstance(result, CompletedApprovalRun)
     assert ProbeToolkit.calls == ["dangerous"]
     resumed = team.models["default"].requests[before]
+    assert not any(is_compaction_status_message(message) for message in resumed.messages)
     [summary] = _summaries(resumed.messages)
     [paused_summary] = _summaries(paused_request.messages)
     assert summary.content == paused_summary.content
@@ -954,6 +983,50 @@ async def test_team_approval_resume_after_mid_turn_compaction(
     assert stored is not None
     assert stored.summary is not None
     assert stored.summary.text == rows[-1].summary
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("squad_probe")
+async def test_saved_team_approval_reports_member_compaction_skip_without_editing_sent_result(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    summary_calls: SummaryCalls,
+) -> None:
+    team = squad_turn(
+        tmp_path,
+        monkeypatch,
+        leader=[_delegation("call-team", "checker", "Compact and then check"), answer("Leader done")],
+        checker=[
+            calls(tool_call("compact_context", "fold")),
+            calls(tool_call("touch", "call-touch", label="check")),
+            answer("Checker done"),
+        ],
+        approval_rules=[ApprovalRuleConfig(match="touch", action="require_approval")],
+        context_window=1_000_000,
+    )
+    checker = team.config.agents["checker"]
+    checker.tools = [*checker.tools, "compact_context"]
+    with pytest.raises(ResponsePausedForApproval) as raised:
+        await team.stream()
+    members = team.models["checker-model"].requests
+    sent = members[-1]
+    assert MID_TURN_COMPACTION_QUEUED_TEXT in _contents(sent)
+
+    result = await team.resume(
+        raised.value.paused,
+        approved=True,
+        approvals=(member_approval("call-touch", "check"),),
+    )
+
+    assert isinstance(result, CompletedApprovalRun)
+    assert not summary_calls.inputs
+    assert _contents(members[-1])[: len(sent.messages)] == _contents(sent)
+    saved, [member] = team.stored_runs()
+    _assert_compaction_result(member, MID_TURN_COMPACTION_QUEUED_TEXT)
+    resumed = team.models["default"].requests[-1]
+    [notice] = [message for message in resumed.messages if is_compaction_status_message(message)]
+    assert _PAUSE_SKIP in notice.get_content_string()
+    assert [message.id for message in saved.messages if is_compaction_status_message(message)] == [notice.id]
 
 
 def _answer_made_at(text: str, metrics: MessageMetrics, created_at: int) -> list[ScriptStep]:

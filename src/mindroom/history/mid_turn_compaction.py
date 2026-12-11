@@ -11,7 +11,6 @@ import asyncio
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
-from itertools import takewhile
 from time import monotonic
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -29,6 +28,7 @@ from mindroom.history.compaction import (
     projected_messages_transcript,
     scope_usage_recorder,
 )
+from mindroom.history.compaction_status import reconcile_orphaned_compaction_results, report_compaction_status
 from mindroom.history.context_gauge import ContextMeterTelemetry, context_gauge, should_emit_periodic_meter
 from mindroom.history.conversation_text import is_own_thread_message
 from mindroom.history.message_content import has_in_turn_fallback
@@ -52,16 +52,13 @@ from mindroom.history.tool_pruning import (
     is_prunable_tool_output,
     select_mid_turn_tier1_prune_ids,
 )
-from mindroom.history.types import MID_TURN_COMPACTION_QUEUED_TEXT, owner_scope
-from mindroom.hooks.enrichment import runtime_enrichment_message
+from mindroom.history.types import owner_scope
 from mindroom.hooks.types import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE
 from mindroom.llm.messages import (
-    COMPACTION_STATUS_KEY,
     is_consumable_runtime_event,
     is_media_follow_up,
     is_queued_notice_message,
     is_standing_turn_context,
-    stable_serialize,
 )
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.logging_config import get_logger
@@ -484,35 +481,6 @@ async def _maybe_emit_meter_without_full_size(
         compaction.maybe_emit_gauge(state, state.request(), size, limit=limit)
 
 
-def _sync_tool_executions(record: AnyRunRecord, changed: dict[str, Message]) -> None:
-    for execution in reversed(record.tools or []):
-        if (updated := changed.pop(execution.tool_call_id, None)) is not None:
-            execution.result = stable_serialize(updated.content)
-            execution.is_error = updated.tool_call_error
-        if not changed:
-            break
-
-
-def _rewrite_orphaned_compaction_results(state: LoopState, *, active_call_ids: set[str]) -> None:
-    """Correct queued results whose requests did not survive a persisted pause."""
-    unsent = takewhile(lambda msg: msg.role != "assistant" and not msg.from_history, reversed(state.messages))
-    changed: dict[str, Message] = {}
-    for msg in unsent:
-        call_id = msg.tool_call_id
-        if (
-            msg.role == "tool"
-            and msg.tool_name == "compact_context"
-            and call_id is not None
-            and call_id not in active_call_ids
-            and isinstance(msg.content, str)
-            and msg.content.startswith(MID_TURN_COMPACTION_QUEUED_TEXT)
-        ):
-            suffix = msg.content.removeprefix(MID_TURN_COMPACTION_QUEUED_TEXT)
-            msg.content = "Mid-turn compaction skipped: the run paused before compaction could run." + suffix
-            changed.setdefault(call_id, msg)
-    _sync_tool_executions(state.record, changed)
-
-
 def _report_manual_compaction(
     state: LoopState,
     request: MidTurnCompactionRequest | None,
@@ -527,32 +495,14 @@ def _report_manual_compaction(
         if failure is not None
         else "Mid-turn compaction skipped: nothing new to compact beyond the existing summary."
     )
-    # Only the current tool batch is unsent. Earlier results (even if IDs were reused) are a cached prefix.
-    unsent = takewhile(lambda msg: msg.role != "assistant" and not msg.from_history, reversed(state.messages))
-    trailing = {msg.tool_call_id: msg for msg in unsent if msg.role == "tool" and msg.tool_call_id is not None}
-    changed = {
-        call_id: msg
-        for call_id, msg in trailing.items()
-        if call_id in request.tool_call_ids
-        and isinstance(msg.content, str)
-        and msg.content.startswith(MID_TURN_COMPACTION_QUEUED_TEXT)
-    }
-    for message in changed.values():
-        # A job notice may already have been acknowledged and appended to the optimistic result.
-        message.content = notice + message.get_content_string().removeprefix(MID_TURN_COMPACTION_QUEUED_TEXT)
-        message.tool_call_error = failure is not None
-    if not changed:
-        if strict and trailing:
-            # A media follow-up can trail the tool result and must stay last for strict continuation.
-            call_id, last = next(iter(trailing.items()))
-            if isinstance(last.content, list):
-                last.content = [*last.content, {"type": "text", "text": notice}]
-            else:
-                last.content = f"{last.content}\n\n{notice}" if last.content else notice
-            changed[call_id] = last
-        else:
-            state.messages.append(runtime_enrichment_message(COMPACTION_STATUS_KEY, notice, event="notice"))
-    _sync_tool_executions(state.record, changed)
+    report_compaction_status(
+        state.messages,
+        state.record,
+        request.tool_call_ids,
+        notice,
+        strict=strict,
+        is_error=failure is not None,
+    )
 
 
 async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> None:  # noqa: C901 - fold lifecycle
@@ -562,7 +512,12 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
     # Member results can request a fold in another scope of the same live turn.
     if requests is not None:
         active_call_ids.update(call_id for queued in requests.values() for call_id in queued.tool_call_ids)
-    _rewrite_orphaned_compaction_results(state, active_call_ids=active_call_ids)
+    reconcile_orphaned_compaction_results(
+        state.messages,
+        state.record,
+        active_call_ids,
+        strict=compaction.model.capabilities.strict_tool_continuation,
+    )
 
     inputs, policy = compaction.resolve_live()
     plan = inputs.execution_plan

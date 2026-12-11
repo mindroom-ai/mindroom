@@ -1,0 +1,172 @@
+"""Settle explicit compaction requests without editing results a model has already read."""
+
+from __future__ import annotations
+
+from itertools import takewhile
+from typing import TYPE_CHECKING
+
+from mindroom.history.types import MID_TURN_COMPACTION_QUEUED_TEXT, HistoryScope
+from mindroom.hooks.enrichment import runtime_enrichment_message
+from mindroom.llm.messages import COMPACTION_STATUS_KEY, stable_serialize
+from mindroom.llm.runs import TeamRunRecord
+
+if TYPE_CHECKING:
+    from collections.abc import Collection, Sequence
+
+    from mindroom.agent_loop.spec import RunContext
+    from mindroom.llm.messages import Message
+    from mindroom.llm.runs import AnyRunRecord
+
+__all__ = [
+    "PAUSED_TEAM_COMPACTION_KEY",
+    "reconcile_orphaned_compaction_results",
+    "report_compaction_status",
+    "settle_compaction_at_loop_end",
+]
+
+# A team has one coalesced request in its scope. A member may have sent its result before the leader can fold.
+PAUSED_TEAM_COMPACTION_KEY = "mindroom_pending_team_compaction"
+_PAUSE_SKIP = "Mid-turn compaction skipped: the run paused before compaction could run."
+_END_SKIP = "Mid-turn compaction skipped: the run ended before compaction could run."
+
+
+def _trailing_tools(messages: Sequence[Message]) -> dict[str, Message]:
+    """Find the current batch only, not results from earlier requests or replayed history."""
+    trailing: dict[str, Message] = {}
+    for message in takewhile(lambda msg: msg.role != "assistant" and not msg.from_history, reversed(messages)):
+        if message.role == "tool" and message.tool_call_id is not None:
+            trailing.setdefault(message.tool_call_id, message)
+    return trailing
+
+
+def _rewrite_results(
+    record: AnyRunRecord,
+    candidates: dict[str, Message],
+    text: str,
+    *,
+    is_error: bool = False,
+) -> bool:
+    changed: dict[str, Message] = {}
+    for call_id, message in candidates.items():
+        if (
+            message.tool_name == "compact_context"
+            and isinstance(message.content, str)
+            and message.content.startswith(MID_TURN_COMPACTION_QUEUED_TEXT)
+        ):
+            # A job notice may have been acknowledged and appended to the optimistic result.
+            message.content = text + message.content.removeprefix(MID_TURN_COMPACTION_QUEUED_TEXT)
+            message.tool_call_error = is_error
+            changed[call_id] = message
+    if not changed:
+        return False
+    _sync_tool_executions(record, changed)
+    return True
+
+
+def _sync_tool_executions(record: AnyRunRecord, changed: dict[str, Message]) -> None:
+    for execution in reversed(record.tools or []):
+        if (updated := changed.pop(execution.tool_call_id, None)) is not None:
+            execution.result = stable_serialize(updated.content)
+            execution.is_error = updated.tool_call_error
+        if not changed:
+            break
+
+
+def _append_status(
+    messages: list[Message],
+    record: AnyRunRecord,
+    trailing: dict[str, Message],
+    text: str,
+    *,
+    strict: bool,
+) -> None:
+    if strict and trailing:
+        # Live tool continuations accept only tool results, plus any necessary media follow-up.
+        call_id, last = next(iter(trailing.items()))
+        if isinstance(last.content, list):
+            last.content = [*last.content, {"type": "text", "text": text}]
+        else:
+            last.content = f"{last.content}\n\n{text}" if last.content else text
+        _sync_tool_executions(record, {call_id: last})
+    else:
+        messages.append(runtime_enrichment_message(COMPACTION_STATUS_KEY, text, event="notice"))
+
+
+def report_compaction_status(
+    messages: list[Message],
+    record: AnyRunRecord,
+    call_ids: Collection[str],
+    text: str,
+    *,
+    strict: bool,
+    is_error: bool = False,
+    results_unsent: bool = True,
+) -> None:
+    """Correct unsent results, or deliver a point-in-time notice to the run owning the fold."""
+    trailing = _trailing_tools(messages) if results_unsent else {}
+    candidates = {call_id: message for call_id, message in trailing.items() if call_id in call_ids}
+    if not _rewrite_results(record, candidates, text, is_error=is_error):
+        _append_status(messages, record, trailing, text, strict=strict)
+
+
+def reconcile_orphaned_compaction_results(
+    messages: list[Message],
+    record: AnyRunRecord,
+    active_call_ids: set[str],
+    *,
+    strict: bool,
+    results_unsent: bool = True,
+) -> None:
+    """Report requests lost across a persisted pause, even if their results were sent by team members."""
+    trailing = _trailing_tools(messages) if results_unsent else {}
+    candidates = {call_id: message for call_id, message in trailing.items() if call_id not in active_call_ids}
+    rewritten = _rewrite_results(record, candidates, _PAUSE_SKIP)
+    lost_team_request = isinstance(record, TeamRunRecord) and (record.metadata or {}).pop(
+        PAUSED_TEAM_COMPACTION_KEY,
+        False,
+    )
+    if lost_team_request and not rewritten:
+        _append_status(messages, record, trailing, _PAUSE_SKIP, strict=strict)
+
+
+def settle_compaction_at_loop_end(
+    messages: list[Message],
+    record: AnyRunRecord,
+    run: RunContext,
+    *,
+    paused: bool,
+    results_unsent: bool,
+) -> None:
+    """Remember pending team work on a pause, or settle work the owner won't request again."""
+    team = isinstance(record, TeamRunRecord)
+    scope = run.history_scope
+    if scope is not None and scope.kind == "team" and not team:
+        return  # Even a finished member leaves its request queued for its leader.
+    if scope is None:
+        scope_id = record.team_id if team else record.agent_id
+        if not scope_id:
+            return
+        scope = HistoryScope(kind="team" if team else "agent", scope_id=scope_id)
+    requests = run.compaction_requests
+    request = requests.get(scope) if requests is not None else None
+    if paused:
+        if team and request is not None:
+            record.metadata = {**(record.metadata or {}), PAUSED_TEAM_COMPACTION_KEY: True}
+        return
+    reconcile_orphaned_compaction_results(
+        messages,
+        record,
+        set(request.tool_call_ids) if request is not None else set(),
+        strict=False,
+        results_unsent=results_unsent,
+    )
+    if request is not None and requests is not None:
+        requests.pop(scope)
+        report_compaction_status(
+            messages,
+            record,
+            request.tool_call_ids,
+            _END_SKIP,
+            strict=False,
+            results_unsent=results_unsent,
+        )

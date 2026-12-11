@@ -38,6 +38,7 @@ from mindroom.agent_loop.tools import (
     tool_result_message,
 )
 from mindroom.background_tasks import wait_for_future_until_complete
+from mindroom.history.compaction_status import settle_compaction_at_loop_end
 from mindroom.llm.errors import (
     ContextWindowExceeded,
     ModelOutputLimitError,
@@ -405,6 +406,7 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
         started_monotonic=started_monotonic,
     )
     progress = _Progress()
+    calls_at_last_answer = record.model_calls
     control = hooks.turn_control
     stop_reason: LoopStopReason | None = None
     earlier_prose = False
@@ -474,6 +476,7 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
             retry_notice = turn.notice
             continue
         assert turn is not None
+        calls_at_last_answer = record.model_calls
         retry_notice = None
         continuation = None
         message = turn.message
@@ -508,6 +511,14 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
         stop_reason = "interrupted"
     if state.model_call_budget is not None:
         state.model_call_budget.stop_reason = stop_reason
+    settle_compaction_at_loop_end(
+        messages,
+        record,
+        run,
+        paused=progress.paused,
+        # A dispatched request can end without appending an assistant message (for example after Steer).
+        results_unsent=record.model_calls == calls_at_last_answer,
+    )
     yield LoopEnded(paused=progress.paused, stop_reason=stop_reason)
 
 
