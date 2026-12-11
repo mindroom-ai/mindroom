@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -25,7 +26,7 @@ from mindroom.matrix.room_power import privileged_creators, send_power_level, us
 from mindroom.matrix_content_keys import CALL_CONTENT_KEY, CALL_TRANSCRIPT_CONTENT_KEY
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Mapping
+    from collections.abc import Callable, Collection
 
     from mindroom.call_transcripts.service import EndedRow, TranscriptMessage
 
@@ -50,10 +51,13 @@ class _RoomState:
 
     events: Mapping[tuple[str, str], dict[str, Any]]
 
-    def content(self, event_type: str, state_key: str = "") -> Mapping[str, object]:
-        """Return one state event's content, empty when the room has none."""
-        content = self.events.get((event_type, state_key), {}).get("content")
-        return content if isinstance(content, dict) else {}
+    def content(self, event_type: str, state_key: str = "") -> Mapping[str, object] | None:
+        """Return one state event's content, empty for an absent event and None for malformed content."""
+        event = self.events.get((event_type, state_key))
+        if event is None:
+            return {}
+        content = event.get("content")
+        return content if isinstance(content, Mapping) else None
 
     def creators(self) -> frozenset[str]:
         """Return the users the room's version gives unlimited power, which power levels never list."""
@@ -110,10 +114,13 @@ class CallRoom:
         if client is None:
             return False
         state = await self._state(client, room_id)
-        return None if state is None else state.content("m.room.member", user_id).get("membership") == "join"
+        if state is None:
+            return None
+        member = state.content("m.room.member", user_id)
+        return member is not None and member.get("membership") == "join"
 
     async def may_post(self, room_id: str, user_id: str) -> bool | None:
-        """Return whether the room's power levels let the person send messages, as the room's message event type."""
+        """Return whether the person may send the room's message event type, or None when the levels are unreadable."""
         if not self.ready(room_id):
             return None
         client = self.reader(room_id)
@@ -124,8 +131,10 @@ class CallRoom:
             return None
         # Without power levels everyone is at level 0, which may post; room version 12 creators are never listed.
         power_levels = state.content("m.room.power_levels")
+        if power_levels is None:
+            return None
         required = send_power_level(power_levels, state.message_type())
-        return user_power_level(power_levels, user_id, state.creators()) >= required
+        return None if required is None else user_power_level(power_levels, user_id, state.creators()) >= required
 
     async def poster_may_post(self, room_id: str) -> bool | None:
         """Return whether the room's power levels let its poster send messages; no poster may not."""
@@ -293,8 +302,8 @@ async def _read_state(client: nio.AsyncClient, room_id: str) -> _RoomState | Non
     )
 
 
-def _display_name(member: Mapping[str, object]) -> str | None:
-    name = member.get("displayname")
+def _display_name(member: Mapping[str, object] | None) -> str | None:
+    name = member.get("displayname") if member is not None else None
     return name if isinstance(name, str) and name.strip() else None
 
 

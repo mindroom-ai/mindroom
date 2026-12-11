@@ -20,17 +20,22 @@ from mindroom.constants import (
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.matrix_content_keys import (
+    MEMBER_NOTIFICATION_CONTENT_KEY,
     NON_TURN_META_NOTICE_CONTENT_KEYS,
     THREAD_SUMMARY_CONTENT_KEY,
     TODO_POKE_CONTENT_KEY,
 )
 from mindroom.requester_identity import is_human_requester_id
+from mindroom.thread_auto_reopen import extract_auto_reopen_reply
 from mindroom.thread_utils import (
     analyze_message_mentions,
+    decide_agent_response,
     get_agents_in_thread,
     get_last_thread_responder,
     has_multiple_non_agent_users_in_thread,
+    thread_participation_messages,
 )
+from tests.authorization_helpers import isolated_membership_index
 from tests.identity_helpers import entity_ids
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.support.turn_mocks import create_mock_room, make_visible_message
@@ -329,3 +334,68 @@ def test_participation_and_last_responder_use_only_real_managed_replies(tmp_path
     assert get_last_thread_responder(history, config, paths) == ("ops", "fin")
     assert get_last_thread_responder(history, config, paths, eligible_agent_names={"fin"}) == "fin"
     assert get_last_thread_responder(history, config, paths, eligible_agent_names={"maya"}) is None
+
+
+@pytest.mark.parametrize("managed", [True, False], ids=["local", "remote"])
+@pytest.mark.parametrize("marker", [True, False, 1], ids=["true", "false", "integer"])
+def test_only_member_notifications_are_excluded_from_thread_participation(
+    config: Config,
+    *,
+    managed: bool,
+    marker: object,
+) -> None:
+    """A notification does not add a speaker who could stop the helper answering a follow-up."""
+    paths = runtime_paths_for(config)
+    alice = "@alice:localhost"
+    config.agents["poster"] = AgentConfig(display_name="Poster")
+    ids = entity_ids(config, paths)
+    registry = entity_identity_registry(config, paths)
+    post = make_visible_message(
+        sender=ids["poster"].full_id if managed else "@mindroom_poster:example.org",
+        body="Build finished",
+        content={"msgtype": "m.text", MEMBER_NOTIFICATION_CONTENT_KEY: marker},
+    )
+    history = [make_visible_message(sender=ids["helper"].full_id, body="Here is the plan."), post]
+    participants = [message for message, _, _ in thread_participation_messages(history, config, registry)]
+    assert (post in participants) is (marker is not True)
+    assert has_multiple_non_agent_users_in_thread(history, config, paths, current_sender_id=alice) is (
+        not managed and marker is not True
+    )
+
+    decision = decide_agent_response(
+        "helper",
+        am_i_mentioned=False,
+        is_thread=True,
+        room=create_mock_room(config=config),
+        thread_history=history,
+        config=config,
+        runtime_paths=paths,
+        membership_index=isolated_membership_index(),
+        sender_id=alice,
+        available_responders_in_room=[ids["helper"], ids["poster"]],
+    )
+    assert decision.should_respond is (marker is True)
+
+
+@pytest.mark.parametrize(
+    "sender",
+    ["@mindroom_poster:localhost", "@mindroom_poster:example.org"],
+    ids=["local", "remote"],
+)
+@pytest.mark.parametrize("marker", [True, False, 1, "true"], ids=["true", "false", "integer", "string"])
+def test_only_member_notifications_skip_thread_reopen_regardless_of_sender(sender: str, marker: object) -> None:
+    """A notification cannot reopen a resolved thread, even from a sender the deployment does not manage."""
+    source = {
+        "type": "m.room.message",
+        "event_id": "$post",
+        "sender": sender,
+        "origin_server_ts": 1000,
+        "content": {
+            "msgtype": "m.text",
+            "body": "Build finished",
+            "m.relates_to": {"rel_type": "m.thread", "event_id": "$root"},
+            MEMBER_NOTIFICATION_CONTENT_KEY: marker,
+        },
+    }
+    reply = extract_auto_reopen_reply(source, sender_is_managed=lambda user_id: user_id == "@mindroom_poster:localhost")
+    assert reply == (None if marker is True else ("$root", "$post", 1000))

@@ -2337,6 +2337,35 @@ async def test_insufficient_power_is_a_permission_error() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("thresholds", "error"),
+    [
+        ({"events": {THREAD_TAGS_EVENT_TYPE: "100"}}, ThreadTagsPermissionError),
+        ({"state_default": " +100 "}, ThreadTagsPermissionError),
+        ({"state_default": "50.0"}, ThreadTagsError),
+        ({"events": "bad"}, ThreadTagsError),
+        ({"events": {THREAD_TAGS_EVENT_TYPE: None}, "state_default": 50}, ThreadTagsError),
+    ],
+)
+async def test_thread_tags_write_rejects_high_legacy_or_malformed_thresholds(
+    thresholds: dict[str, object],
+    error: type[ThreadTagsError],
+) -> None:
+    """Honor legacy state thresholds and refuse to write when the threshold is unknown."""
+    actor = "@actor:localhost"
+    room_id = "!room:localhost"
+    client = _tag_writer_client(actor, {})
+    client.room_get_state_event.side_effect = [
+        nio.RoomGetStateEventResponse({"users": {actor: 50}, **thresholds}, "m.room.power_levels", "", room_id),
+        nio.RoomGetStateEventResponse({"room_version": "9"}, "m.room.create", "", room_id),
+    ]
+    with pytest.raises(error, match="Matrix power level") as exc_info:
+        await set_thread_tag(client, room_id, "$thread-root:localhost", "resolved", set_by=actor)
+    assert exc_info.type is error
+    client.room_put_state.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_get_thread_tag_content_reads_one_state_event() -> None:
     """One tag is read with a single state-event request."""
     content = _tag_record_content(data={"until": "2026-11-14T08:00:00+00:00"})

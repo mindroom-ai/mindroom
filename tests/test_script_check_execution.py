@@ -26,6 +26,7 @@ import httpx
 import nio
 import pytest
 from fastapi import FastAPI
+from pydantic import TypeAdapter
 from structlog.testing import capture_logs
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
@@ -60,9 +61,13 @@ from mindroom.reactive_triggers.models import (
 from mindroom.reactive_triggers.monty_check import resolve_script_check_source
 from mindroom.reactive_triggers.script_check import (
     _MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS,
-    _SCRIPT_CHECK_TOOL_SIGNATURE_ERROR,
+    _SCRIPT_CHECK_RUNTIME_GLOBALS,
     SCRIPT_CHECK_BOOTSTRAP_SOURCE,
     sanitize_script_check_output_excerpt,
+)
+from mindroom.reactive_triggers.script_check_health import (
+    SCRIPT_CHECK_TOOL_SIGNATURE_ERROR,
+    is_deterministic_script_check_failure,
 )
 from mindroom.reactive_triggers.script_check_poller import ScriptCheckPoller
 from mindroom.reactive_triggers.service import ReactiveTriggerService
@@ -72,14 +77,15 @@ from mindroom.redaction import REDACTED
 from mindroom.script_runs.broker import ScriptCheckTickSlot, ScriptRuntimeWorkerAuthority, ScriptToolBroker
 from mindroom.script_runs.launch_contract import GATEWAY_URL_ENV, RUN_ID_ENV, TOKEN_PATH_ENV
 from mindroom.script_runs.manager import ScriptRunManager, ScriptRunManagerError
-from mindroom.script_runs.models import ScriptRunRecord, ScriptRunState, ScriptToolGrant, utc_timestamp
+from mindroom.script_runs.models import ScriptCallState, ScriptRunRecord, ScriptRunState, ScriptToolGrant, utc_timestamp
 from mindroom.script_runs.policy import resolve_current_script_tool
-from mindroom.script_runs.reasons import PROCESS_EXIT_OBSERVED, SUPERVISOR_UNAVAILABLE
+from mindroom.script_runs.reasons import MAX_RUNTIME_EXCEEDED, PROCESS_EXIT_OBSERVED, SUPERVISOR_UNAVAILABLE
 from mindroom.script_runs.store import ScriptRunStore, ScriptRunStoreError, mint_script_capability
 from mindroom.script_runs.transport import GatewayTransportError, ScriptGatewayTransport
 from mindroom.script_runs.worker_client import ScriptWorkerClient
 from mindroom.shell.supervisor import _ShellSupervisorManager
-from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.authoring import Toolkit, passthrough_tool
+from mindroom.tool_system.invocation import run_tool_call
 from mindroom.tool_system.tool_function import ToolFunction, ToolGate
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.turn_restrictions import SCRIPT_CHECK_WRITE_CAPABILITY, TurnRestrictions
@@ -234,13 +240,27 @@ def _create_run(
 
 
 class _FeedToolkit(Toolkit):
-    def __init__(self, items: list[str]) -> None:
+    def __init__(self, items: list[str], *, proxy_calls: list[str] | None = None) -> None:
         self.items = items
+        self.proxy_calls = proxy_calls
         self.reads = 0
-        super().__init__(name="feed", tools=[self.fetch_items, self.confirm_op, self.flaky_op])
+        super().__init__(name="feed", tools=[self.fetch_items, self.confirm_op, self.flaky_op, self.limit_items])
 
     def offered_function(self, function: ToolFunction) -> ToolFunction:
-        return replace(function, gate=ToolGate.CONFIRM) if function.name == "confirm_op" else function
+        if function.name == "confirm_op":
+            function = replace(function, gate=ToolGate.CONFIRM)
+        if function.name == "limit_items":
+            function = replace(function, compat_parameters=frozenset({"legacy_limit"}))
+        if (proxy_calls := self.proxy_calls) is None:
+            return function
+        # Model the worker stand-in: the signature is open, but the offered schema and original tool aren't.
+        entrypoint = function.entrypoint
+
+        def proxy(**kwargs: object) -> object:
+            proxy_calls.append(function.name)
+            return entrypoint(**kwargs)
+
+        return replace(function, entrypoint=proxy)
 
     def fetch_items(self, ids: list[str] | None = None) -> str:
         self.reads += 1
@@ -251,13 +271,20 @@ class _FeedToolkit(Toolkit):
 
     def flaky_op(self) -> str:
         msg = "HTTP 500 upstream error"
-        raise RuntimeError(msg)
+        raise ConnectionError(msg)
+
+    def limit_items(self, limit: int) -> str:
+        if limit < 0:
+            # An actual ValidationError from the tool body, not from its argument boundary.
+            TypeAdapter(int).validate_python("invalid upstream value")
+        return json.dumps(self.items[:limit])
 
 
 class _FakeBot:
     def __init__(self, ctx: ToolRuntimeContext, *, send_log: list[dict[str, Any]]) -> None:
         self.agent_name, self.running, self.config, self.send_log = ctx.agent_name, True, ctx.config, send_log
         self.conversation_reader, self.orchestrator = ctx.conversation_reader, None
+        self.accepting_work = True
         client = make_matrix_client_mock(user_id="@mindroom_coder:example.org")
         client.rooms = {
             _ROOM: SimpleNamespace(users={_OWNER: object(), "@mindroom_coder:example.org": object()}, encrypted=False),
@@ -561,16 +588,263 @@ async def test_watch_script_posts_sanitized_unexpected_keyword_failure(tmp_path:
         h.trig_store.upsert_script_check_checkpoint(trigger_id, first.model_copy(update={"next_poll_at": 0.0}))
         assert await h.service._poll_script_checks_once() == 0
         (notice,) = h.trig_store.list_due_health_notices()
-        assert (notice.trigger_id, notice.error_code) == (trigger_id, "script_error")
+        assert (notice.trigger_id, notice.error_code) == (trigger_id, "tool_call_invalid")
         detail = notice.error_message
         assert detail is not None
         assert "timeout" in detail
-        assert "unexpected keyword argument" in detail.lower()
-        assert "***redacted***" in detail
+        assert "unexpected property" in detail.lower()
+        assert notice.delivery_mode == "auto_wake"
         assert secret not in detail
         assert await h.service._drain_due_health_notices_once() == 1
-        text = " ".join(detail.split())
-        assert h.send_log[-1]["content"]["body"] == f"⚠️ Trigger `{trigger_id}` failed (`script_error`): {text}"
+        content = h.send_log[-1]["content"]
+        assert content["msgtype"] == "m.text"
+        assert "error_code=tool_call_invalid" in content["body"]
+        assert secret not in content["body"]
+
+
+@pytest.mark.parametrize(
+    ("runtime", "worker_routed"),
+    [
+        pytest.param("worker", False, marks=_LINUX_ONLY, id="worker-check-direct-tool"),
+        pytest.param("worker", True, marks=_LINUX_ONLY, id="worker-check-worker-routed-tool"),
+        pytest.param("monty", False, id="monty-check-direct-tool"),
+        pytest.param("monty", True, id="monty-check-worker-routed-tool"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("body", "expected_error", "expected_delivery"),
+    [
+        ("return tool('feed.limit_items', limit=1, limt='sample-input')", "tool_call_invalid", "auto_wake"),
+        ("return tool('feed.limit_items', limit=[])", "tool_call_invalid", "auto_wake"),
+        ("return tool('feed.confirm_op', unexpected='sample-input')", "tool_call_invalid", "auto_wake"),
+        ("state['items'] = json.loads(tool('feed.limit_items', limit=1))", None, None),
+        ("return tool('feed.limit_items', limit=-1)", "script_error", "passive"),
+        ("return tool('feed.confirm_op')", "approval_required", "auto_wake"),
+        ("return tool('unavailable.read')", "tool_denied", "auto_wake"),
+        (
+            "try:\n        tool('feed.limit_items', limt=1)\n    except RuntimeError:\n        return tool('feed.flaky_op')",
+            "script_error",
+            "passive",
+        ),
+        (
+            "state.set('dirty', True)\n    try:\n        tool('feed.confirm_op')\n    except RuntimeError:\n"
+            "        return tool('feed.flaky_op')",
+            "script_error",
+            "passive",
+        ),
+        (
+            "state.set('dirty', True)\n    try:\n        tool('unavailable.read')\n    except RuntimeError:\n"
+            "        return tool('feed.flaky_op')",
+            "script_error",
+            "passive",
+        ),
+    ],
+    ids=[
+        "unknown-keyword",
+        "invalid-type",
+        "before-approval",
+        "valid",
+        "body-validation-error",
+        "approval-denial",
+        "tool-denial",
+        "network-error",
+        "network-error-after-approval-denial",
+        "network-error-after-tool-denial",
+    ],
+)
+@pytest.mark.asyncio
+async def test_script_check_classifies_only_the_escaping_tool_rejection(
+    tmp_path: Path,
+    runtime: ScriptCheckRuntime,
+    body: str,
+    expected_error: str | None,
+    expected_delivery: str | None,
+    worker_routed: bool,
+) -> None:
+    """Use the escaping tool failure to decide whether to wake, not a previously caught rejection or denial."""
+    proxy_calls: list[str] = []
+    with registered_toolkit(
+        "feed",
+        lambda: _FeedToolkit(["a", "b"], proxy_calls=proxy_calls if worker_routed else None),
+    ):
+        async with _live_harness(tmp_path, tools=["triggers", "script", "feed"], runtime=runtime) as h:
+            rule = _create_live_rule(h, "sc_tool_call", f"def check():\n    {body}\n", runtime=runtime)
+            with patch.object(
+                h.script_store,
+                "publish_call_result",
+                wraps=h.script_store.publish_call_result,
+            ) as publish:
+                assert await h.service._poll_script_checks_once() == 0
+            first = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+            assert first.last_error_code == expected_error, first.last_error_message
+            assert bool(proxy_calls) == (worker_routed and expected_error in {None, "script_error"})
+            assert h.resolver.approval_requests == 0
+            if expected_error == "tool_call_invalid":
+                publish.assert_called_once()
+                assert publish.call_args.kwargs["state"] is ScriptCallState.FAILED
+                error = publish.call_args.kwargs["error"]
+                assert (error["kind"], error["retryable"]) == ("invalid_tool_arguments", False)
+                assert "sample-input" not in error["message"]
+            if expected_error is None:
+                assert first.state == {"items": ["a"]}
+                assert h.trig_store.list_due_health_notices() == []
+                return
+            h.trig_store.upsert_script_check_checkpoint(rule.trigger_id, first.model_copy(update={"next_poll_at": 0.0}))
+            assert await h.service._poll_script_checks_once() == 0
+            (notice,) = h.trig_store.list_due_health_notices()
+            assert (notice.error_code, notice.delivery_mode) == (expected_error, expected_delivery)
+            if "flaky_op" in body:
+                assert "HTTP 500 upstream error" in notice.error_message
+                assert await h.service._drain_due_health_notices_once() == 1
+                assert h.send_log[-1]["content"]["msgtype"] == "m.notice"
+            if "limt='sample-input'" in body:
+                assert 'Unexpected property "limt"' in notice.error_message
+            assert "sample-input" not in notice.error_message
+            cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+            assert cp.auto_wake_count == int(expected_delivery == "auto_wake")
+            assert cp.state == {}
+            assert h.trig_store.list_firings(trigger_id=rule.trigger_id) == []
+
+
+@pytest.mark.parametrize("runtime", [pytest.param("worker", marks=_LINUX_ONLY), "monty"])
+@pytest.mark.parametrize(
+    ("kwargs", "expected_error", "expected_calls"),
+    [
+        pytest.param("qurey=42", "tool_call_invalid", [], id="missing-required"),
+        pytest.param("query=42", "tool_call_invalid", [], id="wrong-type"),
+        pytest.param("query='example'", None, [{"query": "example"}], id="valid"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_script_check_validates_passthrough_schema_before_dispatch(
+    tmp_path: Path,
+    runtime: ScriptCheckRuntime,
+    kwargs: str,
+    expected_error: str | None,
+    expected_calls: list[dict[str, object]],
+) -> None:
+    """A discovered tool's open forwarding signature must not bypass its declared input contract."""
+    calls: list[dict[str, object]] = []
+
+    @passthrough_tool(
+        name="search",
+        description="Search a remote catalog.",
+        parameters={
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    )
+    def forward(**kwargs: object) -> None:
+        calls.append(kwargs)
+
+    with registered_toolkit("catalog", lambda: Toolkit(name="catalog", tools=[forward])):
+        async with _live_harness(tmp_path, tools=["triggers", "script", "catalog"], runtime=runtime) as h:
+            source = f'def check():\n    tool("catalog.search", {kwargs})\n'
+            rule = _create_live_rule(h, "sc_passthrough", source, runtime=runtime)
+            assert await h.service._poll_script_checks_once() == 0
+            checkpoint = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+            assert checkpoint.last_error_code == expected_error, checkpoint.last_error_message
+            assert calls == expected_calls
+
+
+@pytest.mark.parametrize("runtime", [pytest.param("worker", marks=_LINUX_ONLY), "monty"])
+@pytest.mark.asyncio
+async def test_script_check_ignores_undeclared_framework_argument(tmp_path: Path, runtime: ScriptCheckRuntime) -> None:
+    """A native tool with a closed signature ignores undeclared framework arguments."""
+    source = """\
+def check():
+    state["items"] = json.loads(tool("feed.limit_items", limit=1, run_context="ignored"))
+"""
+    with registered_toolkit("feed", lambda: _FeedToolkit(["first", "second"])):
+        async with _live_harness(tmp_path, tools=["triggers", "script", "feed"], runtime=runtime) as h:
+            rule = _create_live_rule(h, "sc_reserved_argument", source, runtime=runtime)
+            assert await h.service._poll_script_checks_once() == 0
+            checkpoint = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+            assert checkpoint.last_error_code is None, checkpoint.last_error_message
+            assert checkpoint.state == {"items": ["first"]}
+
+
+@pytest.mark.parametrize("runtime", [pytest.param("worker", marks=_LINUX_ONLY), "monty"])
+@pytest.mark.asyncio
+async def test_script_check_accepts_hidden_output_path(tmp_path: Path, runtime: ScriptCheckRuntime) -> None:
+    """Read with native integer coercion and a hidden output path, without advertising the path."""
+    source = """\
+def check():
+    tool("filesystem.read_file", path="input.txt", offset="2", mindroom_output_path="saved.txt")
+"""
+    async with _live_harness(tmp_path, tools=["triggers", "script", "filesystem"], runtime=runtime) as h:
+        grant = ScriptToolGrant("filesystem", "read_file")
+        resolved = resolve_current_script_tool(h.ctx, grant, run_kind="script_check")
+        assert resolved is not None
+        assert resolved.function.output_file_policy is not None
+        assert "mindroom_output_path" not in resolved.function.parameters["properties"]
+
+        workspace = h.ctx.agent_workspace_root(create=True)
+        (workspace / "input.txt").write_text("skip this line\nsecond line\nsample watch output\n", encoding="utf-8")
+        rule = _create_live_rule(h, "sc_hidden_output_path", source, runtime=runtime)
+        assert await h.service._poll_script_checks_once() == 0
+        checkpoint = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+        assert checkpoint.last_error_code is None, checkpoint.last_error_message
+        saved = (workspace / "saved.txt").read_text(encoding="utf-8")
+        assert "sample watch output" in saved
+        assert "skip this line" not in saved
+
+
+@pytest.mark.asyncio
+async def test_monty_catches_clean_tool_argument_error_and_classifies_local_validation_error(tmp_path: Path) -> None:
+    """A rejected tool call is catchable as a plain RuntimeError, even for a local compat-keyword rejection."""
+    source = """\
+def check():
+    try:
+        tool("feed.limit_items", limit=1, legacy_limit="sample-input")
+    except RuntimeError as exc:
+        if not state.get("message"):
+            state["message"] = str(exc)
+            return None
+        raise exc
+"""
+    with registered_toolkit("feed", lambda: _FeedToolkit(["a"])):
+        async with _live_harness(tmp_path, tools=["triggers", "script", "feed"], runtime="monty") as h:
+            rule = _create_live_rule(h, "sc_caught", source, runtime="monty")
+            assert await h.service._poll_script_checks_once() == 0
+            caught = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+            assert caught.last_error_code is None, caught.last_error_message
+            message = 'limit_items: Invalid tool arguments: Unexpected property "legacy_limit" at $'
+            assert caught.state == {"message": message}
+
+            h.trig_store.upsert_script_check_checkpoint(
+                rule.trigger_id,
+                caught.model_copy(update={"next_poll_at": 0.0}),
+            )
+            with patch("mindroom.script_runs.broker.run_tool_call", wraps=run_tool_call) as invoke:
+                assert await h.service._poll_script_checks_once() == 0
+            invoke.assert_awaited_once()
+            escaped = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+            assert (escaped.last_error_code, escaped.last_error_message) == ("tool_call_invalid", message)
+
+
+@_LINUX_ONLY
+@pytest.mark.parametrize("service", [False, None])
+@pytest.mark.asyncio
+async def test_script_check_shell_accepts_disabled_service(tmp_path: Path, service: bool | None) -> None:
+    """An explicit false or null service flag still runs an ordinary foreground shell call."""
+    source = f"""\
+def check():
+    output = tool("shell.run_shell_command", args="echo check-output", service={service!r})
+    state["shell_ran"] = "check-output" in output
+"""
+    async with _live_harness(
+        tmp_path,
+        tools=["triggers", "script", "shell"],
+        policy={"script_check_allowed_tools": ["shell"]},
+    ) as h:
+        rule = _create_live_rule(h, "sc_shell_service", source)
+        assert await h.service._poll_script_checks_once() == 0
+        checkpoint = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+        assert checkpoint.last_error_code is None, checkpoint.last_error_message
+        assert checkpoint.state == {"shell_ran": True}
 
 
 @_LINUX_ONLY
@@ -596,6 +870,57 @@ def check():
         checkpoint = h.trig_store.get_script_check_checkpoint("sc_shell")
         assert checkpoint is not None
         assert (checkpoint.last_error_code, checkpoint.state) == (None, {"exit_code": 3})
+
+
+@pytest.mark.parametrize("denial", ["approval_required", "tool_denied"])
+@pytest.mark.parametrize(
+    ("submitted", "timed_out", "cancellation_reason", "infra_error"),
+    [
+        pytest.param(False, True, None, "timeout", id="watchdog-timeout"),
+        pytest.param(True, False, MAX_RUNTIME_EXCEEDED, "timeout", id="worker-timeout"),
+        pytest.param(False, False, None, "process_exited_without_result", id="missing-result"),
+        pytest.param(True, False, None, None, id="completed"),
+    ],
+)
+def test_sticky_denial_cannot_wake_on_terminal_infrastructure_failure(
+    denial: str,
+    *,
+    submitted: bool,
+    timed_out: bool,
+    cancellation_reason: str | None,
+    infra_error: str | None,
+) -> None:
+    """Timeouts and missing results stay passive; a completed check with a denial still fails closed."""
+    final = ScriptRunRecord(
+        run_id="script-tick",
+        agent_name="coder",
+        owner_user_id=_OWNER,
+        room_id=_ROOM,
+        source_digest=_DIGEST,
+        grants=(),
+        token_hash=mint_script_capability()[1],
+        state=ScriptRunState.EXITED,
+        exit_code=0,
+        cancellation_reason=cancellation_reason,
+    )
+    slot = ScriptCheckTickSlot(
+        source=_SRC,
+        source_digest=_DIGEST,
+        initial_state={},
+        approval_denied=denial == "approval_required",
+        tool_denied=denial == "tool_denied",
+        denial_error="Blocked tool call.",
+        submitted=submitted,
+        result={"title": "Unexpected match"} if submitted else None,
+        state={"changed": True} if submitted else None,
+        state_changed=submitted,
+    )
+    outcome = sc_mod._evaluate_outcome(final.run_id, slot, None if timed_out else final, timed_out=timed_out)
+    assert (outcome.status, outcome.error_code) == ("error", infra_error or denial)
+    assert outcome.result is None
+    assert outcome.state is None
+    assert outcome.error_code is not None
+    assert is_deterministic_script_check_failure(outcome.error_code, outcome.error_message) == (infra_error is None)
 
 
 @pytest.mark.parametrize("distinct_error", [None, SUPERVISOR_UNAVAILABLE], ids=["mirrored-output", "supervisor-error"])
@@ -826,6 +1151,36 @@ async def test_tick_distinguishes_unreadable_from_missing_membership(
 
 @pytest.mark.parametrize("runtime", ["monty", pytest.param("worker", marks=_LINUX_ONLY)])
 @pytest.mark.asyncio
+async def test_check_preimports_json_and_keeps_serialization_private(
+    tmp_path: Path,
+    runtime: ScriptCheckRuntime,
+) -> None:
+    """The guest can use and rebind json without touching the runtime's serializer."""
+    source = """\
+initial = json.loads('{"count": 1}')
+
+def check():
+    global json
+    state["value"] = json.dumps(initial)
+    json = None
+    return {"count": initial["count"]}
+"""
+    if runtime == "worker":
+        # The worker exposes exactly the authoring contract, not its private serializer alias.
+        source = f"assert sorted(globals()) == {sorted(_SCRIPT_CHECK_RUNTIME_GLOBALS | {'__builtins__'})!r}\n" + source
+    async with _live_harness(tmp_path, tools=["triggers", "script"], runtime=runtime) as h:
+        rule = _create_live_rule(h, "sc_json", source, runtime=runtime)
+        assert await h.service._poll_script_checks_once() == 1
+        cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+        assert cp is not None
+        assert cp.last_error_code is None
+        assert json.loads(cp.state["value"]) == {"count": 1}
+        (firing,) = h.trig_store.list_firings(trigger_id=rule.trigger_id)
+        assert firing.event.data == {"count": 1}
+
+
+@pytest.mark.parametrize("runtime", ["monty", pytest.param("worker", marks=_LINUX_ONLY)])
+@pytest.mark.asyncio
 async def test_dict_like_state_persists_in_place_mutations(tmp_path: Path, runtime: ScriptCheckRuntime) -> None:
     """Live values survive other writes inside check(), but module load only sees copies."""
     source = """\
@@ -996,7 +1351,7 @@ async def test_invalid_nested_state_fails_tick(tmp_path: Path, runtime: ScriptCh
         h.trig_store.upsert_script_check_checkpoint(rule.trigger_id, checkpoint.model_copy(update={"state": initial}))
         assert await h.service._poll_script_checks_once() == 0
         checkpoint = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
-        assert (checkpoint.last_error_code, checkpoint.state) == ("script_error", initial)
+        assert (checkpoint.last_error_code, checkpoint.state) == ("invalid_state", initial)
         assert h.trig_store.list_firings(trigger_id=rule.trigger_id) == []
 
 
@@ -1672,8 +2027,6 @@ async def test_monty_check_delivers_on_change_without_a_worker(
     items = ["a"]
     feed = _FeedToolkit(items)
     source = """\
-import json
-
 if __name__ == "__main__":
     state.set("bad", True)
 
@@ -1839,22 +2192,32 @@ def check():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("runtime", ["monty", pytest.param("worker", marks=_LINUX_ONLY)])
 @pytest.mark.parametrize(
-    "check_body",
+    ("check_body", "code"),
     [
-        'return {"text": "x" * 65536}',
-        'state._data = {"large": "x" * 32768}; state.changed = True',
+        ('return {1: "bad"}', "invalid_result"),
+        ('return {"value": float("nan")}', "invalid_result"),
+        ('return {"text": "x" * 65536}', "invalid_result"),
+        ('state.set(1, "bad")', "invalid_state"),
+        ('state.update({1: "bad"})', "invalid_state"),
+        ('raise ValueError("bad API payload")', "script_error"),
     ],
-    ids=["result", "state-snapshot"],
 )
-async def test_monty_rejects_oversized_guest_output(tmp_path: Path, check_body: str) -> None:
-    """Reject oversized output before it can commit state or enqueue an event."""
+async def test_guest_output_contract_failures_are_deterministic(
+    tmp_path: Path,
+    runtime: ScriptCheckRuntime,
+    check_body: str,
+    code: str,
+) -> None:
+    """Reject bad output or state without waking on arbitrary user ValueErrors."""
     source = f'def check():\n    state.set("seen", True)\n    {check_body}\n'
-    async with _live_harness(tmp_path, tools=["triggers", "script"], runtime="monty") as h:
-        rule = _create_live_rule(h, "sc_too_large", source, runtime="monty")
+    async with _live_harness(tmp_path, tools=["triggers", "script"], runtime=runtime) as h:
+        rule = _create_live_rule(h, "sc_invalid_output", source, runtime=runtime)
         assert await h.service._poll_script_checks_once() == 0
         cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
-        assert (cp.last_error_code, cp.state) == ("script_error", {})
+        assert (cp.last_error_code, cp.state) == (code, {}), cp.last_error_message
+        assert is_deterministic_script_check_failure(code, cp.last_error_message) == (code != "script_error")
         assert h.trig_store.list_firings(trigger_id=rule.trigger_id) == []
 
 
@@ -1941,15 +2304,15 @@ async def test_script_check_invalid_dynamic_tool_target(tmp_path: Path, runtime:
         assert await h.service._poll_script_checks_once() == 0
         cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
         assert cp.last_error_code == "script_error"
-        assert _SCRIPT_CHECK_TOOL_SIGNATURE_ERROR in (cp.last_error_message or "")
+        assert SCRIPT_CHECK_TOOL_SIGNATURE_ERROR in (cp.last_error_message or "")
 
 
 @_LINUX_ONLY
 @pytest.mark.asyncio
-async def test_script_check_hook_veto_and_approval_script_failure_block_commit_while_ordinary_errors_recover(
+async def test_script_check_hook_veto_blocks_commit_while_ordinary_errors_recover(
     tmp_path: Path,
 ) -> None:
-    """Astra follow-up #1 & P2 #3: hook veto & approval-script failure set tool_denied; ordinary tool errors recover."""
+    """A hook veto is sticky, but a tool body failure can be caught and recovered from."""
 
     @hook(EVENT_TOOL_BEFORE_CALL)
     async def veto_fetch(context: ToolBeforeCallContext) -> None:
@@ -2008,27 +2371,52 @@ async def test_script_check_hook_veto_and_approval_script_failure_block_commit_w
             assert (cp_rec.state, cp_rec.last_error_code, cp_rec.consecutive_errors) == ({"recovered": True}, None, 0)
             assert len(h_veto.trig_store.list_firings(trigger_id="sc_recover")) == 1
 
-        # 2. Approval script raising during evaluate_tool_approval caught inside check() -> tool_denied, no state/firing.
-        script_dir = tmp_path / "approval_fail"
-        script_dir.mkdir(parents=True, exist_ok=True)
-        (script_dir / "broken_approval.py").write_text(
-            "def check(tool_name, arguments, agent_name):\n    raise RuntimeError('approval script crashed')\n",
-            encoding="utf-8",
-        )
+
+@pytest.mark.parametrize("runtime", [pytest.param("worker", marks=_LINUX_ONLY), "monty"])
+@pytest.mark.parametrize(
+    "after_catch",
+    [None, "return {'title': 'Would fire'}", "raise TypeError('guest type error')"],
+    ids=["escaping", "caught", "caught-then-type-error"],
+)
+@pytest.mark.asyncio
+async def test_script_check_approval_evaluation_failure_remains_passive(
+    tmp_path: Path,
+    runtime: ScriptCheckRuntime,
+    after_catch: str | None,
+) -> None:
+    """A timed-out approval script blocks the check but never wakes the agent."""
+    (tmp_path / "broken_approval.py").write_text(
+        "def check(tool_name, arguments, agent_name):\n    raise TimeoutError('approval backend timed out')\n",
+        encoding="utf-8",
+    )
+    call = 'tool("feed.fetch_items")'
+    body = f"try:\n        {call}\n    except RuntimeError:\n        pass\n    {after_catch}" if after_catch else call
+    source = f"def check():\n    state.set('dirty', 1)\n    {body}\n"
+    feed = _FeedToolkit([])
+    with registered_toolkit("feed", lambda: feed):
         async with _live_harness(
-            script_dir,
+            tmp_path,
             tools=["triggers", "script", "feed"],
+            runtime=runtime,
             tool_approval={
                 "default": "auto_approve",
                 "rules": [{"match": "fetch_items", "script": "broken_approval.py"}],
             },
-        ) as h_appr:
-            _create_live_rule(h_appr, "sc_appr_fail", catch_fetch_src)
-            assert await h_appr.service._poll_script_checks_once() == 0
-            cp_appr = h_appr.trig_store.get_script_check_checkpoint("sc_appr_fail")
-            assert cp_appr is not None
-            assert (cp_appr.state, cp_appr.last_error_code, cp_appr.consecutive_errors) == ({}, "tool_denied", 1)
-            assert h_appr.trig_store.list_firings(trigger_id="sc_appr_fail") == []
+        ) as h:
+            rule = _create_live_rule(h, "sc_appr_fail", source, runtime=runtime)
+            assert await h.service._poll_script_checks_once() == 0
+            cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+            h.trig_store.upsert_script_check_checkpoint(rule.trigger_id, cp.model_copy(update={"next_poll_at": 0.0}))
+            assert await h.service._poll_script_checks_once() == 0
+            cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+            assert (cp.state, cp.last_error_code, cp.auto_wake_count) == ({}, "approval_evaluation_failed", 0)
+            assert "failed with TimeoutError" in (cp.last_error_message or "")
+            assert feed.reads == 0
+            assert h.trig_store.list_firings(trigger_id=rule.trigger_id) == []
+            (notice,) = h.trig_store.list_due_health_notices()
+            assert notice.delivery_mode == "passive"
+            assert await h.service._drain_due_health_notices_once() == 1
+            assert h.send_log[-1]["content"]["msgtype"] == "m.notice"
 
 
 @pytest.mark.asyncio

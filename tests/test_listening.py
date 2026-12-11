@@ -32,7 +32,7 @@ from mindroom.constants import (
 )
 from mindroom.custom_tools import scheduler as scheduler_module
 from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND, TRUSTED_INTERNAL_RELAY_SOURCE_KIND, VOICE_SOURCE_KIND
-from mindroom.event_journal.models import ConversationCursor, EventKind, RefreshRequest
+from mindroom.event_journal.models import ConversationCursor, EventClass, EventKind, RefreshRequest
 from mindroom.hooks.context import HookBindings, ToolBeforeCallContext
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL
@@ -48,7 +48,12 @@ from mindroom.matrix.conversation_hydration import ConversationHydrator
 from mindroom.matrix.conversation_reads import ConversationReader
 from mindroom.matrix.provenance import stamped
 from mindroom.matrix.source_provenance import TurnSource
-from mindroom.matrix_content_keys import STREAM_STATUS_COMPLETED, STREAM_STATUS_KEY, STREAM_STATUS_STREAMING
+from mindroom.matrix_content_keys import (
+    MEMBER_NOTIFICATION_CONTENT_KEY,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_STREAMING,
+)
 from mindroom.memory.functions import add_agent_memory, list_all_agent_memories
 from mindroom.response_admission import ResponseAdmissionGate, ResponseAdmissionRefusedError, admitted_response_decision
 from mindroom.response_turn import HandledAttempt
@@ -607,6 +612,32 @@ async def test_a_marked_message_from_a_managed_sender_is_still_heard(listening: 
     await listening.service._poll_once(T0 + 100)
 
     assert listening.turns.heard() == ["$marked"]
+
+
+async def test_a_member_notification_is_skipped_without_stalling_listening(listening: _Listening) -> None:
+    """An otherwise audible managed sender's notification starts no turn and is passed by the cursor."""
+    helper = entity_ids(listening.config, listening.runtime_paths)["helper"].full_id
+    with_responder_access(listening.config, "scribe", users=[ALICE, helper])
+    await listening.service._poll_once(T0)
+    await admit(
+        listening.journal,
+        "$notification",
+        room_id=ROOM,
+        sender=helper,
+        ts=_ms(10),
+        content={**text("Build finished"), MEMBER_NOTIFICATION_CONTENT_KEY: True},
+        event_class=EventClass.CONTEXT_ONLY,
+    )
+    await listening.service._poll_once(T0 + 100)
+
+    assert listening.turns.contexts == []
+    assert listening.marker_event() == "$notification"
+
+    await listening.say("$later", 110)
+    await listening.service._poll_once(T0 + 200)
+
+    assert listening.turns.heard_in(ROOM) == [["$later"]]
+    assert listening.marker_event() == "$later"
 
 
 @pytest.mark.parametrize("source_kind", [TRUSTED_INTERNAL_RELAY_SOURCE_KIND, VOICE_SOURCE_KIND])

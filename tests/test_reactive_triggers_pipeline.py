@@ -1491,10 +1491,18 @@ async def test_dispatch_passes_exact_same_deterministic_transaction_id_on_retry(
 
 
 @pytest.mark.asyncio
-async def test_hook_send_matrix_message_forwards_transaction_id(monkeypatch: pytest.MonkeyPatch) -> None:
-    """mindroom.hooks.sender.send_matrix_message forwards keyword-only transaction_id to send_message_result."""
+@pytest.mark.parametrize("guarded", [False, True])
+async def test_hook_send_matrix_message_forwards_transaction_id(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    guarded: bool,
+) -> None:
+    """Forward the transaction ID and any write guard to the Matrix writer."""
     mock_send_result = AsyncMock(return_value=DeliveredMatrixEvent(event_id="$ok", content_sent={}))
     monkeypatch.setattr("mindroom.matrix.client_delivery.send_message_result", mock_send_result)
+
+    def guard() -> bool:
+        return False
 
     client = AsyncMock()
     delivered = await send_matrix_message(
@@ -1503,6 +1511,7 @@ async def test_hook_send_matrix_message_forwards_transaction_id(monkeypatch: pyt
         {"msgtype": "m.text", "body": "hi"},
         provenance=SYSTEM_OUTPUT,
         transaction_id="rt_deadbeef",
+        **({"write_allowed": guard} if guarded else {}),
     )
     assert delivered is not None
     assert delivered.event_id == "$ok"
@@ -1513,6 +1522,7 @@ async def test_hook_send_matrix_message_forwards_transaction_id(monkeypatch: pyt
         message_type="m.room.message",
         provenance=SYSTEM_OUTPUT,
         transaction_id="rt_deadbeef",
+        write_allowed=guard if guarded else None,
     )
 
 

@@ -44,29 +44,39 @@ jobs:
           import os
           import re
           import sys
-          from urllib.error import HTTPError
+          from http.client import HTTPException, HTTPResponse
+          from urllib.error import HTTPError, URLError
           from urllib.parse import urlencode
           from urllib.request import Request, urlopen
 
           SPOT_RETRY_CONCLUSIONS = {"failure", "cancelled"}
           NON_BLOCKING_CONCLUSIONS = {"success", "skipped", "neutral"}
           SPOT_RUNNER = re.compile(r"^aws-(?:4|8|16)vcpu-spot_")
-          INTERRUPTION_MESSAGES = (
-              "lost communication with the server",
-              "the runner has received a shutdown signal",
-          )
+          LOST_COMMUNICATION = "lost communication with the server"
+          SHUTDOWN_SIGNAL = "the runner has received a shutdown signal"
+          INTERRUPTION_MESSAGES = (LOST_COMMUNICATION, SHUTDOWN_SIGNAL)
+          LOG_LINE_PREFIX = re.compile(r"^\ufeff?(?:\d{4}-\d{2}-\d{2}T[0-9:.]+Z\s+)?")
+          LOG_TAIL_BYTES = 64 * 1024
+          LOG_MAX_BYTES = 32 * 1024 * 1024
 
 
           def is_failed_spot_job(job):
-              return (
-                  job.get("conclusion") in SPOT_RETRY_CONCLUSIONS
-                  and bool(SPOT_RUNNER.match(str(job.get("runner_name") or "")))
+              return job.get("conclusion") in SPOT_RETRY_CONCLUSIONS and bool(
+                  SPOT_RUNNER.match(str(job.get("runner_name") or ""))
               )
 
 
-          def decide_retry_action(workflow_name, jobs, annotations_by_job):
-              spot_interrupted = []
-              other_failed = []
+          def log_has_interruption(tail):
+              for line in tail.split("\n"):
+                  line = LOG_LINE_PREFIX.sub("", line, count=1).lower()
+                  if line.startswith(f"##[error]{SHUTDOWN_SIGNAL}") or LOST_COMMUNICATION in line:
+                      return True
+              return False
+
+
+          def _decide_retry_action(workflow_name, jobs, job_annotations, job_log_tail):
+              # Rule out independent failures before fetching any per-job evidence.
+              candidates = []
               for job in jobs:
                   if job.get("conclusion") in NON_BLOCKING_CONCLUSIONS:
                       continue
@@ -74,34 +84,81 @@ jobs:
                   runner_name = str(job.get("runner_name") or "")
                   if workflow_name == "pytest" and job.get("name") == "pytest" and not runner_name.startswith("aws-"):
                       continue
-                  if is_failed_spot_job(job):
-                      messages = (str(ann.get("message") or "").lower() for ann in annotations_by_job.get(job["id"], ()))
-                      if any(marker in message for message in messages for marker in INTERRUPTION_MESSAGES):
-                          spot_interrupted.append(job)
-                          continue
-                  other_failed.append(job)
+                  if not is_failed_spot_job(job):
+                      return None
+                  candidates.append(job)
 
-              if not spot_interrupted or other_failed:
+              if not candidates:
                   return None
+              for job in candidates:
+                  messages = (str(ann.get("message") or "").lower() for ann in job_annotations(job["id"]))
+                  if any(marker in message for message in messages for marker in INTERRUPTION_MESSAGES):
+                      continue
+                  if not log_has_interruption(job_log_tail(job["id"])):
+                      return None
               # Rerunning only failed jobs can miss cancelled matrix shards.
-              if any(job["conclusion"] == "cancelled" for job in spot_interrupted):
+              if any(job["conclusion"] == "cancelled" for job in candidates):
                   return "rerun"
               return "rerun-failed-jobs"
 
 
-          def api_request(path, method="GET"):
+          def decide_retry_action(workflow_name, jobs, annotations_by_job, log_tails_by_job=None):
+              return _decide_retry_action(
+                  workflow_name,
+                  jobs,
+                  lambda job_id: annotations_by_job.get(job_id, ()),
+                  lambda job_id: (log_tails_by_job or {}).get(job_id, ""),
+              )
+
+
+          def api_open(path, method="GET"):
+              if not path.startswith("/"):
+                  raise ValueError("GitHub API path must start with /")
               request = Request(
                   f"https://api.github.com{path}",
                   method=method,
                   headers={
                       "Accept": "application/vnd.github+json",
-                      "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
                       "X-GitHub-Api-Version": "2022-11-28",
                       "User-Agent": "mindroom-retry-spot-interrupted",
                   },
               )
-              with urlopen(request, timeout=30) as response:
+              # Job log requests redirect to signed blob storage URLs, which must not receive the GitHub token.
+              request.add_unredirected_header("Authorization", f"Bearer {os.environ['GH_TOKEN']}")
+              return urlopen(request, timeout=30)
+
+
+          def api_request(path, method="GET"):
+              with api_open(path, method) as response:
                   return json.load(response) if method == "GET" else None
+
+
+          def fetch_job_log_tail(repo_path, job_id):
+              tail = b""
+              remaining = LOG_MAX_BYTES
+              try:
+                  with api_open(f"{repo_path}/actions/jobs/{job_id}/logs") as response:
+                      while remaining and (chunk := response.read(min(LOG_TAIL_BYTES, remaining))):
+                          remaining -= len(chunk)
+                          # Keep one preceding byte to tell whether the tail starts mid-line.
+                          tail = (tail + chunk)[-(LOG_TAIL_BYTES + 1) :]
+                      if not remaining and response.read(1):
+                          print(f"Job {job_id} log exceeds the read cap; ignoring it.", file=sys.stderr)
+                          return ""
+                      # Sized reads may return EOF with Content-Length bytes still outstanding.
+                      if isinstance(response, HTTPResponse) and response.length:
+                          print(f"Job {job_id} log ended before its declared Content-Length; ignoring it.", file=sys.stderr)
+                          return ""
+              except (HTTPException, HTTPError, URLError, TimeoutError, OSError) as error:
+                  # Do not print exception URLs or messages; they may contain signed query parameters.
+                  detail = f"HTTP {error.code}" if isinstance(error, HTTPError) else type(error).__name__
+                  print(f"Could not read job {job_id} log ({detail}).", file=sys.stderr)
+                  return ""
+
+              if len(tail) > LOG_TAIL_BYTES:
+                  # A clipped line can still contain a lost-communication marker, but has no line start.
+                  tail = (b"" if tail.startswith(b"\n") else b" ") + tail[1:]
+              return tail.decode("utf-8", errors="replace")
 
 
           def paginated(path, key=None):
@@ -137,12 +194,12 @@ jobs:
                       return
 
               jobs = list(paginated(f"{run_path}/attempts/1/jobs", key="jobs"))
-              annotations_by_job = {
-                  job["id"]: list(paginated(f"{repo_path}/check-runs/{job['id']}/annotations"))
-                  for job in jobs
-                  if is_failed_spot_job(job)
-              }
-              action = decide_retry_action(os.environ["WORKFLOW_NAME"], jobs, annotations_by_job)
+              action = _decide_retry_action(
+                  os.environ["WORKFLOW_NAME"],
+                  jobs,
+                  lambda job_id: paginated(f"{repo_path}/check-runs/{job_id}/annotations"),
+                  lambda job_id: fetch_job_log_tail(repo_path, job_id),
+              )
               if action is None:
                   print("Not retrying: no Spot-only interruption detected.")
                   return

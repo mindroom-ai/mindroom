@@ -1,18 +1,35 @@
 """Authoring validation, event normalization, and access/identity helpers for script_check triggers."""
 
 from __future__ import annotations
+import __future__
 
 import ast
+import builtins
+import difflib
+import dis
 import hashlib
 import json
+import symtable
+import sys
 from dataclasses import dataclass
+from itertools import accumulate
+from types import CodeType
 from typing import TYPE_CHECKING, Any, Literal, NoReturn
 
 from mindroom.approval.tool_approval import tool_may_require_approval
 from mindroom.matrix.room_reconciliation import read_room_member_joined
-from mindroom.reactive_triggers.models import (
-    ScriptCheckCheckpoint,
-    TriggerEvent,
+from mindroom.reactive_triggers.models import TriggerEvent
+from mindroom.reactive_triggers.script_check_health import (
+    SCRIPT_CHECK_AGENT_ERROR,
+    SCRIPT_CHECK_AUTO_WAKE_LIMIT,
+    SCRIPT_CHECK_MODULE_LOAD_TOOL_ERROR,
+    SCRIPT_CHECK_STATE_LOAD_ERROR,
+    SCRIPT_CHECK_TOOL_SIGNATURE_ERROR,
+    classify_script_check_error_code,
+    is_deterministic_script_check_failure,
+    script_check_exception_type,
+    script_check_health_summary,
+    script_check_health_wake_eligible,
 )
 from mindroom.redaction import redact_sensitive_text
 from mindroom.requester_identity import equivalent_requester_ids, is_human_requester_id
@@ -23,7 +40,7 @@ from mindroom.script_runs.manager import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterator, Mapping
 
     import nio
 
@@ -35,20 +52,26 @@ __all__ = [
     "MAX_SCRIPT_CHECK_RESULT_BYTES",
     "MAX_SCRIPT_CHECK_STATE_BYTES",
     "SCRIPT_CHECK_AGENT_ERROR",
+    "SCRIPT_CHECK_AUTO_WAKE_LIMIT",
     "SCRIPT_CHECK_BOOTSTRAP_SOURCE",
     "SCRIPT_CHECK_MODULE_LOAD_TOOL_ERROR",
+    "SCRIPT_CHECK_PREBOUND_HELPERS",
     "SCRIPT_CHECK_STATE_PRELUDE",
     "agent_supports_script_check",
     "build_script_check_dry_run_event",
     "check_script_check_access",
     "clamp_script_check_poll_interval",
+    "classify_script_check_error_code",
+    "is_deterministic_script_check_failure",
     "is_owner_joined_in_state",
     "normalize_script_check_event",
     "parse_script_check_tool_target",
     "read_owner_joined",
     "sanitize_script_check_error_message",
     "sanitize_script_check_output_excerpt",
+    "script_check_exception_type",
     "script_check_health_summary",
+    "script_check_health_wake_eligible",
     "validate_script_check_source",
     "validate_script_check_state",
 ]
@@ -57,9 +80,10 @@ _MAX_SCRIPT_CHECK_SOURCE_BYTES = 64 * 1024
 MAX_SCRIPT_CHECK_STATE_BYTES = 32 * 1024
 MAX_SCRIPT_CHECK_RESULT_BYTES = 64 * 1024
 _MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS = 500
-_SCRIPT_CHECK_TOOL_SIGNATURE_ERROR = "Use tool(toolkit, function, **kwargs) or tool('toolkit.function', **kwargs)."
 _SCRIPT_CHECK_EVENT_KIND = "script_check.match"
-
+_SCRIPT_CHECK_RUNTIME_GLOBALS = frozenset({"__name__", "tool", "state", "agent", "json"})
+SCRIPT_CHECK_PREBOUND_HELPERS = ", ".join(sorted(_SCRIPT_CHECK_RUNTIME_GLOBALS - {"__name__", "agent"}))
+_DYNAMIC_NAME_LOOKUP = frozenset({"globals", "vars", "exec", "eval", "__import__"})
 _ENVELOPE_STR_LIMITS = {"title": 500, "summary": 2000, "text": 8000, "actor": 256, "dedupe_key": 256}
 _ENVELOPE_KEYS = frozenset(_ENVELOPE_STR_LIMITS) | {"data"}
 
@@ -76,9 +100,9 @@ def parse_script_check_tool_target(args: tuple[object, ...]) -> tuple[str, str]:
         case (str(toolkit), str(function)):
             pass
         case _:
-            _reject(_SCRIPT_CHECK_TOOL_SIGNATURE_ERROR)
+            _reject(SCRIPT_CHECK_TOOL_SIGNATURE_ERROR)
     if not toolkit.strip() or not function.strip():
-        _reject(_SCRIPT_CHECK_TOOL_SIGNATURE_ERROR)
+        _reject(SCRIPT_CHECK_TOOL_SIGNATURE_ERROR)
     return toolkit, function
 
 
@@ -122,12 +146,13 @@ def validate_script_check_source(source_bytes: bytes) -> tuple[str, str]:
         _reject("script_check source must not be empty")
     try:
         tree = ast.parse(source_text, filename="<script_check>")
-        compile(tree, "<script_check>", "exec")
+        code = compile(tree, "<script_check>", "exec", dont_inherit=True)
     except (SyntaxError, ValueError) as exc:
         msg = f"Invalid Python syntax in script_check source: {exc}"
         raise ValueError(msg) from exc
     _validate_check_function(tree)
     _validate_tool_calls(tree)
+    _validate_defined_names(source_text, tree, code)
     return source_text, hashlib.sha256(source_bytes).hexdigest()
 
 
@@ -171,7 +196,7 @@ def _validate_tool_calls(tree: ast.Module) -> None:
 
 
 def _validate_tool_call_signature(call: ast.Call) -> None:
-    message = f"Line {call.lineno}: {_SCRIPT_CHECK_TOOL_SIGNATURE_ERROR}"
+    message = f"Line {call.lineno}: {SCRIPT_CHECK_TOOL_SIGNATURE_ERROR}"
     if any(isinstance(arg, ast.Dict | ast.List | ast.Tuple | ast.Set) for arg in call.args):
         _reject(message)
     match call.args:
@@ -194,6 +219,124 @@ def _validate_tool_call_signature(call: ast.Call) -> None:
                 _reject(message)
         case _:
             _reject(message)
+
+
+def _validate_defined_names(source_text: str, tree: ast.Module, code: CodeType) -> None:
+    if any(
+        (isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names))
+        or (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in _DYNAMIC_NAME_LOOKUP)
+        for node in ast.walk(tree)
+    ):
+        return
+
+    annotations: list[ast.expr] = []
+    deferred = sys.version_info >= (3, 14) or bool(code.co_flags & __future__.annotations.compiler_flag)
+    loads = [
+        node
+        for node in _walk_evaluated_nodes(tree, annotations, deferred=deferred)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+    ]
+    module = symtable.symtable(_without_annotation_expressions(source_text, annotations), "<script_check>", "exec")
+    defined = (
+        set(dir(builtins))
+        | _SCRIPT_CHECK_RUNTIME_GLOBALS
+        | {
+            "__builtins__",
+            "__doc__",
+            "__package__",
+            "__loader__",
+            "__spec__",
+            "__annotations__",
+        }
+    )
+    referenced = set()
+    local_references = set()
+    tables = [module]
+    while tables:
+        table = tables.pop()
+        if table.get_type() == "annotation":  # Deferred annotation scopes (Python 3.14+).
+            continue
+        tables.extend(table.get_children())
+        for symbol in table.get_symbols():
+            name = symbol.get_name()
+            if name.startswith("."):
+                continue
+            if (table is module or symbol.is_declared_global()) and (symbol.is_assigned() or symbol.is_imported()):
+                defined.add(name)
+            if symbol.is_referenced():
+                (referenced if symbol.is_global() else local_references).add(name)
+
+    missing = referenced - defined
+    candidates = sorted((node.lineno, node.col_offset, node.id) for node in loads if node.id in missing)
+    if not candidates:
+        return
+    # When a name is also read locally, use bytecode positions to confirm a global load.
+    global_loads = _global_load_positions(code) if missing & local_references else set()
+    first = next((site for site in candidates if site[2] not in local_references or site in global_loads), None)
+    line, _, name = first or candidates[0]
+    prefix = f"Line {line}: " if first is not None else ""
+    similar = difflib.get_close_matches(name, sorted(defined), n=1, cutoff=0.75)
+    hint = f"Did you mean {similar[0]!r}?" if similar else f"If it is a module, add `import {name}`."
+    _reject(f"{prefix}undefined name {name!r}. {hint} Pre-bound globals: {SCRIPT_CHECK_PREBOUND_HELPERS}.")
+
+
+def _global_load_positions(code: CodeType) -> set[tuple[int, int, str]]:
+    positions = set()
+    pending = [code]
+    while pending:
+        scope = pending.pop()
+        pending.extend(item for item in scope.co_consts if isinstance(item, CodeType))
+        for instruction in dis.get_instructions(scope):
+            # LOAD_NAME in a class body can also read a valid class binding.
+            if instruction.opname == "LOAD_GLOBAL" or (scope is code and instruction.opname == "LOAD_NAME"):
+                pos = instruction.positions
+                if pos is not None and pos.lineno is not None and pos.col_offset is not None:
+                    positions.add((pos.lineno, pos.col_offset, instruction.argval))
+    return positions
+
+
+def _walk_evaluated_nodes(tree: ast.Module, annotations: list[ast.expr], *, deferred: bool) -> Iterator[ast.AST]:
+    pending: list[tuple[ast.AST, bool]] = [(tree, False)]
+    while pending:
+        node, in_function = pending.pop()
+        yield node
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            in_function = True
+        elif isinstance(node, ast.ClassDef):
+            in_function = False
+        for field, value in ast.iter_fields(node):
+            annotation_field = (field == "annotation" and isinstance(node, ast.AnnAssign | ast.arg)) or (
+                field == "returns" and isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+            )
+            skip_annotation = annotation_field and (deferred or (in_function and isinstance(node, ast.AnnAssign)))
+            if skip_annotation or (field == "value" and isinstance(node, ast.TypeAlias)):
+                if isinstance(value, ast.expr):
+                    annotations.append(value)
+                continue
+            if isinstance(value, ast.AST):
+                pending.append((value, in_function))
+            elif isinstance(value, list):
+                pending.extend((child, in_function) for child in value if isinstance(child, ast.AST))
+
+
+def _without_annotation_expressions(source: str, annotations: list[ast.expr]) -> str:
+    # CPython 3.13 can count names inside local annotations as global references. Replace only the
+    # annotation expressions so symbol analysis sees the original bindings but none of those references.
+    if not annotations:
+        return source
+    text = source.encode("utf-8")
+    offsets = list(accumulate(map(len, text.splitlines(keepends=True)), initial=0))
+    parts: list[bytes] = []
+    previous_end = 0
+    for node in sorted(annotations, key=lambda item: (item.lineno, item.col_offset)):
+        assert node.end_lineno is not None
+        assert node.end_col_offset is not None
+        start = offsets[node.lineno - 1] + node.col_offset
+        end = offsets[node.end_lineno - 1] + node.end_col_offset
+        parts.extend((text[previous_end:start], b"None"))
+        previous_end = end
+    parts.append(text[previous_end:])
+    return b"".join(parts).decode("utf-8")
 
 
 def _ensure_json_str_keys(value: object, *, label: str) -> None:
@@ -298,18 +441,6 @@ def clamp_script_check_poll_interval(raw: int | None, *, min_seconds: int) -> in
     return max(min_seconds, min(300 if raw is None else raw, 86400))
 
 
-def script_check_health_summary(checkpoint: ScriptCheckCheckpoint | None) -> dict[str, object] | None:
-    """Return owner-visible script_check health counters without exposing code, identity, or state."""
-    if checkpoint is None:
-        return None
-    return {
-        "consecutive_errors": checkpoint.consecutive_errors,
-        "last_error_code": checkpoint.last_error_code,
-        "last_error_message": checkpoint.last_error_message,
-        "last_run_at": checkpoint.last_run_at,
-    }
-
-
 def build_script_check_dry_run_event(
     trigger_id: str,
     *,
@@ -346,13 +477,7 @@ class _ScriptCheckAccessFailure:
 
 
 def _script_check_agent_failure(config: Config, agent_name: str) -> _ScriptCheckAccessFailure | None:
-    if agent_name not in config.agents:
-        return _ScriptCheckAccessFailure(
-            "agent_script_check_unavailable",
-            "agent",
-            f"Agent {agent_name!r} requires 'triggers' plus 'script' or 'workflow' tools for script_check triggers.",
-        )
-    resolved = set(config.resolve_agent(agent_name).tools.tool_names)
+    resolved = set(config.resolve_agent(agent_name).tools.tool_names) if agent_name in config.agents else set()
     if "triggers" not in resolved or not ({"script", "workflow"} & resolved):
         return _ScriptCheckAccessFailure(
             "agent_script_check_unavailable",
@@ -463,14 +588,11 @@ async def read_owner_joined(
     )
 
 
-SCRIPT_CHECK_MODULE_LOAD_TOOL_ERROR = "tool() is not allowed during module load; call tool() inside check()."
-SCRIPT_CHECK_AGENT_ERROR = (
-    "agent() is not allowed inside script_check triggers; return a dict payload from check() to wake the target agent."
-)
 SCRIPT_CHECK_STATE_PRELUDE = (
     f"""\
 _MAX_STATE_BYTES = {MAX_SCRIPT_CHECK_STATE_BYTES}
 _MAX_RESULT_BYTES = {MAX_SCRIPT_CHECK_RESULT_BYTES}
+_STATE_LOAD_ERROR = {SCRIPT_CHECK_STATE_LOAD_ERROR!r}
 """
     """\
 import json as _check_json
@@ -488,7 +610,10 @@ def _check_str_keys(value, label):
 
 def _encode_json(value, label, max_bytes):
     _check_str_keys(value, label)
-    raw = _check_json.dumps(value, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    try:
+        raw = _check_json.dumps(value, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    except ValueError as exc:
+        raise ValueError(f"script_check {label} is not strict JSON: {exc}")
     if len(raw) > max_bytes: raise ValueError(f"script_check {label} exceeds maximum size of {max_bytes} bytes")
     return raw
 
@@ -501,7 +626,7 @@ class _CheckState:
 
     def _require_active(self):
         if not self._active:
-            raise RuntimeError("state mutations are not allowed during module load; mutate state inside check().")
+            raise RuntimeError(_STATE_LOAD_ERROR)
 
     def _copy(self, value): return _check_json.loads(_check_json.dumps(value, allow_nan=False))
     def _read(self, value): return value if self._active else self._copy(value)
@@ -533,7 +658,7 @@ class _CheckState:
 
     def set(self, key, value):
         self._require_active()
-        if not isinstance(key, str): raise ValueError("state keys must be strings")
+        if not isinstance(key, str): raise ValueError("script_check state keys must be strings")
         _encode_json({**self._data, key: value}, "state", _MAX_STATE_BYTES)
         self._data[key] = value
         self.changed = True
@@ -548,7 +673,7 @@ class _CheckState:
         if kwargs: updates.update(kwargs)
         if not updates: return
         for key in updates:
-            if not isinstance(key, str): raise ValueError("state keys must be strings")
+            if not isinstance(key, str): raise ValueError("script_check state keys must be strings")
         _encode_json({**self._data, **updates}, "state", _MAX_STATE_BYTES)
         self._data.update(updates)
         self.changed = True
@@ -586,10 +711,10 @@ SCRIPT_CHECK_BOOTSTRAP_SOURCE = (
     + f"""\
 import hashlib, hmac, sys, traceback
 from mindroom.script_runs.transport import ScriptGatewayTransport
-from mindroom.script_sdk import MindRoomTools
+from mindroom.script_sdk import MindRoomToolCallError, MindRoomTools
 
 _MODULE_LOAD_TOOL_ERROR = {SCRIPT_CHECK_MODULE_LOAD_TOOL_ERROR!r}
-_TOOL_SIGNATURE_ERROR = {_SCRIPT_CHECK_TOOL_SIGNATURE_ERROR!r}
+_TOOL_SIGNATURE_ERROR = {SCRIPT_CHECK_TOOL_SIGNATURE_ERROR!r}
 _AGENT_ERROR = {SCRIPT_CHECK_AGENT_ERROR!r}
 """
     + """\
@@ -623,7 +748,7 @@ def _main():
         raise RuntimeError(_AGENT_ERROR)
 
     try:
-        ns = {"__name__": "__script_check__", "tool": tool, "state": state, "agent": agent}
+        ns = {"__name__": "__script_check__", "tool": tool, "state": state, "agent": agent, "json": _check_json}
         exec(compile(source, "<script_check>", "exec"), ns)
         check_fn = ns.get("check")
         if not callable(check_fn): raise RuntimeError("script_check source must define a callable check() function.")
@@ -640,6 +765,8 @@ def _main():
         err = ("".join(traceback.format_exception_only(type(exc), exc)).strip() or repr(exc))[:_MAX_ERROR_CHARS]
         try:
             body = {"result": None, "state": {}, "state_changed": False, "error": err}
+            if isinstance(exc, MindRoomToolCallError) and exc.state == "failed":
+                body["error_call_id"] = exc.call_id
             transport.request_json("POST", f"runs/{run_id}/check-result", body)
         except Exception:
             pass

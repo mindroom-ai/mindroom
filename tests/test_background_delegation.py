@@ -490,7 +490,9 @@ async def test_a_background_subagent_runs_its_child_once(  # noqa: C901, PLR0915
                 first = str(answer_of(result, "first").content)
                 if detach:
                     handle = json.loads(first)
-                    assert set(handle) == {"job_id", "subagent_id", "status", "tool", "summary", "summary_truncated"}
+                    expected_keys = {"job_id", "subagent_id", "status", "tool", "summary", "summary_truncated"}
+                    assert set(handle) == expected_keys | (set() if human else {"note"})
+                    assert human or f'job(action="wait", job_id="{job.job_id}")' in handle["note"]
                     assert handle["job_id"] == job.job_id
                     assert handle["subagent_id"] == child.subagent_id
                     assert handle["tool"] == "code"

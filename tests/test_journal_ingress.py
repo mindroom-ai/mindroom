@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import threading
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import nio
 import pytest
@@ -50,7 +51,10 @@ from mindroom.matrix.journal_ingress import (
     ingestion_timeline_views,
     parse_journal_event,
 )
+from mindroom.matrix.large_messages import prepare_large_message
+from mindroom.matrix.message_content import resolve_event_source_content
 from mindroom.matrix_content_keys import (
+    MEMBER_NOTIFICATION_CONTENT_KEY,
     ROUTE_EVENT_TYPE,
     ROUTE_HAS_MEDIA_KEY,
     ROUTE_PROMPT_FILE_KEY,
@@ -976,6 +980,89 @@ def sidecar_event(event_id: str, preview: str, mxc: str, *, ts: int = 5_000) -> 
     )
     assert isinstance(event, nio.Event)
     return event
+
+
+@pytest.mark.parametrize("sender", [ALICE, MARKING_AGENT], ids=["human", "managed"])
+@pytest.mark.parametrize("shape", ["text", "file-preview", "edit"])
+async def test_member_notifications_are_admitted_as_context(sender: str, shape: str) -> None:
+    """Neither sender identity nor transport shape changes the notification's dispatch opt-out."""
+    mentions = {"user_ids": [ALICE]}
+    content: dict[str, Any] = {
+        "msgtype": "m.text",
+        "body": "Build finished",
+        "m.mentions": mentions,
+        MEMBER_NOTIFICATION_CONTENT_KEY: True,
+    }
+    if shape == "file-preview":
+        content["body"] += "x" * 70_000
+        client = AsyncMock(spec=nio.AsyncClient)
+        client.user_id = sender
+        client.device_id = "DEVICE"
+        client.olm = None
+        client.upload.return_value = (nio.UploadResponse("mxc://server/notification"), None)
+        content = await prepare_large_message(client, ROOM, content, room_encrypted=False)
+        assert content["msgtype"] == "m.file"
+        assert content["m.mentions"] == mentions
+        assert content[MEMBER_NOTIFICATION_CONTENT_KEY] is True
+    elif shape == "edit":
+        content = {
+            "msgtype": "m.text",
+            "body": "* Build finished",
+            "m.new_content": content,
+            "m.relates_to": {"rel_type": "m.replace", "event_id": "$original"},
+        }
+
+    views = ingestion_timeline_views(
+        room_id=ROOM,
+        source=timeline_source("m.room.message", content, sender=sender),
+        self_sender=BOT,
+        provenance=nio.TimelineEventProvenance.LIVE,
+        sender_is_managed=lambda user_id: user_id == MARKING_AGENT,
+    )
+    assert views is not None
+    inbound, projected = views
+    assert inbound.kind is (EventKind.MEDIA if shape == "file-preview" else EventKind.MESSAGE)
+    assert inbound.event_class is EventClass.CONTEXT_ONLY
+    assert projected is not None
+
+
+@pytest.mark.parametrize("placement", ["top", "replacement", "conflicting-edit", "absent", "absent-edit"])
+async def test_member_notification_marker_belongs_to_wire_preview(placement: str) -> None:
+    """A downloaded sidecar can neither strip nor forge the marker, including on edits."""
+    wire = sidecar_event("$long", "Preview", "mxc://server/notification").source
+    preview = wire["content"]
+    payload: dict[str, Any] = {"msgtype": "m.text", "body": "Full notification"}
+    is_edit = placement in {"replacement", "conflicting-edit", "absent-edit"}
+    if is_edit:
+        wire["content"] = {
+            "msgtype": "m.text",
+            "body": "* Preview",
+            "m.new_content": preview,
+            "m.relates_to": {"rel_type": "m.replace", "event_id": "$original"},
+        }
+        payload["m.new_content"] = dict(payload)
+    if placement == "replacement":
+        preview[MEMBER_NOTIFICATION_CONTENT_KEY] = True
+    elif placement in {"top", "conflicting-edit"}:
+        wire["content"][MEMBER_NOTIFICATION_CONTENT_KEY] = True
+        if placement == "conflicting-edit":
+            preview[MEMBER_NOTIFICATION_CONTENT_KEY] = False
+    else:
+        # The sidecar claims it's a notification, even though neither wire layer does.
+        payload[MEMBER_NOTIFICATION_CONTENT_KEY] = True
+        if placement == "absent-edit":
+            payload["m.new_content"][MEMBER_NOTIFICATION_CONTENT_KEY] = True
+
+    with patch("mindroom.matrix.message_content.download_mxc_bytes", return_value=json.dumps(payload).encode()):
+        resolved = await resolve_event_source_content(wire, AsyncMock(spec=nio.AsyncClient))
+
+    content = resolved["content"]
+    assert content["body"] == "Full notification"
+    for layer in (content, content["m.new_content"]) if is_edit else (content,):
+        if placement.startswith("absent"):
+            assert MEMBER_NOTIFICATION_CONTENT_KEY not in layer
+        else:
+            assert layer[MEMBER_NOTIFICATION_CONTENT_KEY] is True
 
 
 class TestSidecarContent:

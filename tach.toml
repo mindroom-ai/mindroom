@@ -3669,6 +3669,7 @@ depends_on = [
     "mindroom.room_agent_access",
     "mindroom.runtime_resolution",
     "mindroom.workspace_files.operations",
+    "mindroom.workspace_files.raw",
     "mindroom.workspace_files.watch",
 ]
 
@@ -3688,6 +3689,10 @@ depends_on = [
 [[modules]]
 path = "mindroom.workspace_files.operations"
 depends_on = ["mindroom.path_confinement", "mindroom.atomic_file", "mindroom.path_safety"]
+
+[[modules]]
+path = "mindroom.workspace_files.raw"
+depends_on = []
 
 [[modules]]
 path = "mindroom.workspace_files.watch"
@@ -4710,8 +4715,17 @@ visibility = ["mindroom.cli.main", "mindroom.orchestrator"]
 
 [[modules]]
 path = "mindroom.api.api_socket_holder"
-depends_on = ["mindroom.origins", "mindroom.startup_errors"]
+depends_on = ["mindroom.api.socket_holder_cli", "mindroom.origins", "mindroom.startup_errors"]
 visibility = ["mindroom.api.startup_probes", "mindroom.orchestrator"]
+
+[[modules]]
+path = "mindroom.api.socket_holder_cli"
+depends_on = []
+visibility = ["mindroom.api.api_socket_holder"]
+
+[[interfaces]]
+from = ["mindroom.api.socket_holder_cli"]
+expose = ["main", "probe_control_socket"]
 
 [[modules]]
 path = "mindroom.api.skills"
@@ -6124,6 +6138,7 @@ depends_on = [
     "mindroom.reactive_triggers.monty_check",
     "mindroom.reactive_triggers.models",
     "mindroom.reactive_triggers.script_check",
+    "mindroom.reactive_triggers.script_check_health",
     "mindroom.reactive_triggers.script_check_poller",
     "mindroom.tool_system.worker_routing",
     "mindroom.script_runs.models",
@@ -10439,6 +10454,7 @@ depends_on = [
     "mindroom.redaction",
     "mindroom.llm",
     "mindroom.logging_config",
+    "mindroom.tool_jobs.wait_note",
 ]
 
 [[modules]]
@@ -13859,7 +13875,7 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.live_frames.frames"
-depends_on = ["mindroom.matrix.utf16", "mindroom.redaction"]
+depends_on = ["mindroom.matrix.utf16", "mindroom.redaction", "mindroom.tool_jobs.wait_note"]
 
 [[modules]]
 path = "mindroom.live_frames.publisher"
@@ -14836,6 +14852,8 @@ depends_on = [
     "mindroom.runtime_env_policy",
     "mindroom.steward_duties",
     "mindroom.terminal.resolution",
+    "mindroom.matrix_content_keys",
+    "mindroom.reactive_triggers.matching",
 ]
 
 [[interfaces]]
@@ -15394,6 +15412,7 @@ depends_on = [
     "mindroom.tool_system.worker_routing",
     "mindroom.tool_jobs.instances",
     "mindroom.tool_jobs.resources",
+    "mindroom.tool_jobs.wait_note",
     "mindroom.tool_system.call_record",
     "mindroom.failure_text",
     "mindroom.tool_system.progress",
@@ -15427,6 +15446,11 @@ visibility = [
     "mindroom._headless_workflow",
     "mindroom.tool_jobs.detached",
 ]
+
+[[modules]]
+path = "mindroom.tool_jobs.wait_note"
+depends_on = []
+visibility = ["mindroom.tool_jobs.runtime", "mindroom.tool_system.events", "mindroom.live_frames.frames"]
 
 [[modules]]
 path = "mindroom.tool_jobs.instances"
@@ -16835,6 +16859,7 @@ depends_on = [
     "mindroom.matrix.conversation_reads",
     "mindroom.matrix.state",
     "mindroom.matrix.transport_progress",
+    "mindroom.matrix_content_keys",
     "mindroom.response_admission",
     "mindroom.authorization",
     "mindroom.background_tasks",
@@ -17752,6 +17777,7 @@ path = "mindroom.reactive_triggers.store"
 depends_on = [
     "mindroom.event_sources",
     "mindroom.reactive_triggers.models",
+    "mindroom.reactive_triggers.script_check_health",
     "mindroom.file_locks",
     "mindroom.logging_config",
     "mindroom.matrix.state",
@@ -17777,6 +17803,7 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.requester_identity",
     "mindroom.turn_restrictions",
+    "mindroom.matrix_content_keys",
 ]
 
 [[modules]]
@@ -17803,6 +17830,7 @@ depends_on = [
     "mindroom.reactive_triggers.external_sources",
     "mindroom.reactive_triggers.github_pr",
     "mindroom.reactive_triggers.script_check",
+    "mindroom.reactive_triggers.script_check_health",
     "mindroom.reactive_triggers.matching",
     "mindroom.reactive_triggers.models",
     "mindroom.reactive_triggers.store",
@@ -17837,18 +17865,25 @@ depends_on = [
     "mindroom.approval.tool_approval",
     "mindroom.matrix.room_reconciliation",
     "mindroom.reactive_triggers.models",
+    "mindroom.reactive_triggers.script_check_health",
     "mindroom.redaction",
     "mindroom.requester_identity",
     "mindroom.script_runs.manager",
 ]
 
 [[modules]]
+path = "mindroom.reactive_triggers.script_check_health"
+depends_on = ["mindroom.reactive_triggers.models"]
+
+[[modules]]
 path = "mindroom.reactive_triggers.monty_check"
 depends_on = [
     "mindroom.monty_runtime",
+    "mindroom.script_runs.broker",
     "mindroom.script_runs.launch_contract",
     "mindroom.script_sdk",
     "mindroom.reactive_triggers.script_check",
+    "mindroom.reactive_triggers.script_check_health",
     "mindroom.script_runs.manager",
     "mindroom.script_runs.models",
     "mindroom.workers.backend",
@@ -17928,8 +17963,13 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.reactive_triggers.authoring"
+depends_on = []
+
+[[modules]]
 path = "mindroom.custom_tools.triggers"
 depends_on = [
+    "mindroom.reactive_triggers.authoring",
     "mindroom.config.resolution",
     "mindroom.config.judgment_resolution",
     "mindroom.reactive_triggers.monty_check",
@@ -17944,6 +17984,7 @@ depends_on = [
     "mindroom.reactive_triggers.matching",
     "mindroom.reactive_triggers.models",
     "mindroom.reactive_triggers.script_check",
+    "mindroom.reactive_triggers.script_check_health",
     "mindroom.reactive_triggers.store",
     "mindroom.reactive_triggers.triage",
     "mindroom.thread_tags",
@@ -17974,6 +18015,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.tools.triggers"
 depends_on = [
+    "mindroom.reactive_triggers.authoring",
     "mindroom.custom_tools.triggers",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
@@ -21310,10 +21352,12 @@ depends_on = [
     "mindroom.script_runs.reasons",
     "mindroom.script_runs.store",
     "mindroom.tool_jobs.resources",
+    "mindroom.tool_system.authoring",
     "mindroom.tool_system.automation_approval",
     "mindroom.tool_system.invocation",
     "mindroom.tool_system.progress",
     "mindroom.tool_system.runtime_context",
+    "mindroom.tool_system.tool_access",
     "mindroom.tool_system.tool_calls",
     "mindroom.tool_system.tool_function",
     "mindroom.tool_system.tool_hooks",
@@ -21539,7 +21583,7 @@ depends_on = ["mindroom.logging_config"]
 
 [[modules]]
 path = "mindroom.tool_approval_grants"
-depends_on = ["mindroom.config.tool_aliases", "mindroom.mcp.config"]
+depends_on = ["mindroom.config.tool_aliases", "mindroom.mcp.config", "mindroom.reactive_triggers.authoring"]
 
 [[modules]]
 path = "mindroom.trafilatura_call_limit"

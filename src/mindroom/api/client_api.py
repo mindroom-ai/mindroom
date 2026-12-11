@@ -22,6 +22,7 @@ from mindroom.api.plugin_routes import mount_plugin_routes
 from mindroom.api.request_body_limit import RequestBodyLimitMiddleware
 from mindroom.api.room_triggers import client_router as client_triggers_router
 from mindroom.api.room_triggers import router as room_triggers_router
+from mindroom.api.workspace_files import DIRECT_HTTP_ONLY_ENDPOINTS
 from mindroom.api.workspace_files import router as workspace_files_router
 from mindroom.call_transcripts.routes import router as call_transcripts_router
 from mindroom.http_validation import validation_error_response
@@ -99,7 +100,9 @@ def _include_http_only_routes(target_app: FastAPI, router: APIRouter) -> None:
     included.include_router(router)
     for route in iter_route_contexts(included.routes):
         original = route.original_route
-        if not isinstance(original, Route):
+        if not isinstance(original, Route) or any(
+            route.endpoint is endpoint for endpoint in DIRECT_HTTP_ONLY_ENDPOINTS
+        ):
             continue
         assert route.path is not None
         assert route.endpoint is not None
@@ -146,7 +149,7 @@ def _include_http_only_routes(target_app: FastAPI, router: APIRouter) -> None:
 
 
 def install_client_api_routes(target_app: FastAPI, *, include_websockets: bool) -> None:
-    """Install the shared built-in routers, omitting WebSockets from the Matrix view."""
+    """Install the built-in routers, omitting WebSockets and direct-only routes from the Matrix view."""
     for router in CLIENT_API_ROUTERS:
         if include_websockets:
             target_app.include_router(router)
