@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hmac
 import os
 import secrets
 from contextlib import suppress
@@ -191,6 +192,11 @@ async def _open_raw(
     return await _file_io(open_file, root, path, discard=lambda opened: os.close(opened.fd))
 
 
+def _raw_root_id(root: Path) -> str:
+    """Identify the resolved workspace without exposing its filesystem path in the ticket."""
+    return hmac.digest(_RAW_TICKET_KEY, b"workspace-root\0" + os.fsencode(root), "sha256").hex()
+
+
 @router.post("/agents/{agent_user_id}/workspace/raw-ticket")
 async def create_raw_ticket(
     response: Response,
@@ -208,6 +214,7 @@ async def create_raw_ticket(
             user_id=room.user.user_id,
             room_id=room_id,
             agent_user_id=agent_user_id,
+            root_id=_raw_root_id(workspace.root),
             path=opened.path,
             ttl_seconds=raw.DEFAULT_TICKET_TTL_SECONDS,
         )
@@ -252,6 +259,8 @@ async def read_raw_file(request: Request, room_id: str, agent_user_id: str, tick
         raise HTTPException(403, "The raw file ticket is for another workspace.")
     room = await stream_room_reader(request, ClientUser(claims.user_id), room_id)
     workspace = await _opened(room, agent_user_id)
+    if claims.root_id != _raw_root_id(workspace.root):
+        raise HTTPException(403, "The agent's workspace moved for you.")
     opened = await _open_raw(operations.reopen_raw_file, workspace.root, claims.path)
     streaming = False
     try:

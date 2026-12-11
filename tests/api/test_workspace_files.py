@@ -558,8 +558,8 @@ def raw_root(client: _Client) -> Path:
     return root
 
 
-def _raw_ticket(client: _Client, path: str) -> str:
-    response = client.post(BOB, "coder", "raw-ticket", {"path": path})
+def _raw_ticket(client: _Client, path: str, *, user_id: str = BOB) -> str:
+    response = client.post(user_id, "coder", "raw-ticket", {"path": path})
     assert response.status_code == 200, response.text
     return str(response.json()["ticket"])
 
@@ -777,6 +777,29 @@ def test_raw_checks_live_access(
     assert client.http.get(client._url("coder", "raw"), params={"ticket": ticket}).status_code == 403
 
 
+def test_raw_ticket_does_not_follow_a_workspace_root_change(client: _Client, raw_root: Path) -> None:
+    """A reload from shared to private invalidates the old ticket even though its user still has access."""
+    path = "clip.mp4"
+    (raw_root / path).write_bytes(b"shared")
+    url = client._url("coder", "raw")
+    params = {"ticket": _raw_ticket(client, path, user_id=ALICE)}
+    shared = client.http.get(url, params=params)
+    assert (shared.status_code, shared.content) == (200, b"shared")
+
+    agents = _agents()
+    agents["coder"].private = AgentPrivateConfig(per="user")
+    config = Config(agents=agents)
+    client.room.serve(config)
+    client.room.apply(config)
+    assert client.put(ALICE, "coder", "file", {"path": path, "content": "private"}).status_code == 200
+    assert (raw_root / path).read_bytes() == b"shared"
+
+    private = client.http.get(url, params={"ticket": _raw_ticket(client, path, user_id=ALICE)})
+    assert (private.status_code, private.content) == (200, b"private")
+    denied = client.http.get(url, params=params)
+    assert denied.status_code == 403
+
+
 @pytest.mark.parametrize("replace_parent", [False, True], ids=["file", "parent"])
 def test_raw_rejects_an_internal_link_replacing_the_signed_path(
     client: _Client,
@@ -849,15 +872,18 @@ def test_raw_ticket_format_and_claim_validation() -> None:
     """Use a standard HMAC over ASCII version and payload; signed invalid claims still fail verification."""
     key = bytes(32)
     agent = "@agent:localhost"
+    root_id = "opaque-root"
     ticket, expires_at = raw.sign_raw_ticket(
         key,
         user_id=BOB,
         room_id=ROOM,
         agent_user_id=agent,
+        root_id=root_id,
         path="demo.mp4",
         now=10,
     )
-    assert raw.verify_raw_ticket(key, ticket, now=expires_at) == raw.RawTicketClaims(BOB, ROOM, agent, "demo.mp4", 70)
+    claims = raw.verify_raw_ticket(key, ticket, now=expires_at)
+    assert claims == raw.RawTicketClaims(BOB, ROOM, agent, root_id, "demo.mp4", 70)
     message, tag = ticket.rsplit(".", 1)
     assert tag == base64.urlsafe_b64encode(hmac.digest(key, message.encode("ascii"), "sha256")).decode().rstrip("=")
     encoded = message.split(".")[1]
@@ -866,6 +892,7 @@ def test_raw_ticket_format_and_claim_validation() -> None:
     patches: list[dict[str, object]] = [
         {"user_id": ""},
         {"room_id": []},
+        {"root_id": ""},
         {"path": None},
         {"expires_at": True},
         {"unknown": 0},

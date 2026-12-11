@@ -32,11 +32,12 @@ _SNIFF_BYTES = 4096
 
 @dataclass(frozen=True)
 class RawTicketClaims:
-    """The identity, file and deadline a raw download ticket authorizes."""
+    """The identity, workspace, file and deadline a raw download ticket authorizes."""
 
     user_id: str
     room_id: str
     agent_user_id: str
+    root_id: str
     path: str
     expires_at: int
 
@@ -55,13 +56,14 @@ def sign_raw_ticket(
     user_id: str,
     room_id: str,
     agent_user_id: str,
+    root_id: str,
     path: str,
     now: float | None = None,
     ttl_seconds: int = DEFAULT_TICKET_TTL_SECONDS,
 ) -> tuple[str, int]:
     """Issue a reusable HMAC-SHA256 ticket and return it with its expiration timestamp."""
     expires_at = int(time() if now is None else now) + ttl_seconds
-    claims = RawTicketClaims(user_id, room_id, agent_user_id, path, expires_at)
+    claims = RawTicketClaims(user_id, room_id, agent_user_id, root_id, path, expires_at)
     payload = json.dumps(asdict(claims), separators=(",", ":"), ensure_ascii=False).encode()
     message = b"v1." + _b64url(payload)
     signature = _b64url(hmac.digest(key, message, "sha256"))
@@ -82,7 +84,7 @@ def verify_raw_ticket(key: bytes, ticket: str, *, now: float | None = None) -> R
         claims = RawTicketClaims(**json.loads(decoded.decode("utf-8")))
     except (ValueError, TypeError, RecursionError):
         raise InvalidRawTicketError from None
-    fields = (claims.user_id, claims.room_id, claims.agent_user_id, claims.path)
+    fields = (claims.user_id, claims.room_id, claims.agent_user_id, claims.root_id, claims.path)
     if (
         _b64url(decoded) != payload.encode("ascii")
         or any(not isinstance(field, str) or not field or "\0" in field for field in fields)
