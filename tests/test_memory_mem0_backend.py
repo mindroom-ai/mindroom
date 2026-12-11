@@ -55,7 +55,7 @@ from mindroom.tool_system.worker_routing import (
     private_instance_scope_root_path,
     resolve_worker_key,
 )
-from tests.memory_test_support import FakeMem0ScopedMemory, MockTeamConfig, fake_mem0_stores
+from tests.memory_test_support import FakeMem0ScopedMemory, MockTeamConfig, fake_mem0_stores, memory_context
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
 
 if TYPE_CHECKING:
@@ -1112,9 +1112,9 @@ async def test_a_memory_both_scopes_return_appears_once_per_scope_ranked_within_
     async def create_memory(_store_root: Path, _config: Config, **_kwargs: object) -> ScopedSearch:
         return ScopedSearch()
 
-    backend = Mem0MemoryBackend(runtime_paths=runtime_paths_for(config), create_memory=create_memory)
+    backend = Mem0MemoryBackend(create_memory=create_memory)
 
-    outcome = await backend.search("shared", "general", config, limit=4)
+    outcome = await backend.search(memory_context(config, "general"), "shared", limit=4)
 
     assert [(result["id"], result["score"]) for result in outcome.results] == [
         ("team-shared", 0.9),
@@ -1159,10 +1159,10 @@ async def test_a_team_store_s_embedder_failure_degrades_search_but_keeps_the_age
         events.append(f"build {store_root.name}")
         return StoreSearch()
 
-    backend = Mem0MemoryBackend(runtime_paths=runtime_paths_for(config), create_memory=create_memory)
+    backend = Mem0MemoryBackend(create_memory=create_memory)
 
     try:
-        outcome = await backend.search("fact", "general", config, limit=3)
+        outcome = await backend.search(memory_context(config, "general"), "fact", limit=3)
         assert get_embedder_failure() == failure_detail
     finally:
         capture_embedder_health_recorder().record(None)
@@ -1186,14 +1186,14 @@ async def test_a_record_of_another_scope_in_an_agents_store_is_not_that_agents_m
 ) -> None:
     """A store answers for its own scope only: a team record an unmerged store still holds is not editable as the agent's."""
     stores, create_memory = fake_mem0_stores()
-    backend = Mem0MemoryBackend(runtime_paths=runtime_paths_for(config), create_memory=create_memory)
+    backend = Mem0MemoryBackend(create_memory=create_memory)
     agent_store = await create_memory(agent_scope_root_path(storage_path / "agent_state", "general"), config)
     await agent_store.add([{"role": "user", "content": "Left team copy"}], user_id=_TEAM_ID, metadata={})
     (left,) = (await agent_store.get_all(filters={"user_id": _TEAM_ID}))["results"]
 
-    assert await backend.get(left["id"], "general", config) is None
+    assert await backend.get(memory_context(config, "general"), left["id"]) is None
     with pytest.raises(MemoryNotFoundError):
-        await backend.update(left["id"], "Edited", "general", config)
+        await backend.update(memory_context(config, "general"), left["id"], "Edited")
     assert await _scope_entries(stores[agent_scope_root_path(storage_path / "agent_state", "general")], _TEAM_ID) == [
         "Left team copy",
     ]
@@ -1213,9 +1213,9 @@ async def test_each_store_is_released_before_the_next_one_is_built(storage_path:
         built.append(weakref.ref(memory))
         return memory
 
-    backend = Mem0MemoryBackend(runtime_paths=runtime_paths_for(config), create_memory=create_memory)
+    backend = Mem0MemoryBackend(create_memory=create_memory)
 
-    await backend.search("fact", "general", config, limit=3)
-    assert await backend.get("unknown-id", "general", config) is None
+    await backend.search(memory_context(config, "general"), "fact", limit=3)
+    assert await backend.get(memory_context(config, "general"), "unknown-id") is None
 
     assert alive_at_build == [0, 0, 0, 0]

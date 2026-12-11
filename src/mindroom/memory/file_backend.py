@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
 from mindroom.ai_policy import AIPolicyError, require_embedder_allowed
@@ -34,7 +34,7 @@ from ._semantic_file_search import (
     schedule_semantic_file_memory_refresh,
     search_semantic_file_memories,
 )
-from .prompting import redact_memory_text
+from .contracts import MemoryAddResult, MemoryCapabilities
 from .shared import (
     FILE_MEMORY_DAILY_DIR,
     FILE_MEMORY_ENTRY_PATTERN,
@@ -55,8 +55,9 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.knowledge.rerank import Reranker
-    from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+
+    from .contracts import MemoryCallContext
 
 __all__ = [
     "FileMemoryBackend",
@@ -501,17 +502,15 @@ def _agent_scope(
     return MemoryScope(agent_scope_user_id(agent_name), runtime.workspace.file_memory_path)
 
 
-def _visible_scopes(
-    agent_name: str,
-    config: Config,
-    runtime_paths: RuntimePaths,
-    execution_identity: ToolExecutionIdentity | None,
-) -> list[MemoryScope]:
+def _call_scope(ctx: MemoryCallContext) -> MemoryScope:
+    assert ctx.agent_name is not None
+    return _agent_scope(ctx.agent_name, ctx.config, ctx.runtime_paths, ctx.execution_identity)
+
+
+def _visible_scopes(ctx: MemoryCallContext) -> list[MemoryScope]:
     """Return the agent's scope, then the scopes of its teams."""
-    return [
-        _agent_scope(agent_name, config, runtime_paths, execution_identity),
-        *team_scopes(agent_name, config, runtime_paths),
-    ]
+    assert ctx.agent_name is not None
+    return [_call_scope(ctx), *team_scopes(ctx.agent_name, ctx.config, ctx.runtime_paths)]
 
 
 def _schedule_semantic_refresh(
@@ -853,44 +852,35 @@ def _team_keyword_results(scopes: list[MemoryScope], query: str, limit: int) -> 
     return [result for scope in scopes for result in _keyword_results(scope, query, limit)]
 
 
-@dataclass(frozen=True)
 class FileMemoryBackend:
     """File-backed adapter implementing the shared memory backend surface."""
 
-    runtime_paths: RuntimePaths
-    context_label: ClassVar[str] = "agent file"
+    context_label = "agent file"
+    capabilities = MemoryCapabilities(stores_conversations=True, supports_entrypoint_context=True)
 
     async def add(
         self,
+        ctx: MemoryCallContext,
         content: str,
-        agent_name: str,
-        config: Config,
         *,
-        metadata: dict | None = None,
-        execution_identity: ToolExecutionIdentity | None = None,
-    ) -> None:
+        metadata: dict[str, Any] | None = None,
+    ) -> MemoryAddResult:
         """Append one file-backed memory for an agent scope."""
         del metadata  # File memory entries persist plain text only.
-        scope = await run_blocking_until_complete(
-            _agent_scope,
-            agent_name,
-            config,
-            self.runtime_paths,
-            execution_identity,
-        )
+        assert ctx.agent_name is not None
+        scope = await run_blocking_until_complete(_call_scope, ctx)
         await run_blocking_until_complete(_append_scope_memory_entry, scope, content)
-        _schedule_semantic_refresh(agent_name, scope, config, self.runtime_paths, execution_identity)
-        logger.info("File memory added", agent=agent_name)
+        _schedule_semantic_refresh(ctx.agent_name, scope, ctx.config, ctx.runtime_paths, ctx.execution_identity)
+        logger.info("File memory added", agent=ctx.agent_name)
+        return MemoryAddResult("created")
 
     @timed("system_prompt_assembly.memory_search.file_backend")
     async def search(
         self,
+        ctx: MemoryCallContext,
         query: str,
-        agent_name: str,
-        config: Config,
         *,
         limit: int,
-        execution_identity: ToolExecutionIdentity | None = None,
         editable: bool = False,
         recall: bool = False,
     ) -> MemorySearchOutcome:
@@ -913,13 +903,9 @@ class FileMemoryBackend:
         above the reranker's threshold, and keeps the hybrid selection if
         reranking fails or takes over two seconds.
         """
-        agent_scope, *teams = await run_blocking_until_complete(
-            _visible_scopes,
-            agent_name,
-            config,
-            self.runtime_paths,
-            execution_identity,
-        )
+        agent_name, config = ctx.agent_name, ctx.config
+        assert agent_name is not None
+        agent_scope, *teams = await run_blocking_until_complete(_visible_scopes, ctx)
 
         degraded_reason: str | None = None
         results: list[MemoryResult] | None = None
@@ -927,7 +913,7 @@ class FileMemoryBackend:
         # Semantic matches are read-only locators, so an editable search matches by keyword.
         semantic_search = search_config.mode == "semantic" and not editable
         reranker = (
-            configured_reranker(config, self.runtime_paths)
+            configured_reranker(config, ctx.runtime_paths)
             if not editable and config.reranker is not None and search_config.uses_reranker(config.reranker.provider)
             else None
         )
@@ -945,10 +931,10 @@ class FileMemoryBackend:
                     scope_user_id=agent_scope.user_id,
                     root=agent_scope.root,
                     config=config,
-                    runtime_paths=self.runtime_paths,
+                    runtime_paths=ctx.runtime_paths,
                     search_config=search_config,
                     limit=candidate_limit,
-                    execution_identity=execution_identity,
+                    execution_identity=ctx.execution_identity,
                     agent_name=agent_name,
                 )
             except AIPolicyError as exc:
@@ -996,119 +982,52 @@ class FileMemoryBackend:
         results.sort(key=lambda item: item.get("score", 0.0), reverse=True)
         return MemorySearchOutcome(results=results[:limit], degraded_reason=degraded_reason)
 
-    async def list_all(
-        self,
-        agent_name: str,
-        config: Config,
-        *,
-        limit: int,
-        execution_identity: ToolExecutionIdentity | None = None,
-    ) -> list[MemoryResult]:
+    async def list_all(self, ctx: MemoryCallContext, *, limit: int) -> list[MemoryResult]:
         """List file-backed memories stored for an agent."""
-        scope = await run_blocking_until_complete(
-            _agent_scope,
-            agent_name,
-            config,
-            self.runtime_paths,
-            execution_identity,
-        )
+        scope = await run_blocking_until_complete(_call_scope, ctx)
         return await asyncio.to_thread(_load_scope_all_entries, scope, limit)
 
-    async def get(
-        self,
-        memory_id: str,
-        agent_name: str,
-        config: Config,
-        *,
-        execution_identity: ToolExecutionIdentity | None = None,
-    ) -> MemoryResult | None:
+    async def get(self, ctx: MemoryCallContext, memory_id: str) -> MemoryResult | None:
         """Return one file-backed memory of a scope the agent reads."""
-        scopes = await run_blocking_until_complete(
-            _visible_scopes,
-            agent_name,
-            config,
-            self.runtime_paths,
-            execution_identity,
-        )
+        scopes = await run_blocking_until_complete(_visible_scopes, ctx)
         return await asyncio.to_thread(_first_scope_memory, scopes, memory_id)
 
-    async def update(
-        self,
-        memory_id: str,
-        content: str,
-        agent_name: str,
-        config: Config,
-        *,
-        execution_identity: ToolExecutionIdentity | None = None,
-    ) -> None:
+    async def update(self, ctx: MemoryCallContext, memory_id: str, content: str) -> None:
         """Update one file-backed memory of a scope the agent reads."""
-        await self._replace(memory_id, content, agent_name, config, execution_identity)
+        await self._replace(ctx, memory_id, content)
         logger.info("File memory updated", memory_id=memory_id)
 
-    async def delete(
-        self,
-        memory_id: str,
-        agent_name: str,
-        config: Config,
-        *,
-        execution_identity: ToolExecutionIdentity | None = None,
-    ) -> None:
+    async def delete(self, ctx: MemoryCallContext, memory_id: str) -> None:
         """Delete one file-backed memory of a scope the agent reads."""
-        await self._replace(memory_id, None, agent_name, config, execution_identity)
+        await self._replace(ctx, memory_id, None)
         logger.info("File memory deleted", memory_id=memory_id)
 
-    async def _replace(
-        self,
-        memory_id: str,
-        content: str | None,
-        agent_name: str,
-        config: Config,
-        execution_identity: ToolExecutionIdentity | None,
-    ) -> None:
+    async def _replace(self, ctx: MemoryCallContext, memory_id: str, content: str | None) -> None:
         """Rewrite one memory of the first scope holding it, or remove it when ``content`` is None."""
-        scopes = await run_blocking_until_complete(
-            _visible_scopes,
-            agent_name,
-            config,
-            self.runtime_paths,
-            execution_identity,
-        )
+        scopes = await run_blocking_until_complete(_visible_scopes, ctx)
         if (scope := await run_blocking_until_complete(_replace_in_first_scope, scopes, memory_id, content)) is None:
             raise MemoryNotFoundError(memory_id)
         if scope == scopes[0]:
             # Semantic search indexes the agent's own scope only.
-            _schedule_semantic_refresh(agent_name, scope, config, self.runtime_paths, execution_identity)
+            assert ctx.agent_name is not None
+            _schedule_semantic_refresh(ctx.agent_name, scope, ctx.config, ctx.runtime_paths, ctx.execution_identity)
 
-    async def store_conversation(
-        self,
-        prompt: str,
-        caller: str | Sequence[str],
-        session_id: str,
-        config: Config,
-        *,
-        thread_history: Sequence[ResolvedVisibleMessage] | None = None,
-        user_id: str | None = None,
-        execution_identity: ToolExecutionIdentity | None = None,
-    ) -> None:
-        """Append condensed conversation text to the agent's scope or the team's."""
-        del session_id, thread_history, user_id  # File conversation memory stores condensed text only.
-        condensed_prompt = " ".join(redact_memory_text(prompt).split())
+    async def store_conversation(self, ctx: MemoryCallContext, messages: list[dict[str, str]]) -> None:
+        """Append only the condensed current prompt to the agent's scope or the team's."""
+        condensed_prompt = " ".join(messages[-1]["content"].split())
         if not condensed_prompt:
             return
-        if isinstance(caller, str):
-            await self.add(condensed_prompt, caller, config, execution_identity=execution_identity)
+        if isinstance(ctx.caller, str):
+            await self.add(ctx, condensed_prompt)
             return
-        scope = team_scope(team_user_id(caller), self.runtime_paths)
+        scope = team_scope(team_user_id(ctx.caller), ctx.runtime_paths)
         await run_blocking_until_complete(_append_scope_memory_entry, scope, condensed_prompt)
         logger.info("File team memory added", team_id=scope.user_id)
 
     @timed("system_prompt_assembly.memory_file_entrypoint_load")
-    def load_entrypoint_context(
-        self,
-        agent_name: str,
-        config: Config,
-        *,
-        execution_identity: ToolExecutionIdentity | None = None,
-    ) -> MemoryEntrypointContext:
-        """Load the stable scoped `MEMORY.md` entrypoint of one agent whole, before the preamble cuts it."""
-        return _load_scope_entrypoint_context(_agent_scope(agent_name, config, self.runtime_paths, execution_identity))
+    async def load_entrypoint_context(self, ctx: MemoryCallContext) -> MemoryEntrypointContext:
+        """Read the whole entrypoint, draining private workspace preparation on cancellation."""
+        return await run_blocking_until_complete(lambda: _load_scope_entrypoint_context(_call_scope(ctx)))
+
+    async def aclose(self) -> None:
+        """File operations hold no resources between calls."""

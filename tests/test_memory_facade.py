@@ -28,7 +28,7 @@ from mindroom.memory.functions import store_conversation_memory as public_store_
 from mindroom.memory.functions import update_agent_memory as public_update_agent_memory
 from mindroom.memory.prompting import format_memories_as_context
 from mindroom.prompts import MEMORY_CONTEXT_PROMPT_TEMPLATE
-from mindroom.tool_system.worker_routing import agent_scope_root_path, agent_workspace_root_path
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_scope_root_path, agent_workspace_root_path
 from tests.memory_test_support import MockTeamConfig
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
 from tests.support.turn_mocks import make_visible_message
@@ -707,6 +707,55 @@ class TestMemoryFacade:
         assert agent_call[1]["metadata"]["type"] == "conversation"
 
     @pytest.mark.asyncio
+    async def test_memory_context_keeps_handoff_identity_separate_from_history(self, config: Config) -> None:
+        identity = ToolExecutionIdentity(
+            channel="matrix",
+            agent_name="calculator",
+            requester_id="@bot:example.org",
+            room_id="!room:example.org",
+            thread_id="$thread",
+            resolved_thread_id="$resolved",
+            session_id="original",
+        )
+        history = [make_visible_message(sender="@bot:example.org", body="Previous answer")]
+        with patch("mindroom.memory._mem0_backend.Mem0MemoryBackend.store_conversation", autospec=True) as store:
+            await store_conversation_memory(
+                "Team turn",
+                ["finance", "calculator"],
+                "handoff",
+                config,
+                execution_identity=identity,
+                team_name="pair",
+                user_id="@alice:example.org",
+                thread_history=history,
+            )
+            await store_conversation_memory(
+                "Solo turn",
+                "calculator",
+                "solo",
+                config,
+                execution_identity=identity,
+                team_name="pair",
+                thread_history=history,
+            )
+        team, solo = store.await_args_list
+        _, ctx, messages = team.args
+        assert ctx.backend == "mem0"
+        assert ctx.caller == ("calculator", "finance")
+        assert ctx.team_name == "pair"
+        assert ctx.agent_name is None
+        assert ctx.execution_identity is identity
+        assert ctx.session_id == "handoff"
+        assert ctx.requester_id == "@alice:example.org"
+        assert messages[0] == {"role": "assistant", "content": "Previous answer"}
+        _, other, messages = solo.args
+        assert other is not ctx
+        assert other.agent_name == "calculator"
+        assert other.team_name is None
+        assert other.requester_id == identity.requester_id
+        assert messages == [{"role": "user", "content": "Solo turn"}]
+
+    @pytest.mark.asyncio
     async def test_store_conversation_memory_no_prompt(
         self,
         mock_memory: AsyncMock,
@@ -729,6 +778,7 @@ class TestMemoryFacade:
             "mindroom.memory._backend.create_memory_instance",
             side_effect=AssertionError("disabled memory must not create Mem0"),
         ) as mock_create:
+            assert await public_add_agent_memory("No write", "calculator", config, runtime_paths_for(config)) is None
             await store_conversation_memory("Remember this", "calculator", "session123", config)
             await store_conversation_memory(
                 "Team should also stay stateless",

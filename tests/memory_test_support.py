@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from mindroom.memory._policy import caller_memory_backend
 from mindroom.memory.config import mem0_chroma_path
+from mindroom.memory.contracts import MemoryCallContext
+from tests.runtime_fixture_helpers import runtime_paths_for
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -12,6 +15,21 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.memory.shared import MemoryResult
+
+
+def memory_context(config: Config, caller: str | tuple[str, ...], session_id: str | None = None) -> MemoryCallContext:
+    """Construct a direct adapter call, independent of the facade's context builder."""
+    return MemoryCallContext(
+        backend=caller_memory_backend(config, caller),
+        caller=caller,
+        config=config,
+        runtime_paths=runtime_paths_for(config),
+        session_id=session_id,
+        execution_identity=None,
+        requester_id=None,
+        room_state_events_querier=None,
+        scope=None,
+    )
 
 
 class MockTeamConfig:

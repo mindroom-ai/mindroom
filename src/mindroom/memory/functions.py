@@ -15,9 +15,11 @@ from mindroom.prompt_templates import render_prompt_template
 from mindroom.timing import timed
 
 from ._backend import resolve_memory_backend
+from ._policy import caller_memory_backend
+from .contracts import MemoryCallContext
 from .entrypoint_snapshots import stable_entrypoint_preamble
 from .file_backend import append_agent_daily_file_memory
-from .prompting import format_memories_as_context
+from .prompting import build_memory_messages, format_memories_as_context
 from .shared import MemorySearchOutcome
 
 if TYPE_CHECKING:
@@ -29,7 +31,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
-    from ._backend import ResolvedMemoryBackend
+    from .contracts import MemoryAddResult, MemoryBackend
     from .entrypoint_snapshots import ConversationRef
     from .shared import MemoryResult
 
@@ -58,6 +60,38 @@ class MemoryPromptParts:
     transient_turn_context: str = ""
 
 
+def _memory_call(
+    caller: str | Sequence[str],
+    config: Config,
+    runtime_paths: RuntimePaths,
+    execution_identity: ToolExecutionIdentity | None,
+    *,
+    session_id: str | None = None,
+    user_id: str | None = None,
+    team_name: str | None = None,
+) -> tuple[MemoryBackend, MemoryCallContext] | None:
+    """Resolve storage and freeze caller facts for just this operation."""
+    if (backend := resolve_memory_backend(caller, config, runtime_paths)) is None:
+        return None
+    if execution_identity is not None:
+        if session_id is None:
+            session_id = execution_identity.session_id
+        if user_id is None:
+            user_id = execution_identity.requester_id
+    return backend, MemoryCallContext(
+        backend=caller_memory_backend(config, caller),
+        caller=caller if isinstance(caller, str) else tuple(sorted(caller)),
+        config=config,
+        runtime_paths=runtime_paths,
+        execution_identity=execution_identity,
+        session_id=session_id,
+        requester_id=user_id,
+        team_name=None if isinstance(caller, str) else team_name,
+        scope=None,
+        room_state_events_querier=None,
+    )
+
+
 @with_agent_ai_policy_scope
 async def add_agent_memory(
     content: str,
@@ -66,17 +100,12 @@ async def add_agent_memory(
     runtime_paths: RuntimePaths,
     metadata: dict | None = None,
     execution_identity: ToolExecutionIdentity | None = None,
-) -> None:
+) -> MemoryAddResult | None:
     """Add a memory for an agent."""
-    if (backend := resolve_memory_backend(agent_name, config, runtime_paths)) is None:
-        return
-    await backend.add(
-        content,
-        agent_name,
-        config,
-        metadata=metadata,
-        execution_identity=execution_identity,
-    )
+    if (call := _memory_call(agent_name, config, runtime_paths, execution_identity)) is None:
+        return None
+    backend, ctx = call
+    return await backend.add(ctx, content, metadata=metadata)
 
 
 @with_agent_ai_policy_scope
@@ -113,17 +142,10 @@ async def search_agent_memories(
 
     ``recall`` marks the per-turn recall, which semantic file memory narrows by score gap and token budget.
     """
-    if (backend := resolve_memory_backend(agent_name, config, runtime_paths)) is None:
+    if (call := _memory_call(agent_name, config, runtime_paths, execution_identity)) is None:
         return MemorySearchOutcome(results=[])
-    return await backend.search(
-        query,
-        agent_name,
-        config,
-        limit=limit,
-        execution_identity=execution_identity,
-        editable=editable,
-        recall=recall,
-    )
+    backend, ctx = call
+    return await backend.search(ctx, query, limit=limit, editable=editable, recall=recall)
 
 
 @with_agent_ai_policy_scope
@@ -135,14 +157,10 @@ async def list_all_agent_memories(
     execution_identity: ToolExecutionIdentity | None = None,
 ) -> list[MemoryResult]:
     """List all memories for an agent."""
-    if (backend := resolve_memory_backend(agent_name, config, runtime_paths)) is None:
+    if (call := _memory_call(agent_name, config, runtime_paths, execution_identity)) is None:
         return []
-    return await backend.list_all(
-        agent_name,
-        config,
-        limit=limit,
-        execution_identity=execution_identity,
-    )
+    backend, ctx = call
+    return await backend.list_all(ctx, limit=limit)
 
 
 @with_agent_ai_policy_scope
@@ -154,14 +172,10 @@ async def get_agent_memory(
     execution_identity: ToolExecutionIdentity | None = None,
 ) -> MemoryResult | None:
     """Get a single memory of a scope the agent reads by ID."""
-    if (backend := resolve_memory_backend(agent_name, config, runtime_paths)) is None:
+    if (call := _memory_call(agent_name, config, runtime_paths, execution_identity)) is None:
         return None
-    return await backend.get(
-        memory_id,
-        agent_name,
-        config,
-        execution_identity=execution_identity,
-    )
+    backend, ctx = call
+    return await backend.get(ctx, memory_id)
 
 
 @with_agent_ai_policy_scope
@@ -174,15 +188,10 @@ async def update_agent_memory(
     execution_identity: ToolExecutionIdentity | None = None,
 ) -> None:
     """Update a single memory of a scope the agent reads by ID."""
-    if (backend := resolve_memory_backend(agent_name, config, runtime_paths)) is None:
+    if (call := _memory_call(agent_name, config, runtime_paths, execution_identity)) is None:
         return
-    await backend.update(
-        memory_id,
-        content,
-        agent_name,
-        config,
-        execution_identity=execution_identity,
-    )
+    backend, ctx = call
+    await backend.update(ctx, memory_id, content)
 
 
 @with_agent_ai_policy_scope
@@ -194,14 +203,10 @@ async def delete_agent_memory(
     execution_identity: ToolExecutionIdentity | None = None,
 ) -> None:
     """Delete a single memory of a scope the agent reads by ID."""
-    if (backend := resolve_memory_backend(agent_name, config, runtime_paths)) is None:
+    if (call := _memory_call(agent_name, config, runtime_paths, execution_identity)) is None:
         return
-    await backend.delete(
-        memory_id,
-        agent_name,
-        config,
-        execution_identity=execution_identity,
-    )
+    backend, ctx = call
+    await backend.delete(ctx, memory_id)
 
 
 def _render_entrypoint_body(source_path: Path | None, text: str, config: Config, *, kept_copy: bool) -> str:
@@ -218,17 +223,15 @@ def _render_entrypoint_body(source_path: Path | None, text: str, config: Config,
 
 
 async def _entrypoint_preamble(
-    backend: ResolvedMemoryBackend,
-    agent_name: str,
-    config: Config,
-    execution_identity: ToolExecutionIdentity | None,
+    backend: MemoryBackend,
+    ctx: MemoryCallContext,
     conversation: ConversationRef | None,
 ) -> str:
     """Render the agent's `MEMORY.md` preamble, cut like every preloaded file, or the copy ``conversation`` keeps."""
-    # Loading the file may prepare the private workspace first; drain that work on cancellation.
-    entrypoint = await run_blocking_until_complete(
-        partial(backend.load_entrypoint_context, agent_name, config, execution_identity=execution_identity),
-    )
+    if not backend.capabilities.supports_entrypoint_context:
+        return ""
+    entrypoint = await backend.load_entrypoint_context(ctx)
+    config = ctx.config
     max_chars = config.defaults.max_preload_file_chars
     kept, cut = cap_preload_text(entrypoint.text, max_chars)
     text = kept.strip()
@@ -275,15 +278,10 @@ async def conversation_entrypoint_preamble(
     conversation: ConversationRef,
 ) -> str:
     """Return the `MEMORY.md` preamble for ``conversation``, loading the file again when its history was compacted."""
-    if (backend := resolve_memory_backend(agent_name, config, runtime_paths)) is None:
+    if (call := _memory_call(agent_name, config, runtime_paths, execution_identity)) is None:
         return ""
-    return await _entrypoint_preamble(
-        backend,
-        agent_name,
-        config,
-        execution_identity,
-        conversation,
-    )
+    backend, ctx = call
+    return await _entrypoint_preamble(backend, ctx, conversation)
 
 
 @timed("system_prompt_assembly.memory_enhancement")
@@ -302,8 +300,9 @@ async def build_memory_prompt_parts(
     anywhere in a file within its preload limit, and its prompt cache may be warm.
     """
     logger.debug("Building enhanced prompt", agent=agent_name)
-    if (backend := resolve_memory_backend(agent_name, config, runtime_paths)) is None:
+    if (call := _memory_call(agent_name, config, runtime_paths, execution_identity)) is None:
         return MemoryPromptParts()
+    backend, ctx = call
 
     search_outcome = await search_agent_memories(
         prompt,
@@ -317,13 +316,7 @@ async def build_memory_prompt_parts(
     if agent_memories:
         logger.debug("Agent memories added", count=len(agent_memories))
 
-    session_preamble = await _entrypoint_preamble(
-        backend,
-        agent_name,
-        config,
-        execution_identity,
-        conversation,
-    )
+    session_preamble = await _entrypoint_preamble(backend, ctx, conversation)
 
     # The automatic per-turn path must not silently drop the degradation
     # signal: a broken embedder would otherwise look like an agent with no
@@ -361,18 +354,23 @@ async def store_conversation_memory(
     thread_history: Sequence[ResolvedVisibleMessage] | None = None,
     user_id: str | None = None,
     execution_identity: ToolExecutionIdentity | None = None,
+    *,
+    team_name: str | None = None,
 ) -> None:
     """Store one conversation turn of an agent, or of the team the members in ``caller`` form, for future recall."""
     if not prompt:
         return
-    if (backend := resolve_memory_backend(caller, config, runtime_paths)) is None:
-        return
-    await backend.store_conversation(
-        prompt,
+    call = _memory_call(
         caller,
-        session_id,
         config,
-        thread_history=thread_history,
+        runtime_paths,
+        execution_identity,
+        session_id=session_id,
         user_id=user_id,
-        execution_identity=execution_identity,
+        team_name=team_name,
     )
+    if call is None:
+        return
+    backend, ctx = call
+    if backend.capabilities.stores_conversations:
+        await backend.store_conversation(ctx, build_memory_messages(prompt, thread_history, user_id))

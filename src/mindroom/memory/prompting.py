@@ -55,8 +55,8 @@ def _build_conversation_messages(
     thread_history: Sequence[ResolvedVisibleMessage],
     current_prompt: str,
     user_id: str,
-) -> list[dict]:
-    messages: list[dict] = []
+) -> list[dict[str, str]]:
+    messages: list[dict[str, str]] = []
     for message in thread_history:
         role = "user" if message.sender == user_id else "assistant"
         body = redact_memory_text(body_without_tool_markers(message.body, message.content)).strip()
@@ -71,9 +71,8 @@ def build_memory_messages(
     prompt: str,
     thread_history: Sequence[ResolvedVisibleMessage] | None,
     user_id: str | None,
-) -> list[dict]:
-    """Convert prompt and optional thread history into memory-save messages."""
-    # Mem0 extracts and stores memories from these messages, so credential-like values are removed first.
+) -> list[dict[str, str]]:
+    """Redact automatic writes, keeping the current prompt as the final user message."""
     if thread_history and user_id:
         return _build_conversation_messages(thread_history, prompt, user_id)
     return [{"role": "user", "content": redact_memory_text(prompt)}]

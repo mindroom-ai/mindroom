@@ -7067,13 +7067,20 @@ visibility = []
 [[modules]]
 path = "mindroom.memory.contracts"
 depends_on = []
-visibility = ["mindroom.plugin_api"]
+visibility = [
+    "mindroom.memory._backend",
+    "mindroom.memory._mem0_backend",
+    "mindroom.memory.file_backend",
+    "mindroom.memory.functions",
+    "mindroom.plugin_api",
+]
 
 [[modules]]
 path = "mindroom.memory._policy"
 depends_on = ["mindroom.config.resolution"]
 visibility = [
     "mindroom.memory._backend",
+    "mindroom.memory.functions",
     "mindroom.memory.file_backend",
     "mindroom.memory._mem0_backend",
     "mindroom.memory.legacy_team_memory",
@@ -7106,6 +7113,7 @@ depends_on = [
     "mindroom.memory._mem0_backend",
     "mindroom.memory._policy",
     "mindroom.memory.config",
+    "mindroom.memory.contracts",
 ]
 visibility = ["mindroom.memory.functions"]
 
@@ -7161,6 +7169,8 @@ depends_on = [
     "mindroom.background_tasks",
     "mindroom.preload_cap",
     "mindroom.memory._backend",
+    "mindroom.memory._policy",
+    "mindroom.memory.contracts",
     "mindroom.memory.entrypoint_snapshots",
     "mindroom.memory.file_backend",
     "mindroom.memory.prompting",
@@ -7231,7 +7241,7 @@ depends_on = [
     "mindroom.knowledge.retrieval",
     "mindroom.knowledge.utils",
     "mindroom.memory._policy",
-    "mindroom.memory.prompting",
+    "mindroom.memory.contracts",
     "mindroom.memory.shared",
     "mindroom.memory._semantic_file_search",
     "mindroom.memory_scope_ids",
@@ -7275,7 +7285,7 @@ depends_on = [
     "mindroom.helper_usage",
     "mindroom.memory._mem0_usage",
     "mindroom.memory._policy",
-    "mindroom.memory.prompting",
+    "mindroom.memory.contracts",
     "mindroom.memory.shared",
     "mindroom.memory.config",
     "mindroom.memory_scope_ids",
@@ -7290,8 +7300,6 @@ visibility = ["mindroom.memory._backend"]
 path = "mindroom.memory.prompting"
 depends_on = ["mindroom.prompt_templates", "mindroom.tool_system.events", "mindroom.redaction"]
 visibility = [
-    "mindroom.memory.file_backend",
-    "mindroom.memory._mem0_backend",
     "mindroom.memory.auto_flush",
     "mindroom.memory.functions",
     "mindroom.ai",
@@ -12007,10 +12015,7 @@ depends_on = [
 ]
 
 [[interfaces]]
-expose = [
-    "ResolvedMemoryBackend",
-    "resolve_memory_backend",
-]
+expose = ["resolve_memory_backend"]
 from = ["mindroom.memory._backend"]
 
 # Public seam for compaction summary calls, completion errors, and retry policy.
