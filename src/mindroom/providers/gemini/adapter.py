@@ -9,6 +9,8 @@ credentials file from the config, else ``GOOGLE_CLOUD_PROJECT``, ``GOOGLE_CLOUD_
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from collections.abc import Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
@@ -115,6 +117,7 @@ class GeminiProvider:
     capabilities: Capabilities
     settings: GeminiSettings
     _client: Client | None = field(default=None, init=False, repr=False)
+    _client_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
     # Gemini keeps no history of its own; every request replays it.
     native_history_route: ClassVar[None] = None
 
@@ -236,7 +239,7 @@ class GeminiProvider:
         provider = self.identity.provider
         # Client construction reads credentials from disk; its failures are configuration errors, not transient.
         try:
-            client = self._sdk_client()
+            client = self._client if self._client is not None else await asyncio.to_thread(self._sdk_client)
         except ValueError as error:
             # A Gemini API client finds no key in the config, the dashboard, or the variables the SDK reads.
             if not str(error).startswith(_NO_API_KEY_ERROR):
@@ -422,7 +425,9 @@ class GeminiProvider:
 
     def _sdk_client(self) -> Client:
         if self._client is None:
-            self._client = genai.Client(**self._client_params())
+            with self._client_lock:
+                if self._client is None:
+                    self._client = genai.Client(**self._client_params())
         return self._client
 
     def _client_params(self) -> dict[str, Any]:
