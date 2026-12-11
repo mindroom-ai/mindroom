@@ -16841,6 +16841,7 @@ depends_on = [
     "mindroom.matrix.conversation_reads",
     "mindroom.matrix.state",
     "mindroom.matrix.transport_progress",
+    "mindroom.matrix_content_keys",
     "mindroom.response_admission",
     "mindroom.authorization",
     "mindroom.background_tasks",
