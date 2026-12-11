@@ -5698,17 +5698,15 @@ def _context_meter() -> Message:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("content", ["Rain.", "", [{"type": "text", "text": "Rain."}]], ids=["text", "empty", "parts"])
-@pytest.mark.parametrize("key", [CONTEXT_GAUGE_KEY, COMPACTION_STATUS_KEY])
-async def test_chat_merges_a_runtime_notice_into_the_last_tool_result(
+async def test_chat_merges_a_context_meter_into_the_last_tool_result(
     tmp_path: Path,
     content: str | list[dict[str, Any]],
-    key: str,
 ) -> None:
     built = _Built(tmp_path, _OPENAI_CHAT, _chat_reply())
     assistant = Message(role="assistant", tool_calls=_calls("call_1", "call_2"))
     earlier = Message(role="tool", tool_call_id="call_1", content="Wind.")
     result = Message(role="tool", tool_call_id="call_2", content=deepcopy(content))
-    notice = runtime_enrichment_message(key, "Runtime status.", event="notice")
+    notice = _context_meter()
 
     await _adapter_turn(built, ModelRequest(messages=[_user(), assistant, earlier, result, notice]))
 
@@ -5732,10 +5730,11 @@ async def test_chat_merges_a_runtime_notice_into_the_last_tool_result(
         _user(_context_meter().get_content_string()),  # A real user can write the same text as a meter.
         Message(role="user", content="Queued input.", meta=MessageMeta(queued_message_notice=True)),
         continuation_notice_message("Keep going."),
+        runtime_enrichment_message(COMPACTION_STATUS_KEY, "Compaction failed.", event="notice"),
         Message(role="user", content=MEDIA_FOLLOW_UP_TEXT, images=[Image(url="https://example.com/forecast.png")]),
         replace(_context_meter(), images=[Image(url="https://example.com/forecast.png")]),
     ],
-    ids=["user", "queued", "continuation", "media-follow-up", "meter-with-media"],
+    ids=["user", "queued", "continuation", "compaction-status", "media-follow-up", "meter-with-media"],
 )
 async def test_chat_preserves_user_messages_after_a_tool_and_a_meter_after_a_user(
     tmp_path: Path,

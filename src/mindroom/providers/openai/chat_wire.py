@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.llm.errors import MALFORMED_TOOL_CALL, ProviderError, ProviderUnavailable
 from mindroom.llm.messages import (
-    is_compaction_status_message,
     is_context_gauge_message,
     tool_result_view,
     with_joined_system,
@@ -362,9 +361,10 @@ def _chat_messages(
             and sent
             and sent[-1]["role"] == "tool"
             and not (message.images or message.audio or message.videos or message.files)
-            and (is_context_gauge_message(message) or is_compaction_status_message(message))
+            and is_context_gauge_message(message)
         ):
             # A user boundary can make the chat template discard earlier assistant reasoning.
+            # Compaction status stays separate: a summary fork may already have sent the preceding tool result.
             if not (notice_text := message.get_content_string()):
                 continue
             content = sent[-1]["content"]

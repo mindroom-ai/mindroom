@@ -54,6 +54,7 @@ from mindroom.history.summary_message import is_compaction_summary, is_scope_sum
 from mindroom.history.tool_output_lookup import ToolOutputReader, bind_tool_output_reader
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import (
+    MID_TURN_COMPACTION_QUEUED_TEXT,
     CompactionLifecycleFailure,
     CompactionLifecycleStart,
     CompactionOutcome,
@@ -2576,14 +2577,19 @@ class _HeldSuccess(RecordingCompactionLifecycle):
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("summary_calls")
-async def test_stopping_the_turn_after_the_commit_still_reports_success(tmp_path: Path) -> None:
+@pytest.mark.parametrize("manual", [False, True], ids=["automatic", "explicit"])
+async def test_stopping_the_turn_after_the_commit_still_reports_success(tmp_path: Path, *, manual: bool) -> None:
     """A stopped turn finishes reporting a stored fold, so its notice never claims the compaction failed."""
-    config, paths = _config(tmp_path)
+    config, paths = _config(tmp_path, enabled=not manual)
     storage = seeded_storage(config, paths)
     lifecycle = _HeldSuccess()
-    agent = _scoped_agent(ToolLoopModel(tool_rounds=5), config, paths, storage, lifecycle=lifecycle)
+    model = ScriptedModel([calls(tool_call("compact_context", "fold"))]) if manual else ToolLoopModel(tool_rounds=5)
+    tools = (_compact_context_toolkit(config, paths),) if manual else ()
+    agent = _scoped_agent(model, config, paths, storage, lifecycle=lifecycle, extra_toolkits=tools)
 
-    task = asyncio.create_task(_run(agent, "Do the task"))
+    runtime, _ = _observed_compaction_hooks(config, paths)
+    with tool_runtime_context(runtime):
+        task = asyncio.create_task(_run(agent, "Do the task"))
     await asyncio.wait_for(lifecycle.entered.wait(), timeout=5)
     task.cancel()
     await asyncio.sleep(0)
@@ -2592,6 +2598,10 @@ async def test_stopping_the_turn_after_the_commit_still_reports_success(tmp_path
         await task
 
     assert [type(event) for event in lifecycle.events] == [CompactionLifecycleStart, CompactionOutcome]
+    [saved] = agent.records
+    assert saved.status is RunStatus.cancelled
+    assert [fold.run_id for fold in folds_of(storage, TEST_AGENT_SCOPE.key)] == [saved.run_id]
+    assert not any(is_compaction_status_message(message) for message in saved.messages)
 
 
 @pytest.mark.asyncio
@@ -2810,6 +2820,73 @@ async def test_failed_manual_compact_context_does_not_disable_automatic_mid_turn
     assert calls_seen >= 2
     assert len(summary_rows_of(storage, TEST_AGENT_SCOPE.key)) >= 1
     assert any(is_scope_summary(message) for request in model.requests[2:] for message in request.messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scoped", [False, True], ids=["run-local", "scope"])
+@pytest.mark.parametrize("outcome", ["failed", "cancelled", "cancelled-without-fork"])
+async def test_manual_compaction_settles_after_summary_failure_or_cancellation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    summary_calls: SummaryCalls,
+    *,
+    scoped: bool,
+    outcome: str,
+) -> None:
+    warm = outcome != "cancelled-without-fork"
+    config, paths = _config(tmp_path, enabled=False, context_window=48_000)
+    assert config.defaults.compaction is not None
+    config.defaults.compaction.model = None
+    model = ScriptedModel(
+        [
+            calls(tool_call("compact_context", "fold"), metrics=usage(1_000, 10, cache_read_tokens=900)),
+            *([answer("")] if warm else []),
+            answer("Done"),
+        ],
+        capabilities=Capabilities(prompt_cache=ELASTIC_PROMPT_CACHE if warm else None),
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    summary_calls.fail = outcome == "failed"
+    summary_calls.cancel = not summary_calls.fail
+    tools = (_compact_context_toolkit(config, paths),)
+    runtime, _ = _observed_compaction_hooks(config, paths)
+    agent = (
+        _scoped_agent(model, config, paths, seeded_storage(config, paths), extra_toolkits=tools)
+        if scoped
+        else _Agent(model, config, paths, extra_toolkits=tools)
+    )
+
+    with tool_runtime_context(runtime):
+        if summary_calls.cancel:
+            with pytest.raises(asyncio.CancelledError):
+                await _run(agent, "Do the task")
+        else:
+            await _run(agent, "Do the task")
+
+    [saved] = agent.records
+    assert summary_calls.inputs
+    [saved_result] = [message for message in saved.messages if message.tool_call_id == "fold"]
+    assert saved.tools is not None
+    [execution] = saved.tools
+    assert (execution.result, execution.is_error) == (saved_result.content, saved_result.tool_call_error)
+    notices = [message for message in saved.messages if is_compaction_status_message(message)]
+    if warm:
+        fork = model.requests[1]
+        assert "CONTEXT COMPACTION" in fork.messages[-1].get_content_string()
+        [sent_result] = [message for message in fork.messages if message.tool_call_id == "fold"]
+        assert sent_result.content == saved_result.content == MID_TURN_COMPACTION_QUEUED_TEXT
+        [notice] = notices
+        if outcome == "failed":
+            resumed = model.requests[-1]
+            assert resumed.messages[:-1] == fork.messages[:-1]
+            assert resumed.messages[-1].id == notice.id
+            assert "context was NOT compacted" in notice.get_content_string()
+        else:
+            assert "interrupted" in notice.get_content_string()
+    else:
+        assert len(model.requests) == 1
+        assert "interrupted" in saved_result.get_content_string()
+        assert not notices
 
 
 @pytest.mark.asyncio

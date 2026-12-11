@@ -380,12 +380,13 @@ def with_force_compaction(metadata: dict[str, Any] | None) -> dict[str, Any]:
     return with_force_compaction_flag(metadata, forced=True)
 
 
-@dataclass(frozen=True)
+@dataclass
 class MidTurnCompactionRequest:
-    """A scope's next explicit fold and the unsent tool results that asked for it."""
+    """A scope's explicit fold and the tool results that asked for it, pending until settlement."""
 
     focus: str | None = None
     tool_call_ids: tuple[str, ...] = ()
+    results_sent: bool = False  # A warm summary fork dispatched with the current batch.
 
 
 @dataclass(frozen=True)

@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from functools import cached_property, partial
+from functools import cached_property
 from time import monotonic
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -74,7 +74,7 @@ from mindroom.tool_system.runtime_context import live_runtime_config
 from mindroom.usage.storage import COMPACTED_REQUESTS_METADATA_KEY, carry_request_usage
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
     from typing import Any
 
     from mindroom.agent_loop.model_loop import BeforeRequestHook, LoopState, RequestDecision
@@ -501,16 +501,15 @@ def _report_manual_compaction(
         notice,
         strict=strict,
         is_error=failure is not None,
+        results_unsent=not request.results_sent,
     )
 
 
 async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> None:  # noqa: C901 - fold lifecycle
     requests = state.run.compaction_requests
-    request = requests.pop(compaction.scope, None) if requests is not None else None
-    active_call_ids = set(request.tool_call_ids if request is not None else ())
+    request = requests.get(compaction.scope) if requests is not None else None
     # Member results can request a fold in another scope of the same live turn.
-    if requests is not None:
-        active_call_ids.update(call_id for queued in requests.values() for call_id in queued.tool_call_ids)
+    active_call_ids = {call_id for queued in (requests or {}).values() for call_id in queued.tool_call_ids}
     reconcile_orphaned_compaction_results(
         state.messages,
         state.record,
@@ -527,12 +526,18 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
         store, session = scope_fold
         remember_fork_frame(warm_frame_key(store.identity_key, owner_scope(session), session.session_id), live_request)
     requested = request is not None
-    report = partial(
-        _report_manual_compaction,
-        state,
-        request,
-        strict=compaction.model.capabilities.strict_tool_continuation,
-    )
+
+    def take_request() -> MidTurnCompactionRequest | None:
+        return requests.pop(compaction.scope, None) if requests is not None else None
+
+    def report(*, failure: str | None = None) -> None:
+        _report_manual_compaction(
+            state,
+            take_request(),
+            strict=compaction.model.capabilities.strict_tool_continuation,
+            failure=failure,
+        )
+
     if policy is None or (
         not requested
         and (compaction.stopped_config is policy.config or not plan.automatic_compaction or plan.limit_tokens is None)
@@ -565,11 +570,17 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
             scope_fold,
             request_size.tokens,
             # Size the lead request with staged input, but do not let a summary fork read it yet.
-            replace(live_request, messages=tuple(state.history_messages)) if state.staged_message_ids else live_request,
+            _watch_fork_send(
+                replace(live_request, messages=tuple(state.history_messages))
+                if state.staged_message_ids
+                else live_request,
+                request,
+            ),
             # The rewritten request replays no checkpoint, which the summary replaced.
             lambda rewritten: compaction.model.request_tokens(
                 replace(state.request(rewritten), native_compaction=None),
             ),
+            on_committed=take_request,
             hook_mode=hook_mode,
             focus=request.focus if request is not None else None,
         )
@@ -699,6 +710,18 @@ def _disable_native_compaction(state: LoopState, *, requested: bool, client_trig
     state.request_template = replace(state.request_template, native_compaction=None)
 
 
+def _watch_fork_send(live_request: ModelRequest, request: MidTurnCompactionRequest | None) -> ModelRequest:
+    """The fork replays the lead request; count its results as sent only when dispatch starts."""
+    if request is None:
+        return live_request
+
+    async def on_send(body: Mapping[str, object]) -> None:
+        await live_request.on_send(body)
+        request.results_sent = True
+
+    return replace(live_request, on_send=on_send)
+
+
 def _mid_turn_fork(policy: _Policy, live_request: ModelRequest, *, prompt_kept: bool) -> SummaryFork | None:
     plan = policy.inputs.execution_plan
     # A warm fork would send on the turn-start provider, even if the live model has the same identity.
@@ -725,6 +748,7 @@ async def _summarize(
     live_request: ModelRequest,
     size_request: Callable[[list[Message]], int],
     *,
+    on_committed: Callable[[], object],
     hook_mode: CompactionMode = "auto",
     focus: str | None = None,
 ) -> _Fold | str:
@@ -812,6 +836,7 @@ async def _summarize(
                     compacted_run_count=compacted_run_count,
                 )
                 _apply_rewrite(messages, rewritten, layout, record, mark_stem=False)
+                on_committed()
                 await emit_compaction_hook(
                     event_name=EVENT_COMPACTION_AFTER,
                     scope=compaction.scope,
@@ -843,6 +868,7 @@ async def _summarize(
             store=store,
             session=session,
             max_summary_tokens=None if limit is None else limit - kept_tokens,
+            on_committed=on_committed,
             hook_mode=hook_mode,
             focus=focus,
         )
@@ -901,6 +927,7 @@ async def _compact_scope(
     store: ConversationStore,
     session: ConversationSession,
     max_summary_tokens: int | None,
+    on_committed: Callable[[], object],
     hook_mode: CompactionMode = "auto",
     focus: str | None = None,
 ) -> _Fold | str:
@@ -946,6 +973,7 @@ async def _compact_scope(
         if layout.handoff_folded and compaction.on_handoff_folded is not None:
             compaction.on_handoff_folded()
         _apply_rewrite(messages, prepared, layout, record, mark_stem=True)
+        on_committed()
 
     plan = inputs.execution_plan
     snapshots = _snapshots(record, layout, inputs)

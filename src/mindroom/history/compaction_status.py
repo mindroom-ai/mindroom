@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-from itertools import takewhile
 from typing import TYPE_CHECKING
 
 from mindroom.history.types import MID_TURN_COMPACTION_QUEUED_TEXT, HistoryScope
 from mindroom.hooks.enrichment import runtime_enrichment_message
-from mindroom.llm.messages import COMPACTION_STATUS_KEY, stable_serialize
+from mindroom.llm.messages import COMPACTION_STATUS_KEY, is_compaction_status_message, stable_serialize
 from mindroom.llm.runs import TeamRunRecord
 
 if TYPE_CHECKING:
@@ -28,12 +27,16 @@ __all__ = [
 _PAUSED_COMPACTION_KEY = "mindroom_pending_compaction"
 _PAUSE_SKIP = "Mid-turn compaction skipped: the run paused before compaction could run."
 _END_SKIP = "Mid-turn compaction skipped: the run ended before compaction could run."
+_INTERRUPTED_SKIP = "Mid-turn compaction skipped: the run was interrupted before compaction could finish."
 
 
 def _trailing_tools(messages: Sequence[Message]) -> dict[str, Message]:
     """Find the current batch only, not results from earlier requests or replayed history."""
     trailing: dict[str, Message] = {}
-    for message in takewhile(lambda msg: msg.role != "assistant" and not msg.from_history, reversed(messages)):
+    for message in reversed(messages):
+        # A status notice already settled this batch. Its results may have been sent by a summary fork.
+        if message.role == "assistant" or message.from_history or is_compaction_status_message(message):
+            break
         if message.role == "tool" and message.tool_call_id is not None:
             trailing.setdefault(message.tool_call_id, message)
     return trailing
@@ -141,6 +144,7 @@ def settle_compaction_at_loop_end(
     run: RunContext,
     *,
     paused: bool,
+    interrupted: bool,
     results_unsent: bool,
 ) -> None:
     """Remember a pending fold on a pause, or settle work the owner won't request again."""
@@ -159,6 +163,8 @@ def settle_compaction_at_loop_end(
         if request is not None:
             record.metadata = {**(record.metadata or {}), _PAUSED_COMPACTION_KEY: True}
         return
+    if request is not None and request.results_sent:
+        results_unsent = False
     reconcile_orphaned_compaction_results(
         messages,
         record,
@@ -172,7 +178,7 @@ def settle_compaction_at_loop_end(
             messages,
             record,
             request.tool_call_ids,
-            _END_SKIP,
+            _INTERRUPTED_SKIP if interrupted else _END_SKIP,
             strict=False,
             results_unsent=results_unsent,
         )
