@@ -1170,7 +1170,7 @@ class WorkflowRunStore:
 
         return self.write(admit, run_id=run_id)
 
-    def prune(
+    def prune(  # noqa: C901 - Keep the transactional recheck and deletion together.
         self,
         finished_before: str,
         held: Collection[str] | None = (),
@@ -1187,24 +1187,14 @@ class WorkflowRunStore:
         The timestamps are compared as instants, because their text leaves out a zero fraction of a second.
         """
         cutoff = datetime.fromisoformat(finished_before)
+        with self.read_connection() as connection:
+            if not _prune_candidates(connection, cutoff, held, keep_headless=keep_headless, lock=False):
+                return 0
 
         def delete(connection: WorkflowConnection) -> list[str]:
-            pg = isinstance(connection, PostgresConnection)
-            scope = " AND room_id NOT LIKE ?" if pg and keep_headless else ""
-            params = (*_TERMINAL_STATE_VALUES, _HEADLESS_ROOMS) if scope else _TERMINAL_STATE_VALUES
-            # Ordered row locks keep the candidate states/timestamps stable against a concurrent reopen.
-            lock = " ORDER BY run_id FOR NO KEY UPDATE" if pg else ""
-            rows = connection.execute(
-                f"SELECT run_id, job_id, finished_at, parent_run_id FROM workflow_runs "  # noqa: S608
-                f"WHERE state IN ({_TERMINAL_STATE_PLACEHOLDERS}) AND finished_at IS NOT NULL{scope}{lock}",
-                params,
-            ).fetchall()
-            rows = [row for row in rows if row["job_id"] is None or (held is not None and row["job_id"] not in held)]
-            deps: dict[str, set[str]] = {
-                row["run_id"]: {row["parent_run_id"]} if row["parent_run_id"] is not None else set()
-                for row in rows
-                if datetime.fromisoformat(row["finished_at"]) < cutoff
-            }
+            deps = _prune_candidates(connection, cutoff, held, keep_headless=keep_headless, lock=True)
+            if not deps:
+                return []
             for link in connection.execute(
                 "SELECT DISTINCT run_id, owner_run_id FROM workflow_usage_owners WHERE run_id != owner_run_id",
             ):
@@ -1216,7 +1206,7 @@ class WorkflowRunStore:
                 kept |= staying
                 deps = {run_id: owners for run_id, owners in deps.items() if run_id not in staying}
             run_ids = list(deps)
-            if pg:
+            if isinstance(connection, PostgresConnection):
                 if run_ids:
                     connection.execute("DELETE FROM workflow_runs WHERE run_id = ANY(?::text[])", (run_ids,))
             else:
@@ -1428,6 +1418,33 @@ def open_workflow_run_store(
     if require_existing and settings.backend == "sqlite" and not sqlite_path.is_file():
         raise FileNotFoundError(sqlite_path)
     return WorkflowRunStore.from_database(settings, sqlite_path=sqlite_path)
+
+
+def _prune_candidates(
+    connection: WorkflowConnection,
+    cutoff: datetime,
+    held: Collection[str] | None,
+    *,
+    keep_headless: bool,
+    lock: bool,
+) -> dict[str, set[str]]:
+    """Find expired terminal runs and their parents, locking the candidates only in the write transaction."""
+    pg = isinstance(connection, PostgresConnection)
+    scope = " AND room_id NOT LIKE ?" if pg and keep_headless else ""
+    params = (*_TERMINAL_STATE_VALUES, _HEADLESS_ROOMS) if scope else _TERMINAL_STATE_VALUES
+    # Ordered row locks keep the candidate states/timestamps stable against a concurrent reopen.
+    locking = " ORDER BY run_id FOR NO KEY UPDATE" if pg and lock else ""
+    rows = connection.execute(
+        f"SELECT run_id, job_id, finished_at, parent_run_id FROM workflow_runs "  # noqa: S608
+        f"WHERE state IN ({_TERMINAL_STATE_PLACEHOLDERS}) AND finished_at IS NOT NULL{scope}{locking}",
+        params,
+    )
+    return {
+        row["run_id"]: {row["parent_run_id"]} if row["parent_run_id"] is not None else set()
+        for row in rows
+        if (row["job_id"] is None or (held is not None and row["job_id"] not in held))
+        and datetime.fromisoformat(row["finished_at"]) < cutoff
+    }
 
 
 def _usage_owner(connection: WorkflowConnection, run_id: str) -> tuple[str, str] | None:
@@ -1910,6 +1927,8 @@ _SCHEMA_STATEMENTS = (
     "CREATE INDEX IF NOT EXISTS workflow_runs_parent_run_idx ON workflow_runs(parent_run_id)",
     "CREATE INDEX IF NOT EXISTS workflow_runs_owner_state_idx "
     "ON workflow_runs(agent_name, owner_user_id, parent_run_id, state)",
+    "CREATE INDEX IF NOT EXISTS workflow_runs_maintenance_idx "
+    "ON workflow_runs(created_at DESC, run_id DESC, state, finished_at, job_id, parent_run_id, owner)",
     """
     CREATE TABLE IF NOT EXISTS workflow_nodes (
         run_id TEXT NOT NULL REFERENCES workflow_runs(run_id) ON DELETE CASCADE,

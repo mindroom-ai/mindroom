@@ -33,6 +33,7 @@ from mindroom.llm.provider import (
     ModelRequest,
     ProviderCallSink,
     ReasoningDelta,
+    RequestOverrides,
     TextDelta,
     ToolCallReady,
     ToolSpec,
@@ -333,6 +334,20 @@ async def test_matching_history_reuses_an_idle_session_across_provider_instances
     assert second_send["prompt"] == "Next number?"
     assert len(cli.entries("spawn")) == 1
     assert len(cli.rpc("session.create")) == 1
+
+
+async def test_an_uncached_summary_does_not_replace_or_park_an_idle_session(tmp_path: Path) -> None:
+    cli = fake_cli(tmp_path, {"text": ["One."]}, {"text": ["Summary."]})
+    provider = cli.provider(execution_identity=_CONVERSATION)
+    await complete(provider, ModelRequest(messages=[_user("Count to one.")]))
+    [idle] = SESSIONS.resting.values()
+
+    summary = ModelRequest(
+        messages=[_user("Summarize the conversation.")],
+        overrides=RequestOverrides(prompt_cache=False),
+    )
+    assert (await complete(provider, summary)).content == "Summary."
+    assert list(SESSIONS.resting.values()) == [idle]
 
 
 async def test_prompt_image_is_an_inline_sdk_blob_and_one_call_follow_up_is_a_binary_tool_result(

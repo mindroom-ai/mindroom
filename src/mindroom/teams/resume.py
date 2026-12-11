@@ -527,6 +527,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
                     storage=storage,
                     replay_plan=plan,
                     prompt_id=None,
+                    execution_identity=execution_identity,
                     checkpoints=False,
                     continue_after_text=owner_effects.continue_after_text,
                     on_login_fallback=attempt.login_fallback.note,

@@ -31,6 +31,7 @@ from mindroom.event_journal.approval_calls import approval_arguments_digest
 from mindroom.helper_usage import HelperUsageOwner, helper_usage_owner_context
 from mindroom.history import compaction, mid_turn_compaction
 from mindroom.history.compaction import compact_running_turn
+from mindroom.history.compaction_status import carry_live_compaction_request, settle_compaction_at_loop_end
 from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.replay import (
@@ -54,10 +55,12 @@ from mindroom.history.summary_message import is_compaction_summary, is_scope_sum
 from mindroom.history.tool_output_lookup import ToolOutputReader, bind_tool_output_reader
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import (
+    MID_TURN_COMPACTION_QUEUED_TEXT,
     CompactionLifecycleFailure,
     CompactionLifecycleStart,
     CompactionOutcome,
     HistoryScope,
+    MidTurnCompactionRequest,
     with_force_compaction,
 )
 from mindroom.hooks.context import CompactionHookContext, TranscriptLine
@@ -68,7 +71,12 @@ from mindroom.hooks.types import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE
 from mindroom.llm.events import RunFinished
 from mindroom.llm.media import File, Image
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
-from mindroom.llm.messages import Message, is_consumable_runtime_event, is_context_gauge_message
+from mindroom.llm.messages import (
+    Message,
+    is_compaction_status_message,
+    is_consumable_runtime_event,
+    is_context_gauge_message,
+)
 from mindroom.llm.prompt_cache import (
     ELASTIC_PROMPT_CACHE,
     FIXED_5M_PROMPT_CACHE,
@@ -77,6 +85,7 @@ from mindroom.llm.prompt_cache import (
 )
 from mindroom.llm.provider import (
     Capabilities,
+    ModelIdentity,
     ModelRequest,
     NativeCompactionReplay,
     TokenCounter,
@@ -107,12 +116,14 @@ from mindroom.session_storage.schema import quote_identifier
 from mindroom.session_storage.store import persist_to, watch_session_row
 from mindroom.teams.leader import LeaderRun
 from mindroom.token_counting.counts import count, utf8_byte_bound
-from mindroom.tool_jobs.notices import JobNotices, job_notice_context
+from mindroom.tool_jobs import notices as job_notices
+from mindroom.tool_jobs.notices import JobNotices, job_notice_context, job_notice_hook
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.events import CollectedStreamPresentation
 from mindroom.tool_system.owner_tools import tool_output_offer
 from mindroom.tool_system.runtime_context import DetachedRequesterContext, live_config_context, tool_runtime_context
+from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_origin import TurnIntent
@@ -318,7 +329,11 @@ async def _run(
                 include_folded=True,
             ),
         ),
-        hooks=LoopHooks(before_request=(*agent.before_request, compaction_hook)),
+        hooks=LoopHooks(
+            before_request=(*agent.before_request, compaction_hook),
+            on_run_start=carry_live_compaction_request,
+            on_loop_end=settle_compaction_at_loop_end,
+        ),
         persist=persist,
         request_template=ModelRequest(messages=(), native_compaction=agent.native_compaction),
         metadata=metadata,
@@ -848,7 +863,7 @@ async def test_wake_handoff_and_notices_are_kept_until_the_first_answer(
 
     def force_fold(state: LoopState) -> None:
         assert state.run.compaction_requests is not None
-        state.run.compaction_requests[TEST_AGENT_SCOPE] = None
+        state.run.compaction_requests[TEST_AGENT_SCOPE] = MidTurnCompactionRequest()
 
     model = ScriptedModel(
         [
@@ -907,7 +922,7 @@ async def test_wake_fold_is_committed_before_interruption(
     def force_after_answer(state: LoopState) -> None:
         if any(message.role == "assistant" for message in state.messages):
             assert state.run.compaction_requests is not None
-            state.run.compaction_requests[TEST_AGENT_SCOPE] = None
+            state.run.compaction_requests[TEST_AGENT_SCOPE] = MidTurnCompactionRequest()
 
     async def stop() -> None:
         raise asyncio.CancelledError
@@ -972,7 +987,7 @@ async def test_a_warm_fork_consumes_the_wake_and_can_fork_again(
         if not any(is_scope_summary(m) for m in state.messages) or any(
             m.tool_call_id == "second" for m in state.messages
         ):
-            state.run.compaction_requests[TEST_AGENT_SCOPE] = None
+            state.run.compaction_requests[TEST_AGENT_SCOPE] = MidTurnCompactionRequest()
 
     tools = (_compact_context_toolkit(config, paths),)
     await _run(_scoped_agent(model, config, paths, store, extra_toolkits=tools), "Earlier prompt")
@@ -1034,7 +1049,7 @@ async def test_reload_skips_warm_fork_on_pinned_reply_provider(
         if any(message.role == "tool" for message in state.messages):
             current = reloaded
             assert state.run.compaction_requests is not None
-            state.run.compaction_requests[TEST_AGENT_SCOPE] = None
+            state.run.compaction_requests[TEST_AGENT_SCOPE] = MidTurnCompactionRequest()
 
     store = create_session_storage("test_agent", config, paths, execution_identity=None)
     agent = _scoped_agent(
@@ -1201,7 +1216,7 @@ async def test_empty_retry_of_a_scoped_folded_wake_sends_a_neutral_prompt_at_the
         if not state.can_request or state.record.run_id != ctx.run_id or state.request_index != 1:
             return PassText()
         assert state.run.compaction_requests is not None
-        state.run.compaction_requests[TEST_AGENT_SCOPE] = None
+        state.run.compaction_requests[TEST_AGENT_SCOPE] = MidTurnCompactionRequest()
         return ContinueText()
 
     monkeypatch.setattr("mindroom.loop_hooks.child_steering_continue_hook", lambda: continue_to_fold_wake)
@@ -1281,7 +1296,7 @@ async def test_approval_resume_consumes_seen_wake_but_not_its_new_receipt(
 
     def force(state: LoopState) -> None:
         assert state.run.compaction_requests is not None
-        state.run.compaction_requests[TEST_AGENT_SCOPE] = None
+        state.run.compaction_requests[TEST_AGENT_SCOPE] = MidTurnCompactionRequest()
 
     hook = mid_turn_compaction_hook(
         config=config,
@@ -1315,7 +1330,11 @@ async def test_approval_resume_consumes_seen_wake_but_not_its_new_receipt(
                 denied={},
                 external_results={},
                 context=lambda run_id: loop_context(run_id=run_id),
-                hooks=LoopHooks(before_request=(approval_receipt_hook, _before_each_request(force), hook)),
+                hooks=LoopHooks(
+                    before_request=(approval_receipt_hook, _before_each_request(force), hook),
+                    on_run_start=carry_live_compaction_request,
+                    on_loop_end=settle_compaction_at_loop_end,
+                ),
                 persist=None,
                 request_template=ModelRequest(messages=()),
             ),
@@ -1517,6 +1536,9 @@ async def test_a_fold_whose_summary_the_next_reply_cannot_replay_is_not_stored(
     )
 
     output = await _run(agent, f"Do the task. {context}" if context_in == "prompt" else "Do the task")
+    # The active model can try the same fold if it has a larger input window than the summary model's usable budget.
+    attempts_per_fold = 2 if replay_window_tokens is not None else 1
+    assert len(summary_calls.inputs) == attempts_per_fold
     # The next reply's static prompt carries the same context, here in its prompt.
     next_reply = await prepare_history_for_run_for_test(
         agent_name="test_agent",
@@ -1533,8 +1555,8 @@ async def test_a_fold_whose_summary_the_next_reply_cannot_replay_is_not_stored(
     [failure] = [event for event in lifecycle.events if isinstance(event, CompactionLifecycleFailure)]
     assert failure.failure_reason.startswith("The summary exceeds the history budget")
     assert summary_rows_of(storage, TEST_AGENT_SCOPE.key) == []
-    # The fold stopped compacting for the turn; the next reply refuses the same summary and replays what fits.
-    assert len(summary_calls.inputs) == 2
+    # The fold stopped compacting for the turn; the next reply exhausts the same routes and replays what fits.
+    assert len(summary_calls.inputs) == 2 * attempts_per_fold
     assert next_reply.compaction_reply_outcome == "failed"
 
 
@@ -2564,14 +2586,19 @@ class _HeldSuccess(RecordingCompactionLifecycle):
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("summary_calls")
-async def test_stopping_the_turn_after_the_commit_still_reports_success(tmp_path: Path) -> None:
+@pytest.mark.parametrize("manual", [False, True], ids=["automatic", "explicit"])
+async def test_stopping_the_turn_after_the_commit_still_reports_success(tmp_path: Path, *, manual: bool) -> None:
     """A stopped turn finishes reporting a stored fold, so its notice never claims the compaction failed."""
-    config, paths = _config(tmp_path)
+    config, paths = _config(tmp_path, enabled=not manual)
     storage = seeded_storage(config, paths)
     lifecycle = _HeldSuccess()
-    agent = _scoped_agent(ToolLoopModel(tool_rounds=5), config, paths, storage, lifecycle=lifecycle)
+    model = ScriptedModel([calls(tool_call("compact_context", "fold"))]) if manual else ToolLoopModel(tool_rounds=5)
+    tools = (_compact_context_toolkit(config, paths),) if manual else ()
+    agent = _scoped_agent(model, config, paths, storage, lifecycle=lifecycle, extra_toolkits=tools)
 
-    task = asyncio.create_task(_run(agent, "Do the task"))
+    runtime, _ = _observed_compaction_hooks(config, paths)
+    with tool_runtime_context(runtime):
+        task = asyncio.create_task(_run(agent, "Do the task"))
     await asyncio.wait_for(lifecycle.entered.wait(), timeout=5)
     task.cancel()
     await asyncio.sleep(0)
@@ -2580,6 +2607,10 @@ async def test_stopping_the_turn_after_the_commit_still_reports_success(tmp_path
         await task
 
     assert [type(event) for event in lifecycle.events] == [CompactionLifecycleStart, CompactionOutcome]
+    [saved] = agent.records
+    assert saved.status is RunStatus.cancelled
+    assert [fold.run_id for fold in folds_of(storage, TEST_AGENT_SCOPE.key)] == [saved.run_id]
+    assert not any(is_compaction_status_message(message) for message in saved.messages)
 
 
 @pytest.mark.asyncio
@@ -2724,7 +2755,7 @@ async def test_failed_manual_compact_context_does_not_disable_automatic_mid_turn
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A failed explicit compact_context request must not set stopped=True for automatic mid-turn compaction."""
+    """Notify the tool batch without rewriting old history or disabling automatic compaction."""
     config, paths = _config(tmp_path, enabled=True, context_window=4000)
     storage = seeded_storage(config, paths)
     install_model_providers(monkeypatch, {"summary": summary_model()})
@@ -2741,7 +2772,11 @@ async def test_failed_manual_compact_context_does_not_disable_automatic_mid_turn
     monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", fail_then_succeed)
     model = ScriptedModel(
         [
-            calls(tool_call("compact_context", "call-compact")),
+            calls(
+                tool_call("compact_context", "call-compact"),
+                tool_call("_ping", "call-ping"),
+                tool_call("compact_context", "call-compact-again", focus="Keep checks"),
+            ),
             calls(tool_call("probe", "call-probe-1")),
             calls(tool_call("probe", "call-probe-2")),
             calls(tool_call("probe", "call-probe-3")),
@@ -2750,26 +2785,252 @@ async def test_failed_manual_compact_context_does_not_disable_automatic_mid_turn
         ],
     )
     hook_context, _observed = _observed_compaction_hooks(config, paths)
+    job_note = "Background job finished; collect its result."
 
-    with tool_runtime_context(hook_context):
+    async def ended_job(_notices: JobNotices) -> list[str]:
+        return [job_note]
+
+    monkeypatch.setattr(job_notices, "_unnoticed_notice", ended_job)
+    append_job_notice = job_notice_hook("test_agent")
+
+    async def before_compaction(state: LoopState) -> SendRequest:
+        if state.messages[-1].tool_call_id == "call-compact-again":
+            await append_job_notice(state.messages, ())
+        return SendRequest()
+
+    with tool_runtime_context(hook_context), job_notice_context(JobNotices()):
         output = await _run(
             _scoped_agent(
                 model,
                 config,
                 paths,
                 storage,
-                tools=[probe],
+                tools=[probe, _ping],
                 extra_toolkits=(_compact_context_toolkit(config, paths),),
+                before_request=(before_compaction,),
             ),
             "Try manual compact then gather tool results",
         )
 
     assert output.status is RunStatus.completed
     assert output.content == "Completed after automatic recovery."
+    original, continued = model.requests[:2]
+    assert continued.messages[: len(original.messages)] == original.messages
+    results = {message.tool_call_id: message for message in continued.messages if message.role == "tool"}
+    executions = {execution.tool_call_id: execution for execution in output.tools or []}
+    failure = "Error: Mid-turn compaction failed (transient summary provider outage); context was NOT compacted."
+    for call_id in ("call-compact", "call-compact-again"):
+        result = results[call_id]
+        expected = f"{failure}\n\n{job_note}" if call_id == "call-compact-again" else failure
+        assert (result.content, result.tool_call_error) == (expected, True)
+        assert (executions[call_id].result, executions[call_id].is_error) == (expected, True)
+    assert results["call-ping"].content == _ping()
     # First call failed during manual compact_context; automatic mid-turn compaction still ran later in the same turn.
     assert calls_seen >= 2
     assert len(summary_rows_of(storage, TEST_AGENT_SCOPE.key)) >= 1
     assert any(is_scope_summary(message) for request in model.requests[2:] for message in request.messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scoped", [False, True], ids=["run-local", "scope"])
+@pytest.mark.parametrize("outcome", ["failed", "cancelled", "cancelled-without-fork"])
+async def test_manual_compaction_settles_after_summary_failure_or_cancellation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    summary_calls: SummaryCalls,
+    *,
+    scoped: bool,
+    outcome: str,
+) -> None:
+    warm = outcome != "cancelled-without-fork"
+    config, paths = _config(tmp_path, enabled=False, context_window=48_000)
+    assert config.defaults.compaction is not None
+    config.defaults.compaction.model = None
+    model = ScriptedModel(
+        [
+            calls(tool_call("compact_context", "fold"), metrics=usage(1_000, 10, cache_read_tokens=900)),
+            *([answer("")] if warm else []),
+            answer("Done"),
+        ],
+        capabilities=Capabilities(prompt_cache=ELASTIC_PROMPT_CACHE if warm else None),
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    summary_calls.fail = outcome == "failed"
+    summary_calls.cancel = not summary_calls.fail
+    tools = (_compact_context_toolkit(config, paths),)
+    runtime, _ = _observed_compaction_hooks(config, paths)
+    agent = (
+        _scoped_agent(model, config, paths, seeded_storage(config, paths), extra_toolkits=tools)
+        if scoped
+        else _Agent(model, config, paths, extra_toolkits=tools)
+    )
+
+    with tool_runtime_context(runtime):
+        if summary_calls.cancel:
+            with pytest.raises(asyncio.CancelledError):
+                await _run(agent, "Do the task")
+        else:
+            await _run(agent, "Do the task")
+
+    [saved] = agent.records
+    assert summary_calls.inputs
+    [saved_result] = [message for message in saved.messages if message.tool_call_id == "fold"]
+    assert saved.tools is not None
+    [execution] = saved.tools
+    assert (execution.result, execution.is_error) == (saved_result.content, saved_result.tool_call_error)
+    notices = [message for message in saved.messages if is_compaction_status_message(message)]
+    if warm:
+        fork = model.requests[1]
+        assert "CONTEXT COMPACTION" in fork.messages[-1].get_content_string()
+        [sent_result] = [message for message in fork.messages if message.tool_call_id == "fold"]
+        assert sent_result.content == saved_result.content == MID_TURN_COMPACTION_QUEUED_TEXT
+        [notice] = notices
+        if outcome == "failed":
+            resumed = model.requests[-1]
+            assert resumed.messages[:-1] == fork.messages[:-1]
+            assert resumed.messages[-1].id == notice.id
+            assert "context was NOT compacted" in notice.get_content_string()
+        else:
+            assert "interrupted" in notice.get_content_string()
+    else:
+        assert len(model.requests) == 1
+        assert "interrupted" in saved_result.get_content_string()
+        assert not notices
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("strict", "image"),
+    [(False, False), (True, False), (True, True)],
+    ids=["volatile-notice", "strict-tool-result", "strict-tool-result-with-media"],
+)
+async def test_indirect_compaction_failure_reaches_the_continuing_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    strict: bool,
+    image: bool,
+) -> None:
+    config, paths = _config(tmp_path, enabled=False)
+
+    def outer_tool() -> ToolValue:
+        return ToolValue(content="outer result", images=(Image(content=b"image", format="png"),) if image else ())
+
+    model = ScriptedModel(
+        [calls(tool_call("outer_tool", "outer-call")), answer("Done")],
+        capabilities=Capabilities(strict_tool_continuation=strict),
+    )
+    failing = summary_model(RuntimeError("summary unavailable"))
+    install_model_providers(monkeypatch, {"summary": failing})
+
+    def queue_from_inner_tool(state: LoopState) -> None:
+        if any(m.tool_call_id == "outer-call" for m in state.messages[-2:]):
+            assert state.run.compaction_requests is not None
+            state.run.compaction_requests[TEST_AGENT_SCOPE] = MidTurnCompactionRequest(tool_call_ids=("inner-call",))
+
+    record = await _run(
+        _Agent(model, config, paths, tools=[outer_tool], before_request=(_before_each_request(queue_from_inner_tool),)),
+        "Do the task",
+    )
+
+    assert len(failing.requests) == 1
+    failure = "Error: Mid-turn compaction failed (summary unavailable); context was NOT compacted."
+    messages = model.requests[1].messages
+    if strict:
+        tail = messages[len(model.requests[0].messages) :]
+        assistant, result, *rest = tail
+        continuation = plan_continuation(answer_of(assistant.authored_text(), assistant.tool_calls or ()), tail)
+        assert continuation is not None
+        assert (result.role, result.content) == ("tool", f"outer result\n\n{failure}")
+        if image:
+            [media] = rest
+            assert continuation.media is media
+            assert media.images
+        assert record.tools is not None
+        assert record.tools[0].result == result.content
+    else:
+        result, notice = messages[-2:]
+        assert (result.role, result.content) == ("tool", "outer result")
+        assert is_compaction_status_message(notice)
+        assert failure in notice.get_content_string()
+
+
+@pytest.mark.asyncio
+async def test_manual_compaction_noop_reports_a_skip_not_an_error(tmp_path: Path, summary_calls: SummaryCalls) -> None:
+    config, paths = _config(tmp_path, enabled=False)
+    model = ScriptedModel([answer("Done")])
+
+    def ask_before_first_request(state: LoopState) -> None:
+        assert state.run.compaction_requests is not None
+        state.run.compaction_requests[TEST_AGENT_SCOPE] = MidTurnCompactionRequest()
+
+    await _run(_Agent(model, config, paths, before_request=(_before_each_request(ask_before_first_request),)), "Hello")
+
+    assert not summary_calls.inputs
+    notice = model.requests[0].messages[-1]
+    assert is_compaction_status_message(notice)
+    assert (
+        "Mid-turn compaction skipped: nothing new to compact beyond the existing summary."
+        in notice.get_content_string()
+    )
+
+
+@pytest.mark.asyncio
+async def test_manual_run_local_compaction_reports_a_rewrite_that_does_not_fit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, paths = _config(tmp_path, enabled=False)
+    model = ScriptedModel([calls(tool_call("compact_context", "fold")), answer("Done")])
+    summary = summary_model("x" * 20_000)
+    install_model_providers(monkeypatch, {"summary": summary})
+    hook_context, _ = _observed_compaction_hooks(config, paths)
+
+    agent = _Agent(model, config, paths, extra_toolkits=(_compact_context_toolkit(config, paths),))
+    with tool_runtime_context(hook_context):
+        record = await _run(agent, "Hello")
+
+    assert record.status is RunStatus.completed
+    assert len(summary.requests) == 1
+    result = model.requests[1].messages[-1]
+    assert result.tool_call_id == "fold"
+    assert "Saved conversation summary exceeds the available history budget" in result.get_content_string()
+    assert not any(is_compaction_summary(message) for message in model.requests[1].messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manual", [False, True], ids=["automatic", "manual"])
+async def test_run_local_oversized_rewrite_falls_back_to_active_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    manual: bool,
+) -> None:
+    config, paths = _config(tmp_path, enabled=not manual, context_window=8000, replay_window_tokens=4000)
+    primary = summary_model("x" * 32_000)
+    install_model_providers(monkeypatch, {"summary": primary})
+    # Larger than the replay window, but small enough for the active model's window.
+    recovered = "fact " * 3600
+    model = ScriptedModel(
+        [
+            calls(tool_call("compact_context" if manual else "probe", "fold"), metrics=usage(4000, 1)),
+            answer(recovered),
+            answer("Task complete"),
+        ],
+    )
+    hook_context, _ = _observed_compaction_hooks(config, paths)
+    agent = _Agent(model, config, paths, extra_toolkits=(_compact_context_toolkit(config, paths),))
+
+    with tool_runtime_context(hook_context):
+        record = await _run(agent, "Do the task")
+
+    assert record.content == "Task complete"
+    assert len(primary.requests) == 1
+    _, fallback, resumed = model.requests
+    assert not fallback.tools
+    [summary] = [message for message in resumed.messages if is_compaction_summary(message)]
+    assert recovered.strip() in summary.get_content_string()
+    assert not any(is_compaction_status_message(message) for message in resumed.messages)
 
 
 _NATIVE_ROUTE = "test-route"
@@ -3361,6 +3622,7 @@ async def test_gauge_inside_message_limit_replays_in_the_responses_prefix(
 async def test_strict_continuation_gauge_waits_for_user_boundary_and_replays_once(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    summary_calls: SummaryCalls,
 ) -> None:
     config, paths = _meter_config(tmp_path)
     config.agents["test_agent"].tools = ["calculator", "compact_context"]
@@ -3371,8 +3633,11 @@ async def test_strict_continuation_gauge_waits_for_user_boundary_and_replays_onc
             answer("Still here."),
             answer("Done."),
         ],
+        identity=ModelIdentity(provider="OpenAI", id=config.models["default"].id),
         capabilities=Capabilities(strict_tool_continuation=True),
     )
+    # Keep the replay prefix intact even when compaction is attempted at the next user boundary.
+    summary_calls.fail = True
     install_model_providers(monkeypatch, {"default": model})
 
     def size(_self: RequestSizer, request: ModelRequest, **_kwargs: object) -> RequestSize:
@@ -3420,7 +3685,7 @@ async def test_compact_context_tool_compacts_immediately_mid_turn_once(
     storage = seeded_storage(config, paths)
     lifecycle = RecordingCompactionLifecycle()
     hook_context, observed = _observed_compaction_hooks(config, paths)
-    after_fold: list[dict[HistoryScope, str | None]] = []
+    after_fold: list[dict[HistoryScope, MidTurnCompactionRequest]] = []
 
     def remember_requests(state: LoopState) -> None:
         if any(is_scope_summary(message) for message in state.messages):
@@ -3657,7 +3922,7 @@ async def test_compact_context_in_team_member_preserved_across_member_delegation
 
     def spy_resume(self: LeaderRun, paused: Any, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
         assert summary_calls.inputs == []
-        assert self.compaction_requests == {team.scope: None}
+        assert self.compaction_requests == {team.scope: MidTurnCompactionRequest(tool_call_ids=("call-compact",))}
         resumed_runs.append(paused.run_id)
         return original_resume(self, paused, *args, **kwargs)
 

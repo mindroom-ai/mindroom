@@ -10,6 +10,7 @@ from mindroom.history.types import (
     COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS,
     CompactionAvailabilityReason,
     CompactionDecision,
+    CompactionFallbackCandidate,
     HistoryPreparationInputs,
     ResolvedHistoryExecutionPlan,
     ResolvedHistorySettings,
@@ -75,11 +76,6 @@ def _resolve_history_execution_plan(
         compaction_context_window=compaction_context_window,
         reserve_tokens=compaction_config.reserve_tokens,
     )
-    fallback_summary_input_budget_tokens = _resolve_fallback_summary_input_budget(
-        config=config,
-        compaction_config=compaction_config,
-    )
-
     threshold_tokens = None
     trigger_tokens = None
     limit_tokens = None
@@ -109,8 +105,13 @@ def _resolve_history_execution_plan(
         summary_input_budget_tokens=summary_input_budget_tokens,
         compaction_timeout_seconds=compaction_config.timeout_seconds,
         unavailable_reason=unavailable_reason,
-        compaction_fallback_model_name=compaction_config.fallback_model,
-        compaction_fallback_summary_input_budget_tokens=fallback_summary_input_budget_tokens,
+        compaction_fallbacks=_resolve_compaction_fallbacks(
+            config,
+            compaction_config,
+            compaction_model_name,
+            active_model_name,
+            effective_active_window,
+        ),
         compaction_context_window=compaction_context_window,
         active_model_name=active_model_name,
         fit_limit_tokens=fit_limit_tokens,
@@ -233,20 +234,28 @@ def _resolve_summary_input_budget(
     return summary_input_budget_tokens, None
 
 
-def _resolve_fallback_summary_input_budget(
-    *,
+def _resolve_compaction_fallbacks(
     config: Config,
-    compaction_config: CompactionConfig,
-) -> int | None:
-    """Return a usable summary budget for the optional fallback model."""
-    fallback_model_name = compaction_config.fallback_model
-    if fallback_model_name is None:
-        return None
-    fallback_budget, unavailable_reason = _resolve_summary_input_budget(
-        compaction_context_window=config.get_model_context_window(fallback_model_name),
-        reserve_tokens=compaction_config.reserve_tokens,
-    )
-    return fallback_budget if unavailable_reason is None else None
+    compaction: CompactionConfig,
+    primary: str,
+    active: str,
+    active_context_window: int | None,
+) -> tuple[CompactionFallbackCandidate, ...]:
+    candidates: list[CompactionFallbackCandidate] = []
+
+    def add(name: str, window: int | None, *, authored: bool = False) -> None:
+        budget, reason = _resolve_summary_input_budget(
+            compaction_context_window=window,
+            reserve_tokens=compaction.reserve_tokens,
+        )
+        if budget is not None and reason is None:
+            candidates.append(CompactionFallbackCandidate(name, budget, authored=authored))
+
+    if (explicit := compaction.fallback_model) is not None:
+        add(explicit, config.get_model_context_window(explicit), authored=True)
+    if primary != active:
+        add(active, active_context_window)
+    return tuple(candidates)
 
 
 def _context_budget_after_reserve(context_window_tokens: int, reserve_tokens: int) -> int:

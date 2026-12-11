@@ -20,9 +20,11 @@ if TYPE_CHECKING:
 __all__ = [
     "COMPACTION_SUMMARY_MIN_INPUT_TOKENS",
     "COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS",
+    "MID_TURN_COMPACTION_QUEUED_TEXT",
     "NO_STORED_HISTORY",
     "CompactionAvailabilityReason",
     "CompactionDecision",
+    "CompactionFallbackCandidate",
     "CompactionLifecycle",
     "CompactionLifecycleFailure",
     "CompactionLifecycleProgress",
@@ -35,6 +37,7 @@ __all__ = [
     "HistoryPreparationInputs",
     "HistoryScope",
     "HistoryScopeState",
+    "MidTurnCompactionRequest",
     "NativeCompactionAnchor",
     "NativeHistory",
     "PendingIdleCompaction",
@@ -54,6 +57,7 @@ __all__ = [
 
 COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS = 1_000
 COMPACTION_SUMMARY_MIN_INPUT_TOKENS = 2 * COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS + 1
+MID_TURN_COMPACTION_QUEUED_TEXT = "Compaction will run now before the next model request in this scope."
 
 # Fields of the owner's history state, left out of the stored value at their defaults.
 _FORCE_COMPACTION = "force_compact_before_next_run"
@@ -376,6 +380,24 @@ def with_force_compaction(metadata: dict[str, Any] | None) -> dict[str, Any]:
     return with_force_compaction_flag(metadata, forced=True)
 
 
+@dataclass
+class MidTurnCompactionRequest:
+    """A scope's explicit fold and the tool results that asked for it, pending until settlement."""
+
+    focus: str | None = None
+    tool_call_ids: tuple[str, ...] = ()
+    results_sent: bool = False  # A warm summary fork dispatched with the current batch.
+
+
+@dataclass(frozen=True)
+class CompactionFallbackCandidate:
+    """A configured model alias and its usable summary input budget."""
+
+    model_name: str
+    input_budget_tokens: int
+    authored: bool = False
+
+
 @dataclass(frozen=True)
 class ResolvedHistoryExecutionPlan:
     """Single source of truth for history-budget policy in one run scope."""
@@ -394,8 +416,7 @@ class ResolvedHistoryExecutionPlan:
     summary_input_budget_tokens: int | None
     compaction_timeout_seconds: float
     unavailable_reason: CompactionAvailabilityReason | None = None
-    compaction_fallback_model_name: str | None = None
-    compaction_fallback_summary_input_budget_tokens: int | None = None
+    compaction_fallbacks: tuple[CompactionFallbackCandidate, ...] = ()
     compaction_context_window: int | None = None
     active_model_name: str = ""
     fit_limit_tokens: int | None = None

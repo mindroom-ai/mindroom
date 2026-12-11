@@ -26,12 +26,17 @@ from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.request_size import RequestSize, RequestSizer
 from mindroom.history.summary_message import is_compaction_summary
-from mindroom.history.types import HistoryScope, ResolvedReplayPlan
+from mindroom.history.types import (
+    MID_TURN_COMPACTION_QUEUED_TEXT,
+    HistoryScope,
+    MidTurnCompactionRequest,
+    ResolvedReplayPlan,
+)
 from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.llm.errors import ModelSafeguardRefusal
-from mindroom.llm.messages import CONTEXT_GAUGE_KEY, Message, is_context_gauge_message
-from mindroom.llm.provider import DeferredTools, ModelRequest, NativeCompactionReplay, TurnCompleted
-from mindroom.llm.runs import RunRecord, TeamRunRecord
+from mindroom.llm.messages import CONTEXT_GAUGE_KEY, Message, is_compaction_status_message, is_context_gauge_message
+from mindroom.llm.provider import DeferredTools, ModelIdentity, ModelRequest, NativeCompactionReplay, TurnCompleted
+from mindroom.llm.runs import RunRecord, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics, TokenCounts
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.providers import registry as provider_registry
@@ -43,6 +48,7 @@ from mindroom.run_storage import RunStorage
 from mindroom.run_telemetry import project_run_telemetry
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.runtime_context import live_config_context
+from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from tests.agent_loop.helpers import collect, context, spec, toolkit
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
@@ -58,13 +64,13 @@ from tests.providers.openai_family_support import responses_adapter
 from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
     from mindroom.agent_loop.model_loop import BeforeRequestHook, RequestDecision
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.history.summarizer import Summarizer, SummaryModel
+    from mindroom.history.summarizer import Summarizer
     from mindroom.history.types import HistoryPreparationInputs
     from mindroom.llm.provider import ModelProvider, StreamEvent
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -94,11 +100,17 @@ async def test_a_text_fallback_on_a_native_route_stops_asking_the_provider_to_co
 
     install_model_providers(monkeypatch, {"summary": summary_model()})
 
-    async def summarize(summarizer: Summarizer, *_args: object, **_kwargs: object) -> tuple[str, SummaryModel]:
+    async def summarize(
+        summarizer: Summarizer,
+        *_args: object,
+        validate_final_summary: Callable[[str], None],
+        **_kwargs: object,
+    ) -> tuple[str, str]:
         if summary_fails:
             msg = "summary model unavailable"
             raise RuntimeError(msg)
-        return "SUMMARY", summarizer.model
+        validate_final_summary("SUMMARY")
+        return "SUMMARY", summarizer.model.name
 
     monkeypatch.setattr(mid_turn_compaction, "summarize_runs", summarize)
     model = ScriptedModel([calls(tool_call("probe", "call_1")), answer("done")])
@@ -197,6 +209,7 @@ def _run_local_hook(
     model: ModelProvider,
     *,
     scope: HistoryScope = TEST_AGENT_SCOPE,
+    execution_identity: ToolExecutionIdentity | None = None,
 ) -> BeforeRequestHook:
     return mid_turn_compaction_hook(
         config=config,
@@ -210,7 +223,52 @@ def _run_local_hook(
         prompt_id=None,
         lifecycle=None,
         turn_recorder=None,
+        execution_identity=execution_identity,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("queued", [True, False], ids=["shared-queue", "persisted-resume"])
+async def test_member_keeps_a_compaction_result_only_while_its_team_request_is_queued(
+    tmp_path: Path,
+    *,
+    queued: bool,
+) -> None:
+    """The member only rewrites an orphaned unsent result, never a result it already sent."""
+    config, paths = _make_config(tmp_path, defaults_compaction=CompactionConfig(enabled=False))
+    model = ScriptedModel([])
+    team = HistoryScope(kind="team", scope_id="team")
+    requests = {team: MidTurnCompactionRequest(tool_call_ids=("fold",))} if queued else {}
+    old_result = Message(
+        role="tool",
+        tool_name="compact_context",
+        tool_call_id="fold",
+        content=MID_TURN_COMPACTION_QUEUED_TEXT,
+    )
+    suffix = "\n\nA background job finished."
+    pending = replace(old_result, content=MID_TURN_COMPACTION_QUEUED_TEXT + suffix)
+    old_execution = ToolExecution(tool_name="compact_context", tool_call_id="fold", result=old_result.content)
+    execution = replace(old_execution, result=pending.content)
+    state = LoopState(
+        messages=[old_result, Message(role="assistant", content="Next"), pending],
+        offered=PreparedTools(functions={}),
+        tools=(),
+        run=replace(context(), history_scope=team, compaction_requests=requests),
+        record=RunRecord(run_id="member", tools=[old_execution, execution]),
+        request_index=0,
+        request_template=EMPTY_REQUEST,
+    )
+
+    await _run_local_hook(config, paths, model)(state)
+
+    expected = (
+        MID_TURN_COMPACTION_QUEUED_TEXT
+        if queued
+        else ("Mid-turn compaction skipped: the run paused before compaction could run.")
+    )
+    assert pending.content == execution.result == expected + suffix
+    assert old_result.content == old_execution.result == MID_TURN_COMPACTION_QUEUED_TEXT
+    assert (team in requests) is queued
 
 
 def _reloaded_compaction_config(config: Config, change: str) -> Config:
@@ -295,7 +353,8 @@ async def test_mid_turn_fold_resolves_the_reloaded_config(
         return probe()
 
     refused = ModelSafeguardRefusal(provider="fake", usage=MessageMetrics())
-    primary, backup = summary_model(refused), summary_model(default="BACKUP SUMMARY")
+    primary = summary_model(refused, model_id="new-primary")
+    backup = summary_model(default="BACKUP SUMMARY", model_id="new-backup")
     built: list[str] = []
 
     def build_adapter(
@@ -368,6 +427,58 @@ async def test_mid_turn_fold_resolves_the_reloaded_config(
 
 
 @pytest.mark.asyncio
+async def test_mid_turn_implicit_fallback_stays_bound_to_the_turn_after_reload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A live alias replacement cannot inherit the turn-start provider's summary budget or history."""
+    config, paths = _make_config(
+        tmp_path,
+        defaults_compaction=CompactionConfig(model="summary", reserve_tokens=500, replay_window_tokens=8_000),
+        models={
+            "default": ModelConfig(provider="openai", id="turn-start", context_window=48_000),
+            "summary": ModelConfig(provider="anthropic", id="summary-model", context_window=48_000),
+        },
+    )
+    reloaded = config.model_copy(deep=True)
+    reloaded.models["default"] = ModelConfig(provider="openai", id="replacement", context_window=4_000)
+    current = config
+
+    def reload_config() -> str:
+        nonlocal current
+        current = reloaded
+        return probe()
+
+    model = ScriptedModel(
+        [calls(tool_call("reload_config", "reload")), answer("PINNED SUMMARY"), answer("done")],
+        identity=ModelIdentity(provider="OpenAI", id="turn-start"),
+    )
+    primary = summary_model(ModelSafeguardRefusal(provider="anthropic", usage=MessageMetrics()), provider="Anthropic")
+    replacement = summary_model("REPLACEMENT SUMMARY", provider="OpenAI", model_id="replacement")
+    install_model_providers(monkeypatch, {"summary": primary, "default": replacement})
+    with live_config_context(lambda: current):
+        _, record = await collect(
+            run_agent(
+                spec(model, toolkit(reload_config)),
+                [Message(role="user", content="Do the task")],
+                ctx=context(),
+                hooks=LoopHooks(before_request=(_run_local_hook(config, paths, model),)),
+                persist=None,
+                request_template=EMPTY_REQUEST,
+            ),
+        )
+
+    assert not replacement.requests
+    assert record.content == "done"
+    _, fallback, continued = model.requests
+    assert [message.content for message in fallback.messages] == [
+        message.content for message in primary.requests[0].messages
+    ]
+    assert model.request_tokens(fallback) > 4_000
+    assert any("PINNED SUMMARY" in message.get_content_string() for message in continued.messages)
+
+
+@pytest.mark.asyncio
 async def test_failed_automatic_compaction_retries_after_config_reload(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -388,7 +499,16 @@ async def test_failed_automatic_compaction_retries_after_config_reload(
     repaired = summary_model(default="REPAIRED SUMMARY")
     summaries = {config.models["summary"].id: broken, "repaired-summary": repaired}
 
-    def build_provider(cfg: Config, _paths: RuntimePaths, name: str) -> ModelProvider:
+    identity = build_requester_execution_identity(agent_name="test_agent", runtime_paths=paths, requester_id="@a:test")
+
+    def build_provider(
+        cfg: Config,
+        _paths: RuntimePaths,
+        name: str,
+        *,
+        execution_identity: ToolExecutionIdentity | None,
+    ) -> ModelProvider:
+        assert execution_identity is identity
         return summaries[cfg.models[name].id]
 
     monkeypatch.setattr(provider_registry, "build_model_provider", build_provider)
@@ -400,7 +520,7 @@ async def test_failed_automatic_compaction_retries_after_config_reload(
             answer("Done."),
         ],
     )
-    hook = _run_local_hook(config, paths, model)
+    hook = _run_local_hook(config, paths, model, execution_identity=identity)
     with live_config_context(lambda: current):
         _, record = await collect(
             run_agent(
@@ -692,6 +812,47 @@ async def test_anchor_only_meter_sees_a_large_tool_result_cross_the_pricing_clif
 
 
 @pytest.mark.asyncio
+async def test_anchor_only_meter_sizes_a_failed_manual_compaction_notice(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An appended failure notice counts toward the same request's pricing cliff."""
+    config, paths = _make_config(tmp_path, context_window=None)
+    configured = config.models["default"]
+    configured.pricing = ModelPricing(
+        input=1,
+        output=1,
+        tiers=[ModelPricingTier(above_input_tokens=2000, input=5, output=5)],
+    )
+    model = ScriptedModel([], identity=model_identity(configured))
+    requests = {TEST_AGENT_SCOPE: MidTurnCompactionRequest(results_sent=True)}
+    state = LoopState(
+        messages=[Message(role="user", content="Continue.")],
+        offered=PreparedTools(functions={}),
+        tools=(),
+        run=replace(context(), compaction_requests=requests),
+        record=RunRecord(run_id="test", model_calls=1),
+        request_index=1,
+        request_template=EMPTY_REQUEST,
+    )
+
+    def anchor(_sizer: RequestSizer, request: ModelRequest) -> RequestSize:
+        tokens = 2001 if is_compaction_status_message(request.messages[-1]) else 2000
+        return RequestSize(tokens, reported=True)
+
+    monkeypatch.setattr(RequestSizer, "size_from_anchor", anchor)
+    await _run_local_hook(config, paths, model)(state)
+
+    status = state.messages[1]
+    assert is_compaction_status_message(status)
+    assert "compaction is unavailable" in status.get_content_string()
+    meter = state.messages[-1]
+    assert is_context_gauge_message(meter)
+    assert "tier >2k (5x)" in unescape(meter.get_content_string())
+    assert not requests
+
+
+@pytest.mark.asyncio
 async def test_periodic_meter_clock_starts_before_a_long_metered_stream(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -962,7 +1123,7 @@ async def test_tools_the_request_defers_stay_out_of_its_size(
     install_model_providers(monkeypatch, {"summary": summary_model()})
     summaries: list[object] = []
 
-    async def summarize(*args: object, **kwargs: object) -> tuple[str, SummaryModel]:
+    async def summarize(*args: object, **kwargs: object) -> tuple[str, str]:
         summaries.append((args, kwargs))
         msg = "summary model unavailable"
         raise RuntimeError(msg)

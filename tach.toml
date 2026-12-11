@@ -1831,6 +1831,7 @@ depends_on = [
     "mindroom.budgets.run_budget",
     "mindroom.config.models",
     "mindroom.delegation.lifecycle",
+    "mindroom.history.compaction_status",
     "mindroom.history.context_gauge",
     "mindroom.history.message_content",
     "mindroom.history.mid_turn_compaction",
@@ -5345,6 +5346,11 @@ path = "mindroom.history"
 depends_on = []
 
 [[modules]]
+path = "mindroom.history.compaction_status"
+depends_on = ["mindroom.history.types", "mindroom.hooks.enrichment", "mindroom.llm"]
+visibility = ["mindroom.loop_hooks", "mindroom.history.mid_turn_compaction"]
+
+[[modules]]
 path = "mindroom.history.manual"
 depends_on = [
     "mindroom.history.policy",
@@ -5532,6 +5538,7 @@ depends_on = [
     "mindroom.cancellation",
     "mindroom.history.types",
     "mindroom.llm",
+    "mindroom.providers.names",
     "mindroom.tool_system.context_bound_streams",
     "mindroom.tool_system.context_scope",
     "mindroom.logging_config",
@@ -17324,6 +17331,7 @@ path = "mindroom.history.mid_turn_compaction"
 depends_on = [
     "mindroom.budgets.pricing",
     "mindroom.budgets.run_budget",
+    "mindroom.history.compaction_status",
     "mindroom.run_telemetry",
     "mindroom.history.message_content",
     "mindroom.history.tool_pruning",

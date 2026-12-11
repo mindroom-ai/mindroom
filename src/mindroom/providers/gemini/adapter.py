@@ -294,7 +294,9 @@ class GeminiProvider:
             meta=MessageMeta(cache_routing=cache_routing),
             usage=reply.usage,
             stop_reason=resolved_stop,
-            raw_stop_reason=reply.finish_reason if resolved_stop in ABNORMAL_STOP_REASONS else None,
+            raw_stop_reason=(
+                (reply.prompt_block_reason or reply.finish_reason) if resolved_stop in ABNORMAL_STOP_REASONS else None
+            ),
         )
 
     def _dispatch_routing(

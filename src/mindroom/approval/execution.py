@@ -383,6 +383,7 @@ async def _continue_persisted_agent(  # noqa: C901, PLR0912, PLR0915 - settle th
         model_name=model_name,
         storage=storage,
         user_id=continuation.requester_id,
+        execution_identity=continuation.execution_identity,
         steering=True,
         replay_stored_history=not continuation.history_replay_disabled,
         continue_after_text=continue_after_text,
@@ -823,6 +824,7 @@ class AgentApprovalExecution:
             session=session,
             session_id=continuation.session_id,
             storage_factory=storage_factory,
+            execution_identity=execution_identity,
         )
         storage = scope_run_storage(scope_context, telemetry=telemetry)
         if proposal is not None and not is_goal_start(build.spec.model_functions.get(_GOAL_START.name)):

@@ -83,7 +83,7 @@ from tests.providers.golden_support import pipeline_provider
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.llm.provider import StreamEvent
+    from mindroom.llm.provider import StreamEvent, ToolChoice
     from mindroom.llm.usage import ProviderCall
 
 
@@ -1764,20 +1764,28 @@ async def test_a_conversation_that_starts_over_gives_the_slot_of_its_idle_proces
     assert len(cli.events("exit")) == 1
 
 
-async def test_a_request_that_may_call_no_tool_leaves_the_idle_process_of_its_conversation_alone(
+@pytest.mark.parametrize(
+    ("tool_choice", "overrides"),
+    [("none", RequestOverrides()), (None, RequestOverrides(prompt_cache=False))],
+    ids=["tool-free-decision", "uncached-summary"],
+)
+async def test_a_one_off_request_leaves_the_idle_process_of_its_conversation_alone(
     tmp_path: Path,
+    tool_choice: ToolChoice | None,
+    overrides: RequestOverrides,
 ) -> None:
     cli = fake_cli(tmp_path, {"turns": [text_turn("One."), text_turn("Two.")]}, {"turns": [text_turn("Respond.")]})
     provider = cli.provider(execution_identity=CONVERSATION)
     messages = [user("Hi")]
     first = await complete(provider, ModelRequest(messages=messages))
+    [idle] = SESSIONS.resting.values()
 
-    # A decision about the conversation is asked of the same model, with other instructions and no tools.
-    judged = [Message(role="system", content="Should the agent reply?"), *messages, first.message, user("More?")]
-    decision = await complete(provider, ModelRequest(messages=judged, tool_choice="none"))
+    review = [Message(role="system", content="Review this conversation."), *messages, first.message, user("More?")]
+    one_off = await complete(provider, ModelRequest(messages=review, tool_choice=tool_choice, overrides=overrides))
+    assert list(SESSIONS.resting.values()) == [idle]
     second = await complete(provider, ModelRequest(messages=[*messages, first.message, user("More?")]))
 
-    assert (decision.content, second.content) == ("Respond.", "Two.")
+    assert (one_off.content, second.content) == ("Respond.", "Two.")
     assert len(cli.events("spawn")) == 2
     assert cli.events("user")[2]["content"] == [{"type": "text", "text": "More?"}]
 

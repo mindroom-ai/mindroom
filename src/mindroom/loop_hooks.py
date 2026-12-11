@@ -38,6 +38,7 @@ from mindroom.delegation.lifecycle import (
     child_usage_hook,
     running_child_run,
 )
+from mindroom.history.compaction_status import carry_live_compaction_request, settle_compaction_at_loop_end
 from mindroom.history.context_gauge import ChildMeterLimits
 from mindroom.history.message_content import has_in_turn_fallback, prune_in_turn_tool_images
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
@@ -358,6 +359,7 @@ def _loop_hooks(
         mid_turn_compaction_hook(
             config=turn.config,
             runtime_paths=turn.runtime_paths,
+            execution_identity=turn.execution_identity,
             scope=scope,
             model_name=turn.model_name,
             model=model,
@@ -394,6 +396,7 @@ def _loop_hooks(
         return None if ai_runtime.told_to_pause(messages) else output_limit.retry_empty_output(messages)
 
     return LoopHooks(
+        on_run_start=carry_live_compaction_request,
         before_request=tuple(before_request),
         stream_steer=_stream_steer if queued_notices and steering else None,
         continue_after_text=text_hooks,
@@ -423,6 +426,7 @@ def _loop_hooks(
         ),
         on_usage_updated=turn.on_usage_updated,
         on_login_fallback=turn.on_login_fallback,
+        on_loop_end=settle_compaction_at_loop_end,
     )
 
 
