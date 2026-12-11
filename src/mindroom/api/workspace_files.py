@@ -193,8 +193,12 @@ async def _file_io[T](call: Callable[..., T], *args: object, discard: Callable[[
         raise
 
 
-async def _open_raw(root: Path, path: str) -> operations.OpenedRawFile:
-    return await _file_io(operations.open_raw_file, root, path, discard=lambda opened: os.close(opened.fd))
+async def _open_raw(
+    open_file: Callable[[Path, str], operations.OpenedRawFile],
+    root: Path,
+    path: str,
+) -> operations.OpenedRawFile:
+    return await _file_io(open_file, root, path, discard=lambda opened: os.close(opened.fd))
 
 
 @router.post("/agents/{agent_user_id}/workspace/raw-ticket")
@@ -208,7 +212,7 @@ async def create_raw_ticket(
 ) -> RawTicket:
     """Authorize short-lived playback of a file this client session may read."""
     workspace = await _opened(room, agent_user_id)
-    opened = await _open_raw(workspace.root, body.path)
+    opened = await _open_raw(operations.open_raw_file, workspace.root, body.path)
     try:
         ticket, expires_at = raw.sign_raw_ticket(
             _signing_key(request),
@@ -245,7 +249,8 @@ class _RawResponse(StreamingResponse):
             os.close(self._fd)
 
 
-@router.api_route("/agents/{agent_user_id}/workspace/raw", methods=["GET", "HEAD"])
+# FastAPI assigns a single OpenAPI operation ID to a multi-method route.
+@router.api_route("/agents/{agent_user_id}/workspace/raw", methods=["GET", "HEAD"], include_in_schema=False)
 async def read_raw_file(request: Request, room_id: str, agent_user_id: str, ticket: str | None = None) -> Response:
     """Stream a confined file (or a byte range) if the ticket's user can still read it."""
     if not ticket:
@@ -258,7 +263,7 @@ async def read_raw_file(request: Request, room_id: str, agent_user_id: str, tick
         raise HTTPException(403, "The raw file ticket is for another workspace.")
     room = await stream_room_reader(request, ClientUser(claims.user_id), room_id)
     workspace = await _opened(room, agent_user_id)
-    opened = await _open_raw(workspace.root, claims.path)
+    opened = await _open_raw(operations.reopen_raw_file, workspace.root, claims.path)
     streaming = False
     try:
         headers = {

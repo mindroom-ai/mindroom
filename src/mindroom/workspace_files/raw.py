@@ -153,9 +153,11 @@ def _mp4_type(head: bytes, suffix: str) -> str | None:
         return "image/avif"
     if b"qt  " in brands:
         return "video/quicktime"
-    if brands & {b"M4A ", b"M4B ", b"M4P ", b"F4A ", b"F4B "} or suffix == ".m4a":
+    if brands & {b"M4A ", b"M4B ", b"M4P ", b"F4A ", b"F4B "}:
         return "audio/mp4"
-    return "video/mp4"
+    if brands & {b"isom", b"iso2", b"iso4", b"iso5", b"iso6", b"mp41", b"mp42", b"avc1", b"dash", b"M4V "}:
+        return "audio/mp4" if suffix == ".m4a" else "video/mp4"
+    return None
 
 
 def _mpeg_frame(head: bytes) -> bool:

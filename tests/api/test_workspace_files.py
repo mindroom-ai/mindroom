@@ -609,6 +609,24 @@ def test_ticket_uses_canonical_path_and_expires(
     assert client.http.get(url, params={"ticket": ticket}).status_code == 401
 
 
+@pytest.mark.parametrize("target", ["~clip.mp4", "clip\\part.mp4"])
+def test_ticket_reopens_literal_posix_names_reached_through_an_internal_link(
+    client: _Client,
+    raw_root: Path,
+    target: str,
+) -> None:
+    """Canonical filenames reached through links need not be valid client path syntax."""
+    (raw_root / target).write_bytes(_MP4)
+    alias = raw_root / "clip.mp4"
+    alias.symlink_to(target)
+    assert client.post(BOB, "coder", "raw-ticket", {"path": target}).status_code == 400
+    ticket = _raw_ticket(client, alias.name)
+    alias.unlink()
+
+    answer = client.http.get(client._url("coder", "raw"), params={"ticket": ticket})
+    assert (answer.status_code, answer.content) == (200, _MP4)
+
+
 def test_minting_requires_a_session_room_and_confined_regular_file(client: _Client, raw_root: Path) -> None:
     """Bad authentication and inaccessible, invalid or non-regular paths never get a ticket."""
     (raw_root / "ok").write_bytes(b"ok")
@@ -783,13 +801,16 @@ def test_raw_never_serves_active_content_inline(client: _Client, raw_root: Path,
 
 
 def test_raw_endpoints_are_direct_http_only() -> None:
-    """Ticket minting and playback are absent from the Matrix HTTP route table."""
+    """Neither route is on Matrix HTTP; the combined playback route stays out of OpenAPI."""
     workspace = "/api/rooms/{room_id}/agents/{agent_user_id}/workspace"
     routes = {f"{workspace}/raw-ticket": {"POST"}, f"{workspace}/raw": {"GET", "HEAD"}}
     assert {
         route.path: route.methods for route in iter_route_contexts(main.app.routes) if route.path in routes
     } == routes
     assert not any(route.path in routes for route in iter_route_contexts(main.client_api_app.routes))
+    paths = main.app.openapi()["paths"]
+    assert "post" in paths[f"{workspace}/raw-ticket"]
+    assert f"{workspace}/raw" not in paths
 
 
 def test_raw_ticket_format_and_claim_validation() -> None:
@@ -842,9 +863,12 @@ def test_byte_range_parser_validates_ascii_and_handles_large_decimal_offsets() -
     ("filename", "head", "media_type"),
     [
         ("a.mov", b"\x00\x00\x00\x10ftypqt  " + bytes(4), "video/quicktime"),
+        ("a.bin", b"\x00\x00\x00\x14ftypXAVC" + bytes(4) + b"mp42", "video/mp4"),
         ("a.bin", b"\x00\x00\x00\x10ftypM4A " + bytes(4), "audio/mp4"),
         ("a.m4a", _MP4, "audio/mp4"),
         ("a.bin", b"\x00\x00\x00\x14ftypmif1" + bytes(4) + b"avif", "image/avif"),
+        ("a.heic", b"\x00\x00\x00\x18ftypheic" + bytes(4) + b"mif1heic", "application/octet-stream"),
+        ("a.m4a", b"\x00\x00\x00\x10ftypmif1" + bytes(4), "application/octet-stream"),
         ("a.bin", b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm", "video/webm"),
         ("a.weba", b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm", "audio/webm"),
         ("a.webm", b"\x1a\x45\xdf\xa3\x81\x00", "video/webm"),
@@ -924,22 +948,20 @@ async def test_raw_response_closes_fd_on_disconnect_or_early_eof(
 
 
 @pytest.mark.asyncio
-async def test_cancelling_a_raw_open_closes_the_unclaimed_fd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_cancelling_a_raw_open_closes_the_unclaimed_fd(tmp_path: Path) -> None:
     """Cancellation cannot leave a worker's file descriptor without an owner."""
     (tmp_path / "file").touch()
     loop = asyncio.get_running_loop()
     started: asyncio.Future[int] = loop.create_future()
     finish = threading.Event()
-    open_raw_file = operations.open_raw_file
 
     def slow_open(root: Path, path: str) -> operations.OpenedRawFile:
-        opened = open_raw_file(root, path)
+        opened = operations.open_raw_file(root, path)
         loop.call_soon_threadsafe(started.set_result, opened.fd)
         finish.wait(timeout=5)
         return opened
 
-    monkeypatch.setattr(operations, "open_raw_file", slow_open)
-    task = asyncio.create_task(workspace_files._open_raw(tmp_path, "file"))
+    task = asyncio.create_task(workspace_files._open_raw(slow_open, tmp_path, "file"))
     fd = await started
     task.cancel()
     finish.set()

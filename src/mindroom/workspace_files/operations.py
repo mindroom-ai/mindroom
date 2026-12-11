@@ -50,6 +50,7 @@ __all__ = [
     "move",
     "open_raw_file",
     "read_file",
+    "reopen_raw_file",
     "save_file",
 ]
 
@@ -364,9 +365,8 @@ def _open_regular(found: _Found) -> int:
     return descriptor
 
 
-def open_raw_file(root: Path, raw_path: str) -> OpenedRawFile:
-    """Open a workspace file for streaming without the JSON read's size cap."""
-    found = _find(root, _relative(raw_path))
+def _open_raw_file(root: Path, path: PurePosixPath) -> OpenedRawFile:
+    found = _find(root, path)
     with _refusals(non_regular_status=403):
         fd = _open_regular(found)
         try:
@@ -374,6 +374,19 @@ def open_raw_file(root: Path, raw_path: str) -> OpenedRawFile:
         except BaseException:
             os.close(fd)
             raise
+
+
+def open_raw_file(root: Path, raw_path: str) -> OpenedRawFile:
+    """Open a client-named workspace file for streaming without the JSON read's size cap."""
+    return _open_raw_file(root, _relative(raw_path))
+
+
+def reopen_raw_file(root: Path, canonical_path: str) -> OpenedRawFile:
+    """Open a signed canonical path, whose POSIX names may contain literal tildes or backslashes."""
+    path = PurePosixPath(canonical_path)
+    if path.is_absolute() or ".." in path.parts or "\0" in canonical_path:
+        raise HTTPException(400, "Expected a relative workspace path.")
+    return _open_raw_file(root, path)
 
 
 def _read(found: _Found) -> tuple[bytes, os.stat_result]:
