@@ -7,15 +7,17 @@ import base64
 import copy
 import hashlib
 import json
+import threading
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import DEFAULT, AsyncMock, MagicMock, Mock
 
 import aiohttp
 import google.auth.exceptions
 import httpx
 import pytest
+from google import genai
 from google.genai.types import GenerateContentConfig, HttpOptions, ResourceScope
 from google.oauth2.credentials import Credentials
 from pydantic import BaseModel
@@ -59,6 +61,7 @@ from mindroom.providers import google_adc
 from mindroom.providers.gemini import adapter as gemini_adapter
 from mindroom.providers.gemini import files as gemini_files
 from mindroom.providers.gemini import wire as gemini_wire
+from mindroom.providers.ollama import adapter as ollama_adapter
 from mindroom.providers.ollama.adapter import build_provider as build_ollama_provider
 from mindroom.providers.pipeline import fallback as fallback_stage
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
@@ -159,6 +162,138 @@ def _completed(events: list[StreamEvent]) -> TurnCompleted:
     completed = events[-1]
     assert isinstance(completed, TurnCompleted)
     return completed
+
+
+type _LazyAdapter = gemini_adapter.GeminiProvider | ollama_adapter.OllamaProvider
+
+
+@pytest.fixture(params=["gemini", "ollama"])
+def lazy_adapter(
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[_LazyAdapter, Mock]:
+    """Send through the real SDK with a mock transport and a spy on its constructor."""
+    is_gemini = request.param == "gemini"
+
+    def respond(_: httpx.Request) -> httpx.Response:
+        return gemini_sse(_gemini_chunk({"text": "ok"})) if is_gemini else ollama_ndjson(_ollama_done(content="ok"))
+
+    adapter = build_adapter(GEMINI if is_gemini else OLLAMA, tmp_path, respond)
+    assert isinstance(adapter, (gemini_adapter.GeminiProvider, ollama_adapter.OllamaProvider))
+    module, name = (genai, "Client") if is_gemini else (ollama_adapter, "AsyncClient")
+    constructor = Mock(wraps=getattr(module, name))
+    monkeypatch.setattr(module, name, constructor)
+    return adapter, constructor
+
+
+async def _stream_to_completion(adapter: _LazyAdapter, request: ModelRequest | None = None) -> TurnCompleted:
+    return _completed([event async for event in adapter.stream(request or _request())])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cold_requests", [1, 2], ids=["single", "concurrent"])
+async def test_lazy_client_is_built_once_off_loop_and_reused(
+    lazy_adapter: tuple[_LazyAdapter, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    cold_requests: int,
+) -> None:
+    """Cold requests share one off-loop construction; a warm request uses the cached client directly."""
+    adapter, constructor = lazy_adapter
+    loop_thread = threading.get_ident()
+
+    def check_thread(**_kwargs: object) -> object:
+        assert threading.get_ident() != loop_thread
+        return DEFAULT
+
+    if cold_requests == 2:
+        # Both workers must reach the real lock before either can construct the client.
+        lock, ready = adapter._client_lock, threading.Barrier(2, timeout=10)
+
+        def enter() -> None:
+            ready.wait()
+            lock.acquire()
+
+        observed_lock = MagicMock()
+        observed_lock.__enter__.side_effect = enter
+        observed_lock.__exit__.side_effect = lock.__exit__
+        monkeypatch.setattr(adapter, "_client_lock", observed_lock)
+
+    constructor.side_effect = check_thread
+    offload = AsyncMock(wraps=asyncio.to_thread)
+    monkeypatch.setattr(asyncio, "to_thread", offload)
+    await asyncio.gather(*(_stream_to_completion(adapter) for _ in range(cold_requests)))
+    assert sum(call.args[0] == adapter._sdk_client for call in offload.call_args_list) == cold_requests
+    offload.reset_mock()
+
+    client = adapter._client
+    await _stream_to_completion(adapter)
+    assert adapter._client is client
+    assert not any(call.args[0] == adapter._sdk_client for call in offload.call_args_list)
+    constructor.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_cold_stream_still_publishes_the_client(
+    lazy_adapter: tuple[_LazyAdapter, Mock],
+) -> None:
+    """Cancelling the waiter does not discard the client built by the running worker."""
+    adapter, constructor = lazy_adapter
+    loop = asyncio.get_running_loop()
+    started, release = asyncio.Event(), threading.Event()
+
+    def block(**_kwargs: object) -> object:
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(10)
+        return DEFAULT
+
+    def read_published_client() -> object:
+        with adapter._client_lock:
+            return adapter._client
+
+    constructor.side_effect = block
+    async with asyncio.TaskGroup() as tasks:
+        first = tasks.create_task(_stream_to_completion(adapter))
+        try:
+            await asyncio.wait_for(started.wait(), 10)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+        finally:
+            release.set()
+
+    client = await asyncio.to_thread(read_published_client)
+    assert client is not None
+    await _stream_to_completion(adapter)
+    assert adapter._client is client
+    constructor.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_lazy_client_construction_failure_leaves_the_stream_unsent_and_retries(
+    lazy_adapter: tuple[_LazyAdapter, Mock],
+) -> None:
+    """A constructor error is classified before sending and does not poison the client cache."""
+    adapter, constructor = lazy_adapter
+    error, expected = (
+        (ValueError("No API key was provided."), AuthenticationFailed)
+        if isinstance(adapter, gemini_adapter.GeminiProvider)
+        else (httpx.ConnectError("constructor failed"), ProviderUnavailable)
+    )
+    constructor.side_effect = [error, DEFAULT]
+    on_send = AsyncMock()
+    request = _request(on_send=on_send)
+    with pytest.raises(expected) as raised:
+        await _stream_to_completion(adapter, request)
+    assert raised.value.__cause__ is error
+    if isinstance(raised.value, AuthenticationFailed):
+        assert raised.value.code == MISSING_API_KEY
+    assert adapter._client is None
+    on_send.assert_not_called()
+
+    await _stream_to_completion(adapter, request)
+    assert constructor.call_count == 2
+    on_send.assert_awaited_once()
 
 
 # ---------------------------------------------------------------------------

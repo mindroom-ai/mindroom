@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
 import time
+from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import TYPE_CHECKING
@@ -15,7 +18,9 @@ from mindroom.event_journal import tool_jobs as event_journal_tool_jobs
 from mindroom.event_journal.approval_calls import JOB_ENDED_REASON, BackgroundApprovalDecision, CallKey, tool_job_run_id
 from mindroom.event_journal.approval_cards import ApprovalCardReservation
 from mindroom.event_journal.schema import TOOL_JOB_METADATA_COLUMNS
+from mindroom.event_journal.store import ToolJobStore
 from mindroom.event_journal.tool_jobs import ToolJobExistsError, ToolJobSnapshotUpdate, _ToolJobOwnershipLostError
+from mindroom.event_journal.write_queue import CLOSED_MESSAGE
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.tool_jobs.runtime import ToolJobRuntime
 from tests.approval_card_helpers import pending_card, terminal_edit
@@ -224,6 +229,89 @@ def _legacy_row(job_id: str, **overrides: object) -> tuple[str, str]:
         **overrides,
     }
     return job_id, json.dumps(payload)
+
+
+@pytest.mark.asyncio
+async def test_private_memory_store_owns_and_updates_its_jobs_atomically() -> None:
+    """In-memory jobs honor ownership, preserve payloads and roll back a failed batch."""
+    job_id, completed = _legacy_row("job")
+    async with ToolJobStore.private_memory("owner") as store:
+        with pytest.raises(_ToolJobOwnershipLostError):
+            await store.accept(job_id, "{}")
+        await store.take_ownership()
+        await store.require_ownership()
+        await store.accept(job_id, '{"status": "running"}')
+        with pytest.raises(ToolJobExistsError):
+            await store.accept(job_id, completed)
+
+        await store.save(job_id, completed, '"first"', approval_end_reason=JOB_ENDED_REASON)
+        await store.save(job_id, completed, approval_end_reason=None)
+        assert await store.load_payload(job_id) == '"first"'
+        await store.save(job_id, completed, '"updated"', approval_end_reason=None)
+        with pytest.raises(UnicodeEncodeError):
+            await store.save_many(
+                (
+                    ToolJobSnapshotUpdate(job_id, "{}", '"rolled back"', None),
+                    ToolJobSnapshotUpdate(job_id, completed, "\ud800", None),
+                ),
+            )
+        assert await store.load_payload(job_id) == '"updated"'
+        [listed] = await store.load_listable(recipient="code", room_id="!hot:test", session_id="session")
+        assert (listed.job_id, listed.job_json) == (job_id, completed)
+        await store.delete(job_id)
+        assert await store.load_all() == ()
+        assert await store.load_payload(job_id) is None
+
+
+@pytest.mark.asyncio
+async def test_private_memory_stores_do_not_share_jobs_or_ownership() -> None:
+    """The same job ID can be accepted independently by two live stores."""
+    async with ToolJobStore.private_memory("first") as first, ToolJobStore.private_memory("second") as second:
+        await first.take_ownership()
+        await first.accept("job", '{"status": "running"}')
+        assert await second.load_all() == ()
+        await second.take_ownership()
+        await second.accept("job", '{"status": "completed"}')
+        await first.require_ownership()
+        assert [job.job_json for job in await first.load_all()] == ['{"status": "running"}']
+        assert [job.job_json for job in await second.load_all()] == ['{"status": "completed"}']
+
+
+@pytest.mark.asyncio
+async def test_private_memory_close_drains_serial_reads_and_writes() -> None:
+    """A blocked read holds the worker while a write and a read queue; close drains all three."""
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def held_read(tx: Transaction) -> None:
+        event_journal_tool_jobs.accept(tx, "owner", "discarded", "{}")
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+
+    async with AsyncExitStack() as stack:
+        store = await stack.enter_async_context(ToolJobStore.private_memory("owner"))
+        await store.take_ownership()
+        backend = store._backend
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(backend.read(held_read))
+            try:
+                async with asyncio.timeout(5):
+                    await entered.wait()
+                tasks.create_task(store.accept("kept", "{}"))
+                queued_read = tasks.create_task(store.load_all())
+                closing = tasks.create_task(stack.aclose())
+                await asyncio.sleep(0)  # Let the queued transactions and close register in order.
+                assert not closing.done()
+                assert not queued_read.done()
+                for transact in (backend.read, backend.write):
+                    with pytest.raises(RuntimeError, match=CLOSED_MESSAGE):
+                        await transact(lambda _: None)
+            finally:
+                release.set()
+        assert [job.job_id for job in queued_read.result()] == ["kept"]
+        for transact in (backend.read, backend.write):
+            with pytest.raises(RuntimeError, match=CLOSED_MESSAGE):
+                await transact(lambda _: None)
 
 
 @pytest.mark.asyncio

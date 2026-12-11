@@ -697,7 +697,8 @@ async def _summarize(
                 *_snapshots(record, layout, inputs),
             ]
             summary, summary_model = await summarize_runs(
-                load_summarizer(
+                await asyncio.to_thread(
+                    load_summarizer,
                     plan,
                     inputs.history_settings,
                     config=policy.config,
@@ -905,7 +906,8 @@ async def _compact_scope(
                 basis=basis,
                 fold=fold,
                 snapshots=snapshots,
-                summarizer=load_summarizer(
+                summarizer=await asyncio.to_thread(
+                    load_summarizer,
                     inputs.execution_plan,
                     inputs.history_settings,
                     config=policy.config,

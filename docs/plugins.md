@@ -768,6 +768,8 @@ To show a tool call's whole arguments as its reply's tool trace does, use the ho
 A tool that runs its own model calls, such as a research loop, builds a provider for a model named in `config.yaml` and sends it one prompt at a time:
 
 ```python
+import asyncio
+
 from pydantic import BaseModel
 
 from mindroom.plugin_api import (
@@ -794,7 +796,8 @@ async def find(question: str) -> Finding | str:
         thread_id=context.resolved_thread_id,
         explicit=context.active_model_name,
     )
-    provider = build_model_provider(
+    provider = await asyncio.to_thread(
+        build_model_provider,
         context.config,
         context.runtime_paths,
         resolve_turn_model(context.config, context.runtime_paths, scope, None).model_name,

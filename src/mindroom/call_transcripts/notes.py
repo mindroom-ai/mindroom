@@ -79,7 +79,12 @@ class ModelNotesWriter:
         model_name = _notes_model(config)
         if model_name is None:
             return None
-        provider = provider_registry.build_model_provider(config, self.runtime_paths, model_name, purpose="summary")
+        provider = await provider_registry.abuild_model_provider(
+            config,
+            self.runtime_paths,
+            model_name,
+            purpose="summary",
+        )
         result = await complete_prompt(
             provider,
             _prompt(transcript),

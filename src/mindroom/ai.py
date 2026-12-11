@@ -1017,8 +1017,7 @@ async def _turn_model_and_provider(
     reusable_build = ctx.reusable_build
     if reusable_build is not None and reusable_build.model_name in (None, runtime_model.model_name):
         return runtime_model, reusable_build.spec.model, reusable_build
-    provider = await asyncio.to_thread(
-        provider_registry.build_model_provider,
+    provider = await provider_registry.abuild_model_provider(
         config,
         runtime_paths,
         runtime_model.model_name,

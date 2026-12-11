@@ -62,7 +62,7 @@ _ALICE = "@alice:localhost"
 _BOB = "@bob:localhost"
 _IN_FIX = {"mode": "fix", "target_text": "um i have a typo"}
 _PRIMARY = {"provider": "synthetic", "id": "test-model", "tags": ["local"]}
-_REAL_BUILD_MODEL_PROVIDER = registry.build_composer_model_provider
+_REAL_BUILD_MODEL_PROVIDER = registry._build_composer_model_provider
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("enforce_turn_authorization")]
 
 
@@ -134,8 +134,8 @@ async def api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[
     )
     main.initialize_api_app(main.app, paths)
     provider = _Provider()
-    build = create_autospec(registry.build_composer_model_provider, return_value=provider)
-    monkeypatch.setattr(registry, "build_composer_model_provider", build)
+    build = create_autospec(registry._build_composer_model_provider, return_value=provider)
+    monkeypatch.setattr(registry, "_build_composer_model_provider", build)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=main.app),
         base_url="http://mindroom.test",

@@ -389,7 +389,11 @@ Their outbound ETag REST polls stay pinned to `https://api.github.com` with at m
 Turn restrictions are enforced before tool approval and execution, independently of requester identity. External watch turns deny automation writes, and sources can add denials (Slack watches also deny Slack writes). Queued deliveries retain their original denials if a plugin reloads.
 Batching and durable job follow-ups combine denials; collection and replay cannot erase them. Delegation, scripts, workflows, and Matrix sends carry the denials forward without the original turn's GitHub exception. Only trusted managed Matrix senders can carry policy metadata.
 
-Headless workflow jobs use an open session’s private journal outside the agent workspace and workdir. Only the lead can admit jobs, and active work is drained at the end of its send. This capability is not inherited by workflow nodes or subagents and does not expose the managed runtime’s execution authorizer.
+Headless workflow jobs use an open session’s process-private, in-memory journal with no filesystem path.
+Closing the session discards the job journal without deleting workflow records when the caller supplies persistent `storage`.
+With the default `storage=None`, closing also removes the temporary storage root and its workflow records.
+Only the lead can admit jobs, and active work is drained at the end of its send.
+This capability is not inherited by workflow nodes or subagents and does not expose the managed runtime’s execution authorizer.
 The same-thread `watch_pr` exception requires GitHub verification before enqueue, and is bound to the admitted requester, agent, room, thread, and repository allowlist. Execution and persistence both verify the live YAML source, subscriber grant, and unchanged allowlist.
 
 A plugin's `origin_module` router answers every request on its hosts, `<label>.<plugin>.<MINDROOM_PLUGIN_ORIGIN_DOMAIN>`, on the listener `MINDROOM_PLUGIN_ORIGIN_PORT` turns on, beside the API; MindRoom adds no authentication there, only the API's request body limit, so the plugin's router decides who sees each page, and a plugin reaches only hosts with its own name, which comes from the host, never from the request's path or query.
