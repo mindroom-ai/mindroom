@@ -31,7 +31,7 @@ from mindroom.session_storage.store import ConversationStore
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.workflow_runs.agent_nodes import settle_agent
 from mindroom.workflow_runs.limits import run_usage
-from mindroom.workflow_runs.models import WorkflowNodeState
+from mindroom.workflow_runs.models import LIVE_NODE_STATES, WorkflowNodeState
 from tests.fakes.scripted_model import answer, calls, tool_call, usage
 from tests.providers.golden_support import pipeline_provider
 from tests.test_workflow_approval_restart import _PROMPT, _Cards, _node, _paused_run, approval_stack
@@ -135,21 +135,20 @@ async def test_approval_budget_stop_does_not_drop_retained_spend_on_a_predecesso
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("persistent", [False, True], ids=["transient", "persistent"])
-async def test_node_approval_retries_a_locked_predecessor_without_dispatching(
+@pytest.mark.parametrize("fault", ["transient-busy", "persistent-busy", "storage-loss"])
+async def test_node_approval_preserves_spend_through_predecessor_read_faults(
     gated: WorkflowStack,
     billed_predecessor: tuple[DelegationChild, RunRecord],
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    persistent: bool,
+    fault: str,
 ) -> None:
-    """A decided approval cannot dispatch while the predecessor spend is unverified or over the cap."""
+    """Never dispatch over the cap or lose known spend when predecessor reads fail through settlement."""
     child, _ = billed_predecessor
     cards: _Cards = gated.cards  # type: ignore[attr-defined]
     read = ConversationStore.run_provider_calls
     blocked = False
 
-    def busy_once(
+    def read_with_fault(
         store: ConversationStore,
         session_id: str,
         run_ids: Sequence[str],
@@ -157,27 +156,43 @@ async def test_node_approval_retries_a_locked_predecessor_without_dispatching(
         include_members: bool,
     ) -> tuple[ProviderCall, ...]:
         nonlocal blocked
-        if session_id == child.session_id and (persistent or not blocked):
+        if session_id == child.session_id and (fault != "transient-busy" or not blocked):
             blocked = True
-            msg = "database is locked"
-            raise sqlite3.OperationalError(msg)
+            if fault == "storage-loss":
+                msg = "unreadable"
+                raise sqlite3.DatabaseError(msg)
+            msg = "database is busy"
+            error = sqlite3.OperationalError(msg)
+            error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            raise error
         return read(store, session_id, run_ids, include_members=include_members)
 
     with monkeypatch.context() as patch:
-        patch.setattr(ConversationStore, "run_provider_calls", busy_once)
+        patch.setattr(ConversationStore, "run_provider_calls", read_with_fault)
         await cards.decide("held")
-        await gated.until(lambda: gated.node_job("@0").is_terminal)
+        # A terminal job is not enough: wait until the node has posted its usage row with the fault active.
+        await gated.until(lambda: _node(gated).state not in LIVE_NODE_STATES)
+        [entry] = gated.tree_usage_entries()
+        totals = gated.store.usage_summary(gated.run_id).totals
 
-    assert gated.node_job("@0").status == ("failed" if persistent else "cancelled")
+    job = gated.node_job("@0")
+    settled = delegation_child(job)
+    persistent_busy = fault == "persistent-busy"
+    assert job.status == ("failed" if persistent_busy else "cancelled")
     stopped = await _paused_run(gated)
     assert stopped is not None
-    assert stopped.status is (RunStatus.error if persistent else RunStatus.cancelled)
+    assert stopped.status is (RunStatus.error if persistent_busy else RunStatus.cancelled)
     assert [tool.tool_call_id for tool in stopped.tools or () if tool.never_started] == ["held"]
     assert blocked
-    assert not gated.counting_tool.lines
+    assert gated.counting_tool.calls == 0
     assert len(gated.models["watcher"].requests) == 2
-    if not persistent:
-        facts = delegation_child(gated.node_job("@0")).budget_status
+    assert (settled.cost_usd, entry["cost_usd"], totals["cost_usd"]) == pytest.approx((1.05, 1.05, 1.05))
+    if fault != "transient-busy":
+        assert settled.own_cost_unknown
+        assert entry["cost_unknown"] is True
+        assert totals["cost_unknown"] is True
+    if not persistent_busy:
+        facts = settled.budget_status
         assert facts is not None
         assert (facts["binding_spend_usd"], facts["binding_cap_usd"]) == pytest.approx((1.05, 1.0))
 

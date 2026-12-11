@@ -6,7 +6,7 @@ import asyncio
 import json
 import sqlite3
 import time
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -648,15 +648,16 @@ async def price_child(
         )
 
     try:
-        with retry_checkpoint_read():
+        with retry_checkpoint_read() if strict_predecessors else nullcontext():
             earlier_calls = await prior_provider_calls(
                 storage,
                 child.session_id,
                 response.metadata,
                 include_members=False,
-                raise_on_error=strict_predecessors,
+                raise_on_error=True,
             )
     except checkpoint_read_errors():
+        logger.exception("prior_provider_calls_unavailable", session_id=child.session_id)
         earlier_calls = None
     tokens, own_usd, own_unknown = child_own_usage(response, config, earlier_calls=earlier_calls or ())
     if earlier_calls is None:
@@ -1274,7 +1275,11 @@ def checkpoint_read_errors() -> tuple[type[Exception], ...]:
         from psycopg import Error as PostgresError  # noqa: PLC0415 - optional PostgreSQL extra
     except ImportError:
         return errors
-    return (*errors, PostgresError)
+    try:
+        from psycopg_pool import PoolTimeout  # noqa: PLC0415 - optional PostgreSQL extra
+    except ImportError:
+        return (*errors, PostgresError)
+    return (*errors, PostgresError, PoolTimeout)
 
 
 def bot_in_room(bot: AgentBot | None, room_id: str | None) -> bool | None:
