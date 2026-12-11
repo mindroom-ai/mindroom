@@ -5,12 +5,14 @@ from __future__ import annotations
 import ast
 import builtins
 import difflib
+import dis
 import hashlib
 import json
 import symtable
 import sys
 from dataclasses import dataclass
 from itertools import accumulate
+from types import CodeType
 from typing import TYPE_CHECKING, Any, Literal, NoReturn
 
 from mindroom.approval.tool_approval import tool_may_require_approval
@@ -158,13 +160,13 @@ def validate_script_check_source(source_bytes: bytes) -> tuple[str, str]:
         _reject("script_check source must not be empty")
     try:
         tree = ast.parse(source_text, filename="<script_check>")
-        compile(tree, "<script_check>", "exec", dont_inherit=True)
+        code = compile(tree, "<script_check>", "exec", dont_inherit=True)
     except (SyntaxError, ValueError) as exc:
         msg = f"Invalid Python syntax in script_check source: {exc}"
         raise ValueError(msg) from exc
     _validate_check_function(tree)
     _validate_tool_calls(tree)
-    _validate_defined_names(source_text, tree)
+    _validate_defined_names(source_text, tree, code)
     return source_text, hashlib.sha256(source_bytes).hexdigest()
 
 
@@ -233,7 +235,7 @@ def _validate_tool_call_signature(call: ast.Call) -> None:
             _reject(message)
 
 
-def _validate_defined_names(source_text: str, tree: ast.Module) -> None:
+def _validate_defined_names(source_text: str, tree: ast.Module, code: CodeType) -> None:
     if any(
         (isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names))
         or (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in _DYNAMIC_NAME_LOOKUP)
@@ -261,6 +263,7 @@ def _validate_defined_names(source_text: str, tree: ast.Module) -> None:
         }
     )
     referenced = set()
+    local_references = set()
     tables = [module]
     while tables:
         table = tables.pop()
@@ -273,15 +276,36 @@ def _validate_defined_names(source_text: str, tree: ast.Module) -> None:
                 continue
             if (table is module or symbol.is_declared_global()) and (symbol.is_assigned() or symbol.is_imported()):
                 defined.add(name)
-            if symbol.is_referenced() and symbol.is_global():
-                referenced.add(name)
+            if symbol.is_referenced():
+                (referenced if symbol.is_global() else local_references).add(name)
 
     missing = referenced - defined
-    if first := min(((node.lineno, node.col_offset, node.id) for node in loads if node.id in missing), default=None):
-        line, _, name = first
-        similar = difflib.get_close_matches(name, sorted(defined), n=1, cutoff=0.75)
-        hint = f"Did you mean {similar[0]!r}?" if similar else f"If it is a module, add `import {name}`."
-        _reject(f"Line {line}: undefined name {name!r}. {hint} Pre-bound globals: json, state, tool.")
+    candidates = sorted((node.lineno, node.col_offset, node.id) for node in loads if node.id in missing)
+    if not candidates:
+        return
+    # When a name is also read locally, use bytecode positions to confirm a global load.
+    global_loads = _global_load_positions(code) if missing & local_references else set()
+    first = next((site for site in candidates if site[2] not in local_references or site in global_loads), None)
+    line, _, name = first or candidates[0]
+    prefix = f"Line {line}: " if first is not None else ""
+    similar = difflib.get_close_matches(name, sorted(defined), n=1, cutoff=0.75)
+    hint = f"Did you mean {similar[0]!r}?" if similar else f"If it is a module, add `import {name}`."
+    _reject(f"{prefix}undefined name {name!r}. {hint} Pre-bound globals: json, state, tool.")
+
+
+def _global_load_positions(code: CodeType) -> set[tuple[int, int, str]]:
+    positions = set()
+    pending = [code]
+    while pending:
+        scope = pending.pop()
+        pending.extend(item for item in scope.co_consts if isinstance(item, CodeType))
+        for instruction in dis.get_instructions(scope):
+            # LOAD_NAME in a class body can also read a valid class binding.
+            if instruction.opname == "LOAD_GLOBAL" or (scope is code and instruction.opname == "LOAD_NAME"):
+                pos = instruction.positions
+                if pos is not None and pos.lineno is not None and pos.col_offset is not None:
+                    positions.add((pos.lineno, pos.col_offset, instruction.argval))
+    return positions
 
 
 def _walk_without_unevaluated_annotations(tree: ast.Module, annotations: list[ast.expr]) -> Iterator[ast.AST]:

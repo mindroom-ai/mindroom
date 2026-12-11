@@ -82,7 +82,7 @@ from mindroom.tool_system.toolkit_connections import (
     run_toolkit_lifecycle,
     toolkit_call_lifetime,
 )
-from mindroom.tool_system.toolkits import requires_connect
+from mindroom.tool_system.toolkits import model_arguments, requires_connect
 from mindroom.tool_system.worker_proxy_client import to_json_compatible
 from mindroom.tool_system.worker_routing import (
     ResolvedWorkerTarget,
@@ -1335,7 +1335,7 @@ def _validate_script_check_tool_arguments(prepared: _PreparedExecution, argument
     ignored = function.compat_parameters - signature.parameters.keys()
     if function.output_file_policy is not None:
         ignored = {*ignored, OUTPUT_PATH_ARGUMENT}
-    kwargs = {name: value for name, value in arguments.items() if name not in ignored}
+    kwargs = {name: value for name, value in model_arguments(arguments, function).items() if name not in ignored}
     mark = tool_mark(entrypoint)
     if mark is not None and mark.parameters is not None:
         # A passthrough's forwarding signature can be wider than its declared contract.

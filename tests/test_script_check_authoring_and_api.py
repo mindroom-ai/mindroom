@@ -53,7 +53,7 @@ from mindroom.reactive_triggers.models import (
     TriggerTargetSpec,
 )
 from mindroom.reactive_triggers.monty_check import MontyScriptCheckError, _probe_monty_script_check_source
-from mindroom.reactive_triggers.script_check import check_script_check_access
+from mindroom.reactive_triggers.script_check import check_script_check_access, validate_script_check_source
 from mindroom.reactive_triggers.store import ReactiveTriggerStore
 from mindroom.router.relay import _router_handoff_extra_content
 from mindroom.script_runs import manager as script_manager_module
@@ -395,6 +395,19 @@ async def test_watch_script_create_source_path_team_target_and_authoring_guards(
     assert "Line 2:" in err_tool["message"]
     assert "tool('thread_tags', 'thread_tags', ...) or tool('thread_tags.thread_tags', ...)" in err_tool["message"]
     assert notify.call_count == 2
+
+
+def test_undefined_name_diagnostic_points_to_unbound_use() -> None:
+    """A bound name in a helper must not steal the line number from an undefined global."""
+    source = b"""\
+def helper(codec):
+    return codec.decode()
+
+def check():
+    return codec.decode()
+"""
+    with pytest.raises(ValueError, match=r"^Line 5: undefined name 'codec'\."):
+        validate_script_check_source(source)
 
 
 @pytest.mark.asyncio

@@ -754,6 +754,23 @@ async def test_script_check_validates_passthrough_schema_before_dispatch(
 
 @pytest.mark.parametrize("runtime", [pytest.param("worker", marks=_LINUX_ONLY), "monty"])
 @pytest.mark.asyncio
+async def test_script_check_ignores_undeclared_framework_argument(tmp_path: Path, runtime: ScriptCheckRuntime) -> None:
+    """A native tool with a closed signature ignores undeclared framework arguments."""
+    source = """\
+def check():
+    state["items"] = json.loads(tool("feed.limit_items", limit=1, run_context="ignored"))
+"""
+    with registered_toolkit("feed", lambda: _FeedToolkit(["first", "second"])):
+        async with _live_harness(tmp_path, tools=["triggers", "script", "feed"], runtime=runtime) as h:
+            rule = _create_live_rule(h, "sc_reserved_argument", source, runtime=runtime)
+            assert await h.service._poll_script_checks_once() == 0
+            checkpoint = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+            assert checkpoint.last_error_code is None, checkpoint.last_error_message
+            assert checkpoint.state == {"items": ["first"]}
+
+
+@pytest.mark.parametrize("runtime", [pytest.param("worker", marks=_LINUX_ONLY), "monty"])
+@pytest.mark.asyncio
 async def test_script_check_accepts_hidden_output_path(tmp_path: Path, runtime: ScriptCheckRuntime) -> None:
     """Read with native integer coercion and a hidden output path, without advertising the path."""
     source = """\
