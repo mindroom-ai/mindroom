@@ -834,6 +834,8 @@ def _check_memory_config(config: Config, runtime_paths: RuntimePaths) -> tuple[i
     elif len(backends) > 1:
         labels = "/".join("disabled" if backend == "none" else backend for backend in sorted(backends))
         console.print(f"[green]✓[/green] Memory backend: mixed (per-agent {labels})")
+    elif "mem0" not in backends:
+        console.print(f"[green]✓[/green] Memory backend: {next(iter(backends))}")
     uses_mem0 = "mem0" in backends
     passed, failed, warnings = _check_memory_llm(config, runtime_paths=runtime_paths) if uses_mem0 else (1, 0, 0)
     if uses_mem0 or semantic_embedder_configured(config):

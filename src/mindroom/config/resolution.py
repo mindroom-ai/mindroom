@@ -12,9 +12,12 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Literal
 
+from pydantic import TypeAdapter, ValidationError
+
 from mindroom.agent_policy import PolicyInputs, ResolvedAgentPolicy, resolve_agent_policy
 from mindroom.config.authored_overrides import apply_authored_overrides
 from mindroom.config.automations import Automation, ExplorationAutomation
+from mindroom.config.memory import MemoryBackend
 from mindroom.config.models import (
     TOOL_PRESETS,
     CompactionConfig,
@@ -30,7 +33,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.agent import AgentConfig, TeamConfig
     from mindroom.config.main import Config
-    from mindroom.config.memory import MemoryBackend, MemorySearchConfig
+    from mindroom.config.memory import MemorySearchConfig
     from mindroom.config.models import FileAccess, IdleCompactionConfig, ToolDeferMode
     from mindroom.config.room_activity import RoomActivityConfig
 
@@ -54,6 +57,7 @@ __all__ = [
     "expanded_tool_names",
     "file_access",
     "memory_backend",
+    "memory_plugin_selectors",
     "memory_search",
     "resolve_agent",
     "resolve_scope",
@@ -61,11 +65,13 @@ __all__ = [
     "show_reasoning",
     "show_tool_calls",
     "team_memory_backend",
+    "team_uses_mem0",
     "uses_knowledge_graph",
 ]
 
 # A deployment's approved-egress switch gives every agent that takes the default tools this tool.
 _APPROVED_EGRESS_TOOL_NAME = "approved_egress"
+_MEMORY_BACKEND = TypeAdapter(MemoryBackend)
 
 
 @dataclass(frozen=True)
@@ -201,10 +207,46 @@ def memory_backend(config: Config, name: str | None) -> MemoryBackend:
     return config.memory.backend
 
 
-def team_memory_backend(config: Config, members: Iterable[str]) -> MemoryBackend:
-    """Return the backend of a team of known agents: use Mem0 when members disagree."""
-    backends = {memory_backend(config, name) for name in members}
+def memory_plugin_selectors(config: Config) -> dict[str, str]:
+    """Validate raw user overrides and map explicit plugin selections to their manifest names."""
+    selectors = {"memory.backend": config.memory.backend}
+    for name, agent in config.agents.items():
+        if agent.memory_backend is not None:
+            selectors[f"agents.{name}.memory_backend"] = agent.memory_backend
+    for name, template in config.personal_agents.items():
+        if template.agent.memory_backend is not None:
+            selectors[f"personal_agents.{name}.agent.memory_backend"] = template.agent.memory_backend
+        for user, overrides in template.users.items():
+            if (backend := overrides.get("memory_backend")) is not None:
+                path = f"personal_agents.{name}.users[{user}].memory_backend"
+                try:
+                    selectors[path] = _MEMORY_BACKEND.validate_python(backend, strict=True)
+                except ValidationError as exc:
+                    msg = f"Invalid {path}: {backend!r}"
+                    raise ValueError(msg) from exc
+    return {path: value.removeprefix("plugin:") for path, value in selectors.items() if value.startswith("plugin:")}
+
+
+def team_memory_backend(config: Config, members: Iterable[str], *, team_name: str | None = None) -> MemoryBackend:
+    """Use the shared selector or, for a mixture of built-ins only, Mem0."""
+    assignments = {name: memory_backend(config, name) for name in members}
+    backends = set(assignments.values())
+    if len(backends) > 1 and (plugin := next((b for b in assignments.values() if b.startswith("plugin:")), None)):
+        team = f"Team '{team_name}'" if team_name is not None else "Unnamed team"
+        details = ", ".join(f"{name}={backend}" for name, backend in assignments.items())
+        msg = f"{team} mixes memory backends: {details}. All members must use {plugin} or use only built-ins."
+        raise ValueError(msg)
     return backends.pop() if len(backends) == 1 else "mem0"
+
+
+def team_uses_mem0(config: Config, name: str) -> bool:
+    """Defer incomplete plugin teams in offline audits without changing built-in destination accounting."""
+    team = config.teams[name]
+    if config.team_has_unexpanded_members(team) and any(
+        memory_backend(config, member).startswith("plugin:") for member in team.agents
+    ):
+        return False
+    return team_memory_backend(config, team.agents, team_name=name) == "mem0"
 
 
 def entity_timezone(config: Config, name: str | None) -> str:

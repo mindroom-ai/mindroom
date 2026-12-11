@@ -89,8 +89,10 @@ from mindroom.config.resolution import (
     configured_entity,
     expand_tool_names,
     memory_backend,
+    memory_plugin_selectors,
     resolve_agent,
     resolve_scope,
+    team_memory_backend,
     uses_knowledge_graph,
 )
 from mindroom.config.resolution import cheap_model as agent_cheap_model
@@ -641,7 +643,7 @@ class Config(BaseModel):
 
     @model_validator(mode="after")
     def validate_personal_agent_templates(self) -> Config:
-        """Keep template keys valid agent names apart from agents and teams, whose names generated agents share."""
+        """Check template names and memory selectors in raw overrides even before roster expansion."""
         invalid = sorted(
             key for key in self.personal_agents if not AGENT_NAME_PATTERN.fullmatch(key) or key in RESERVED_ENTITY_NAMES
         )
@@ -652,6 +654,8 @@ class Config(BaseModel):
         if reused:
             msg = f"personal_agents keys must not equal an agent or team key: {', '.join(reused)}"
             raise ValueError(msg)
+        if self.personal_agents:
+            memory_plugin_selectors(self)  # Validate raw users overrides before expansion.
         return self
 
     @model_validator(mode="before")
@@ -866,6 +870,8 @@ class Config(BaseModel):
                     if name in self.agents or not self._is_possible_unexpanded_personal_agent_name(name)
                 ]
             self.assert_team_agents_supported(members, team_name=team_name)
+            if len(members) == len(team_config.agents):
+                team_memory_backend(self, members, team_name=team_name)
         self._allows_unexpanded_team_members = allow_unexpanded
         return self
 

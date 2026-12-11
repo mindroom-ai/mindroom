@@ -421,11 +421,15 @@
               "type": "string"
             },
             {
+              "pattern": "^plugin:[a-z0-9_-]+$",
+              "type": "string"
+            },
+            {
               "type": "null"
             }
           ],
           "default": null,
-          "description": "Memory backend override for this agent ('mem0', 'file', or 'none'); inherits memory.backend when omitted",
+          "description": "Memory backend override for this agent ('mem0', 'file', 'none', or 'plugin:<name>'); inherits memory.backend when omitted",
           "title": "Memory Backend"
         },
         "memory_search": {
@@ -4653,15 +4657,23 @@
       "description": "Memory system configuration.",
       "properties": {
         "backend": {
-          "default": "mem0",
-          "description": "Memory backend: 'mem0' (vector memory), 'file' (markdown memory files), or 'none' (disabled memory)",
-          "enum": [
-            "mem0",
-            "file",
-            "none"
+          "anyOf": [
+            {
+              "enum": [
+                "mem0",
+                "file",
+                "none"
+              ],
+              "type": "string"
+            },
+            {
+              "pattern": "^plugin:[a-z0-9_-]+$",
+              "type": "string"
+            }
           ],
-          "title": "Backend",
-          "type": "string"
+          "default": "mem0",
+          "description": "Memory backend: 'mem0' (vector memory), 'file' (markdown memory files), 'none' (disabled memory), or 'plugin:<name>' (enabled memory plugin)",
+          "title": "Backend"
         },
         "embedder": {
           "$ref": "#/$defs/_MemoryEmbedderConfig",

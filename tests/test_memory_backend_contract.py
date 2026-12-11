@@ -208,6 +208,12 @@ async def test_a_member_still_reads_its_teams_store_after_a_teammate_turns_memor
     assert [result["memory"] for result in results] == ["Quarterly metrics reviewed"]
 
 
+def test_unbound_plugin_is_not_a_builtin(tmp_path: Path) -> None:
+    config = _contract_config(tmp_path, "plugin:notes")
+    with pytest.raises(RuntimeError, match="Memory backend unavailable"):
+        resolve_memory_backend("alpha", config, runtime_paths_for(config))
+
+
 def test_resolve_memory_backend_maps_scopes_to_adapters(tmp_path: Path) -> None:
     config = _contract_config(tmp_path, "file")
     config.agents["beta"].memory_backend = "mem0"

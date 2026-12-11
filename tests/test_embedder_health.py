@@ -229,6 +229,15 @@ def test_mem0_backend_uses_embedder() -> None:
     assert embedder_in_use(_config(memory={"backend": "mem0"}))
 
 
+def test_plugin_backend_only_embeds_for_independent_consumers(tmp_path: Path) -> None:
+    """File search preferences do not turn a plugin into a core embedder consumer."""
+    memory = {"backend": "plugin:notes", "search": {"mode": "semantic"}}
+    assert not embedder_in_use(_config(memory=memory))
+    assert embedder_in_use(
+        _config(memory=memory, knowledge_bases={"docs": {"mode": "semantic", "path": str(tmp_path)}}),
+    )
+
+
 def test_file_backend_keyword_mode_does_not_use_embedder() -> None:
     """Keyword-only file memory never embeds."""
     assert not embedder_in_use(_config(memory={"backend": "file"}))

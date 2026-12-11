@@ -1925,6 +1925,13 @@ def test_memory_config_probes_embedder_for_knowledge_only_config(
     assert embedder_checks
 
 
+def test_doctor_shows_plugin_memory_without_builtin_probes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A sole plugin selector is visible and requires no built-in probe."""
+    config = Config(memory={"backend": "plugin:notes"})
+    assert _check_memory_config(config, _doctor_runtime_paths(tmp_path)) == (1, 0, 0)
+    assert "Memory backend: plugin:notes" in capsys.readouterr().out
+
+
 def test_memory_config_skips_embedder_without_semantic_consumers(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

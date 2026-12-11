@@ -848,6 +848,12 @@ class TestMemoryFacade:
         assert not (_team_file_dir(config, "team_calculator+finance") / "MEMORY.md").exists()
 
     @pytest.mark.asyncio
+    async def test_unbound_plugin_memory_fails_instead_of_saving_to_mem0(self, config: Config) -> None:
+        config.memory.backend = "plugin:notes"
+        with pytest.raises(RuntimeError, match="Memory backend unavailable"):
+            await add_agent_memory("Remember this", "general", config)
+
+    @pytest.mark.asyncio
     async def test_disabled_backend_crud_facade_does_not_fall_through_to_mem0(
         self,
         storage_path: Path,

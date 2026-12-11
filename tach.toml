@@ -6871,6 +6871,7 @@ depends_on = [
     "mindroom.config.schema_hints",
     "mindroom.path_globs",
     "mindroom.providers.names",
+    "mindroom.tool_system.plugin_identity",
 ]
 
 [[modules]]
@@ -10878,6 +10879,7 @@ depends_on = [
     "mindroom.agent_policy",
     "mindroom.config.authored_overrides",
     "mindroom.config.automations",
+    "mindroom.config.memory",
     "mindroom.config.models",
     "mindroom.constants",
     "mindroom.history.types",

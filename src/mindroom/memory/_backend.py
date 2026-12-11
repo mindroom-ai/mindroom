@@ -139,7 +139,10 @@ def resolve_memory_backend(
         return None
     if backend == "file":
         return FileMemoryBackend(runtime_paths=runtime_paths)
-    return Mem0MemoryBackend(
-        runtime_paths=runtime_paths,
-        create_memory=partial(create_memory_instance, runtime_paths=runtime_paths),
-    )
+    if backend == "mem0":
+        return Mem0MemoryBackend(
+            runtime_paths=runtime_paths,
+            create_memory=partial(create_memory_instance, runtime_paths=runtime_paths),
+        )
+    msg = "Memory backend unavailable."
+    raise RuntimeError(msg)

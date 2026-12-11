@@ -300,6 +300,13 @@ def test_every_authored_config_section_rejects_unknown_keys() -> None:
     assert open_sections == []
 
 
+def test_dashboard_memory_selectors_publish_the_plugin_alternative() -> None:
+    """The global selector and agent override use the same plugin syntax."""
+    defs = dashboard_config_schema()["$defs"]
+    for model, field in (("MemoryConfig", "backend"), ("AgentConfig", "memory_backend")):
+        assert {"pattern": "^plugin:[a-z0-9_-]+$", "type": "string"} in defs[model]["properties"][field]["anyOf"]
+
+
 def test_dashboard_schema_snapshot_is_current() -> None:
     """Frontend tests render the checked-in snapshot, so it must match the models."""
     snapshot_path = (

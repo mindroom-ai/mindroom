@@ -20,7 +20,7 @@ from mindroom.config.ai_policy import AI_PURPOSES
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.knowledge import KnowledgeRerankerConfig
 from mindroom.config.models import fallback_references
-from mindroom.config.resolution import memory_backend, memory_search, team_memory_backend
+from mindroom.config.resolution import memory_backend, memory_search, team_uses_mem0
 from mindroom.embeddings.embedder_health import semantic_embedder_configured
 from mindroom.matrix_identifiers import authored_rooms_match
 from mindroom.providers.key_checks import authored_gemini_upload_endpoint, authored_model_endpoint
@@ -451,8 +451,8 @@ def _scoped_mem0_sites(config: Config, embedder: _Target, mem0_llm: _Target) -> 
             site = _agent_site(name)
             yield _Site(f"{site}.memory.embedder", "embedding", embedder, owner=name)
             yield _Site(f"{site}.memory.llm", "memory", mem0_llm, owner=name)
-    for name, team in config.teams.items():
-        if team_memory_backend(config, team.agents) == "mem0" and _has_zone(config, name):
+    for name in config.teams:
+        if team_uses_mem0(config, name) and _has_zone(config, name):
             yield _Site(f"teams.{name}.memory.embedder", "embedding", embedder, owner=name)
             yield _Site(f"teams.{name}.memory.llm", "memory", mem0_llm, owner=name)
 
@@ -464,8 +464,7 @@ def _memory_sites(config: Config) -> Iterator[_Site]:
     backends = {memory_backend(config, name) for name in config.agents}
     if memory.auto_flush.enabled and "file" in backends:
         yield _Site("memory.auto_flush.extractor.model", "memory", memory.auto_flush.extractor.model)
-    backends.update(team_memory_backend(config, team.agents) for team in config.teams.values())
-    uses_mem0 = "mem0" in (backends or {memory.backend})
+    uses_mem0 = "mem0" in (backends or {memory.backend}) or any(team_uses_mem0(config, name) for name in config.teams)
     graph = bool(config.knowledge_graph_agents())
     if semantic_embedder_configured(config):
         yield _Site("memory.embedder", "embedding", embedder)
