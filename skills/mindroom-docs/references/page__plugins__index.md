@@ -219,6 +219,7 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](https://docs.mindroom.chat/hooks/) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
+Plugin API 1.65 adds [`RoomReader.human_members()`](#reading-a-room) to list joined people eligible for notifications.
 Plugin API 1.64 adds [`RoomMessenger.notify_members()`](#http-routes) to notify joined people without waking agents.
 Plugin API 1.63 adds [idempotent EventSource notices](#idempotent-notices).
 Plugin API 1.62 adds `function_action_toggles`, `disabled_function_rules`, and `FunctionDisableRule` to [tool registration](#decorator-fields).
@@ -1204,6 +1205,8 @@ Either way the user is always the session's own: no parameter of the request can
 It reads live membership through the Matrix client of a running MindRoom bot in the room, and answers 403 unless the user is joined.
 It answers 503 when membership is unavailable: `No running MindRoom bot is in this room.` lasts until a bot joins the room, `Room membership lookup failed; try again.` means the Matrix call failed or timed out, and `Room membership is unavailable.` means the API is served without MindRoom's bots, as outside `mindroom run` or while it stops.
 
+### Reading a room
+
 A route that shows a room's people, checks their power, reads or changes the room's modes, or shows what happened in the room depends on `require_room_reader` instead.
 It checks the caller exactly as `require_room_member` does, with the same answers, before it reads anything else of the room, and then returns a `RoomReader`:
 
@@ -1225,6 +1228,7 @@ async def roster(reader: Annotated[RoomReader, Depends(require_room_reader)]) ->
 |--------|-------|
 | `user` | The caller's `ClientUser` |
 | `members` | A read-only mapping from each joined user's ID to their display name in the room, or `None` when they have none, from the lookup that checked the caller |
+| `human_members()` | The same roster filtered to people eligible for [`RoomMessenger.notify_members()`](#posting-to-a-room), as a read-only `Mapping[str, str \| None]` that includes the caller when eligible; answers 503 without a running agent in the room |
 | `await power()` | A `RoomPower` read from the room's power levels at that moment |
 | `await is_direct()` | Whether MindRoom's agents treat the room as a direct message: the bot's direct-message list names it, it is an unnamed room of two without a topic, or a member joined it as direct; show it, but never grant anything by it |
 | `await agents()` | An `AgentWorkspace` for each agent joined to the room that the caller may use there, in config order |
@@ -1322,6 +1326,9 @@ MindRoom resolves `root` itself, never from the request; a route that opens file
 `await client_rooms(request, candidates)` returns those of the room IDs in `candidates` that the session's user is joined to now, in their order.
 It checks each room as `require_room_member` does and leaves out a room whose check fails, and it answers 401 without a live session and 503 with `Room membership is unavailable.` outside `mindroom run`.
 A plugin that uses `require_room_reader` or `client_rooms` states `"mindroom_plugin_api": "1.7"` in its manifest, one that uses `modes()` or `set_modes()` states `"1.9"`, one that calls `history()` states `"1.11"`, one that uses `agents()` or `agent()` states `"1.13"`, one that relies on `terminal` being `none` for a shell in the primary process, or `watch` for a `static_runner` that does not mount the agents' storage, states `"1.18"`, and one that relies on `files` being `read` for writing toolkits on such a `static_runner` states `"1.19"`.
+A plugin that calls `human_members()` states `"mindroom_plugin_api": "1.65"`.
+
+### Posting to a room
 
 A route that posts to a room depends on `require_room_messenger`.
 It checks the caller exactly as `require_room_member` does, with the same answers, and returns a `RoomMessenger`, which posts as a MindRoom account, never from the caller's account:
@@ -1356,6 +1363,7 @@ Plugins that reserve the same namespace, such as a family of plugins sharing one
 `relay()` answers 400 unless `mentions` names at least one agent or team and only agents and teams joined to the room, never a person or the owner account.
 `notify_members()` answers 400 unless `mentions` contains Matrix IDs for 1–32 distinct joined people, which may include the caller; duplicates count once.
 It excludes bots MindRoom knows about: agents, teams, the router, configured bot accounts, the service user, retired managed accounts, and admitted remote agents in the room.
+Use [`RoomReader.human_members()`](#reading-a-room) to list eligible recipients; `notify_members()` checks the selected IDs again before sending.
 Names and `@room` in the text do not add any mentions or notify the room.
 Client push settings and room encryption determine whether and how a named person receives an alert.
 Oversized bodies use MindRoom's standard sidecar transport, with `m.mentions` preserved on the `m.file` preview.

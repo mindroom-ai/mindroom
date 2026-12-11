@@ -100,6 +100,7 @@ def test_a_route_reads_the_room_as_set_up(plugin: LoadedPlugin) -> None:
         "direct": False,
         "admin": True,
         "history": "joined",
+        "human_members": {ALICE: "Alice", BOB: "Bob"},
         "agents": ["helper"],
         "thread_mode": None,
     }
