@@ -65,6 +65,7 @@ from mindroom.tool_system.runtime_context import DetachedToolRuntime, tool_execu
 from mindroom.tool_system.tool_access import InvalidToolArgumentsError, validate_tool_arguments
 from mindroom.tool_system.tool_calls import sanitize_failure_text
 from mindroom.tool_system.tool_function import (
+    OUTPUT_PATH_ARGUMENT,
     ToolGate,
     ToolOutcome,
     check_turn_restrictions,
@@ -1317,6 +1318,11 @@ _SHELL_COMMAND = ScriptToolGrant("shell", "run_shell_command")
 def _validate_script_check_tool_arguments(prepared: _PreparedExecution, arguments: dict[str, object]) -> None:
     function = prepared.function
     schema = function.parameters
+    if function.output_file_policy is not None and OUTPUT_PATH_ARGUMENT in arguments:
+        properties = schema.get("properties", {})
+        if isinstance(properties, Mapping) and OUTPUT_PATH_ARGUMENT not in properties:
+            # The installed wrapper owns validation of this argument, even when it isn't advertised.
+            schema = {**schema, "properties": {**properties, OUTPUT_PATH_ARGUMENT: True}}
     entrypoint = prepared.toolkit.functions.get(function.name)
     # Inspect the original signature: a worker stand-in can take **kwargs even when the tool cannot.
     if (

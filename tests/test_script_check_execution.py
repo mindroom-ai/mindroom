@@ -709,6 +709,30 @@ async def test_script_check_classifies_only_the_escaping_tool_rejection(
             assert h.trig_store.list_firings(trigger_id=rule.trigger_id) == []
 
 
+@pytest.mark.parametrize("runtime", [pytest.param("worker", marks=_LINUX_ONLY), "monty"])
+@pytest.mark.asyncio
+async def test_script_check_accepts_hidden_output_path(tmp_path: Path, runtime: ScriptCheckRuntime) -> None:
+    """The broker accepts the output wrapper's hidden argument without advertising it on read_file."""
+    source = """\
+def check():
+    tool("filesystem.read_file", path="input.txt", mindroom_output_path="saved.txt")
+"""
+    async with _live_harness(tmp_path, tools=["triggers", "script", "filesystem"], runtime=runtime) as h:
+        grant = ScriptToolGrant("filesystem", "read_file")
+        resolved = resolve_current_script_tool(h.ctx, grant, run_kind="script_check")
+        assert resolved is not None
+        assert resolved.function.output_file_policy is not None
+        assert "mindroom_output_path" not in resolved.function.parameters["properties"]
+
+        workspace = h.ctx.agent_workspace_root(create=True)
+        (workspace / "input.txt").write_text("sample watch output\n", encoding="utf-8")
+        rule = _create_live_rule(h, "sc_hidden_output_path", source, runtime=runtime)
+        assert await h.service._poll_script_checks_once() == 0
+        checkpoint = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+        assert checkpoint.last_error_code is None, checkpoint.last_error_message
+        assert "sample watch output" in (workspace / "saved.txt").read_text(encoding="utf-8")
+
+
 @pytest.mark.asyncio
 async def test_monty_catches_clean_tool_argument_error_and_classifies_local_validation_error(tmp_path: Path) -> None:
     """A rejected tool call is catchable as a plain RuntimeError, even for a local compat-keyword rejection."""
