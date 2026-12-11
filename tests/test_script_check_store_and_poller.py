@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import re
 import sqlite3
+import sys
 import traceback
 from contextlib import closing
 from threading import Event
@@ -347,6 +348,25 @@ def test_validate_source_reports_missing_import_at_runtime_reference() -> None:
 
 
 @pytest.mark.parametrize(
+    ("source", "line"),
+    [
+        ("def check() -> Optional[dict]: return None", 1),
+        ("def helper(value: Optional[int]): pass\ndef check(): pass", 1),
+        ("value: Optional[int] = None\ndef check(): pass", 1),
+        ("def check():\n    class C:\n        value: Optional[int] = None", 3),
+    ],
+    ids=["return", "parameter", "module", "class-nested-in-function"],
+)
+def test_validate_source_checks_eager_annotations(source: str, line: int) -> None:
+    """Under Python 3.13 these annotations are evaluated when the definition executes."""
+    if sys.version_info >= (3, 14):
+        assert validate_script_check_source(source.encode())[0] == source
+    else:
+        with pytest.raises(ValueError, match=rf"Line {line}: undefined name 'Optional'.*import Optional"):
+            validate_script_check_source(source.encode())
+
+
+@pytest.mark.parametrize(
     "source",
     [
         "def check():\n    ys = [(last := x) for x in range(3)]\n    return ys, last",
@@ -354,6 +374,7 @@ def test_validate_source_reports_missing_import_at_runtime_reference() -> None:
         "def check():\n    y = 1\n    def inner():\n        nonlocal y\n        global x\n        x = y\n    inner()\n    return x",
         "class C:\n    x = 1\n    y = x\n    def method(self): return self.y\ndef check(): return C().method()",
         "from __future__ import annotations\ntype X = Unknown\nx: X\ndef check() -> Later: return agent('coder')",
+        "type X = Unknown\ndef check():\n    x: X",
         "def helper():\n    from datetime import datetime\n    return datetime.now()\n"
         "def check():\n    résumé = None; last_seen: (\n        datetime\n    )\n    return helper()",
         "from helpers import *\ndef check(): return from_helpers()",

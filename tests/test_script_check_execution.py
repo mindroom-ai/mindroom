@@ -82,7 +82,7 @@ from mindroom.script_runs.launch_contract import (
 from mindroom.script_runs.manager import ScriptRunManager, ScriptRunManagerError
 from mindroom.script_runs.models import ScriptCallState, ScriptRunRecord, ScriptRunState, ScriptToolGrant, utc_timestamp
 from mindroom.script_runs.policy import resolve_current_script_tool
-from mindroom.script_runs.reasons import PROCESS_EXIT_OBSERVED, SUPERVISOR_UNAVAILABLE
+from mindroom.script_runs.reasons import MAX_RUNTIME_EXCEEDED, PROCESS_EXIT_OBSERVED, SUPERVISOR_UNAVAILABLE
 from mindroom.script_runs.store import ScriptRunStore, ScriptRunStoreError, mint_script_capability
 from mindroom.script_runs.transport import GatewayTransportError, ScriptGatewayTransport
 from mindroom.script_runs.worker_client import ScriptWorkerClient
@@ -736,6 +736,57 @@ def check():
         checkpoint = h.trig_store.get_script_check_checkpoint("sc_shell")
         assert checkpoint is not None
         assert (checkpoint.last_error_code, checkpoint.state) == (None, {"exit_code": 3})
+
+
+@pytest.mark.parametrize("denial", ["approval_required", "tool_denied"])
+@pytest.mark.parametrize(
+    ("submitted", "timed_out", "cancellation_reason", "infra_error"),
+    [
+        pytest.param(False, True, None, "timeout", id="watchdog-timeout"),
+        pytest.param(True, False, MAX_RUNTIME_EXCEEDED, "timeout", id="worker-timeout"),
+        pytest.param(False, False, None, "process_exited_without_result", id="missing-result"),
+        pytest.param(True, False, None, None, id="completed"),
+    ],
+)
+def test_sticky_denial_cannot_wake_on_terminal_infrastructure_failure(
+    denial: str,
+    *,
+    submitted: bool,
+    timed_out: bool,
+    cancellation_reason: str | None,
+    infra_error: str | None,
+) -> None:
+    """Timeouts and missing results stay passive; a completed check with a denial still fails closed."""
+    final = ScriptRunRecord(
+        run_id="script-tick",
+        agent_name="coder",
+        owner_user_id=_OWNER,
+        room_id=_ROOM,
+        source_digest=_DIGEST,
+        grants=(),
+        token_hash=mint_script_capability()[1],
+        state=ScriptRunState.EXITED,
+        exit_code=0,
+        cancellation_reason=cancellation_reason,
+    )
+    slot = ScriptCheckTickSlot(
+        source=_SRC,
+        source_digest=_DIGEST,
+        initial_state={},
+        approval_denied=denial == "approval_required",
+        tool_denied=denial == "tool_denied",
+        denial_error="Blocked tool call.",
+        submitted=submitted,
+        result={"title": "Unexpected match"} if submitted else None,
+        state={"changed": True} if submitted else None,
+        state_changed=submitted,
+    )
+    outcome = sc_mod._evaluate_outcome(final.run_id, slot, None if timed_out else final, timed_out=timed_out)
+    assert (outcome.status, outcome.error_code) == ("error", infra_error or denial)
+    assert outcome.result is None
+    assert outcome.state is None
+    assert outcome.error_code is not None
+    assert is_deterministic_script_check_failure(outcome.error_code, outcome.error_message) == (infra_error is None)
 
 
 @pytest.mark.parametrize("distinct_error", [None, SUPERVISOR_UNAVAILABLE], ids=["mirrored-output", "supervisor-error"])

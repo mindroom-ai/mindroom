@@ -8,6 +8,7 @@ import difflib
 import hashlib
 import json
 import symtable
+import sys
 from dataclasses import dataclass
 from itertools import accumulate
 from typing import TYPE_CHECKING, Any, Literal, NoReturn
@@ -158,7 +159,7 @@ def validate_script_check_source(source_bytes: bytes) -> tuple[str, str]:
         _reject("script_check source must not be empty")
     try:
         tree = ast.parse(source_text, filename="<script_check>")
-        compile(tree, "<script_check>", "exec")
+        compile(tree, "<script_check>", "exec", dont_inherit=True)
     except (SyntaxError, ValueError) as exc:
         msg = f"Invalid Python syntax in script_check source: {exc}"
         raise ValueError(msg) from exc
@@ -244,7 +245,7 @@ def _validate_defined_names(source_text: str, tree: ast.Module) -> None:
     annotations: list[ast.expr] = []
     loads = [
         node
-        for node in _walk_without_annotations(tree, annotations)
+        for node in _walk_without_unevaluated_annotations(tree, annotations)
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
     ]
     module = symtable.symtable(_without_annotation_expressions(source_text, annotations), "<script_check>", "exec")
@@ -284,24 +285,35 @@ def _validate_defined_names(source_text: str, tree: ast.Module) -> None:
         _reject(f"Line {line}: undefined name {name!r}. {hint} Pre-bound globals: json, state, tool.")
 
 
-def _walk_without_annotations(tree: ast.Module, annotations: list[ast.expr]) -> Iterator[ast.AST]:
-    pending: list[ast.AST] = [tree]
+def _walk_without_unevaluated_annotations(tree: ast.Module, annotations: list[ast.expr]) -> Iterator[ast.AST]:
+    deferred = sys.version_info >= (3, 14) or any(
+        isinstance(stmt, ast.ImportFrom)
+        and stmt.level == 0
+        and stmt.module == "__future__"
+        and any(alias.name == "annotations" for alias in stmt.names)
+        for stmt in tree.body
+    )
+    pending: list[tuple[ast.AST, bool]] = [(tree, False)]
     while pending:
-        node = pending.pop()
+        node, in_function = pending.pop()
         yield node
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            in_function = True
+        elif isinstance(node, ast.ClassDef):
+            in_function = False
         for field, value in ast.iter_fields(node):
-            if (
-                (field == "annotation" and isinstance(node, (ast.AnnAssign, ast.arg)))
-                or (field == "returns" and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)))
-                or (field == "value" and isinstance(node, ast.TypeAlias))
-            ):
+            annotation_field = (field == "annotation" and isinstance(node, ast.AnnAssign | ast.arg)) or (
+                field == "returns" and isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+            )
+            skip_annotation = annotation_field and (deferred or (in_function and isinstance(node, ast.AnnAssign)))
+            if skip_annotation or (field == "value" and isinstance(node, ast.TypeAlias)):
                 if isinstance(value, ast.expr):
                     annotations.append(value)
                 continue
             if isinstance(value, ast.AST):
-                pending.append(value)
+                pending.append((value, in_function))
             elif isinstance(value, list):
-                pending.extend(child for child in value if isinstance(child, ast.AST))
+                pending.extend((child, in_function) for child in value if isinstance(child, ast.AST))
 
 
 def _without_annotation_expressions(source: str, annotations: list[ast.expr]) -> str:

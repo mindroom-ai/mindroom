@@ -170,15 +170,16 @@ def _evaluate_outcome(
     *,
     timed_out: bool,
 ) -> ScriptCheckTickOutcome:
+    # Terminal infrastructure failures stay passive even if a tool was denied earlier in the tick.
     error_code = (
-        "approval_required"
-        if slot.approval_denied
-        else "tool_denied"
-        if slot.tool_denied
-        else "timeout"
+        "timeout"
         if timed_out or (final is not None and final.cancellation_reason == MAX_RUNTIME_EXCEEDED)
         else "process_exited_without_result"
         if not slot.submitted
+        else "approval_required"
+        if slot.approval_denied
+        else "tool_denied"
+        if slot.tool_denied
         else classify_script_check_error_code(slot.error, call_rejected=slot.call_rejected)
         if slot.error is not None
         else None

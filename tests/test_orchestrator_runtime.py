@@ -2053,7 +2053,7 @@ class TestAgentBot(AgentBotTestBase):
         self,
         tmp_path: Path,
     ) -> None:
-        """Shutdown should let the embedded API server run its own cleanup before teardown."""
+        """Fence script checks before the embedded API drains, then tear down the orchestrator."""
         reset_runtime_state()
         api_shutdown_started = asyncio.Event()
         api_allow_finish = asyncio.Event()
@@ -2111,8 +2111,8 @@ class TestAgentBot(AgentBotTestBase):
             )
             try:
                 await asyncio.wait_for(api_shutdown_started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
-                await asyncio.sleep(0)
-                await asyncio.sleep(0)
+                await _await_until(lambda: mock_orchestrator.reactive_triggers.begin_shutdown.called)
+                mock_orchestrator.stop.assert_not_awaited()
                 assert not main_task.done()
                 assert not api_cancelled.is_set()
                 api_allow_finish.set()
