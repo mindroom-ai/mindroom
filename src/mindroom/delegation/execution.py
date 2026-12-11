@@ -77,6 +77,7 @@ from mindroom.response_turn import (
     pending_approval_requirements,
 )
 from mindroom.run_storage import RunStorage, TerminalRecord
+from mindroom.run_telemetry import prior_approval_provider_calls
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.lanes import run_session_storage_operation
@@ -466,6 +467,7 @@ async def _execute_child(
     )
     toolkit_owners = tool_owners_by_agent(build)
     validate_approval_tool_owners(toolkit_owners, approved_calls, pending_approval_requirements(persisted))
+    observation.earlier_calls = await prior_approval_provider_calls(persisted, store)
     runner = ResumeRunner(
         build=build,
         config=config,
@@ -476,6 +478,7 @@ async def _execute_child(
         # A job asks for its child's approvals and resumes each paused row once, so nothing settles from that row and
         # the resume checkpoints as the child's fresh run does: a crash then keeps its work for its continuation.
         checkpoints=job_owns_execution(),
+        prior_provider_calls=observation.earlier_calls,
     )
     with tool_runtime_context(child_tool_runtime_context(context, child, config=config)):
         response = await _continue_child(
@@ -507,6 +510,7 @@ async def _execute_child(
                 requested_model_name=decision.continuation.requested_model_name,
             )
             spent = {} if response.metrics is None else {response.run_id: response.metrics}
+            observation.earlier_calls = (*observation.earlier_calls, *response.provider_calls)
             return await _start_child_envelope(
                 child,
                 observation,

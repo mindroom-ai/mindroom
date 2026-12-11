@@ -114,7 +114,7 @@ It reports context usage, cache warmth, step and tool counts, active time, and k
 With automatic compaction off, the meter appears only when a prior usage report can size the next request.
 On models with [long-context pricing](models.md#long-context-pricing), it can also show `near >100k (5x)` from 80% of a pricing threshold, or `tier >100k (5x)` after exceeding it.
 These are estimates, not compaction triggers, and the meter is omitted if adding it would itself cross a pricing threshold.
-The meter is also omitted when the model can fail over to a route with long-context pricing, since that route can size the same request differently.
+This check includes optional input and uses the fallback route’s own estimate if the request fails over.
 
 ### Compacted history and redaction
 

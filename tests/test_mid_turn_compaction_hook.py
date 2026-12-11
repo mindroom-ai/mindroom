@@ -610,21 +610,17 @@ async def test_auto_disabled_meter_requires_an_anchor_and_reports_the_budget_cou
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tiered_fallback", [True, False], ids=["tiered", "flat"])
+@pytest.mark.parametrize("route", ["tiered-fallback", "flat-fallback", "primary"])
 async def test_meter_does_not_push_a_fallback_over_its_lower_pricing_cliff(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    tiered_fallback: bool,
+    route: str,
 ) -> None:
-    """A notice that fits under the primary's cliff must not move a failover request over its own cliff."""
+    """A tiered backup must not suppress the primary meter or let the notice raise failover spend."""
     primary_tier = ModelPricingTier(above_input_tokens=2000, input=5, output=5)
     primary_pricing = ModelPricing(input=1, output=1, tiers=[primary_tier])
-    fallback_pricing = ModelPricing(
-        input=1,
-        output=1,
-        tiers=[ModelPricingTier(above_input_tokens=1000, input=5, output=5)] if tiered_fallback else [],
-    )
+    backup_tier = ModelPricingTier(above_input_tokens=1000, input=5, output=5)
+    fallback_pricing = ModelPricing(input=1, output=1, tiers=[] if route == "flat-fallback" else [backup_tier])
     config, paths = _make_config(
         tmp_path,
         defaults_compaction=CompactionConfig(enabled=False),
@@ -639,7 +635,10 @@ async def test_meter_does_not_push_a_fallback_over_its_lower_pricing_cliff(
         raise RateLimited(msg, provider="OpenAI", code=QUOTA_EXHAUSTED)
 
     primary = ScriptedModel(
-        [calls(tool_call("probe", "first"), metrics=usage(100, 1)), [Await(fail)]],
+        [
+            calls(tool_call("probe", "first"), metrics=usage(100, 1)),
+            answer("primary answer") if route == "primary" else [Await(fail)],
+        ],
         identity=model_identity(config.models["default"]),
     )
     fallback = ScriptedModel([answer("fallback answer")], identity=model_identity(config.models["backup"]))
@@ -654,8 +653,16 @@ async def test_meter_does_not_push_a_fallback_over_its_lower_pricing_cliff(
         partial(
             fallback_stream,
             model_name="default",
-            chain=(ChainModel("backup", 4000, lambda: fallback, "meter-backup"),),
-            cooldown_key="meter-primary",
+            chain=(
+                ChainModel(
+                    "backup",
+                    4000,
+                    lambda: fallback,
+                    f"meter-backup-{route}",
+                    tuple(tier.above_input_tokens for tier in fallback_pricing.tiers),
+                ),
+            ),
+            cooldown_key=f"meter-primary-{route}",
         ),
     )
     _, record = await collect(
@@ -669,11 +676,65 @@ async def test_meter_does_not_push_a_fallback_over_its_lower_pricing_cliff(
         ),
     )
 
-    assert record.content == "fallback answer"
-    [sent] = fallback.requests
-    assert fallback.request_tokens(sent) == (1000 if tiered_fallback else 1001)
-    if not tiered_fallback:
-        assert "near >2k (5x)" in unescape(sent.messages[-1].get_content_string())
+    assert "near >2k (5x)" in unescape(primary.requests[-1].messages[-1].get_content_string())
+    if route == "primary":
+        assert record.content == "primary answer"
+        assert not fallback.requests
+    else:
+        assert record.content == "fallback answer"
+        [sent] = fallback.requests
+        assert fallback.request_tokens(sent) == (1000 if route == "tiered-fallback" else 1001)
+    assert any(is_context_gauge_message(message) for message in record.messages or ()) is (route != "tiered-fallback")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mail_tokens", [100, 25], ids=["at-cliff", "safe"])
+async def test_meter_is_checked_after_optional_input_and_never_displaces_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mail_tokens: int,
+) -> None:
+    """Keep optional input in both cases, but keep the meter only if it would not cross a cliff."""
+    config, paths = _make_config(tmp_path, defaults_compaction=CompactionConfig(enabled=False))
+    configured = config.models["default"]
+    configured.pricing = ModelPricing(
+        input=1,
+        output=1,
+        tiers=[ModelPricingTier(above_input_tokens=1000, input=2, output=2)],
+    )
+    mail = Message(role="user", content="Pending peer message")
+
+    async def optional_input(state: LoopState) -> Message | None:
+        return mail if state.request_index == 1 else None
+
+    model = ScriptedModel(
+        [calls(tool_call("probe", "first"), metrics=usage(100, 1)), answer("Done")],
+        identity=model_identity(configured),
+    )
+    original_tokens = model.request_tokens
+
+    def request_tokens(request: ModelRequest, *, start: int = 0) -> int:
+        return original_tokens(
+            replace(request, messages=tuple(m for m in request.messages if m is not mail)),
+            start=start,
+        ) + (mail_tokens if mail in request.messages[start:] else 0)
+
+    monkeypatch.setattr(model, "request_tokens", request_tokens)
+    monkeypatch.setattr(RequestSizer, "size_from_anchor", lambda *_args: RequestSize(tokens=900, reported=True))
+    _, record = await collect(
+        run_agent(
+            spec(model, toolkit(probe)),
+            [Message(role="user", content="Try it.")],
+            ctx=context(),
+            hooks=LoopHooks(before_request=(_run_local_hook(config, paths, model),), optional_input=optional_input),
+            persist=None,
+            request_template=EMPTY_REQUEST,
+        ),
+    )
+
+    assert model.requests[-1].messages[-1] is mail
+    assert mail in (record.messages or ())
+    assert any(is_context_gauge_message(message) for message in record.messages or ()) is (mail_tokens < 100)
 
 
 @pytest.mark.asyncio
@@ -737,7 +798,9 @@ async def test_meter_spend_follows_the_run_scope(
         receive_subagent_cost("known", 0.05)
         receive_subagent_cost("unpriced", None)
         await hook(state)
-        text = state.messages[-1].get_content_string()
+        assert state.request_meter is not None
+        request = await state.request_meter(state.request())
+        text = request.messages[-1].get_content_string()
         if not leader:
             assert " | time 0s/120m 0% (120m left) | cost $0.02/$0.05 40% ($0.03 left; self $0.02," in text
             return

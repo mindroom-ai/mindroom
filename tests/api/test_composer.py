@@ -565,7 +565,15 @@ async def test_billed_rewrite_counts_immediately_and_after_a_restart(api: _Api, 
     """Count reported usage once, without reopening access to paid models while the restart scan is pending."""
     config = api.publish(
         models={
-            "default": _PRIMARY | {"id": api.provider.identity.id, "pricing": {"input": 100, "output": 100}},
+            "default": _PRIMARY
+            | {
+                "id": api.provider.identity.id,
+                "pricing": {
+                    "input": 10,
+                    "output": 10,
+                    "tiers": [{"above_input_tokens": 8, "input": 100, "output": 100}],
+                },
+            },
             "fallback": _PRIMARY,
         },
         budgets={"monthly_limit_usd": 0.0005, "fallback_model": "fallback"},

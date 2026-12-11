@@ -275,6 +275,7 @@ class _AgentAttempt:
     stream_state: _StreamingAttemptState
     # The metadata its run's record stores, including prior attempts' usage and workflow attribution when present.
     metadata: dict[str, Any] | None
+    prior_provider_calls: tuple[ProviderCall, ...] = ()
 
     def partial_snapshot(self) -> TurnPartialSnapshot:
         """Return what an interruption records of this attempt: its partial output, its run id, and its run's input.
@@ -610,6 +611,7 @@ def _begin_attempt(
         run_id=continuation.active_run_id or str(uuid4()),
         stream_state=stream_state,
         metadata=metadata,
+        prior_provider_calls=run.prior_provider_calls,
     )
     return storage, attempt
 
@@ -652,6 +654,7 @@ def _agent_loop_hooks(
     *,
     on_usage_updated: TurnProgressHook | None = None,
     on_login_fallback: Callable[[ModelSelected], None] | None = None,
+    prior_provider_calls: tuple[ProviderCall, ...] = (),
 ) -> LoopHooks:
     """Return the hooks of one agent run: the turn's gate, lifecycle, recorder, and skill capture around the shared set.
 
@@ -678,6 +681,7 @@ def _agent_loop_hooks(
             allow_tool_output_pruning=prepared.prepared_history.allow_tool_output_pruning,
             pruned_tool_output_version=prepared.prepared_history.pruned_tool_output_version,
             on_usage_updated=on_usage_updated,
+            prior_provider_calls=prior_provider_calls,
             on_login_fallback=on_login_fallback if ctx.delegation_depth == 0 else None,
             execution_identity=ctx.execution_identity,
             continue_after_text=run_context.owner_effects.continue_after_text,
@@ -730,6 +734,7 @@ async def _start_agent_run(
         storage,
         on_usage_updated=on_usage_updated,
         on_login_fallback=on_login_fallback,
+        prior_provider_calls=attempt.prior_provider_calls,
     )
     minimal = build.surface.mode == "minimal"
     cli = not turn_disallows_tools() and (minimal or build.surface.cli_shell)
@@ -1468,6 +1473,7 @@ async def run_delegated_child_response(
         persist_interrupted=False,
         on_attempt_start=on_attempt_start,
         on_requested_model=on_requested_model,
+        prior_provider_calls=observation.earlier_calls if observation is not None and prior_usage else (),
         # The child's settlement adds what its subagents cost to its own.
         subagent_cost=None if observation is None else observation.subagent_cost,
     )

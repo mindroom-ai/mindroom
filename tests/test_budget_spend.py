@@ -323,16 +323,18 @@ def test_spend_prices_usage_recorded_through_session_storage(tmp_path: Path) -> 
     assert snapshot.unpriced_models == ()
 
 
+@pytest.mark.parametrize("evidence", ["partial-attempts", "complete", "partial-requests"])
 def test_spend_charges_a_resumed_run_for_its_requests_this_month(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    evidence: str,
 ) -> None:
     """A run paused last month and resumed this month is charged for its requests made this month."""
     config = _config()
     paths = _paths(tmp_path)
     model = build_model_provider(config, paths, "astra").identity
     started = int(datetime(2026, 9, 24, tzinfo=UTC).timestamp())
-    resumed = int(datetime(2026, 10, 2, tzinfo=UTC).timestamp())
+    resumed = int(datetime(2026, 10, 1, tzinfo=UTC).timestamp())
 
     def request(created_at: int) -> Message:
         return Message(
@@ -372,18 +374,22 @@ def test_spend_charges_a_resumed_run_for_its_requests_this_month(
         )
         run.status = RunStatus.completed
         run.messages = [*run.messages, request(resumed)]
+        if evidence == "partial-requests":
+            run.messages.pop(0)
         run.metrics = metrics(2_000_000)
-        # Only the resumed leg recorded attempts; the dated request rows still cover both legs.
+        # The resumed request answered this month, even though its dispatch was at the end of last month.
+        dispatches = (resumed - 1,) if evidence == "partial-attempts" else (started - 1, resumed - 1)
         run.provider_calls = [
             ProviderCall(
-                provider_attempt_id="resumed-attempt",
+                provider_attempt_id=f"attempt-{dispatch}",
                 provider=model.provider,
                 model_id=model.id,
                 outcome="completed",
-                started_at=resumed,
-                duration_ms=1,
+                started_at=dispatch,
+                duration_ms=1000,
                 tokens=TokenCounts(input_tokens=1_000_000, total_tokens=1_000_000),
-            ),
+            )
+            for dispatch in dispatches
         ]
         clock.setattr("mindroom.session_storage.store.time", lambda: resumed)
         persist_runs(storage, session, run)

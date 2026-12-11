@@ -13792,6 +13792,7 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.delegation.execution"
 depends_on = [
+    "mindroom.run_telemetry",
     "mindroom.agent_loop",
     "mindroom.delegation.audit",
     "mindroom.delegation.steering",
@@ -14174,6 +14175,7 @@ visibility = ["mindroom.providers.anthropic.prompt_cache", "mindroom.providers.c
 [[modules]]
 path = "mindroom.providers.registry"
 depends_on = [
+    "mindroom.budgets.pricing",
     "mindroom.requester_identity",
     "mindroom.providers.identity",
     "mindroom.token_counting.families",
@@ -17273,8 +17275,6 @@ visibility = ["mindroom.history.manual", "mindroom.history.summarizer"]
 [[modules]]
 path = "mindroom.history.mid_turn_compaction"
 depends_on = [
-    "mindroom.config.models",
-    "mindroom.providers.identity",
     "mindroom.budgets.pricing",
     "mindroom.budgets.run_budget",
     "mindroom.run_telemetry",

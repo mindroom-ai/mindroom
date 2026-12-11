@@ -279,6 +279,7 @@ def _leader_run(
     on_login_fallback: Callable[[ModelSelected], None] | None = None,
     continue_after_text: tuple[ContinueAfterTextHook, ...] = (),
     model_call_budget: ModelCallBudget | None = None,
+    prior_provider_calls: tuple[ProviderCall, ...] = (),
 ) -> LeaderRun:
     """Return how the leader of one prepared turn runs; a fold lands in the scope only when this request replays it."""
     history = prepared.prepared_history
@@ -302,6 +303,7 @@ def _leader_run(
                 continue_after_text=continue_after_text,
                 on_login_fallback=on_login_fallback,
                 model_call_budget=model_call_budget,
+                prior_provider_calls=prior_provider_calls,
             ),
         ),
         request_template=with_native_history(
@@ -790,6 +792,7 @@ class _TeamTurn:
             continue_after_text=owner_effects.continue_after_text,
             on_login_fallback=attempt.login_fallback.note,
             model_call_budget=run.model_call_budget,
+            prior_provider_calls=run.prior_provider_calls,
         )
         request_context = self.request_log_context(
             prompt=continuation_state.active_prompt,

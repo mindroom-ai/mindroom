@@ -63,6 +63,7 @@ class ChainModel:
     context_window: int | None
     build: Callable[[], ModelProvider]
     cooldown_key: str
+    pricing_thresholds: tuple[int, ...] = ()
 
 
 def _follows_fallback(messages: Sequence[Message]) -> bool:
@@ -165,6 +166,33 @@ def _fits(provider: ModelProvider, request: ModelRequest, context_window: int | 
     return context_window is None or provider.request_tokens(request) <= context_window
 
 
+def _without_unsafe_meter(provider: ModelProvider, request: ModelRequest, member: ChainModel) -> ModelRequest:
+    if request.meter_notice_id is None or not member.pricing_thresholds:
+        return request
+    bare = request.without_meter_notice()
+    base = provider.request_tokens(bare)
+    if any(base <= threshold for threshold in member.pricing_thresholds):
+        metered = provider.request_tokens(request)
+        if any(base <= threshold < metered for threshold in member.pricing_thresholds):
+            return bare
+    return request
+
+
+def _fit_fallback_request(provider: ModelProvider, sent: ModelRequest, member: ChainModel) -> ModelRequest | None:
+    candidates = (
+        (sent, sent.without_optional_tail()) if sent.optional_tail_id and not sent.requires_optional_tail else (sent,)
+    )
+    for request in candidates:
+        candidate = _without_unsafe_meter(provider, request, member)
+        if _fits(provider, candidate, member.context_window):
+            return candidate
+        # Try without the advisory notice before dropping the request's optional input.
+        bare = candidate.without_meter_notice()
+        if bare is not candidate and _fits(provider, bare, member.context_window):
+            return bare
+    return None
+
+
 async def _sendable(
     member: ChainModel,
     request: ModelRequest,
@@ -190,10 +218,7 @@ async def _sendable(
             from_mode=primary_structured_output,
             to_mode=provider.capabilities.structured_output,
         )
-        fits = await asyncio.to_thread(_fits, provider, sent, member.context_window)
-        if not fits and sent.optional_tail_id is not None and not sent.requires_optional_tail:
-            sent = sent.without_optional_tail()
-            fits = await asyncio.to_thread(_fits, provider, sent, member.context_window)
+        sent = await asyncio.to_thread(_fit_fallback_request, provider, sent, member)
     except Exception as error:
         logger.warning(
             "model_fallback_skipped",
@@ -203,7 +228,7 @@ async def _sendable(
             error=redact_sensitive_text(str(error), max_length=500),
         )
         return None
-    if not fits:
+    if sent is None:
         logger.warning("model_fallback_skipped", model=member.name, reason="context_window")
         return "context_window"
     return provider, sent
@@ -220,9 +245,13 @@ def _check_terminal_context_rejection(event: TurnCompleted, provider: ModelProvi
     raise ContextWindowExceeded(msg, provider=provider.identity.provider, provider_code=event.raw_stop_reason)
 
 
-def _fallback_turn(event: TurnCompleted, model_name: str, *, omitted_optional_tail: bool) -> TurnCompleted:
+def _fallback_turn(event: TurnCompleted, model_name: str, request: ModelRequest, sent: ModelRequest) -> TurnCompleted:
     event.message.meta = replace(event.message.meta, attempt_rewritten=True, fallback_model=model_name)
-    return replace(event, omitted_optional_tail=True) if omitted_optional_tail else event
+    return replace(
+        event,
+        omitted_optional_tail=request.optional_tail_id is not None and sent.optional_tail_id is None,
+        omitted_meter_notice=request.meter_notice_id is not None and sent.meter_notice_id is None,
+    )
 
 
 def _in_turn(primary: ChainModel, chain: Sequence[ChainModel]) -> list[ChainModel]:
@@ -299,11 +328,7 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
                     if not is_fallback or not isinstance(event, TurnCompleted):
                         yield event
                         continue
-                    yield _fallback_turn(
-                        event,
-                        member.name,
-                        omitted_optional_tail=request.optional_tail_id is not None and sent.optional_tail_id is None,
-                    )
+                    yield _fallback_turn(event, member.name, request, sent)
         except AIPolicyError:
             # Eligibility can change again while this fallback prepares or retries its request.
             if not is_fallback or committed:

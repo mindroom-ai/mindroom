@@ -45,6 +45,7 @@ if TYPE_CHECKING:
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelRequest, ModelSelected
     from mindroom.llm.runs import AnyRunRecord, RunRecord
+    from mindroom.llm.usage import ProviderCall
     from mindroom.run_storage import RunStorage
 
 type ResumeEvents = Callable[[RunEvent], None]
@@ -277,6 +278,7 @@ class ResumeRunner:
     on_usage_updated: Callable[[AnyRunRecord, Sequence[Message]], None] | None = None
     """Receives the live record and messages as the resumed run's usage, model, or tool calls advance."""
     on_login_fallback: Callable[[ModelSelected], None] | None = None
+    prior_provider_calls: tuple[ProviderCall, ...] = ()
 
     @cached_property
     def _replay_plan(self) -> ResolvedReplayPlan:
@@ -317,6 +319,7 @@ class ResumeRunner:
                 continue_after_text=self.continue_after_text,
                 on_usage_updated=_note_usage if on_usage is not None else None,
                 on_login_fallback=self.on_login_fallback,
+                prior_provider_calls=self.prior_provider_calls,
                 pruned_tool_output_version=offered_tool_output_version(self.build.spec),
             ),
             steering=self.steering,

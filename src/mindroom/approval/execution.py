@@ -404,6 +404,7 @@ async def _continue_persisted_agent(  # noqa: C901, PLR0912, PLR0915 - settle th
         turn_recorder=turn_recorder,
         on_usage_updated=on_usage_updated,
         on_login_fallback=login_fallback.note,
+        prior_provider_calls=storage.telemetry.earlier_calls if storage.telemetry is not None else (),
     )
     native_events, driver_calls = resume_from_approval(persisted, continuation.calls, runner)
     events = drive_delegation_stream(

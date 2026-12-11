@@ -22,7 +22,7 @@ from mindroom.api.app_state import app_state
 from mindroom.api.composer_access import authorize_composer_user
 from mindroom.api.config_lifecycle import bind_current_request_snapshot
 from mindroom.budgets.monitor import budget_model, is_priced_model
-from mindroom.budgets.pricing import model_prices, price_run_usage
+from mindroom.budgets.pricing import cost_usd, model_prices, price_run_usage
 from mindroom.config.models import fallback_references
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.helper_usage import record_system_usage
@@ -238,13 +238,25 @@ class _Editor:
     async def record_usage(self, usage: HelperUsage, started_at: datetime) -> None:
         await record_system_usage(usage, runtime_paths=self.paths, kind="composer_edit", requester_id=self.requester_id)
         if self.monitor is not None and self.config.budgets is not None:
-            cost, _, _ = price_run_usage(
-                usage.metrics,
-                usage.provider_calls,
-                model_provider=usage.provider,
-                model_id=usage.model,
-                prices=model_prices(self.config),
-            )
+            prices = model_prices(self.config)
+            if (
+                not usage.provider_calls
+                and len(usage.requests) == 1
+                and (request := usage.requests[0]).metrics.reported
+                and request.metrics.tokens == usage.metrics.tokens
+                and usage.provider is not None
+                and usage.model is not None
+                and (priced := prices.get((usage.provider, usage.model))) is not None
+            ):
+                cost = cost_usd(request.metrics.tokens, priced)
+            else:
+                cost, _, _ = price_run_usage(
+                    usage.metrics,
+                    usage.provider_calls,
+                    model_provider=usage.provider,
+                    model_id=usage.model,
+                    prices=prices,
+                )
             self.monitor.response_finished(self.requester_id, cost, started_at)
 
 

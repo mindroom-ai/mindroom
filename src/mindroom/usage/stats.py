@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict, deque
 from dataclasses import asdict, dataclass, replace
 from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
@@ -25,11 +26,12 @@ from mindroom.usage.stats_storage import (
 from mindroom.usage.storage import SYSTEM_USAGE_ENTITY, stored_token_counts
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping
+    from collections.abc import Callable, Iterable, Mapping, Sequence
 
     from mindroom.budgets.pricing import PricedModel
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.llm.usage import ProviderCall
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.usage.storage import UsageKind
 
@@ -476,7 +478,10 @@ class _DailyUsageAccumulator:
         *,
         source_path: str,
     ) -> None:
-        requests = _reconciled_provider_totals(run, models) or _reconciled_request_totals(run, totals, models)
+        retained = _retained_request_totals(run, models)
+        requests = _reconciled_provider_totals(run, models, retained or [])
+        if requests is None and retained is not None and _requests_reconcile(retained, totals, models):
+            requests = retained
         if requests is not None:
             counted_models: set[tuple[str, str]] = set()
             for index, (created_at, model_key, request_totals) in enumerate(
@@ -563,8 +568,8 @@ class _RequestUsageAccumulator:
             # Usage stored before per-run snapshots has no request detail.
             self.unavailable_sources.add(row.source.path_label)
         for run, totals, models in entries:
-            requests = _reconciled_request_totals(run, totals, models)
-            if requests is None:
+            requests = _retained_request_totals(run, models)
+            if requests is None or not _requests_reconcile(requests, totals, models):
                 self.unavailable_sources.add(row.source.path_label)
             else:
                 self.requests.extend(
@@ -597,15 +602,24 @@ class _RequestUsageAccumulator:
         )
 
 
+type _DatedRequest = tuple[int | float, tuple[str, str], TokenCounts]
+
+
 def _reconciled_provider_totals(
     run: UsageRunNode,
     models: Mapping[tuple[str, str], TokenCounts],
-) -> list[tuple[int | float, tuple[str, str], TokenCounts]] | None:
-    """Use attempt boundaries only when the observed counters account for every model's retained usage."""
+    retained: list[_DatedRequest],
+) -> list[_DatedRequest] | None:
+    """Use attempt boundaries, keeping completion dates for matching ordinary request rows."""
+    if not run.provider_calls:
+        return None
+    dates: defaultdict[tuple[tuple[str, str], TokenCounts], deque[int | float]] = defaultdict(deque)
+    for created_at, key, tokens in sorted(retained, key=lambda row: row[0]):
+        dates[key, tokens].append(created_at)
+    calls = {call.provider_attempt_id: call for call in run.provider_calls}
     by_model: dict[tuple[str, str], TokenCounts] = {}
     requests = []
-    calls = {call.provider_attempt_id: call for call in run.provider_calls or ()}
-    for call in calls.values():
+    for call in sorted(calls.values(), key=lambda call: call.started_at):
         if call.tokens is None or call.tokens == TokenCounts():
             continue
         if call.model_id is None:
@@ -616,21 +630,33 @@ def _reconciled_provider_totals(
         except (OverflowError, OSError, ValueError):
             return None
         by_model[key] = by_model.get(key, TokenCounts()) + call.tokens
-        requests.append((call.started_at, key, call.tokens))
-    return requests if requests and by_model == models else None
+        requests.append((_request_date(call, dates.get((key, call.tokens))), key, call.tokens))
+    if not requests or by_model != models:
+        return None
+    # When the sources describe the same requests, use their retained dates regardless of dispatch timing.
+    if Counter((key, tokens) for _, key, tokens in requests) == Counter((key, tokens) for _, key, tokens in retained):
+        return retained
+    return requests
 
 
-def _reconciled_request_totals(
+def _request_date(call: ProviderCall, matches: deque[int | float] | None) -> int | float:
+    if call.outcome == "completed" and matches:
+        # With incomplete coverage, match only within the attempt. Message timestamps round down to whole seconds.
+        while matches and matches[0] < int(call.started_at):
+            matches.popleft()
+        if matches and matches[0] <= call.started_at + call.duration_ms / 1000:
+            return matches.popleft()
+    return call.started_at
+
+
+def _retained_request_totals(
     run: UsageRunNode,
-    totals: TokenCounts,
     models: Mapping[tuple[str, str], TokenCounts],
-) -> list[tuple[int | float, tuple[str, str], TokenCounts]] | None:
-    """Require complete request counters to match the run and each known model."""
+) -> list[_DatedRequest] | None:
+    """Read dated request counters, including rows from runs with incomplete request coverage."""
     if not run.requests or not models or any("unknown" in key for key in models):
         return None
-    combined = TokenCounts()
-    by_model: dict[tuple[str, str], TokenCounts] = {}
-    requests: list[tuple[int | float, tuple[str, str], TokenCounts]] = []
+    requests: list[_DatedRequest] = []
     try:
         for request in run.requests:
             if request.model_provider is None and request.model is None:
@@ -645,12 +671,21 @@ def _reconciled_request_totals(
             if request_totals is None:
                 return None
             datetime.fromtimestamp(request.created_at, tz=UTC)
-            combined += request_totals
-            by_model[model_key] = by_model.get(model_key, TokenCounts()) + request_totals
             requests.append((request.created_at, model_key, request_totals))
     except (OverflowError, OSError, ValueError):
         return None
-    return requests if combined == totals and by_model == models else None
+    return requests
+
+
+def _requests_reconcile(
+    requests: Sequence[_DatedRequest],
+    totals: TokenCounts,
+    models: Mapping[tuple[str, str], TokenCounts],
+) -> bool:
+    by_model: dict[tuple[str, str], TokenCounts] = {}
+    for _, key, tokens in requests:
+        by_model[key] = by_model.get(key, TokenCounts()) + tokens
+    return by_model == models and sum(by_model.values(), TokenCounts()) == totals
 
 
 @dataclass(slots=True)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from html import unescape
 from time import time
 from typing import TYPE_CHECKING, Literal
@@ -88,7 +88,7 @@ def context_gauge(
     since_last_meter: float = 0.0,
 ) -> Message | None:
     """Return an append-only notice on a new threshold, after three answers, or after two minutes."""
-    if not _can_append(request, model, staged_input=staged_input):
+    if not _can_append(request.without_optional_tail(), model, staged_input=staged_input):
         return None
     price_seen: set[str] | None = set() if pricing is not None and pricing.tiers else None
     periodic_due, seen, boundary = _meter_history(
@@ -143,8 +143,8 @@ def _notice_fits(
     if next_cliff is None:
         return True
     # Include provider framing or merging with the previous user/tool block, not just notice text.
-    start = len(request.messages) - 1
-    with_notice = replace(request, messages=(*request.messages, notice))
+    start = len(request.messages) - 1 - (request.optional_tail_id is not None)
+    with_notice = request.with_meter_notice(notice)
     delta = model.request_tokens(with_notice, start=start) - model.request_tokens(request, start=start)
     return tokens + max(added, delta) <= next_cliff
 

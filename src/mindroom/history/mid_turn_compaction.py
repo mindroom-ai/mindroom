@@ -18,7 +18,6 @@ from uuid import uuid4
 from mindroom.agent_loop.model_loop import SendRequest
 from mindroom.budgets.pricing import model_prices
 from mindroom.budgets.run_budget import current_run_cost_budget, current_wall_time_budget
-from mindroom.config.models import fallback_references
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.helper_usage import get_helper_usage_owner
 from mindroom.history.compaction import (
@@ -63,7 +62,6 @@ from mindroom.llm.messages import (
 )
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.logging_config import get_logger
-from mindroom.providers.identity import model_identity
 from mindroom.run_metadata_keys import (
     AI_RUN_METADATA_KEY,
     PRIOR_USAGE_BY_RUN_METADATA_KEY,
@@ -100,6 +98,7 @@ if TYPE_CHECKING:
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest
     from mindroom.llm.runs import AnyRunRecord
+    from mindroom.llm.usage import ProviderCall
     from mindroom.run_storage import RunStorage
     from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.summary_rows import FoldBasis
@@ -140,7 +139,7 @@ class _MidTurnCompaction:
     on_handoff_folded: Callable[[], None] | None = None
     show_tool_limit: bool = True
     child_limits: Callable[[AnyRunRecord], ChildMeterLimits | None] | None = None
-    last_meter_at: float | None = None
+    earlier_calls: tuple[ProviderCall, ...] = ()
     # Don't retry failed or ineffective automatic folds until a reload or a new hook on approval resume.
     stopped_config: Config | None = None
     _live: tuple[Config, HistoryPreparationInputs, _Policy | None] = field(init=False)
@@ -212,6 +211,7 @@ class _MidTurnCompaction:
             model_id=identity.id,
             started_monotonic=state.started_monotonic,
             include_subagents=owns_turn,
+            earlier_calls=self.earlier_calls,
         )
         wall = current_wall_time_budget()
         budget = current_run_cost_budget()
@@ -235,7 +235,7 @@ class _MidTurnCompaction:
 
     def meter_elapsed(self, state: LoopState) -> float:
         """Time since a meter, even when it was removed by a fold, or since the turn began."""
-        anchor = self.last_meter_at if self.last_meter_at is not None else state.started_monotonic
+        anchor = state.last_meter_at if state.last_meter_at is not None else state.started_monotonic
         return 0.0 if anchor is None else monotonic() - anchor
 
     @cached_property
@@ -244,22 +244,7 @@ class _MidTurnCompaction:
         priced = model_prices(self.config).get((identity.provider, identity.id))
         return priced.pricing if priced is not None else None
 
-    @cached_property
-    def _has_tiered_fallback(self) -> bool:
-        models = self.config.models
-        if self.model_name not in models:
-            return False
-        prices = model_prices(self.config)
-        for name in fallback_references(models, self.model_name):
-            model = models[name]
-            if model.pricing is not None and model.pricing.tiers:
-                return True
-            identity = model_identity(model)
-            if (priced := prices.get((identity.provider, identity.id))) is not None and priced.pricing.tiers:
-                return True
-        return False
-
-    def maybe_emit_gauge(
+    def propose_gauge(
         self,
         state: LoopState,
         request: ModelRequest,
@@ -269,25 +254,33 @@ class _MidTurnCompaction:
         fold_trigger: int | None = None,
         limit: int | None,
     ) -> None:
-        # Failover can render and size this request differently. Don't append a notice we can't price-check there.
-        if self._has_tiered_fallback:
-            return
-        notice = context_gauge(
-            request,
-            size,
-            self.model,
-            warn_trigger=warn_trigger,
-            fold_trigger=fold_trigger,
-            limit=limit,
-            session=scope_fold[1] if (scope_fold := self.scope_fold) is not None else None,
-            pricing=self._pricing,
-            telemetry=lambda: self._meter_telemetry(state),
-            staged_input=bool(state.staged_message_ids),
-            since_last_meter=self.meter_elapsed(state),
-        )
-        if notice is not None:
-            state.messages.append(notice)
-            self.last_meter_at = monotonic()
+        async def add_meter(final: ModelRequest) -> ModelRequest:
+            final_size = size
+            if final.optional_tail_id is not None:
+                # Extend the existing estimate, including its usage anchor, by the actual optional input.
+                start = len(request.messages) - 1
+                delta = await asyncio.to_thread(
+                    lambda: (
+                        self.model.request_tokens(final, start=start) - self.model.request_tokens(request, start=start)
+                    ),
+                )
+                final_size = replace(size, tokens=size.tokens + delta)
+            notice = context_gauge(
+                final,
+                final_size,
+                self.model,
+                warn_trigger=warn_trigger,
+                fold_trigger=fold_trigger,
+                limit=limit,
+                session=scope_fold[1] if (scope_fold := self.scope_fold) is not None else None,
+                pricing=self._pricing,
+                telemetry=lambda: self._meter_telemetry(state),
+                staged_input=bool(state.staged_message_ids),
+                since_last_meter=self.meter_elapsed(state),
+            )
+            return final if notice is None else final.with_meter_notice(notice)
+
+        state.request_meter = add_meter
 
     @property
     def scope_fold(self) -> tuple[ConversationStore, ConversationSession] | None:
@@ -349,6 +342,7 @@ def mid_turn_compaction_hook(
     on_handoff_folded: Callable[[], None] | None = None,
     show_tool_limit: bool = True,
     child_limits: Callable[[AnyRunRecord], ChildMeterLimits | None] | None = None,
+    earlier_calls: tuple[ProviderCall, ...] = (),
 ) -> BeforeRequestHook:
     """Return the pre-request hook that compacts one run's long turn before a request that would exceed its window.
 
@@ -378,6 +372,7 @@ def mid_turn_compaction_hook(
         on_handoff_folded=on_handoff_folded,
         show_tool_limit=show_tool_limit,
         child_limits=child_limits,
+        earlier_calls=earlier_calls,
     )
 
     async def hook(state: LoopState) -> RequestDecision:
@@ -474,7 +469,7 @@ async def _size_request_if_compaction_due(
     warning = plan.trigger_tokens
     if (native := request.native_compaction) is not None and native.threshold is not None:
         warning = native.threshold
-    compaction.maybe_emit_gauge(
+    compaction.propose_gauge(
         state,
         request,
         request_size,
@@ -493,23 +488,19 @@ async def _maybe_emit_meter_without_full_size(
     limit: int | None,
 ) -> None:
     tiered = compaction._pricing is not None and compaction._pricing.tiers
-    if (
-        not state.record.model_calls
-        or compaction._has_tiered_fallback
-        or (
-            not tiered
-            and not should_emit_periodic_meter(
-                request,
-                compaction.model,
-                staged_input=bool(state.staged_message_ids),
-                since_last_meter=compaction.meter_elapsed(state),
-            )
+    if not state.record.model_calls or (
+        not tiered
+        and not should_emit_periodic_meter(
+            request,
+            compaction.model,
+            staged_input=bool(state.staged_message_ids),
+            since_last_meter=compaction.meter_elapsed(state),
         )
     ):
         return
     size = await asyncio.to_thread(compaction._sizer.size_from_anchor, request)
     if size is not None:
-        compaction.maybe_emit_gauge(state, state.request(), size, limit=limit)
+        compaction.propose_gauge(state, state.request(), size, limit=limit)
 
 
 async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> None:

@@ -259,6 +259,23 @@ class ModelRequest:
     prompt_hold_pin: list[dict[str, Any] | None] | None = None
     optional_tail_id: str | None = None
     requires_optional_tail: bool = False
+    # The new advisory notice, not meters already in the replayed prefix.
+    meter_notice_id: str | None = None
+
+    def with_meter_notice(self, notice: Message) -> ModelRequest:
+        """Put a new meter before any optional input, which remains the last message."""
+        at = len(self.messages) - (self.optional_tail_id is not None)
+        return replace(self, messages=(*self.messages[:at], notice, *self.messages[at:]), meter_notice_id=notice.id)
+
+    def without_meter_notice(self) -> ModelRequest:
+        """Drop this request's meter without removing optional input or changing the replay prefix."""
+        if self.meter_notice_id is None:
+            return self
+        return replace(
+            self,
+            messages=tuple(message for message in self.messages if message.id != self.meter_notice_id),
+            meter_notice_id=None,
+        )
 
     def without_optional_tail(self) -> ModelRequest:
         """Drop the optional input, even if another stage has rewritten the surrounding messages."""
@@ -317,6 +334,8 @@ class UsageReported:
     usage: MessageMetrics
     final: bool = True
     sums_attempts: bool = False
+    # Live-only evidence; the settled call goes to the sink, not through this field.
+    in_flight_call: ProviderCall | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -377,6 +396,7 @@ class TurnCompleted:
     stop_reason: StopReason | None = None
     raw_stop_reason: str | None = None
     omitted_optional_tail: bool = False
+    omitted_meter_notice: bool = False
 
     @property
     def context_window_exceeded(self) -> bool:

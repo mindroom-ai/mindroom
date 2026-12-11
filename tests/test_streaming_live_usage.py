@@ -12,7 +12,7 @@ import pytest
 
 from mindroom import reply_lifecycle as rl
 from mindroom.agent_cli.shell_contract import AgentCliShellEnv
-from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks, run_model_loop
+from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks, LoopState, run_model_loop
 from mindroom.agent_loop.spec import RunContext, UnstoredSession
 from mindroom.agent_loop.tools import PreparedTools
 from mindroom.ai_run_metadata import (
@@ -24,6 +24,7 @@ from mindroom.ai_run_metadata import (
 from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.budgets.pricing import model_prices
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
+from mindroom.config.models import ModelPricing, ModelPricingTier
 from mindroom.delegation.cost import SubagentCost, receive_subagent_cost, receiving_subagent_cost
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
 from mindroom.history.types import PreparedHistoryState
@@ -58,6 +59,7 @@ from mindroom.tool_system.authoring import Toolkit
 from mindroom.workflow_constants import WORKFLOW_RECEIPT_PREFIX
 from tests.approval_continuation_helpers import approval_continuation, dispatch_approval
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
+from tests.providers.golden_support import pipeline_provider
 from tests.response_runner_helpers import _plain_request, _target
 from tests.runtime_fixture_helpers import make_matrix_client_mock, runtime_paths_for
 from tests.scripted_agent_helpers import registered_toolkit
@@ -1450,6 +1452,54 @@ async def test_mid_stream_stop_without_usage_on_followup_request_preserves_prior
     assert cancelled_ai_run["usage"]["input_tokens"] == 5_200
     assert cancelled_ai_run["usage"]["output_tokens"] == 100
     assert cancelled_ai_run["tools"] == {"count": 1}
+
+
+@pytest.mark.asyncio
+async def test_live_stream_prices_the_in_flight_attempt_before_it_settles(tmp_path: Path) -> None:
+    """Each report supersedes the previous one; only the final attempt belongs in retained telemetry."""
+    config = streaming_metadata_config(tmp_path, priced=True)
+    config.models["default"].pricing = ModelPricing(
+        input=1,
+        output=1,
+        tiers=[ModelPricingTier(above_input_tokens=100_000, input=5, output=5)],
+    )
+    model = pipeline_provider(
+        ScriptedModel(
+            [
+                [
+                    UsageReported(usage(120_000, 0), final=False),
+                    UsageReported(usage(120_000, 1000), final=False),
+                    *answer("Done", usage(120_000, 2000)),
+                ],
+            ],
+            identity=ModelIdentity(provider="OpenAI", id="gpt-primary"),
+        ),
+    )
+    record = RunRecord(run_id="r", session_id="s", metrics=RunMetrics())
+    progress = ReplyAiRunProgress()
+    amounts = []
+
+    def sample(state: LoopState) -> None:
+        progress.update_from_run(config, model_name="default", record=state.record, messages=state.messages)
+        amounts.append((progress.payload() or {})["cost"]["usd"])
+        if state.request_index == 0:
+            assert not record.provider_calls
+
+    async for _ in run_model_loop(
+        model,
+        [Message(role="user", content="hi")],
+        PreparedTools(functions={}),
+        record=record,
+        run=RunContext(run_id="r", session=UnstoredSession("s")),
+        hooks=LoopHooks(on_usage_updated=sample),
+        max_tool_calls_per_turn=None,
+        request_template=EMPTY_REQUEST,
+    ):
+        pass
+
+    assert amounts == ["0.6", "0.605", "0.61", "0.61"]
+    [settled] = record.provider_calls
+    assert settled.tokens == usage(120_000, 2000).tokens
 
 
 @pytest.mark.asyncio
