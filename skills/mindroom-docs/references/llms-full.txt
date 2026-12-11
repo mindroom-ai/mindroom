@@ -20509,7 +20509,8 @@ Turn restrictions are enforced before tool approval and execution, independently
 Batching and durable job follow-ups combine denials; collection and replay cannot erase them. Delegation, scripts, workflows, and Matrix sends carry the denials forward without the original turn's GitHub exception. Only trusted managed Matrix senders can carry policy metadata.
 
 Headless workflow jobs use an open session’s process-private, in-memory journal with no filesystem path.
-Closing the session discards the job journal but leaves durable workflow records intact.
+Closing the session discards the job journal without deleting workflow records when the caller supplies persistent `storage`.
+With the default `storage=None`, closing also removes the temporary storage root and its workflow records.
 Only the lead can admit jobs, and active work is drained at the end of its send.
 This capability is not inherited by workflow nodes or subagents and does not expose the managed runtime’s execution authorizer.
 The same-thread `watch_pr` exception requires GitHub verification before enqueue, and is bound to the admitted requester, agent, room, thread, and repository allowlist. Execution and persistence both verify the live YAML source, subscriber grant, and unchanged allowlist.
@@ -25538,7 +25539,8 @@ Active jobs are cancelled and drained when the send ends, is interrupted, or is 
 Wait or collect before answering if you need the result.
 `workflow_write(action="cancel", run_id=...)` and `job(action="cancel", job_id=...)` stop the owning job.
 Ended jobs remain accessible to subsequent sends in the same open session.
-The private job journal lives only in memory and is discarded when the session closes; durable workflow records are unaffected.
+The in-memory job journal is discarded when the session closes.
+Pass persistent `storage` to keep workflow records after close; with the default `storage=None`, the temporary storage root and its workflow records are removed.
 Only the same agent and requester in the same conversation can inspect, save, or resume a run. Starting or resuming a workflow frees slots left by crashed hosts across that agent and requester’s conversations, without stopping live runs or granting access to other conversations’ runs.
 A subagent's runs belong to its own conversation, not the lead's.
 The workflow toolkit is not exposed to workflow nodes or Code Mode, and there are no human approvals or `ask_user` calls.

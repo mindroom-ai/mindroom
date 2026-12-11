@@ -266,7 +266,8 @@ Active jobs are cancelled and drained when the send ends, is interrupted, or is 
 Wait or collect before answering if you need the result.
 `workflow_write(action="cancel", run_id=...)` and `job(action="cancel", job_id=...)` stop the owning job.
 Ended jobs remain accessible to subsequent sends in the same open session.
-The private job journal lives only in memory and is discarded when the session closes; durable workflow records are unaffected.
+The in-memory job journal is discarded when the session closes.
+Pass persistent `storage` to keep workflow records after close; with the default `storage=None`, the temporary storage root and its workflow records are removed.
 Only the same agent and requester in the same conversation can inspect, save, or resume a run. Starting or resuming a workflow frees slots left by crashed hosts across that agent and requester’s conversations, without stopping live runs or granting access to other conversations’ runs.
 A subagent's runs belong to its own conversation, not the lead's.
 The workflow toolkit is not exposed to workflow nodes or Code Mode, and there are no human approvals or `ask_user` calls.
