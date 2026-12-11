@@ -26,7 +26,13 @@ from mindroom.delegation.lifecycle import (
 )
 from mindroom.delegation.parent_updates import PARENT_CHANNEL_KEY
 from mindroom.delegation.personas import follow_up_refusal
-from mindroom.delegation.recovery import interrupt_child, paused_for_approval, read_child_run, settled_subagent
+from mindroom.delegation.recovery import (
+    interrupt_child,
+    paused_for_approval,
+    read_child_run,
+    retry_checkpoint_read,
+    settled_subagent,
+)
 from mindroom.delegation.sessions import SubagentSessionError
 from mindroom.delegation.state import (
     APPROVAL_TOOLKITS_KEY,
@@ -98,10 +104,11 @@ async def continued_subagent_job(  # noqa: C901, PLR0911, PLR0912 - one restart 
     for_user = waited_for_user(job)
     if continuations >= _RESTART_CONTINUATION_LIMIT and not (for_user or waited_for_approval(job)):
         return f"restarts already cut it short {continuations + 1} times"
-    child = await _stopped_turn(job, config, runtime_paths)
-    if isinstance(child, str):
-        return child
-    sent, run = await _sent_or_resumed(job, child, config, runtime_paths)
+    with retry_checkpoint_read():
+        child = await _stopped_turn(job, config, runtime_paths)
+        if isinstance(child, str):
+            return child
+        sent, run = await _sent_or_resumed(job, child, config, runtime_paths)
     admission = (
         await workflow_node_admission(child, job.job_id, record=run) if child.workflow_run_id is not None else None
     )

@@ -99,13 +99,6 @@ class BudgetRecovery:
             return None
         scope = run.budget_scope_key
         outer = lookup_workflow_budget_binding(caller[0]) if caller is not None else None
-        previous = lookup_workflow_budget_binding(run.run_id)
-        if previous is not None and (outer is None or previous.budget is outer.budget):
-            if previous.scope_key in (None, scope):
-                return None
-            previous.budget.move_workflow_scope(previous.scope_key, scope)
-            self._register(run, previous.budget, previous.parent_child_id, previous.has_outer_cap)
-            return None  # An epoch move is not a new binding to roll back.
         delegate = caller[1] if caller is not None else running_child_id()
         if outer is not None:
             budget, has_outer_cap = outer.budget, outer.has_outer_cap
@@ -114,6 +107,15 @@ class BudgetRecovery:
         else:
             parent = scope_parent = delegate if budget else None
             has_outer_cap = budget is not None
+        previous = lookup_workflow_budget_binding(run.run_id)
+        if previous is not None and (outer is None or previous.budget is outer.budget):
+            if previous.scope_key in (None, scope):
+                return None
+            if outer is None:
+                parent, has_outer_cap = previous.parent_child_id, previous.has_outer_cap
+            previous.budget.move_workflow_scope(previous.scope_key, scope)
+            self._register(run, previous.budget, parent, has_outer_cap)
+            return None  # An epoch move is not a new binding to roll back.
         standalone = standalone and parent is None and caller is None
         cap = run.max_cost_usd
         if budget is None:
@@ -124,17 +126,12 @@ class BudgetRecovery:
             standalone = True
         elif cap is not None:
             cap = remaining_cost_usd(prior_spend_usd, cap)
-        budget.register_workflow_scope(
-            scope,
-            parent=scope_parent,
-            explicit_cap_usd=cap,
-            standalone=standalone,
-        )
-        if has_outer_cap:
-            _register_receipt_scope(run, budget)
+        budget.register_workflow_scope(scope, parent=scope_parent, explicit_cap_usd=cap, standalone=standalone)
         return self._register(run, budget, scope if standalone and has_outer_cap else parent, has_outer_cap)
 
     def _register(self, run: WorkflowRun, budget: RunCostBudget, parent: str | None, outer: bool) -> object:
+        if outer:
+            _register_receipt_scope(run, budget)
         token = register_workflow_budget(
             run.run_id,
             budget,
@@ -208,7 +205,6 @@ class BudgetRecovery:
             binding = lookup_workflow_budget_binding(run_id)
             if binding is None or binding.scope_key != run.budget_scope_key or binding.budget is not recovered:
                 continue
-            _register_receipt_scope(run, recovered)
             # An epoch move changes the cap scope but can leave the old scope as branch parent.
             inherits_root = run_id == root_id or binding.parent_child_id in (root.scope_key, root.parent_child_id)
             self._register(run, recovered, parent if inherits_root else binding.parent_child_id, True)

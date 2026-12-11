@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
+from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Literal
@@ -12,6 +14,7 @@ from mindroom.delegation.background import delegation_child
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.hooks import after_delegation
 from mindroom.delegation.lifecycle import (
+    DelegationPendingError,
     finish_child_turn,
     price_child,
     record_child_budget_stop,
@@ -47,6 +50,8 @@ from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from mindroom.budgets.run_budget import BudgetLimit
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -65,6 +70,7 @@ __all__ = [
     "paused_for_approval",
     "read_child_run",
     "retained_child_attempt",
+    "retry_checkpoint_read",
     "settled_subagent",
 ]
 
@@ -146,6 +152,20 @@ def _with_child_evidence(
     return replace(run, provider_calls=[*calls, *run.provider_calls]) if calls else run
 
 
+@contextmanager
+def retry_checkpoint_read() -> Iterator[None]:
+    """Defer startup recovery when a retained checkpoint is temporarily busy."""
+    try:
+        yield
+    except (BlockingIOError, TimeoutError, sqlite3.OperationalError) as exc:
+        if isinstance(exc, sqlite3.OperationalError):
+            code = getattr(exc, "sqlite_errorcode", sqlite3.SQLITE_BUSY)
+            if code & 0xFF not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+                raise
+        msg = "A delegated run's checkpoint is temporarily unavailable."
+        raise DelegationPendingError(msg) from exc
+
+
 async def read_child_run(
     child: DelegationChild | DirectChildRun,
     config: Config,
@@ -162,7 +182,7 @@ async def read_child_run(
     session_id = identity.session_id
     if session_id is None:
         msg = "Delegation execution identity has no session"
-        raise RuntimeError(msg)
+        raise ValueError(msg)
     store = await asyncio.to_thread(probe_child_storage, delegation_storage_config(config, bindings), paths, identity)
     if store is None:
         return None
@@ -174,7 +194,7 @@ async def read_child_run(
             return None
         if not response.run_id or response.session_id != session_id or response.user_id != identity.requester_id:
             msg = "Delegation session contains an outcome outside its requester identity"
-            raise RuntimeError(msg)
+            raise ValueError(msg)
         return response if tool_evidence is None else _with_child_evidence(storage, response, session_id, tool_evidence)
 
     try:

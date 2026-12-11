@@ -38,7 +38,7 @@ from mindroom.delegation.lifecycle import (
     reported_context_peak,
     retained_child_own_usage,
 )
-from mindroom.delegation.recovery import read_child_run, retained_child_attempt
+from mindroom.delegation.recovery import read_child_run, retained_child_attempt, retry_checkpoint_read
 from mindroom.delegation.state import (
     CONTINUE_SUBAGENT,
     RUN_SUBAGENT,
@@ -293,20 +293,20 @@ class AgentRuntime:
             return []
         vetoed = job.adapter.get(DELEGATION_VETOED_KEY) is True
         turns = _job_turns(job)
-        if not vetoed:
-            turns[-1] = retained[0] if retained is not None else await retained_child_attempt(turns[-1], self.paths)
         checkpoints = []
         saved = job.adapter.get(SPENT_WORKFLOW_TURNS_KEY, {})
-        for turn in turns:
-            final = turn is turns[-1]
+        for saved_turn in turns:
+            final = saved_turn is turns[-1]
             if final and vetoed:
                 continue
-            record = (
-                retained[1] if final and retained is not None else await read_child_run(turn, self.config, self.paths)
-            )
+            if final and retained is not None:
+                turn, record = retained
+                unknown = False
+            else:
+                turn, record, unknown = await self._checkpoint_record(node, saved_turn, latest=final)
             own, sub = _usage_turn_keys(node, turn, final=final)
             # Even a turn without a checkpoint can still own nested work.
-            cost, unknown, receipts = None, False, SubagentCost()
+            cost, receipts = None, SubagentCost()
             if record is not None:
                 _, cost, unknown = await retained_child_own_usage(turn, record, self.config, self.paths)
                 receipts = SubagentCost.from_metadata(record.metadata)
@@ -320,6 +320,23 @@ class AgentRuntime:
             job_scope = job.job_id if final or turn.run_id in saved else None
             checkpoints.append(BudgetCheckpoint(turn, job_scope, cost, unknown, receipts, str(own), sub))
         return checkpoints
+
+    async def _checkpoint_record(
+        self,
+        node: WorkflowNode,
+        turn: DelegationChild,
+        *,
+        latest: bool,
+    ) -> tuple[DelegationChild, RunRecord | None, bool]:
+        try:
+            with retry_checkpoint_read():
+                if latest:
+                    turn = await retained_child_attempt(turn, self.paths)
+                return turn, await read_child_run(turn, self.config, self.paths), False
+        except (OSError, sqlite3.DatabaseError, ValueError, KeyError):
+            # The affected node's outcome reader handles permanent loss; keep other continuations recoverable.
+            logger.exception("workflow_agent_checkpoint_unreadable", run_id=node.run_id, key=node.key)
+            return turn, None, True
 
 
 def delegated_request(arguments: dict[str, object]) -> dict[str, object]:
@@ -863,7 +880,7 @@ async def _read_claimed_job(
     except BaseException as exc:
         # A failed read does not acknowledge the outcome. The authorized job snapshot can still price a lower bound.
         await runtime.jobs.release_wait(job.job_id, claim)
-        if isinstance(exc, OSError | sqlite3.OperationalError):
+        if isinstance(exc, OSError | sqlite3.DatabaseError | ValueError):
             logger.exception("workflow_agent_outcome_unreadable", run_id=node.run_id, key=node.key)
             cost = delegation_child(job).cost_usd
             usage = unreadable_turn_usage(node, cost=cost, attempt=_final_attempt(job, run, node))

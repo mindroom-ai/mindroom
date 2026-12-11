@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 from contextlib import AsyncExitStack, suppress
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
@@ -18,6 +19,7 @@ from mindroom.budgets.run_budget import (
     run_cost_budget_scope,
 )
 from mindroom.config.models import ModelPricing
+from mindroom.delegation import recovery as child_recovery
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.lifecycle import (
     budget_for_child_admission,
@@ -27,6 +29,7 @@ from mindroom.delegation.lifecycle import (
     running_child_id,
     start_child_turn,
 )
+from mindroom.delegation.storage import probe_child_storage
 from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.llm.messages import is_context_gauge_message
 from mindroom.llm.provider import TurnCompleted
@@ -60,7 +63,11 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterable
     from pathlib import Path
 
+    from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
     from mindroom.script_runs.models import ScriptRunRecord
+    from mindroom.session_storage.store import ConversationStore
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.workflow_runs.engine import WorkflowEngine
     from mindroom.workflow_runs.models import NodeReceipt, NodeRequest, WorkflowNode, WorkflowRun
     from tests.test_workflow_local_integration import LocalWorkflowStack
@@ -2435,3 +2442,99 @@ async def test_nested_continuation_waits_for_moved_ancestor_budget(
     assert not stack.jobs.awaiting_continuation()
     assert lookup_workflow_budget_binding(inner.run_id) is not None
     assert not model.requests
+
+
+@pytest.mark.asyncio
+async def test_attachment_updates_branch_when_nested_binding_advances(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A nested script's first agent inherits its caller's branch even when launch made the binding stale."""
+    parent = await stack.start(max_cost_usd=2.0)
+    inner = stack.reserve(parent_run_id=parent.run_id, owner="nested:inner")
+    await stack.engine.ensure_run_budget(inner)
+    inner = await stack.engine.launch(inner.run_id, stack.context)
+    binding = lookup_workflow_budget_binding(inner.run_id)
+    assert binding is not None
+    assert binding.scope_key != inner.budget_scope_key
+
+    caller = RunCostBudget(1.0, child_budget_fraction=1)
+    caller.register_child("sibling", None, None)
+    caller.record_spend("sibling", 0.60, is_child=True)
+    caller.register_child("invoker", None, None)
+    with monkeypatch.context() as attach:
+        attach.setattr(budget_recovery, "running_child_id", lambda: "invoker")
+        await stack.engine.ensure_run_budget(parent, budget=caller)
+
+    release = asyncio.Event()
+    model = stack.child_script([Await(release.wait), *answer("nested")])
+    receipt = await stack.submit("@0", "agent", {"prompt": "Work"})
+    await stack.until(lambda: bool(model.requests))
+    current = lookup_workflow_budget_binding(inner.run_id)
+    assert current is not None
+    assert current.scope_key == inner.budget_scope_key
+    assert current.has_outer_cap
+    assert current.parent_child_id == "invoker"
+    assert caller._active == {"sibling", "invoker"}
+    decision, limit = caller.child_limit_decision("sibling", request_index=1)
+    assert decision == "wrap_up"
+    assert limit is not None
+    assert limit.cap_usd == pytest.approx(0.50)
+    release.set()
+    assert (await stack.settled(receipt)).state == "completed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("busy", [True, False], ids=["temporarily-locked", "permanently-unreadable"])
+async def test_checkpoint_read_failure_does_not_end_a_healthy_sibling(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    busy: bool,
+) -> None:
+    """A temporary store failure defers admission; a permanent one goes to that node's normal outcome reader."""
+    stack.continues = lambda job: job.kind == "delegation"
+    run = await stack.start(max_cost_usd=1.0)
+    healthy, affected = {"prompt": "Healthy"}, {"prompt": "Affected", "agent": "helper"}
+    hold = [Await(asyncio.Event().wait), *answer("not yet")]
+    for key, agent, args in [("@0", "watcher", healthy), ("@1", "helper", affected)]:
+        model = stack.child_script(calls(tool_call("text", key, size=1), metrics=usd_usage(0.25)), hold, agent=agent)
+        await stack.submit(key, "agent", args)
+        await stack.until(lambda model=model: len(model.requests) == 2)
+    session = delegation_child(stack.node_job("@1")).session_id
+    pending = {stack.node_job(key).job_id for key in ("@0", "@1")}
+    await stack.kill()
+
+    def unreadable(config: Config, paths: RuntimePaths, identity: ToolExecutionIdentity) -> ConversationStore | None:
+        if identity.session_id == session:
+            if busy:
+                msg = "database is locked"
+                raise sqlite3.OperationalError(msg)
+            msg = "database disk image is malformed"
+            raise sqlite3.DatabaseError(msg)
+        return probe_child_storage(config, paths, identity)
+
+    good = stack.child_script(answer("healthy continued", usd_usage(0.10)))
+    helper = stack.child_script(answer("affected continued", usd_usage(0.10)), agent="helper")
+    with monkeypatch.context() as broken:
+        broken.setattr(child_recovery, "probe_child_storage", unreadable)
+        await stack.continue_agents()
+        if busy:
+            assert {job.job_id for job in stack.jobs.awaiting_continuation()} == pending
+            assert lookup_workflow_budget_binding(run.run_id) is None
+            assert not good.requests
+        else:
+            assert await stack.recover() == [run.run_id]
+            assert await stack.result("@0", "agent", healthy) == "healthy continued"
+            with pytest.raises(NodeFailed, match="malformed"):
+                await stack.result("@1", "agent", affected)
+            failed = stack.store.get_node(run.run_id, "@1")
+            assert failed is not None
+            assert failed.state is WorkflowNodeState.INDETERMINATE
+            assert not helper.requests
+    if busy:
+        await stack.continue_agents()
+        assert await stack.recover() == [run.run_id]
+        assert await stack.result("@0", "agent", healthy) == "healthy continued"
+        assert await stack.result("@1", "agent", affected) == "affected continued"
+        assert run_usage(stack.store, run.run_id)["cost_usd"] == pytest.approx(0.70)
