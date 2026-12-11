@@ -484,6 +484,35 @@ async def _maybe_emit_meter_without_full_size(
         compaction.maybe_emit_gauge(state, state.request(), size, limit=limit)
 
 
+def _sync_tool_executions(record: AnyRunRecord, changed: dict[str, Message]) -> None:
+    for execution in reversed(record.tools or []):
+        if (updated := changed.pop(execution.tool_call_id, None)) is not None:
+            execution.result = stable_serialize(updated.content)
+            execution.is_error = updated.tool_call_error
+        if not changed:
+            break
+
+
+def _rewrite_orphaned_compaction_results(state: LoopState, *, active_call_ids: set[str]) -> None:
+    """Correct queued results whose requests did not survive a persisted pause."""
+    unsent = takewhile(lambda msg: msg.role != "assistant" and not msg.from_history, reversed(state.messages))
+    changed: dict[str, Message] = {}
+    for msg in unsent:
+        call_id = msg.tool_call_id
+        if (
+            msg.role == "tool"
+            and msg.tool_name == "compact_context"
+            and call_id is not None
+            and call_id not in active_call_ids
+            and isinstance(msg.content, str)
+            and msg.content.startswith(MID_TURN_COMPACTION_QUEUED_TEXT)
+        ):
+            suffix = msg.content.removeprefix(MID_TURN_COMPACTION_QUEUED_TEXT)
+            msg.content = "Mid-turn compaction skipped: the run paused before compaction could run." + suffix
+            changed.setdefault(call_id, msg)
+    _sync_tool_executions(state.record, changed)
+
+
 def _report_manual_compaction(
     state: LoopState,
     request: MidTurnCompactionRequest | None,
@@ -523,15 +552,18 @@ def _report_manual_compaction(
             changed[call_id] = last
         else:
             state.messages.append(runtime_enrichment_message(COMPACTION_STATUS_KEY, notice, event="notice"))
-    for execution in reversed(state.record.tools or []):
-        if (updated := changed.pop(execution.tool_call_id, None)) is not None:
-            execution.result = stable_serialize(updated.content)
-            execution.is_error = updated.tool_call_error
-        if not changed:
-            break
+    _sync_tool_executions(state.record, changed)
 
 
 async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> None:  # noqa: C901 - fold lifecycle
+    requests = state.run.compaction_requests
+    request = requests.pop(compaction.scope, None) if requests is not None else None
+    active_call_ids = set(request.tool_call_ids if request is not None else ())
+    # Member results can request a fold in another scope of the same live turn.
+    if requests is not None:
+        active_call_ids.update(call_id for queued in requests.values() for call_id in queued.tool_call_ids)
+    _rewrite_orphaned_compaction_results(state, active_call_ids=active_call_ids)
+
     inputs, policy = compaction.resolve_live()
     plan = inputs.execution_plan
     messages = state.messages
@@ -540,8 +572,6 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
     if scope_fold is not None:
         store, session = scope_fold
         remember_fork_frame(warm_frame_key(store.identity_key, owner_scope(session), session.session_id), live_request)
-    requests = state.run.compaction_requests
-    request = requests.pop(compaction.scope, None) if requests is not None else None
     requested = request is not None
     report = partial(
         _report_manual_compaction,

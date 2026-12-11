@@ -24,12 +24,17 @@ from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.request_size import RequestSize, RequestSizer
 from mindroom.history.summary_message import is_compaction_summary
-from mindroom.history.types import HistoryScope, ResolvedReplayPlan
+from mindroom.history.types import (
+    MID_TURN_COMPACTION_QUEUED_TEXT,
+    HistoryScope,
+    MidTurnCompactionRequest,
+    ResolvedReplayPlan,
+)
 from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.messages import CONTEXT_GAUGE_KEY, Message, is_context_gauge_message
 from mindroom.llm.provider import DeferredTools, ModelIdentity, ModelRequest, NativeCompactionReplay, TurnCompleted
-from mindroom.llm.runs import RunRecord, TeamRunRecord
+from mindroom.llm.runs import RunRecord, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics, TokenCounts
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.providers import registry as provider_registry
@@ -212,6 +217,50 @@ def _run_local_hook(
         turn_recorder=None,
         execution_identity=execution_identity,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("queued", [True, False], ids=["shared-queue", "persisted-resume"])
+async def test_member_keeps_a_compaction_result_only_while_its_team_request_is_queued(
+    tmp_path: Path,
+    *,
+    queued: bool,
+) -> None:
+    """The member only rewrites an orphaned unsent result, never a result it already sent."""
+    config, paths = _make_config(tmp_path, defaults_compaction=CompactionConfig(enabled=False))
+    model = ScriptedModel([])
+    team = HistoryScope(kind="team", scope_id="team")
+    requests = {team: MidTurnCompactionRequest(tool_call_ids=("fold",))} if queued else {}
+    old_result = Message(
+        role="tool",
+        tool_name="compact_context",
+        tool_call_id="fold",
+        content=MID_TURN_COMPACTION_QUEUED_TEXT,
+    )
+    suffix = "\n\nA background job finished."
+    pending = replace(old_result, content=MID_TURN_COMPACTION_QUEUED_TEXT + suffix)
+    old_execution = ToolExecution(tool_name="compact_context", tool_call_id="fold", result=old_result.content)
+    execution = replace(old_execution, result=pending.content)
+    state = LoopState(
+        messages=[old_result, Message(role="assistant", content="Next"), pending],
+        offered=PreparedTools(functions={}),
+        tools=(),
+        run=replace(context(), history_scope=team, compaction_requests=requests),
+        record=RunRecord(run_id="member", tools=[old_execution, execution]),
+        request_index=0,
+        request_template=EMPTY_REQUEST,
+    )
+
+    await _run_local_hook(config, paths, model)(state)
+
+    expected = (
+        MID_TURN_COMPACTION_QUEUED_TEXT
+        if queued
+        else ("Mid-turn compaction skipped: the run paused before compaction could run.")
+    )
+    assert pending.content == execution.result == expected + suffix
+    assert old_result.content == old_execution.result == MID_TURN_COMPACTION_QUEUED_TEXT
+    assert (team in requests) is queued
 
 
 def _reloaded_compaction_config(config: Config, change: str) -> Config:

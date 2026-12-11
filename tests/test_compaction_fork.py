@@ -1856,10 +1856,7 @@ async def test_warm_fork_reserves_the_outer_fallback_for_xml(error: ProviderErro
         4_096,
         False,
     )
-    summarizer = replace(
-        _summarizer(wrapped, fallback=fallback),
-        reserved_fallbacks=frozenset({("openai", "outer-fallback")}),
-    )
+    summarizer = _summarizer(wrapped, fallback=fallback)
 
     assert await summarize_runs(summarizer, None, [run], fork=fork) == ("Fallback summary", "fallback")
     assert is_transient_context(primary.requests[0].messages[-1].content)

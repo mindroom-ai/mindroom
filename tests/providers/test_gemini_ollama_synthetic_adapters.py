@@ -43,7 +43,7 @@ from mindroom.llm.errors import (
 )
 from mindroom.llm.media import Audio, File, Image, Video
 from mindroom.llm.message_meta import MessageMeta
-from mindroom.llm.messages import CONTEXT_GAUGE_KEY, Message, stored_tool_call
+from mindroom.llm.messages import COMPACTION_STATUS_KEY, CONTEXT_GAUGE_KEY, Message, stored_tool_call
 from mindroom.llm.provider import (
     ModelRequest,
     ReasoningDelta,
@@ -3348,8 +3348,9 @@ async def test_synthetic_times_its_turn_from_its_first_text() -> None:
 
 
 @pytest.mark.asyncio
-async def test_synthetic_finishes_its_planned_response_after_a_meter_follows_the_shell_result() -> None:
-    """The meter is neither a new user prompt nor a replacement for the shell result."""
+@pytest.mark.parametrize("notice_key", [CONTEXT_GAUGE_KEY, COMPACTION_STATUS_KEY])
+async def test_synthetic_finishes_its_planned_response_after_a_notice_follows_the_shell_result(notice_key: str) -> None:
+    """Runtime notices are neither new user prompts nor replacements for the shell result."""
     provider = build_synthetic_provider(_synthetic_config(chars_per_second=0, tool_call_probability=1.0))
     shell = ToolSpec(name="run_shell_command", description=None, parameters={"type": "object"}, strict=None)
     initial = _request(tools=(shell,))
@@ -3360,10 +3361,10 @@ async def test_synthetic_finishes_its_planned_response_after_a_meter_follows_the
     answered = replace(initial, messages=(*initial.messages, first.message, result))
     suffix = _completed([event async for event in provider.stream(answered)])
     assert suffix.message.get_content_string()
-    meter = runtime_enrichment_message(key=CONTEXT_GAUGE_KEY, text="[meter] ctx ~1k/2k 50% | step 2", event="notice")
+    notice = runtime_enrichment_message(key=notice_key, text="Context status", event="notice")
 
-    metered = replace(answered, messages=(*answered.messages, meter))
-    completed = _completed([event async for event in provider.stream(metered)])
+    with_notice = replace(answered, messages=(*answered.messages, notice))
+    completed = _completed([event async for event in provider.stream(with_notice)])
 
     assert completed.message.content == suffix.message.content
     assert completed.stop_reason == "end"

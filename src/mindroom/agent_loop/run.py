@@ -18,7 +18,6 @@ import time
 from contextlib import AsyncExitStack
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from itertools import takewhile
 from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 
 from mindroom.agent_loop.model_loop import NO_HOOKS, LoopEnded, LoopHooks, ModelCallBudget, run_model_loop
@@ -26,7 +25,6 @@ from mindroom.agent_loop.tools import NestedToolHost, PreparedTools
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.failure_text import failure_text
 from mindroom.goal_mode import persist_goal_outcome
-from mindroom.history.types import MID_TURN_COMPACTION_QUEUED_TEXT, HistoryScope
 from mindroom.llm.events import RunFinished
 from mindroom.llm.messages import is_compaction_status_message, is_context_gauge_message, is_own_model_message
 from mindroom.llm.runs import RUN_LOOP_STOP_REASON, RunRecord, RunStatus, run_tool_executions
@@ -394,7 +392,6 @@ async def drive_run[R: AnyRunRecord](
         finally:
             if hooks.turn_control is not None:
                 hooks.turn_control.discard_unsent()
-        _skip_compaction_on_approval_pause(ctx, record, messages, paused=paused)
         _end(record, messages, started, RunStatus.paused if paused else RunStatus.completed)
         if persist is not None:
             await persist(record)
@@ -416,52 +413,6 @@ async def drive_run[R: AnyRunRecord](
         yield RunFinished(record)
     finally:
         await run_closes.aclose()
-
-
-def _skip_compaction_on_approval_pause(
-    ctx: RunContext,
-    record: AnyRunRecord,
-    messages: Sequence[Message],
-    *,
-    paused: bool,
-) -> None:
-    requests = ctx.compaction_requests
-    if not paused or not requests or not any(requirement.needs_confirmation for requirement in record.requirements):
-        return
-    # Persisted approvals rebuild the request map. Live delegation continuations keep it, so don't skip those.
-    scope = ctx.history_scope
-    if scope is None and isinstance(record, RunRecord) and (agent_id := record.agent_id) is not None:
-        scope = HistoryScope(kind="agent", scope_id=agent_id)
-    if scope is None or (request := requests.get(scope)) is None:
-        return
-    # Only results after the last assistant message are unsent; don't rewrite the model's cached prefix.
-    unsent = takewhile(lambda message: message.role != "assistant" and not message.from_history, reversed(messages))
-    changed: dict[str, str] = {}
-    for message in unsent:
-        call_id = message.tool_call_id
-        if (
-            message.role == "tool"
-            and call_id is not None
-            and call_id in request.tool_call_ids
-            and call_id not in changed
-            and isinstance(message.content, str)
-            and message.content.startswith(MID_TURN_COMPACTION_QUEUED_TEXT)
-        ):
-            suffix = message.content.removeprefix(MID_TURN_COMPACTION_QUEUED_TEXT)
-            message.content = changed[call_id] = (
-                "Mid-turn compaction skipped: the run paused for tool approval." + suffix
-            )
-    if not changed:
-        return
-    # Requests can be shared with other runs on a team; consume only the calls whose results we changed.
-    remaining = tuple(call_id for call_id in request.tool_call_ids if call_id not in changed)
-    if remaining:
-        requests[scope] = replace(request, tool_call_ids=remaining)
-    else:
-        del requests[scope]
-    for execution in reversed(record.tools or []):
-        if (notice := changed.pop(execution.tool_call_id, None)) is not None:
-            execution.result = notice
 
 
 async def _prepare_run_tools(
