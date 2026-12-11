@@ -175,10 +175,12 @@ def _continued_job(
     stack: WorkflowStack,
     own: tuple[float | None, float | None],
     descendants: tuple[float, float],
+    *,
+    cap: float = 1.0,
 ) -> tuple[AgentRuntime, BackgroundJob, WorkflowRun, WorkflowNode]:
-    """Save two turns whose retained own and descendant charges sum to the workflow's $1 cap."""
+    """Save two turns whose retained own and descendant charges sum to $1."""
     context = stack.context
-    run = stack.reserve(max_cost_usd=1.0, attempt=2)
+    run = stack.reserve(max_cost_usd=cap, attempt=2)
     owner = replace(job_owner(), agent_name="watcher")
     child = replace(
         job_child(),
@@ -252,8 +254,15 @@ def _continued_job(
     return runtime, job, run, node
 
 
-async def _assert_rebuild_blocks_admission(stack: WorkflowStack, run: WorkflowRun, node: WorkflowNode) -> None:
-    assert stack.store.node_usage(run.run_id, node.key, node.generation)["cost_usd"] == pytest.approx(1.0)
+async def _assert_rebuild_blocks_admission(
+    stack: WorkflowStack,
+    run: WorkflowRun,
+    node: WorkflowNode,
+    *,
+    spent: float = 1.0,
+    partial: bool = True,
+) -> None:
+    assert stack.store.node_usage(run.run_id, node.key, node.generation)["cost_usd"] == pytest.approx(spent)
     stack.engine.unbind_run_budget(run.run_id)
     # Leave the settled job handle live: the durable postings must replace, not add to, its checkpoints.
     fresh = replace(node, key="@1", idx=1, handle=None)
@@ -263,8 +272,8 @@ async def _assert_rebuild_blocks_admission(stack: WorkflowStack, run: WorkflowRu
     assert refused.limit.remaining_usd == 0
     rebuilt = lookup_workflow_budget_binding(run.run_id)
     assert rebuilt is not None
-    assert rebuilt.budget.total_spend_usd == pytest.approx(1.0)
-    assert rebuilt.budget.meter_snapshot().partial
+    assert rebuilt.budget.total_spend_usd == pytest.approx(spent)
+    assert rebuilt.budget.meter_snapshot().partial is partial
     stack.engine.unbind_run_budget(run.run_id)
 
 
@@ -276,7 +285,10 @@ async def test_settlement_keeps_spend_when_a_read_raises(
     unreadable: str,
 ) -> None:
     """An unreadable outcome releases the wait without losing spend on either turn."""
-    runtime, job, run, node = _continued_job(stack, (0.375, 0.25), (0.125, 0.25))
+    result_unreadable = unreadable == "job-result"
+    # Only the readable $1.15, not the $1 retained floor, can block a $1.10 cap.
+    earlier_own, cap = (0.525, 1.10) if result_unreadable else (0.375, 1.0)
+    runtime, job, run, node = _continued_job(stack, (earlier_own, 0.25), (0.125, 0.25), cap=cap)
     claim = JobClaim("test-claim")
     message = "unreadable database"
     read_run = ConversationStore.get_run
@@ -289,7 +301,7 @@ async def test_settlement_keeps_spend_when_a_read_raises(
     log = Mock()
     with monkeypatch.context() as patch:
         patch.setattr(agent_nodes.logger, "exception", log)
-        if unreadable == "job-result":
+        if result_unreadable:
             patch.setattr(agent_nodes, "_job_result", AsyncMock(side_effect=sqlite3.DatabaseError(message)))
         else:
             patch.setattr(ConversationStore, "get_run", get_run)
@@ -309,16 +321,17 @@ async def test_settlement_keeps_spend_when_a_read_raises(
     log.assert_called_once()
     assert log.call_args.args == ("workflow_agent_outcome_unreadable",)
     assert [(key, attempt, entry["cost_usd"]) for key, attempt, entry in usage] == [
-        ("cut:earlier", 1, 0.375),
+        ("cut:earlier", 1, earlier_own),
         ("cut:sub:earlier", 1, 0.125),
         (1, 2, 0.25),
         ("sub:final-delegation", 2, 0.25),
     ]
     own_entries = {key: entry for key, _, entry in usage}
-    assert own_entries["cut:earlier"]["cost_unknown"] is (unreadable != "final")
-    assert own_entries[1]["cost_unknown"] is (unreadable != "earlier")
+    assert own_entries["cut:earlier"]["cost_unknown"] is (unreadable == "earlier")
+    assert own_entries[1]["cost_unknown"] is (unreadable == "final")
     await agent_nodes.write_turn_usage(stack.store, node, run.epoch, usage)
-    await _assert_rebuild_blocks_admission(stack, run, node)
+    spent = 1.15 if result_unreadable else 1.0
+    await _assert_rebuild_blocks_admission(stack, run, node, spent=spent, partial=not result_unreadable)
 
 
 @pytest.mark.asyncio

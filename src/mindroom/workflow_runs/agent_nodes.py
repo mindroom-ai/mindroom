@@ -1084,8 +1084,11 @@ async def _job_outcome(
     if read_error is not None:
         return read_error, usage
     unread |= record is None and job.status == "interrupted"
-    result = await _job_result(job, runtime.jobs)
-    outcome = _read_child_end(job, node, child, record, tool_evidence, unread=unread, result=result)
+    try:
+        result = await _job_result(job, runtime.jobs)
+        outcome = _read_child_end(job, node, child, record, tool_evidence, unread=unread, result=result)
+    except (OSError, sqlite3.DatabaseError, ValueError) as exc:
+        return exc, usage
     if child.budget_stopped:
         outcome = replace(
             outcome,
@@ -1114,7 +1117,7 @@ async def _readable_turn_usage(
     worked = any(tools.values()) or _did_model_work(record, used)
     entry = None
     # A retained own subtotal is evidence of work even if the run no longer shows it.
-    if worked or turn.cost_usd is not None or (final and completed):
+    if worked or (turn.own_cost_usd if final else turn.cost_usd) is not None or (final and completed):
         entry = await _spent(
             record,
             used,
