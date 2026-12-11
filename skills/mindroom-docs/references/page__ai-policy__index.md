@@ -24,7 +24,7 @@ models:
     tags: [local]
   cloud:
     provider: openai
-    id: gpt-6.2-astra
+    id: gpt-6.3-astra
 
 agents:
   general:
@@ -132,7 +132,7 @@ models:
     tags: [local]
   approved_cloud:
     provider: openai
-    id: gpt-6.2-astra
+    id: gpt-6.3-astra
     extra_kwargs:
       base_url: https://ai-gateway.example.com/v1
     tags: [zdr]

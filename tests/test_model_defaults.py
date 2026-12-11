@@ -353,7 +353,7 @@ def test_current_google_and_openrouter_specialist_models() -> None:
     """Google media and OpenRouter specialist presets should use current IDs."""
     openrouter_alternatives = dict(model_defaults.CONFIG_INIT_MODEL_ALTERNATIVES["openrouter"])
 
-    assert model_defaults.GOOGLE_IMAGE == "gemini-nano-banana-2.1"
+    assert model_defaults.GOOGLE_IMAGE == "gemini-nano-banana-3"
     assert model_defaults.GOOGLE_VEO == "veo-3.1-generate-001"
     assert openrouter_alternatives["gemini_hydrogen"] == model_defaults.ModelPreset(
         "openrouter",
@@ -374,7 +374,7 @@ def test_current_generation_media_models() -> None:
     assert model_defaults.OPENAI_TRANSCRIPTION == "gpt-transcribe"
     assert model_defaults.OPENAI_TTS == "gpt-realtime-2.1-mini"
     assert model_defaults.OPENAI_AVATAR_IMAGE == "gpt-image-2.6-sunburst"
-    assert model_defaults.OPENAI_AVATAR_PROMPT == "gpt-6.2-astra"
+    assert model_defaults.OPENAI_AVATAR_PROMPT == "gpt-6.3-astra"
     assert model_defaults.OPENAI_IMAGE == "gpt-image-2.6-sunburst"
     assert model_defaults.GROQ_TTS == "canopylabs/orpheus-v1-english"
     assert model_defaults.ELEVENLABS_TTS == "eleven_v4"
@@ -406,9 +406,10 @@ def test_openai_presets_use_current_models() -> None:
 
     assert model_defaults.CONFIG_INIT_MODEL_PRESETS["openai"] == model_defaults.ModelPreset(
         "openai",
-        "gpt-6.2-astra",
+        "gpt-6.3-astra",
         1_050_000,
     )
+    assert parse_openai_gpt_version(model_defaults.CONFIG_INIT_MODEL_PRESETS["openai"].id) == (6, 3)
     assert model_defaults.CONFIG_INIT_MODEL_PRESETS["codex"] == model_defaults.ModelPreset(
         "codex",
         "gpt-6.2-sol",
@@ -419,7 +420,7 @@ def test_openai_presets_use_current_models() -> None:
     assert dict(model_defaults.CONFIG_INIT_ADDITIONAL_MODELS["codex"]) == {
         "astra": model_defaults.ModelPreset(
             "codex",
-            "gpt-6.2-astra",
+            "gpt-6.3-astra",
             258_000,
             reasoning_effort="medium",
             display_name="Astra",
@@ -475,8 +476,8 @@ def test_glm_presets_use_current_generation() -> None:
     """GLM presets should track the current GLM generation on OpenRouter."""
     openrouter_alternatives = dict(model_defaults.CONFIG_INIT_MODEL_ALTERNATIVES["openrouter"])
 
-    assert model_defaults._SAAS_MODEL_PRESETS["glm"].id == "z-ai/glm-5.3"
-    assert openrouter_alternatives["glm"].id == "z-ai/glm-5.3"
+    assert model_defaults._SAAS_MODEL_PRESETS["glm"].id == "z-ai/glm-5.4"
+    assert openrouter_alternatives["glm"].id == "z-ai/glm-5.4"
 
 
 def test_config_init_openrouter_alternatives_cover_saas_openrouter_models() -> None:
@@ -549,6 +550,7 @@ def test_claude_sampling_rule_reads_the_model_behind_any_route_spelling(model_id
         ("gpt-5.5", True),
         ("gpt-5-2025-08-07", True),
         ("GPT-6-Astra", True),
+        ("gpt-6.3-astra", True),
         ("openai/gpt-6-luna", True),
         ("openai/gpt-6.2-sol@preset/review", True),
         ("OpenAI/GPT-6.2-sol@PRESET/review", True),

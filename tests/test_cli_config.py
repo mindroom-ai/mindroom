@@ -2150,7 +2150,7 @@ class TestConfigInit:
             },
             "astra": {
                 "provider": "codex",
-                "id": "gpt-6.2-astra",
+                "id": "gpt-6.3-astra",
                 "display_name": "Astra",
                 "context_window": 258_000,
                 "extra_kwargs": {"reasoning_effort": "medium"},

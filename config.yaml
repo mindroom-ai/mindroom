@@ -451,7 +451,7 @@ models:
     provider: anthropic
   # --- OpenAI ---
   astra:
-    id: gpt-6.2-astra
+    id: gpt-6.3-astra
     provider: openai
   sol:
     id: gpt-6.2-sol
