@@ -262,7 +262,12 @@ In a standard agent turn with managed workflows enabled, `workflow_write(action=
 
 Use `job(action="wait", job_id=...)` for the result, `after_revision` to wake the wait when another node settles, or `job(action="collect")` to read ended results. The model can do other work while the workflow runs. It receives a coalesced notice when work finishes, but MindRoom never starts an extra model turn to deliver one.
 
-Active jobs are cancelled and drained when the send ends, is interrupted, or is cancelled. Wait or collect before answering if you need the result. `workflow_write(action="cancel", run_id=...)` and `job(action="cancel", job_id=...)` stop the owning job. Ended jobs remain accessible to subsequent sends in the same open session; closing the session deletes its private job journal, not the durable workflow records.
+Active jobs are cancelled and drained when the send ends, is interrupted, or is cancelled.
+Wait or collect before answering if you need the result.
+`workflow_write(action="cancel", run_id=...)` and `job(action="cancel", job_id=...)` stop the owning job.
+Ended jobs remain accessible to subsequent sends in the same open session.
+The in-memory job journal is discarded when the session closes.
+Pass persistent `storage` to keep workflow records after close; with the default `storage=None`, the temporary storage root and its workflow records are removed.
 Only the same agent and requester in the same conversation can inspect, save, or resume a run. Starting or resuming a workflow frees slots left by crashed hosts across that agent and requester’s conversations, without stopping live runs or granting access to other conversations’ runs.
 A subagent's runs belong to its own conversation, not the lead's.
 The workflow toolkit is not exposed to workflow nodes or Code Mode, and there are no human approvals or `ask_user` calls.

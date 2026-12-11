@@ -9,6 +9,7 @@ rather than something it is trusted not to do.
 from __future__ import annotations
 
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING
@@ -42,7 +43,7 @@ from .views import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import AsyncIterator, Callable, Sequence
     from datetime import datetime
     from pathlib import Path
 
@@ -51,7 +52,7 @@ if TYPE_CHECKING:
     from mindroom.turn_restrictions import TurnRestrictions
 
     from .approval_continuations import ApprovalContinuation
-    from .backend import Backend, Transaction
+    from .backend import Backend, Transaction, TransactionBackend
     from .models import (
         AdmissionResult,
         InboundEvent,
@@ -359,14 +360,26 @@ class EventJournalStore:
 
 @dataclass(frozen=True, slots=True)
 class ToolJobStore:
-    """The install's background tool jobs, written only by the runtime generation that last took them over.
+    """Background tool jobs, written only by the runtime generation that last took ownership.
 
     A snapshot and its outcome payload commit together, so a reader never sees
     one without the other, and a crash leaves no payload that nothing references.
     """
 
-    _backend: Backend
+    _backend: TransactionBackend
     _runtime_generation: str
+
+    @classmethod
+    @asynccontextmanager
+    async def private_memory(cls, runtime_generation: str) -> AsyncIterator[ToolJobStore]:
+        """Open a private job store that discards its journal on exit."""
+        from .sqlite_backend import MemorySqliteBackend  # noqa: PLC0415 - backend chosen at runtime
+
+        backend = MemorySqliteBackend.open()
+        try:
+            yield cls(_backend=backend, _runtime_generation=runtime_generation)
+        finally:
+            await backend.close()
 
     async def take_ownership(self) -> None:
         """Become the only writer of every job; an older runtime's later saves are refused."""

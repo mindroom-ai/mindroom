@@ -5,12 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import tempfile
 from ast import literal_eval
 from collections.abc import Sequence
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 from dataclasses import replace
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -18,7 +18,8 @@ import pytest
 
 from mindroom import _headless_workflow, agents, headless
 from mindroom.delegation.cost import received_delegation_ids, stored_receipts
-from mindroom.event_journal.store import EventJournalStore, ToolJobStore
+from mindroom.event_journal.store import ToolJobStore
+from mindroom.event_journal.write_queue import CLOSED_MESSAGE
 from mindroom.headless import HeadlessSession
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
 from mindroom.history.session_context import create_scope_session_storage
@@ -582,21 +583,24 @@ async def test_capped_request_does_not_consume_coalesced_notices_or_export_jobs_
     """A skipped request leaves both endings for one real request in this open session."""
     config = _config("workflow")
     ready = {title: asyncio.Event() for title in ("first", "second")}
-    journal_paths: list[Path] = []
-    original_open, original_binding = EventJournalStore.open_sqlite, ToolJobRuntime.wait_for_workflow_binding
+    opened: list[ToolJobStore] = []
+    closed: list[ToolJobStore] = []
+    original_open, original_binding = ToolJobStore.private_memory, ToolJobRuntime.wait_for_workflow_binding
     _watch_endings(monkeypatch, ready)
 
-    def open_journal(path: Path) -> EventJournalStore:
-        if path.name == "jobs.sqlite3":
-            journal_paths.append(path)
-        return original_open(path)
+    @asynccontextmanager
+    async def open_journal(runtime_generation: str) -> AsyncIterator[ToolJobStore]:
+        async with original_open(runtime_generation) as store:
+            opened.append(store)
+            yield store
+        closed.append(store)
 
     async def wait_until_finished(self: ToolJobRuntime, job_id: str, **kwargs: Any) -> BackgroundJob:  # noqa: ANN401 - Spy.
         bound = await original_binding(self, job_id, **kwargs)
         await ready[bound.adapter["title"]].wait()
         return await original_binding(self, job_id, **kwargs)
 
-    monkeypatch.setattr(EventJournalStore, "open_sqlite", open_journal)
+    monkeypatch.setattr(ToolJobStore, "private_memory", open_journal)
     monkeypatch.setattr(ToolJobRuntime, "wait_for_workflow_binding", wait_until_finished)
     source = "def main(args): return 'retained'"
     lead = _Lead(calls(_start("first", source, title="first"), _start("second", source, title="second")))
@@ -605,12 +609,12 @@ async def test_capped_request_does_not_consume_coalesced_notices_or_export_jobs_
         HeadlessSession(config, agent="coder", storage=tmp_path) as first,
         HeadlessSession(config, agent="coder", storage=tmp_path) as other,
     ):
-        assert not journal_paths
+        assert not opened
         result = await first.send("Start 2 workflows", max_model_calls=1)
         assert result.model_calls == 1
         assert len(lead.requests) == 1
         session_jobs = _session_jobs(first)
-        assert len(journal_paths) == 1
+        assert len(opened) == 1
         jobs = await _job_runtime(first).ended_for_owner(session_jobs.lead)
         assert len(jobs) == 2
         assert {job.status for job in jobs} == {"completed"}
@@ -643,19 +647,23 @@ async def test_capped_request_does_not_consume_coalesced_notices_or_export_jobs_
         assert all(job.job_id in notice for job in jobs)
         assert not _notice(lead.requests[-1])
         assert _result(lead.requests[-1], "collect").count("retained") == 2
-        assert len(journal_paths) == 1  # Reading the other session's empty job surface did not allocate it.
+        assert len(opened) == 1  # Reading the other session's empty job surface did not allocate it.
         lead.steps.extend([calls(_start("other", source, title="first", background_after=30)), answer("Started")])
         assert (await other.send("Start a workflow in the other session")).text == "Started"
-        assert len(journal_paths) == 2
-        assert journal_paths[0].parent != journal_paths[1].parent
-        assert all(path.is_file() and not path.is_relative_to(tmp_path) for path in journal_paths)
+        assert len(opened) == 2
+        assert not closed
+        assert not list(tmp_path.rglob("jobs.sqlite3"))
         saved_id = first.session_id
-    assert all(not path.parent.exists() for path in journal_paths)
+    assert closed == opened[::-1]
+    for store in closed:
+        with pytest.raises(RuntimeError, match=CLOSED_MESSAGE):
+            await store.load_all()
     lead.steps.extend([calls(_job("reopened", "list")), answer("Reopened")])
     async with HeadlessSession(config, agent="coder", storage=tmp_path, session_id=saved_id) as reopened:
         assert (await reopened.send("Check new journal")).text == "Reopened"
     assert json.loads(_result(lead.requests[-1], "reopened")) == []
     assert not _notice(lead.requests[-2])
+    assert len(opened) == 2
 
 
 @pytest.mark.parametrize("stage", ["before_accept", "after_commit", "before_first_step", "reserve", "reopen"])
@@ -1179,55 +1187,92 @@ async def test_resume_binds_the_saved_revision_and_survives_progress_write_failu
     assert revisions == {2}
 
 
-async def test_root_workdir_can_open_and_only_managed_admission_needs_a_private_directory(
+async def test_root_workdir_can_start_and_resume_managed_workflows(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The empty job surface doesn't touch disk; a real start with no safe location is refused in-band."""
+    """An empty job surface stays unallocated and managed workflows don't need a safe temp directory."""
+    first, second, started_work_ended = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    _watch_endings(monkeypatch, {"Root workflow": started_work_ended})
+    seed = "from mindroom.workflow import agent\ndef main(args):\n    return agent('First', model='worker')"
+    extended = seed.replace("    return agent", "    agent") + "\n    return agent('Next', model='worker')"
+
+    async def collect(request: ModelRequest) -> Sequence[ScriptStep]:
+        rendered = _result(request, "start")
+        assert rendered.startswith("{"), rendered
+        handle = json.loads(rendered)
+        assert handle["job_id"]
+        assert handle["run_id"]
+        first.set()
+        await started_work_ended.wait()
+        return calls(_job("result", "collect"))
+
+    async def resume(request: ModelRequest) -> Sequence[ScriptStep]:
+        report = json.loads(_result(request, "result").split("\n", 1)[1])
+        assert report["report"] == "seeded"
+        assert report["run_id"] == json.loads(_result(request, "start"))["run_id"]
+        return calls(tool_call("workflow_write", "resume", action="resume", run_id=report["run_id"], source=extended))
+
+    async def wait(request: ModelRequest) -> Sequence[ScriptStep]:
+        handle = json.loads(_result(request, "resume"))
+        start = json.loads(_result(request, "start"))
+        assert handle["run_id"] == start["run_id"]
+        assert handle["job_id"]
+        assert handle["job_id"] != start["job_id"]
+        second.set()
+        return calls(_job("wait", "wait", job_id=handle["job_id"]))
+
     lead = _Lead(
         calls(_job("list", "list"), _job("collect", "collect")),
         answer("Ordinary turn"),
-        calls(_start("start", "def main(args): return 42")),
-        answer("Still available"),
+        calls(_start("start", seed, title="Root workflow")),
+        collect,
+        resume,
+        wait,
+        answer("Done"),
     )
-    install_model_providers(monkeypatch, {"default": lead})
-    async with HeadlessSession(_config("workflow"), agent="coder", storage=tmp_path, workdir=Path("/")) as session:
+    worker = ScriptedModel([[Await(first.wait), *answer("seeded")], [Await(second.wait), *answer("resumed")]])
+    install_model_providers(monkeypatch, {"default": lead, "worker": worker})
+    async with HeadlessSession(_workers("worker"), agent="coder", storage=tmp_path, workdir=Path("/")) as session:
         assert (await session.send("Read the empty job surface")).text == "Ordinary turn"
         assert _session_jobs(session).runtime is None
         assert _result(lead.requests[-1], "list") == "[]"
         assert _result(lead.requests[-1], "collect") == "No ended background jobs."
-        assert (await session.send("Try a managed start")).text == "Still available"
-        assert _session_jobs(session).runtime is None
-        assert "temporary directory outside the workspace and workdir" in _result(lead.requests[-1], "start")
+        assert (await session.send("Start and resume a managed workflow")).text == "Done"
+        assert json.loads(_result(lead.requests[-1], "wait"))["report"] == "resumed"
+        assert not list(tmp_path.rglob("jobs.sqlite3"))
 
 
-async def test_private_journal_falls_back_from_an_unwritable_candidate(
+async def test_tmp_workdir_needs_no_temp_directory_for_detached_jobs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Allocate lazily and try the next safe parent when the first candidate cannot be written."""
-    parent = tmp_path.resolve()
-    first, second = parent / "unwritable", parent / "fallback"
-    first.mkdir()
-    second.mkdir()
-    candidates: list[Path] = []
+    """Detached job admission needs no temp directory, even when the workdir covers /tmp."""
+    original = detached.DetachedSessionJobs.runtime_for_admission
 
-    def try_candidate(*, prefix: str, dir: Path) -> object:  # noqa: A002 - Match tempfile's API.
-        candidates.append(dir)
-        if dir == first:
-            msg = "Injected unwritable directory"
-            raise PermissionError(msg)
-        return TemporaryDirectory(prefix=prefix, dir=dir)
+    def forbid_temp_directory(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("Detached job admission touched temporary directory creation or resolution")
 
-    monkeypatch.setattr(detached, "_journal_parents", lambda: [first, second])
-    monkeypatch.setattr(detached, "TemporaryDirectory", try_candidate)
+    async def allocate(self: DetachedSessionJobs) -> ToolJobRuntime:
+        # Only the detached journal is in-memory; the workflow supervisor may still use temp files.
+        with monkeypatch.context() as patch:
+            patch.setattr(tempfile, "_gettempdir", forbid_temp_directory)
+            patch.setattr(tempfile, "mkdtemp", forbid_temp_directory)
+            return await original(self)
+
+    monkeypatch.setattr(detached.DetachedSessionJobs, "runtime_for_admission", allocate)
     lead = _Lead(calls(_start("start", "def main(args): return 42", background_after=30)), answer("Done"))
     install_model_providers(monkeypatch, {"default": lead})
-    async with HeadlessSession(_config("workflow"), agent="coder", storage=tmp_path / "storage") as session:
-        assert not candidates
-        assert (await session.send("Start on a fallback directory")).text == "Done"
-        assert candidates == [first, second]
+    workdir = Path("/tmp")  # noqa: S108 - Only a working directory, not journal storage.
+    async with HeadlessSession(
+        _config("workflow"),
+        agent="coder",
+        storage=tmp_path / "storage",
+        workdir=workdir,
+    ) as session:
+        assert (await session.send("Start without a temporary journal directory")).text == "Done"
         assert json.loads(_result(lead.requests[-1], "start"))["report"] == 42
+        assert not list(tmp_path.rglob("jobs.sqlite3"))
 
 
 async def test_request_start_does_not_clear_release_for_unstaged_steering(

@@ -882,10 +882,6 @@ async def _open_session(
         if storage is None:
             await stack.enter_async_context(temporary_storage_live_sessions(paths.storage_root))
 
-        def private_of() -> tuple[Path, ...]:
-            workspace = DetachedToolRuntime(authority, identity).agent_workspace_root(create=False).resolve()
-            return (paths.storage_root.resolve(), workspace, *(() if workdir is None else (workdir,)))
-
         jobs = None
         if (
             scope.kind == "agent"
@@ -894,7 +890,7 @@ async def _open_session(
             and "workflow" in resolve_agent_tools(config, name, tools).tool_names
         ):
             job_stack = await stack.enter_async_context(AsyncExitStack())
-            jobs = DetachedSessionJobs(job_stack, identity, outside=private_of)
+            jobs = DetachedSessionJobs(job_stack, identity)
         return _OpenSession(stack.pop_all(), authority, identity, workdir, tools, mcp, reachable, jobs)
 
 
