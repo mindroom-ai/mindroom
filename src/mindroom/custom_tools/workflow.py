@@ -1064,16 +1064,14 @@ def _run_job(
             await after(result=outcome.result)
         return outcome
 
-    def handle(job: BackgroundJob) -> str:
-        return json.dumps(
-            {
-                "job_id": job.job_id,
-                "run_id": run_id,
-                "status": job.status,
-                "title": run.title,
-                "progress_revision": job.progress_revision,
-            },
-        )
+    def handle(job: BackgroundJob) -> dict[str, Any]:
+        return {
+            "job_id": job.job_id,
+            "run_id": run_id,
+            "status": job.status,
+            "title": run.title,
+            "progress_revision": job.progress_revision,
+        }
 
     adapter = {"workflow_job": job_id, "workflow": run_id} | ({"resume": resume} if resume is not None else {})
     if (policy := context.turn_restrictions.to_dict()) is not None:

@@ -87,7 +87,7 @@ if TYPE_CHECKING:
 
 SCRIPT = "def main(args):\n    return 'counted'\n"
 _UNKNOWN = "No workflow run {} in your runs."
-_ROOM_HANDLE_KEYS = {"job_id", "run_id", "status", "title", "progress_revision"}
+_ROOM_HANDLE_KEYS = {"job_id", "run_id", "status", "title", "progress_revision", "note"}
 
 
 @pytest.fixture(autouse=True)
@@ -154,13 +154,19 @@ async def _inline_report(call: asyncio.Task[str]) -> str:
 
 
 @pytest.mark.asyncio
-async def test_start_returns_a_handle_and_its_job_delivers_the_whole_report(stack: WorkflowStack) -> None:
-    """The call returns at once with the run's ID, and the job ends with the report in full, not a summary."""
-    handle = await _started(stack, title="Count things")
+@pytest.mark.parametrize("background_after", [None, 0.01])
+async def test_start_returns_a_handle_and_its_job_delivers_the_whole_report(
+    stack: WorkflowStack,
+    background_after: float | None,
+) -> None:
+    """When the wait expires the handle includes the run's ID and how to collect its full report."""
+    handle = await _started(stack, title="Count things", background_after=background_after)
 
     assert handle.keys() == _ROOM_HANDLE_KEYS
     assert handle["run_id"].startswith("wf-")
     assert (handle["status"], handle["title"]) == ("running", "Count things")
+    assert f'job(action="wait", job_id="{handle["job_id"]}")' in handle["note"]
+    assert "omit wait_timeout" in handle["note"]
     await stack.finish_attempt(result="x" * 20_000)
     job = await _ended_job(stack, handle["job_id"])
 
