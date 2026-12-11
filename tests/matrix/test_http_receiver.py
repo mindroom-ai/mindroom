@@ -4,17 +4,22 @@
 from __future__ import annotations
 
 import asyncio
+import time
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 
 import nio
 import pytest
+from structlog.contextvars import bound_contextvars, merge_contextvars
+from structlog.testing import capture_logs
 
 from mindroom.bot import AgentBot
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.matrix import http_receiver
 from mindroom.matrix.http_protocol import HTTP_HELLO_REQUEST_TYPE, HTTP_HELLO_RESPONSE_TYPE
 from mindroom.matrix.http_receiver import MatrixHttpTarget
+from mindroom.matrix.olm_to_device import ToDeviceDroppedError
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.orchestration.bot_receivers import register_bot_receivers
 from mindroom.orchestrator import _MultiAgentOrchestrator
@@ -41,11 +46,107 @@ from tests.matrix.http_wire_fixtures import (
 
 if TYPE_CHECKING:
     from starlette.types import Receive, Scope, Send
+    from structlog.typing import EventDict
 
     from mindroom.constants import RuntimePaths
     from tests.matrix.http_receiver_support import ReceiverBot
 
 pytestmark = pytest.mark.asyncio
+
+
+def _failure_summary(level: str, *outcomes: tuple[str, str, str, dict[str, int]]) -> dict[str, object]:
+    return {
+        "event": "matrix_http_failure_summary",
+        "log_level": level,
+        "outcomes": [
+            {"kind": kind, "stage": stage, "reason": reason, "count": sum(buckets.values()), "elapsed_buckets": buckets}
+            for kind, stage, reason, buckets in outcomes
+        ],
+    }
+
+
+async def test_shared_summary_flushes_when_traffic_stops(paths: RuntimePaths, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(http_receiver, "_SUMMARY_INTERVAL", 0.01)
+    target = MatrixHttpTarget(unexpected_asgi, EPOCH)
+    bot = make_bot(target, paths)
+    other = make_bot(target, paths, bot_id="@mindroom_other:example.org")
+    emitted = asyncio.Event()
+
+    def signal_summary(_logger: object, _method: str, event: EventDict) -> EventDict:
+        if event["event"] == "matrix_http_failure_summary":
+            emitted.set()
+        return event
+
+    with capture_logs(processors=[merge_contextvars, signal_summary]) as logs:
+        with bound_contextvars(room_id=ROOM_ID, user_id=USER_ID):
+            held = bot.schedule(HELLO_AGENT, HTTP_HELLO_REQUEST_TYPE)
+            assert held is not None
+            for _ in range(100):
+                assert bot.schedule(HELLO_AGENT, HTTP_HELLO_REQUEST_TYPE) is None
+                assert other.schedule(HELLO_AGENT, HTTP_HELLO_REQUEST_TYPE) is None
+        assert logs == []
+        await held
+        await asyncio.wait_for(emitted.wait(), timeout=2)
+        await target.drain()
+
+    assert logs == [_failure_summary("info", ("hello", "reserve", "duplicate_in_flight", {"n/a": 200}))]
+
+
+async def test_drain_batches_dispatch_refusal_and_failed_deliveries(paths: RuntimePaths) -> None:
+    target = MatrixHttpTarget(unexpected_asgi, EPOCH)
+    target.request_admission.max_user_in_flight = 1
+    bot = make_bot(target, paths)
+    bot.client.encrypted_to_device.side_effect = nio.LocalProtocolError("private transport error")
+
+    with capture_logs(processors=[merge_contextvars]) as logs, bound_contextvars(device_id="DEVICE", user_id=USER_ID):
+        held = bot.schedule({**POST_REQUEST, "epoch": "stale"})
+        assert held is not None
+        assert bot.schedule(GET_REQUEST) is None
+        await held
+        assert logs == []
+        timer = target._summary_timer
+        assert timer is not None
+        await target.drain()
+        assert timer.cancelled()
+        await target.drain()
+
+    assert logs == [
+        _failure_summary(
+            "warning",
+            ("request", "delivery", "delivery_failed", {"<1s": 1}),
+            ("request", "dispatch", "epoch_mismatch", {"<1s": 1}),
+            ("request", "refusal_delivery", "refusal_delivery_failed", {"<1s": 1}),
+            ("request", "reserve", "rate_limited_user_inflight", {"n/a": 1}),
+        ),
+    ]
+
+
+@pytest.mark.parametrize(("error_type", "code"), [(TimeoutError, "timeout"), (RuntimeError, "internal_error")])
+async def test_dispatch_failure_buckets_use_elapsed_time_without_logging_exception_details(
+    paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+    error_type: type[Exception],
+    code: str,
+) -> None:
+    delay = iter((0, 17))
+    offset = 0
+    monkeypatch.setattr(http_receiver, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + offset))
+
+    async def app(_scope: Scope, _receive: Receive, _send: Send) -> None:
+        nonlocal offset
+        offset = next(delay)
+        msg = "private client API details"
+        raise error_type(msg)
+
+    target = MatrixHttpTarget(app, EPOCH)
+    bot = make_bot(target, paths)
+    with capture_logs() as logs:
+        for _ in range(2):
+            await bot.receive(GET_REQUEST)
+            assert bot.reply()["error"]["code"] == code
+        await target.drain()
+
+    assert logs == [_failure_summary("warning", ("request", "dispatch", code, {"<1s": 1, ">=15s": 1}))]
 
 
 async def test_p2_p3_only_room_steward_or_addressed_joined_agent_answers_hello(paths: RuntimePaths) -> None:
@@ -231,28 +332,39 @@ async def test_n7_n8_freshness_precedes_download(
     download.assert_not_awaited()
 
 
-@pytest.mark.parametrize("device_changed", [False, True], ids=["N7-after-mxc", "changed-olm-pin"])
+@pytest.mark.parametrize(
+    "reason",
+    ["request_expired", "sender_device_changed", "other"],
+    ids=["N7-after-mxc", "changed-olm-pin", "unknown-drop-reason"],
+)
 async def test_no_dispatch_if_freshness_or_olm_authority_changes_during_download(
     paths: RuntimePaths,
     monkeypatch: pytest.MonkeyPatch,
-    device_changed: bool,
+    reason: str,
 ) -> None:
-    bot = make_bot(MatrixHttpTarget(unexpected_asgi, EPOCH), paths)
+    target = MatrixHttpTarget(unexpected_asgi, EPOCH)
+    bot = make_bot(target, paths)
 
     async def download(*_args: object, **_kwargs: object) -> bytes:
         await asyncio.sleep(0)
-        if device_changed:
+        if reason == "other":
+            raise ToDeviceDroppedError(reason=ROOM_ID)
+        if reason == "sender_device_changed":
             bot.client.olm.device_store[USER_ID]["DEVICE"].deleted = True
         else:
             monkeypatch.setattr(http_receiver, "now_ms", lambda: POST_REQUEST["expires_at_ms"] + 5001)
         return bytes(48)
 
     monkeypatch.setattr(http_receiver, "download_encrypted_http_body", download)
-    await bot.receive(mxc_request())
-    if device_changed:
-        bot.client.encrypted_to_device.assert_not_awaited()
-    else:
+    with capture_logs() as logs:
+        await bot.receive(mxc_request())
+        await target.drain()
+    stage = "dispatch" if reason == "request_expired" else "drop"
+    assert logs == [_failure_summary("info", ("request", stage, reason, {"<1s": 1}))]
+    if reason == "request_expired":
         assert bot.reply()["error"]["code"] == "request_expired"
+    else:
+        bot.client.encrypted_to_device.assert_not_awaited()
 
 
 @pytest.mark.parametrize("user", ["@alice:other.org", "@*:example.org", "not-concrete"])
