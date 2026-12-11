@@ -953,7 +953,9 @@ async def test_continuation_with_no_cut_usage_keeps_current_attempt_cost(
     node = stack.store.get_node(stack.run_id, "@0")
     assert node is not None
     assert node.generation == 1
-    assert _ledger(stack) == [("@0", 1, "1")]
+    # An unread predecessor gets an unpriced entry, not any of the continuation's known spend.
+    cut = [("@0", 1, "cut")] if unreadable else []
+    assert _ledger(stack) == [*cut, ("@0", 1, "1")]
     assert _costs(stack) == (pytest.approx(0.20), pytest.approx(0.20), unreadable)
 
 

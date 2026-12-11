@@ -98,7 +98,7 @@ from mindroom.workflow_runs.structured import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Iterator
     from contextlib import AbstractContextManager
 
     from mindroom.budgets.run_budget import BudgetStatus, RunCostBudget
@@ -180,6 +180,7 @@ _WORKFLOW_TIMED_OUT_KEY = "workflow_timed_out"
 
 # Ledger entries one agent turn adds: (ledger_key, attempt, usage_payload).
 type _TurnUsage = list[tuple[int | str, int, dict[str, object]]]
+type _OutcomeReadError = OSError | sqlite3.DatabaseError | ValueError
 
 
 @dataclass(frozen=True, slots=True)
@@ -307,21 +308,20 @@ class AgentRuntime:
             )
             own, sub = _usage_turn_keys(node, turn, final=final)
             # Even a turn without a checkpoint can still own nested work.
-            if record is None:
-                cost, unknown = (turn.own_cost_usd if final else turn.cost_usd), True
-                receipts = SubagentCost()
-                if turn.subagents_cost_usd is not None:
-                    receipts = SubagentCost({f"{turn.delegation_id}:retained": turn.subagents_cost_usd}, unknown=True)
-            else:
-                _, cost, unknown = child_own_usage(record, self.config)
-                receipts = SubagentCost.from_metadata(record.metadata)
+            _, cost, unknown = (None, None, True) if record is None else child_own_usage(record, self.config)
+            receipts = SubagentCost.from_metadata(record.metadata if record is not None else None)
+            identified = receipts.usd or 0.0
+            cost, clamped, theirs = _turn_spend(turn, cost, identified, final=final)
+            if theirs is not None and theirs > identified:
+                receipts.add({f"{turn.delegation_id}:retained": theirs - identified})
+                receipts.unknown = True
             if LEGACY_COST_ID in receipts.receipts:
                 receipts.receipts[f"{turn.delegation_id}:{LEGACY_COST_ID}"] = receipts.receipts.pop(LEGACY_COST_ID)
             # LEGACY_COMPAT: Adapters through v2026.12.360 saved a remainder and only predecessor run IDs.
             # Those predecessors still count toward the workflow, not toward a cap that already deducted them.
             # Coverage: tests/test_workflow_cost.py::test_legacy_continuation_keeps_its_saved_remainder.
             job_scope = job.job_id if final or turn.run_id in saved else None
-            checkpoints.append(BudgetCheckpoint(turn, job_scope, cost, unknown, receipts, str(own), sub))
+            checkpoints.append(BudgetCheckpoint(turn, job_scope, cost, unknown or clamped, receipts, str(own), sub))
         return checkpoints
 
     async def _checkpoint_record(
@@ -886,20 +886,29 @@ async def _read_claimed_job(
     """Read the claimed outcome, keeping its subtotal but not its claim when storage is unreadable."""
     try:
         outcome, usage = await _job_outcome(job, runtime, run, node)
-    except BaseException as exc:
-        # A failed read does not acknowledge the outcome. The authorized job snapshot can still price a lower bound.
+    except (OSError, sqlite3.DatabaseError, ValueError) as exc:
+        outcome, usage = exc, None
+    except BaseException:
         await runtime.jobs.release_wait(job.job_id, claim)
-        if isinstance(exc, OSError | sqlite3.DatabaseError | ValueError):
-            logger.exception("workflow_agent_outcome_unreadable", run_id=node.run_id, key=node.key)
-            cost = delegation_child(job).cost_usd
-            usage = unreadable_turn_usage(node, cost=cost, attempt=_final_attempt(job, run, node))
-            if job.status in ("cancelled", "failed") and job.adapter.get(_WORKFLOW_TIMED_OUT_KEY) is True:
-                failure = job.result if job.status == "failed" else None
-                diagnostic = "\n\n".join(part for part in (failure, str(exc)) if part)
-                return _timed_out_indeterminate(diagnostic), usage, None
-            return _ChildOutcome("indeterminate", str(exc)), usage, None
         raise
-    return outcome, usage, claim
+    if isinstance(outcome, _ChildOutcome):
+        assert usage is not None
+        return outcome, usage, claim
+
+    # A failed read does not acknowledge the outcome. The authorized job snapshot still prices a lower bound.
+    await runtime.jobs.release_wait(job.job_id, claim)
+    logger.exception("workflow_agent_outcome_unreadable", run_id=node.run_id, key=node.key, exc_info=outcome)
+    if usage is None:
+        usage = [
+            entry
+            for turn, attempt, final in _settlement_turns(job, _job_turns(job), run, node)
+            for entry in _missing_turn_usage(node, turn, attempt, final=final)
+        ]
+    if job.status in ("cancelled", "failed") and job.adapter.get(_WORKFLOW_TIMED_OUT_KEY) is True:
+        failure = job.result if job.status == "failed" else None
+        diagnostic = "\n\n".join(part for part in (failure, str(outcome)) if part)
+        return _timed_out_indeterminate(diagnostic), usage, None
+    return _ChildOutcome("indeterminate", str(outcome)), usage, None
 
 
 def unreadable_turn_usage(
@@ -954,21 +963,46 @@ def _usage_turn_keys(node: WorkflowNode, turn: DelegationChild, *, final: bool) 
     return f"{_EARLIER_TURN}{turn.run_id}", f"{_EARLIER_TURN}sub:{turn.run_id}"
 
 
+def _turn_spend(
+    turn: DelegationChild,
+    own: float | None,
+    descendants: float | None,
+    *,
+    final: bool,
+) -> tuple[float | None, bool, float | None]:
+    """Return the own subtotal, whether it was clamped, and the descendant subtotal."""
+    floor_own = turn.own_cost_usd if final else turn.cost_usd
+    clamped = floor_own is not None and (own is None or floor_own > own)
+    theirs = max((usd for usd in (descendants, turn.subagents_cost_usd) if usd is not None), default=None)
+    return floor_own if clamped else own, clamped, theirs
+
+
 def _missing_turn_usage(node: WorkflowNode, turn: DelegationChild, attempt: int, *, final: bool) -> _TurnUsage:
     """Post the known floor using the same own and descendant keys as checkpoint recovery."""
     key, sub_key = _usage_turn_keys(node, turn, final=final)
-    cost = turn.own_cost_usd if final else turn.cost_usd
+    cost, _, theirs = _turn_spend(turn, None, None, final=final)
     entry: dict[str, object] = {"cost_usd": cost, "cost_unknown": True, "delegation_id": turn.delegation_id}
     if not final:
         entry["mutation_unknown"] = True
     usage: _TurnUsage = [(key, attempt, entry)]
-    if turn.subagents_cost_usd is not None:
-        usage.append((sub_key, attempt, {"cost_usd": turn.subagents_cost_usd, "delegation_id": turn.delegation_id}))
+    if theirs is not None:
+        usage.append((sub_key, attempt, {"cost_usd": theirs, "delegation_id": turn.delegation_id}))
     return usage
 
 
-def _final_attempt(job: BackgroundJob, reading: WorkflowRun, node: WorkflowNode) -> int:
-    return reading.attempt if job.adapter.get(SPENT_RUNS_KEY) else node.attempt
+def _settlement_turns(
+    job: BackgroundJob,
+    turns: list[DelegationChild],
+    run: WorkflowRun,
+    node: WorkflowNode,
+) -> Iterator[tuple[DelegationChild, int, bool]]:
+    final_attempt = run.attempt if job.adapter.get(SPENT_RUNS_KEY) else node.attempt
+    vetoed = job.adapter.get(DELEGATION_VETOED_KEY) is True
+    for turn in turns:
+        final = turn is turns[-1]
+        if not (final and vetoed):
+            # A continued job charges a cut-short turn to the preceding attempt.
+            yield turn, final_attempt if final else final_attempt - 1, final
 
 
 def _timed_out_indeterminate(diagnostic: str) -> _ChildOutcome:
@@ -1015,60 +1049,41 @@ async def _job_outcome(
     runtime: AgentRuntime,
     reading: WorkflowRun,
     node: WorkflowNode,
-) -> tuple[_ChildOutcome, _TurnUsage]:
-    """Read a job's answer and usage separately from received descendants' costs."""
+) -> tuple[_ChildOutcome | _OutcomeReadError, _TurnUsage]:
+    """Read a job's answer and retain each turn's usage even if another turn is unreadable."""
     turns = _job_turns(job)
     child = turns[-1]
-    final_attempt = _final_attempt(job, reading, node)
     tool_evidence: ChildToolEvidence = {}
-    vetoed = job.adapter.get(DELEGATION_VETOED_KEY) is True
-    records = [
-        None
-        if turn is child and vetoed
-        else await read_child_run(turn, runtime.config, runtime.paths, tool_evidence=tool_evidence)
-        for turn in turns
-    ]
-    record = records[-1]
+    record = None
+    read_error: _OutcomeReadError | None = None
+    unread = False
     usage: _TurnUsage = []
-    node_name = redacted_title(node.name or node.key)
-    for turn, rec in zip(turns, records, strict=True):
-        is_final = turn is child
-        # A continued job charges a cut-short turn to the preceding attempt.
-        attempt = final_attempt if is_final else final_attempt - 1
+    for turn, attempt, is_final in _settlement_turns(job, turns, reading, node):
+        try:
+            rec = await read_child_run(turn, runtime.config, runtime.paths, tool_evidence=tool_evidence)
+        except (OSError, sqlite3.DatabaseError, ValueError) as exc:
+            read_error = read_error or exc
+            rec = None
+        if is_final:
+            record = rec
         if rec is None:
-            if not (is_final and vetoed):
-                usage.extend(_missing_turn_usage(node, turn, attempt, final=is_final))
-            continue
-        key, sub_key = _usage_turn_keys(node, turn, final=is_final)
-        prior = prior_usage_by_run(rec.metadata)
-        used = turn_usage(tuple(prior.values()), rec.metrics)
-        tools = {run_id: tool_evidence.get(run_id, []) for run_id in (rec.run_id, *predecessor_run_ids(rec.metadata))}
-        worked = any(tools.values()) or _did_model_work(rec, used)
-        if worked or (is_final and job.status == "completed"):
-            entry = await _spent(
-                rec,
-                used,
+            unread |= not is_final
+            usage.extend(_missing_turn_usage(node, turn, attempt, final=is_final))
+        else:
+            posted = await _readable_turn_usage(
                 runtime,
-                reading.run_id,
-                node_name=node_name,
-                evidence=tools,
-                cost_unknown=is_final and child.subagents_cost_unknown,
+                node,
+                turn,
+                attempt,
+                tool_evidence,
+                rec,
+                final=is_final,
+                completed=job.status == "completed",
             )
-            # Approval resumes share a record; restart continuations have their own step counts.
-            if rec.model_calls is not None:
-                entry["steps"] = rec.model_calls
-            if (peak := reported_context_peak(rec)) is not None:
-                entry["ctx_peak_tokens"] = peak
-            usage.append((key, attempt, entry | {"delegation_id": turn.delegation_id}))
-        theirs = child.subagents_cost_usd if is_final else SubagentCost(stored_receipts(rec.metadata)).usd
-        if theirs is not None:
-            # An entry of its own: a turn without a price keeps what its subagents are known to have cost.
-            usage.append((sub_key, attempt, {"cost_usd": theirs, "delegation_id": turn.delegation_id}))
-        if is_final and child.subagents_cost_unknown:
-            # A subagent turn it received whose cost nobody knows makes the sum a lower bound, as an unpriced turn
-            # does. A delegation that was refused ran no turn, and changes nothing.
-            usage.append((f"sub:{child.delegation_id}:unpriced", attempt, {"cost_usd": None, "cost_unknown": True}))
-    unread = None in records[:-1] or (record is None and job.status == "interrupted")
+            usage.extend(posted)
+    if read_error is not None:
+        return read_error, usage
+    unread |= record is None and job.status == "interrupted"
     result = await _job_result(job, runtime.jobs)
     outcome = _read_child_end(job, node, child, record, tool_evidence, unread=unread, result=result)
     if child.budget_stopped:
@@ -1079,6 +1094,59 @@ async def _job_outcome(
             workflow_budget_stop=record is not None and record.child_workflow_budget_stop,
         )
     return outcome, usage
+
+
+async def _readable_turn_usage(
+    runtime: AgentRuntime,
+    node: WorkflowNode,
+    turn: DelegationChild,
+    attempt: int,
+    tool_evidence: ChildToolEvidence,
+    record: RunRecord,
+    *,
+    final: bool,
+    completed: bool,
+) -> _TurnUsage:
+    key, sub_key = _usage_turn_keys(node, turn, final=final)
+    prior = prior_usage_by_run(record.metadata)
+    used = turn_usage(tuple(prior.values()), record.metrics)
+    tools = {run_id: tool_evidence.get(run_id, []) for run_id in (record.run_id, *predecessor_run_ids(record.metadata))}
+    worked = any(tools.values()) or _did_model_work(record, used)
+    entry = None
+    # A retained own subtotal is evidence of work even if the run no longer shows it.
+    if worked or turn.cost_usd is not None or (final and completed):
+        entry = await _spent(
+            record,
+            used,
+            runtime,
+            node.run_id,
+            node_name=redacted_title(node.name or node.key),
+            evidence=tools,
+            cost_unknown=final and turn.subagents_cost_unknown,
+        )
+    own = cast("float | None", entry["cost_usd"]) if entry is not None else None
+    descendants = SubagentCost(stored_receipts(record.metadata)).usd
+    cost, clamped, theirs = _turn_spend(turn, own, descendants, final=final)
+    usage: _TurnUsage = []
+    if entry is not None:
+        if clamped:
+            entry.update(cost_usd=cost, cost_unknown=True)
+        # Approval resumes share a record; restart continuations have their own step counts.
+        if record.model_calls is not None:
+            entry["steps"] = record.model_calls
+        if (peak := reported_context_peak(record)) is not None:
+            entry["ctx_peak_tokens"] = peak
+        usage.append((key, attempt, entry | {"delegation_id": turn.delegation_id}))
+    if theirs is not None:
+        # An entry of its own: a turn without a price keeps what its subagents are known to have cost.
+        receipt: dict[str, object] = {"cost_usd": theirs, "delegation_id": turn.delegation_id}
+        if descendants is None or theirs > descendants:
+            receipt["cost_unknown"] = True
+        usage.append((sub_key, attempt, receipt))
+    if final and turn.subagents_cost_unknown:
+        # A received subagent with incomplete cost makes the sum a lower bound; a refused turn does not.
+        usage.append((f"{sub_key}:unpriced", attempt, {"cost_usd": None, "cost_unknown": True}))
+    return usage
 
 
 def _read_child_end(
