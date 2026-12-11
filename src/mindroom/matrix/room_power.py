@@ -78,7 +78,12 @@ def _level(value: object) -> int | None:
     """Return a power level: an integer, or the integer string room versions before 10 allow; else None."""
     if type(value) is int:
         return value
-    return int(value) if isinstance(value, str) and re.fullmatch(r"[ \t]*[+-]?[0-9]+[ \t]*", value) else None
+    if not isinstance(value, str) or not re.fullmatch(r"[ \t]*[+-]?[0-9]+[ \t]*", value):
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        return None
 
 
 def _event_power_level(

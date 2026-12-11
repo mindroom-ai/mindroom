@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import sys
 from types import MappingProxyType
 from typing import TYPE_CHECKING, cast
 
@@ -107,6 +108,16 @@ def test_malformed_send_level_does_not_fall_back(value: object) -> None:
     """An explicitly malformed event level or default is not a missing level."""
     assert send_power_level({"events": {_MESSAGE: value}, "events_default": 0}, _MESSAGE) is None
     assert send_power_level({"events_default": value}, _MESSAGE) is None
+
+
+def test_send_power_level_rejects_a_string_that_exceeds_the_integer_conversion_limit() -> None:
+    """A numeric legacy string that Python cannot convert is unreadable, not an exception."""
+    limit = sys.get_int_max_str_digits()
+    if not limit:
+        pytest.skip("Python's integer conversion limit is disabled")
+
+    value = "1" * (limit + 1)
+    assert send_power_level({"events": {_MESSAGE: value}, "events_default": 0}, _MESSAGE) is None
 
 
 @pytest.mark.parametrize("events", ["bad", [], None])
