@@ -11,7 +11,7 @@ Budgets need prices for the models you pay for and a `budgets` section:
 models:
   astra:
     provider: openai
-    id: gpt-6.2-astra
+    id: gpt-6.3-astra
     pricing:
       input: 8.0
       output: 40.0

@@ -3855,7 +3855,7 @@
         },
         {
           "authored_override": true,
-          "default": "gemini-nano-banana-2.1",
+          "default": "gemini-nano-banana-3",
           "description": null,
           "env": [],
           "label": "Image Generation Model",

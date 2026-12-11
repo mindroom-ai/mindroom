@@ -202,16 +202,16 @@ Coding model training data often lags recent releases, so never trust memorized 
 | Anthropic | Max intelligence | Claude Fable 5.2 | `claude-fable-5-2` |
 | Anthropic | Flagship default | Claude Opus 5.5 | `claude-opus-5-5` |
 | Anthropic | Fast / cheap | Claude Haiku 5.5 | `claude-haiku-5-5` |
-| OpenAI | Frontier default | GPT-6.2 Astra | `gpt-6.2-astra` |
+| OpenAI | Frontier default | GPT-6.3 Astra | `gpt-6.3-astra` |
 | OpenAI | Balanced | GPT-6.2 Sol | `gpt-6.2-sol` |
 | OpenAI | Fast | GPT-6.1 Terra | `gpt-6.1-terra` |
 | OpenAI | Cheap / high-volume | GPT-6 Luna | `gpt-6-luna` |
 | OpenAI Codex ChatGPT login | Default via Codex CLI | GPT-6.2 Sol | `gpt-6.2-sol` |
-| OpenAI Codex ChatGPT login | Frontier via Codex CLI | GPT-6.2 Astra | `gpt-6.2-astra` |
+| OpenAI Codex ChatGPT login | Frontier via Codex CLI | GPT-6.3 Astra | `gpt-6.3-astra` |
 | OpenAI Codex ChatGPT login | Fast via Codex CLI | GPT-6.1 Terra | `gpt-6.1-terra` |
 | OpenAI Codex ChatGPT login | Cheap / high-volume via Codex CLI | GPT-6 Luna | `gpt-6-luna` |
 | DeepSeek (OpenRouter) | Fast / cheap | DeepSeek V4.1 Flash | `deepseek/deepseek-v4.1-flash-1017` |
-| Z.ai (GLM Coding Plan) | Flagship | GLM-5.4 | `glm-5.4` |
+| Z.ai (Model API / Coding Plan) | Flagship | GLM-5.4 | `glm-5.4` |
 | OpenAI | Image generation / editing | GPT Image 2.6 Sunburst | `gpt-image-2.6-sunburst` |
 | OpenAI | File transcription | GPT Transcribe | `gpt-transcribe` |
 | OpenAI | Full-duplex voice calls | GPT-Live-1.1 | `gpt-live-1.1` |
@@ -221,12 +221,12 @@ Coding model training data often lags recent releases, so never trust memorized 
 | Google (Gemini API) | Flagship / top intelligence | Gemini 4 Neon | `gemini-4-neon` |
 | Google (Gemini API) | Long-horizon deep verification | Gemini 4 Carbon | `gemini-4-carbon` |
 | Google (Gemini API) | Standard text / coding | Gemini 4 Hydrogen | `gemini-4-hydrogen` |
-| Google (Gemini API) | Image generation / editing | Nano Banana 2.1 | `gemini-nano-banana-2.1` |
+| Google (Gemini API) | Image generation / editing | Nano Banana 3 | `gemini-nano-banana-3` |
 | Google (Gemini API) | Embeddings for `google` | Gemini Embedding 2 | `gemini-embedding-2` |
 
-Model IDs were checked against the provider and Codex model catalogs on November 28, 2026.
-`glm-5.4` is available on the GLM Coding Plan endpoint (`https://api.z.ai/api/coding/paas/v4`), while OpenRouter (`z-ai/glm-5.3`) and the general Z.ai Model API (`glm-5.3`) do not serve GLM-5.4 yet.
-OpenAI has not released GPT-6.1 Luna or GPT-6.2 Luna, so `gpt-6-luna` remains its cheap / high-volume tier.
+Model IDs were checked against the provider and Codex model catalogs on December 11, 2026.
+Z.ai serves `glm-5.4` on its Model API (`https://api.z.ai/api/paas/v4`) and GLM Coding Plan (`https://api.z.ai/api/coding/paas/v4`); OpenRouter uses `z-ai/glm-5.4`.
+OpenAI has not released a newer Luna than `gpt-6-luna`.
 OpenRouter uses `anthropic/claude-fable-5.2`, and the direct Anthropic and Vertex APIs use `claude-fable-5-2`.
 `bedrock_claude` (bedrock-mantle) uses `anthropic.claude-fable-5-1`: Bedrock serves Fable 5.2 only on `bedrock-runtime`.
 Likewise, OpenRouter uses `anthropic/claude-opus-5.5` and `anthropic/claude-sonnet-5.5`, and Bedrock uses `anthropic.claude-opus-5-5` and `anthropic.claude-sonnet-5-5`.
@@ -240,9 +240,9 @@ Do not assume `@default` or dated `@...` suffixes are universally required for V
 For Gemini API work, prefer `gemini-4-neon` as the top frontier model (it beats `gemini-4-carbon` on intelligence and coding benchmarks at lower latency and cost), `gemini-4-hydrogen` for fast everyday text and coding, and `gemini-4-carbon` only for long-horizon deep verification.
 The Google rows above are for the Gemini API / AI Studio `google` provider, not for Vertex AI.
 For `vertexai`, verify the current Vertex AI docs instead of assuming Gemini API names or defaults carry over unchanged.
-Current [Vertex AI image docs](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/capabilities/image-generation) document `gemini-nano-banana-2.1`, `gemini-3-pro-image`, `gemini-3.1-flash-image`, and `gemini-3.1-flash-lite-image`; `gemini-nano-banana-2.1` serves only the `global` location.
+Current [Vertex AI image docs](https://docs.cloud.google.com/gemini/platform/models/capabilities/image-generation) document `gemini-nano-banana-3`, `gemini-nano-banana-2.1`, `gemini-3-pro-image`, `gemini-3.1-flash-image`, and `gemini-3.1-flash-lite-image`; `gemini-nano-banana-3` serves only the `global` location.
 For Google image work, use the official product name from the docs for the provider surface you are editing.
-Gemini API docs call `gemini-nano-banana-2.1` Nano Banana 2.1, while Vertex AI docs use their own product naming and model tables.
+Gemini API docs call `gemini-nano-banana-3` Nano Banana 3, while Vertex AI docs use their own product naming and model tables.
 
 ## 5. Architecture
 

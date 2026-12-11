@@ -169,7 +169,7 @@ async def test_visible_human_reply_posts_notice_once_until_reset(
 ) -> None:
     bot = _bot(tmp_path)
     if configured_fallback:
-        bot.config.models["backup"] = ModelConfig(provider="openai", id="gpt-6.2-astra", display_name="Astra")
+        bot.config.models["backup"] = ModelConfig(provider="openai", id="gpt-6.3-astra", display_name="Astra")
     runner = unwrap_extracted_collaborator(bot._response_runner)
     paths = runner.deps.runtime_paths
     assert bot.client is not None
@@ -245,7 +245,7 @@ async def test_visible_human_reply_posts_notice_once_until_reset(
             id="authored-base-url",
         ),
         pytest.param(
-            ModelConfig(provider="openai", id="gpt-6.2-astra", display_name="Astra"),
+            ModelConfig(provider="openai", id="gpt-6.3-astra", display_name="Astra"),
             "http://localhost:8080/v1",
             "Astra",
             id="env-base-url",

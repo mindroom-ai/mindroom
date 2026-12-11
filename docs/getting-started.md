@@ -207,7 +207,7 @@ agents:
 models:
   default:
     provider: openai
-    id: gpt-6.2-astra
+    id: gpt-6.3-astra
 
 defaults:
   tools: [scheduler]

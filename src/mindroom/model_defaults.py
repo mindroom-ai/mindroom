@@ -103,7 +103,7 @@ CODEX_GPT_ENDPOINT = "gpt-5.6-sol"
 # Just under the Codex catalog's 95% effective budget (258,400) of its 272k context window.
 _CODEX_CONTEXT_WINDOW = 258_000
 _KIMI = "k3.1-pro"
-_OPENAI_GPT = "gpt-6.2-astra"
+_OPENAI_GPT = "gpt-6.3-astra"
 _OPENAI_GPT_SOL = "gpt-6.2-sol"
 _OPENAI_GPT_LUNA = "gpt-6-luna"
 # The Decisions API serves only this model, so it does not follow the Luna default.
@@ -112,7 +112,7 @@ OPENAI_AVATAR_PROMPT = _OPENAI_GPT
 _AZURE_OPENAI_DEFAULT_DEPLOYMENT = "your-azure-openai-deployment"
 
 _GOOGLE_GEMINI_HYDROGEN = "gemini-4-hydrogen"
-GOOGLE_IMAGE = "gemini-nano-banana-2.1"
+GOOGLE_IMAGE = "gemini-nano-banana-3"
 GOOGLE_VEO = "veo-3.1-generate-001"
 
 
@@ -149,7 +149,7 @@ _OPENROUTER_OPENAI_LUNA = f"openai/{_OPENAI_GPT_LUNA}"
 # platform-provisioned hosted keys) have no endpoints for free models.
 _OPENROUTER_NEMOTRON = "nvidia/nemotron-3.5-super-vl"
 _OPENROUTER_DEEPSEEK = "deepseek/deepseek-v4.1-flash-1017"
-_OPENROUTER_GLM = "z-ai/glm-5.3"
+_OPENROUTER_GLM = "z-ai/glm-5.4"
 _OPENROUTER_KIMI = "moonshotai/kimi-k3.1-pro"
 _OPENROUTER_TENCENT_HY4 = "tencent/hy4"
 
