@@ -26,6 +26,7 @@ from mindroom.delegation.state import child_card_id
 from mindroom.event_journal.approval_calls import CallKey, tool_job_run_id
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.event_journal.opening import _event_journal_sqlite_path
+from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.workflow_runs import engine as engine_module
@@ -510,5 +511,6 @@ async def test_job_first_recovery_waits_for_reply_owner(gated: WorkflowStack) ->
 
     assert await gated.maintain(reply_open=reply_closed) == []
     assert gated.store.get_run(root.run_id).state is WorkflowRunState.INTERRUPTED
-    await wait_for_status(gated.jobs, job_id, "cancelled")
+    await gated.until(lambda: gated.node_job("@0").status in TERMINAL_STATUSES)
+    assert gated.node_job("@0").status == "cancelled"
     assert await cards.decision("c3") == "denied"

@@ -815,7 +815,7 @@ class ConversationStore:
         include_members: bool,
         require_all: bool = False,
     ) -> tuple[ProviderCall, ...]:
-        """Read the named runs' attempts in run order, even if only their usage snapshots survive."""
+        """Read named runs' attempts from their usage snapshots; reject missing or corrupt rows in strict mode."""
         by_run: dict[str, list[ProviderCall]] = {run_id: [] for run_id in run_ids}
         found: set[str] = set()
         with self._read_connection() as connection:
@@ -834,9 +834,22 @@ class ConversationStore:
                 (session_id, array(connection, run_ids)),
             )
             for run_id, raw in rows:
-                if (data := decoded_mapping(raw)) is not None:
-                    found.add(run_id)
-                    by_run[run_id].extend(provider_calls_from_dicts(data.get("provider_calls")) or ())
+                if (data := decoded_mapping(raw)) is None:
+                    if require_all:
+                        msg = f"Invalid usage row for predecessor run: {run_id}"
+                        raise ValueError(msg)
+                    continue
+                raw_calls = data.get("provider_calls")
+                calls = provider_calls_from_dicts(raw_calls) or ()
+                if (
+                    require_all
+                    and raw_calls is not None
+                    and (not isinstance(raw_calls, list) or len(calls) != len(raw_calls))
+                ):
+                    msg = f"Malformed provider calls for predecessor run: {run_id}"
+                    raise ValueError(msg)
+                found.add(run_id)
+                by_run[run_id].extend(calls)
         if require_all and (missing := sorted(set(run_ids) - found)):
             msg = f"Missing usage rows for predecessor runs: {', '.join(missing)}"
             raise KeyError(msg)

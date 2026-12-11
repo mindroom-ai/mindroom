@@ -55,6 +55,9 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.state import DelegationChild
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+    from mindroom.workflow_runs.agent_nodes import AgentRuntime, BudgetCheckpoint
+    from mindroom.workflow_runs.models import WorkflowNode
+    from mindroom.workflow_runs.store import UsageSummary
     from tests.workflow_helpers import WorkflowStack
 
 
@@ -341,6 +344,33 @@ async def test_approval_spend_floor_does_not_prove_headroom(
     [entry] = gated.tree_usage_entries()
     assert entry["cost_usd"] == pytest.approx(0.45)
     assert entry["cost_unknown"] is True
+
+
+@pytest.mark.asyncio
+async def test_approval_refuses_malformed_predecessor_provider_calls(
+    gated: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Malformed provider calls must not let a capped approval spend against an unverified floor."""
+    child, paused = await _pause_with_billed_predecessor(gated, monkeypatch, (50_000, 400_000), node_cap=True)
+    storage = open_child_storage(gated.context.config, gated.context.runtime_paths, child_execution_identity(child))
+    [prior_id] = recovery.predecessor_run_ids(paused)
+    with storage.transaction(write=True) as connection:
+        connection.execute(
+            f"UPDATE {storage.names.usage} SET usage_data = json_set(usage_data, '$.provider_calls', json(?)) "  # noqa: S608 - storage table name
+            "WHERE session_id = ? AND run_id = ?",
+            ("[{}]", child.session_id, prior_id),
+        )
+
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    await cards.decide("held")
+    await gated.until(lambda: _node(gated).state not in LIVE_NODE_STATES)
+    assert gated.node_job("@0").status == "failed"
+    assert gated.counting_tool.lines == []
+    stopped = storage.get_run(child.run_id)
+    assert stopped is not None
+    assert stopped.status is RunStatus.error
+    assert [tool.tool_call_id for tool in stopped.tools or () if tool.never_started] == ["held"]
 
 
 @pytest.mark.parametrize("case", ["workflow", "node", "earlier-write", "unstarted-only", "within-budget"])
@@ -853,6 +883,49 @@ async def test_recovered_approval_clears_only_its_own_checkpoint_fault(
     else:
         assert isinstance(admission, NodeAdmissionRefusal)
         assert admission.limit is None
+
+
+@pytest.mark.asyncio
+async def test_budget_recovery_retries_when_a_sibling_posts_zero_cost(
+    gated: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even a free settlement invalidates an unreadable checkpoint collected during recovery."""
+    cards = await _pause_under_shared_cap(gated)
+    gated.child_script(answer("Free sibling answer"), agent="helper")
+    with monkeypatch.context() as patch:
+        patch.setattr(agent_nodes, "write_turn_usage", lambda *_args: asyncio.Event().wait())
+        await gated.submit("@1", "agent", _PROMPT | {"agent": "helper"})
+        await gated.until(lambda: gated.node_job("@1").status == "completed")
+        await gated.kill()
+
+    run = gated.store.get_run(gated.run_id)
+    read = agent_nodes.AgentRuntime.budget_checkpoints
+
+    async def settle_during_scan(
+        runtime: AgentRuntime,
+        node: WorkflowNode,
+        summary: UsageSummary,
+    ) -> list[BudgetCheckpoint] | None:
+        if node.key == "@1":
+            # The scan sees a missing checkpoint, but another reader settles the job before validation.
+            assert gated.store.add_usage(run.run_id, node.key, node.generation, 1, node.attempt, {"cost_usd": 0.0})
+            assert await gated.engine.settle_node(node, run.epoch, state=WorkflowNodeState.COMPLETED, result="Free")
+            return None
+        return await read(runtime, node, summary)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(agent_nodes.AgentRuntime, "budget_checkpoints", settle_during_scan)
+        with pytest.raises(DelegationPendingError, match="moved while recovering"):
+            await gated.engine.ensure_run_budget(run)
+
+    sibling = _node(gated, "@1")
+    posted = gated.store.node_usage(run.run_id, sibling.key, sibling.generation)
+    assert (posted["cost_usd"], posted["cost_unknown"]) == (0.0, False)
+    assert lookup_workflow_budget_binding(run.run_id) is None
+    await gated.continue_agents()
+    await gated.until(lambda: cards.asked == ["held", "held"] or gated.node_job("@0").status == "failed")
+    assert cards.asked == ["held", "held"]
 
 
 @pytest.mark.asyncio

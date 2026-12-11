@@ -41,7 +41,9 @@ def _owners_first(runs: list[WorkflowRun]) -> list[WorkflowRun]:
 
 async def _owner_chain(engine: WorkflowEngine, run: WorkflowRun) -> list[WorkflowRun] | None:
     """Find nested owners from parent to root, ignoring ancestry left by independent resumes."""
-    owners = await asyncio.to_thread(engine.store.owner_chain, run)
+    owners = await asyncio.to_thread(engine.store.owner_chain, run) if run.owner else []
+    if owners is None:
+        return None
     root = owners[-1] if owners else run
     # Only the headless supervisor with a local owner lock can reclaim detached work.
     if engine.store.is_postgres and (root.owner or "").startswith("inline:") and root.room_id.startswith("headless:"):
