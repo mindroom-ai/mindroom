@@ -11,7 +11,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from html import escape
 from typing import TYPE_CHECKING, Annotated, Literal, Self
-from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -28,7 +27,6 @@ from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.helper_usage import record_system_usage
 from mindroom.llm.errors import PROVIDER_LOGIN_REQUIRED, ModelSafeguardRefusal, ProviderError
 from mindroom.llm.provider import RequestOverrides
-from mindroom.llm.usage import HelperUsage, MessageMetrics, RequestUsage, RunMetrics
 from mindroom.logging_config import get_logger
 from mindroom.plugin_http import ClientUser, require_client_user
 from mindroom.providers import registry
@@ -43,7 +41,6 @@ from mindroom.providers.openai.codex_auth import (
 from mindroom.providers.openai.codex_login import CODEX_LOGINS
 from mindroom.requester_identity import canonical_human_requester_id
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
-from mindroom.usage.evidence import unsplit_boundary
 from mindroom.usage.settlement import price_run_usage
 
 if TYPE_CHECKING:
@@ -52,6 +49,7 @@ if TYPE_CHECKING:
     from mindroom.budgets.monitor import BudgetMonitor
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.llm.usage import HelperUsage
 
 __all__ = [
     "ComposerLimiter",
@@ -220,39 +218,6 @@ class _Editor:
             return None
         return budget_model(self.config, self.paths, self.monitor, self.requester_id, name, log_fallback=log_fallback)
 
-    async def record_refusal(self, error: ModelSafeguardRefusal, model_name: str, started_at: datetime) -> None:
-        model_id = error.model_id or self.config.models[model_name].id
-        timestamp = started_at.timestamp()
-        metrics = RunMetrics()
-        metrics.add(error.usage, model_id=model_id, provider=error.provider)
-        calls = error.provider_calls
-        # A logged completion contains the refusal's counters already. Add only other captured billable attempts.
-        prior_calls = calls
-        if (
-            calls
-            and (last := calls[-1]).outcome == "completed"
-            and (last.provider, last.model_id, last.tokens) == (error.provider, model_id, error.usage.tokens)
-        ):
-            prior_calls = calls[:-1]
-        for call in prior_calls:
-            if call.tokens is not None and call.model_id is not None:
-                metrics.add(MessageMetrics(tokens=call.tokens), model_id=call.model_id, provider=call.provider)
-        requests = ()
-        if not calls and unsplit_boundary(error.provider) == "request":
-            requests = (RequestUsage(created_at=timestamp, metrics=error.usage),)
-        await self.record_usage(
-            HelperUsage(
-                run_id=(calls[-1].run_id if calls else None) or str(uuid4()),
-                model=model_id,
-                provider=error.provider,
-                metrics=metrics,
-                requests=requests,
-                provider_calls=calls,
-                created_at=timestamp,
-            ),
-            started_at,
-        )
-
     async def record_usage(self, usage: HelperUsage, started_at: datetime) -> None:
         await record_system_usage(usage, runtime_paths=self.paths, kind="composer_edit", requester_id=self.requester_id)
         if self.monitor is not None and self.config.budgets is not None:
@@ -383,7 +348,8 @@ async def rewrite_composer_text(
         except AIPolicyError:
             raise HTTPException(403, _POLICY_BLOCKED) from None
         except ModelSafeguardRefusal as error:
-            await editor.record_refusal(error, model_name, started_at)
+            if error.helper_usage is not None:
+                await editor.record_usage(error.helper_usage, started_at)
             raise HTTPException(502, "Could not rewrite the draft.") from None
         except Exception as error:
             if isinstance(error, ProviderError) and error.code == PROVIDER_LOGIN_REQUIRED:

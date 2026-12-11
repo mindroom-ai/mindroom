@@ -10690,6 +10690,7 @@ depends_on = [
     "mindroom.agent_loop.structured",
     "mindroom.llm",
     "mindroom.logging_config",
+    "mindroom.usage.evidence",
 ]
 
 [[modules]]
@@ -17710,7 +17711,6 @@ depends_on = [
     "mindroom.api.config_lifecycle",
     "mindroom.budgets.monitor",
     "mindroom.budgets.pricing",
-    "mindroom.usage.evidence",
     "mindroom.usage.settlement",
     "mindroom.config.models",
     "mindroom.helper_usage",

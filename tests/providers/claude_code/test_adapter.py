@@ -441,13 +441,28 @@ async def test_a_call_the_model_never_made_gets_no_result(tmp_path: Path, monkey
     assert all(entry["result"]["isError"] for entry in cli.events("tool_result")[1:])
 
 
-async def test_a_parked_process_with_a_call_the_model_never_made_is_rebuilt_at_once(tmp_path: Path) -> None:
+async def test_a_parked_process_with_a_call_the_model_never_made_is_rebuilt_at_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pending = asyncio.Event()
+    bridge_call = bridge_module.ToolBridge._call
+
+    def observe(bridge: bridge_module.ToolBridge, tool_use_id: str) -> bridge_module._Call:
+        state = bridge_call(bridge, tool_use_id)
+        if tool_use_id == "toolu_x":
+            pending.set()
+        return state
+
+    monkeypatch.setattr(bridge_module.ToolBridge, "_call", observe)
     # Claude Code brings a call the model did not write to the tool server before the model message ends.
     step = {"tools": [{**call("toolu_x", "b"), "hidden": True}, call("toolu_a", "a")], "call_before_stop": True}
     cli = fake_cli(tmp_path, {"turns": [[step, {"text": "never"}]]}, {"turns": [text_turn("Rebuilt.")]})
     provider = cli.provider()
     messages = [user("Look up a.")]
     asked = await complete(provider, ModelRequest(messages=messages, tools=[LOOKUP]))
+    # Stream completion can arrive before the SDK dispatches the pending MCP call to the bridge.
+    await asyncio.wait_for(pending.wait(), 10)
 
     messages += [asked.message, result("toolu_a", "LILAC-HERON")]
     # Both subprocess cleanup and replacement must finish, even on a loaded runner.

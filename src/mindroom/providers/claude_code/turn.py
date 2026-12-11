@@ -387,5 +387,6 @@ async def read_step(session: LiveSession, identity: ModelIdentity, timer: TurnTi
         usage=step.usage,
         stop_reason=step.stop_reason,
         raw_stop_reason=step.raw_stop_reason,
+        request_tokens=tuple(step.request_tokens),
     ):
-        yield replace(event, request_tokens=tuple(step.request_tokens)) if isinstance(event, UsageReported) else event
+        yield event
