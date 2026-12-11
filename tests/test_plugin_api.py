@@ -372,7 +372,7 @@ _SIGNATURES = {
     "PluginLifecycle": "(plugin_name, process_state)",
     "ProviderCall": (
         "(*, provider_attempt_id, provider, started_at, duration_ms, outcome, model_name, model_id, run_id, "
-        "parent_run_id, workflow_run_id, tokens, time_to_first_token_ms, cost_usd, cost_unknown, node_name)"
+        "parent_run_id, workflow_run_id, tokens, time_to_first_token_ms, cost_usd, cost_unknown, node_name, request_tokens)"
     ),
     "PublicFetchError": "(message, *, code, status_code)",
     "PublicFetchResult": "(url, content_type, content)",
@@ -866,7 +866,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 65), "79a5cb104470a3d41eee453735b4a6fc74fc7d9dca1d03a8f16dbec0da24753d")
+_PINNED_VERSION = ((1, 66), "9eaa6e24bec83509efea2cc08e10f8305078d763b6c41b10237792c686f970f5")
 
 
 def _is_enum(obj: object) -> bool:

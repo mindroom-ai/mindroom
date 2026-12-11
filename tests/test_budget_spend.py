@@ -3,33 +3,38 @@
 
 from __future__ import annotations
 
+import json
 from collections import defaultdict
 from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
+from anthropic.types import Usage
 
 from mindroom.budgets.pricing import PricedModel, cost_usd, model_prices
 from mindroom.budgets.spend import SpendSnapshot, _UnpricedModelUsage, collect_monthly_spend, month_bounds
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.auth import AuthorizationConfig
 from mindroom.config.main import Config
-from mindroom.config.models import ModelConfig, ModelPricing
+from mindroom.config.models import ModelConfig, ModelPricing, ModelPricingTier
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
+from mindroom.helper_usage import HelperUsageOwner, record_helper_usage
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
-from mindroom.llm.usage import MessageMetrics, ModelMetrics, RunMetrics, TokenCounts
+from mindroom.llm.usage import MessageMetrics, ModelMetrics, ProviderCall, RunMetrics, TokenCounts
 from mindroom.matrix_rtc.call_tools import record_call_token_usage
 from mindroom.matrix_rtc.voice_agent import RealtimeCallUsage, _RealtimeResponseUsage
+from mindroom.memory._mem0_usage import counted_mem0_usage, install_mem0_usage_capture, mem0_usage
+from mindroom.providers.identity import model_identity
 from mindroom.providers.registry import build_model_provider
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-from mindroom.usage.stats import collect_admin_usage
+from mindroom.usage.stats import UsageRequestBreakdownRow, collect_admin_daily_usage_with_entities, collect_admin_usage
 from mindroom.usage.stats_storage import (
     UsageModelMetrics,
     UsageRequestMetrics,
@@ -323,16 +328,36 @@ def test_spend_prices_usage_recorded_through_session_storage(tmp_path: Path) -> 
     assert snapshot.unpriced_models == ()
 
 
+@pytest.mark.parametrize(
+    ("model_name", "evidence"),
+    [
+        ("astra", "partial-attempts"),
+        ("astra", "complete"),
+        ("astra", "partial-requests"),
+        ("claude", "partial-attempts"),
+    ],
+)
 def test_spend_charges_a_resumed_run_for_its_requests_this_month(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    model_name: str,
+    evidence: str,
 ) -> None:
     """A run paused last month and resumed this month is charged for its requests made this month."""
     config = _config()
+    config.models["claude"] = ModelConfig(
+        provider="anthropic",
+        id="claude-sonnet-5-5",
+        pricing=ModelPricing(
+            input=1,
+            output=0,
+            tiers=[ModelPricingTier(above_input_tokens=100_000, input=5, output=0)],
+        ),
+    )
     paths = _paths(tmp_path)
-    model = build_model_provider(config, paths, "astra").identity
+    model = model_identity(config.models[model_name])
     started = int(datetime(2026, 9, 24, tzinfo=UTC).timestamp())
-    resumed = int(datetime(2026, 10, 2, tzinfo=UTC).timestamp())
+    resumed = int(datetime(2026, 10, 1, tzinfo=UTC).timestamp())
 
     def request(created_at: int) -> Message:
         return Message(
@@ -372,7 +397,23 @@ def test_spend_charges_a_resumed_run_for_its_requests_this_month(
         )
         run.status = RunStatus.completed
         run.messages = [*run.messages, request(resumed)]
+        if evidence == "partial-requests":
+            run.messages.pop(0)
         run.metrics = metrics(2_000_000)
+        # The resumed request answered this month, even though its dispatch was at the end of last month.
+        dispatches = (resumed - 1,) if evidence == "partial-attempts" else (started - 1, resumed - 1)
+        run.provider_calls = [
+            ProviderCall(
+                provider_attempt_id=f"attempt-{dispatch}",
+                provider=model.provider,
+                model_id=model.id,
+                outcome="completed",
+                started_at=dispatch,
+                duration_ms=1000,
+                tokens=TokenCounts(input_tokens=1_000_000, total_tokens=1_000_000),
+            )
+            for dispatch in dispatches
+        ]
         clock.setattr("mindroom.session_storage.store.time", lambda: resumed)
         persist_runs(storage, session, run)
 
@@ -452,9 +493,14 @@ def _spend_from_admin_report(
     )
 
 
-def _counters(input_tokens: int) -> dict[str, int]:
+def _counters(input_tokens: int, *, cached: bool = False) -> dict[str, int]:
     output_tokens = input_tokens // 4
-    return {"input_tokens": input_tokens, "output_tokens": output_tokens, "total_tokens": input_tokens + output_tokens}
+    return {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": input_tokens + output_tokens,
+        "cache_read_tokens": input_tokens // 2 if cached else 0,
+    }
 
 
 def _requested_run(
@@ -463,12 +509,13 @@ def _requested_run(
     requester_id: str | None = ALICE,
     parent_run_id: str | None = None,
     kind: str = "run",
+    cached: bool = False,
 ) -> UsageRunNode:
     """Return a run whose requests, each a time, a (provider, model) and input tokens, add up to its model totals."""
     by_model: dict[tuple[str, str], dict[str, int]] = {}
     for _, model, input_tokens in requests:
         counters = by_model.setdefault(model, {})
-        for name, value in _counters(input_tokens).items():
+        for name, value in _counters(input_tokens, cached=cached).items():
             counters[name] = counters.get(name, 0) + value
     provider, model = requests[0][1]
     return UsageRunNode(
@@ -489,7 +536,7 @@ def _requested_run(
         requests=tuple(
             UsageRequestMetrics(
                 created_at.timestamp(),
-                MappingProxyType(_counters(input_tokens)),
+                MappingProxyType(_counters(input_tokens, cached=cached)),
                 model_provider=model_provider,
                 model=model_id,
             )
@@ -514,6 +561,141 @@ def _usage_row(
         runs=runs,
         runs_available=runs_available,
     )
+
+
+def test_monthly_spend_uses_supplied_rates_at_retained_request_boundaries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _config()
+    key = (_provider(config, tmp_path, "astra"), "gpt-6-astra")
+    run = _requested_run("tiered", (NOW, key, 80_000), (NOW, key, 120_000))
+    _wire(monkeypatch, {_source(): (run,)})
+    supplied = PricedModel(
+        ModelPricing(input=2, output=0, tiers=[ModelPricingTier(above_input_tokens=100_000, input=4, output=0)]),
+        input_includes_cache=True,
+    )
+
+    assert collect_monthly_spend(config, _paths(tmp_path), NOW, {key: supplied}).spend_usd == {
+        ALICE: pytest.approx(0.64),
+    }
+
+
+@pytest.mark.asyncio
+async def test_anthropic_memory_extraction_charges_and_exports_one_request(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _config()
+    paths = _paths(tmp_path)
+    model = "claude-sonnet-5-5"
+    config.models["extraction"] = ModelConfig(
+        provider="anthropic",
+        id=model,
+        pricing=ModelPricing(
+            input=1,
+            output=0,
+            tiers=[ModelPricingTier(above_input_tokens=100_000, input=5, output=0)],
+        ),
+    )
+    reply = SimpleNamespace(usage=Usage(input_tokens=120_000, output_tokens=0))
+    llm = SimpleNamespace(
+        config=SimpleNamespace(model=model),
+        client=SimpleNamespace(messages=SimpleNamespace(create=lambda: reply)),
+    )
+    monkeypatch.setattr("mindroom.memory._mem0_usage.time", NOW.timestamp)
+    install_mem0_usage_capture(llm, "anthropic")
+    with counted_mem0_usage() as calls:
+        llm.client.messages.create()
+    extraction = mem0_usage(calls)
+    assert extraction is not None
+    owner = HelperUsageOwner(
+        storage_factory=lambda: create_session_storage("code", config, paths, None),
+        session_id="session",
+        initial_session=ConversationSession(kind="agent", session_id="session", owner_id="code"),
+    )
+    await record_helper_usage(extraction, owner=owner, kind="memory_extraction", requester_id=ALICE)
+
+    assert collect_monthly_spend(config, paths, NOW, model_prices(config)).spend_usd == {ALICE: pytest.approx(0.60)}
+    report = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True)
+    assert report.request_breakdown == (
+        UsageRequestBreakdownRow(
+            entity="code",
+            user_id=ALICE,
+            model_provider="Anthropic",
+            model=model,
+            kind="memory_extraction",
+            created_at=NOW.timestamp(),
+            totals=TokenCounts(input_tokens=120_000).with_totals(),
+        ),
+    )
+    assert report.request_coverage is not None
+    assert report.request_coverage.unavailable_sources == 0
+
+
+@pytest.mark.parametrize(
+    ("provider", "total_input", "known_inputs", "cost", "partial"),
+    [
+        pytest.param("claude_code", 120_000, (60_000, 60_000), 0.12, False, id="claude-split"),
+        pytest.param("claude_code", 180_000, (60_000,), 0.18, True, id="claude-unattributed-ledger"),
+        pytest.param("claude_code", 240_000, (120_000,), 0.72, True, id="claude-known-tier-plus-ledger"),
+        pytest.param("claude_code", 120_000, None, 0.12, True, id="claude-legacy"),
+        pytest.param("github_copilot", 120_000, (60_000, 60_000), 0.12, False, id="copilot-split"),
+        pytest.param("github_copilot", 120_000, None, 0.12, True, id="copilot-legacy"),
+    ],
+)
+def test_retained_sdk_dispatch_keeps_billable_request_boundaries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    total_input: int,
+    known_inputs: tuple[int, ...] | None,
+    cost: float,
+    *,
+    partial: bool,
+) -> None:
+    config = _config()
+    sdk_model = ModelConfig(
+        provider=provider,
+        id="test-model",
+        pricing=ModelPricing(
+            input=1,
+            output=0,
+            tiers=[ModelPricingTier(above_input_tokens=100_000, input=5, output=0)],
+        ),
+    )
+    config.models["sdk"] = sdk_model
+    identity = model_identity(sdk_model)
+    key = (identity.provider, identity.id)
+    run = _requested_run("sdk", (NOW, key, total_input))
+    paths = _paths(tmp_path)
+    if known_inputs is None:
+        # Older sessions may have a dated snapshot but no attempts at all.
+        _wire(monkeypatch, {_source(): (run,)})
+        assert collect_monthly_spend(config, paths, NOW, model_prices(config)).spend_usd == {ALICE: pytest.approx(cost)}
+    call = ProviderCall(
+        provider_attempt_id="dispatch",
+        provider=key[0],
+        model_id=key[1],
+        outcome="completed",
+        # Matching retained counters keep the completion date even across a month boundary.
+        started_at=datetime(2026, 9, 30, 23, tzinfo=UTC).timestamp(),
+        duration_ms=1,
+        tokens=TokenCounts(**_counters(total_input)),
+        request_tokens=None if known_inputs is None else tuple(TokenCounts(**_counters(n)) for n in known_inputs),
+    )
+    retained = ProviderCall.from_dict(json.loads(json.dumps(call.to_dict())))
+    assert retained == call
+    _wire(monkeypatch, {_source(): (replace(run, provider_calls=(retained,)),)})
+
+    (day,), _ = collect_admin_daily_usage_with_entities(config=config, runtime_paths=paths)
+    (model,) = day.model_breakdown
+    assert model.cost_usd == pytest.approx(cost)
+    assert collect_monthly_spend(config, paths, NOW, model_prices(config)).spend_usd == {ALICE: pytest.approx(cost)}
+    report = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True)
+    assert tuple(request.totals.input_tokens for request in report.request_breakdown) == (known_inputs or ())
+    assert report.request_coverage is not None
+    assert report.request_coverage.unavailable_sources == int(partial)
 
 
 def test_spend_matches_pricing_the_full_admin_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -616,7 +798,66 @@ def test_spend_matches_pricing_the_full_admin_report(tmp_path: Path, monkeypatch
 
     snapshot = collect_monthly_spend(config, paths, NOW, prices)
 
-    assert snapshot == _spend_from_admin_report(config, paths, NOW, prices)
+    expected = _spend_from_admin_report(config, paths, NOW, prices)
+    assert snapshot.spend_usd == pytest.approx(expected.spend_usd)
+    assert replace(snapshot, spend_usd={}) == replace(expected, spend_usd={})
     assert set(snapshot.spend_usd) == {ALICE, BOB}
     assert {(model.provider, model.model) for model in snapshot.unpriced_models} == {local, ("unknown", "unknown")}
     assert (snapshot.scanned_sources, snapshot.unavailable_sources) == (5, 4)
+
+
+@pytest.mark.parametrize(
+    ("evidence", "expected", "savings"),
+    [
+        ("calls", 0.714, 0.306),
+        ("requests", 0.714, 0.306),
+        ("unreconciled", 0.21, 0.09),
+    ],
+)
+def test_retained_tiers_price_requests_not_daily_totals(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    evidence: str,
+    expected: float,
+    savings: float,
+) -> None:
+    config = _config()
+    config.models["astra"].pricing = ModelPricing(
+        input=1,
+        output=2,
+        cache_read=0.1,
+        tiers=[
+            ModelPricingTier(above_input_tokens=100_000, input=5, output=10, cache_read=0.5),
+        ],
+    )
+    key = (_provider(config, tmp_path, "astra"), "gpt-6-astra")
+    run = _requested_run("tiered", (NOW, key, 80_000), (NOW, key, 120_000), cached=True)
+    if evidence == "calls":
+        calls = tuple(
+            ProviderCall(
+                provider_attempt_id=str(n),
+                provider=key[0],
+                model_id=key[1],
+                outcome="completed",
+                started_at=NOW.timestamp(),
+                duration_ms=1,
+                tokens=TokenCounts(**_counters(n, cached=True)),
+            )
+            for n in (80_000, 120_000)
+        )
+        run = replace(run, provider_calls=(*calls, calls[0]), requests=None)
+    elif evidence == "unreconciled":
+        run = replace(run, requests=run.requests[:1] if run.requests else None)
+    source = _source()
+    monkeypatch.setattr("mindroom.usage.stats.discover_admin_usage_sources", lambda **_: (source,))
+    monkeypatch.setattr(
+        "mindroom.usage.stats.iter_usage_storage_rows",
+        lambda *_a, **_kw: iter([_usage_row(source, run)]),
+    )
+    paths = _paths(tmp_path)
+    (day,), _ = collect_admin_daily_usage_with_entities(config=config, runtime_paths=paths)
+    (model,) = day.model_breakdown
+    assert model.cost_usd == pytest.approx(expected)
+    assert model.cache_savings_usd == pytest.approx(savings)
+    assert "cost_usd" not in model.to_dict()
+    assert collect_monthly_spend(config, paths, NOW, model_prices(config)).spend_usd == {ALICE: pytest.approx(expected)}

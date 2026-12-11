@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from mindroom.agent_loop.model_loop import SendRequest
+from mindroom.budgets.pricing import model_prices
 from mindroom.budgets.run_budget import current_run_cost_budget, current_wall_time_budget
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.helper_usage import get_helper_usage_owner
@@ -29,7 +30,7 @@ from mindroom.history.compaction import (
     scope_usage_recorder,
 )
 from mindroom.history.compaction_status import reconcile_orphaned_compaction_results, report_compaction_status
-from mindroom.history.context_gauge import ContextMeterTelemetry, context_gauge, should_emit_periodic_meter
+from mindroom.history.context_gauge import ContextMeterTelemetry, context_gauge, should_size_meter
 from mindroom.history.conversation_text import is_own_thread_message
 from mindroom.history.message_content import has_in_turn_fallback
 from mindroom.history.policy import resolve_history_preparation_inputs
@@ -79,6 +80,7 @@ if TYPE_CHECKING:
 
     from mindroom.agent_loop.model_loop import BeforeRequestHook, LoopState, RequestDecision
     from mindroom.config.main import Config
+    from mindroom.config.models import ModelPricing
     from mindroom.constants import RuntimePaths
     from mindroom.history.context_gauge import ChildMeterLimits
     from mindroom.history.request_size import RequestSize, RequestSizer
@@ -238,6 +240,12 @@ class _MidTurnCompaction:
         anchor = self.last_meter_at if self.last_meter_at is not None else state.started_monotonic
         return 0.0 if anchor is None else monotonic() - anchor
 
+    @cached_property
+    def _pricing(self) -> ModelPricing | None:
+        identity = self.model.identity
+        priced = model_prices(self.config).get((identity.provider, identity.id))
+        return priced.pricing if priced is not None else None
+
     def maybe_emit_gauge(
         self,
         state: LoopState,
@@ -256,6 +264,7 @@ class _MidTurnCompaction:
             fold_trigger=fold_trigger,
             limit=limit,
             session=scope_fold[1] if (scope_fold := self.scope_fold) is not None else None,
+            pricing=self._pricing,
             telemetry=lambda: self._meter_telemetry(state),
             staged_input=bool(state.staged_message_ids),
             since_last_meter=self.meter_elapsed(state),
@@ -464,20 +473,26 @@ async def _size_request_if_compaction_due(
 async def _maybe_emit_meter_without_full_size(
     compaction: _MidTurnCompaction,
     state: LoopState,
-    request: ModelRequest,
     *,
     limit: int | None,
 ) -> None:
-    if not state.record.model_calls or not should_emit_periodic_meter(
+    pricing = compaction._pricing
+    # Skip periodic-only sizing on the first request, but replayed history can already be near a pricing cliff.
+    if not state.record.model_calls and (pricing is None or not pricing.tiers):
+        return
+    # A failed manual fold can append a status notice; size the request that will actually be sent.
+    request = state.request()
+    if not should_size_meter(
         request,
         compaction.model,
+        pricing=pricing,
         staged_input=bool(state.staged_message_ids),
         since_last_meter=compaction.meter_elapsed(state),
     ):
         return
     size = await asyncio.to_thread(compaction._sizer.size_from_anchor, request)
     if size is not None:
-        compaction.maybe_emit_gauge(state, state.request(), size, limit=limit)
+        compaction.maybe_emit_gauge(state, request, size, limit=limit)
 
 
 async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> None:  # noqa: C901 - fold lifecycle
@@ -529,7 +544,7 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
         and (compaction.stopped_config is policy.config or not plan.automatic_compaction or plan.limit_tokens is None)
     ):
         report(failure="compaction is unavailable under the current configuration")
-        await _maybe_emit_meter_without_full_size(compaction, state, live_request, limit=plan.limit_tokens)
+        await _maybe_emit_meter_without_full_size(compaction, state, limit=plan.limit_tokens)
         return
     try:
         request_size = await _size_request_if_compaction_due(
@@ -544,49 +559,51 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
         layout = _layout(messages, compaction.prompt_id, scoped=scope_fold is not None)
         if not layout.folded and all(is_compaction_summary(message) for message in layout.history):
             # Nothing but an earlier summary would fold, so compacting again cannot shrink the request.
-            report()
-            return
-        hook_mode: CompactionMode = "manual" if requested else "auto"
-        fold = await _summarize(
-            compaction,
-            policy,
-            layout,
-            messages,
-            state.record,
-            scope_fold,
-            request_size.tokens,
-            # Size the lead request with staged input, but do not let a summary fork read it yet.
-            _watch_fork_send(
-                replace(live_request, messages=tuple(state.history_messages))
-                if state.staged_message_ids
-                else live_request,
-                request,
-            ),
-            # The rewritten request replays no checkpoint, which the summary replaced.
-            lambda rewritten: compaction.model.request_tokens(
-                replace(state.request(rewritten), native_compaction=None),
-            ),
-            on_committed=take_request,
-            hook_mode=hook_mode,
-            focus=request.focus if request is not None else None,
-        )
-        if isinstance(fold, str):
-            report(failure=fold)
-            # A failed manual compact_context request must not stop automatic compaction.
-            if not requested:
-                compaction.stopped_config = policy.config
-            return
+            fold: _Fold | str | None = None
+        else:
+            hook_mode: CompactionMode = "manual" if requested else "auto"
+            fold = await _summarize(
+                compaction,
+                policy,
+                layout,
+                messages,
+                state.record,
+                scope_fold,
+                request_size.tokens,
+                # Size the lead request with staged input, but do not let a summary fork read it yet.
+                _watch_fork_send(
+                    replace(live_request, messages=tuple(state.history_messages))
+                    if state.staged_message_ids
+                    else live_request,
+                    request,
+                ),
+                # The rewritten request replays no checkpoint, which the summary replaced.
+                lambda rewritten: compaction.model.request_tokens(
+                    replace(state.request(rewritten), native_compaction=None),
+                ),
+                on_committed=take_request,
+                hook_mode=hook_mode,
+                focus=request.focus if request is not None else None,
+            )
     except ConversationChangedError:
         # Stale basis or rejected append is transient: another writer changed the scope, so a later request can retry.
-        report(failure="the conversation changed during compaction")
-        return
+        failure = "the conversation changed during compaction"
     except Exception as error:
         if not requested:
             raise
         logger.exception("Could not prepare the requested mid-turn compaction", run_id=state.record.run_id)
-        report(failure=compaction_failure_reason(error))
-        return
-    await _finish_fold(compaction, state, policy, fold, folded_messages=layout.folded, requested=requested)
+        failure = compaction_failure_reason(error)
+    else:
+        if isinstance(fold, _Fold):
+            await _finish_fold(compaction, state, policy, fold, folded_messages=layout.folded, requested=requested)
+            return
+        failure = fold
+        # A failed manual compact_context request must not stop automatic compaction.
+        if failure is not None and not requested:
+            compaction.stopped_config = policy.config
+    report(failure=failure)
+    if requested:
+        await _maybe_emit_meter_without_full_size(compaction, state, limit=plan.limit_tokens)
 
 
 async def _finish_fold(

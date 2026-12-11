@@ -40,7 +40,7 @@ from mindroom.approval.receipt_readers import approval_receipt_context
 from mindroom.approval.response import require_ordered_pause_presentation
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
-from mindroom.config.models import CompactionConfig, ModelConfig
+from mindroom.config.models import CompactionConfig, ModelConfig, ModelPricing, ModelPricingTier
 from mindroom.delegation.cost import SubagentCost
 from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, CallKey, approval_arguments_digest
@@ -48,6 +48,7 @@ from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT, GOAL_INSTRUCTIONS
 from mindroom.history.conversation_text import is_draft_run
 from mindroom.history.storage import read_fold_basis, update_pruned_tool_outputs
 from mindroom.history.summary_message import compaction_summary_message, is_scope_summary, summary_follows
+from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import HistoryScope
 from mindroom.hooks.types import EnrichmentItem
 from mindroom.knowledge.read_protocol import SearchHit
@@ -57,7 +58,7 @@ from mindroom.llm.media import Audio, Image
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message, is_continuation_notice, system_text
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, ToolExecution
-from mindroom.llm.usage import RunMetrics, TokenCounts
+from mindroom.llm.usage import ProviderCall, RunMetrics
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.owner_run_options import (
@@ -68,6 +69,8 @@ from mindroom.owner_run_options import (
     restore_owner_run,
 )
 from mindroom.prompts import BACKGROUND_JOBS_FOLLOW_UP_PROMPT
+from mindroom.providers.identity import model_identity
+from mindroom.reply_scope import current_span
 from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import (
     CompletedApprovalRun,
@@ -79,6 +82,7 @@ from mindroom.response_turn import (
 )
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.run_storage import RunStorage
+from mindroom.run_telemetry import TurnTelemetry
 from mindroom.session_storage.agent_storage import create_agent_state_storage, create_session_storage
 from mindroom.session_storage.store import persist_to
 from mindroom.session_storage.summary_rows import append_summary
@@ -107,7 +111,7 @@ from tests.approval_continuation_helpers import (
 )
 from tests.bot_helpers import make_test_agent_bot
 from tests.delegation_helpers import ScriptedAgents, default_delegation_executor
-from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
 from tests.history_helpers import SummaryCalls, store_fold
 from tests.identity_helpers import persist_entity_accounts
@@ -121,7 +125,8 @@ from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a py
     settled_receipt,
     shell_cli_owner,
 )
-from tests.reply_span_helpers import response_span
+from tests.providers.golden_support import pipeline_provider
+from tests.reply_span_helpers import reply_span, response_span
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import _bot
 from tests.runtime_fixture_helpers import make_matrix_client_mock
@@ -139,6 +144,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.config.main import Config
     from mindroom.event_journal.approval_continuations import ApprovalContinuation
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.turn_origin import TurnOrigin
@@ -434,6 +440,7 @@ async def test_recovered_model_switch_call_retains_response_lifecycle(
 async def test_a_recovered_call_s_follow_up_publishes_the_usage_its_turn_spent_before_the_pause(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    journal_store: EventJournalStore,
 ) -> None:
     """The follow-up turn of a call recovered after a restart publishes the attempts its turn spent before the pause.
 
@@ -442,10 +449,28 @@ async def test_a_recovered_call_s_follow_up_publishes_the_usage_its_turn_spent_b
     """
     runtime = _helper_runtime(tmp_path, cli_registry=TurnToolRegistry(), tools=["shell", "thread_model"])
     persist_entity_accounts(runtime.config, runtime.runtime_paths)
-    identity = runtime.execution_identity
-    install_model_providers(monkeypatch, {"default": ScriptedModel([answer("Recovered.", usage(30, 3))])})
-    store = create_session_storage("helper", runtime.config, runtime.runtime_paths, identity)
-    spent = RunMetrics(tokens=TokenCounts(input_tokens=100, output_tokens=5))
+    configured = runtime.config.models["default"]
+    configured.pricing = ModelPricing(
+        input=1,
+        output=0,
+        tiers=[ModelPricingTier(above_input_tokens=100_000, input=10, output=0)],
+    )
+    model = model_identity(configured)
+    provisional = []
+
+    async def snapshot_before_answer() -> None:
+        span = current_span()
+        assert span is not None
+        provisional.append(span.ai_run_progress.payload())
+
+    provider = ScriptedModel([[Await(snapshot_before_answer), *answer("Recovered.", usage(30, 3))]], identity=model)
+    install_model_providers(monkeypatch, {"default": pipeline_provider(provider)})
+    store = create_session_storage("helper", runtime.config, runtime.runtime_paths, runtime.execution_identity)
+    spent = RunMetrics()
+    spent.add(usage(100, 5), model_id=model.id, provider=model.provider)
+    paused_usage = usage(120_000, 1)
+    paused_metrics = RunMetrics()
+    paused_metrics.add(paused_usage, model_id=model.id, provider=model.provider)
     _saved(
         store,
         runtime.session_id,
@@ -454,6 +479,21 @@ async def test_a_recovered_call_s_follow_up_publishes_the_usage_its_turn_spent_b
             session_id=runtime.session_id,
             agent_id="helper",
             status=RunStatus.cancelled,
+            model=model.id,
+            model_provider=model.provider,
+            metrics=paused_metrics,
+            provider_calls=[
+                ProviderCall(
+                    provider_attempt_id="paused-call",
+                    provider=model.provider,
+                    model_id=model.id,
+                    run_id="saved-run",
+                    started_at=100,
+                    duration_ms=1,
+                    outcome="completed",
+                    tokens=paused_usage.tokens,
+                ),
+            ],
             metadata=with_prior_usage({"agent_mode": "minimal"}, {"run-1": spent}),
             messages=[Message(role="user", content="Switch, then answer")],
         ),
@@ -503,20 +543,34 @@ async def test_a_recovered_call_s_follow_up_publishes_the_usage_its_turn_spent_b
     execution = _approval_execution(tmp_path, runtime, monkeypatch, _knowledge([]))
 
     with approval_receipt_context(RECEIPT_CALLS, run_id=continuation.run_id):
-        result = await execution.continue_run(
-            continuation,
-            paused_answer=PausedAnswer(),
-            tool_context=runtime,
-            tool_trace_collector=[],
-            quiet=False,
-            progress=None,
-            system_enrichment_items=(),
-        )
+        async with reply_span(
+            journal_store.principal("helper"),
+            source_event_id=runtime.reply_to_event_id,
+            room_id=runtime.room_id,
+            thread_id=runtime.thread_id,
+            entity_name="helper",
+        ):
+            result = await execution.continue_run(
+                continuation,
+                paused_answer=PausedAnswer(),
+                tool_context=runtime,
+                tool_trace_collector=[],
+                quiet=False,
+                progress=None,
+                system_enrichment_items=(),
+                turn_recorder=TurnRecorder(telemetry=TurnTelemetry(runtime.config, "default", None)),
+            )
 
     assert isinstance(result, CompletedApprovalRun)
     assert "Recovered." in result.response_text
-    published = result.metadata_content[AI_RUN_METADATA_KEY]["usage"]
-    assert (published["input_tokens"], published["output_tokens"]) == (130, 8)
+    [live] = provisional
+    assert live is not None
+    assert live["cost"] == {"usd": "1.2001"}
+    assert "cost_unknown" not in live
+    published = result.metadata_content[AI_RUN_METADATA_KEY]
+    assert (published["usage"]["input_tokens"], published["usage"]["output_tokens"]) == (120_130, 9)
+    assert published["cost"] == {"usd": "1.20013"}
+    assert "cost_unknown" not in published
 
 
 @pytest.mark.asyncio

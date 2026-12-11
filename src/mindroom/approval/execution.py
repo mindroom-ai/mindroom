@@ -80,6 +80,7 @@ from mindroom.response_turn import (
 )
 from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY, GOAL_START_INVOCATION_METADATA_KEY
 from mindroom.run_storage import TerminalRecord, scope_run_storage
+from mindroom.run_telemetry import prior_approval_provider_calls
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.tool_jobs.consumption import finalize_consumption, set_consumption_storage
@@ -110,6 +111,7 @@ if TYPE_CHECKING:
     from mindroom.llm.events import RunEvent
     from mindroom.llm.messages import Message
     from mindroom.llm.runs import AnyRunRecord, RunRequirement, ToolExecution
+    from mindroom.llm.usage import ProviderCall
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
     from mindroom.run_storage import RunStorage
     from mindroom.streaming import ProgressPublisher
@@ -484,6 +486,7 @@ async def _continue_persisted_agent(  # noqa: C901, PLR0912, PLR0915 - settle th
         run_id=response.run_id,
         attempt_run_id=response.run_id,
         usage=response.metrics,
+        provider_calls=tuple(response.provider_calls),
         status=response.status,
         tool_executions=collected.tool_executions,
         owner_run=owner,
@@ -547,6 +550,7 @@ async def _continue_persisted_agent(  # noqa: C901, PLR0912, PLR0915 - settle th
         progress=progress,
         subagent_cost=subagent_cost,
         turn_recorder=turn_recorder,
+        prior_provider_calls=response.prior_provider_calls,
     )
 
 
@@ -585,6 +589,7 @@ async def _stream_continuation_turn(
     resume: TurnResume,
     subagent_cost: SubagentCost,
     turn_recorder: TurnRecorder | None = None,
+    prior_provider_calls: tuple[ProviderCall, ...] = (),
 ) -> CompletedApprovalRun | PausedAttempt:
     """Stream resumed work and any fresh attempts into the continued reply through the shared response driver.
 
@@ -612,6 +617,7 @@ async def _stream_continuation_turn(
         config,
         sinks=TurnSinks(
             turn_recorder=turn_recorder,
+            prior_provider_calls=prior_provider_calls,
             run_metadata_collector=run_metadata,
             on_completed=completed.append,
             on_model_resolved=note_resolved_model,
@@ -782,9 +788,10 @@ class AgentApprovalExecution:
         # A continuation stored without its model learns it here, before the resume shows any progress.
         note_reply_model(config, model.model_name)
         telemetry = turn_recorder.telemetry if turn_recorder is not None else None
+        persisted.prior_provider_calls = await prior_approval_provider_calls(persisted, store)
         if telemetry is not None:
             telemetry.model_name = model.model_name
-            await telemetry.observe_approval_resume(persisted, store)
+            telemetry.observe(persisted)
         owner_effects = resolve_owner_run(record=persisted)
         build = await asyncio.to_thread(
             create_agent,
@@ -901,6 +908,7 @@ class AgentApprovalExecution:
                                 progress=progress,
                                 subagent_cost=subagent_cost,
                                 turn_recorder=turn_recorder,
+                                prior_provider_calls=(*persisted.prior_provider_calls, *persisted.provider_calls),
                             )
                     # The resume itself refuses decisions that do not cover the waiting calls exactly; this binds each
                     # approval to the toolkit it was granted for before the agent's tools are reached.

@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+from decimal import Decimal
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal
 from unittest.mock import MagicMock, patch
@@ -13,15 +15,17 @@ from structlog.testing import capture_logs
 
 from mindroom.budgets.pricing import (
     PricedModel,
+    aggregate_cost_usd,
     cost_usd,
     format_cost_usd,
     model_prices,
-    run_cost_usd,
+    price_run_usage,
 )
+from mindroom.budgets.run_budget import RunCostBudget
 from mindroom.config.main import Config
-from mindroom.config.models import ModelConfig, ModelPricing
+from mindroom.config.models import ModelConfig, ModelPricing, ModelPricingTier
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
-from mindroom.llm.usage import ModelMetrics, RunMetrics, TokenCounts
+from mindroom.llm.usage import ModelMetrics, ProviderCall, RunMetrics, TokenCounts
 from mindroom.memory._mem0_usage import counted_mem0_usage, install_mem0_usage_capture, mem0_usage
 from mindroom.providers.registry import build_model_provider
 
@@ -255,14 +259,15 @@ def test_openai_memory_extraction_is_priced_by_any_openai_entry_of_its_model(
     extraction = mem0_usage(calls)
     assert extraction is not None
 
-    cost = run_cost_usd(
+    cost, unknown, _ = price_run_usage(
         extraction.metrics,
+        (),
         model_provider=extraction.provider,
         model_id=extraction.model,
         prices=model_prices(config),
     )
 
-    assert cost == pytest.approx(0.2)
+    assert (cost, unknown) == (pytest.approx(0.2), False)
 
 
 @pytest.mark.parametrize(
@@ -288,28 +293,30 @@ def test_a_run_stored_under_a_per_api_provider_name_is_priced_at_its_route_entry
         details={"model": [ModelMetrics(tokens=TokenCounts(input_tokens=1_000_000), id=model_id, provider=stored)]},
     )
 
-    cost = run_cost_usd(
+    cost, unknown, _ = price_run_usage(
         metrics,
+        (),
         model_provider=None,
         model_id=None,
         prices=model_prices(config),
     )
 
-    assert cost == pytest.approx(1.0)
+    assert (cost, unknown) == (pytest.approx(1.0), False)
 
 
 _GPT_X = PricedModel(ModelPricing(input=2.0, output=8.0), input_includes_cache=True)
 
 
 def test_single_model_run_is_priced_from_usage() -> None:
-    cost = run_cost_usd(
+    cost, unknown, _ = price_run_usage(
         RunMetrics(tokens=TokenCounts(input_tokens=1_000_000, output_tokens=100_000, total_tokens=1_100_000)),
+        (),
         model_provider="OpenAI",
         model_id="gpt-x",
         prices={("OpenAI", "gpt-x"): _GPT_X},
     )
 
-    assert cost == pytest.approx(2.8)
+    assert (cost, unknown) == (pytest.approx(2.8), False)
 
 
 def test_team_details_are_priced_per_model() -> None:
@@ -328,9 +335,9 @@ def test_team_details_are_priced_per_model() -> None:
         ("P", "b"): PricedModel(ModelPricing(input=10, output=10), input_includes_cache=True),
     }
 
-    cost = run_cost_usd(metrics, model_provider="P", model_id="a", prices=prices)
+    cost, unknown, _ = price_run_usage(metrics, (), model_provider="P", model_id="a", prices=prices)
 
-    assert cost == pytest.approx(11.0)
+    assert (cost, unknown) == (pytest.approx(11.0), False)
 
 
 def test_summed_team_metrics_keep_each_member_model_priced() -> None:
@@ -348,7 +355,8 @@ def test_summed_team_metrics_keep_each_member_model_priced() -> None:
         ("P", "b"): PricedModel(ModelPricing(input=10, output=10), input_includes_cache=True),
     }
 
-    assert run_cost_usd(leader + member, model_provider="P", model_id="a", prices=prices) == pytest.approx(11.0)
+    cost, unknown, _ = price_run_usage(leader + member, (), model_provider="P", model_id="a", prices=prices)
+    assert (cost, unknown) == (pytest.approx(11.0), False)
 
 
 def test_partly_priced_details_charge_only_priced_models() -> None:
@@ -362,19 +370,20 @@ def test_partly_priced_details_charge_only_priced_models() -> None:
     )
     prices = {("P", "a"): PricedModel(ModelPricing(input=1, output=1), input_includes_cache=True)}
 
-    assert run_cost_usd(metrics, model_provider="P", model_id="a", prices=prices) == pytest.approx(1.0)
+    cost, unknown, _ = price_run_usage(metrics, (), model_provider="P", model_id="a", prices=prices)
+    assert (cost, unknown) == (pytest.approx(1.0), True)
 
 
 def test_unpriced_run_has_no_cost() -> None:
     metrics = RunMetrics(tokens=TokenCounts(input_tokens=1_000, output_tokens=10))
 
-    assert run_cost_usd(metrics, model_provider="Ollama", model_id="qwen", prices={}) is None
+    assert price_run_usage(metrics, (), model_provider="Ollama", model_id="qwen", prices={}) == (None, True, ())
 
 
 def test_run_without_usage_has_no_cost() -> None:
     prices = {("OpenAI", "gpt-x"): _GPT_X}
 
-    assert run_cost_usd(None, model_provider="OpenAI", model_id="gpt-x", prices=prices) is None
+    assert price_run_usage(None, (), model_provider="OpenAI", model_id="gpt-x", prices=prices) == (None, False, ())
 
 
 @pytest.mark.parametrize(
@@ -383,3 +392,224 @@ def test_run_without_usage_has_no_cost() -> None:
 )
 def test_format_cost_usd(value: float, expected: str) -> None:
     assert format_cost_usd(value) == expected
+
+
+LONG_CONTEXT = ModelPricing(
+    input=2,
+    output=8,
+    cache_read=0.2,
+    cache_write=3,
+    tiers=[
+        ModelPricingTier(above_input_tokens=100_000, input=10, output=40, cache_read=1, cache_write=15),
+    ],
+)
+
+
+@pytest.mark.parametrize("includes_cache", [True, False])
+def test_tier_prices_the_whole_request_with_each_cache_convention(includes_cache: bool) -> None:
+    priced = PricedModel(LONG_CONTEXT, includes_cache)
+    at = TokenCounts(
+        input_tokens=100_000 if includes_cache else 70_000,
+        output_tokens=5_000,
+        cache_read_tokens=20_000,
+        cache_write_tokens=10_000,
+    )
+    above = replace(at, input_tokens=at.input_tokens + 1)
+    assert cost_usd(at, priced) == pytest.approx(0.214)
+    assert cost_usd(above, priced) == pytest.approx(1.07001)
+    assert aggregate_cost_usd(at, priced) == (pytest.approx(0.214), True)
+    assert aggregate_cost_usd(above, priced) == (pytest.approx(0.214002), False)
+
+
+def test_discounted_aggregate_does_not_lock_in_spend_above_the_cap() -> None:
+    pricing = ModelPricing(input=10, output=0, tiers=[ModelPricingTier(above_input_tokens=100_000, input=1, output=0)])
+    priced = PricedModel(pricing, input_includes_cache=True)
+    totals = TokenCounts(input_tokens=120_000)
+    cost, exact = aggregate_cost_usd(totals, priced)
+    assert (cost, exact) == (pytest.approx(0.12), False)
+
+    budget = RunCostBudget(0.50)
+    budget.record_spend("run", cost, is_child=False, unknown=not exact)
+    budget.record_spend("run", cost_usd(totals, priced), is_child=False)
+    assert budget.exhausted_run_limit() is None
+    assert budget.remaining_run_usd == pytest.approx(0.38)
+
+
+def test_aggregate_floor_uses_the_minimum_reachable_rate_for_each_component() -> None:
+    pricing = ModelPricing(
+        input=10,
+        output=10,
+        cache_read=2,
+        cache_write=8,
+        tiers=[
+            ModelPricingTier(above_input_tokens=100_000, input=1, output=20, cache_read=10, cache_write=2),
+            ModelPricingTier(above_input_tokens=110_000, input=5, output=1, cache_read=3, cache_write=3),
+            ModelPricingTier(above_input_tokens=120_000, input=0, output=0, cache_read=0, cache_write=0),
+        ],
+    )
+    totals = TokenCounts(input_tokens=90_000, cache_read_tokens=20_000, cache_write_tokens=10_000, output_tokens=10_000)
+    assert aggregate_cost_usd(totals, PricedModel(pricing, False)) == (pytest.approx(0.16), False)
+
+
+@pytest.mark.parametrize(
+    ("remainder", "expected", "partial"),
+    [
+        (0, 1.2, False),
+        (25_000, 1.25, False),
+        (100_001, 1.400002, True),
+        (-1, 1.2, True),
+    ],
+)
+def test_run_reconciles_calls_by_billable_tokens_not_dollars(remainder: int, expected: float, *, partial: bool) -> None:
+    priced = {("openai", "long"): PricedModel(LONG_CONTEXT, True)}
+    call = ProviderCall(
+        provider_attempt_id="request",
+        provider="openai",
+        model_id="long",
+        outcome="completed",
+        started_at=0,
+        duration_ms=1,
+        tokens=TokenCounts(input_tokens=120_000),
+    )
+    metrics = RunMetrics(tokens=TokenCounts(input_tokens=120_000 + remainder, total_tokens=120_000 + remainder))
+    args = {"model_provider": "openai", "model_id": "long", "prices": priced}
+    cost, unknown, (settled,) = price_run_usage(metrics, (call, call), **args)
+    assert (cost, unknown, settled.cost_usd) == (pytest.approx(expected), partial, 1.2)
+    replay, _, (settled_again,) = price_run_usage(metrics, (settled, call), **args)
+    assert replay == cost
+    assert settled_again == settled
+    # Reopening records after a config reload must not recost already settled attempts.
+    replay, unknown, _ = price_run_usage(
+        RunMetrics(tokens=call.tokens or TokenCounts()),
+        (settled,),
+        model_provider="openai",
+        model_id="long",
+        prices={},
+    )
+    assert (replay, unknown) == (1.2, False)
+
+
+@pytest.mark.parametrize("split_dispatch", [False, True], ids=["multiple-calls", "multiple-requests"])
+def test_summing_request_costs_does_not_add_float_residue(*, split_dispatch: bool) -> None:
+    first, second = TokenCounts(input_tokens=8), TokenCounts(input_tokens=5)
+    total = first + second
+    call = ProviderCall(
+        provider_attempt_id="first",
+        provider="OpenAI",
+        model_id="gpt-x",
+        outcome="completed",
+        started_at=0,
+        duration_ms=1,
+        tokens=first,
+    )
+    calls = (
+        (replace(call, tokens=total, request_tokens=(first, second)),)
+        if split_dispatch
+        else (call, replace(call, provider_attempt_id="second", tokens=second))
+    )
+    cost, unknown, _ = price_run_usage(
+        RunMetrics(tokens=total),
+        calls,
+        model_provider=call.provider,
+        model_id=call.model_id,
+        prices={("OpenAI", "gpt-x"): PricedModel(ModelPricing(input=1, output=0), True)},
+    )
+
+    assert cost is not None
+    assert Decimal(str(cost)) == Decimal("0.000013")
+    assert unknown is False
+
+
+@pytest.mark.parametrize(("updated_input", "expected"), [(None, 1.2), (120_000, 1.2), (80_000, 0.16)])
+def test_duplicate_attempt_reuses_cost_when_tokens_are_unchanged(updated_input: int | None, expected: float) -> None:
+    tokens = TokenCounts(input_tokens=120_000)
+    settled = ProviderCall(
+        provider_attempt_id="request",
+        provider="openai",
+        model_id="long",
+        outcome="completed",
+        started_at=0,
+        duration_ms=1,
+        cost_usd=1.2,
+        tokens=tokens,
+        request_tokens=(tokens,),
+    )
+    updated = TokenCounts(input_tokens=updated_input) if updated_input is not None else None
+    later = replace(settled, tokens=updated, request_tokens=None, cost_usd=None)
+    unchanged = (updated or tokens) == tokens
+
+    cost, unknown, calls = price_run_usage(
+        RunMetrics(tokens=updated or tokens),
+        (settled, later),
+        model_provider="openai",
+        model_id="long",
+        prices={} if unchanged else {("openai", "long"): PricedModel(LONG_CONTEXT, True)},
+    )
+
+    expected_call = settled if unchanged else replace(settled, cost_usd=expected, tokens=updated, request_tokens=None)
+    assert (cost, unknown, calls) == (expected, False, (expected_call,))
+
+
+def test_duplicate_attempt_preserves_the_partial_cost_it_reuses() -> None:
+    tokens = TokenCounts(input_tokens=120_000).with_totals()
+    settled = ProviderCall(
+        provider_attempt_id="dispatch",
+        provider="GitHub Copilot",
+        model_id="long",
+        outcome="completed",
+        started_at=0,
+        duration_ms=1,
+        tokens=tokens,
+        cost_usd=0.24,
+        cost_unknown=True,
+    )
+    duplicate = replace(settled, cost_usd=None, cost_unknown=False)
+
+    assert price_run_usage(
+        RunMetrics(tokens=tokens),
+        (settled, duplicate),
+        model_provider=settled.provider,
+        model_id=settled.model_id,
+        prices={},
+    ) == (0.24, True, (settled,))
+
+
+def test_duplicate_attempt_reprices_when_request_tokens_become_known() -> None:
+    requests = (TokenCounts(input_tokens=110_000), TokenCounts(input_tokens=10_000))
+    tokens = sum(requests, TokenCounts())
+    settled = ProviderCall(
+        provider_attempt_id="dispatch",
+        provider="GitHub Copilot",
+        model_id="long",
+        outcome="completed",
+        started_at=0,
+        duration_ms=1,
+        tokens=tokens,
+        cost_usd=0.24,
+        cost_unknown=True,
+    )
+    later = replace(settled, request_tokens=requests, cost_usd=None, cost_unknown=False)
+
+    cost, unknown, calls = price_run_usage(
+        RunMetrics(tokens=tokens),
+        (settled, later),
+        model_provider=settled.provider,
+        model_id=settled.model_id,
+        prices={("GitHub Copilot", "long"): PricedModel(LONG_CONTEXT, True)},
+    )
+
+    assert (cost, unknown, calls) == (1.12, False, (replace(later, cost_usd=1.12),))
+
+
+def test_a_tiered_alias_is_not_lost_to_an_equally_weighted_flat_alias() -> None:
+    config = Config(
+        models={
+            "a": ModelConfig(
+                provider="openai",
+                id="long",
+                pricing=ModelPricing(input=10, output=40, cache_read=1, cache_write=15),
+            ),
+            "z": ModelConfig(provider="openai", id="long", pricing=LONG_CONTEXT),
+        },
+    )
+    assert next(iter(model_prices(config).values())).pricing == LONG_CONTEXT

@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
-from mindroom.budgets.pricing import format_cost_usd, run_cost_summary
+from mindroom.budgets.pricing import format_cost_usd, price_run_usage
 from mindroom.delegation.cost import merge_by_key, received_cost_breakdown, received_reply_cost_unknown, stored_by_id
 from mindroom.llm.messages import is_own_model_message
 from mindroom.llm.usage import RunMetrics
@@ -34,7 +34,7 @@ if TYPE_CHECKING:
     from mindroom.history.types import PreparedHistoryState
     from mindroom.llm.messages import Message
     from mindroom.llm.runs import AnyRunRecord, RunStatus
-    from mindroom.llm.usage import TokenCounts
+    from mindroom.llm.usage import ProviderCall, TokenCounts
 
 __all__ = [
     "PROVISIONAL_METRIC_KEYS",
@@ -425,6 +425,7 @@ def ai_run_metrics_summary(
     prices: Mapping[tuple[str, str], PricedModel],
     metrics: RunMetrics | None = None,
     prior_usage: Sequence[RunMetrics] = (),
+    provider_calls: Sequence[ProviderCall] = (),
     messages: Sequence[Message] | None = None,
     prepared_history: PreparedHistoryState | None = None,
     prepared_context_tokens: int | None = None,
@@ -454,11 +455,14 @@ def ai_run_metrics_summary(
         ).to_wire(include_duration=include_duration)
     ):
         fields["usage"] = usage
-    cost, own_cost_unknown = run_cost_summary(
+    identity = model_identity(model_config) if model_config is not None else None
+    cost, own_cost_unknown, _ = price_run_usage(
         total_metrics,
-        model_provider=model_provider,
-        model_id=model_id,
+        provider_calls,
+        model_provider=model_provider or (identity.provider if identity is not None else None),
+        model_id=model or (identity.id if identity is not None else None),
         prices=prices,
+        zero_when_known_empty=False,
     )
     cost_payload: dict[str, str] = {}
     if cost is not None:
@@ -530,6 +534,7 @@ def build_ai_run_metadata_content(
     answering_model_name: str | None = None,
     metrics: RunMetrics | None = None,
     prior_usage: Sequence[RunMetrics] = (),
+    provider_calls: Sequence[ProviderCall] = (),
     context_run: AnyRunRecord | None = None,
     prepared_history: PreparedHistoryState | None = None,
     error_info: Mapping[str, Any] | None = None,
@@ -560,6 +565,7 @@ def build_ai_run_metadata_content(
         prices=prices,
         metrics=metrics,
         prior_usage=prior_usage,
+        provider_calls=provider_calls,
         messages=context_run.messages if context_run is not None else None,
         prepared_history=prepared_history,
         subagents_usd=subagents_usd,

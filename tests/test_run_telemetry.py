@@ -7,10 +7,11 @@ from unittest.mock import Mock
 import pytest
 
 from mindroom import run_telemetry
+from mindroom.agent_loop.run import resumed_record
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.delegation.cost import SubagentCost, receive_subagent_cost, receiving_subagent_cost
-from mindroom.llm.runs import RunRecord
+from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.llm.usage import MessageMetrics, ProviderCall, ProviderCallOutcome, RunMetrics, TokenCounts
 from mindroom.run_metadata_keys import PRIOR_USAGE_BY_RUN_METADATA_KEY, RECEIVED_DELEGATIONS_KEY
 from mindroom.run_telemetry import TurnTelemetry, prior_provider_calls, project_run_telemetry, project_turn_usage
@@ -75,6 +76,32 @@ def test_attempts_with_billable_usage_or_a_missing_report_mark_cost_unknown(
     assert run.provider_calls == (replace(call, cost_unknown=unknown),)
     assert run.cost_usd is None
     assert run.cost_unknown is unknown
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        RunRecord(run_id="paused", status=RunStatus.paused),
+        TeamRunRecord(run_id="paused", team_id="team", status=RunStatus.paused),
+    ],
+    ids=["agent", "team"],
+)
+def test_prior_calls_follow_live_copies_but_are_not_stored(record: RunRecord | TeamRunRecord) -> None:
+    """Live resumes retain predecessors without copying them into the stored attempt."""
+    call = ProviderCall(
+        provider_attempt_id="prior",
+        provider="OpenAI",
+        model_id="priced",
+        started_at=0,
+        duration_ms=1,
+        outcome="completed",
+    )
+    paused = replace(record, prior_provider_calls=(call,))
+
+    assert resumed_record(paused).prior_provider_calls == (call,)
+    stored = paused.to_dict()
+    assert "prior_provider_calls" not in stored
+    assert type(record).from_dict(stored).prior_provider_calls == ()
 
 
 def test_unpriced_subagent_cost_is_visible_live_and_after_recovery() -> None:

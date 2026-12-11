@@ -78,7 +78,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.tools import NestedToolHost, ToolBatch
     from mindroom.llm.provider import ModelIdentity, ModelProvider, StopReason, StreamEvent, ToolSpec
     from mindroom.llm.runs import AnyRunRecord, ToolExecution
-    from mindroom.llm.usage import MessageMetrics, RunMetrics
+    from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics
     from mindroom.tool_system.invocation import ToolMiddleware
     from mindroom.tool_system.tool_function import ToolFunction
 
@@ -706,17 +706,23 @@ def _notify_in_flight_usage(
     state: LoopState,
     tracker: StreamTracker,
     received: MessageMetrics,
+    in_flight_call: ProviderCall | None,
 ) -> None:
     """Project one mid-request usage report and forward it defensively."""
     if hooks.on_usage_updated is None:
         return
     try:
-        hooks.on_usage_updated(_in_flight_state(state, tracker, received))
+        hooks.on_usage_updated(_in_flight_state(state, tracker, received, in_flight_call))
     except Exception:
         logger.warning("usage_progress_hook_failed", entity=_entity(state.record), exc_info=True)
 
 
-def _in_flight_state(state: LoopState, tracker: StreamTracker, received: MessageMetrics) -> LoopState:
+def _in_flight_state(
+    state: LoopState,
+    tracker: StreamTracker,
+    received: MessageMetrics,
+    in_flight_call: ProviderCall | None,
+) -> LoopState:
     """Return a non-mutating ``LoopState`` snapshot projecting one mid-request usage report."""
     assert state.record.metrics is not None
     projected_metrics = deepcopy(state.record.metrics)
@@ -726,6 +732,10 @@ def _in_flight_state(state: LoopState, tracker: StreamTracker, received: Message
     projected_record = replace(
         state.record,
         metrics=projected_metrics,
+        # Prefer a settled snapshot if the same attempt is already in the sink.
+        provider_calls=(
+            [in_flight_call, *state.record.provider_calls] if in_flight_call else state.record.provider_calls
+        ),
         model=tracker.identity.id,
         model_provider=tracker.identity.provider,
         model_name=tracker.model_name if tracker.model_name is not None else state.record.model_name,
@@ -1252,7 +1262,7 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
                 tracker.observe(event)
                 if isinstance(event, UsageReported):
                     if (received := tracker.reported.received) is not None and received.reported:
-                        _notify_in_flight_usage(hooks, state, tracker, received)
+                        _notify_in_flight_usage(hooks, state, tracker, received, event.in_flight_call)
                 elif isinstance(event, TextDelta):
                     shown.append(event.text)
                     yield event

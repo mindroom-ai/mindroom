@@ -339,6 +339,8 @@ class _RunRecordCommon:
     # The content a resumed run carried from its pause, set by the resume (``resumed_record``); the loop joins what the
     # model writes since to it. Never stored, so a loaded record has none.
     carried_content: str | None = field(default=None, compare=False, repr=False)
+    # Provider calls from earlier attempts of this turn; transient (never stored, so a loaded record has none).
+    prior_provider_calls: tuple[ProviderCall, ...] = field(default=(), compare=False, repr=False)
 
     @property
     def model_calls_before_resume(self) -> int:
@@ -479,11 +481,18 @@ def _common_from_dict(data: Mapping[str, Any]) -> dict[str, Any]:
     return values
 
 
-def provider_calls_from_dicts(value: object) -> tuple[ProviderCall, ...] | None:
+def provider_calls_from_dicts(value: object, *, strict_request_tokens: bool = False) -> tuple[ProviderCall, ...] | None:
     """Keep usable attempts without letting malformed detail affect the rest of a run."""
     if not isinstance(value, list):
         return None
-    return tuple(call for item in value if (call := ProviderCall.from_dict(item)) is not None) or None
+    return (
+        tuple(
+            call
+            for item in value
+            if (call := ProviderCall.from_dict(item, strict_request_tokens=strict_request_tokens)) is not None
+        )
+        or None
+    )
 
 
 @dataclass(kw_only=True)

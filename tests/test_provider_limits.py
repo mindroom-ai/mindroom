@@ -1989,7 +1989,7 @@ async def test_stale_while_revalidate_returns_cached_7d_and_refreshes_in_backgro
         await inflight[0]
         assert scan_calls[0] == 2
 
-        alt_config = Config(models={"haiku": ModelConfig(provider="anthropic", id="claude-haiku-4-5")})
+        alt_config = Config(models={"haiku": config.models["haiku"]})
         clock[0] += provider_limits._REFRESH_COOLDOWN_SECONDS / 2
         s_fresh = await get_provider_usage_snapshot(
             config=alt_config,

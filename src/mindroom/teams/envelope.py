@@ -21,7 +21,7 @@ from mindroom.ai_policy import team_ai_policy_scope, with_ai_policy_scope
 from mindroom.ai_run_metadata import build_prepared_history_metadata_content, model_payload, with_prior_usage
 from mindroom.ai_runtime import reply_ended_for_follow_up
 from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
-from mindroom.budgets.pricing import model_prices, run_cost_usd
+from mindroom.budgets.pricing import model_prices, price_run_usage
 from mindroom.config.resolution import entity_timezone
 from mindroom.error_handling import describe_reply_error, log_reply_error, model_error_labels
 from mindroom.execution_preparation import (
@@ -93,7 +93,7 @@ from mindroom.teams.presentation import (
     format_team_header,
 )
 from mindroom.teams.resume import TeamResume, continued_team_pause, drive_team_delegations, settle_quiet_team_answer
-from mindroom.teams.runtime import leader_tool_specs, team_usage, team_usage_runs
+from mindroom.teams.runtime import leader_tool_specs, team_provider_calls, team_usage, team_usage_runs
 from mindroom.teams.spec import TeamMode
 from mindroom.tool_jobs.notices import turn_start_job_context_messages
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled
@@ -554,8 +554,9 @@ def detached_team_cost_usd(record: TeamRunRecord | None, config: Config) -> floa
     """
     if record is None:
         return None
-    cost = run_cost_usd(
+    cost, _, _ = price_run_usage(
         team_usage(record),
+        team_provider_calls(record),
         model_provider=record.model_provider,
         model_id=record.model,
         prices=model_prices(config),
@@ -734,6 +735,7 @@ class _TeamTurn:
                 prepared.runtime_model_name,
                 prepared.prepared_history,
                 prior_usage=tuple(run.prior_usage.values()),
+                prior_provider_calls=run.prior_provider_calls,
             )
         run.run_metadata = prepared.run_metadata
         turn = prepared.turn
@@ -807,6 +809,7 @@ class _TeamTurn:
                 user_id=self.ctx.requester_id,
                 # The team run's record keeps the usage of the attempts the turn spent before it.
                 metadata=with_prior_usage(prepared.run_metadata, run.prior_usage),
+                prior_provider_calls=run.prior_provider_calls,
                 records=attempt.records,
             )
         events = drive_team_delegations(
@@ -993,10 +996,15 @@ class _TeamTurn:
             run_id=record.run_id,
             attempt_run_id=attempt.run_id,
             usage=team_usage(record),
+            provider_calls=team_provider_calls(record),
             tool_executions=tuple(tool_executions),
             owner_run=restore_owner_run(record),
             completed_tools=tuple(attempt.presentation.tool_tracker.completed_tools),
-            build_run_metadata=self.run_metadata_builder(attempt, record.status, prior_usage),
+            build_run_metadata=self.run_metadata_builder(
+                attempt,
+                record.status,
+                prior_usage,
+            ),
             login_fallback=attempt.login_fallback.notice,
         )
 

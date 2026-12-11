@@ -840,7 +840,7 @@ class ConversationStore:
                         raise ValueError(msg)
                     continue
                 raw_calls = data.get("provider_calls")
-                calls = provider_calls_from_dicts(raw_calls) or ()
+                calls = provider_calls_from_dicts(raw_calls, strict_request_tokens=require_all) or ()
                 if (
                     require_all
                     and raw_calls is not None

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from time import monotonic
+from html import unescape
+from time import monotonic, time
 from typing import TYPE_CHECKING
 
 import pytest
@@ -15,8 +16,9 @@ from mindroom.agent_loop.tools import PreparedTools
 from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.ai_run_metadata import with_prior_usage
 from mindroom.budgets.run_budget import RunCostBudget, WallTimeBudget, run_cost_budget_scope, wall_time_budget_scope
-from mindroom.config.models import CompactionConfig, ModelConfig, ModelPricing
+from mindroom.config.models import CompactionConfig, ModelConfig, ModelPricing, ModelPricingTier
 from mindroom.delegation.cost import SubagentCost, receive_subagent_cost, receiving_subagent_cost
+from mindroom.history import context_gauge as gauge_module
 from mindroom.history import mid_turn_compaction
 from mindroom.history.context_gauge import context_gauge
 from mindroom.history.conversation_text import own_thread_message
@@ -32,7 +34,7 @@ from mindroom.history.types import (
 )
 from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.llm.errors import ModelSafeguardRefusal
-from mindroom.llm.messages import CONTEXT_GAUGE_KEY, Message, is_context_gauge_message
+from mindroom.llm.messages import CONTEXT_GAUGE_KEY, Message, is_compaction_status_message, is_context_gauge_message
 from mindroom.llm.provider import DeferredTools, ModelIdentity, ModelRequest, NativeCompactionReplay, TurnCompleted
 from mindroom.llm.runs import RunRecord, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics, TokenCounts
@@ -48,7 +50,7 @@ from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.runtime_context import live_config_context
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from tests.agent_loop.helpers import collect, context, spec, toolkit
-from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
 from tests.history_helpers import (
     BIG_TOOL,
@@ -724,6 +726,185 @@ async def test_auto_disabled_meter_requires_an_anchor_and_reports_the_budget_cou
     assert "[meter] ctx " in text
     assert " | step 4, 6/10 tools | 10m | $0.03" in text
     assert "(lim " not in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reported", [True, False], ids=["anchor", "no-anchor"])
+async def test_anchor_only_meter_warns_on_the_first_request_of_a_replayed_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    reported: bool,
+) -> None:
+    """With compaction off, the next reply can warn using the previous reply's reported input size."""
+    config, paths = _make_config(tmp_path, defaults_compaction=CompactionConfig(enabled=False), context_window=200_000)
+    configured = config.models["default"]
+    configured.pricing = ModelPricing(
+        input=1,
+        output=1,
+        tiers=[ModelPricingTier(above_input_tokens=100_000, input=5, output=5)],
+    )
+    model = ScriptedModel(
+        [answer("First answer", metrics=usage(85_000, 1) if reported else None), answer("Follow-up answer")],
+        identity=model_identity(configured),
+    )
+
+    def full_size(*_args: object) -> RequestSize:
+        pytest.fail("disabled compaction cannot size the whole request")
+
+    monkeypatch.setattr(RequestSizer, "size", full_size)
+
+    async def reply(run_id: str, messages: list[Message]) -> RunRecord:
+        _, record = await collect(
+            run_agent(
+                spec(model),
+                messages,
+                ctx=context(run_id=run_id),
+                hooks=LoopHooks(before_request=(_run_local_hook(config, paths, model),)),
+                persist=None,
+                request_template=EMPTY_REQUEST,
+            ),
+        )
+        return record
+
+    record = await reply("first", [Message(role="user", content="First question")])
+    history = [replace(message, from_history=True) for message in record.messages if message.role != "system"]
+    await reply("second", [*history, Message(role="user", content="Follow-up question")])
+
+    first, second = model.requests
+    assert not any(is_context_gauge_message(message) for message in first.messages)
+    assert is_context_gauge_message(second.messages[-1]) == reported
+    if reported:
+        assert "near >100k (5x)" in unescape(second.messages[-1].get_content_string())
+
+
+@pytest.mark.asyncio
+async def test_anchor_only_meter_sees_a_large_tool_result_cross_the_pricing_cliff(tmp_path: Path) -> None:
+    """Price warnings still track fresh tool output without auto-compaction."""
+    config, paths = _make_config(tmp_path, defaults_compaction=CompactionConfig(enabled=False))
+    configured = config.models["default"]
+    configured.pricing = ModelPricing(
+        input=1,
+        output=1,
+        tiers=[ModelPricingTier(above_input_tokens=2000, input=5, output=5)],
+    )
+    model = ScriptedModel(
+        [
+            calls(tool_call("small_probe", "small"), metrics=usage(1700, 1)),
+            calls(tool_call("probe", "large"), metrics=usage(1800, 1)),
+            answer("Done."),
+        ],
+        identity=model_identity(configured),
+    )
+    await collect(
+        run_agent(
+            spec(model, toolkit(small_probe, probe)),
+            [Message(role="user", content="Try it.")],
+            ctx=context(),
+            hooks=LoopHooks(before_request=(_run_local_hook(config, paths, model),)),
+            persist=None,
+            request_template=EMPTY_REQUEST,
+        ),
+    )
+    _, near, crossed = model.requests
+    assert "near >2k (5x)" in unescape(near.messages[-1].get_content_string())
+    assert "tier >2k (5x)" in unescape(crossed.messages[-1].get_content_string())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("context_window", "status_text"),
+    [(None, "compaction is unavailable"), (48_000, "nothing new to compact")],
+    ids=["unavailable", "nothing-to-fold"],
+)
+async def test_anchor_only_meter_sizes_a_manual_compaction_status_notice(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    context_window: int | None,
+    status_text: str,
+) -> None:
+    """An appended failure or skip notice counts toward the same request's pricing cliff."""
+    config, paths = _make_config(tmp_path, context_window=context_window)
+    configured = config.models["default"]
+    configured.pricing = ModelPricing(
+        input=1,
+        output=1,
+        tiers=[ModelPricingTier(above_input_tokens=2000, input=5, output=5)],
+    )
+    model = ScriptedModel([], identity=model_identity(configured))
+    requests = {TEST_AGENT_SCOPE: MidTurnCompactionRequest(results_sent=True)}
+    state = LoopState(
+        messages=[Message(role="user", content="Continue.")],
+        offered=PreparedTools(functions={}),
+        tools=(),
+        run=replace(context(), compaction_requests=requests),
+        record=RunRecord(run_id="test", model_calls=1),
+        request_index=1,
+        request_template=EMPTY_REQUEST,
+    )
+
+    def anchor(_sizer: RequestSizer, request: ModelRequest) -> RequestSize:
+        tokens = 2001 if is_compaction_status_message(request.messages[-1]) else 2000
+        return RequestSize(tokens, reported=True)
+
+    monkeypatch.setattr(RequestSizer, "size_from_anchor", anchor)
+    await _run_local_hook(config, paths, model)(state)
+
+    status = state.messages[1]
+    assert is_compaction_status_message(status)
+    assert status_text in status.get_content_string()
+    [meter] = [message for message in state.messages if is_context_gauge_message(message)]
+    assert meter is state.messages[-1]
+    assert "tier >2k (5x)" in unescape(meter.get_content_string())
+    assert not requests
+
+
+@pytest.mark.asyncio
+async def test_periodic_meter_clock_starts_before_a_long_metered_stream(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A metered stream taking over two minutes makes the next eligible request due."""
+    config, paths = _make_config(tmp_path, defaults_compaction=CompactionConfig(enabled=False))
+    start, wall_start = monotonic(), time()
+    elapsed = 0
+    monkeypatch.setattr(mid_turn_compaction, "monotonic", lambda: start + elapsed)
+    monkeypatch.setattr(gauge_module, "time", lambda: wall_start + elapsed)
+    emitted = []
+
+    async def observe_before_send(state: LoopState) -> RequestDecision:
+        emitted[:] = [message for message in state.messages if is_context_gauge_message(message)]
+        return SendRequest()
+
+    async def long_stream() -> None:
+        # The clock starts at emission, and the notice is already part of the live replay during the send.
+        assert emitted == [model.requests[-1].messages[-1]]
+        nonlocal elapsed
+        elapsed += 121
+
+    metrics = usage(1000, 1)
+    tool_turns = [calls(tool_call("small_probe", f"call-{i}"), metrics=metrics) for i in range(4)]
+    model = ScriptedModel(
+        [*tool_turns[:3], [Await(long_stream), *tool_turns[3]], answer("Done.")],
+        identity=model_identity(config.models["default"]),
+    )
+    await collect(
+        run_agent(
+            spec(model, toolkit(small_probe)),
+            [Message(role="user", content="Try it.")],
+            ctx=context(),
+            hooks=LoopHooks(before_request=(_run_local_hook(config, paths, model), observe_before_send)),
+            persist=None,
+            request_template=EMPTY_REQUEST,
+        ),
+    )
+    assert [sum(is_context_gauge_message(message) for message in request.messages) for request in model.requests] == [
+        0,
+        0,
+        0,
+        1,
+        2,
+    ]
 
 
 @pytest.mark.asyncio

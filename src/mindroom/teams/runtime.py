@@ -49,7 +49,7 @@ if TYPE_CHECKING:
     from mindroom.llm.events import RunEvent
     from mindroom.llm.provider import ModelRequest, ReasoningDelta, TextDelta, ToolSpec
     from mindroom.llm.runs import AnyRunRecord, RunRequirement
-    from mindroom.llm.usage import RunMetrics
+    from mindroom.llm.usage import ProviderCall, RunMetrics
     from mindroom.teams.delegate_tools import MemberRunner
     from mindroom.teams.spec import MemberBuild, TeamMember, TeamSpec
 
@@ -84,6 +84,7 @@ def run_team(
     request_template: ModelRequest,
     on_usage_updated: TeamUsageHook | None = None,
     member_tool_output_readers: dict[str, ToolOutputReader] | None = None,
+    prior_provider_calls: tuple[ProviderCall, ...] = (),
 ) -> AsyncIterator[TeamRunEvent]:
     """Run one team turn: the leader's system messages, then ``run_input`` as the history subsystem built it.
 
@@ -93,7 +94,11 @@ def run_team(
     the stream cancels the members with the leader.
     """
     leader = spec.leader
-    record = TeamRunRecord(**started_run_fields(ctx, leader.model, metadata=ctx.metadata), team_id=leader.id)
+    record = TeamRunRecord(
+        **started_run_fields(ctx, leader.model, metadata=ctx.metadata),
+        team_id=leader.id,
+        prior_provider_calls=prior_provider_calls,
+    )
     messages = [*leader.system_messages, *run_input]
     return _drive_team(
         spec,
@@ -186,6 +191,11 @@ def team_usage_runs(record: TeamRunRecord) -> list[tuple[AnyRunRecord, RunMetric
 def team_usage(record: TeamRunRecord) -> RunMetrics | None:
     """Return the turn's usage, the sum over ``team_usage_runs``, within the leader's duration (``team_run_usage``)."""
     return team_run_usage(record.metrics, (member.metrics for member in record.ended_member_runs))
+
+
+def team_provider_calls(record: TeamRunRecord) -> tuple[ProviderCall, ...]:
+    """Return the leader's and ended members' provider attempts, including ones without usage."""
+    return tuple(call for run in (record, *record.ended_member_runs) for call in run.provider_calls)
 
 
 @dataclass(frozen=True, slots=True)
@@ -533,6 +543,7 @@ __all__ = [
     "continue_team",
     "leader_tool_specs",
     "run_team",
+    "team_provider_calls",
     "team_usage",
     "team_usage_runs",
 ]

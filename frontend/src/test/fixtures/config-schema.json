@@ -5107,6 +5107,15 @@
           "default": null,
           "description": "USD per million cache-write input tokens; unset uses the input price",
           "title": "Cache Write"
+        },
+        "tiers": {
+          "default": [],
+          "description": "Optional whole-request long-context prices",
+          "items": {
+            "$ref": "#/$defs/ModelPricingTier"
+          },
+          "title": "Tiers",
+          "type": "array"
         }
       },
       "required": [
@@ -5114,6 +5123,65 @@
         "output"
       ],
       "title": "ModelPricing",
+      "type": "object"
+    },
+    "ModelPricingTier": {
+      "additionalProperties": false,
+      "description": "Whole-request rates above an exclusive prompt token threshold.",
+      "properties": {
+        "input": {
+          "description": "USD per million uncached input tokens",
+          "minimum": 0,
+          "title": "Input",
+          "type": "number"
+        },
+        "output": {
+          "description": "USD per million output tokens, including reasoning tokens",
+          "minimum": 0,
+          "title": "Output",
+          "type": "number"
+        },
+        "cache_read": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "USD per million cache-read input tokens; unset uses the input price",
+          "title": "Cache Read"
+        },
+        "cache_write": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "USD per million cache-write input tokens; unset uses the input price",
+          "title": "Cache Write"
+        },
+        "above_input_tokens": {
+          "description": "Apply above this many prompt tokens, including cached input",
+          "exclusiveMinimum": 0,
+          "title": "Above Input Tokens",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "input",
+        "output",
+        "above_input_tokens"
+      ],
+      "title": "ModelPricingTier",
       "type": "object"
     },
     "OpenAIDecisionsJudgmentConfig": {

@@ -8,7 +8,7 @@ from pydantic import ValidationError
 
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.main import Config
-from mindroom.config.models import ModelConfig, ModelPricing
+from mindroom.config.models import ModelConfig, ModelPricing, ModelPricingTier
 
 
 def _models() -> dict[str, ModelConfig]:
@@ -68,3 +68,42 @@ def test_budgets_reject_a_negative_default_cap() -> None:
 def test_budgets_reject_unknown_fields() -> None:
     with pytest.raises(ValidationError):
         Config(models=_models(), budgets={"fallback_model": "luna", "period": "weekly"})
+
+
+@pytest.mark.parametrize("threshold", [0, -1, True, 100.0, "100"])
+def test_tier_threshold_must_be_a_positive_strict_integer(threshold: object) -> None:
+    with pytest.raises(ValidationError, match="above_input_tokens"):
+        ModelPricing.model_validate(
+            {
+                "input": 1,
+                "output": 2,
+                "tiers": [
+                    {"above_input_tokens": threshold, "input": 3, "output": 6},
+                ],
+            },
+        )
+
+
+@pytest.mark.parametrize("field", ["cache_read", "cache_write"])
+def test_tiers_must_explicitly_set_configured_base_cache_rates(field: str) -> None:
+    with pytest.raises(ValidationError, match=rf"must set {field}"):
+        ModelPricing.model_validate(
+            {
+                "input": 1,
+                "output": 2,
+                field: 0,
+                "tiers": [
+                    {"above_input_tokens": 100, "input": 3, "output": 6},
+                ],
+            },
+        )
+
+
+def test_tiers_are_sorted_and_thresholds_are_unique() -> None:
+    tiers = [ModelPricingTier(above_input_tokens=n, input=n, output=1) for n in (200, 100)]
+    prices = ModelPricing(input=1, output=1, tiers=tiers)
+    assert prices == ModelPricing(input=1, output=1, tiers=tiers[::-1])
+    assert prices.first_tier_tokens == 100
+    assert [prices.rates_for_input_tokens(n).input for n in (99, 100, 101, 200, 201)] == [1, 1, 100, 100, 200]
+    with pytest.raises(ValidationError, match="must not repeat"):
+        ModelPricing(input=1, output=1, tiers=[tiers[0], tiers[0]])

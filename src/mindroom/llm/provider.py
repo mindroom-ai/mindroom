@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
     from mindroom.llm.errors import ProviderError
     from mindroom.llm.messages import Message
-    from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics
+    from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics, TokenCounts
 
 type MediaKind = Literal["audio", "image", "file", "video"]
 type PromptCacheTtl = Literal["5m", "1h"]
@@ -314,11 +314,16 @@ class UsageReported:
     the output is delivered still settles what the provider billed; each partial report replaces the one before.
     ``sums_attempts`` marks a report a retrying stage forwarded from an attempt reissued after earlier attempts
     reported usage: from that report on, the request's reports add up more than one attempt.
+    An adapter that reports cumulative usage for a dispatch with multiple billable requests sets ``request_tokens``
+    to the individual request counters it knows. The difference from ``usage.tokens`` has no known boundaries.
     """
 
     usage: MessageMetrics
     final: bool = True
     sums_attempts: bool = False
+    # Live-only evidence; the settled call goes to the sink, not through this field.
+    in_flight_call: ProviderCall | None = field(default=None, compare=False, repr=False)
+    request_tokens: tuple[TokenCounts, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)

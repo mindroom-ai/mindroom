@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
-from mindroom.budgets.pricing import cost_usd, model_prices
+from mindroom.budgets.pricing import aggregate_cost_usd, cache_savings_usd, model_prices
 from mindroom.model_usage import provider_reports_cache_tokens_outside_input
 from mindroom.providers.identity import model_identity
 from mindroom.providers.openai.codex_auth import is_user_scoped_codex_model
@@ -218,7 +218,7 @@ def _row_cost(totals: TokenCounts, priced: PricedModel | None) -> float | None:
         (totals.input_tokens, totals.output_tokens, totals.cache_read_tokens, totals.cache_write_tokens),
     ):
         return None
-    return cost_usd(totals, priced)
+    return aggregate_cost_usd(totals, priced)[0]
 
 
 def _add_opt(base: float | None, delta: float | None) -> float | None:
@@ -256,17 +256,6 @@ def _token_mix_for_row(
     return TokenMix(uncached, totals.output_tokens, totals.cache_read_tokens, totals.cache_write_tokens)
 
 
-def _cache_savings(totals: TokenCounts, priced: PricedModel | None) -> float:
-    """Return net cache savings in USD (cache-read discount minus cache-write premium)."""
-    if priced is None or not (totals.cache_read_tokens or totals.cache_write_tokens):
-        return 0.0
-    pricing = priced.pricing
-    return (
-        totals.cache_read_tokens * (pricing.input - pricing.cache_read_price)
-        - totals.cache_write_tokens * (pricing.cache_write_price - pricing.input)
-    ) / 1_000_000
-
-
 def _evaluate_model_row(
     mrow: UsageModelBreakdownRow,
     prices: Mapping[tuple[str, str], PricedModel],
@@ -275,11 +264,14 @@ def _evaluate_model_row(
     """Normalize provider identity and compute ``(usage_key, cost_usd, token_mix, net_cache_savings)``."""
     ukey = (current_provider_name(mrow.model_provider), mrow.model)
     priced = prices.get(ukey)
+    savings = mrow.cache_savings_usd
+    if savings is None:
+        savings = cache_savings_usd(mrow.totals, priced, per_request=False) if priced is not None else 0.0
     return (
         ukey,
-        _row_cost(mrow.totals, priced),
+        mrow.cost_usd if mrow.cost_usd is not None else _row_cost(mrow.totals, priced),
         _token_mix_for_row(mrow.totals, ukey, priced, configured_providers.get(ukey)),
-        _cache_savings(mrow.totals, priced),
+        savings,
     )
 
 

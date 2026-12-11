@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelRequest
     from mindroom.llm.runs import RunRecord, TeamRunRecord
+    from mindroom.llm.usage import ProviderCall
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
     from mindroom.run_storage import RunStorage, TerminalRecord
     from mindroom.teams.members import BuiltTeam
@@ -63,6 +64,7 @@ class LeaderRun:
         user_id: str | None,
         metadata: dict[str, Any] | None,
         records: TerminalRecord[TeamRunRecord] | None,
+        prior_provider_calls: tuple[ProviderCall, ...] = (),
     ) -> AsyncIterator[TeamRunEvent]:
         """Start the leader's run over ``run_input``."""
         return run_team(
@@ -83,6 +85,7 @@ class LeaderRun:
             request_template=self.request_template,
             on_usage_updated=self.on_usage_updated,
             member_tool_output_readers=self._member_tool_output_readers,
+            prior_provider_calls=prior_provider_calls,
         )
 
     def resume(
@@ -148,6 +151,7 @@ def _update_team_ai_run_progress(
         prior_usage=tuple(prior_usage_by_run(leader_record.metadata).values()),
         prepared_history=prepared_history,
         metrics_override=team_run_usage(leader_record.metrics, (member.metrics for member in members)),
+        member_provider_calls=tuple(call for member in members for call in member.provider_calls),
         tool_count_override=len(leader_record.tools or ()) + sum(len(member.tools or ()) for member in members),
     )
 

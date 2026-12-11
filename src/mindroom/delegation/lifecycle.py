@@ -163,6 +163,7 @@ __all__ = [
     "report_child_approval_wait",
     "reported_context_peak",
     "reserve_child_turn",
+    "retained_child_own_usage",
     "retry_checkpoint_read",
     "running_child_id",
     "running_child_run",
@@ -648,14 +649,27 @@ async def price_child(
     return tokens, own_usd
 
 
-async def _price_child(
+async def retained_child_own_usage(
+    child: DelegationChild,
+    response: RunRecord,
+    config: Config,
+    paths: RuntimePaths,
+) -> tuple[tuple[int, int] | None, float | None, bool]:
+    """Price a retained child turn without updating its receipts or the active budget."""
+    tokens, own_usd, unknown, _ = await _read_child_own_usage(child, response, config, paths)
+    return tokens, own_usd, unknown
+
+
+async def _read_child_own_usage(
     child: DelegationChild,
     response: RunRecord,
     config: Config,
     paths: RuntimePaths,
     *,
-    strict_predecessors: bool,
-) -> tuple[tuple[int, int] | None, float | None, bool]:
+    strict_predecessors: bool = False,
+) -> tuple[tuple[int, int] | None, float | None, bool, tuple[ProviderCall, ...] | None]:
+    """Return own usage and predecessor calls, or None for calls if their checkpoint is unreadable."""
+
     def storage() -> ConversationStore:
         return open_child_storage(
             delegation_storage_config(config, child.storage_bindings),
@@ -677,15 +691,33 @@ async def _price_child(
         logger.exception("prior_provider_calls_unavailable", session_id=child.session_id)
         earlier_calls = None
     tokens, own_usd, own_unknown = child_own_usage(response, config, earlier_calls=earlier_calls or ())
-    budget = current_run_cost_budget()
-    if budget is not None:
-        budget.set_unreadable(child.delegation_id, earlier_calls is None)
     if earlier_calls is None:
         # Without a complete read, the paused snapshot is a floor, not a replacement for recovered spend.
         if child.cost_usd is not None:
             retained_own = max(0.0, child.cost_usd - (child.subagents_cost_usd or 0.0))
             own_usd = max(own_usd or 0.0, retained_own)
         own_unknown = True
+    return tokens, own_usd, own_unknown, earlier_calls
+
+
+async def _price_child(
+    child: DelegationChild,
+    response: RunRecord,
+    config: Config,
+    paths: RuntimePaths,
+    *,
+    strict_predecessors: bool,
+) -> tuple[tuple[int, int] | None, float | None, bool]:
+    tokens, own_usd, own_unknown, earlier_calls = await _read_child_own_usage(
+        child,
+        response,
+        config,
+        paths,
+        strict_predecessors=strict_predecessors,
+    )
+    budget = current_run_cost_budget()
+    if budget is not None:
+        budget.set_unreadable(child.delegation_id, earlier_calls is None)
     # Keep the larger receipt subtotal: a crash can leave either the snapshot or the run row behind.
     received = SubagentCost.from_metadata(response.metadata)
     costs = (child.subagents_cost_usd, received.usd)
@@ -717,7 +749,7 @@ def child_own_usage(
     provider, model_id = record.model_provider, record.model
     cost, unknown, _ = price_run_usage(
         usage,
-        (*earlier_calls, *record.provider_calls),
+        (*earlier_calls, *record.prior_provider_calls, *record.provider_calls),
         model_provider=provider,
         model_id=model_id,
         prices=model_prices(config),

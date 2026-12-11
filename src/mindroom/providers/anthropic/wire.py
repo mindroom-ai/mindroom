@@ -506,6 +506,21 @@ def parse_claude_usage(usage: Usage | BetaUsage) -> MessageMetrics:
     return MessageMetrics(tokens=counts.with_totals(), context=context)
 
 
+def parse_claude_iteration_tokens(usage: Usage | BetaUsage) -> tuple[TokenCounts, ...] | None:
+    """Keep the billable requests separate when Claude ran more than one sampling iteration."""
+    if not isinstance(usage, BetaUsage) or not usage.iterations or len(usage.iterations) == 1:
+        return None
+    return tuple(
+        TokenCounts(
+            input_tokens=iteration.input_tokens,
+            output_tokens=iteration.output_tokens,
+            cache_read_tokens=iteration.cache_read_input_tokens,
+            cache_write_tokens=iteration.cache_creation_input_tokens,
+        ).with_totals()
+        for iteration in usage.iterations
+    )
+
+
 def tool_call_from_block(block: ToolUseBlock | BetaToolUseBlock) -> dict[str, Any]:
     """Return a streamed ``tool_use`` block as the tool call its finished message stores."""
     return _tool_call(block.model_dump())
@@ -556,6 +571,7 @@ __all__ = [
     "format_claude_messages",
     "format_claude_tools",
     "image_block",
+    "parse_claude_iteration_tokens",
     "parse_claude_usage",
     "stop_reason_of",
     "supports_forced_tool_use",

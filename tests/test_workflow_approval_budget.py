@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+from dataclasses import replace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock
 
@@ -13,7 +14,7 @@ import pytest_asyncio
 
 from mindroom.ai_run_metadata import prior_usage_by_run
 from mindroom.budgets.run_budget import current_run_cost_budget, lookup_workflow_budget_binding
-from mindroom.config.models import ModelConfig, ModelPricing
+from mindroom.config.models import ModelConfig, ModelPricing, ModelPricingTier
 from mindroom.delegation import execution, lifecycle, recovery
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.continuation import continued_subagent_job
@@ -28,6 +29,7 @@ from mindroom.delegation.sessions import load_retained_subagent_turn
 from mindroom.delegation.state import child_execution_identity, child_scope
 from mindroom.delegation.storage import open_child_storage, probe_child_storage
 from mindroom.history.storage import new_scope_session
+from mindroom.llm.provider import UsageReported
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import ProviderCall, RunMetrics
 from mindroom.providers.identity import model_identity
@@ -346,26 +348,44 @@ async def test_approval_spend_floor_does_not_prove_headroom(
     assert entry["cost_unknown"] is True
 
 
-def _corrupt_predecessor_provider_calls(storage: ConversationStore, run: RunRecord) -> None:
+def _corrupt_predecessor_provider_calls(
+    storage: ConversationStore,
+    run: RunRecord,
+    *,
+    request_tokens: list[dict[str, int]] | None = None,
+) -> None:
     [prior_id] = recovery.predecessor_run_ids(run)
+    calls = [{}]
+    if request_tokens is not None:
+        assert run.session_id is not None
+        [predecessor] = storage.run_provider_calls(run.session_id, [prior_id], include_members=False, require_all=True)
+        calls = [predecessor.to_dict() | {"request_tokens": request_tokens}]
     with storage.transaction(write=True) as connection:
         updated = connection.execute(
             f"UPDATE {storage.names.usage} SET usage_data = json_set(usage_data, '$.provider_calls', json(?)) "  # noqa: S608 - storage table name
             "WHERE session_id = ? AND run_id = ?",
-            ("[{}]", run.session_id, prior_id),
+            (json.dumps(calls), run.session_id, prior_id),
         )
         assert updated.rowcount == 1
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_tokens",
+    [None, [{"input_tokens": -1}], [{"input_tokens": 25_000}, {"input_tokens": 26_000}]],
+    ids=["attempt", "negative-request-counter", "request-sum-exceeds-aggregate"],
+)
 async def test_approval_refuses_malformed_predecessor_provider_calls(
     gated: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    request_tokens: list[dict[str, int]] | None,
 ) -> None:
     """Malformed provider calls must not let a capped approval spend against an unverified floor."""
     # The billed empty retry produced no tool effects, so a refused approval should settle as a known failure.
+    predecessor_usage = usage(50_000, 0)
     gated.child_script(
-        answer("", usage(50_000, 0)),
+        answer("", predecessor_usage),
         calls(tool_call("append", "held", line="never written"), metrics=usage(400_000, 0)),
     )
     gated.script_agents(monkeypatch, provider=pipeline_provider)
@@ -377,7 +397,16 @@ async def test_approval_refuses_malformed_predecessor_provider_calls(
     paused = await recovery.paused_for_approval(child, config, paths)
     assert paused is not None
     storage = open_child_storage(config, paths, child_execution_identity(child))
-    _corrupt_predecessor_provider_calls(storage, paused)
+    _corrupt_predecessor_provider_calls(storage, paused, request_tokens=request_tokens)
+    [prior_id] = recovery.predecessor_run_ids(paused)
+    session_id = child.session_id
+    with pytest.raises(ValueError, match=f"Malformed provider calls for predecessor run: {prior_id}"):
+        storage.run_provider_calls(session_id, [prior_id], include_members=False, require_all=True)
+    if request_tokens is not None:
+        [predecessor] = storage.run_provider_calls(session_id, [prior_id], include_members=False, require_all=False)
+        assert predecessor.tokens == predecessor_usage.tokens
+        assert predecessor.request_tokens == ()
+
     _, record, unreadable = await recovery.read_child_checkpoint(child, config, paths, latest=True)
     assert record is None
     assert unreadable
@@ -572,6 +601,53 @@ async def test_approval_replaces_retained_spend_when_session_storage_returns(gat
     assert spend_at_tool == pytest.approx([0.75])
     assert gated.counting_tool.lines == ["approved"]
     assert run_usage(gated.store, gated.run_id)["cost_usd"] == pytest.approx(0.80)
+
+
+@pytest.mark.asyncio
+async def test_restarted_approval_preserves_predecessor_request_tiers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A predecessor above the tier threshold in total can contain two below-threshold requests."""
+    pricing = ModelPricing(
+        input=1,
+        output=2,
+        tiers=[ModelPricingTier(above_input_tokens=100_000, input=6, output=2)],
+    )
+    async with approval_stack(tmp_path, monkeypatch, pricing=pricing) as gated:
+        run = gated.store.get_run(gated.run_id)
+        gated.store.update_run(run.run_id, run.epoch, max_cost_usd=1.0)
+        empty = answer("", usage(180_000, 0))
+        reported = empty[0]
+        assert isinstance(reported, UsageReported)
+        split = (usage(90_000, 0).tokens,) * 2
+        empty[0] = replace(reported, request_tokens=split)
+        gated.child_script(
+            empty,
+            calls(tool_call("append", "held", line="approved"), metrics=usage(70_000, 0)),
+            answer("sent", usage(30_000, 0)),
+        )
+        gated.script_agents(monkeypatch, provider=pipeline_provider)
+        cards: _Cards = gated.cards  # type: ignore[attr-defined]
+        await gated.submit("@0", "agent", _PROMPT)
+        await gated.until(lambda: cards.asked == ["held"] and _node(gated).waiting_on == "approval")
+
+        await gated.restart()
+        await gated.continue_agents()
+        await gated.until(lambda: cards.asked == ["held", "held"])
+        assert await gated.recover() == [gated.run_id]
+        binding = lookup_workflow_budget_binding(gated.run_id)
+        assert binding is not None
+        assert binding.budget.total_spend_usd == pytest.approx(0.25)
+        await cards.decide("held")
+        assert await gated.result("@0", "agent", _PROMPT) == "sent"
+        assert gated.counting_tool.lines == ["approved"]
+        [entry] = gated.tree_usage_entries()
+        [predecessor] = [call for call in entry["provider_calls"] if "request_tokens" in call]
+        assert predecessor["request_tokens"] == [tokens.to_dict() for tokens in split]
+        assert predecessor["cost_usd"] == pytest.approx(0.18)
+        assert entry["cost_usd"] == pytest.approx(0.28)
+        assert entry["cost_unknown"] is False
 
 
 @pytest.mark.asyncio

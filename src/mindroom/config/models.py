@@ -10,7 +10,16 @@ from pathlib import PurePath, PureWindowsPath
 from typing import Any, Literal, Self, cast
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_serializer, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    StrictInt,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from mindroom.config.access import InviteAcceptancePolicy, ResponderAccessConfig  # noqa: TC001
 from mindroom.config.ai_policy import AITags  # noqa: TC001 - Pydantic needs the runtime type
@@ -67,6 +76,7 @@ __all__ = [
     "IdleCompactionOverrideConfig",
     "ModelConfig",
     "ModelPricing",
+    "ModelPricingTier",
     "ModelTable",
     "ReasoningConfig",
     "RouterConfig",
@@ -1018,7 +1028,7 @@ def _endpoint_settings(settings: Mapping[str, Any], field_name: str) -> dict[str
     }
 
 
-class ModelPricing(BaseModel):
+class _TokenRates(BaseModel):
     """Provider prices in USD per million tokens."""
 
     model_config = ConfigDict(extra="forbid")
@@ -1051,6 +1061,50 @@ class ModelPricing(BaseModel):
     def cache_write_price(self) -> float:
         """Return the cache-write price, charging the input price when none is set."""
         return self.input if self.cache_write is None else self.cache_write
+
+
+class ModelPricingTier(_TokenRates):
+    """Whole-request rates above an exclusive prompt token threshold."""
+
+    above_input_tokens: StrictInt = Field(
+        gt=0,
+        description="Apply above this many prompt tokens, including cached input",
+    )
+
+
+class ModelPricing(_TokenRates):
+    """Provider prices in USD per million tokens."""
+
+    tiers: list[ModelPricingTier] = Field(
+        default_factory=list,
+        description="Optional whole-request long-context prices",
+    )
+
+    @model_validator(mode="after")
+    def _validate_tiers(self) -> Self:
+        if len({tier.above_input_tokens for tier in self.tiers}) != len(self.tiers):
+            msg = "pricing.tiers must not repeat an above_input_tokens threshold"
+            raise ValueError(msg)
+        for tier in self.tiers:
+            for field in ("cache_read", "cache_write"):
+                if getattr(self, field) is not None and getattr(tier, field) is None:
+                    msg = f"pricing tier above {tier.above_input_tokens} must set {field} when base pricing sets it"
+                    raise ValueError(msg)
+        self.tiers = sorted(self.tiers, key=lambda tier: tier.above_input_tokens)
+        return self
+
+    def active_tier_for_input_tokens(self, total_input_tokens: int) -> ModelPricingTier | None:
+        """Return the tier with the highest threshold strictly exceeded, if any."""
+        return next((tier for tier in reversed(self.tiers) if total_input_tokens > tier.above_input_tokens), None)
+
+    def rates_for_input_tokens(self, total_input_tokens: int) -> _TokenRates:
+        """Return rates for the entire request, using base rates when no tier applies."""
+        return self.active_tier_for_input_tokens(total_input_tokens) or self
+
+    @property
+    def first_tier_tokens(self) -> int | None:
+        """Return the highest prompt size that is still charged at base rates, if tiered."""
+        return self.tiers[0].above_input_tokens if self.tiers else None
 
 
 _ReasoningLevel = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]

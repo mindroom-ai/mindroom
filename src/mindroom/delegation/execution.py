@@ -14,7 +14,6 @@ from uuid import uuid4
 from mindroom.agent_loop.build import tool_owners_by_agent
 from mindroom.agent_loop.model_loop import ModelCallBudget
 from mindroom.agents import create_agent
-from mindroom.ai_run_metadata import prior_usage_by_run
 from mindroom.approval.receipt_readers import add_approval_receipt_reader, approval_receipt_call_ids
 from mindroom.approval.resume import ResumeDecisions, ResumeRunner, approval_decisions, forward_resume
 from mindroom.approval.tool_approval import tool_may_require_approval
@@ -78,6 +77,7 @@ from mindroom.response_turn import (
     pending_approval_requirements,
 )
 from mindroom.run_storage import RunStorage, TerminalRecord
+from mindroom.run_telemetry import prior_approval_provider_calls
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.lanes import run_session_storage_operation
@@ -123,7 +123,6 @@ if TYPE_CHECKING:
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.llm.events import RunEvent
     from mindroom.llm.runs import AnyRunRecord
-    from mindroom.llm.usage import RunMetrics
     from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
     from mindroom.tool_jobs.runtime import BackgroundOutcome, JobSpec, ToolJobRuntime
@@ -469,6 +468,7 @@ async def _execute_child(  # noqa: C901, PLR0911 - fresh and retained turns shar
     )
     toolkit_owners = tool_owners_by_agent(build)
     validate_approval_tool_owners(toolkit_owners, approved_calls, pending_approval_requirements(persisted))
+    persisted.prior_provider_calls = observation.earlier_calls or await prior_approval_provider_calls(persisted, store)
     runner = ResumeRunner(
         build=build,
         config=config,
@@ -513,7 +513,6 @@ async def _execute_child(  # noqa: C901, PLR0911 - fresh and retained turns shar
                 model_name=switched_model,
                 requested_model_name=decision.continuation.requested_model_name,
             )
-            spent = {} if response.metrics is None else {response.run_id: response.metrics}
             return await _start_child_envelope(
                 child,
                 observation,
@@ -522,10 +521,7 @@ async def _execute_child(  # noqa: C901, PLR0911 - fresh and retained turns shar
                 runtime_paths,
                 prompt=decision.continuation.prompt,
                 refresh_scheduler=refresh_scheduler,
-                # The continuation's runs follow the resumed run and the attempts its turn spent before it.
-                prior_usage=prior_usage_by_run(response.metadata) | spent,
-                model_calls=model_calls,
-                include_folded_tool_outputs=False,
+                predecessor=response,
             )
     return _ChildOutcome(response, toolkit_owners)
 
@@ -586,15 +582,12 @@ async def _start_child_envelope(
     *,
     prompt: str,
     refresh_scheduler: KnowledgeRefreshScheduler | None,
-    prior_usage: Mapping[str, RunMetrics] | None = None,
-    model_calls: int = 0,
-    include_folded_tool_outputs: bool = True,
+    predecessor: RunRecord | None = None,
 ) -> _ChildOutcome:
     """Run the normal response loop in the child's retained conversation scope.
 
     The outcome is the record the stream of the turn's last run ended with, which ``observation`` kept; a turn whose
-    last run handed over none fails with the turn's reply. ``prior_usage`` is the usage of the child's turn before
-    the loop's first run, by run id.
+    last run handed over none fails with the turn's reply.
     """
     result = None
     toolkit_owners = {}
@@ -605,9 +598,7 @@ async def _start_child_envelope(
             config=config,
             runtime_paths=runtime_paths,
             refresh_scheduler=refresh_scheduler,
-            prior_usage=prior_usage,
-            model_calls=model_calls,
-            include_folded_tool_outputs=include_folded_tool_outputs,
+            predecessor=predecessor,
         )
     except ResponsePausedForApproval as suspension:
         # The paused attempt published its run id and model when it started, through ``run_child``.

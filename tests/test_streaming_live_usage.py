@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -12,7 +13,7 @@ import pytest
 
 from mindroom import reply_lifecycle as rl
 from mindroom.agent_cli.shell_contract import AgentCliShellEnv
-from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks, run_model_loop
+from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks, LoopState, run_model_loop
 from mindroom.agent_loop.spec import RunContext, UnstoredSession
 from mindroom.agent_loop.tools import PreparedTools
 from mindroom.ai_run_metadata import (
@@ -24,10 +25,12 @@ from mindroom.ai_run_metadata import (
 from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.budgets.pricing import model_prices
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
+from mindroom.config.models import ModelPricing, ModelPricingTier
 from mindroom.delegation.cost import SubagentCost, receive_subagent_cost, receiving_subagent_cost
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
 from mindroom.history.types import PreparedHistoryState
 from mindroom.live_frames.publisher import LivePublisher
+from mindroom.llm.errors import ProviderUnavailable
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelIdentity, TextDelta, TurnCompleted, UsageReported
@@ -58,6 +61,7 @@ from mindroom.tool_system.authoring import Toolkit
 from mindroom.workflow_constants import WORKFLOW_RECEIPT_PREFIX
 from tests.approval_continuation_helpers import approval_continuation, dispatch_approval
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
+from tests.providers.golden_support import pipeline_provider
 from tests.response_runner_helpers import _plain_request, _target
 from tests.runtime_fixture_helpers import make_matrix_client_mock, runtime_paths_for
 from tests.scripted_agent_helpers import registered_toolkit
@@ -1450,6 +1454,60 @@ async def test_mid_stream_stop_without_usage_on_followup_request_preserves_prior
     assert cancelled_ai_run["usage"]["input_tokens"] == 5_200
     assert cancelled_ai_run["usage"]["output_tokens"] == 100
     assert cancelled_ai_run["tools"] == {"count": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupted", [False, True], ids=["completed", "interrupted"])
+async def test_live_stream_prices_the_in_flight_attempt_before_it_settles(tmp_path: Path, *, interrupted: bool) -> None:
+    """Live reports account for all their counters; only a genuine interruption leaves the settled cost unknown."""
+    config = streaming_metadata_config(tmp_path, priced=True)
+    config.models["default"].pricing = ModelPricing(
+        input=1,
+        output=1,
+        tiers=[ModelPricingTier(above_input_tokens=100_000, input=5, output=5)],
+    )
+
+    async def disconnect() -> None:
+        msg = "transport disconnected"
+        raise ProviderUnavailable(msg, provider="OpenAI")
+
+    end = [TextDelta("Partial"), Await(disconnect)] if interrupted else answer("Done", usage(120_000, 2000))
+    model = pipeline_provider(
+        ScriptedModel(
+            [[UsageReported(usage(120_000, 0), final=False), UsageReported(usage(120_000, 1000), final=False), *end]],
+            identity=ModelIdentity(provider="OpenAI", id="gpt-primary"),
+        ),
+    )
+    record = RunRecord(run_id="r", session_id="s", metrics=RunMetrics())
+    progress = ReplyAiRunProgress()
+    samples = []
+
+    def sample(state: LoopState) -> None:
+        progress.update_from_run(config, model_name="default", record=state.record, messages=state.messages)
+        payload = progress.payload() or {}
+        samples.append((payload["cost"]["usd"], "cost_unknown" in payload, len(record.provider_calls)))
+
+    with pytest.raises(ProviderUnavailable, match="transport disconnected") if interrupted else nullcontext():
+        async for _ in run_model_loop(
+            model,
+            [Message(role="user", content="hi")],
+            PreparedTools(functions={}),
+            record=record,
+            run=RunContext(run_id="r", session=UnstoredSession("s")),
+            hooks=LoopHooks(on_usage_updated=sample),
+            max_tool_calls_per_turn=None,
+            request_template=EMPTY_REQUEST,
+        ):
+            pass
+
+    assert samples[:2] == [("0.6", False, 0), ("0.605", False, 0)]
+    [settled] = record.provider_calls
+    if interrupted:
+        assert samples[2:] == [("0.605", True, 1)]
+        assert (settled.outcome, settled.tokens) == ("interrupted", usage(120_000, 1000).tokens)
+    else:
+        assert samples[2:] == [("0.61", False, 0), ("0.61", False, 1)]
+        assert (settled.outcome, settled.tokens) == ("completed", usage(120_000, 2000).tokens)
 
 
 @pytest.mark.asyncio

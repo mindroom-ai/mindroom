@@ -1964,7 +1964,8 @@ async def test_only_a_malformed_tool_call_before_output_gets_guidance(attempt: l
 
 
 @pytest.mark.asyncio
-async def test_request_log_records_the_request_and_its_usage(tmp_path: Path) -> None:
+@pytest.mark.parametrize("broken_sink", [False, True], ids=["no-sink", "broken-sink"])
+async def test_request_log_records_the_request_and_its_usage(tmp_path: Path, *, broken_sink: bool) -> None:
     usage = MessageMetrics(tokens=TokenCounts(input_tokens=42, output_tokens=12, total_tokens=54, cache_read_tokens=30))
     inner = _ScriptedProvider([[UsageReported(usage), _turn(usage=usage)]], model_params={"temperature": 0.2})
     log = RequestLog(
@@ -1975,7 +1976,16 @@ async def test_request_log_records_the_request_and_its_usage(tmp_path: Path) -> 
     )
     request = ModelRequest(messages=[Message(role="system", content="Be brief."), _user()], tools=[_tool("search")])
 
-    await drain(WrappedProvider(inner, partial(logged_stream, log=log)), request)
+    def fail(_call: ProviderCall) -> None:
+        msg = "sink rejected the call"
+        raise RuntimeError(msg)
+
+    if broken_sink:
+        request = replace(request, provider_call_sink=ProviderCallSink(record=fail))
+    with capture_logs() as logs:
+        await drain(WrappedProvider(inner, partial(logged_stream, log=log)), request)
+    assert any(entry["event"] == "LLM usage" and entry["usage_available"] for entry in logs)
+    assert any(entry["event"] == "Failed to record provider call" for entry in logs) is broken_sink
 
     (log_file,) = tmp_path.glob("llm-requests-*.jsonl")
     request_record, response_record = (json.loads(line) for line in log_file.read_text().splitlines())

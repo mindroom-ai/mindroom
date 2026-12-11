@@ -11,11 +11,12 @@ from unittest.mock import Mock
 import pytest
 
 from mindroom.budgets.run_budget import BudgetLimit, RunCostBudget
+from mindroom.config.models import ModelPricing, ModelPricingTier
 from mindroom.history.context_gauge import (
     ChildMeterLimits,
     ContextMeterTelemetry,
     context_gauge,
-    should_emit_periodic_meter,
+    should_size_meter,
 )
 from mindroom.history.request_size import RequestSize
 from mindroom.history.summary_message import compaction_summary_message
@@ -23,7 +24,7 @@ from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import CONTEXT_GAUGE_KEY, MEDIA_FOLLOW_UP_TEXT, Message, is_context_gauge_message
 from mindroom.llm.prompt_cache import ELASTIC_PROMPT_CACHE, PromptCachePolicy, PromptCacheState, PromptCacheStatus
-from mindroom.llm.provider import Capabilities, ModelRequest, NativeCompactionReplay
+from mindroom.llm.provider import Capabilities, ModelRequest, NativeCompactionReplay, TokenCounter
 from mindroom.model_usage import ContextTokens
 from tests.fakes.scripted_model import ScriptedModel
 from tests.history_helpers import record_native_checkpoint
@@ -54,6 +55,7 @@ def _meter(
     staged_input: bool = False,
     model: ScriptedModel = _MODEL,
     native: NativeCompactionReplay | None = None,
+    pricing: ModelPricing | None = None,
 ) -> Message | None:
     return context_gauge(
         ModelRequest(messages=messages, native_compaction=native),
@@ -63,6 +65,7 @@ def _meter(
         fold_trigger=fold,
         limit=limit,
         session=None,
+        pricing=pricing,
         telemetry=telemetry or (lambda: snapshot),
         staged_input=staged_input,
     )
@@ -440,7 +443,7 @@ def test_append_guards_block_threshold_and_periodic_meters(tail: str) -> None:
     messages = [] if tail == "empty" else [_ANSWER, _ANSWER, _ANSWER, *suffixes[tail]]
     model = ScriptedModel([], capabilities=Capabilities(strict_tool_continuation=True))
     staged = tail == "staged"
-    assert not should_emit_periodic_meter(ModelRequest(messages=messages), model, staged_input=staged)
+    assert not should_size_meter(ModelRequest(messages=messages), model, pricing=_CLIFFS, staged_input=staged)
     assert (
         _meter(
             *messages,
@@ -517,3 +520,63 @@ def test_usage_projection_is_lazy_until_a_meter_is_due() -> None:
     telemetry.assert_not_called()
     assert _meter(*_PERIODIC, telemetry=telemetry) is not None
     telemetry.assert_called_once_with()
+
+
+_CLIFFS = ModelPricing(
+    input=1,
+    output=2,
+    tiers=[
+        ModelPricingTier(above_input_tokens=100_000, input=5, output=10),
+        ModelPricingTier(above_input_tokens=200_000, input=2, output=3),
+    ],
+)
+
+
+def test_pricing_cliffs_make_an_appendable_request_worth_sizing_before_periodic_cadence() -> None:
+    request = ModelRequest(messages=(_USER,))
+    assert not should_size_meter(request, _MODEL)
+    assert should_size_meter(request, _MODEL, pricing=_CLIFFS)
+    assert should_size_meter(ModelRequest(messages=_PERIODIC), _MODEL)
+
+
+def test_pricing_cliffs_report_each_approach_and_crossing_once_without_consuming_context_crossings() -> None:
+    def at(tokens: int, *history: Message, warn: int | None = None) -> Message | None:
+        return _meter(*history, _USER, size=RequestSize(tokens, False), pricing=_CLIFFS, warn=warn, limit=400_000)
+
+    assert at(79_999) is None
+    near = at(80_000)
+    _assert_meter_line(near, "[meter] ctx ~80k/400k 20% | near >100k (5x) | step 4")
+    assert near is not None
+    assert at(90_000, near) is None
+    crossed = at(100_001, near)
+    _assert_meter_line(crossed, "[meter] ctx ~100k/400k 25% | tier >100k (5x) | step 4")
+    assert crossed is not None
+    assert at(110_000, crossed) is None
+    _assert_meter_line(
+        at(161_000, near, crossed, warn=200_000),
+        "[meter] ctx ~161k/200k 80% (lim 400k) | near >200k (2x/1.5x) | step 4",
+    )
+
+
+def test_cache_only_pricing_tier_shows_the_changed_rates() -> None:
+    pricing = ModelPricing(
+        input=1,
+        output=2,
+        cache_read=0,
+        tiers=[ModelPricingTier(above_input_tokens=100_000, input=1, output=2, cache_read=0.5, cache_write=3)],
+    )
+    notice = _meter(_USER, size=RequestSize(100_001, True), pricing=pricing, limit=400_000)
+    _assert_meter_line(notice, "[meter] ctx 100k/400k 25% | tier >100k (cache read $0.5/M, cache write $3/M) | step 4")
+
+
+@pytest.mark.parametrize("size", [99_999, 100_000, 199_999, 200_000])
+def test_even_a_periodic_meter_cannot_push_the_request_across_a_pricing_cliff(size: int) -> None:
+    assert _meter(*_PERIODIC, size=RequestSize(size, True), pricing=_CLIFFS, limit=400_000) is None
+
+
+def test_pricing_ceiling_uses_the_notice_byte_bound_without_a_tokenizer() -> None:
+    model = ScriptedModel([], token_counter=TokenCounter(estimate=lambda _: None))
+    text = "[meter] ctx 100k | near >100k (5x) | step 4"
+    fits_at = 100_000 - len(_old(text).get_content_string().encode("utf-8"))
+    _assert_meter_line(_meter(_USER, size=RequestSize(fits_at, True), pricing=_CLIFFS, model=model, limit=None), text)
+    assert _meter(_USER, size=RequestSize(fits_at + 1, True), pricing=_CLIFFS, model=model, limit=None) is None

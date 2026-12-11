@@ -17,6 +17,13 @@ export interface ModelPricing {
   output?: number; // USD per million output tokens (required by the backend)
   cache_read?: number | null; // Defaults to the input price
   cache_write?: number | null; // Defaults to the input price
+  tiers?: ModelPricingTier[];
+}
+
+export interface ModelPricingTier extends Omit<ModelPricing, "tiers"> {
+  above_input_tokens: number;
+  input: number;
+  output: number;
 }
 
 export interface BudgetsConfig {

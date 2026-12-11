@@ -8,6 +8,7 @@ import json
 import sqlite3
 import threading
 from contextlib import closing
+from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
@@ -16,13 +17,20 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.budgets.pricing import model_prices
+from mindroom.budgets.spend import collect_monthly_spend
+from mindroom.config.models import ModelConfig, ModelPricing, ModelPricingTier
 from mindroom.history.compaction import compact_scope_history, scope_usage_recorder
 from mindroom.history.storage import record_summary_usage
 from mindroom.history.summarizer import summarize_chunk
 from mindroom.history.summary_call import _CompactionSummaryTimeoutError, generate_compaction_summary
-from mindroom.llm.errors import ModelSafeguardRefusal
+from mindroom.llm.errors import QUOTA_EXHAUSTED, ModelSafeguardRefusal, ProviderError
 from mindroom.llm.messages import Message
+from mindroom.llm.provider import UsageReported
 from mindroom.llm.usage import MessageMetrics, ModelMetrics, RunMetrics, TokenCounts
+from mindroom.providers.identity import model_identity
+from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
+from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.store import ConversationStore
 from mindroom.session_storage.types import session_state_snapshot
@@ -30,7 +38,7 @@ from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.runtime_context import DetachedRequesterContext, tool_runtime_context
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
 from mindroom.usage.stats import collect_admin_usage, collect_self_usage
-from tests.fakes.scripted_model import Await, ScriptedModel
+from tests.fakes.scripted_model import Await, ScriptedModel, usage
 from tests.fakes.summary_model import Reply, ScriptedSummaryModel, summary_model, summary_steps, summary_turn
 from tests.history_helpers import (
     _completed_run,
@@ -39,6 +47,7 @@ from tests.history_helpers import (
     _session,
     _summarizer,
 )
+from tests.providers.golden_support import pipeline_provider
 from tests.support.sessions import seed_session_state
 from tests.support.turn_mocks import install_model_providers
 from tests.support.turn_preparation import prepare_history_for_run_for_test
@@ -226,6 +235,66 @@ async def test_summary_cost_counts_toward_api_requester(tmp_path: Path, monkeypa
     assert [(request.kind, request.user_id) for request in report.request_breakdown] == [
         ("compaction_summary", "@api:localhost"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_tiered_summary_fallback_retains_its_request_boundaries(tmp_path: Path) -> None:
+    """A billed primary failure does not hide the fallback dispatch's known request from spend reporting."""
+    session = _session("session")
+    config, paths, storage, _scope, context = _forced_compaction_context(tmp_path, session=session)
+    primary_config = config.models["default"]
+    primary_config.pricing = ModelPricing(input=1, output=0)
+    copilot = ModelConfig(
+        provider="github_copilot",
+        id="fallback",
+        pricing=ModelPricing(
+            input=1,
+            output=0,
+            tiers=[ModelPricingTier(above_input_tokens=100_000, input=5, output=0)],
+        ),
+    )
+    config.models["fallback"] = copilot
+    primary_identity = model_identity(primary_config)
+
+    async def fail() -> None:
+        msg = "No more quota"
+        raise ProviderError(msg, provider=primary_identity.provider, code=QUOTA_EXHAUSTED, status_code=429)
+
+    primary = pipeline_provider(
+        ScriptedModel([[UsageReported(usage(1_000, 0), final=False), Await(fail)]], identity=primary_identity),
+    )
+    billed = usage(120_000, 0)
+    fallback = pipeline_provider(
+        ScriptedModel(
+            [[UsageReported(billed, request_tokens=(billed.tokens,)), summary_turn("Done.", usage=billed)]],
+            identity=model_identity(copilot),
+        ),
+    )
+    model = WrappedProvider(
+        primary,
+        partial(
+            fallback_stream,
+            model_name="default",
+            chain=(ChainModel("fallback", None, lambda: fallback, str(tmp_path / "fallback")),),
+            cooldown_key=str(tmp_path / "primary"),
+        ),
+    )
+    with tool_runtime_context(context):
+        assert (
+            await generate_compaction_summary(
+                model=model,
+                summary_input="Current prompt",
+                summary_prompt="Summarize.",
+                timeout_seconds=10,
+                on_usage=scope_usage_recorder(storage, session.session_id),
+            )
+            == "Done."
+        )
+
+    prices = model_prices(config)
+    assert collect_monthly_spend(config, paths, datetime.now(UTC), prices).spend_usd == {
+        context.requester_id: pytest.approx(0.001 + 0.60),
+    }
 
 
 @pytest.mark.asyncio

@@ -15,10 +15,10 @@ from mindroom.delegation.lifecycle import (
     DelegationPendingError,
     NodeAdmissionRefusal,
     authorize_delegation,
-    child_own_usage,
     delegation_grant,
     original_prompt,
     prepare_child_turn,
+    retained_child_own_usage,
     retry_checkpoint_read,
     workflow_call_prompt,
     workflow_node_admission,
@@ -131,7 +131,7 @@ async def continued_subagent_job(  # noqa: C901, PLR0911, PLR0912 - one restart 
     )
     if isinstance(authorized, str):
         return authorized
-    carried_cost = await _continued_cost(job, child, run, config, runtime)
+    carried_cost = await _continued_cost(job, child, run, config, runtime_paths, runtime)
     if paused is not None:
         follow_up = child
     else:
@@ -307,6 +307,7 @@ async def _continued_cost(
     child: DelegationChild,
     run: RunRecord | None,
     config: Config,
+    runtime_paths: RuntimePaths,
     runtime: ToolJobRuntime,
 ) -> SubagentCost | None:
     """Return what a non-workflow continuation carries; workflow calls track spent runs by attempt."""
@@ -316,7 +317,7 @@ async def _continued_cost(
     # A reserved turn cut short by restart may have dispatched work before its first checkpoint.
     own_unknown = child.own_cost_unknown or (run is None and interrupted_by_restart(child))
     if run is not None:
-        _, own_usd, usage_unknown = child_own_usage(run, config)
+        _, own_usd, usage_unknown = await retained_child_own_usage(child, run, config, runtime_paths)
         own_unknown |= usage_unknown
         ran = {**dict.fromkeys(prior_usage_by_run(run.metadata)), run.run_id: run.metadata}
         received = await carried_job_cost(ran, runtime.receipt_jobs)

@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest
     from mindroom.llm.runs import AnyRunRecord, RunRequirement
+    from mindroom.llm.usage import ProviderCall
     from mindroom.tool_system.tool_function import ToolFunction, ToolkitClose, ToolRunBind
 
 logger = get_logger(__name__)
@@ -110,6 +111,7 @@ def run_agent(
     request_template: ModelRequest,
     hooks: LoopHooks = NO_HOOKS,
     metadata: dict[str, Any] | None = None,
+    prior_provider_calls: tuple[ProviderCall, ...] = (),
 ) -> AsyncIterator[RunEvent]:
     """Run one agent turn: the spec's system messages, stable then turn, then ``run_input`` as history built it.
 
@@ -125,6 +127,7 @@ def run_agent(
         **started_run_fields(ctx, spec.model, metadata=metadata),
         agent_id=spec.id,
         agent_display_name=spec.name,
+        prior_provider_calls=prior_provider_calls,
     )
     messages = [*spec.system_messages, *run_input]
     return drive_run(

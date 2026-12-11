@@ -20,7 +20,7 @@ from mindroom.approval import manager as approval_manager
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
-from mindroom.config.models import DefaultsConfig, ModelConfig, ModelPricing
+from mindroom.config.models import DefaultsConfig, ModelConfig, ModelPricing, ModelPricingTier
 from mindroom.constants import subagent_sessions_dir
 from mindroom.delegation.cost import (
     SubagentCost,
@@ -35,6 +35,7 @@ from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import TurnCompleted
+from mindroom.providers import registry
 from mindroom.providers.identity import model_identity
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt, TurnSinks, collect_streamed_response_content
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY, SUBAGENT_COST_RUN_METADATA_KEY
@@ -82,7 +83,9 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
+    from mindroom.config.ai_policy import AIPurpose
     from mindroom.constants import RuntimePaths
+    from mindroom.llm.provider import ModelProvider
     from mindroom.tool_jobs.runtime import ToolJobRuntime
 
 _IDENTITY = ToolExecutionIdentity("matrix", "leader", DELEGATING_REQUESTER, "!room:example.org", None, None, "parent")
@@ -168,28 +171,31 @@ class _Conversation:
         blocking: bool = False,
         run_metadata: dict[str, Any] | None = None,
         telemetry: TurnTelemetry | None = None,
+        thread_id: str | None = None,
     ) -> dict[str, Any]:
         """Run one leader reply whose model takes ``steps`` and return the run metadata it publishes.
 
         A ``blocking`` reply is collected as API and headless replies are, and its metadata read once it ended.
         ``run_metadata`` is what the reply's runs carry, as the replay of a turn a restart cut short hands it over.
         """
+        identity = replace(_IDENTITY, thread_id=thread_id, resolved_thread_id=thread_id)
         self.turns += 1
         self.agents.models = {**self.agents.models, "leader": self._model("leader", list(steps))}
         context = replace(
-            _delegate_runtime_context(self.config, self.paths, execution_identity=_IDENTITY),
+            _delegate_runtime_context(self.config, self.paths, execution_identity=identity),
             membership_turn_id=f"$turn{self.turns}",
         )
         ctx = replace(
             make_turn_context(
                 "leader",
-                session_id=_IDENTITY.session_id,
+                session_id=identity.session_id,
                 run_id=f"reply{self.turns}",
-                room_id=_IDENTITY.room_id,
-                requester_id=_IDENTITY.requester_id,
+                room_id=identity.room_id,
+                thread_id=thread_id,
+                requester_id=identity.requester_id,
             ),
             prompt="Delegate",
-            execution_identity=_IDENTITY,
+            execution_identity=identity,
             supports_native_tool_approval=self.mode == "native",
             matrix_run_metadata=run_metadata,
         )
@@ -249,6 +255,56 @@ def _delegate(call_id: str, agent_name: str, **arguments: object) -> list:
         tool_call("run_subagent", call_id, agent_name=agent_name, task="Do the work", **arguments),
         metrics=_LEADER_REQUEST,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conversation", ["direct"], indirect=True)
+async def test_switched_child_checks_its_cap_with_predecessor_attempt_costs(
+    conversation: _Conversation,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A second attempt must stop before its next request when combined tier and flat spend exceed the cap."""
+    switch = tool_call("thread_model", "switch", action="switch", model_name="default", when="after-toolcall")
+    await conversation.open(mid_tools=("thread_model",), mid=[calls(switch, metrics=usage(120_000, 0))])
+    config = conversation.config
+    config.agents["leader"].allowed_subagent_models = ["cheap", "default"]
+    config.models["cheap"].pricing = ModelPricing(
+        input=1,
+        output=0,
+        tiers=[ModelPricingTier(above_input_tokens=100_000, input=10, output=0)],
+    )
+    config.models["default"].pricing = ModelPricing(input=5, output=0)
+    first = pipeline_provider(conversation.agents.models["mid"])
+    second = ScriptedModel(
+        [calls(tool_call("thread_model", "get", action="get"), metrics=usage(50_000, 0)), answer("Over cap")],
+        identity=model_identity(config.models["default"]),
+    )
+    continued = pipeline_provider(second)
+    original = registry.build_model_provider
+
+    def build(
+        config: Config,
+        paths: RuntimePaths,
+        model_name: str = "default",
+        *,
+        execution_identity: ToolExecutionIdentity | None = None,
+        purpose: AIPurpose = "chat",
+    ) -> ModelProvider:
+        if execution_identity is not None and execution_identity.agent_name == "mid":
+            return first if model_name == "cheap" else continued
+        return original(config, paths, model_name, execution_identity=execution_identity, purpose=purpose)
+
+    monkeypatch.setattr(registry, "build_model_provider", build)
+    await conversation.reply(
+        _delegate("delegate", "mid", max_cost_usd=1.4),
+        answer("Got it", _LEADER_REQUEST),
+        thread_id="$thread",
+    )
+
+    [child] = conversation.saved_children()
+    assert len(second.requests) == 1, child.result
+    assert child.budget_stopped
+    assert child.cost_usd == pytest.approx(1.45)
 
 
 @pytest.mark.asyncio

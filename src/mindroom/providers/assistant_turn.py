@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
     from mindroom.llm.provider import ModelIdentity, StopReason, StreamEvent
-    from mindroom.llm.usage import MessageMetrics
+    from mindroom.llm.usage import MessageMetrics, TokenCounts
 
 __all__ = [
     "ABNORMAL_STOP_REASONS",
@@ -186,13 +186,16 @@ def turn_end(
     stop_reason: StopReason | None,
     *,
     raw_stop_reason: str | None = None,
+    request_tokens: tuple[TokenCounts, ...] | None = None,
 ) -> list[StreamEvent]:
     """Return a finished turn's last events: its final usage report, when the provider reported usage, then completion.
 
     The final report carries the message's metrics, timings included.
     """
     completed = TurnCompleted(message=message, stop_reason=stop_reason, raw_stop_reason=raw_stop_reason)
-    return [UsageReported(message.metrics), completed] if message.metrics.reported else [completed]
+    if not message.metrics.reported:
+        return [completed]
+    return [UsageReported(message.metrics, request_tokens=request_tokens), completed]
 
 
 @dataclass(slots=True)

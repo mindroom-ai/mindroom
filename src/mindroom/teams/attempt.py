@@ -21,7 +21,7 @@ from mindroom.providers.login_notices import FallbackLoginCapture
 from mindroom.response_turn import TurnPartialSnapshot
 from mindroom.run_storage import TerminalRecord
 from mindroom.teams.presentation import apply_team_event
-from mindroom.teams.runtime import MemberEvent, team_usage
+from mindroom.teams.runtime import MemberEvent, team_provider_calls, team_usage
 from mindroom.timing import emit_timing_event
 from mindroom.tool_system.events import StructuredStreamChunk
 
@@ -226,6 +226,7 @@ def team_run_metadata_content(
         answering_model_name=record.model_name,
         metrics=team_usage(record),
         prior_usage=prior_usage,
+        provider_calls=(*record.prior_provider_calls, *team_provider_calls(record)),
         context_run=record,
         tool_count=len(run_tool_executions(record)),
         prepared_history=prepared_history,

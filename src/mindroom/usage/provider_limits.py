@@ -249,6 +249,11 @@ def _usage_sources_signature(config: Config) -> str:
     for section, entries in (("agents", config.agents), ("teams", config.teams)):
         for name in sorted(entries):
             digest.update(f"{section}\x00{name}\x00{entries[name].model_dump_json()}\n".encode())
+    for name, model in sorted(config.models.items()):
+        if model.pricing is not None:
+            digest.update(
+                f"pricing\x00{name}\x00{model.provider}\x00{model.id}\x00{model.pricing.model_dump_json()}\n".encode(),
+            )
     return digest.hexdigest()
 
 

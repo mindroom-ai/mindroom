@@ -17,8 +17,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
-    from mindroom.llm.runs import RunRequirement
-    from mindroom.llm.usage import RunMetrics
+    from mindroom.llm.runs import RunRecord, RunRequirement
     from mindroom.tool_jobs.runtime import JobSpec, ToolJobRuntime
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -535,15 +534,11 @@ class ChildResponseRunner(Protocol):
         config: Config,
         runtime_paths: RuntimePaths,
         refresh_scheduler: KnowledgeRefreshScheduler | None,
-        prior_usage: Mapping[str, RunMetrics] | None = None,
-        model_calls: int = 0,
-        include_folded_tool_outputs: bool = True,
+        predecessor: RunRecord | None = None,
     ) -> str:
         """Execute a child response in its retained scope, reporting exact run IDs.
 
-        ``prior_usage`` is the usage of the child's turn before this response, by run id, which its runs' records carry.
-        ``model_calls`` counts requests already started in this turn before a replacement response.
-        ``include_folded_tool_outputs`` stays false for replacement attempts in an approval continuation.
+        ``predecessor`` is the resumed run whose model switch starts a replacement response.
         """
         ...
 
@@ -561,7 +556,6 @@ class DirectChildResponseRunner(Protocol):
         refresh_scheduler: KnowledgeRefreshScheduler | None,
         supports_native_tool_approval: bool = True,
         approval_config: Config | None = None,
-        prior_usage: Mapping[str, RunMetrics] | None = None,
     ) -> str:
         """Execute the child response in its retained scope with the supplied approval policy."""
         ...

@@ -6,11 +6,12 @@ from typing import TYPE_CHECKING
 
 from mindroom.budgets.pricing import model_prices
 from mindroom.providers.identity import model_identity
+from mindroom.token_counting.counts import format_token_threshold
 from mindroom.turn_model import ModelScope, resolve_turn_model
 
 if TYPE_CHECKING:
     from mindroom.config.main import Config
-    from mindroom.config.models import ModelConfig, ModelPricing
+    from mindroom.config.models import ModelConfig, ModelPricing, _TokenRates
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -44,9 +45,21 @@ def _model_choice(
     context = "unknown" if window is None else (str(window) if window % 1000 else f"{window // 1000}k")
     rates = "unknown rates"
     if pricing is not None:
-        values = (pricing.input, pricing.output, pricing.cache_read_price, pricing.cache_write_price)
-        rates = "/".join(str(value).removesuffix(".0") for value in values)
+        rates = ", ".join(
+            [
+                _format_rates(pricing),
+                *(
+                    f">{format_token_threshold(tier.above_input_tokens)}: {_format_rates(tier)}"
+                    for tier in pricing.tiers
+                ),
+            ],
+        )
     return f"{choice}: {context} ctx, {rates}"
+
+
+def _format_rates(rates: _TokenRates) -> str:
+    values = (rates.input, rates.output, rates.cache_read_price, rates.cache_write_price)
+    return "/".join(str(value).removesuffix(".0") for value in values)
 
 
 def format_model_catalog(

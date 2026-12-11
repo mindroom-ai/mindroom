@@ -48,7 +48,7 @@ if TYPE_CHECKING:
         StopReason,
         StreamEvent,
     )
-    from mindroom.llm.usage import MessageMetrics, ProviderCallOutcome
+    from mindroom.llm.usage import MessageMetrics, ProviderCallOutcome, TokenCounts
 
 __all__ = ["RequestLog", "logged_stream"]
 
@@ -304,6 +304,7 @@ class _RequestAttempt:
     time_to_first_token_ms: float | None = None
     active_log_path: Path | None = None
     reported: ReportedUsage = field(default_factory=ReportedUsage)
+    request_tokens: tuple[TokenCounts, ...] | None = None
     served_provider: str | None = None
     stop_reason: StopReason | None = None
     raw_stop_reason: str | None = None
@@ -311,12 +312,30 @@ class _RequestAttempt:
     unmetered_work: bool = False
     outcome: ProviderCallOutcome = "interrupted"
 
-    def observe(self, event: StreamEvent) -> None:
-        """Snapshot mutable usage before yielding its event; its token counts are already immutable."""
+    def observe(
+        self,
+        event: StreamEvent,
+        sink: ProviderCallSink | None,
+        identity: ModelIdentity,
+        model_name: str,
+    ) -> StreamEvent:
+        """Snapshot mutable usage and attach live-only evidence when it describes a single attempt."""
         self.saw_response = True
         if isinstance(event, UsageReported):
             self.reported.observe(replace(event, usage=replace(event.usage)))
+            self.request_tokens = event.request_tokens
             self.unmetered_work = False
+            if not self.reported.sums_attempts:
+                # Price this live-only report without treating it as an interrupted or timed attempt.
+                call = self._snapshot(
+                    sink,
+                    identity,
+                    model_name,
+                    self.reported.received,
+                    outcome="completed",
+                    duration_ms=0.0,
+                )
+                return replace(event, in_flight_call=call)
         elif isinstance(event, TurnCompleted):
             self.outcome = "completed"
             self.served_provider = _served_provider(event.message.provider_data)
@@ -328,6 +347,7 @@ class _RequestAttempt:
                 self.unmetered_work = True
             if output and self.provider_attempt_id is not None and self.time_to_first_token_ms is None:
                 self.time_to_first_token_ms = (monotonic() - self.started_monotonic) * 1000
+        return event
 
     def fail(self, error: Exception) -> None:
         """Separate a transport interruption from an explicit failure that may still have incurred spend."""
@@ -340,37 +360,35 @@ class _RequestAttempt:
         if isinstance(error, ProviderError) and error.code == MALFORMED_TOOL_CALL and self.reported.received is None:
             self.unmetered_work = True
 
-    def record(
+    def _snapshot(
         self,
         sink: ProviderCallSink | None,
         identity: ModelIdentity,
         model_name: str,
         usage: MessageMetrics | None,
-    ) -> None:
-        """Emit one immutable attempt snapshot without letting the sink change the request's result."""
+        *,
+        outcome: ProviderCallOutcome,
+        cost_unknown: bool = False,
+        duration_ms: float | None = None,
+    ) -> ProviderCall | None:
         if sink is None or self.provider_attempt_id is None:
-            return
-        try:
-            sink.record(
-                ProviderCall(
-                    provider_attempt_id=self.provider_attempt_id,
-                    provider=identity.provider,
-                    model_name=model_name,
-                    model_id=identity.id,
-                    run_id=sink.run_id,
-                    parent_run_id=sink.parent_run_id,
-                    workflow_run_id=sink.workflow_run_id,
-                    started_at=self.started_at,
-                    duration_ms=(monotonic() - self.started_monotonic) * 1000,
-                    time_to_first_token_ms=self.time_to_first_token_ms,
-                    outcome=self.outcome,
-                    tokens=usage.tokens if usage is not None else None,
-                    cost_unknown=self.unmetered_work
-                    or (self.outcome == "completed" and self.reported.pending is not None),
-                ),
-            )
-        except Exception:
-            logger.exception("Failed to record provider call", provider_attempt_id=self.provider_attempt_id)
+            return None
+        return ProviderCall(
+            provider_attempt_id=self.provider_attempt_id,
+            provider=identity.provider,
+            model_name=model_name,
+            model_id=identity.id,
+            run_id=sink.run_id,
+            parent_run_id=sink.parent_run_id,
+            workflow_run_id=sink.workflow_run_id,
+            started_at=self.started_at,
+            duration_ms=(monotonic() - self.started_monotonic) * 1000 if duration_ms is None else duration_ms,
+            time_to_first_token_ms=self.time_to_first_token_ms,
+            outcome=outcome,
+            tokens=usage.tokens if usage is not None else None,
+            cost_unknown=cost_unknown,
+            request_tokens=self.request_tokens,
+        )
 
     async def finish(
         self,
@@ -383,7 +401,19 @@ class _RequestAttempt:
         active_log_path, self.active_log_path = self.active_log_path, None
         try:
             received = self.reported.received
-            self.record(sink, inner.identity, log.model_name, received)
+            call = self._snapshot(
+                sink,
+                inner.identity,
+                log.model_name,
+                received,
+                outcome=self.outcome,
+                cost_unknown=self.unmetered_work or (self.outcome == "completed" and self.reported.pending is not None),
+            )
+            if sink is not None and call is not None:
+                try:
+                    sink.record(call)
+                except Exception:
+                    logger.exception("Failed to record provider call", provider_attempt_id=call.provider_attempt_id)
             # Preserve the request log's historical no-usage marker for all-zero reports.
             usage = received if received is not None and received.reported else None
             _log_usage(
@@ -492,8 +522,7 @@ async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: Req
         events = inner.stream(replace(request, on_send=on_send))
         async with closing_async_stream(events):
             async for event in events:
-                attempt.observe(event)
-                yield event
+                yield attempt.observe(event, request.provider_call_sink, inner.identity, log.model_name)
     except Exception as error:
         attempt.fail(error)
         raise

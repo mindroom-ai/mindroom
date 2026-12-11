@@ -67,9 +67,11 @@ logger = get_logger(__name__)
 
 _COMPACTION_CANCEL_DRAIN_TIMEOUT_SECONDS = 1.0
 
+type _SummaryUsage = tuple[ModelIdentity, MessageMetrics, tuple[ProviderCall, ...]]
+
 
 class SummaryUsageRecorder(Protocol):
-    """Record one billed summary entry; the request's attempts accompany only one entry."""
+    """Record one summary usage entry with the attempts it describes."""
 
     def __call__(
         self,
@@ -226,37 +228,35 @@ def _cancel_and_detach(response_task: asyncio.Task[ModelTurn], *, reason: str) -
     asyncio.get_running_loop().call_later(_COMPACTION_CANCEL_DRAIN_TIMEOUT_SECONDS, warn_if_still_running)
 
 
-def _summary_usage_entries(
+def _summary_usage_entry(
     tracker: StreamTracker,
     *,
-    completed: TurnCompleted | None,
-    failure: BaseException | None,
-) -> list[tuple[ModelIdentity, MessageMetrics]]:
-    """Return every billed ``(identity, metrics)`` entry for a summary request."""
-    entries = list(tracker.prior_usage)
+    completed: TurnCompleted | None = None,
+    failure: BaseException | None = None,
+) -> tuple[ModelIdentity, MessageMetrics]:
+    """Return the counters billed by the active model, not earlier fallback-chain members."""
     if completed is not None:
-        entries.append((answering_identity(completed.message, tracker.identity), completed.message.metrics))
-    elif tracker.reported.received is not None and tracker.reported.received.reported:
-        entries.append((tracker.identity, tracker.reported.received))
-    elif isinstance(failure, ModelSafeguardRefusal):
-        entries.append(
-            (ModelIdentity(id=failure.model_id or tracker.identity.id, provider=failure.provider), failure.usage),
-        )
-    return [(identity, usage) for identity, usage in entries if usage.reported]
+        return answering_identity(completed.message, tracker.identity), completed.message.metrics
+    if (received := tracker.reported.received) is not None and received.reported:
+        return tracker.identity, received
+    if isinstance(failure, ModelSafeguardRefusal):
+        return ModelIdentity(id=failure.model_id or tracker.identity.id, provider=failure.provider), failure.usage
+    return tracker.identity, MessageMetrics()
 
 
 async def _persist_summary_usage(
-    active_model: ModelIdentity,
-    entries: list[tuple[ModelIdentity, MessageMetrics]],
-    calls: tuple[ProviderCall, ...],
+    entries: list[_SummaryUsage],
     on_usage: SummaryUsageRecorder,
+    *,
+    cancelled: bool,
 ) -> None:
-    """Keep all attempts together, without duplicating them across the billed entries."""
-    if not entries and calls:
-        entries.append((active_model, MessageMetrics()))
-    for index, (identity, usage) in enumerate(entries):
+    """Keep attempt detail with its usage; cancellation retains only the attempt detail."""
+    for identity, billed, calls in entries:
+        if cancelled and not calls:
+            continue
+        usage = MessageMetrics() if cancelled else billed
         try:
-            if index == 0 and calls:
+            if calls:
                 await on_usage(identity, usage, provider_calls=calls)
             else:
                 await on_usage(identity, usage)
@@ -276,11 +276,21 @@ async def _request_summary(
     completed: TurnCompleted | None = None
     failure: BaseException | None = None
     calls: list[ProviderCall] = []
+    entries: list[_SummaryUsage] = []
+
+    def collect_usage(identity: ModelIdentity, usage: MessageMetrics) -> None:
+        if usage.reported or calls:
+            entries.append((identity, usage, tuple(calls)))
+            calls.clear()
+
     request = replace(request, provider_call_sink=ProviderCallSink(record=calls.append))
     try:
         events = model.stream(request)
         async with closing_async_stream(events):
             async for event in events:
+                if on_usage is not None and isinstance(event, ModelSelected):
+                    # The preceding model's stream has closed and logged all its attempts before this switch.
+                    collect_usage(*_summary_usage_entry(tracker))
                 tracker.observe(event)
                 if isinstance(event, ModelSelected) and on_model_selected is not None:
                     on_model_selected(event)
@@ -290,19 +300,11 @@ async def _request_summary(
         failure = error
     finally:
         provider_done.set_result(None)
-    if failure is None and completed is None:
-        failure = incomplete_stream_error(provider=tracker.identity.provider)
     if on_usage is not None:
-        # Cancellation used to bypass billed entries altogether; still keep the attempt detail.
-        entries = (
-            []
-            if isinstance(failure, asyncio.CancelledError)
-            else _summary_usage_entries(tracker, completed=completed, failure=failure)
-        )
-        await _persist_summary_usage(tracker.identity, entries, tuple(calls), on_usage)
-    if failure is not None:
-        raise failure
-    assert completed is not None
+        collect_usage(*_summary_usage_entry(tracker, completed=completed, failure=failure))
+        await _persist_summary_usage(entries, on_usage, cancelled=isinstance(failure, asyncio.CancelledError))
+    if failure is not None or completed is None:
+        raise failure if failure is not None else incomplete_stream_error(provider=tracker.identity.provider)
     return ModelTurn(message=completed.message, stop_reason=completed.stop_reason, identity=tracker.identity)
 
 

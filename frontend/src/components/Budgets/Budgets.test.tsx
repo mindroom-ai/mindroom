@@ -237,6 +237,49 @@ describe("Budgets", () => {
     ).toHaveAttribute("placeholder", "= input");
   });
 
+  it("locks only the cache rate missing from a tier and preserves tiers on compatible edits", async () => {
+    const pricing = {
+      input: 5,
+      output: 30,
+      tiers: [
+        {
+          above_input_tokens: 100000,
+          input: 10,
+          output: 60,
+          cache_read: 0,
+          cache_write: 10,
+        },
+        { above_input_tokens: 200000, input: 15, output: 90, cache_write: 15 },
+      ],
+    };
+    const config = budgetConfig();
+    config.models.astra.pricing = pricing;
+    setStore(config);
+    routeFetch();
+    renderBudgets();
+
+    const cacheRead = await screen.findByRole("textbox", {
+      name: "astra cache read price",
+    });
+    expect(cacheRead).toBeDisabled();
+    expect(cacheRead).toHaveAccessibleDescription(
+      /set.*rate.*every tier.*yaml/i,
+    );
+    expect(
+      screen.getByRole("textbox", { name: "astra input price" }),
+    ).toBeEnabled();
+
+    const cacheWrite = screen.getByRole("textbox", {
+      name: "astra cache write price",
+    });
+    expect(cacheWrite).toBeEnabled();
+    fireEvent.change(cacheWrite, { target: { value: "5" } });
+    expect(mockUpdateConfigValue).toHaveBeenCalledWith(
+      ["models", "astra", "pricing"],
+      { ...pricing, cache_write: 5 },
+    );
+  });
+
   it("flags a model priced without both required prices", async () => {
     setStore(
       budgetConfig({
@@ -641,14 +684,17 @@ describe("Budgets", () => {
     );
   });
 
-  it("removes a model's pricing once its last price is cleared", async () => {
+  it.each([
+    { tiers: [] },
+    { tiers: [{ above_input_tokens: 100000, input: 1, output: 5 }] },
+  ])("removes empty pricing only without tiers: $tiers", async ({ tiers }) => {
     setStore(
       budgetConfig({
         models: {
           luna: {
             provider: "openai",
             id: "gpt-6-luna",
-            pricing: { input: 0.2 },
+            pricing: { input: 0.2, tiers },
           },
         } as Config["models"],
       }),
@@ -665,7 +711,7 @@ describe("Budgets", () => {
 
     expect(mockUpdateConfigValue).toHaveBeenLastCalledWith(
       ["models", "luna", "pricing"],
-      undefined,
+      tiers.length ? { tiers } : undefined,
     );
   });
 
