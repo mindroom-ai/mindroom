@@ -25,7 +25,6 @@ from mindroom.agent_loop.tools import NestedToolHost, PreparedTools
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.failure_text import failure_text
 from mindroom.goal_mode import persist_goal_outcome
-from mindroom.history.compaction_status import carry_live_compaction_request
 from mindroom.llm.events import RunFinished
 from mindroom.llm.messages import is_own_model_message, is_point_in_time_notice
 from mindroom.llm.runs import RUN_LOOP_STOP_REASON, RunRecord, RunStatus, run_tool_executions
@@ -322,8 +321,15 @@ def decide_requirements(
     return list(requirements.values())
 
 
-def _with_model_call_budget(spec: AgentSpec, record: AnyRunRecord, hooks: LoopHooks) -> LoopHooks:
-    """Use a caller's shared budget or the spec's own limit; carry paused requests into either."""
+def _start_run(
+    spec: AgentSpec,
+    record: AnyRunRecord,
+    ctx: RunContext,
+    hooks: LoopHooks,
+    *,
+    resuming: bool,
+) -> LoopHooks:
+    """Restore the model call budget before notifying the start hook."""
     budget = hooks.model_call_budget
     if budget is None and spec.max_model_calls_per_turn is not None:
         budget = ModelCallBudget(spec.max_model_calls_per_turn)
@@ -331,6 +337,8 @@ def _with_model_call_budget(spec: AgentSpec, record: AnyRunRecord, hooks: LoopHo
     if budget is not None:
         budget.started = max(budget.started, record.model_calls or 0)
         record.model_calls = budget.started
+    if hooks.on_run_start is not None:
+        hooks.on_run_start(record, ctx, resuming=resuming)
     return hooks
 
 
@@ -362,9 +370,8 @@ async def drive_run[R: AnyRunRecord](
     closes: list[ToolkitClose] = []
     run_closes = AsyncExitStack()
     run_closes.push_async_callback(close_toolkits, closes)  # Toolkit connections close last.
-    hooks = _with_model_call_budget(spec, record, hooks)
-    carry_live_compaction_request(record, ctx, resuming=resumed is not None)
     try:
+        hooks = _start_run(spec, record, ctx, hooks, resuming=resumed is not None)
         tools, nested_host = await _prepare_run_tools(spec, ctx, record, hooks, closes, run_closes, started=started)
         if entry is not None:
             await entry()

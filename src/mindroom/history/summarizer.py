@@ -465,6 +465,7 @@ async def _try_fork_summary(
         if state.fork_only:
             log_outcome("Compaction fork failed", compaction_strategy="fork", error=failure_text(exc))
             raise
+        state.failed_models.update(_model_key(selection.identity) for selection in selections[:-1])
         identity = selections[-1].identity if selections else fork.sizer.model.identity
         log_outcome(
             "Compaction fork failed; falling back to XML summary",

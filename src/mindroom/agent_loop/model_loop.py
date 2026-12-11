@@ -38,7 +38,6 @@ from mindroom.agent_loop.tools import (
     tool_result_message,
 )
 from mindroom.background_tasks import wait_for_future_until_complete
-from mindroom.history.compaction_status import settle_compaction_at_loop_end
 from mindroom.llm.errors import (
     ContextWindowExceeded,
     ModelOutputLimitError,
@@ -230,6 +229,30 @@ type AfterToolBatchHook = Callable[[list[Message], Sequence[Message]], Awaitable
 type TurnProgressHook = Callable[[LoopState], None]
 
 
+class RunStartHook(Protocol):
+    """Observe a run before its tools connect."""
+
+    def __call__(self, record: AnyRunRecord, run: RunContext, /, *, resuming: bool) -> None:
+        """Prepare the run record, including on a resume."""
+
+
+class LoopEndHook(Protocol):
+    """Observe the live messages and record before the caller persists them."""
+
+    def __call__(
+        self,
+        messages: list[Message],
+        record: AnyRunRecord,
+        run: RunContext,
+        /,
+        *,
+        paused: bool,
+        interrupted: bool,
+        results_unsent: bool,
+    ) -> None:
+        """Settle any state left by the loop."""
+
+
 @dataclass(frozen=True, slots=True)
 class StreamSteerHook:
     """Wait without side effects, confirm a winning steer, then save its usage separately from history."""
@@ -268,6 +291,8 @@ class TurnLoopControl(Protocol):
 class LoopHooks:
     """The extension points of one loop, each fired at a fixed stage.
 
+    - ``on_run_start``: called with the record and run after restoring the call budget and before connecting tools,
+      with ``resuming`` distinguishing a resume from a new run.
     - ``before_request``: awaited in order before every model request, after the request cap; a hook may rewrite
       ``state.messages`` in place (mid-turn compaction), append to them (the approval receipt), or end the loop
       (participation, the skill review's budget).
@@ -307,8 +332,11 @@ class LoopHooks:
       turn is accepted, after a tool batch is recorded, and after a cut-off request's usage is kept. Errors raised by
       this telemetry hook are logged and ignored so they never disrupt a run.
     - ``on_login_fallback``: reports the selected model once its login fallback actually completed a model turn.
+    - ``on_loop_end``: called on exit, including cancellation or stream closure, before persistence. Receives the live
+      messages, record, and run, with flags for pauses, interruptions, and whether trailing results are still unsent.
     """
 
+    on_run_start: RunStartHook | None = None
     before_request: tuple[BeforeRequestHook, ...] = ()
     optional_input: OptionalInputHook | None = None
     stream_steer: Callable[[], StreamSteerHook | None] | None = None
@@ -324,6 +352,7 @@ class LoopHooks:
     on_resume_entry: tuple[AfterToolBatchHook, ...] = ()
     on_usage_updated: TurnProgressHook | None = None
     on_login_fallback: Callable[[ModelSelected], None] | None = None
+    on_loop_end: LoopEndHook | None = None
     model_call_budget: ModelCallBudget | None = None
     turn_control: TurnLoopControl | None = None
 
@@ -520,15 +549,16 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
         completed = True
     finally:
         # Settle before the caller persists the record, even when the stream is cancelled or closed.
-        settle_compaction_at_loop_end(
-            messages,
-            record,
-            run,
-            paused=completed and progress.paused,
-            interrupted=not completed or stop_reason == "interrupted",
-            # A dispatched request can end without appending an assistant message (for example after Steer).
-            results_unsent=record.model_calls == calls_at_last_answer,
-        )
+        if hooks.on_loop_end is not None:
+            hooks.on_loop_end(
+                messages,
+                record,
+                run,
+                paused=completed and progress.paused,
+                interrupted=not completed or stop_reason == "interrupted",
+                # A dispatched request can end without appending an assistant message (for example after Steer).
+                results_unsent=record.model_calls == calls_at_last_answer,
+            )
     yield LoopEnded(paused=progress.paused, stop_reason=stop_reason)
 
 

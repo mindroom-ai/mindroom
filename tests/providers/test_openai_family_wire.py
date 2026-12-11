@@ -888,6 +888,22 @@ async def test_chat_safeguard_stop_is_a_refusal(
     assert len(built.requests) == 1
 
 
+@pytest.mark.asyncio
+async def test_openrouter_refusal_delta_preserves_the_native_finish_reason(tmp_path: Path) -> None:
+    reply = _streamed_chat(
+        _openrouter_choice_chunk({"refusal": "I can't help."}),
+        _openrouter_choice_chunk({}, finish_reason="stop", native_finish_reason="stop"),
+        _DONE,
+    )
+    model_cfg = {"provider": "openrouter", "id": "google/gemini-4-neon", "api_key": "k"}
+    built = _Built(tmp_path, model_cfg, reply)
+
+    with pytest.raises(ModelSafeguardRefusal) as raised:
+        await _turn(built, ModelRequest(messages=[_user()]))
+
+    assert raised.value.provider_code == "stop"
+
+
 @pytest.mark.parametrize("streamed", [True, False], ids=["refusal-delta", "terminal-content"])
 @pytest.mark.asyncio
 async def test_responses_refusal_only_completion_is_a_safeguard_refusal(tmp_path: Path, streamed: bool) -> None:

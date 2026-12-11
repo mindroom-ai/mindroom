@@ -31,6 +31,7 @@ from mindroom.event_journal.approval_calls import approval_arguments_digest
 from mindroom.helper_usage import HelperUsageOwner, helper_usage_owner_context
 from mindroom.history import compaction, mid_turn_compaction
 from mindroom.history.compaction import compact_running_turn
+from mindroom.history.compaction_status import carry_live_compaction_request, settle_compaction_at_loop_end
 from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.replay import (
@@ -328,7 +329,11 @@ async def _run(
                 include_folded=True,
             ),
         ),
-        hooks=LoopHooks(before_request=(*agent.before_request, compaction_hook)),
+        hooks=LoopHooks(
+            before_request=(*agent.before_request, compaction_hook),
+            on_run_start=carry_live_compaction_request,
+            on_loop_end=settle_compaction_at_loop_end,
+        ),
         persist=persist,
         request_template=ModelRequest(messages=(), native_compaction=agent.native_compaction),
         metadata=metadata,
@@ -1325,7 +1330,11 @@ async def test_approval_resume_consumes_seen_wake_but_not_its_new_receipt(
                 denied={},
                 external_results={},
                 context=lambda run_id: loop_context(run_id=run_id),
-                hooks=LoopHooks(before_request=(approval_receipt_hook, _before_each_request(force), hook)),
+                hooks=LoopHooks(
+                    before_request=(approval_receipt_hook, _before_each_request(force), hook),
+                    on_run_start=carry_live_compaction_request,
+                    on_loop_end=settle_compaction_at_loop_end,
+                ),
                 persist=None,
                 request_template=ModelRequest(messages=()),
             ),

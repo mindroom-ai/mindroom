@@ -35,6 +35,7 @@ from mindroom.config.models import DefaultsConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.error_handling import describe_reply_error
 from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
+from mindroom.history.compaction_status import settle_compaction_at_loop_end
 from mindroom.history.request_messages import build_resume_request
 from mindroom.history.types import MID_TURN_COMPACTION_QUEUED_TEXT, HistoryScope, MidTurnCompactionRequest
 from mindroom.llm.errors import (
@@ -1813,7 +1814,7 @@ async def test_discarding_an_interrupted_tool_only_reply_preserves_sent_compacti
     events, record = await run_loop(
         spec(model, toolkit(compact_context)),
         messages,
-        hooks=LoopHooks(before_request=(queue_fold,), turn_control=control),
+        hooks=LoopHooks(before_request=(queue_fold,), turn_control=control, on_loop_end=settle_compaction_at_loop_end),
     )
 
     assert events[-1] == LoopEnded(paused=False, stop_reason="interrupted")

@@ -1868,6 +1868,41 @@ async def test_warm_fork_reserves_the_outer_fallback_for_xml(error: ProviderErro
 
 
 @pytest.mark.asyncio
+async def test_warm_fork_remembers_failed_routes_before_a_provider_fallback_refuses() -> None:
+    auth_error = AuthenticationFailed("bad key", provider=_ID.provider)
+    primary = summary_model(auth_error, auth_error, model_id=_ID.id, provider=_ID.provider, default=None)
+    inner = summary_model(
+        ModelSafeguardRefusal(provider="openai", usage=MessageMetrics()),
+        model_id="inner-fallback",
+        provider="openai",
+        default=None,
+    )
+    outer = summary_model("XML fallback summary", model_id="outer-fallback", provider="openai", default=None)
+    chain = (ChainModel("inner", None, lambda: inner, "fork-auth-refusal-inner"),)
+    wrapped = WrappedProvider(
+        primary,
+        partial(fallback_stream, model_name="primary", chain=chain, cooldown_key="fork-auth-refusal-primary"),
+    )
+    run = _warm_run(primary, ModelRequest(messages=()), 1_000)
+    fork = SummaryFork(
+        RequestSizer(wrapped, "openai"),
+        ModelRequest(messages=(*_SYS, *run.messages)),
+        100_000,
+        4_096,
+        False,
+    )
+
+    assert await summarize_runs(_summarizer(wrapped, fallback=outer), None, [run], fork=fork) == (
+        "XML fallback summary",
+        "fallback",
+    )
+    assert len(primary.requests) == len(inner.requests) == 1
+    assert is_transient_context(primary.requests[0].messages[-1].content)
+    [request] = outer.requests
+    assert "<new_conversation>" in request.messages[-1].get_content_string()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("refused", [False, True])
 async def test_fork_attributes_an_inner_fallback_without_disqualifying_the_xml_primary(*, refused: bool) -> None:
     primary = summary_model("Primary XML", model_id=_ID.id, provider=_ID.provider)

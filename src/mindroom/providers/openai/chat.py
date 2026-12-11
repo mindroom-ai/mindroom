@@ -365,7 +365,7 @@ class ChatAdapter:
             usage=parts.usage,
             stop_reason=stop_reason,
             raw_stop_reason=(
-                ("refusal" if stop_reason == "refusal" else parts.native_finish_reason or parts.finish_reason)
+                (parts.native_finish_reason or ("refusal" if stop_reason == "refusal" else parts.finish_reason))
                 if stop_reason in ABNORMAL_STOP_REASONS
                 else None
             ),
