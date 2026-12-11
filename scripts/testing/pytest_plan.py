@@ -46,6 +46,7 @@ _GLOBAL = {
     ".python-version",
     ".github/workflows/pytest.yml",
     _CONFTEST,
+    "scripts/testing/__init__.py",  # Runs when pytest imports the probe plugin.
     "scripts/testing/pytest_plan.py",
     "scripts/testing/pytest_probe.py",
     "hatch_build.py",
@@ -58,9 +59,15 @@ _DOCS_CHECKS = """
     tests/test_tools_metadata.py tests/slack/test_manifest_docs.py
 """
 _PATH_RULES = {
+    "README.md": "tests/test_docs_links.py tests/test_release_workflow.py tests/test_ci_test_shards.py",
     "docs/*": _DOCS_CHECKS,
     "zensical.toml": _DOCS_CHECKS,
     "AGENTS.md": "tests/test_agents_md.py",
+    "evals/code_mode/*": "tests/evals/test_code_mode.py tests/test_reexport_ratchet.py",
+    "evals/memory_recall/*": """
+        tests/evals/test_memory_recall_*.py tests/test_prompt_cache_review.py tests/test_reexport_ratchet.py
+    """,
+    "evals/tool_calling/*": "tests/evals/test_tool_calling.py tests/test_reexport_ratchet.py",
     "tach.toml": """
         tests/test_config_discovery.py tests/test_matrix_write_boundary.py tests/test_package_boundaries.py
         tests/test_tach_*.py tests/test_tool_system_facade_boundaries.py
@@ -71,6 +78,9 @@ _PATH_RULES = {
         tests/api/test_egress_credentials_api.py
     """,
     "macos/*": "tests/test_desktop_native_packaging.py tests/test_release_metadata_push.py tests/test_release_workflow.py",
+    "tailnet-gateway/*": """
+        tests/api/test_tailnet_ssh_gateway_api.py tests/test_ci_release_dispatch.py tests/test_tailnet_ssh_headscale_e2e.py
+    """,
     "saas-platform/*": """
         tests/test_mindroom_dockerfiles.py tests/test_release_workflow.py tests/test_update_api_keys_script.py
         tests/test_ci_workflow_permissions.py
@@ -97,6 +107,34 @@ _PATH_RULES = {
         tests/test_update_api_keys_script.py tests/test_reexport_ratchet.py
     """,
     "scripts/smoke_*.py": "tests/test_smoke_*.py tests/test_reexport_ratchet.py tests/test_model_defaults.py",
+    "scripts/testing/*": """
+        tests/test_import_graph.py tests/test_live_matrix_*.py tests/test_model_defaults.py tests/test_prompt_cache_review.py
+        tests/test_reexport_ratchet.py tests/test_tool_call_benchmark.py tests/test_tool_dependencies.py
+        tests/test_worker_computer_acceptance.py
+    """,
+    "scripts/utilities/*": """
+        tests/test_create_server_emoji_room.py tests/test_import_slack_emoji.py tests/test_model_defaults.py
+        tests/test_reexport_ratchet.py tests/test_repair_nested_sidecars.py
+    """,
+    "scripts/sync_config.py": "tests/test_model_defaults.py tests/test_reexport_ratchet.py",
+    "scripts/check_vulture.py": """
+        tests/test_vulture_whitelist.py tests/test_model_defaults.py tests/test_reexport_ratchet.py
+    """,
+    "scripts/check_schema_usage.py": "tests/test_model_defaults.py tests/test_reexport_ratchet.py",
+    "scripts/local_mindroom_provisioning_service.py": """
+        tests/test_local_mindroom_provisioning_service.py tests/test_cli_setup_matrix.py
+        tests/test_model_defaults.py tests/test_reexport_ratchet.py
+    """,
+    "scripts/local_mindroom_provisioning_service.nix": "tests/test_local_mindroom_provisioning_service.py",
+    "scripts/test-worker-computer.py": """
+        tests/test_worker_computer_acceptance.py tests/test_model_defaults.py tests/test_reexport_ratchet.py
+    """,
+    "scripts/README.md": "tests/test_live_matrix_fuzz.py",
+    ".github/plugin-fleet.json": "tests/test_plugin_check.py",
+    ".github/scripts/*": """
+        tests/test_check_dependency_licenses.py tests/test_commit_attribution.py tests/test_config_schema.py
+        tests/test_generate_skill_references.py tests/test_release_metadata_push.py tests/test_tool_dependencies.py
+    """,
     ".github/workflows/*": "tests/test_ci_*.py tests/test_release_*.py tests/test_desktop_native_packaging.py",
     "skills/mindroom-docs/*": """
         tests/test_skills.py tests/test_script_docs.py tests/test_skill_learning.py tests/test_cli_config.py
@@ -105,12 +143,29 @@ _PATH_RULES = {
     "vulture_whitelist.py": "tests/test_vulture_whitelist.py",
     "src/mindroom/tools_metadata.json": "tests/test_tools_metadata.py tests/test_model_defaults.py tests/test_hatch_build.py",
     "src/mindroom/desktop/browser_extension/*": "tests/test_desktop_*.py tests/test_hatch_build.py",
+    # The first matching pattern wins: keep both exact Dockerfile rules above the deploy glob.
     "local/instances/deploy/Dockerfile.mindroom": """
         tests/test_mindroom_dockerfiles.py tests/test_worker_browser_proxy.py
-        tests/test_local_instance_deploy.py tests/test_kind_build_load_images.py
+        tests/test_local_instance_deploy.py tests/test_kind_build_load_images.py tests/test_live_matrix_fuzz.py
     """,
+    "local/instances/deploy/Dockerfile.mindroom-minimal": """
+        tests/test_mindroom_dockerfiles.py tests/test_kind_build_load_images.py tests/test_live_matrix_fuzz.py
+    """,
+    "local/instances/deploy/*": """
+        tests/test_local_instance_deploy.py tests/test_local_bridge_instructions.py tests/test_live_matrix_fuzz.py
+    """,
+    "justfile": "tests/test_local_matrix_reset.py tests/test_live_matrix_fuzz.py",
+    "tests/live_frames/fixtures/live-frames-v1.json": "tests/live_frames/test_frames.py",
+    "tests/live_frames/fixtures/subagent-frames-v1.json": "tests/live_frames/test_subagents.py",
     "tests/live_frames/fixtures/live-markdown-parity-v1.json": "tests/live_frames/test_markdown_parity.py",
     "tests/fixtures/helper_usage_rows.json": "tests/test_helper_usage_rows.py",
+    "tests/fixtures/thread-workflow-cases.json": "tests/test_thread_workflow.py",
+    "tests/fixtures/tool-positions-v1.json": """
+        tests/test_conversation_hydration.py tests/test_matrix_api_tool.py tests/test_matrix_message_tool.py
+        tests/test_matrix_user_tool.py tests/test_response_delivery_gateway.py tests/test_thread_export_projected_history.py
+        tests/test_thread_move_tool.py tests/test_tool_positions.py
+    """,
+    "tests/fixtures/dedicated_worker_launch/*": "tests/test_dedicated_worker_launch_goldens.py",
     "tests/fixtures/agno_parity/*": """
         tests/agent_loop/test_*.py tests/api/test_connections_model_accounts.py tests/llm/test_codecs.py
         tests/providers/test_*.py tests/teams/test_prompt_parity.py tests/test_agent_system_prompt.py
@@ -118,6 +173,9 @@ _PATH_RULES = {
         tests/test_history_replay_planning.py tests/test_knowledge_goldens.py tests/test_openai_compat_goldens.py
         tests/test_request_size.py tests/tool_system/test_*.py
     """,
+    # Pre-commit has its own workflow; the live workflow guide is human-facing only.
+    ".pre-commit-config.yaml": "",
+    "tests/workflow_live/README.md": "",
 }
 _NON_TEST_MODULES = frozenset({"tests/test_helpers.py"})
 _TESTS_314 = {
