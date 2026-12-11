@@ -17,7 +17,13 @@ from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.delegation import execution, lifecycle, recovery
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.continuation import continued_subagent_job
-from mindroom.delegation.lifecycle import DelegationPendingError, child_own_usage, child_run_context
+from mindroom.delegation.lifecycle import (
+    DelegationPendingError,
+    NodeAdmission,
+    NodeAdmissionRefusal,
+    child_own_usage,
+    child_run_context,
+)
 from mindroom.delegation.sessions import load_retained_subagent_turn
 from mindroom.delegation.state import child_execution_identity, child_scope
 from mindroom.delegation.storage import open_child_storage, probe_child_storage
@@ -32,6 +38,7 @@ from mindroom.run_metadata_keys import (
 )
 from mindroom.session_storage.store import ConversationStore
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs.agent_nodes import settle_agent
 from mindroom.workflow_runs.limits import run_usage
 from mindroom.workflow_runs.models import LIVE_NODE_STATES, WorkflowNodeState
@@ -182,6 +189,7 @@ async def test_node_approval_preserves_spend_through_predecessor_read_faults(
         run_ids: Sequence[str],
         *,
         include_members: bool,
+        require_all: bool = False,
     ) -> tuple[ProviderCall, ...]:
         nonlocal blocked
         if session_id == child.session_id and (fault != "transient-busy" or not blocked):
@@ -193,7 +201,7 @@ async def test_node_approval_preserves_spend_through_predecessor_read_faults(
             error = sqlite3.OperationalError(msg)
             error.sqlite_errorcode = sqlite3.SQLITE_BUSY
             raise error
-        return read(store, session_id, run_ids, include_members=include_members)
+        return read(store, session_id, run_ids, include_members=include_members, require_all=require_all)
 
     with monkeypatch.context() as patch:
         patch.setattr(ConversationStore, "run_provider_calls", read_with_fault)
@@ -223,6 +231,52 @@ async def test_node_approval_preserves_spend_through_predecessor_read_faults(
         facts = settled.budget_status
         assert facts is not None
         assert (facts["binding_spend_usd"], facts["binding_cap_usd"]) == pytest.approx((1.05, 1.0))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restart", [False, True], ids=["before-execution", "before-card-reopens"])
+async def test_missing_predecessor_usage_keeps_approval_over_cap(
+    gated: WorkflowStack,
+    billed_predecessor: tuple[DelegationChild, RunRecord],
+    *,
+    restart: bool,
+) -> None:
+    """Losing just the usage row cannot turn $1.05 of retained spend into $0.45 of verified spend."""
+    child, paused = billed_predecessor
+    config, paths = gated.context.config, gated.context.runtime_paths
+    storage = open_child_storage(config, paths, child_execution_identity(child))
+    [prior_id] = recovery.predecessor_run_ids(paused)
+    with storage.transaction(write=True) as connection:
+        connection.execute(
+            f"DELETE FROM {storage.names.usage} WHERE session_id = ? AND run_id = ?",  # noqa: S608 - storage table name
+            (child.session_id, prior_id),
+        )
+    assert storage.get_run(prior_id) is not None
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    if restart:
+        await gated.kill()
+        await gated.continue_agents()
+        assert cards.asked == ["held"]
+        assert await cards.decision("held") == "denied"
+        retained, record, unreadable = await recovery.read_child_checkpoint(child, config, paths, latest=False)
+        assert (retained.cost_usd, record, unreadable) == (pytest.approx(1.05), None, True)
+    else:
+        async with child_run_context(child, config=config, runtime_paths=paths, resume=True) as observation:
+            stop = await observation.approval_budget_stop(paused, config, paths)
+            assert stop is not None
+            limit, shared = stop
+            assert limit is not None
+            assert not shared
+            assert (limit.spent_usd, limit.cap_usd, child.cost_usd) == pytest.approx((1.05, 1.0, 1.05))
+            assert child.own_cost_unknown
+        await cards.decide("held")
+        await gated.until(lambda: _node(gated).state not in LIVE_NODE_STATES)
+    job = gated.node_job("@0")
+    assert job.status == "cancelled"
+    facts = delegation_child(job).budget_status
+    assert facts is not None
+    assert (facts["binding_spend_usd"], facts["binding_cap_usd"]) == pytest.approx((1.05, 1.0))
+    assert gated.counting_tool.lines == []
 
 
 @pytest.mark.asyncio
@@ -460,13 +514,13 @@ async def _pause_under_shared_cap(gated: WorkflowStack) -> _Cards:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("sibling", ["unreadable", "unpriced", "unstarted"])
+@pytest.mark.parametrize("sibling", ["unreadable", "unpriced", "started-without-checkpoint"])
 async def test_restarted_approval_distinguishes_unreadable_sibling_spend(
     gated: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
     sibling: str,
 ) -> None:
-    """A readable unpriced or absent sibling isn't a storage loss that can hide overspend."""
+    """A readable unpriced sibling isn't a storage loss like a failed read or a missing started turn."""
     cards = await _pause_under_shared_cap(gated)
     config, paths = gated.context.config, gated.context.runtime_paths
     model = gated.child_script([Await(asyncio.Event().wait)], agent="helper")
@@ -476,10 +530,11 @@ async def test_restarted_approval_distinguishes_unreadable_sibling_spend(
     assert await recovery.read_child_run(child, config, paths) is None
     retained = await load_retained_subagent_turn(child, paths)
     assert retained is not None
+    assert retained.record_locator
     assert retained.cost_usd is None
 
     # A crash can leave the run and its provider charges saved, but no cost in the sibling's retained snapshot.
-    if sibling != "unstarted":
+    if sibling != "started-without-checkpoint":
         tokens = usage(800_000, 0).tokens
         record = RunRecord(
             run_id=child.run_id,
@@ -516,7 +571,7 @@ async def test_restarted_approval_distinguishes_unreadable_sibling_spend(
         await gated.kill()
         gated.child_script(answer("sent"))
         await gated.continue_agents()
-        if sibling == "unreadable":
+        if sibling != "unpriced":
             assert await cards.decision("held") == "denied"
             assert cards.asked == ["held"]
             run = gated.store.get_run(gated.run_id)
@@ -552,6 +607,57 @@ async def _assert_unstarted_approval_failed(gated: WorkflowStack) -> None:
     assert gated.counting_tool.lines == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("started", [False, True], ids=["never-started", "missing-started-run"])
+async def test_restarted_approval_checks_missing_sibling_before_node_settlement(
+    gated: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    started: bool,
+) -> None:
+    """A failed sibling can still hide spend until replay posts its outcome."""
+    cards = await _pause_under_shared_cap(gated)
+
+    async def fail_sibling(*_args: object, **_kwargs: object) -> None:
+        msg = "Sibling failed."
+        raise OSError(msg)
+
+    gated.child_script([Await(fail_sibling)], agent="helper")
+    with monkeypatch.context() as patch:
+        if not started:
+            patch.setattr(execution, "start_child_turn", fail_sibling)
+        patch.setattr(agent_nodes, "write_turn_usage", lambda *_args: asyncio.Event().wait())
+        await gated.submit("@1", "agent", _PROMPT | {"agent": "helper"})
+        await gated.until(lambda: gated.node_job("@1").status == "failed")
+        child = delegation_child(gated.node_job("@1"))
+        assert bool(child.record_locator) is started
+        assert child.cost_usd is child.subagents_cost_usd is None
+        assert _node(gated, "@1").state in LIVE_NODE_STATES
+        config, paths = gated.context.config, gated.context.runtime_paths
+        if started:
+            storage = open_child_storage(config, paths, child_execution_identity(child))
+            with storage.transaction(write=True) as connection:
+                connection.execute(
+                    f"DELETE FROM {storage.names.log_runs} WHERE run_id = ?",  # noqa: S608 - storage table name
+                    (child.run_id,),
+                )
+        assert await recovery.read_child_run(child, config, paths) is None
+        await gated.kill()
+
+    gated.child_script(answer("sent"))
+    await gated.continue_agents()
+    await gated.until(lambda: len(cards.asked) == 2 or gated.node_job("@0").status == "failed")
+    if started:
+        assert cards.asked == ["held"]
+        assert await cards.decision("held") == "denied"
+        assert gated.counting_tool.lines == []
+    else:
+        assert cards.asked == ["held", "held"]
+        await cards.decide("held")
+        assert await gated.recover() == [gated.run_id]
+        assert await gated.result("@0", "agent", _PROMPT) == "sent"
+
+
 async def _settle_sibling(gated: WorkflowStack, monkeypatch: pytest.MonkeyPatch, *, unreadable: bool) -> None:
     release = asyncio.Event()
     model = gated.child_script([Await(release.wait), *answer("Sibling answer", usage(100_000, 0))], agent="helper")
@@ -570,6 +676,50 @@ async def _settle_sibling(gated: WorkflowStack, monkeypatch: pytest.MonkeyPatch,
     sibling = _node(gated, "@1")
     assert sibling.state is (WorkflowNodeState.INDETERMINATE if unreadable else WorkflowNodeState.COMPLETED)
     assert gated.store.node_usage(gated.run_id, sibling.key, sibling.generation)["cost_unknown"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remaining_fault", [None, "durable-floor", "sibling-checkpoint"])
+async def test_recovered_approval_clears_only_its_own_checkpoint_fault(
+    gated: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    remaining_fault: str | None,
+) -> None:
+    """The admission reread replaces the pause's transient fault, not other missing spend."""
+    await _pause_under_shared_cap(gated)
+    paths = gated.context.runtime_paths
+    child = await load_retained_subagent_turn(delegation_child(gated.node_job("@0")), paths)
+    assert child is not None
+    assert child.cost_usd == pytest.approx(0.45)
+    if remaining_fault == "durable-floor":
+        await _settle_sibling(gated, monkeypatch, unreadable=True)
+    elif remaining_fault == "sibling-checkpoint":
+        model = gated.child_script([Await(asyncio.Event().wait)], agent="helper")
+        await gated.submit("@1", "agent", _PROMPT | {"agent": "helper"})
+        await gated.until(lambda: model.requests)
+    await gated.kill()
+    run = gated.store.get_run(gated.run_id)
+
+    def unreadable(*_args: object, **_kwargs: object) -> None:
+        msg = "checkpoint storage temporarily unreadable"
+        raise sqlite3.DatabaseError(msg)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(recovery, "probe_child_storage", unreadable)
+        assert await gated.engine.ensure_run_budget(run)
+    binding = lookup_workflow_budget_binding(run.run_id)
+    assert binding is not None
+    assert binding.budget.has_unreadable_spend()
+
+    node = _node(gated)
+    admission = await gated.engine.admit_node_turn(run.run_id, node.key, node.generation, child=child)
+    assert binding.budget.total_spend_usd == pytest.approx(0.55 if remaining_fault == "durable-floor" else 0.45)
+    assert binding.budget.has_unreadable_spend() is (remaining_fault is not None)
+    if remaining_fault is None:
+        assert isinstance(admission, NodeAdmission)
+    else:
+        assert isinstance(admission, NodeAdmissionRefusal)
+        assert admission.limit is None
 
 
 @pytest.mark.asyncio

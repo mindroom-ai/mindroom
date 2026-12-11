@@ -184,7 +184,6 @@ class BudgetRecovery:
                 if retained is None:
                     unknown = unreadable = True
                 else:
-                    unreadable |= any(cp.unreadable for cp in retained)
                     checkpoints.extend(retained)
             recovered.append((run, spend, floor_unknown, floor_unreadable, unknown, unreadable, checkpoints))
 

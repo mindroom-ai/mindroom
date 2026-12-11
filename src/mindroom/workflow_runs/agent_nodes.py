@@ -96,7 +96,7 @@ from mindroom.workflow_runs.structured import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Sequence
     from contextlib import AbstractContextManager
 
     from mindroom.budgets.run_budget import BudgetStatus, RunCostBudget
@@ -233,6 +233,7 @@ class BudgetCheckpoint:
                 unknown=self.receipts.unknown,
                 retained_fallback_usd=self.retained_receipts_usd,
             )
+        budget.set_unreadable(self.key, self.unreadable)
         budget.unregister_child(self.key)  # A retained checkpoint is not an active fair-share branch.
 
 
@@ -277,6 +278,7 @@ class AgentRuntime:
             key = turn.delegation_id if final else turn.run_id
             retained_receipts_usd = None
             if record is None:
+                unreadable = unreadable or not _never_started_without_record(turns, turn, job, final=final)
                 own, unknown = _snapshot_own_cost(turn), True
                 receipts = SubagentCost({}, unknown=True)
                 retained_receipts_usd = turn.subagents_cost_usd
@@ -894,6 +896,19 @@ def _job_turns(job: BackgroundJob) -> list[DelegationChild]:
     ]
 
 
+def _never_started_without_record(
+    turns: Sequence[DelegationChild],
+    turn: DelegationChild,
+    job: BackgroundJob,
+    *,
+    final: bool,
+) -> bool:
+    # A fresh turn saves its locator before any model call can run.
+    unspent = turn.cost_usd is None and turn.subagents_cost_usd is None
+    can_be_unstarted = job.status in {"pending", "running", "failed", "cancelled"}
+    return final and len(turns) == 1 and not turn.record_locator and unspent and can_be_unstarted
+
+
 def _usage_turn_keys(node: WorkflowNode, child: DelegationChild, *, final: bool) -> tuple[int | str, str]:
     if final:
         return int(node.links.get("turn", 1)), f"sub:{child.delegation_id}"
@@ -974,14 +989,7 @@ async def _job_outcome(  # noqa: C901 - one settlement across current and cut-sh
             if not is_final:
                 usage.append((key, attempt, {"cost_usd": None, "cost_unknown": True, "mutation_unknown": True}))
             elif not vetoed:
-                # A fresh turn saves its locator before any model call can run.
-                never_started = (
-                    len(turns) == 1
-                    and not child.record_locator
-                    and child.cost_usd is None
-                    and child.subagents_cost_usd is None
-                    and job.status in {"failed", "cancelled"}
-                )
+                never_started = _never_started_without_record(turns, child, job, final=True)
                 usage.extend(unreadable_turn_usage(node, child=child, attempt=attempt, unreadable=not never_started))
             continue
         prior = prior_usage_by_run(rec.metadata)

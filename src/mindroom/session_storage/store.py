@@ -813,9 +813,11 @@ class ConversationStore:
         run_ids: Sequence[str],
         *,
         include_members: bool,
+        require_all: bool = False,
     ) -> tuple[ProviderCall, ...]:
         """Read the named runs' attempts in run order, even if only their usage snapshots survive."""
         by_run: dict[str, list[ProviderCall]] = {run_id: [] for run_id in run_ids}
+        found: set[str] = set()
         with self._read_connection() as connection:
             owner = "run_id"
             if include_members:
@@ -832,8 +834,12 @@ class ConversationStore:
                 (session_id, array(connection, run_ids)),
             )
             for run_id, raw in rows:
-                if calls := provider_calls_from_dicts((decoded_mapping(raw) or {}).get("provider_calls")):
-                    by_run[run_id].extend(calls)
+                if (data := decoded_mapping(raw)) is not None:
+                    found.add(run_id)
+                    by_run[run_id].extend(provider_calls_from_dicts(data.get("provider_calls")) or ())
+        if require_all and (missing := sorted(set(run_ids) - found)):
+            msg = f"Missing usage rows for predecessor runs: {', '.join(missing)}"
+            raise KeyError(msg)
         if include_members:
             for calls in by_run.values():
                 calls.sort(key=lambda call: call.started_at)

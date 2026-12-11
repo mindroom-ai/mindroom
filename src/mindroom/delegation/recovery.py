@@ -154,7 +154,9 @@ def _with_child_evidence(
             earlier = storage.get_run(run_id)
             if earlier is not None and earlier.session_id == session_id:
                 tools[run_id] = earlier.tools or []
-    calls = storage.run_provider_calls(session_id, tuple(prior), include_members=False) if prior else ()
+    if not prior:
+        return run
+    calls = storage.run_provider_calls(session_id, tuple(prior), include_members=False, require_all=tools is None)
     return replace(run, provider_calls=[*calls, *run.provider_calls]) if calls else run
 
 
