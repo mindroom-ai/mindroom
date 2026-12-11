@@ -199,6 +199,7 @@ def turn_tool_context(
 class ScriptedAgents:
     """One scripted model per agent, handed to ``create_agent`` for the agent its execution identity names.
 
+    An explicitly scripted model alias takes precedence over identity, except for the shared chat default.
     ``by_session`` serves a model by the identity's session first, for an agent that delegates to itself.
     ``team`` leads every configured team's reply; ``built_models`` names the model each agent build asked for.
     """
@@ -219,13 +220,19 @@ class ScriptedAgents:
         model_name: str = "default",
         *,
         execution_identity: ToolExecutionIdentity | None = None,
-        purpose: AIPurpose = "chat",  # noqa: ARG002 - mirror the provider builder signature
+        purpose: AIPurpose = "chat",
     ) -> ModelProvider:
+        use_named_model = model_name in self.models and (model_name != "default" or purpose != "chat")
         # A team leader builds with the team's identity; each agent builds with its own.
-        if self.team is not None and execution_identity is not None and execution_identity.agent_name in config.teams:
+        if (
+            not use_named_model
+            and self.team is not None
+            and execution_identity is not None
+            and execution_identity.agent_name in config.teams
+        ):
             return self.team
         self.built_models.append(model_name)
-        if execution_identity is None:
+        if use_named_model or execution_identity is None:
             return self.models[model_name]
         if (session := execution_identity.session_id) is not None and session in self.by_session:
             return self.by_session[session]

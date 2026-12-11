@@ -20,16 +20,27 @@ import httpx
 import pytest
 
 from mindroom.config.agent import AgentConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.models import CompactionConfig, CompactionOverrideConfig, DefaultsConfig, ModelConfig
 from mindroom.constants import (
     DEFAULT_COMPACTION_TIMEOUT_SECONDS,
     RuntimePaths,
 )
+from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.history.compaction import compact_scope_history
+from mindroom.history.policy import resolve_history_preparation_inputs
+from mindroom.history.replay import HistorySummaryBudgetError
 from mindroom.history.runtime import _clear_manual_compaction_request
 from mindroom.history.storage import has_queued_force_compaction, read_scope_state
-from mindroom.history.summarizer import ChunkState, Summarizer, SummaryModel, summarize_chunk
+from mindroom.history.summarizer import (
+    ChunkState,
+    Summarizer,
+    SummaryModel,
+    load_summarizer,
+    summarize_chunk,
+    summarize_runs,
+)
 from mindroom.history.summary_call import (
     DEFAULT_SUMMARY_RETRY_POLICY,
     CompactionSummaryIncompleteError,
@@ -53,11 +64,13 @@ from mindroom.llm.provider import ModelIdentity
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import MessageMetrics
 from mindroom.prompts import COMPACTION_SUMMARY_PROMPT
+from mindroom.providers import registry
 from mindroom.providers.errors import classify_provider_error, provider_failure
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.token_counting.counts import count
 from mindroom.token_counting.families import counter_for_model, load_o200k
+from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from tests.fakes.scripted_model import ScriptedModel
 from tests.fakes.summary_model import summary_model, summary_turn
 from tests.fakes.token_counter import quarter_tokens
@@ -76,8 +89,12 @@ from tests.support.turn_mocks import install_model_providers
 from tests.support.turn_preparation import prepare_history_for_run_for_test
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from mindroom.history.types import HistoryPreparationInputs
     from mindroom.llm.provider import ModelProvider, StopReason
     from mindroom.session_storage.store import ConversationStore
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 _SCOPE = HistoryScope(kind="agent", scope_id="test_agent")
 _HISTORY_SETTINGS = replay_settings()
@@ -1006,15 +1023,16 @@ async def test_summary_chunk_switches_to_fallback_once_with_unchanged_prompt_and
             fallback=SummaryModel(fallback, "fallback-model", 4_000),
             timeout_seconds=420.0,
         )
-        chunk_state = ChunkState(summarizer.model, summarizer.fallback)
+        chunk_state = ChunkState(summarizer.model, summarizer.fallbacks)
         generated = await summarize_chunk(summarizer, None, [run], state=chunk_state)
 
     assert generated is not None
     assert generated.summary is recovered_summary
     assert generated.included_runs == [run]
-    assert generated.model.model is fallback
-    assert generated.model.name == "fallback-model"
-    assert chunk_state.fallback is None
+    assert generated.model_id == fallback.identity.id
+    assert generated.model_name == "fallback-model"
+    assert chunk_state.current_model.model is fallback
+    assert not chunk_state.fallbacks
     assert generate_summary.await_count == 2
     assert [call.kwargs["model"] for call in generate_summary.await_args_list] == [primary, fallback]
     assert [call.kwargs["summary_input"] for call in generate_summary.await_args_list] == [
@@ -1080,34 +1098,388 @@ async def test_summary_chunk_propagates_fallback_refusal_or_failure(fallback_err
     ]
 
 
+@pytest.mark.parametrize("refused", [True, False], ids=["refusal", "provider-error"])
 @pytest.mark.asyncio
-async def test_summary_chunk_refusal_after_transient_retry_propagates_within_attempt_bound() -> None:
-    """A refusal on the bounded second attempt propagates instead of issuing a third fallback call."""
+async def test_summary_chunk_exhausting_transient_retry_still_switches_to_fallback(*, refused: bool) -> None:
+    """The per-model attempt bound does not suppress switching after an error."""
     run = _completed_run("run-1")
     primary = summary_model()
     fallback = summary_model(model_id="fallback-model-id")
-    refusal = ModelSafeguardRefusal(provider="fake", usage=MessageMetrics())
-    generate_summary = AsyncMock(
-        side_effect=[classify_provider_error("temporary provider failure", provider="fake", status_code=503), refusal],
-    )
+    outage = classify_provider_error("temporary provider failure", provider="fake", status_code=503)
+    last_error = ModelSafeguardRefusal(provider="fake", usage=MessageMetrics()) if refused else outage
+    generate_summary = AsyncMock(side_effect=[outage, last_error, "recovered"])
     retry_sleep = AsyncMock()
 
     with (
         patch("mindroom.history.summarizer.build_summary_input", return_value=("original request", [run])),
         patch("mindroom.history.summarizer.generate_compaction_summary", new=generate_summary),
         patch("mindroom.history.summarizer.asyncio.sleep", new=retry_sleep),
-        pytest.raises(ModelSafeguardRefusal) as raised,
     ):
-        await summarize_chunk(
+        chunk = await summarize_chunk(
             _summarizer(primary, 4_000, fallback=SummaryModel(fallback, "fallback-model", 4_000)),
             None,
             [run],
         )
 
-    assert raised.value is refusal
-    assert generate_summary.await_count == 2
-    assert [call.kwargs["model"] for call in generate_summary.await_args_list] == [primary, primary]
+    assert chunk is not None
+    assert chunk.summary == "recovered"
+    assert [call.kwargs["model"] for call in generate_summary.await_args_list] == [primary, primary, fallback]
     retry_sleep.assert_awaited_once_with(DEFAULT_SUMMARY_RETRY_POLICY.same_input_retry_delay_seconds)
+
+
+@pytest.mark.asyncio
+async def test_summary_chunk_uses_fallback_when_the_result_exceeds_the_replay_budget() -> None:
+    primary = summary_model("too big " * 800, default=None)
+    fallback = summary_model("A short summary", model_id="backup")
+    summarizer = _summarizer(primary, fallback=SummaryModel(fallback, "backup", 16_000))
+
+    chunk = await summarize_chunk(summarizer, None, [_completed_run("one")], max_summary_tokens=256, model=primary)
+
+    assert chunk is not None
+    assert (chunk.summary, chunk.model_name) == ("A short summary", "backup")
+    [first] = primary.requests
+    [second] = fallback.requests
+    assert first.messages[-1].content == second.messages[-1].content
+
+
+def _load_fallback_summarizer(
+    inputs: HistoryPreparationInputs,
+    config: Config,
+    paths: RuntimePaths,
+    *,
+    active_model: ModelProvider | None = None,
+    active_config: Config | None = None,
+    execution_identity: ToolExecutionIdentity | None = None,
+    on_model_attempt: Callable[[str], None] | None = None,
+) -> Summarizer:
+    return load_summarizer(
+        inputs.execution_plan,
+        inputs.history_settings,
+        config=config,
+        runtime_paths=paths,
+        session_id="session-1",
+        scope=_SCOPE,
+        on_usage=None,
+        active_model=active_model,
+        active_config=active_config,
+        execution_identity=execution_identity,
+        on_model_attempt=on_model_attempt,
+    )
+
+
+@pytest.mark.parametrize("explicit", [None, "backup"], ids=["active-only", "explicit-then-active"])
+@pytest.mark.parametrize("rejection", ["refusal", "replay-budget", "rewrite-fit"])
+@pytest.mark.asyncio
+async def test_dedicated_summary_model_failure_on_second_chunk_falls_back_to_active_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    explicit: str | None,
+    rejection: str,
+) -> None:
+    config, runtime_paths = _make_config(tmp_path)
+    config.models["summary"] = ModelConfig(provider="anthropic", id="summary-model", context_window=14_000)
+    if explicit:
+        config.models[explicit] = ModelConfig(provider="anthropic", id="backup-model", context_window=14_000)
+    config.defaults.compaction = CompactionConfig(model="summary", reserve_tokens=500, fallback_model=explicit)
+    settings = config.resolve_scope("test_agent").history_settings
+    inputs = resolve_history_preparation_inputs(config=config, history_settings=settings, active_model_name="default")
+    refusal = ModelSafeguardRefusal(provider="anthropic", usage=MessageMetrics(), model_id="summary-model")
+    # The replay cap applies to the final chunk, not an intermediate summary carried into the next request.
+    first_summary = "first chunk summary" + (" detail" * 500 if rejection != "refusal" else "")
+    primary = summary_model(
+        first_summary,
+        "too big " * 800 if rejection != "refusal" else refusal,
+        provider="anthropic",
+        default=None,
+    )
+    active = summary_model("integrated summary", model_id="test-model", provider="openai")
+    backup = summary_model(RuntimeError("summary service unavailable"), model_id="backup-model", provider="anthropic")
+    install_model_providers(monkeypatch, {"summary": primary, "backup": backup})
+    summarizer = _load_fallback_summarizer(inputs, config, runtime_paths, active_model=active)
+    runs = [_completed_run("one", padding=16_000), _completed_run("two", padding=16_000)]
+
+    checked: list[str] = []
+
+    def validate_rewrite(summary: str) -> None:
+        checked.append(summary)
+        if summary.startswith("too big"):
+            raise HistorySummaryBudgetError(summary_tokens=1600, available_tokens=256)
+
+    summary, served = await summarize_runs(
+        summarizer,
+        None,
+        runs,
+        max_summary_tokens=None if rejection == "rewrite-fit" else 256,
+        model=active,
+        enforce_xml_budget=True,
+        validate_final_summary=validate_rewrite if rejection == "rewrite-fit" else None,
+    )
+
+    assert (summary, served, len(primary.requests)) == ("integrated summary", "default", 2)
+    if rejection == "rewrite-fit":
+        assert checked == [("too big " * 800).strip(), "integrated summary"]
+    [request] = active.requests
+    assert first_summary in str(request.messages[-1].content)
+    assert "two content" in str(request.messages[-1].content)
+    assert "one content" not in str(request.messages[-1].content)
+    assert len(backup.requests) == int(explicit is not None)
+    if explicit:
+        assert backup.requests[0].messages[-1].content == request.messages[-1].content
+
+
+@pytest.mark.asyncio
+async def test_active_model_takes_over_when_a_later_chunk_outgrows_the_explicit_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, paths = _make_config(tmp_path)
+    config.defaults.compaction = CompactionConfig(model="summary", fallback_model="backup", reserve_tokens=5_000)
+    config.models["summary"] = ModelConfig(provider="anthropic", id="summary-model", context_window=48_000)
+    config.models["backup"] = ModelConfig(provider="openai", id="backup-model", context_window=12_000)
+    settings = config.resolve_scope("test_agent").history_settings
+    inputs = resolve_history_preparation_inputs(config=config, history_settings=settings, active_model_name="default")
+    handoff = "Prior work from backup: " + "note " * 3_400
+    primary = summary_model(ModelSafeguardRefusal(provider="anthropic", usage=MessageMetrics()), provider="anthropic")
+    backup = summary_model(handoff, model_id="backup-model", provider="openai", default=None)
+    active = summary_model("Final summary", model_id="test-model", provider="openai", default=None)
+    install_model_providers(monkeypatch, {"summary": primary, "backup": backup})
+    summarizer = _load_fallback_summarizer(inputs, config, paths, active_model=active)
+
+    result = await summarize_runs(summarizer, None, [_completed_run(run, padding=6_500) for run in ("one", "two")])
+
+    assert result == ("Final summary", "default")
+    [first] = backup.requests
+    [second] = active.requests
+    assert "one content" in first.messages[-1].get_content_string()
+    assert "two content" not in first.messages[-1].get_content_string()
+    text = second.messages[-1].get_content_string()
+    assert handoff.strip() in text
+    assert "two content" in text
+    assert "one content" not in text
+
+
+@pytest.mark.asyncio
+async def test_overlapping_provider_fallback_serves_both_chunks_via_outer_compaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, paths = _make_config(tmp_path)
+    config.defaults.compaction = CompactionConfig(model="summary", fallback_model="backup", reserve_tokens=500)
+    config.models["inner-only"] = ModelConfig(provider="openai", id="inner-only", context_window=48_000)
+    config.models["backup"] = ModelConfig(
+        provider="openai",
+        id="outer-backup",
+        context_window=12_000,
+        fallbacks=["inner-only"],
+    )
+    config.models["summary"] = ModelConfig(
+        provider="openai",
+        id="summary-model",
+        context_window=14_000,
+        fallbacks=["inner-only", "backup"],
+    )
+    outage = classify_provider_error("Unavailable", provider="OpenAI", status_code=503)
+    primary = summary_model(outage, outage, provider="OpenAI", default=None)
+    inner = summary_model(outage, model_id="inner-only", provider="OpenAI", default=None)
+    backup = summary_model("First summary", "Final summary", model_id="outer-backup", provider="OpenAI", default=None)
+    adapters = {model.identity.id: model for model in (primary, inner, backup)}
+    monkeypatch.setattr(registry, "_build_adapter", lambda model, *_args, **_kwargs: adapters[model.id])
+    settings = config.resolve_scope("test_agent").history_settings
+    inputs = resolve_history_preparation_inputs(config=config, history_settings=settings, active_model_name="default")
+    attempts: list[str] = []
+    summarizer = _load_fallback_summarizer(inputs, config, paths, on_model_attempt=attempts.append)
+
+    result = await summarize_runs(summarizer, None, [_completed_run(run, padding=16_000) for run in ("one", "two")])
+
+    assert result == ("Final summary", "backup")
+    assert attempts == ["summary", "summary", "inner-only", "backup", "backup"]
+    assert (len(primary.requests), len(inner.requests), len(backup.requests)) == (2, 1, 2)
+    first, second = backup.requests
+    assert "one content" in str(first.messages[-1].content)
+    assert "two content" not in str(first.messages[-1].content)
+    assert "First summary" in str(second.messages[-1].content)
+    assert "two content" in str(second.messages[-1].content)
+    assert all(("openai", "inner-only") in req.overrides.excluded_fallbacks for req in backup.requests)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backup_fails", [False, True])
+async def test_summary_provider_chain_skips_a_model_that_already_refused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    backup_fails: bool,
+) -> None:
+    config, paths = _make_config(tmp_path)
+    config.defaults.compaction = CompactionConfig(model="summary", reserve_tokens=500)
+    config.models["summary"] = ModelConfig(provider="anthropic", id="summary-model", context_window=48_000)
+    config.models["summary-alias"] = config.models["summary"].model_copy()
+    config.models["backup"] = ModelConfig(
+        provider="openai",
+        id=f"reverse-overlap-backup-{backup_fails}",
+        context_window=48_000,
+    )
+    config.models["default"] = ModelConfig(
+        provider="openai",
+        id=f"active-model-with-overlap-{backup_fails}",
+        context_window=48_000,
+        fallbacks=["summary-alias", "backup"],
+    )
+    refusal = ModelSafeguardRefusal(provider="anthropic", usage=MessageMetrics(), model_id="summary-model")
+    outage = classify_provider_error("Active model unavailable", provider="OpenAI", status_code=503)
+    primary = summary_model(refusal, "Should not be retried", provider="Anthropic")
+    active = summary_model(outage, outage, provider="OpenAI", model_id=config.models["default"].id, default=None)
+    backup_outage = classify_provider_error("Backup model unavailable", provider="OpenAI", status_code=503)
+    backup = summary_model(
+        backup_outage if backup_fails else "Summary from distinct fallback",
+        provider="OpenAI",
+        model_id=config.models["backup"].id,
+    )
+    adapters = {provider.identity.id: provider for provider in (primary, active, backup)}
+
+    def build_adapter(
+        model: ModelConfig,
+        _config: Config,
+        _paths: RuntimePaths,
+        *,
+        execution_identity: ToolExecutionIdentity | None,
+    ) -> ModelProvider:
+        assert execution_identity is None
+        return adapters[model.id]
+
+    monkeypatch.setattr(registry, "_build_adapter", build_adapter)
+    settings = config.resolve_scope("test_agent").history_settings
+    inputs = resolve_history_preparation_inputs(config=config, history_settings=settings, active_model_name="default")
+    attempts: list[str] = []
+    summarizer = _load_fallback_summarizer(
+        inputs,
+        config,
+        paths,
+        active_model=registry.build_model_provider(config, paths, "default"),
+        on_model_attempt=attempts.append,
+    )
+
+    if backup_fails:
+        with pytest.raises(ProviderError, match="Backup model unavailable"):
+            await summarize_runs(summarizer, None, [_completed_run("one")])
+    else:
+        summary, served = await summarize_runs(summarizer, None, [_completed_run("one")])
+        assert (summary, served) == ("Summary from distinct fallback", "backup")
+    assert attempts[-1] == "backup"
+    assert (len(primary.requests), len(active.requests), len(backup.requests)) == (1, 2, 1)
+
+
+@pytest.mark.parametrize(
+    ("alias", "reload", "reuse"),
+    [("backup", False, False), ("default", False, True), ("default", True, False)],
+    ids=["identical-alias", "same-config", "reloaded-config"],
+)
+def test_authored_fallback_reuses_only_the_same_bound_alias(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    alias: str,
+    *,
+    reload: bool,
+    reuse: bool,
+) -> None:
+    config, paths = _make_config(tmp_path)
+    config.defaults.compaction = CompactionConfig(model="summary", fallback_model=alias, reserve_tokens=500)
+    config.models["backup"] = config.models["default"].model_copy()
+    config.models["summary"] = ModelConfig(provider="anthropic", id="summary-model", context_window=48_000)
+    creds = get_runtime_shared_credentials_manager(paths)
+    for name in ("default", "backup"):
+        creds.save_credentials(f"model:{name}", {"api_key": f"test-{name}"})
+    identity = build_requester_execution_identity(agent_name="test_agent", runtime_paths=paths, requester_id="@a:test")
+    active_config = config.model_copy(deep=True) if reload else config
+    settings = config.resolve_scope("test_agent").history_settings
+    inputs = resolve_history_preparation_inputs(
+        config=config,
+        history_settings=settings,
+        active_model_name="default",
+        active_context_window=12_000,
+    )
+    builds: list[str | None] = []
+
+    def build_adapter(
+        model: ModelConfig,
+        _config: Config,
+        _paths: RuntimePaths,
+        *,
+        execution_identity: ToolExecutionIdentity | None,
+    ) -> ModelProvider:
+        assert execution_identity is identity
+        builds.append(model.api_key)
+        return summary_model(provider=model.provider, model_id=model.id)
+
+    monkeypatch.setattr(registry, "_build_adapter", build_adapter)
+    active = registry.build_model_provider(active_config, paths, execution_identity=identity)
+    assert builds.pop() == "test-default"
+    summarizer = _load_fallback_summarizer(
+        inputs,
+        config,
+        paths,
+        active_model=active,
+        active_config=active_config,
+        execution_identity=identity,
+    )
+
+    [fallback] = summarizer.fallbacks
+    assert fallback.name == alias
+    assert (fallback.model is active) is reuse
+    assert builds == ([None] if reuse else [None, f"test-{alias}"])
+    authored, implicit = inputs.execution_plan.compaction_fallbacks
+    assert fallback.input_budget_tokens == (implicit if reuse else authored).input_budget_tokens
+
+
+@pytest.mark.asyncio
+async def test_denied_authored_alias_does_not_displace_the_authorized_active_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, paths = _make_config(tmp_path)
+    config.defaults.compaction = CompactionConfig(model="summary", fallback_model="backup", reserve_tokens=500)
+    config.models["backup"] = config.models["default"].model_copy()
+    config.models["default"].tags = ["allowed"]
+    config.models["summary"] = ModelConfig(
+        provider="anthropic",
+        id="summary-model",
+        context_window=48_000,
+        tags=["allowed"],
+    )
+    config.ai_policy = AIPolicyConfig(default=["allowed"])
+    primary = summary_model(ModelSafeguardRefusal(provider="anthropic", usage=MessageMetrics()), provider="anthropic")
+    active = summary_model("Authorized summary", model_id="test-model", provider="openai", default=None)
+    adapters = {model.identity.id: model for model in (primary, active)}
+    monkeypatch.setattr(registry, "_build_adapter", lambda model, *_args, **_kwargs: adapters[model.id])
+    settings = config.resolve_scope("test_agent").history_settings
+    inputs = resolve_history_preparation_inputs(config=config, history_settings=settings, active_model_name="default")
+    summarizer = _load_fallback_summarizer(
+        inputs,
+        config,
+        paths,
+        active_model=registry.build_model_provider(config, paths),
+    )
+
+    assert await summarize_runs(summarizer, None, [_completed_run("one")]) == ("Authorized summary", "default")
+    assert len(active.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_unloadable_dedicated_summary_model_uses_active_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, runtime_paths = _make_config(tmp_path)
+    config.models["summary"] = ModelConfig(provider="anthropic", id="summary-model", context_window=14_000)
+    config.defaults.compaction = CompactionConfig(model="summary", reserve_tokens=500)
+    settings = config.resolve_scope("test_agent").history_settings
+    inputs = resolve_history_preparation_inputs(config=config, history_settings=settings, active_model_name="default")
+    # The dedicated model cannot be built; the active one is still usable.
+    active = summary_model("recovered summary", model_id="test-model", provider="openai")
+    install_model_providers(monkeypatch, {})
+
+    summarizer = _load_fallback_summarizer(inputs, config, runtime_paths, active_model=active)
+    summary, served = await summarize_runs(summarizer, None, [_completed_run("one")])
+    assert (summary, served, len(active.requests)) == ("recovered summary", "default", 1)
 
 
 @pytest.mark.asyncio

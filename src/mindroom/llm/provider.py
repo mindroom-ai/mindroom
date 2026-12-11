@@ -154,8 +154,9 @@ class RequestOverrides:
     once exhausted; ``"caller"`` bypasses the pipeline retry stage and defers retryable errors to the caller's own
     retry loop while still failing over immediately on non-retryable availability errors (quota, credentials);
     ``"fallback"`` bypasses the pipeline retry stage and advances the fallback chain immediately on retryable errors
-    too (such as compaction's final attempt). ``warm_cache_only`` lets the pipeline send only on the selected model
-    and with the route's expected cache policy. ``prompt_cache=False`` turns the route's configured prompt caching off
+    too (such as compaction's final attempt). ``excluded_fallbacks`` skips configured fallback models by canonical
+    ``(provider_route, model_id)`` without changing the primary. ``warm_cache_only`` lets the pipeline send only on the
+    selected model and with the route's expected cache policy. ``prompt_cache=False`` turns configured prompt caching off
     for the request. ``prompt_cache_ttl`` overrides only automatic Claude cache markers; None inherits the route TTL.
     ``omit_thinking_setting`` sends a Claude request no thinking setting, neither the authored one nor
     the default ``drop_block`` binding, so a model that thinks by default, such as every Claude 5 model, still thinks;
@@ -165,6 +166,7 @@ class RequestOverrides:
 
     temperature: float | None = None
     transient_retries: TransientRetries = "pipeline"
+    excluded_fallbacks: frozenset[tuple[str, str]] = frozenset()
     prompt_cache: bool = True
     prompt_cache_ttl: PromptCacheTtl | None = None
     omit_thinking_setting: bool = False

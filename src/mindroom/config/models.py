@@ -566,8 +566,8 @@ class CompactionOverrideConfig(BaseModel):
     fallback_model: str | None = Field(
         default=None,
         description=(
-            "Optional model config name retried once when the summary model refuses for safeguards; summary input "
-            "is rebuilt under the fallback model's context budget when needed"
+            "Optional model config name tried after the primary summary model fails or refuses, before trying the "
+            "agent's active model if distinct and able to fit summary input"
         ),
         json_schema_extra=dashboard_hint(reference="model"),
     )
@@ -635,8 +635,8 @@ class CompactionConfig(BaseModel):
     fallback_model: str | None = Field(
         default=None,
         description=(
-            "Optional model config name retried once when the summary model refuses for safeguards; summary input "
-            "is rebuilt under the fallback model's context budget when needed"
+            "Optional model config name tried after the primary summary model fails or refuses, before trying the "
+            "agent's active model if distinct and able to fit summary input"
         ),
         json_schema_extra=dashboard_hint(reference="model"),
     )

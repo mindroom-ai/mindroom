@@ -13,7 +13,7 @@ import random
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from mindroom.llm.messages import is_context_gauge_message, stored_tool_call
+from mindroom.llm.messages import is_point_in_time_notice, stored_tool_call
 from mindroom.llm.provider import Capabilities, ModelIdentity, TextDelta, ToolCallReady
 from mindroom.llm.request_identity import plain_context_key, v2_digest
 from mindroom.providers.assistant_turn import TurnTimer, finished_turn
@@ -150,19 +150,14 @@ class SyntheticProvider:
         """
         settings = self.settings
         shell_available = request.tool_choice != "none" and any(tool.name == _SHELL_TOOL for tool in request.tools)
-        # A runtime meter does not start a synthetic turn or change its seeded response.
-        user_history = [
-            message.get_content_string()
-            for message in request.messages
-            if message.role == "user" and not is_context_gauge_message(message)
-        ]
+        # Runtime notices do not start a turn or change its seeded response.
+        messages = [message for message in request.messages if not is_point_in_time_notice(message)]
+        user_history = [message.get_content_string() for message in messages if message.role == "user"]
         plan = _plan_response(settings, user_history, shell_available=shell_available)
-        last_message = next(
-            (message for message in reversed(request.messages) if not is_context_gauge_message(message)),
-            request.messages[-1],
-        )
+        last_message = messages[-1] if messages else None
         continuation = (
             plan.tool_call_id is not None
+            and last_message is not None
             and last_message.role == "tool"
             and last_message.tool_call_id == plan.tool_call_id
         )

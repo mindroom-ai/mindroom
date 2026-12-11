@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
+COMPACTION_STATUS_KEY = "compaction_status"
 CONTEXT_GAUGE_KEY = "context_budget"
 
 
@@ -82,6 +83,19 @@ def is_continuation_notice(message: Message) -> bool:
 def is_context_gauge_message(message: Message) -> bool:
     """Return whether this runtime notice is an appended context budget meter."""
     return message.meta.runtime_event == "notice" and f'<item key="{CONTEXT_GAUGE_KEY}"' in message.get_content_string()
+
+
+def is_compaction_status_message(message: Message) -> bool:
+    """Return whether this runtime notice reports the outcome of a requested compaction."""
+    return (
+        message.meta.runtime_event == "notice"
+        and f'<item key="{COMPACTION_STATUS_KEY}"' in message.get_content_string()
+    )
+
+
+def is_point_in_time_notice(message: Message) -> bool:
+    """Return whether the message is a context gauge or compaction status notice."""
+    return is_context_gauge_message(message) or is_compaction_status_message(message)
 
 
 def is_consumable_runtime_event(message: Message) -> bool:
@@ -441,18 +455,21 @@ def stored_tool_call(call_id: str, name: str | None, arguments: str) -> dict[str
 
 
 __all__ = [
+    "COMPACTION_STATUS_KEY",
     "CONTEXT_GAUGE_KEY",
     "MEDIA_FOLLOW_UP_TEXT",
     "PRUNED_MEDIA_FOLLOW_UP_TEXT",
     "Message",
     "ToolResultView",
     "included_in_summary_input",
+    "is_compaction_status_message",
     "is_consumable_runtime_event",
     "is_context_gauge_message",
     "is_continuation_notice",
     "is_media_follow_up",
     "is_own_model_message",
     "is_parent_steering_message",
+    "is_point_in_time_notice",
     "is_queued_notice_message",
     "is_standing_turn_context",
     "media_items",

@@ -40,12 +40,18 @@ if TYPE_CHECKING:
     from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.history.tool_output_lookup import ToolOutputReader
     from mindroom.history.turn_recorder import TurnRecorder
-    from mindroom.history.types import HistoryScope, ResolvedHistorySettings, ResolvedReplayPlan
+    from mindroom.history.types import (
+        HistoryScope,
+        MidTurnCompactionRequest,
+        ResolvedHistorySettings,
+        ResolvedReplayPlan,
+    )
     from mindroom.llm.events import RunEvent
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelRequest, ModelSelected
     from mindroom.llm.runs import AnyRunRecord, RunRecord
     from mindroom.run_storage import RunStorage
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 type ResumeEvents = Callable[[RunEvent], None]
 
@@ -101,7 +107,7 @@ def resume_inputs(
     user_id: str | None,
     model_name: str,
     history_scope: HistoryScope | None,
-    compaction_requests: dict[HistoryScope, str | None] | None = None,
+    compaction_requests: dict[HistoryScope, MidTurnCompactionRequest] | None = None,
     tool_output_reader: ToolOutputReader | None = None,
 ) -> tuple[list[Message], Callable[[str], RunContext]]:
     """Return the resume request of ``paused`` where ``storage`` stores it, and the context of its resumed run.
@@ -140,7 +146,7 @@ def resume_from_session(
     persist: Persist[RunRecord],
     request_template: ModelRequest,
     model_name: str,
-    compaction_requests: dict[HistoryScope, str | None] | None = None,
+    compaction_requests: dict[HistoryScope, MidTurnCompactionRequest] | None = None,
     tool_output_reader: ToolOutputReader | None = None,
     prepare_wire: _PrepareWire | None = None,
 ) -> AsyncIterator[RunEvent]:
@@ -266,6 +272,7 @@ class ResumeRunner:
     model_name: str
     storage: RunStorage
     user_id: str | None
+    execution_identity: ToolExecutionIdentity | None = None
     turn_recorder: TurnRecorder | None = None
     replay_stored_history: bool = True
     steering: bool = False
@@ -287,7 +294,7 @@ class ResumeRunner:
         )
 
     @cached_property
-    def _compaction_requests(self) -> dict[HistoryScope, str | None]:
+    def _compaction_requests(self) -> dict[HistoryScope, MidTurnCompactionRequest]:
         return {}
 
     @cached_property
@@ -312,6 +319,7 @@ class ResumeRunner:
                 storage=self.storage,
                 replay_plan=self._replay_plan,
                 prompt_id=None,
+                execution_identity=self.execution_identity,
                 turn_recorder=self.turn_recorder,
                 checkpoints=self.checkpoints,
                 continue_after_text=self.continue_after_text,

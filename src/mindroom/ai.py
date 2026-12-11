@@ -156,7 +156,7 @@ if TYPE_CHECKING:
     from mindroom.history.request_messages import TurnMessages
     from mindroom.history.tool_output_lookup import ToolOutputReader
     from mindroom.history.turn_recorder import TurnRecorder
-    from mindroom.history.types import PreparedHistoryState, ScopeSummary
+    from mindroom.history.types import MidTurnCompactionRequest, PreparedHistoryState, ScopeSummary
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.llm.events import RunEvent
     from mindroom.llm.provider import ModelProvider, ModelRequest, ModelSelected
@@ -799,7 +799,7 @@ class _TurnRunContinuation:
     hooks: LoopHooks
     storage: RunStorage
     terminal: TerminalRecord[RunRecord]
-    compaction_requests: dict[HistoryScope, str | None] | None = None
+    compaction_requests: dict[HistoryScope, MidTurnCompactionRequest] | None = None
     tool_output_reader: ToolOutputReader | None = None
 
     def events(self, paused: RunRecord, decisions: ResumeDecisions) -> AsyncIterator[RunEvent]:

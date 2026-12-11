@@ -346,8 +346,9 @@ class ChatAdapter:
                 )
             raise failure from error
         parts = accumulator.parts
+        final_deltas = accumulator.finish()
         stop_reason = self._resolve_terminal_stop(parts)
-        for event in accumulator.finish():
+        for event in final_deltas:
             yield timer.output(event)
         # A stream assembles its tool calls from their pieces, so each is complete only now.
         for call in parts.tool_calls:
@@ -364,14 +365,16 @@ class ChatAdapter:
             usage=parts.usage,
             stop_reason=stop_reason,
             raw_stop_reason=(
-                parts.native_finish_reason or parts.finish_reason if stop_reason in ABNORMAL_STOP_REASONS else None
+                (parts.native_finish_reason or ("refusal" if stop_reason == "refusal" else parts.finish_reason))
+                if stop_reason in ABNORMAL_STOP_REASONS
+                else None
             ),
         ):
             yield event
 
     def _resolve_terminal_stop(self, parts: ChatTurnParts) -> StopReason | None:
         """Log abnormal finishes, raise provider turn errors, and return the normalized stop reason."""
-        stop_reason = chat_stop_reason(parts.finish_reason, parts.native_finish_reason)
+        stop_reason = chat_stop_reason(parts.finish_reason, parts.native_finish_reason, refused=parts.refused)
         turn_error = chat_turn_error(parts, provider=self.identity.provider)
         if turn_error is not None or parts.finish_reason == "error" or stop_reason in ABNORMAL_STOP_REASONS:
             logger.warning(

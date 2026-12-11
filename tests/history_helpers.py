@@ -97,7 +97,7 @@ if TYPE_CHECKING:
     from mindroom.history.session_runs import DueConversation
     from mindroom.history.summary_call import SummaryUsageRecorder
     from mindroom.history.types import ScopeSummary
-    from mindroom.llm.provider import ModelProvider
+    from mindroom.llm.provider import ModelProvider, ModelSelected
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
@@ -207,7 +207,7 @@ def _summarizer(
     """Return a summarizer for the test agent's scope, by default with the production summary prompt."""
     return Summarizer(
         model=SummaryModel(model or summary_model(), name, input_budget_tokens),
-        fallback=fallback,
+        fallbacks=(fallback,) if fallback is not None else (),
         prompt=prompt,
         timeout_seconds=timeout_seconds,
         history_settings=history_settings,
@@ -817,6 +817,8 @@ class SummaryCalls:
         on_usage: SummaryUsageRecorder | None = None,
         keep_thinking_setting: bool = False,  # noqa: ARG002
         allow_transient_fallback: bool = False,  # noqa: ARG002
+        excluded_fallbacks: frozenset[tuple[str, str]] = frozenset(),  # noqa: ARG002
+        on_model_selected: Callable[[ModelSelected], None] | None = None,  # noqa: ARG002
     ) -> str:
         self.inputs.append(summary_input)
         self.prompts.append(summary_prompt)

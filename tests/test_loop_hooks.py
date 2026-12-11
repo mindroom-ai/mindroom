@@ -23,6 +23,7 @@ from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.participation import ParticipationConfig
 from mindroom.final_delivery import Suppressed, Suppression
+from mindroom.history.compaction_status import carry_live_compaction_request, settle_compaction_at_loop_end
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.native_compaction_hook import native_compaction_after_turn_hook
 from mindroom.history.types import HistoryScope
@@ -187,9 +188,11 @@ def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path) -> N
     assert isinstance(agent.tool_middleware[0], JobAdmission)
     assert agent.tool_middleware[1:] == leader.tool_middleware == (_middleware,)
     for hooks in (agent, leader):
+        assert hooks.on_run_start is carry_live_compaction_request
         assert _stages(hooks.after_turn) == ["native_compaction_after_turn_hook"]
         assert _stages(hooks.after_tool_batch) == ["queued_notice_after_tool_batch", "job_notice_hook"]
         assert _stages(hooks.on_resume_entry) == ["queued_notice_on_resume_entry"]
+        assert hooks.on_loop_end is settle_compaction_at_loop_end
 
 
 @pytest.mark.asyncio

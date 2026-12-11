@@ -229,6 +229,30 @@ type AfterToolBatchHook = Callable[[list[Message], Sequence[Message]], Awaitable
 type TurnProgressHook = Callable[[LoopState], None]
 
 
+class RunStartHook(Protocol):
+    """Observe a run before its tools connect."""
+
+    def __call__(self, record: AnyRunRecord, run: RunContext, /, *, resuming: bool) -> None:
+        """Prepare the run record, including on a resume."""
+
+
+class LoopEndHook(Protocol):
+    """Observe the live messages and record before the caller persists them."""
+
+    def __call__(
+        self,
+        messages: list[Message],
+        record: AnyRunRecord,
+        run: RunContext,
+        /,
+        *,
+        paused: bool,
+        interrupted: bool,
+        results_unsent: bool,
+    ) -> None:
+        """Settle any state left by the loop."""
+
+
 @dataclass(frozen=True, slots=True)
 class StreamSteerHook:
     """Wait without side effects, confirm a winning steer, then save its usage separately from history."""
@@ -267,6 +291,8 @@ class TurnLoopControl(Protocol):
 class LoopHooks:
     """The extension points of one loop, each fired at a fixed stage.
 
+    - ``on_run_start``: called with the record and run after restoring the call budget and before connecting tools,
+      with ``resuming`` distinguishing a resume from a new run.
     - ``before_request``: awaited in order before every model request, after the request cap; a hook may rewrite
       ``state.messages`` in place (mid-turn compaction), append to them (the approval receipt), or end the loop
       (participation, the skill review's budget).
@@ -306,8 +332,11 @@ class LoopHooks:
       turn is accepted, after a tool batch is recorded, and after a cut-off request's usage is kept. Errors raised by
       this telemetry hook are logged and ignored so they never disrupt a run.
     - ``on_login_fallback``: reports the selected model once its login fallback actually completed a model turn.
+    - ``on_loop_end``: called on exit, including cancellation or stream closure, before persistence. Receives the live
+      messages, record, and run, with flags for pauses, interruptions, and whether trailing results are still unsent.
     """
 
+    on_run_start: RunStartHook | None = None
     before_request: tuple[BeforeRequestHook, ...] = ()
     optional_input: OptionalInputHook | None = None
     stream_steer: Callable[[], StreamSteerHook | None] | None = None
@@ -323,6 +352,7 @@ class LoopHooks:
     on_resume_entry: tuple[AfterToolBatchHook, ...] = ()
     on_usage_updated: TurnProgressHook | None = None
     on_login_fallback: Callable[[ModelSelected], None] | None = None
+    on_loop_end: LoopEndHook | None = None
     model_call_budget: ModelCallBudget | None = None
     turn_control: TurnLoopControl | None = None
 
@@ -405,109 +435,130 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
         started_monotonic=started_monotonic,
     )
     progress = _Progress()
+    calls_at_last_answer = record.model_calls
     control = hooks.turn_control
     stop_reason: LoopStopReason | None = None
     earlier_prose = False
     retry_notice: Message | None = None
     continuation: ContinueText | None = None
-    if resumed is not None:
-        async for event in _answer_resumed(resumed, state, progress, hooks, nested_host):
-            yield event
-    while not (progress.stopped or progress.paused):
-        with _stage_retry_notice(state, retry_notice):
-            decision = await _before_request(hooks, state)
-            if isinstance(decision, EndRun):
-                stop_reason = decision.reason
-                break
-            request = state.request()
-            requires_input = continuation is not None and continuation.requires_optional_input
-            if hooks.optional_input is not None and (extra := await hooks.optional_input(state)) is not None:
-                request = replace(
-                    request,
-                    messages=(*request.messages, extra),
-                    optional_tail_id=extra.id,
-                    requires_optional_tail=requires_input,
-                )
-            elif requires_input:
-                break
-            if _interrupted(hooks):
-                break
-            started_prose = False
-            steer = (
-                control.stream_steer() if control is not None else hooks.stream_steer() if hooks.stream_steer else None
-            )
-            retrying_without_tail = False
-            while True:
-                tracker = StreamTracker(identity)
-                turn: _TurnResult | None = None
-                events = _stream_turn(
-                    model,
-                    request,
-                    state,
-                    tracker,
-                    hooks,
-                    steer=steer,
-                    retry_notice=retry_notice,
-                    retrying_without_tail=retrying_without_tail,
-                )
-                async with closing_async_stream(events):
-                    async for streamed in events:
-                        # _stream_turn settles usage until it hands off the turn, then _accept_turn counts it.
-                        if isinstance(streamed, TextDelta) and streamed.text and not started_prose:
-                            started_prose = True
-                            yield replace(streamed, separate=True) if earlier_prose else streamed
-                        elif isinstance(streamed, TextDelta | ReasoningDelta):
-                            yield streamed
-                        else:
-                            turn = streamed
-                if not isinstance(turn, _RetryWithoutOptionalInput):
+    completed = False
+    try:
+        if resumed is not None:
+            async for event in _answer_resumed(resumed, state, progress, hooks, nested_host):
+                yield event
+        while not (progress.stopped or progress.paused):
+            with _stage_retry_notice(state, retry_notice):
+                decision = await _before_request(hooks, state)
+                if isinstance(decision, EndRun):
+                    stop_reason = decision.reason
+                    break
+                request = state.request()
+                requires_input = continuation is not None and continuation.requires_optional_input
+                if hooks.optional_input is not None and (extra := await hooks.optional_input(state)) is not None:
+                    request = replace(
+                        request,
+                        messages=(*request.messages, extra),
+                        optional_tail_id=extra.id,
+                        requires_optional_tail=requires_input,
+                    )
+                elif requires_input:
                     break
                 if _interrupted(hooks):
-                    turn = _StoppedBeforeOutput()
                     break
-                # Retry the prepared request, not the model step that selected and sized the optional input.
-                request = request.without_optional_tail()
-                retrying_without_tail = True
-        if isinstance(turn, _StoppedBeforeOutput):
-            break
-        if isinstance(turn, _RetryEmptyOutput):
-            retry_notice = turn.notice
-            continue
-        assert turn is not None
-        retry_notice = None
-        continuation = None
-        message = turn.message
-        earlier_prose = earlier_prose or started_prose or bool(message.get_content_string().strip())
-        if turn.omitted_optional_tail:
-            request = request.without_optional_tail()
-        if not await _accept_response(state, progress, tracker, hooks, request, message, steer):
-            break
-        if not message.tool_calls:
-            if isinstance(record, RunRecord):
-                if turn.stop_reason in ("output_limit", "incomplete", "content_filter", "refusal"):
-                    record.metadata = {**(record.metadata or {}), RUN_LOOP_STOP_REASON: turn.stop_reason}
-                elif (
-                    turn.stop_reason in (None, "end")
-                    and record.metadata is not None
-                    and message.meta.cut_off_text is None
-                    and message.authored_text().strip()
-                ):
-                    record.metadata.pop(RUN_LOOP_STOP_REASON, None)
-                    record.metadata.pop(RUN_LOOP_STOP_DETAIL, None)
-            if (continuation := await _continue_after_text(hooks, state, turn)) is None:
+                started_prose = False
+                steer = (
+                    control.stream_steer()
+                    if control is not None
+                    else hooks.stream_steer()
+                    if hooks.stream_steer
+                    else None
+                )
+                retrying_without_tail = False
+                while True:
+                    tracker = StreamTracker(identity)
+                    turn: _TurnResult | None = None
+                    events = _stream_turn(
+                        model,
+                        request,
+                        state,
+                        tracker,
+                        hooks,
+                        steer=steer,
+                        retry_notice=retry_notice,
+                        retrying_without_tail=retrying_without_tail,
+                    )
+                    async with closing_async_stream(events):
+                        async for streamed in events:
+                            # _stream_turn settles usage until it hands off the turn, then _accept_turn counts it.
+                            if isinstance(streamed, TextDelta) and streamed.text and not started_prose:
+                                started_prose = True
+                                yield replace(streamed, separate=True) if earlier_prose else streamed
+                            elif isinstance(streamed, TextDelta | ReasoningDelta):
+                                yield streamed
+                            else:
+                                turn = streamed
+                    if not isinstance(turn, _RetryWithoutOptionalInput):
+                        break
+                    if _interrupted(hooks):
+                        turn = _StoppedBeforeOutput()
+                        break
+                    # Retry the prepared request, not the model step that selected and sized the optional input.
+                    request = request.without_optional_tail()
+                    retrying_without_tail = True
+            if isinstance(turn, _StoppedBeforeOutput):
                 break
-            continue
-        # From here the batch is admitted and settles even if interrupted during its work.
-        batch_events = _run_tool_batch(turn, state, progress, hooks, request, nested_host)
-        # A batch yields while some of its calls still run, so a consumer that closes the run closes the batch too,
-        # which stops those calls before the run stores its record.
-        async with closing_async_stream(batch_events):
-            async for event in batch_events:
-                yield event
-    if not progress.paused and _interrupted(hooks):
-        stop_reason = "interrupted"
-    if state.model_call_budget is not None:
-        state.model_call_budget.stop_reason = stop_reason
+            if isinstance(turn, _RetryEmptyOutput):
+                retry_notice = turn.notice
+                continue
+            assert turn is not None
+            retry_notice = None
+            continuation = None
+            message = turn.message
+            earlier_prose = earlier_prose or started_prose or bool(message.get_content_string().strip())
+            if turn.omitted_optional_tail:
+                request = request.without_optional_tail()
+            if not await _accept_response(state, progress, tracker, hooks, request, message, steer):
+                break
+            calls_at_last_answer = record.model_calls
+            if not message.tool_calls:
+                if isinstance(record, RunRecord):
+                    if turn.stop_reason in ("output_limit", "incomplete", "content_filter", "refusal"):
+                        record.metadata = {**(record.metadata or {}), RUN_LOOP_STOP_REASON: turn.stop_reason}
+                    elif (
+                        turn.stop_reason in (None, "end")
+                        and record.metadata is not None
+                        and message.meta.cut_off_text is None
+                        and message.authored_text().strip()
+                    ):
+                        record.metadata.pop(RUN_LOOP_STOP_REASON, None)
+                        record.metadata.pop(RUN_LOOP_STOP_DETAIL, None)
+                if (continuation := await _continue_after_text(hooks, state, turn)) is None:
+                    break
+                continue
+            # From here the batch is admitted and settles even if interrupted during its work.
+            batch_events = _run_tool_batch(turn, state, progress, hooks, request, nested_host)
+            # A batch yields while some of its calls still run, so a consumer that closes the run closes the batch too,
+            # which stops those calls before the run stores its record.
+            async with closing_async_stream(batch_events):
+                async for event in batch_events:
+                    yield event
+        if not progress.paused and _interrupted(hooks):
+            stop_reason = "interrupted"
+        if state.model_call_budget is not None:
+            state.model_call_budget.stop_reason = stop_reason
+        completed = True
+    finally:
+        # Settle before the caller persists the record, even when the stream is cancelled or closed.
+        if hooks.on_loop_end is not None:
+            hooks.on_loop_end(
+                messages,
+                record,
+                run,
+                paused=completed and progress.paused,
+                interrupted=not completed or stop_reason == "interrupted",
+                # A dispatched request can end without appending an assistant message (for example after Steer).
+                results_unsent=record.model_calls == calls_at_last_answer,
+            )
     yield LoopEnded(paused=progress.paused, stop_reason=stop_reason)
 
 
@@ -1404,6 +1455,7 @@ __all__ = [
     "ContinueAfterTextHook",
     "ContinueText",
     "EndRun",
+    "LoopEndHook",
     "LoopEnded",
     "LoopEvent",
     "LoopHooks",
@@ -1416,6 +1468,7 @@ __all__ = [
     "RequestDecision",
     "RetryEmptyOutput",
     "RewriteToolCalls",
+    "RunStartHook",
     "SendRequest",
     "StopText",
     "StreamSteerHook",

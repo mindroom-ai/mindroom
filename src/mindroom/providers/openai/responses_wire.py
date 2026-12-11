@@ -585,6 +585,7 @@ class ResponsesTurnParts:
     usage: MessageMetrics | None = None
     status: str | None = None
     incomplete_reason: str | None = None
+    refused: bool = False
 
 
 def _function_call(item: ResponseFunctionToolCall, arguments: str) -> dict[str, Any]:
@@ -603,15 +604,15 @@ def _function_call(item: ResponseFunctionToolCall, arguments: str) -> dict[str, 
     return call
 
 
-def responses_stop_reason(status: str | None, incomplete_reason: str | None, *, tool_calls: bool) -> StopReason | None:
+def responses_stop_reason(parts: ResponsesTurnParts) -> StopReason | None:
     """Map a response's terminal status to the normalized stop vocabulary."""
-    if status == "completed":
-        return "tool_use" if tool_calls else "end"
-    if status == "incomplete":
-        if incomplete_reason == "max_output_tokens":
+    if parts.status == "completed":
+        return "tool_use" if parts.tool_calls else "refusal" if parts.refused else "end"
+    if parts.status == "incomplete":
+        if parts.incomplete_reason == "max_output_tokens":
             return "output_limit"
-        return "content_filter" if incomplete_reason == "content_filter" else "incomplete"
-    return None if status is None else "incomplete"
+        return "content_filter" if parts.incomplete_reason == "content_filter" else "incomplete"
+    return None if parts.status is None else "incomplete"
 
 
 def is_heartbeat_event(event: ResponseStreamEvent) -> bool:
@@ -680,6 +681,10 @@ class ResponsesStream:
         if event.type in {"error", "response.failed"}:
             raise self._failure(event)
         events: list[StreamEvent] = []
+        self.parts.refused |= event.type == "response.refusal.delta" or (
+            event.type in {"response.content_part.added", "response.content_part.done"}
+            and current.part.type == "refusal"
+        )
         if event.type == "response.output_item.added" and current.item.type not in _MODEL_ITEM_TYPES:
             events.append(hosted_tool_started(current.item.type))
         if event.type == "response.output_text.delta":
@@ -766,6 +771,11 @@ class ResponsesStream:
             # from its text and calls, after the searches it ran.
             parts.provider_data[RESPONSE_OUTPUT_KEY] = [item for item in output if item.get("type") != "reasoning"]
             return
+        message_parts = [part for item in output if item.get("type") == "message" for part in item.get("content", ())]
+        parts.refused = (parts.refused or any(part.get("type") == "refusal" for part in message_parts)) and not (
+            any(part.get("type") == "output_text" and (part.get("text") or "").strip() for part in message_parts)
+            or any(item.get("type") == "function_call" for item in output)
+        )
         parts.meta = replace(
             parts.meta,
             portable_replay=self.portable_replay,
@@ -782,6 +792,7 @@ class ResponsesStream:
         self.parts.content = "".join(self._content) or None
         self.parts.reasoning = "".join(self._reasoning) or None
         self.parts.tool_calls = [self._completed_calls[index] for index in sorted(self._completed_calls)]
+        self.parts.refused &= not ((self.parts.content or "").strip() or self.parts.tool_calls)
         return self.parts
 
 

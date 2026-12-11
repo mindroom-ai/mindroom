@@ -38,6 +38,8 @@ from mindroom.history.session_context import (
 from mindroom.history.storage import read_chunk_basis, read_scope_state
 from mindroom.history.summary_input import build_summary_input
 from mindroom.history.types import (
+    COMPACTION_SUMMARY_MIN_INPUT_TOKENS,
+    CompactionFallbackCandidate,
     CompactionLifecycleFailure,
     CompactionLifecycleProgress,
     CompactionLifecycleStart,
@@ -1415,15 +1417,15 @@ async def test_prepare_history_for_run_failure_notice_reports_serving_fallback_m
             _completed_run(
                 "run-1",
                 messages=[
-                    Message(role="user", content="u" * 200),
-                    Message(role="assistant", content="a" * 200),
+                    Message(role="user", content="u" * 5_000),
+                    Message(role="assistant", content="a" * 5_000),
                 ],
             ),
             _completed_run(
                 "run-2",
                 messages=[
-                    Message(role="user", content="v" * 200),
-                    Message(role="assistant", content="b" * 200),
+                    Message(role="user", content="v" * 5_000),
+                    Message(role="assistant", content="b" * 5_000),
                 ],
             ),
         ],
@@ -1435,7 +1437,7 @@ async def test_prepare_history_for_run_failure_notice_reports_serving_fallback_m
 
     summary_input_budget = next(
         budget
-        for budget in range(1, 10_000)
+        for budget in range(COMPACTION_SUMMARY_MIN_INPUT_TOKENS, 10_000)
         if len(
             build_summary_input(
                 previous_summary=None,
@@ -1462,8 +1464,7 @@ async def test_prepare_history_for_run_failure_notice_reports_serving_fallback_m
         # Holds each summary message.
         limit_history=100,
         summary_input_budget=summary_input_budget,
-        compaction_fallback_model_name="fallback-model",
-        compaction_fallback_summary_input_budget_tokens=summary_input_budget,
+        compaction_fallbacks=(CompactionFallbackCandidate("fallback-model", summary_input_budget, authored=True),),
     )
     # Chunk 1: primary refuses, the fallback serves the retry; chunk 2 then
     # fails hard on the fallback.
@@ -1532,8 +1533,7 @@ async def test_prepare_history_for_run_compacts_on_primary_when_fallback_constru
         # Holds the summary message.
         limit_history=100,
         summary_input_budget=16_000,
-        compaction_fallback_model_name="fallback-model",
-        compaction_fallback_summary_input_budget_tokens=16_000,
+        compaction_fallbacks=(CompactionFallbackCandidate("fallback-model", 16_000, authored=True),),
     )
 
     def _load_model(_config: object, _paths: object, name: str = "default", **_kwargs: object) -> ScriptedSummaryModel:
@@ -1572,10 +1572,10 @@ async def test_prepare_history_for_run_compacts_on_primary_when_fallback_constru
     fallback_warnings = [
         call
         for call in warning_mock.call_args_list
-        if call.args[0] == "Compaction fallback model failed to load; continuing without a fallback"
+        if call.args[0] == "Compaction model failed to load; trying any remaining candidates"
     ]
     assert len(fallback_warnings) == 1
-    assert fallback_warnings[0].kwargs["fallback_model"] == "fallback-model"
+    assert fallback_warnings[0].kwargs["model_name"] == "fallback-model"
     assert not any(isinstance(event, CompactionLifecycleFailure) for event in lifecycle.events)
     persisted = storage.load_session("session-1")
     assert persisted is not None

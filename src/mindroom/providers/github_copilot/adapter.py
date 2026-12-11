@@ -157,8 +157,8 @@ class GitHubCopilotProvider:
         return True
 
     def _superseded(self, request: ModelRequest, session: LiveSession | None) -> LiveSession | None:
-        # A tool-free decision must not retire the conversation's sessions.
-        if disables_tools(request.tool_choice):
+        # A one-off decision or summary must not retire the conversation's sessions.
+        if disables_tools(request.tool_choice) or request.overrides.prompt_cache is False:
             return session
         held = {call["id"] for message in request.messages for call in message.tool_calls or ()}
         stale = SESSIONS.superseded(self._conversation, held)
@@ -187,6 +187,7 @@ class GitHubCopilotProvider:
         rests = False
         closed_early = False
         no_tools = disables_tools(request.tool_choice)
+        keep_idle = self.scope is not None and not no_tools and request.overrides.prompt_cache is not False
         try:
             if session is None or not await self._continue(request, tail, session):
                 system, prompt, attachments = await asyncio.to_thread(
@@ -224,7 +225,7 @@ class GitHubCopilotProvider:
                 if (
                     isinstance(event, TurnCompleted)
                     and answer is not None
-                    and (answer.call_ids or (self.scope is not None and not no_tools))
+                    and (answer.call_ids or keep_idle)
                     and (prefix := prefixes[-1]) is not None
                 ):
                     # Callers may stop reading at completion. Park before handing it over.

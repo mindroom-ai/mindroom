@@ -1120,11 +1120,18 @@ async def test_stopping_during_final_append_drains_write_and_replays_as_no_op(
 
 
 @pytest.mark.asyncio
-async def test_shutdown_during_second_chunk_keeps_first_chunk_and_leaves_compact_queued_for_recovery(
+async def test_shutdown_during_second_chunk_keeps_first_chunk_and_leaves_compact_queued_for_recovery(  # noqa: PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     config, paths = _config(tmp_path, context_window=24_000)
+    observed: list[CompactionHookContext] = []
+
+    @hook(EVENT_COMPACTION_AFTER)
+    async def after(ctx: CompactionHookContext) -> None:
+        observed.append(ctx)
+
+    publish_hook_plugin(config, paths, "archive-compaction", [after])
     runtime = ready_runtime(config, paths)
     _, target = _live_bot(runtime, "docs"), _live_bot(runtime, "code")
     room = _room_with_members(ALICE, target.matrix_id.full_id, room_id=ROOM)
@@ -1139,13 +1146,14 @@ async def test_shutdown_during_second_chunk_keeps_first_chunk_and_leaves_compact
             model="test-model",
             model_provider="openai",
             messages=[
-                Message(role="user", content="alpha " * 3_500),
+                Message(role="user", content=f"{run_id}: " + "alpha " * 3_500),
                 Message(role="assistant", content="beta " * 1_000),
             ],
             metadata={MATRIX_EVENT_ID_METADATA_KEY: event_id},
         )
         for run_id, event_id in (("chunk-run-1", "$r1"), ("chunk-run-2", "$r2"))
     ]
+    first_run, second_run = session.runs
     storage = _storage(config, paths, "code")
     seed_session(storage, session)
 
@@ -1195,6 +1203,10 @@ async def test_shutdown_during_second_chunk_keeps_first_chunk_and_leaves_compact
         if "m.new_content" in call.kwargs["content"]
     ]
     assert not any((edit.get("io.mindroom.compaction") or {}).get("status") == "success" for edit in edits)
+    [first_event] = observed
+    assert first_event.compaction_summary == "chunk 1 summary"
+    assert first_event.compacted_run_count == 1
+    assert [line.text for line in first_event.transcript] == [msg.get_content_string() for msg in first_run.messages]
 
     # Restart/reload recovery sees the still-queued intent and finishes compacting chunk 2.
     replacement = _live_bot(target.orchestrator, "code")
@@ -1208,6 +1220,10 @@ async def test_shutdown_during_second_chunk_keeps_first_chunk_and_leaves_compact
     assert loaded_after.summary is not None
     assert loaded_after.summary.text == "recovered chunk 2 summary"
     assert loaded_after.runs == []
+    _, second_event = observed
+    assert second_event.compaction_summary == "recovered chunk 2 summary"
+    assert second_event.compacted_run_count == 1
+    assert [line.text for line in second_event.transcript] == [msg.get_content_string() for msg in second_run.messages]
 
 
 @pytest.mark.parametrize(("total", "history"), [(True, 0), (1000, False)])

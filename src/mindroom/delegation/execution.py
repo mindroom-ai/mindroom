@@ -476,6 +476,7 @@ async def _execute_child(  # noqa: C901, PLR0911 - fresh and retained turns shar
         model_name=child.model_name,
         storage=RunStorage(store, session, child_scope(child)),
         user_id=identity.requester_id,
+        execution_identity=identity,
         # A job asks for its child's approvals and resumes each paused row once, so nothing settles from that row and
         # the resume checkpoints as the child's fresh run does: a crash then keeps its work for its continuation.
         checkpoints=job_owns_execution(),
@@ -490,7 +491,6 @@ async def _execute_child(  # noqa: C901, PLR0911 - fresh and retained turns shar
             run_child,
             child,
             persisted,
-            identity=identity,
             refresh_scheduler=refresh_scheduler,
             approval_calls=approval_calls,
         )
@@ -649,7 +649,6 @@ async def _continue_child(
     child: DelegationChild,
     persisted: RunRecord,
     *,
-    identity: ToolExecutionIdentity,
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     approval_calls: Sequence[ApprovalCall],
 ) -> RunRecord:
@@ -663,7 +662,7 @@ async def _continue_child(
         run_child=run_child,
         config=runner.config,
         runtime_paths=runner.runtime_paths,
-        execution_identity=identity,
+        execution_identity=runner.execution_identity,
         delegation_depth=child.depth,
         refresh_scheduler=refresh_scheduler,
         approval_calls=driver_calls,

@@ -422,7 +422,40 @@ def test_load_summarizer_uses_reloaded_principal_caps(runtime_paths: RuntimePath
         )
         if blocked == "backup":
             assert summarizer.model.name == "primary"
-            assert summarizer.fallback is None
+            assert not summarizer.fallbacks
+
+
+def test_summary_skips_bound_active_fallback_when_policy_scope_narrows(runtime_paths: RuntimePaths) -> None:
+    """A provider built under a wider cap is not a grant to reuse it for compaction."""
+    config = Config.model_validate(
+        {
+            "agents": {"agent": {"display_name": "Agent", "model": "active"}},
+            "defaults": {"compaction": {"model": "summary"}},
+            "models": {
+                "active": {"provider": "openai", "id": "test-active", "context_window": 48_000, "tags": ["cloud"]},
+                "summary": {"provider": "openai", "id": "test-summary", "context_window": 48_000, "tags": ["local"]},
+            },
+        },
+    )
+    active = registry.build_model_provider(config, runtime_paths, "active")
+    inputs = resolve_history_preparation_inputs(
+        config=config,
+        history_settings=config.resolve_scope("agent").history_settings,
+        active_model_name="active",
+    )
+    with _narrow_ai_policy_scope(["local"], label="delegated scope"):
+        summarizer = load_summarizer(
+            inputs.execution_plan,
+            inputs.history_settings,
+            config=config,
+            runtime_paths=runtime_paths,
+            session_id="session",
+            scope=HistoryScope(kind="agent", scope_id="agent"),
+            on_usage=None,
+            active_model=active,
+        )
+    assert summarizer.model.name == "summary"
+    assert not summarizer.fallbacks
 
 
 @pytest.mark.asyncio
