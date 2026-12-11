@@ -56,6 +56,7 @@ class BudgetRecovery:
         *,
         prior_spend_usd: float = 0.0,
         prior_cost_unknown: bool = False,
+        prior_unreadable: bool = False,
         standalone: bool = False,
     ) -> None:
         """Bind one scope, without charging its durable floor to an enclosing caller."""
@@ -84,6 +85,7 @@ class BudgetRecovery:
             standalone=standalone or dedicated,
             prior_spend_usd=prior_spend_usd,
             prior_cost_unknown=prior_cost_unknown,
+            prior_unreadable=prior_unreadable,
             dedicated=dedicated,
         )
         if run.job_id is not None and has_outer_cap:
@@ -155,7 +157,7 @@ class BudgetRecovery:
         """Read all checkpoints before exposing any recovered binding to another agent."""
         # The managed agent runtime is published only after it loads its retained jobs.
         runtime = self.engine.agents()
-        recovered: list[tuple[WorkflowRun, float, bool, bool, list[BudgetCheckpoint]]] = []
+        recovered: list[tuple[WorkflowRun, float, bool, bool, bool, list[BudgetCheckpoint]]] = []
         for run in await asyncio.to_thread(self._tree, root):
             if run.run_id in self.bindings:
                 continue
@@ -163,6 +165,7 @@ class BudgetRecovery:
             nodes = await asyncio.to_thread(self.store.nodes, run.run_id, light=True)
             summary, spend, floor_unknown = await asyncio.to_thread(self._floor, run)
             unknown = floor_unknown
+            unreadable = False
             checkpoints = []
             for node in nodes:
                 if node.stale or node.state not in LIVE_NODE_STATES or node.handle is None or node.handle.kind != "job":
@@ -172,10 +175,11 @@ class BudgetRecovery:
                     raise DelegationPendingError(msg)
                 retained = await runtime.budget_checkpoints(node, summary)
                 if retained is None:
-                    unknown = True
+                    unknown = unreadable = True
                 else:
+                    unreadable |= any(cp.unreadable for cp in retained)
                     checkpoints.extend(retained)
-            recovered.append((run, spend, floor_unknown, unknown, checkpoints))
+            recovered.append((run, spend, floor_unknown, unknown, unreadable, checkpoints))
 
         def latest_floors() -> list[tuple[WorkflowRun, tuple[float, bool]]]:
             runs = (self.store.get_run(old.run_id) for old, *_ in recovered)
@@ -189,8 +193,8 @@ class BudgetRecovery:
         ):
             msg = "A workflow moved while recovering its budget."
             raise DelegationPendingError(msg)
-        for run, spend, _, unknown, _ in recovered:
-            self.bind(run, caller, prior_spend_usd=spend, prior_cost_unknown=unknown)
+        for run, spend, _, unknown, unreadable, _ in recovered:
+            self.bind(run, caller, prior_spend_usd=spend, prior_cost_unknown=unknown, prior_unreadable=unreadable)
         for run, *_, checkpoints in recovered:
             if (binding := lookup_workflow_budget_binding(run.run_id)) is not None:
                 for checkpoint in checkpoints:
@@ -297,7 +301,8 @@ class BudgetRecovery:
             return await self._refuse(run, budget, cap_parent, limit, shared=True)
         if (limit := check_budget.child_admission_limit(key)).remaining_usd <= 0:
             return await self._refuse(run, check_budget, key, limit)
-        return _UNVERIFIED_APPROVAL if any(cp.unreadable for cp in relevant) else NodeAdmission(budget, cap_parent)
+        unreadable = any(cp.unreadable for cp in relevant) or (budget is not None and budget.has_unreadable_spend())
+        return _UNVERIFIED_APPROVAL if unreadable else NodeAdmission(budget, cap_parent)
 
     def _require_runtime(self, job_id: str | None) -> None:
         if job_id is not None and (

@@ -189,6 +189,7 @@ class RunCostBudget:
         self._active: set[str] = set()
         self._wrapped: dict[str, BudgetLimit] = {}
         self._unknown_sources: set[_SpendSource] = set()
+        self._unreadable_scopes: set[str] = set()
         self._observed_total_usd: float | None = None
 
     def for_send(self, max_cost_usd: float | None, child_budget_fraction: float) -> RunCostBudget:
@@ -259,6 +260,7 @@ class RunCostBudget:
         standalone: bool = False,
         prior_spend_usd: float = 0.0,
         prior_cost_unknown: bool = False,
+        prior_unreadable: bool = False,
         dedicated: bool = False,
     ) -> None:
         """Track workflow charges and any shared cap without claiming a fair-share branch."""
@@ -269,6 +271,8 @@ class RunCostBudget:
                     budget._workflow_floors[scope_key] = prior_spend_usd
                 if prior_cost_unknown:
                     budget._unknown_sources.add(("workflow", scope_key))
+                if prior_unreadable:
+                    budget._unreadable_scopes.add(scope_key)
                 if dedicated:
                     # The root floor already includes settled spend in its nested runs.
                     budget._dedicated_floor_usd = prior_spend_usd
@@ -276,6 +280,20 @@ class RunCostBudget:
                     budget._parents[scope_key] = parent
                 if explicit_cap_usd is not None:
                     budget._explicit_caps[scope_key] = explicit_cap_usd
+
+    def mark_unreadable(self, key: str) -> None:
+        """Retain a failed checkpoint read in every ledger sharing its spend."""
+        for budget, _ in self._ledgers():
+            with budget._lock:
+                budget._unreadable_scopes.add(key)
+
+    def has_unreadable_spend(self) -> bool:
+        """Check for storage loss, not merely missing pricing."""
+        for ledger, _ in self._ledgers():
+            with ledger._lock:
+                if ledger._unreadable_scopes:
+                    return True
+        return False
 
     def restore_child_receipts(
         self,

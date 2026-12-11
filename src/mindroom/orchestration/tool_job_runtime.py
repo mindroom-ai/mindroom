@@ -615,18 +615,22 @@ class ToolJobRuntimeCoordinator:
                 error = self._task.exception()
                 if error is not None:
                     logger.error("Tool job worker stopped; restarting", error=str(error))
-            try:
-                await self._recover(runtime)
-            except JobRecoveryBlockedError:
-                logger.warning("Tool job recovery blocked; retrying in worker")
+            await self._recover(runtime)
             self._task = asyncio.create_task(self._run(), name="tool_job_worker")
         runtime.changed.set()
 
     async def _recover(self, runtime: ToolJobRuntime) -> None:
-        if not self._recovered:
-            await runtime.recover()
-            self._recovered = True
-            register_background_runtime(self.runtime_paths, runtime)
+        while not self._recovered:
+            runtime.changed.clear()
+            try:
+                await runtime.recover()
+            except JobRecoveryBlockedError:
+                logger.warning("Tool job recovery blocked; retrying")
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(runtime.changed.wait(), timeout=_RETRY_SECONDS)
+            else:
+                self._recovered = True
+                register_background_runtime(self.runtime_paths, runtime)
 
     async def quiesce(self) -> None:
         """Stop the worker and execution while live response owners finish their receipts."""
@@ -686,7 +690,6 @@ class ToolJobRuntimeCoordinator:
     async def _reconcile(self) -> None:
         """Stop revoked work, continue what a restart stopped, publish live jobs, and admit follow-ups."""
         runtime = self.runtime
-        await self._recover(runtime)
         await runtime.cancel_revoked(
             grant_snapshot=self._revocation_snapshot if self.stable_config_snapshots else None,
             cache_allowed=_cache_revocation_grant,

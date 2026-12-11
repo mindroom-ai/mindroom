@@ -31,6 +31,7 @@ from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
 from tests.fakes.scripted_model import answer, calls, tool_call, usage
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.tool_job_helpers import (
     _JOB_CARD_PRINCIPAL,
     FakeApprovalTransport,
@@ -195,11 +196,14 @@ async def test_paused_child_run_survives_a_graceful_restart_and_a_kill(gated: Wo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True], ids=["recovers", "shutdown"])
 async def test_cold_job_recovery_defers_a_locked_approval_checkpoint(
     gated: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    cancel: bool,
 ) -> None:
-    """A busy checkpoint during the first cold job pass must not end the paused job or deny its approval."""
+    """Startup cannot admit replay until the runtime has recovered, and can shut down while it waits."""
     cards: _Cards = gated.cards  # type: ignore[attr-defined]
     gated.child_script(calls(tool_call("append", "held", line="approved")))
     await gated.submit("@0", "agent", _PROMPT)
@@ -213,20 +217,33 @@ async def test_cold_job_recovery_defers_a_locked_approval_checkpoint(
     error = sqlite3.OperationalError("database is busy")
     error.sqlite_errorcode = sqlite3.SQLITE_BUSY
     locked = Mock(side_effect=error)
+    sync_task = asyncio.create_task(coordinator.sync())
     try:
         with monkeypatch.context() as patch:
             patch.setattr(recovery, "probe_child_storage", locked)
-            await coordinator.sync()
-            await gated.until(lambda: locked.call_count >= 2)  # The worker also tried while it was busy.
+            await gated.until(lambda: locked.call_count >= 1)
+            coordinator.runtime.changed.set()
+            await gated.until(lambda: locked.call_count >= 2)
+            assert not sync_task.done()
             assert get_background_runtime(paths) is None
             assert cards.saved() == before
+            if cancel:
+                sync_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await sync_task
+                assert get_background_runtime(paths) is None
+                assert cards.saved() == before
+                return
         coordinator.runtime.changed.set()
-        await gated.until(lambda: get_background_runtime(paths) is coordinator.runtime)
+        await asyncio.wait_for(sync_task, timeout=SETTLE_TIMEOUT_SECONDS)
+        assert get_background_runtime(paths) is coordinator.runtime
         [job] = coordinator.runtime.awaiting_continuation()
         assert (job.job_id, job.status) == (job_id, "awaiting_approval")
         assert cards.saved() == before
         assert gated.counting_tool.lines == []
     finally:
+        sync_task.cancel()
+        await asyncio.gather(sync_task, return_exceptions=True)
         await coordinator.stop()
 
 

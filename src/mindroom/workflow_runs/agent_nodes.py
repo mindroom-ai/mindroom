@@ -19,10 +19,7 @@ from mindroom.ai_run_metadata import merge_usage, prior_usage_by_run, turn_usage
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.budgets.limits import validate_max_cost_usd
 from mindroom.budgets.pricing import model_prices, price_provider_calls, price_run_usage
-from mindroom.budgets.run_budget import (
-    BudgetLimit,
-    run_cost_budget_scope,
-)
+from mindroom.budgets.run_budget import BudgetLimit, lookup_workflow_budget_binding, run_cost_budget_scope
 from mindroom.delegation.background import DELEGATION_VETOED_KEY, delegation_child
 from mindroom.delegation.cost import SubagentCost, received_delegation_ids, stored_direct_runs, stored_receipts
 from mindroom.delegation.execution import delegation_call_job
@@ -276,7 +273,7 @@ class AgentRuntime:
                 sub_key in posted or (node.key, node.generation, str(own_key)) in summary.inclusive_turn_keys
             ):
                 continue
-            turn, record = await read_child_checkpoint(saved, self.config, self.paths, latest=final)
+            turn, record, unreadable = await read_child_checkpoint(saved, self.config, self.paths, latest=final)
             key = turn.delegation_id if final else turn.run_id
             retained_receipts_usd = None
             if record is None:
@@ -298,7 +295,7 @@ class AgentRuntime:
                     own_posted,
                     sub_key in posted,
                     retained_receipts_usd=retained_receipts_usd,
-                    unreadable=record is None,
+                    unreadable=unreadable,
                 ),
             )
         return checkpoints
@@ -841,6 +838,8 @@ async def _read_claimed_job(
         # A failed read does not acknowledge the outcome. The authorized job snapshot can still price a lower bound.
         await runtime.jobs.release_wait(job.job_id, claim)
         if isinstance(exc, checkpoint_read_errors()):
+            if (binding := lookup_workflow_budget_binding(node.run_id)) is not None:
+                binding.budget.mark_unreadable(run.budget_scope_key)
             logger.exception("workflow_agent_outcome_unreadable", run_id=node.run_id, key=node.key)
             usage = unreadable_turn_usage(node, child=delegation_child(job), attempt=_final_attempt(job, run, node))
             if job.status in ("cancelled", "failed") and job.adapter.get(_WORKFLOW_TIMED_OUT_KEY) is True:

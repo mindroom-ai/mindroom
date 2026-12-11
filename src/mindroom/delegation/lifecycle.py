@@ -264,7 +264,7 @@ class ChildRunObservation:
         limit = budget.child_admission_limit(self.child.delegation_id)
         if limit.remaining_usd <= 0:
             return limit, False
-        return (None, False) if unreadable else None
+        return (None, False) if unreadable or budget.has_unreadable_spend() else None
 
     def owns(self, record: AnyRunRecord | None) -> TypeGuard[RunRecord]:
         """Return whether a record is of the child's current run and session, the run this context streams."""
@@ -671,7 +671,10 @@ async def _price_child(
         logger.exception("prior_provider_calls_unavailable", session_id=child.session_id)
         earlier_calls = None
     tokens, own_usd, own_unknown = child_own_usage(response, config, earlier_calls=earlier_calls or ())
+    budget = current_run_cost_budget()
     if earlier_calls is None:
+        if budget is not None:
+            budget.mark_unreadable(child.delegation_id)
         # Without a complete read, the paused snapshot is a floor, not a replacement for recovered spend.
         if child.cost_usd is not None:
             retained_own = max(0.0, child.cost_usd - (child.subagents_cost_usd or 0.0))
@@ -685,8 +688,7 @@ async def _price_child(
     child.cost_usd = sum(known) if known else None
     child.own_cost_unknown = own_unknown
     child.subagents_cost_unknown |= received.unknown
-    observation, budget = running_child_run(), current_run_cost_budget()
-    if observation is not None and observation.child is child:
+    if (observation := running_child_run()) is not None and observation.child is child:
         observation.earlier_calls = earlier_calls or ()
         if budget is not None:
             budget.record_spend(child.delegation_id, own_usd, is_child=True, unknown=own_unknown)

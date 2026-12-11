@@ -269,6 +269,7 @@ async def test_read_child_never_creates_a_missing_link_target(tmp_path: Path, en
             await read_child_run(child, config, paths)
     else:
         assert await read_child_run(child, config, paths) is None
+        assert await read_child_checkpoint(child, config, paths, latest=False) == (child, None, False)
     assert not (tmp_path / "missing").exists()
 
 

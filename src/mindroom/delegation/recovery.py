@@ -164,15 +164,15 @@ async def read_child_checkpoint(
     paths: RuntimePaths,
     *,
     latest: bool,
-) -> tuple[DelegationChild, RunRecord | None]:
-    """Read an unfinished turn's billable record, falling back to its retained snapshot on storage loss."""
+) -> tuple[DelegationChild, RunRecord | None, bool]:
+    """Read the billable record, distinguishing a missing run from a failed checkpoint read."""
     try:
         with retry_checkpoint_read():
             if latest:
                 child = await load_retained_subagent_turn(child, paths) or child
-            return child, await read_child_run(child, config, paths, include_predecessor_calls=True)
+            return child, await read_child_run(child, config, paths, include_predecessor_calls=True), False
     except checkpoint_read_errors():
-        return child, None
+        return child, None, True
 
 
 async def read_child_run(
