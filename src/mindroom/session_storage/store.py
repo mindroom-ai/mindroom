@@ -31,7 +31,6 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 from urllib.parse import quote
 from uuid import uuid4
 
-from mindroom.constants import RECEIVED_DELEGATIONS_KEY
 from mindroom.delegation.cost import receipts_metadata, received_delegation_ids, stored_receipts, subagent_cost_metadata
 from mindroom.history.types import HistoryScope, ScopeSummary, history_scope_state_from_metadata, owner_scope
 from mindroom.llm.message_meta import ModelProvenance
@@ -41,6 +40,7 @@ from mindroom.llm.usage import HelperUsage, RequestUsage, RunMetrics
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY
 from mindroom.path_confinement import OS_NOISE_ENTRY_NAMES, read_regular_file_within_root
 from mindroom.postgres_utils import run_with_retry
+from mindroom.run_metadata_keys import RECEIVED_DELEGATIONS_KEY
 from mindroom.session_storage.activity import SessionActivity, notify_session_activity
 from mindroom.session_storage.codec import (
     RunColumns,

@@ -162,7 +162,7 @@ class MindRoomLLMClient(LLMClient):
                 raise ValueError(msg)
             target = current_usage_target()
             identity = target.execution_identity if target is not None else None
-            provider = provider_registry.build_model_provider(
+            provider = await provider_registry.abuild_model_provider(
                 config,
                 self._runtime_paths,
                 model_name,

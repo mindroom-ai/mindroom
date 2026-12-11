@@ -13,7 +13,6 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.automations.steps import is_automation_hook_source
-from mindroom.constants import HOOK_SOURCE_RUN_METADATA_KEY, TURN_INTENT_RUN_METADATA_KEY
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
 from mindroom.history.run_checkpoint import FAILED_TURN_NOTE, STOPPED_BY_USER_NOTE, is_recovered_run
 from mindroom.history.run_visibility import is_model_history_visible_run
@@ -22,6 +21,7 @@ from mindroom.hooks.enrichment import strip_enrichment_blocks
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message, is_consumable_runtime_event, is_media_follow_up, is_queued_notice_message
 from mindroom.prompt_message_tags import parse_msg_tags
+from mindroom.run_metadata_keys import HOOK_SOURCE_RUN_METADATA_KEY, TURN_INTENT_RUN_METADATA_KEY
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_restrictions import extract_derived_turn_restrictions
 

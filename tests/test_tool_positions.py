@@ -19,15 +19,6 @@ from mindroom import reply_lifecycle as rl
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.matrix import MindRoomUserConfig
-from mindroom.constants import (
-    DURABLE_DELIVERY_ID_KEY,
-    INLINE_MEDIA_CONTENT_KEY,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_PENDING,
-    STREAM_STATUS_STREAMING,
-    STREAM_VISIBLE_BODY_KEY,
-)
 from mindroom.custom_tools.matrix_conversation_operations import _message_payload
 from mindroom.custom_tools.matrix_user_reads import _message_lines
 from mindroom.delivery_gateway import SendTextRequest, _reply_row_wire_content
@@ -73,6 +64,15 @@ from mindroom.matrix.room_history_reads import (
     missing_outbox_delivery_copy_indices_via_room_messages,
 )
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
+from mindroom.matrix_content_keys import (
+    DURABLE_DELIVERY_ID_KEY,
+    INLINE_MEDIA_CONTENT_KEY,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_PENDING,
+    STREAM_STATUS_STREAMING,
+    STREAM_VISIBLE_BODY_KEY,
+)
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnGate, MidTurnOutcome, QueuedMessage
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage

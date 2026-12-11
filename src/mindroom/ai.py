@@ -32,7 +32,7 @@ from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE, reply_ended_for_follow_up
 from mindroom.approval.resume import resume_from_session
 from mindroom.budgets.pricing import model_prices
 from mindroom.config.resolution import memory_backend as agent_memory_backend
-from mindroom.constants import CLAUDE_CODE_PARKED_TTL_SECONDS, GOAL_START_INVOCATION_METADATA_KEY
+from mindroom.constants import CLAUDE_CODE_PARKED_TTL_SECONDS
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.execution import delegation_call_job, drive_delegation_stream
 from mindroom.delegation.lifecycle import (
@@ -117,6 +117,7 @@ from mindroom.response_turn import (
     stream_response_turn,
     stream_with_llm_request_log_context,
 )
+from mindroom.run_metadata_keys import GOAL_START_INVOCATION_METADATA_KEY
 from mindroom.run_storage import (
     RunStorage,
     TerminalRecord,
@@ -1016,8 +1017,7 @@ async def _turn_model_and_provider(
     reusable_build = ctx.reusable_build
     if reusable_build is not None and reusable_build.model_name in (None, runtime_model.model_name):
         return runtime_model, reusable_build.spec.model, reusable_build
-    provider = await asyncio.to_thread(
-        provider_registry.build_model_provider,
+    provider = await provider_registry.abuild_model_provider(
         config,
         runtime_paths,
         runtime_model.model_name,

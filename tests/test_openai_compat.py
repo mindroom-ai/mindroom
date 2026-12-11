@@ -48,7 +48,7 @@ from starlette.requests import ClientDisconnect
 from structlog.testing import capture_logs
 
 import mindroom.memory.file_backend as file_memory_module
-from mindroom import constants
+from mindroom import constants, run_metadata_keys
 from mindroom.agent_loop.output_limit import _CUT_OFF_TOOL_CALL_RESULT
 from mindroom.agents import create_agent
 from mindroom.ai import TurnResult
@@ -926,7 +926,7 @@ class TestChatCompletions:
             text="Hello!",
             completed=CompletedAttempt(
                 build_run_metadata=lambda: {
-                    constants.AI_RUN_METADATA_KEY: {
+                    run_metadata_keys.AI_RUN_METADATA_KEY: {
                         "usage": {"input_tokens": 1200, "output_tokens": 34, "total_tokens": 1234},
                     },
                 },
@@ -4007,7 +4007,7 @@ class TestTeamCompletion:
         [run] = runs
         assert [message.content for message in run.messages] == ["Build a feature"]
         assert run.ctx.metadata is not None
-        assert run.ctx.metadata[constants.AI_RUN_METADATA_KEY]["prepared_context"]["tokens"] == 321
+        assert run.ctx.metadata[run_metadata_keys.AI_RUN_METADATA_KEY]["prepared_context"]["tokens"] == 321
 
     def test_a_team_member_s_tool_calls_belong_to_the_team_s_stored_conversation(
         self,
@@ -4340,7 +4340,7 @@ class TestTeamCompletion:
         [run] = runs
         assert [message.content for message in run.messages] == ["Build it"]
         assert run.ctx.metadata is not None
-        assert run.ctx.metadata[constants.AI_RUN_METADATA_KEY]["prepared_context"]["tokens"] == 456
+        assert run.ctx.metadata[run_metadata_keys.AI_RUN_METADATA_KEY]["prepared_context"]["tokens"] == 456
 
     @pytest.mark.parametrize("stream", [True, False])
     def test_a_team_completion_keeps_execution_identity_for_its_whole_run(
@@ -5053,7 +5053,7 @@ class TestTeamCompletion:
         assert metadata is not None
         # The run records no route settings: nothing reads them, and the request log keeps them.
         assert {"tools_schema", "model_params"}.isdisjoint(metadata)
-        assert metadata[constants.AI_RUN_METADATA_KEY]["compaction"]["decision"] == "none"
+        assert metadata[run_metadata_keys.AI_RUN_METADATA_KEY]["compaction"]["decision"] == "none"
 
     @pytest.mark.parametrize(
         ("mode", "expected"),

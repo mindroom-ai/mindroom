@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import ast
 import gzip
+import hashlib
 import json
 import math
 import os
@@ -27,12 +28,25 @@ _SCHEMA_VERSION = 3
 _SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _CONFTEST = "tests/conftest.py"
 _FIXTURE_PLUGINS = "tests/pytest_fixtures/*"
+# Digests of fixture-local module initialization (see _conftest_init_digest).
+# Re-audit before updating: even a new import, decorator or default can run global code.
+# uv run --python 3.13 python -c 'import ast, sys; from scripts.testing import pytest_plan as p; print(p._conftest_init_digest(ast.parse(sys.stdin.buffer.read())))' < tests/api/conftest.py
+_SCOPED_SUBDIR_CONFTESTS = {
+    "tests/api/conftest.py": "0fe7d4cccc0adb45e89e6e9c015722825132d265c53fd79bfbe11b993cd9a7e3",
+    "tests/egress_broker/conftest.py": "98c1de0ccb035d5c89372986679fefecd47086ea4cb52f7ec70d736a5554cb0d",
+    "tests/matrix/conftest.py": "779110b14134bec10aaf7edc17b3ff338ad65e6701816830204310f3ec5992ad",
+    "tests/providers/claude_code/conftest.py": "d9f00d94284e30c6594726bf3cc575b772b301680dcc3dd14543eccf861dcd24",
+    "tests/providers/github_copilot/conftest.py": "a4f2509d99087b93fc23827c3bce9724c7203d76e4f9e3940f19129c444c0cd5",
+    "tests/slack/conftest.py": "d9091ca6a0f8f7d318895f588d54c1044ad53f76573fc63ea8e40a7837b39304",
+    "tests/terminal/conftest.py": "399996b1b02316745c4afc91e1d69c37ced1f0066b4c6b90375656ae892a12c5",
+}
 _GLOBAL = {
     "pyproject.toml",
     "uv.lock",
     ".python-version",
     ".github/workflows/pytest.yml",
     _CONFTEST,
+    "scripts/testing/__init__.py",  # Runs when pytest imports the probe plugin.
     "scripts/testing/pytest_plan.py",
     "scripts/testing/pytest_probe.py",
     "hatch_build.py",
@@ -45,9 +59,15 @@ _DOCS_CHECKS = """
     tests/test_tools_metadata.py tests/slack/test_manifest_docs.py
 """
 _PATH_RULES = {
+    "README.md": "tests/test_docs_links.py tests/test_release_workflow.py tests/test_ci_test_shards.py",
     "docs/*": _DOCS_CHECKS,
     "zensical.toml": _DOCS_CHECKS,
     "AGENTS.md": "tests/test_agents_md.py",
+    "evals/code_mode/*": "tests/evals/test_code_mode.py tests/test_reexport_ratchet.py",
+    "evals/memory_recall/*": """
+        tests/evals/test_memory_recall_*.py tests/test_prompt_cache_review.py tests/test_reexport_ratchet.py
+    """,
+    "evals/tool_calling/*": "tests/evals/test_tool_calling.py tests/test_reexport_ratchet.py",
     "tach.toml": """
         tests/test_config_discovery.py tests/test_matrix_write_boundary.py tests/test_package_boundaries.py
         tests/test_tach_*.py tests/test_tool_system_facade_boundaries.py
@@ -58,6 +78,9 @@ _PATH_RULES = {
         tests/api/test_egress_credentials_api.py
     """,
     "macos/*": "tests/test_desktop_native_packaging.py tests/test_release_metadata_push.py tests/test_release_workflow.py",
+    "tailnet-gateway/*": """
+        tests/api/test_tailnet_ssh_gateway_api.py tests/test_ci_release_dispatch.py tests/test_tailnet_ssh_headscale_e2e.py
+    """,
     "saas-platform/*": """
         tests/test_mindroom_dockerfiles.py tests/test_release_workflow.py tests/test_update_api_keys_script.py
         tests/test_ci_workflow_permissions.py
@@ -84,6 +107,34 @@ _PATH_RULES = {
         tests/test_update_api_keys_script.py tests/test_reexport_ratchet.py
     """,
     "scripts/smoke_*.py": "tests/test_smoke_*.py tests/test_reexport_ratchet.py tests/test_model_defaults.py",
+    "scripts/testing/*": """
+        tests/test_import_graph.py tests/test_live_matrix_*.py tests/test_model_defaults.py tests/test_prompt_cache_review.py
+        tests/test_reexport_ratchet.py tests/test_tool_call_benchmark.py tests/test_tool_dependencies.py
+        tests/test_worker_computer_acceptance.py
+    """,
+    "scripts/utilities/*": """
+        tests/test_create_server_emoji_room.py tests/test_import_slack_emoji.py tests/test_model_defaults.py
+        tests/test_reexport_ratchet.py tests/test_repair_nested_sidecars.py
+    """,
+    "scripts/sync_config.py": "tests/test_model_defaults.py tests/test_reexport_ratchet.py",
+    "scripts/check_vulture.py": """
+        tests/test_vulture_whitelist.py tests/test_model_defaults.py tests/test_reexport_ratchet.py
+    """,
+    "scripts/check_schema_usage.py": "tests/test_model_defaults.py tests/test_reexport_ratchet.py",
+    "scripts/local_mindroom_provisioning_service.py": """
+        tests/test_local_mindroom_provisioning_service.py tests/test_cli_setup_matrix.py
+        tests/test_model_defaults.py tests/test_reexport_ratchet.py
+    """,
+    "scripts/local_mindroom_provisioning_service.nix": "tests/test_local_mindroom_provisioning_service.py",
+    "scripts/test-worker-computer.py": """
+        tests/test_worker_computer_acceptance.py tests/test_model_defaults.py tests/test_reexport_ratchet.py
+    """,
+    "scripts/README.md": "tests/test_live_matrix_fuzz.py",
+    ".github/plugin-fleet.json": "tests/test_plugin_check.py",
+    ".github/scripts/*": """
+        tests/test_check_dependency_licenses.py tests/test_commit_attribution.py tests/test_config_schema.py
+        tests/test_generate_skill_references.py tests/test_release_metadata_push.py tests/test_tool_dependencies.py
+    """,
     ".github/workflows/*": "tests/test_ci_*.py tests/test_release_*.py tests/test_desktop_native_packaging.py",
     "skills/mindroom-docs/*": """
         tests/test_skills.py tests/test_script_docs.py tests/test_skill_learning.py tests/test_cli_config.py
@@ -92,6 +143,29 @@ _PATH_RULES = {
     "vulture_whitelist.py": "tests/test_vulture_whitelist.py",
     "src/mindroom/tools_metadata.json": "tests/test_tools_metadata.py tests/test_model_defaults.py tests/test_hatch_build.py",
     "src/mindroom/desktop/browser_extension/*": "tests/test_desktop_*.py tests/test_hatch_build.py",
+    # The first matching pattern wins: keep both exact Dockerfile rules above the deploy glob.
+    "local/instances/deploy/Dockerfile.mindroom": """
+        tests/test_mindroom_dockerfiles.py tests/test_worker_browser_proxy.py
+        tests/test_local_instance_deploy.py tests/test_kind_build_load_images.py tests/test_live_matrix_fuzz.py
+    """,
+    "local/instances/deploy/Dockerfile.mindroom-minimal": """
+        tests/test_mindroom_dockerfiles.py tests/test_kind_build_load_images.py tests/test_live_matrix_fuzz.py
+    """,
+    "local/instances/deploy/*": """
+        tests/test_local_instance_deploy.py tests/test_local_bridge_instructions.py tests/test_live_matrix_fuzz.py
+    """,
+    "justfile": "tests/test_local_matrix_reset.py tests/test_live_matrix_fuzz.py",
+    "tests/live_frames/fixtures/live-frames-v1.json": "tests/live_frames/test_frames.py",
+    "tests/live_frames/fixtures/subagent-frames-v1.json": "tests/live_frames/test_subagents.py",
+    "tests/live_frames/fixtures/live-markdown-parity-v1.json": "tests/live_frames/test_markdown_parity.py",
+    "tests/fixtures/helper_usage_rows.json": "tests/test_helper_usage_rows.py",
+    "tests/fixtures/thread-workflow-cases.json": "tests/test_thread_workflow.py",
+    "tests/fixtures/tool-positions-v1.json": """
+        tests/test_conversation_hydration.py tests/test_matrix_api_tool.py tests/test_matrix_message_tool.py
+        tests/test_matrix_user_tool.py tests/test_response_delivery_gateway.py tests/test_thread_export_projected_history.py
+        tests/test_thread_move_tool.py tests/test_tool_positions.py
+    """,
+    "tests/fixtures/dedicated_worker_launch/*": "tests/test_dedicated_worker_launch_goldens.py",
     "tests/fixtures/agno_parity/*": """
         tests/agent_loop/test_*.py tests/api/test_connections_model_accounts.py tests/llm/test_codecs.py
         tests/providers/test_*.py tests/teams/test_prompt_parity.py tests/test_agent_system_prompt.py
@@ -99,6 +173,9 @@ _PATH_RULES = {
         tests/test_history_replay_planning.py tests/test_knowledge_goldens.py tests/test_openai_compat_goldens.py
         tests/test_request_size.py tests/tool_system/test_*.py
     """,
+    # Pre-commit has its own workflow; the live workflow guide is human-facing only.
+    ".pre-commit-config.yaml": "",
+    "tests/workflow_live/README.md": "",
 }
 _NON_TEST_MODULES = frozenset({"tests/test_helpers.py"})
 _TESTS_314 = {
@@ -107,6 +184,11 @@ _TESTS_314 = {
     "tests/test_tool_hooks.py",
     "tests/test_tool_output_files.py",
 }
+# AWS Spot measurements from run 48641864556; pytest time summed across six 16-vCPU jobs.
+_JOB_OVERHEAD_S = 30.0
+_FULL_SUITE_16VCPU_PYTEST_S = 1110.0
+_TARGET_WALL_S = 220.0
+_MIN_BILLED_S = 60.0
 
 
 def _files(root: Path, folder: str, pattern: str) -> set[str]:
@@ -186,7 +268,7 @@ def _changed(root: Path, base: str, head: str) -> set[str]:
     return set(os.fsdecode(_git(root, "diff", "--name-only", "--no-renames", "-z", base, head, "--")).split("\0")[:-1])
 
 
-def _changes(root: Path, event: str, before: str, head: str, map_sha: str) -> set[str]:
+def _changes(root: Path, event: str, before: str, head: str, map_sha: str) -> tuple[set[str], set[str]]:
     head = _commit(root, head)
     if head != _commit(root, "HEAD"):
         msg = "Diff head is not checked out"
@@ -203,7 +285,9 @@ def _changes(root: Path, event: str, before: str, head: str, map_sha: str) -> se
         _git(root, "merge-base", "--is-ancestor", base, head)
     _git(root, "merge-base", "--is-ancestor", map_sha, base)
     changed = _changed(root, base, head)
-    return changed if map_sha == base else changed | _changed(root, map_sha, base)
+    if map_sha != base:
+        changed |= _changed(root, map_sha, base)
+    return changed, {map_sha, base, head}
 
 
 def _module(path: str) -> str:
@@ -496,6 +580,49 @@ def _parse_python(source: bytes, path: str) -> tuple[ast.Module, CodeType]:
     return tree, code
 
 
+def _may_define_pytest_global(node: ast.AST) -> bool:
+    match node:
+        case ast.Import(names=[ast.alias(name="pytest_asyncio", asname=None)]):
+            return False  # The audited async fixture decorator import, not a hook.
+        case ast.Import(names=aliases) | ast.ImportFrom(names=aliases):
+            return any(
+                alias.name == "*" or (alias.asname or alias.name.partition(".")[0]).startswith("pytest_")
+                for alias in aliases
+            )
+        case ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name) | ast.ClassDef(name=name):
+            pass
+        case (
+            ast.Name(id=name, ctx=ast.Store())
+            | ast.Attribute(attr=name, ctx=ast.Store())
+            | ast.Constant(value=str() as name)
+        ):
+            pass
+        case _:
+            return False
+    return name.startswith("pytest_")  # Includes pytest_plugins and literal indirect assignments.
+
+
+def _conftest_init_digest(tree: ast.Module) -> str:
+    """Fingerprint the AST, stripping only function bodies the audited init never calls."""
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            stmt.body = [ast.Pass()]
+    return hashlib.sha256(ast.dump(tree, show_empty=True).encode()).hexdigest()
+
+
+def _is_scoped_subdir_conftest(root: Path, path: str, revisions: set[str]) -> bool:
+    if (audited := _SCOPED_SUBDIR_CONFTESTS.get(path)) is None:
+        return False
+    # Removing an initializer or hook can affect the whole suite too; check both diff intervals.
+    for revision in sorted(revisions):
+        if not _git(root, "ls-tree", revision, "--", path).startswith((b"100644 ", b"100755 ")):
+            return False  # New, deleted, renamed, or not a regular tracked file.
+        tree, _ = _parse_python(_git(root, "show", f"{revision}:{path}"), path)
+        if any(_may_define_pytest_global(node) for node in ast.walk(tree)) or _conftest_init_digest(tree) != audited:
+            return False
+    return True
+
+
 def _without_passive_refs(tree: ast.Module) -> ast.Module:
     """Neutralize only literal module names passed to audited isolation calls."""
     tree = deepcopy(tree)
@@ -722,17 +849,26 @@ def _select(
         selected.update(*(dir_watchers.get(parent.as_posix(), ()) for parent in PurePosixPath(path).parents))
         if path.startswith(("src/", "tests/")) and path.endswith(".py"):
             python_paths.add(path)
-        elif rule := next(
-            (rule for pattern, rule in _PATH_RULES.items() if fnmatchcase(path, pattern)),
+        elif match := next(
+            ((pattern, rule) for pattern, rule in _PATH_RULES.items() if fnmatchcase(path, pattern)),
             None,
         ):
-            selected.update(test for test in tests if any(fnmatchcase(test, pattern) for pattern in rule.split()))
+            pattern, rule = match
+            owners = rule.split()
+            if pattern == path and (
+                missing := {owner for owner in owners if not any(c in owner for c in "*?[")} - tests
+            ):
+                return tests, f"Missing audited test owner {min(missing)!r} for {path!r}"
+            selected.update(test for test in tests if any(fnmatchcase(test, owner) for owner in owners))
         else:
             return tests, f"No audited rule for {path!r}"
     if python_paths:
         # A deleted cached test is not a helper, but its consumers still need to run.
         non_test_python = {path for path in python_paths - tests if path not in files or (root / path).is_file()}
         for path, consumers in sorted(_python_tests(root, python_paths, tests, reverse_exec, static_analysis).items()):
+            if path in _SCOPED_SUBDIR_CONFTESTS:
+                subtree = path.removesuffix("conftest.py")
+                consumers.update(test for test in tests if test.startswith(subtree))
             if not consumers and path in non_test_python:
                 return tests, f"No tracked test consumers for Python file {path!r}"
             selected.update(consumers)
@@ -748,9 +884,12 @@ def _selection(root: Path, args: argparse.Namespace, tests: set[str], data: dict
     if not data:
         return "full", "Missing or invalid Python 3.13 TIA map", tests
     try:
-        changed = _changes(root, args.event, args.before, args.head, data["sha"])
+        changed, revisions = _changes(root, args.event, args.before, args.head, data["sha"])
         if invalidators := (changed & _GLOBAL) | {
-            p for p in changed if fnmatchcase(p, "tests/*/conftest.py") or fnmatchcase(p, _FIXTURE_PLUGINS)
+            p
+            for p in changed
+            if fnmatchcase(p, _FIXTURE_PLUGINS)
+            or (fnmatchcase(p, "tests/*/conftest.py") and not _is_scoped_subdir_conftest(root, p, revisions))
         }:
             return "full", f"Global invalidator {min(invalidators)!r}", tests
         selected, reason = _select(root, changed, tests, data["files"], data["static_analysis"])
@@ -775,10 +914,10 @@ def _pack(ordered: list[str], weights: dict[str, float], count: int) -> tuple[li
     return shards, loads
 
 
-def pack_shards(selected: set[str], tests: set[str], files: dict) -> tuple[dict, float, int]:
-    """Minimize rounded billed vCPU-minutes subject to the 178 s wall-clock target."""
+def pack_shards(selected: set[str], tests: set[str], files: dict) -> tuple[dict, float, float]:
+    """Minimize AWS billed vCPU-minutes subject to the wall-clock target."""
     if not selected:
-        return {"include": []}, 0.0, 0
+        return {"include": []}, 0.0, 0.0
     known = sorted(row["duration_s"] for row in files.values() if row["duration_s"] > 0)
     fallback = known[math.ceil(0.75 * len(known)) - 1] if known else 1.0
     weights = {test: files.get(test, {}).get("duration_s", 0) or fallback for test in tests}
@@ -794,10 +933,13 @@ def pack_shards(selected: set[str], tests: set[str], files: dict) -> tuple[dict,
     for count in range(1, min(6, len(ordered)) + 1):
         shards, loads = _pack(ordered, weights, count)
         for cores, multiplier in ((4, 2.5), (8, 1.6), (16, 1.0)):
-            # 834 is the measured full-suite pytest time across 16-vCPU shards.
-            walls = [35 + load / total * 834 * multiplier for load in loads]
-            candidates.append((sum(cores * math.ceil(wall / 60) for wall in walls), max(walls), count, cores, shards))
-    cost, wall, count, cores, shards = min((row for row in candidates if row[1] <= 178), default=candidates[-1])
+            walls = [_JOB_OVERHEAD_S + load / total * _FULL_SUITE_16VCPU_PYTEST_S * multiplier for load in loads]
+            billed = cores * math.fsum(max(_MIN_BILLED_S, wall) for wall in walls) / 60.0
+            candidates.append((billed, max(walls), count, cores, shards))
+    cost, wall, count, cores, shards = min(
+        (row for row in candidates if row[1] <= _TARGET_WALL_S),
+        default=candidates[-1],
+    )
     matrix = {
         "include": [
             {"shard": f"{index}/{count}", "shard_index": index, "tier": f"{cores}vcpu", "files": sorted(paths)}
@@ -849,7 +991,7 @@ def main() -> None:
             stream.write(output)
         print(
             f"Pytest plan: mode={mode} files={len(selected)}/{len(tests)} shards={len(shards)} ({tier}) "
-            f"wall={wall:.1f}s cost={cost}vcpu-min reason={reason}",
+            f"wall={wall:.1f}s cost={cost:.1f}vcpu-min reason={reason}",
         )
     else:
         print(output, end="")
@@ -858,7 +1000,8 @@ def main() -> None:
             stream.write(
                 f"### Pytest plan: {mode}\n\n{reason}\n\n"
                 f"- Test files: **{len(selected)}/{len(tests)}**\n- Shards: **{len(shards)}** ({tier})\n"
-                f"- Estimated Python 3.13 wall-clock on Blacksmith: **{wall:.1f} s**\n- Estimated cost: **{cost} vCPU-min**\n",
+                f"- Estimated Python 3.13 wall-clock on AWS Spot: **{wall:.1f} s**\n"
+                f"- Estimated cost: **{cost:.1f} vCPU-min**\n",
             )
 
 

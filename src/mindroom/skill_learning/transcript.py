@@ -12,12 +12,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.agent_loop.run import own_model_messages
 from mindroom.automations.steps import is_automation_hook_source, workspace_context_files
-from mindroom.constants import (
-    AUTOMATION_ORIGIN_RUN_METADATA_KEY,
-    HOOK_SOURCE_RUN_METADATA_KEY,
-    REDACTION_MAX_TEXT_INPUT_CHARS,
-    TURN_INTENT_RUN_METADATA_KEY,
-)
+from mindroom.constants import REDACTION_MAX_TEXT_INPUT_CHARS
 from mindroom.history.conversation_text import is_draft_run, one_line, run_requester, utterances
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
 from mindroom.history.run_checkpoint import is_recovered_run
@@ -26,6 +21,11 @@ from mindroom.history.types import owner_scope
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.path_confinement import open_directory_within_root, read_regular_file_within_root
 from mindroom.redaction import redact_sensitive_text
+from mindroom.run_metadata_keys import (
+    AUTOMATION_ORIGIN_RUN_METADATA_KEY,
+    HOOK_SOURCE_RUN_METADATA_KEY,
+    TURN_INTENT_RUN_METADATA_KEY,
+)
 from mindroom.turn_origin import TurnIntent
 
 if TYPE_CHECKING:

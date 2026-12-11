@@ -842,7 +842,7 @@ async def _process_transcription(
             transcription=transcription,
         )
 
-        provider = provider_registry.build_model_provider(
+        provider = await provider_registry.abuild_model_provider(
             config,
             runtime_paths,
             config.voice.intelligence.model,

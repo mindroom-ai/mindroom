@@ -13,7 +13,6 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from mindroom.constants import WORKFLOW_PEER_ACK_SEQS
 from mindroom.delegation import continuation, recovery
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.lifecycle import NodeAdmissionRefusal
@@ -28,6 +27,7 @@ from mindroom.delegation.storage import open_child_storage
 from mindroom.history.storage import new_scope_session
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.workflow_constants import WORKFLOW_PEER_ACK_SEQS
 from mindroom.workflow_runs.agent_nodes import _never_started, settle_agent
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
 from tests.fakes.scripted_model import answer, calls, tool_call, usage

@@ -24,7 +24,7 @@ import yaml
 
 from mindroom.background_tasks import run_blocking_or_compensate, run_blocking_until_complete
 from mindroom.config.tool_aliases import canonical_tool_names
-from mindroom.constants import CONVERSATION_CONTENT_KEY, ORIGINAL_SENDER_KEY, SKIP_MENTIONS_KEY
+from mindroom.constants import ORIGINAL_SENDER_KEY, SKIP_MENTIONS_KEY
 from mindroom.contacts.parties import (
     agent_party,
     party_label,
@@ -60,6 +60,7 @@ from mindroom.matrix.client_room_admin import (
 )
 from mindroom.matrix.message_builder import build_message_content
 from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix_content_keys import CONVERSATION_CONTENT_KEY
 from mindroom.requester_identity import resolve_human_requester_alias
 from mindroom.turn_restrictions import DENY_ALL, TurnRestrictions
 

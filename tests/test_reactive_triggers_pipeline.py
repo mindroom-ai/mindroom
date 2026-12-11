@@ -29,15 +29,7 @@ from mindroom.config.judgment import (
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.config.triggers import TriggersConfig
-from mindroom.constants import (
-    ORIGINAL_SENDER_KEY,
-    PER_FIRE_THREAD_ROOT_KEY,
-    SILENT_SCHEDULE_CLEARTEXT_KEY,
-    SILENT_SCHEDULE_EVENT_TYPE,
-    SILENT_SCHEDULE_RUN_CONTENT_KEY,
-    SOURCE_KIND_KEY,
-    SUPPRESS_PUSH_KEY,
-)
+from mindroom.constants import ORIGINAL_SENDER_KEY, PER_FIRE_THREAD_ROOT_KEY, SOURCE_KIND_KEY
 from mindroom.dispatch_source import EXTERNAL_TRIGGER_SOURCE_KIND, REACTIVE_TRIGGER_SOURCE_KIND
 from mindroom.entity_resolution import current_entity_id
 from mindroom.hooks.sender import send_matrix_message
@@ -47,6 +39,12 @@ from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.room_reconciliation import RoomStateSnapshot
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT, TurnSource
 from mindroom.matrix.state import MatrixState
+from mindroom.matrix_content_keys import (
+    SILENT_SCHEDULE_CLEARTEXT_KEY,
+    SILENT_SCHEDULE_EVENT_TYPE,
+    SILENT_SCHEDULE_RUN_CONTENT_KEY,
+    SUPPRESS_PUSH_KEY,
+)
 from mindroom.reactive_triggers import store as trigger_store_module
 from mindroom.reactive_triggers.dispatch import (
     DispatchResult,

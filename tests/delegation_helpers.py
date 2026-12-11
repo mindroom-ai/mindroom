@@ -26,7 +26,7 @@ from mindroom.ai_run_metadata import with_prior_usage
 from mindroom.approval.execution import AgentApprovalExecution
 from mindroom.approval.resume import ResumeRunner
 from mindroom.config.main import Config
-from mindroom.constants import CONTINUED_RUNS_METADATA_KEY, resolve_runtime_paths
+from mindroom.constants import resolve_runtime_paths
 from mindroom.delegation.cost import (
     SubagentCost,
     carried_subagent_cost,
@@ -50,6 +50,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.providers import registry as provider_registry
 from mindroom.response_runner import _paused_with_committed_presentation
 from mindroom.response_turn import PausedAnswer, ResponsePausedForApproval, TurnSinks
+from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.store import persist_to

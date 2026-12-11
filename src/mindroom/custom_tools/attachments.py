@@ -18,7 +18,7 @@ from mindroom.attachments.storage import (
     register_local_attachment,
 )
 from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
-from mindroom.constants import SKIP_MENTIONS_KEY, SUPPRESS_PUSH_KEY
+from mindroom.constants import SKIP_MENTIONS_KEY
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.file_access import resolve_agent_file
 from mindroom.llm.image_encoding import MAX_IMAGE_SOURCE_BYTES
@@ -36,6 +36,7 @@ from mindroom.matrix.inline_media import register_inline_media
 from mindroom.matrix.media import resolve_image_mime_type
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
+from mindroom.matrix_content_keys import SUPPRESS_PUSH_KEY
 from mindroom.media_delivery import image_result, media_error, view_agent_image
 from mindroom.path_confinement import open_regular_file_within_root
 from mindroom.tool_system.authoring import Toolkit

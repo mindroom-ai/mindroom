@@ -33,7 +33,6 @@ from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.coalescing.batch import CoalescingKey, RequesterCoalescingOwner, build_prepared_turn
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.main import Config
-from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.delegation.state import DelegationState, child_execution_identity
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, ScheduledHistoryBudget
 from mindroom.event_journal.approval_calls import ApprovalDecision
@@ -54,6 +53,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt, ResponsePausedForApproval
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.teams import leader as leader_module
 from mindroom.teams.members import _as_member

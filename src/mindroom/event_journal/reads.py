@@ -11,8 +11,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.matrix_identifiers import has_agent_username
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.tool_system.events import tool_markers_in_text
 
 from .identity import agent_of_principal, decode_thread_id, encode_thread_id

@@ -16,13 +16,7 @@ import pytest
 from mindroom.attachments.storage import register_local_attachment
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.constants import (
-    SILENT_SCHEDULE_CLEARTEXT_KEY,
-    SILENT_SCHEDULE_RUN_EVENT_TYPE,
-    SKIP_MENTIONS_KEY,
-    STREAM_STATUS_KEY,
-    SUPPRESS_PUSH_KEY,
-)
+from mindroom.constants import SKIP_MENTIONS_KEY
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.delegation.lifecycle import NodeAdmission
 from mindroom.delivery_gateway import DeliveryGateway, DeliveryGatewayDeps, ResponseIdentity
@@ -32,6 +26,12 @@ from mindroom.matrix.client_delivery import build_edit_event_content
 from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.encrypted_event_metadata import encryption_visible_metadata
 from mindroom.matrix.large_messages import prepare_large_message
+from mindroom.matrix_content_keys import (
+    SILENT_SCHEDULE_CLEARTEXT_KEY,
+    SILENT_SCHEDULE_RUN_EVENT_TYPE,
+    STREAM_STATUS_KEY,
+    SUPPRESS_PUSH_KEY,
+)
 from mindroom.message_target import MessageTarget
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import ResponseSources

@@ -19,7 +19,6 @@ from mindroom.budgets.run_budget import (
     unregister_workflow_budget,
 )
 from mindroom.cancellation import current_task_is_process_shutdown
-from mindroom.constants import WORKFLOW_RECEIPT_PREFIX
 from mindroom.delegation.lifecycle import (
     DelegationPendingError,
     NodeAdmission,
@@ -27,6 +26,7 @@ from mindroom.delegation.lifecycle import (
     running_child_id,
     saved_child_budget_limit,
 )
+from mindroom.workflow_constants import WORKFLOW_RECEIPT_PREFIX
 from mindroom.workflow_runs.limits import budget_exceeded, route_recovered_charges
 from mindroom.workflow_runs.models import LIVE_NODE_STATES, TERMINAL_RUN_STATES, nested_owner_parent
 from mindroom.workflow_runs.replay import RUN_ENDED

@@ -16,12 +16,12 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.constants import AI_RUN_METADATA_KEY, RECEIVED_DELEGATIONS_KEY
 from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState, child_execution_identity
 from mindroom.event_journal.approval_calls import approval_arguments_digest
 from mindroom.llm.provider import TurnCompleted
 from mindroom.llm.runs import CHILD_CONTEXT_PEAK, RunRecord, RunStatus, ToolExecution
 from mindroom.response_turn import CompletedApprovalRun
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY, RECEIVED_DELEGATIONS_KEY
 from mindroom.session_storage.agent_storage import create_session_storage
 from tests.approval_continuation_helpers import receipt_call_ids
 from tests.approval_resume_helpers import AGENT_RESUMES, AgentResume, CodeResume, resume_case, setup_case, setup_resume

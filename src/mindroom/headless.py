@@ -73,7 +73,7 @@ from mindroom.budgets.run_budget import (
     wall_time_budget_scope,
 )
 from mindroom.config.database import StoreDatabaseConfig
-from mindroom.constants import AI_RUN_METADATA_KEY, tracking_dir
+from mindroom.constants import tracking_dir
 from mindroom.delegation.cost import SubagentCost
 from mindroom.delegation.lifecycle import detached_child_run_scope, running_child_run
 from mindroom.delegation.steering import MAX_STEERING_CHARS, SteeringMailbox
@@ -106,6 +106,7 @@ from mindroom.providers.live_sessions import temporary_storage_live_sessions
 from mindroom.providers.model_http_client import aclose_model_http_client
 from mindroom.redaction import redact_sensitive_text
 from mindroom.response_turn import TurnSinks, detached_turn_context
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.script_runs.manager import ScriptRunManagerError
 from mindroom.session_storage.agent_storage import session_database_settings
 from mindroom.session_storage.lanes import run_session_storage_operation
@@ -881,10 +882,6 @@ async def _open_session(
         if storage is None:
             await stack.enter_async_context(temporary_storage_live_sessions(paths.storage_root))
 
-        def private_of() -> tuple[Path, ...]:
-            workspace = DetachedToolRuntime(authority, identity).agent_workspace_root(create=False).resolve()
-            return (paths.storage_root.resolve(), workspace, *(() if workdir is None else (workdir,)))
-
         jobs = None
         if (
             scope.kind == "agent"
@@ -893,7 +890,7 @@ async def _open_session(
             and "workflow" in resolve_agent_tools(config, name, tools).tool_names
         ):
             job_stack = await stack.enter_async_context(AsyncExitStack())
-            jobs = DetachedSessionJobs(job_stack, identity, outside=private_of)
+            jobs = DetachedSessionJobs(job_stack, identity)
         return _OpenSession(stack.pop_all(), authority, identity, workdir, tools, mcp, reachable, jobs)
 
 

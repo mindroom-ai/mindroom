@@ -11,7 +11,6 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom.background_tasks import run_blocking_until_complete
-from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.failure_text import failure_text
 from mindroom.history.compaction import (
     ConversationChangedError,
@@ -87,6 +86,7 @@ from mindroom.history.types import (
 from mindroom.llm.prompt_cache import PromptCacheState, PromptCacheStatus
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.timing import timed
 
@@ -1042,7 +1042,8 @@ async def _compact_stored_scope(
                 storage=storage,
                 session=session,
                 mode=state.compaction_mode,
-                summarizer=load_summarizer(
+                summarizer=await asyncio.to_thread(
+                    load_summarizer,
                     plan,
                     resolved_inputs.history_settings,
                     config=config,

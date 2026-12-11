@@ -339,8 +339,7 @@ def _loop_hooks(
                 policy_config = (
                     turn.config if live is turn.config else _pinned_models_with_live_policy(turn.config, live)
                 )
-                return await asyncio.to_thread(
-                    provider_registry.build_model_provider,
+                return await provider_registry.abuild_model_provider(
                     policy_config,
                     turn.runtime_paths,
                     turn.model_name,

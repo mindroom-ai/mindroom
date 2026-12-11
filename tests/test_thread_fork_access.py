@@ -1066,7 +1066,7 @@ async def test_stale_cached_parent_membership_denies_cross_room_prefix_and_provi
 ) -> None:
     """When cached_room says Bob is joined in parent but room_get_state says leave, prefix and provisional title are denied."""
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex  # noqa: PLC0415
-    from mindroom.constants import THREAD_SUMMARY_CONTENT_KEY  # noqa: PLC0415
+    from mindroom.matrix_content_keys import THREAD_SUMMARY_CONTENT_KEY  # noqa: PLC0415
     from mindroom.thread_summary import automatic  # noqa: PLC0415
     from tests.runtime_fixture_helpers import make_conversation_reader_mock  # noqa: PLC0415
     from tests.support.delivery import serve_conversation_reader  # noqa: PLC0415

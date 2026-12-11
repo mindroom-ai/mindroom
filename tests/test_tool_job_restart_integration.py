@@ -15,7 +15,6 @@ from mindroom.agent_loop.spec import AgentSpec, RunContext
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig
-from mindroom.constants import JOB_ACKNOWLEDGED_BY_KEY
 from mindroom.custom_tools.job import JobTools
 from mindroom.delegation.background import _job_acknowledgers, delegation_outcome
 from mindroom.delegation.state import DelegationChild
@@ -44,6 +43,7 @@ from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.runtime import register_background_runtime
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import AdaptedToolkit
+from mindroom.workflow_constants import JOB_ACKNOWLEDGED_BY_KEY
 from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.scripted_agent_helpers import ProcessCrash

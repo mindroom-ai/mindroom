@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.budgets.run_budget import binding_budget_facts, current_run_cost_budget
-from mindroom.constants import JOB_ACKNOWLEDGED_BY_KEY, WORKFLOW_RECEIPT_PREFIX
 from mindroom.delegation.background import DELEGATION_VETOED_KEY, delegation_child
 from mindroom.delegation.cost import receive_subagent_cost
 from mindroom.delegation.lifecycle import receiving_budget_status, running_child_id
@@ -30,6 +29,7 @@ from mindroom.tool_jobs.results import read_result_payload
 from mindroom.tool_jobs.runtime import AcknowledgeWait, parent_channel
 from mindroom.tool_system.output_files import saved_output_envelope
 from mindroom.tool_system.tool_function import ToolValue, tool_outcome
+from mindroom.workflow_constants import JOB_ACKNOWLEDGED_BY_KEY, WORKFLOW_RECEIPT_PREFIX
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence

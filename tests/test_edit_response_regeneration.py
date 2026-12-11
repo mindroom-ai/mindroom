@@ -14,12 +14,7 @@ import pytest
 from mindroom.coalescing.batch import tagged_coalesced_prompt
 from mindroom.commands import config_confirmation
 from mindroom.config.main import Config
-from mindroom.constants import (
-    MATRIX_SOURCE_EVENT_IDS_METADATA_KEY,
-    MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY,
-    ROUTER_AGENT_NAME,
-    resolve_runtime_paths,
-)
+from mindroom.constants import ROUTER_AGENT_NAME, resolve_runtime_paths
 from mindroom.delivery_gateway import FinalDeliveryRequest, ResponseIdentity
 from mindroom.dispatch_source import EDIT_SOURCE_KIND
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
@@ -37,6 +32,10 @@ from mindroom.message_target import MessageTarget
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import Owned, ResponseSources, SourceFate, Unclaimed, UnclaimedReason
+from mindroom.run_metadata_keys import (
+    MATRIX_SOURCE_EVENT_IDS_METADATA_KEY,
+    MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY,
+)
 from mindroom.session_ids import create_session_id
 from mindroom.session_storage.store import ConversationStore
 from mindroom.session_storage.types import ConversationSession

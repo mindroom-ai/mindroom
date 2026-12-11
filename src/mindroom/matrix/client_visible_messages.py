@@ -13,12 +13,6 @@ import nio
 from nio.responses import Response, verify
 from nio.schemas import Schemas
 
-from mindroom.constants import (
-    STREAM_STATUS_KEY,
-    THREAD_SUMMARY_CONTENT_KEY,
-    UNREADABLE_EDIT_NOTICE,
-    UNREADABLE_SIDECAR_NOTICE,
-)
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.matrix.conversation_hydration import readable_event
 from mindroom.matrix.event_info import EventInfo, reply_to_event_id_from_content
@@ -30,6 +24,12 @@ from mindroom.matrix.message_content import (
     resolve_event_source_content,
 )
 from mindroom.matrix.visible_body import bundled_visible_body_preview, visible_body_from_event_source
+from mindroom.matrix_content_keys import (
+    STREAM_STATUS_KEY,
+    THREAD_SUMMARY_CONTENT_KEY,
+    UNREADABLE_EDIT_NOTICE,
+    UNREADABLE_SIDECAR_NOTICE,
+)
 from mindroom.tool_system.events import body_without_tool_markers
 
 if TYPE_CHECKING:

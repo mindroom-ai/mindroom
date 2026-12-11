@@ -13,14 +13,7 @@ import pytest
 from mindroom.attachments.storage import register_local_attachment
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.constants import (
-    AI_RUN_METADATA_KEY,
-    INLINE_MEDIA_CONTENT_KEY,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_STREAMING,
-    TOOL_TRACE_CONTENT_KEY,
-    resolve_runtime_paths,
-)
+from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.custom_tools.matrix_api import MatrixApiTools
 from mindroom.custom_tools.matrix_conversation_operations import _message_payload
@@ -42,8 +35,15 @@ from mindroom.matrix.provenance import FrozenContent
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 from mindroom.matrix.segmented_messages import segment_matrix_content
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
+from mindroom.matrix_content_keys import (
+    INLINE_MEDIA_CONTENT_KEY,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_STREAMING,
+    TOOL_TRACE_CONTENT_KEY,
+)
 from mindroom.message_target import MessageTarget
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.tool_system.runtime_context import (
     ToolRuntimeContext,
     register_tool_runtime_media_attachment,

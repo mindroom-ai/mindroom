@@ -15,11 +15,11 @@ from mindroom.config.access import validate_concrete_matrix_user_ids
 from mindroom.config.agent import AgentConfig
 from mindroom.config.schema_hints import dashboard_hint
 from mindroom.config.validation import validate_assigned_call_profiles, validate_matrix_localpart
-from mindroom.constants import AGENT_NAME_PATTERN, config_relative_path, tracking_dir
+from mindroom.constants import AGENT_NAME_PATTERN, RESERVED_ENTITY_NAMES, config_relative_path, tracking_dir
 from mindroom.workspaces import MIND_TEMPLATE_CONTEXT_FILES, MIND_WORKSPACE_TEMPLATE, validate_workspace_template_dir
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Collection, Mapping, Sequence
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
@@ -32,6 +32,7 @@ __all__ = [
     "PersonalAgentRosterEntry",
     "PersonalAgentTemplateConfig",
     "expand_personal_agents",
+    "is_possible_unexpanded_personal_agent_name",
     "personal_agent_data",
     "personal_agent_display_name",
     "personal_agent_roster_lock_path",
@@ -397,16 +398,49 @@ def _probe_agents(
     return agents
 
 
+def is_possible_unexpanded_personal_agent_name(
+    name: str,
+    *,
+    teams: Collection[str],
+    personal_agents: Collection[str],
+) -> bool:
+    """Check a possible roster name without assuming it matches the current template pattern.
+
+    A roster entry keeps its onboarded agent name even if its template's name pattern later changes.
+    """
+    return (
+        AGENT_NAME_PATTERN.fullmatch(name) is not None
+        and name not in teams
+        and name not in personal_agents
+        and name not in RESERVED_ENTITY_NAMES
+    )
+
+
 def _call_templates(config: Mapping[str, Any], templates: Mapping[str, object], *, offline: bool) -> dict[str, str]:
     """Return the authored call assignments set aside during expansion."""
     calls = config.get("calls")
     if not isinstance(calls, dict) or not isinstance(calls.get("agents"), dict):
         return {}
     concrete = config.get("agents", {})
+    teams = config.get("teams")
+    raw_templates = config.get("personal_agents")
     assigned = {
         key: profile
         for key, profile in calls["agents"].items()
-        if isinstance(key, str) and isinstance(profile, str) and (key in templates or (offline and key not in concrete))
+        if isinstance(key, str)
+        and isinstance(profile, str)
+        and (
+            key in templates
+            or (
+                offline
+                and key not in concrete
+                and is_possible_unexpanded_personal_agent_name(
+                    key,
+                    teams=teams if isinstance(teams, dict) else (),
+                    personal_agents=raw_templates if isinstance(raw_templates, dict) else (),
+                )
+            )
+        )
     }
     # Expansion removes these keys, so check their profiles before CallsConfig sees the remaining assignments.
     profiles = calls.get("profiles")

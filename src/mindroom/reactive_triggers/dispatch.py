@@ -18,8 +18,6 @@ from mindroom.constants import (
     PER_FIRE_THREAD_ROOT_KEY,
     SKIP_MENTIONS_KEY,
     SOURCE_KIND_KEY,
-    TRIGGER_HEALTH_KEY,
-    TRIGGER_HEALTH_SOURCE_KIND,
 )
 from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND
 from mindroom.entity_resolution import configured_routable_entity_names_for_room
@@ -35,6 +33,7 @@ from mindroom.matrix import message_builder
 from mindroom.matrix.mentions import format_entity_mention
 from mindroom.matrix.room_reconciliation import RoomStateSnapshot, read_room_state
 from mindroom.matrix.source_provenance import TurnSource
+from mindroom.matrix_content_keys import TRIGGER_HEALTH_KEY, TRIGGER_HEALTH_SOURCE_KIND
 from mindroom.reactive_triggers.external_sources import check_external_event_source_access
 from mindroom.reactive_triggers.github_pr import check_github_pr_source_access
 from mindroom.reactive_triggers.matching import (

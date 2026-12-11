@@ -20,13 +20,7 @@ from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.models import ModelConfig
-from mindroom.constants import (
-    COMPACTIONS_CONTENT_KEY,
-    STREAM_STATUS_APPROVAL_PENDING,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_STREAMING,
-    TURN_RESTRICTIONS_KEY,
-)
+from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal import approval_signals
 from mindroom.event_journal.approval_continuations import ApprovalFailure
@@ -43,6 +37,12 @@ from mindroom.llm.events import ReportedCall, ToolStarted
 from mindroom.llm.runs import RunRequirement, ToolExecution
 from mindroom.matrix.client_delivery import MatrixDeliveryFailure, MatrixDeliveryFailureKind
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix_content_keys import (
+    COMPACTIONS_CONTENT_KEY,
+    STREAM_STATUS_APPROVAL_PENDING,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_STREAMING,
+)
 from mindroom.reply_lifecycle import ApprovalFailureKind, NoteKind
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import Segment, decode_presentation, encode_presentation, note_segment, render_body

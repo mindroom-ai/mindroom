@@ -17,12 +17,7 @@ from uuid import uuid4
 
 from mindroom.agent_loop.model_loop import SendRequest
 from mindroom.budgets.run_budget import current_run_cost_budget, current_wall_time_budget
-from mindroom.constants import (
-    AI_RUN_METADATA_KEY,
-    PRIOR_USAGE_BY_RUN_METADATA_KEY,
-    PRIOR_USAGE_RUN_METADATA_KEY,
-    ROUTER_AGENT_NAME,
-)
+from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.helper_usage import get_helper_usage_owner
 from mindroom.history.compaction import (
     ConversationChangedError,
@@ -66,6 +61,11 @@ from mindroom.llm.messages import (
 )
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.logging_config import get_logger
+from mindroom.run_metadata_keys import (
+    AI_RUN_METADATA_KEY,
+    PRIOR_USAGE_BY_RUN_METADATA_KEY,
+    PRIOR_USAGE_RUN_METADATA_KEY,
+)
 from mindroom.run_telemetry import project_turn_usage
 from mindroom.session_storage.summary_rows import Fold, summarized_tool_call_ids
 from mindroom.token_counting.counts import count, fit_text, utf8_byte_bound
@@ -697,7 +697,8 @@ async def _summarize(
                 *_snapshots(record, layout, inputs),
             ]
             summary, summary_model = await summarize_runs(
-                load_summarizer(
+                await asyncio.to_thread(
+                    load_summarizer,
                     plan,
                     inputs.history_settings,
                     config=policy.config,
@@ -905,7 +906,8 @@ async def _compact_scope(
                 basis=basis,
                 fold=fold,
                 snapshots=snapshots,
-                summarizer=load_summarizer(
+                summarizer=await asyncio.to_thread(
+                    load_summarizer,
                     inputs.execution_plan,
                     inputs.history_settings,
                     config=policy.config,

@@ -21,7 +21,7 @@ from mindroom.approval.continuation_runner import ApprovalContinuationRunner
 from mindroom.bot import AgentBot
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.constants import RESOLVED_IN_TURN_KEY, STREAM_STATUS_KEY, STREAM_STATUS_STREAMING, TURN_RESTRICTIONS_KEY
+from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.custom_tools.thread_move import _mark_source_moved
 from mindroom.custom_tools.thread_resolution import ThreadResolutionTools
 from mindroom.event_journal.models import AdmissionFacts, IngestionBatchAdmission
@@ -29,6 +29,7 @@ from mindroom.final_delivery import Completed, FinalDeliveryOutcome
 from mindroom.history.reply_compactions import ReplyCompactions
 from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
+from mindroom.matrix_content_keys import RESOLVED_IN_TURN_KEY, STREAM_STATUS_KEY, STREAM_STATUS_STREAMING
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration.thread_auto_reopen_runtime import ThreadAutoReopenCoordinator
 from mindroom.orchestrator import _MultiAgentOrchestrator

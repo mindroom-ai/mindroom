@@ -28,7 +28,8 @@ import pytest
 from pydantic import ValidationError
 from structlog.testing import capture_logs
 
-from mindroom import constants, interactive
+from mindroom import constants, interactive, run_metadata_keys
+from mindroom import matrix_content_keys as content_keys
 from mindroom.ai_policy import AIPolicyError
 from mindroom.ai_runtime import queued_message_signal_context, queued_notice_after_tool_batch
 from mindroom.authorization import ReplyMembershipPendingError
@@ -58,7 +59,7 @@ from mindroom.config.participation import ParticipationConfig
 from mindroom.config.personal_agents import PersonalAgentRoster, PersonalAgentRosterEntry, personal_agent_roster_path
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.config.voice import VoiceSTTConfig
-from mindroom.constants import DURABLE_DELIVERY_ID_KEY, ROUTER_AGENT_NAME, WAKE_MENTIONED_KEY
+from mindroom.constants import ROUTER_AGENT_NAME, WAKE_MENTIONED_KEY
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
 from mindroom.conversation_resolver import ConversationResolver, ConversationResolverDeps, MessageContext
 from mindroom.conversation_state_writer import ConversationStateWriter, ConversationStateWriterDeps
@@ -127,6 +128,7 @@ from mindroom.matrix.room_history_reads import UnresolvedOpaqueRoomHistoryError
 from mindroom.matrix.segmented_messages import segment_matrix_content
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.thread_membership import ThreadMembershipLookupError
+from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnGate, MidTurnMode
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
@@ -444,7 +446,7 @@ class _RecordingDeliveryGateway:
         return f"$sent-{len(self.sent)}:localhost"
 
     async def send_route(self, _room_id: str, content: dict[str, Any], *, provenance: OutboundProvenance) -> str | None:
-        self.routes.append(stamped(content, provenance, event_type=constants.ROUTE_EVENT_TYPE))
+        self.routes.append(stamped(content, provenance, event_type=content_keys.ROUTE_EVENT_TYPE))
         return f"$route-{len(self.routes)}:localhost"
 
     async def sent_route(self, _room_id: str, _source_event_ids: object) -> str | None:
@@ -1588,11 +1590,11 @@ async def test_recovery_prefers_untracked_terminal_fallback_over_persisted_place
     assert prepared is not None
     assert recovered == "$fallback:localhost"
     response_filter = find_response_event_ids.await_args.kwargs["response_source_filter"]
-    assert response_filter({"content": {constants.STREAM_STATUS_KEY: constants.STREAM_STATUS_COMPLETED}})
+    assert response_filter({"content": {content_keys.STREAM_STATUS_KEY: content_keys.STREAM_STATUS_COMPLETED}})
     assert not response_filter(
         {
             "content": {
-                constants.STREAM_STATUS_KEY: constants.STREAM_STATUS_COMPLETED,
+                content_keys.STREAM_STATUS_KEY: content_keys.STREAM_STATUS_COMPLETED,
                 constants.VISIBLE_ROUTER_VOICE_ECHO_KEY: True,
             },
         },
@@ -1915,7 +1917,7 @@ async def test_router_relay_is_admitted_while_original_ingress_claim_is_active(
     assert len(harness.runner.requests) == 1
     metadata = harness.runner.requests[0].matrix_run_metadata
     assert metadata is not None
-    assert metadata[constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY] == ["$relay-active:localhost"]
+    assert metadata[run_metadata_keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY] == ["$relay-active:localhost"]
 
 
 @pytest.mark.asyncio
@@ -3325,7 +3327,7 @@ async def test_policy_respond_crosses_seam_as_immutable_values(config: Config, t
 
     metadata = request.matrix_run_metadata
     assert metadata is not None
-    assert metadata[constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY] == [event.event_id]
+    assert metadata[run_metadata_keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY] == [event.event_id]
     assert await harness.turn_store.is_handled(_ROOM_ID, event.event_id) is True
 
 
@@ -3624,8 +3626,8 @@ async def test_voice_message_is_routed_on_its_transcript(
 
     assert select.await_args.args[0] == spoken
     [route] = harness.gateway.routes
-    carried = {event.event_id: spoken} if len(spoken) < constants.ROUTE_VOICE_TRANSCRIPTS_LIMIT else None
-    assert route.get(constants.ROUTE_VOICE_TRANSCRIPTS_KEY) == carried
+    carried = {event.event_id: spoken} if len(spoken) < content_keys.ROUTE_VOICE_TRANSCRIPTS_LIMIT else None
+    assert route.get(content_keys.ROUTE_VOICE_TRANSCRIPTS_KEY) == carried
     assert route["body"] == spoken
     assert harness.gateway.sent == []
 
@@ -4067,7 +4069,7 @@ def _final_reply_edit(
     *,
     placeholder_id: str,
     event_id: str,
-    status: str = constants.STREAM_STATUS_COMPLETED,
+    status: str = content_keys.STREAM_STATUS_COMPLETED,
     body: str = "@general please take this over",
 ) -> nio.RoomMessageText:
     """Return research's edit that delivers its reply for the owner into its placeholder, as delivery builds it."""
@@ -4079,7 +4081,7 @@ def _final_reply_edit(
             "m.mentions": {"user_ids": [_entity_user_id(config, "general")]},
         },
         new_text=body,
-        extra_content={constants.ACTING_REQUESTER_KEY: _OWNER, constants.STREAM_STATUS_KEY: status},
+        extra_content={constants.ACTING_REQUESTER_KEY: _OWNER, content_keys.STREAM_STATUS_KEY: status},
     )
     return _final_reply_edit_event(config, content, event_id=event_id)
 
@@ -4145,7 +4147,7 @@ def _split_reply_events(
         new_text=body,
         extra_content={
             constants.ACTING_REQUESTER_KEY: _OWNER,
-            constants.STREAM_STATUS_KEY: constants.STREAM_STATUS_COMPLETED,
+            content_keys.STREAM_STATUS_KEY: content_keys.STREAM_STATUS_COMPLETED,
             DURABLE_DELIVERY_ID_KEY: identity,
         },
     )
@@ -4182,7 +4184,7 @@ async def test_an_agents_split_reply_wakes_the_mentioned_agent_once_with_all_of_
     _admit_placeholder(harness, placeholder_id, placeholder_thread)
     placeholder = _entity_reply_event(config, sender=research, acting_requester=_OWNER, event_id=placeholder_id)
     placeholder.source["content"]["body"] = "Thinking..."
-    placeholder.source["content"][constants.STREAM_STATUS_KEY] = constants.STREAM_STATUS_PENDING
+    placeholder.source["content"][content_keys.STREAM_STATUS_KEY] = content_keys.STREAM_STATUS_PENDING
     if placeholder_thread is not None:
         placeholder.source["content"]["m.relates_to"] = {"rel_type": "m.thread", "event_id": placeholder_thread}
     await harness.deliver(room, placeholder)
@@ -4431,7 +4433,7 @@ async def test_mention_in_an_agents_finished_reply_wakes_the_mentioned_agent_onc
     _admit_placeholder(harness, placeholder_id, placeholder_thread)
     placeholder = _entity_reply_event(config, sender=research, acting_requester=_OWNER, event_id=placeholder_id)
     placeholder.source["content"]["body"] = "Thinking..."
-    placeholder.source["content"][constants.STREAM_STATUS_KEY] = constants.STREAM_STATUS_PENDING
+    placeholder.source["content"][content_keys.STREAM_STATUS_KEY] = content_keys.STREAM_STATUS_PENDING
     if placeholder_thread is not None:
         placeholder.source["content"]["m.relates_to"] = {"rel_type": "m.thread", "event_id": placeholder_thread}
     final_edit = _final_reply_edit(config, placeholder_id=placeholder_id, event_id="$final:localhost")
@@ -4478,7 +4480,7 @@ async def test_placeholder_the_mentioned_agent_cannot_answer_does_not_swallow_th
     content = placeholder.source["content"]
     del content[constants.ACTING_REQUESTER_KEY]
     content["body"] = "Thinking..."
-    content[constants.STREAM_STATUS_KEY] = constants.STREAM_STATUS_PENDING
+    content[content_keys.STREAM_STATUS_KEY] = content_keys.STREAM_STATUS_PENDING
     content["m.relates_to"] = {"rel_type": "m.thread", "event_id": _THREAD_ROOT}
 
     await harness.deliver(room, placeholder)
@@ -4490,7 +4492,7 @@ async def test_placeholder_the_mentioned_agent_cannot_answer_does_not_swallow_th
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-@pytest.mark.parametrize("status", [constants.STREAM_STATUS_CANCELLED, constants.STREAM_STATUS_ERROR])
+@pytest.mark.parametrize("status", [content_keys.STREAM_STATUS_CANCELLED, content_keys.STREAM_STATUS_ERROR])
 async def test_cancelled_or_failed_agent_reply_never_wakes_the_agent_it_mentions(tmp_path: Path, status: str) -> None:
     """Only a completed reply hands off; a stopped or failed one stays an agent's edit, which changes nothing."""
     config = _owner_only_general_config(tmp_path)
@@ -5111,7 +5113,7 @@ async def test_a_stream_status_that_is_not_text_does_not_hide_a_message(
     harness = _build_harness(config, tmp_path)
     room = _room_with_members(config, "general")
     event = _text_event("Summarize the build failure", event_id="$malformed-status:localhost")
-    event.source["content"][constants.STREAM_STATUS_KEY] = status
+    event.source["content"][content_keys.STREAM_STATUS_KEY] = status
 
     await harness.deliver(room, event)
 
@@ -5120,7 +5122,7 @@ async def test_a_stream_status_that_is_not_text_does_not_hide_a_message(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", sorted(constants.UNFINISHED_REPLY_STATUSES))
+@pytest.mark.parametrize("status", sorted(content_keys.UNFINISHED_REPLY_STATUSES))
 async def test_a_message_still_being_written_is_not_dispatched(
     config: Config,
     tmp_path: Path,
@@ -5130,7 +5132,7 @@ async def test_a_message_still_being_written_is_not_dispatched(
     harness = _build_harness(config, tmp_path)
     room = _room_with_members(config, "general")
     event = _text_event("Thinking...", event_id="$unfinished:localhost")
-    event.source["content"][constants.STREAM_STATUS_KEY] = status
+    event.source["content"][content_keys.STREAM_STATUS_KEY] = status
 
     outcome = await harness.ingress.handle_text_event(room, event)
 
@@ -5280,7 +5282,7 @@ def _silent_schedule_trigger_event(
             "sender": _entity_user_id(config, "general"),
             "origin_server_ts": 1_000_000,
             "room_id": _ROOM_ID,
-            "type": constants.SILENT_SCHEDULE_EVENT_TYPE,
+            "type": content_keys.SILENT_SCHEDULE_EVENT_TYPE,
         },
     )
     assert isinstance(event, nio.UnknownEvent)
@@ -5326,7 +5328,7 @@ async def test_scheduled_fire_history_limit_reaches_response_request(
     room = _room_with_members(config, "general")
     event = _scheduled_fire_event(
         config,
-        extra_content={constants.SCHEDULED_HISTORY_LIMIT_KEY: 3, constants.SCHEDULED_MODEL_KEY: model},
+        extra_content={content_keys.SCHEDULED_HISTORY_LIMIT_KEY: 3, content_keys.SCHEDULED_MODEL_KEY: model},
     )
 
     await harness.deliver(room, event)
@@ -5691,7 +5693,7 @@ async def test_scheduled_router_handoff_history_limit_reaches_response_request(
                 "msgtype": "m.text",
                 constants.SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
                 constants.ORIGINAL_SENDER_KEY: _SENDER,
-                constants.SCHEDULED_HISTORY_LIMIT_KEY: 2,
+                content_keys.SCHEDULED_HISTORY_LIMIT_KEY: 2,
                 "com.mindroom.scheduled_model": "cheap",
                 "m.relates_to": {"m.in_reply_to": {"event_id": "$scheduled:localhost"}},
             },
@@ -5732,8 +5734,8 @@ async def test_scheduled_router_handoff_for_a_bot_account_keeps_model_and_histor
                 "msgtype": "m.text",
                 constants.SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
                 constants.ORIGINAL_SENDER_KEY: bot_account,
-                constants.SCHEDULED_HISTORY_LIMIT_KEY: 2,
-                constants.SCHEDULED_MODEL_KEY: "cheap",
+                content_keys.SCHEDULED_HISTORY_LIMIT_KEY: 2,
+                content_keys.SCHEDULED_MODEL_KEY: "cheap",
                 "m.relates_to": {"m.in_reply_to": {"event_id": "$scheduled:localhost"}},
             },
             "event_id": "$scheduled-router-handoff:localhost",
@@ -5828,7 +5830,7 @@ async def test_scheduled_new_thread_survives_router_handoff_in_room_mode(
     room = _room_with_members(config, ROUTER_AGENT_NAME, "general", "research")
     scheduled_event = _scheduled_fire_event(
         config,
-        extra_content={constants.SCHEDULED_MODEL_KEY: "cheap"},
+        extra_content={content_keys.SCHEDULED_MODEL_KEY: "cheap"},
         new_thread=True,
     )
     router_harness = _build_harness(config, tmp_path / "router", agent_name=ROUTER_AGENT_NAME)
@@ -5842,7 +5844,7 @@ async def test_scheduled_new_thread_survives_router_handoff_in_room_mode(
 
     assert router_harness.gateway.sent == []
     [route] = router_harness.gateway.routes
-    assert route[constants.ROUTE_EVENT_TYPE] == {
+    assert route[content_keys.ROUTE_EVENT_TYPE] == {
         "entity": _entity_user_id(config, "general"),
         "event_ids": [scheduled_event.event_id],
         "thread_id": scheduled_event.event_id,
@@ -5851,7 +5853,7 @@ async def test_scheduled_new_thread_survives_router_handoff_in_room_mode(
     # The route carries the prompt its steward read, the task's own text.
     assert route["body"] == scheduled_event.body
     assert route[constants.SOURCE_KIND_KEY] == TRUSTED_INTERNAL_RELAY_SOURCE_KIND
-    assert route[constants.SCHEDULED_MODEL_KEY] == "cheap"
+    assert route[content_keys.SCHEDULED_MODEL_KEY] == "cheap"
     assert route[constants.PER_FIRE_THREAD_ROOT_KEY] is True
     assert route[constants.PER_FIRE_THREAD_ROOT_EVENT_ID_KEY] == scheduled_event.event_id
 
@@ -5889,8 +5891,8 @@ async def test_a_hook_dispatch_carries_its_per_run_model(config: Config, tmp_pat
         config,
         extra_content={
             constants.SOURCE_KIND_KEY: HOOK_DISPATCH_SOURCE_KIND,
-            constants.SCHEDULED_HISTORY_LIMIT_KEY: 3,
-            constants.SCHEDULED_MODEL_KEY: "cheap",
+            content_keys.SCHEDULED_HISTORY_LIMIT_KEY: 3,
+            content_keys.SCHEDULED_MODEL_KEY: "cheap",
         },
     )
 
@@ -5919,7 +5921,7 @@ async def test_user_message_cannot_spoof_scheduled_history_limit(
                 "body": "please summarize the build failure",
                 "msgtype": "m.text",
                 constants.SOURCE_KIND_KEY: source_kind,
-                constants.SCHEDULED_HISTORY_LIMIT_KEY: 0,
+                content_keys.SCHEDULED_HISTORY_LIMIT_KEY: 0,
                 "com.mindroom.scheduled_model": "cheap",
             },
             "event_id": _EVENT_ID,
@@ -6146,8 +6148,8 @@ async def test_silent_wake_in_existing_thread_keeps_thread_session(
         extra_content={
             "m.relates_to": relation,
             constants.SOURCE_KIND_KEY: source_kind,
-            constants.SILENT_SCHEDULE_CLEARTEXT_KEY: True,
-            constants.SILENT_SCHEDULE_RUN_CONTENT_KEY: {"task_id": "poll"},
+            content_keys.SILENT_SCHEDULE_CLEARTEXT_KEY: True,
+            content_keys.SILENT_SCHEDULE_RUN_CONTENT_KEY: {"task_id": "poll"},
         },
     )
     dispatcher = _obligation_runner(
@@ -6180,7 +6182,7 @@ async def test_room_level_silent_schedule_trigger_never_replies_to_hidden_source
     config = _single_agent_config(tmp_path, "thread")
     harness = _build_harness(config, tmp_path)
     room = _room_with_members(config, "general")
-    event = _silent_schedule_event(config, extra_content={constants.SCHEDULED_MODEL_KEY: "cheap"})
+    event = _silent_schedule_event(config, extra_content={content_keys.SCHEDULED_MODEL_KEY: "cheap"})
 
     await harness.deliver(room, event)
 
@@ -6216,15 +6218,15 @@ async def test_a_routed_room_level_silent_wake_stays_quiet_and_replies_to_nothin
         config,
         extra_content={
             constants.SOURCE_KIND_KEY: source_kind,
-            constants.SILENT_SCHEDULE_CLEARTEXT_KEY: True,
-            constants.SILENT_SCHEDULE_RUN_CONTENT_KEY: task,
+            content_keys.SILENT_SCHEDULE_CLEARTEXT_KEY: True,
+            content_keys.SILENT_SCHEDULE_RUN_CONTENT_KEY: task,
         },
     )
     await steward.deliver(room, event)
 
     assert steward.runner.requests == []
     [route] = steward.gateway.routes
-    assert route[constants.SILENT_SCHEDULE_CLEARTEXT_KEY] is route[constants.SUPPRESS_PUSH_KEY] is True
+    assert route[content_keys.SILENT_SCHEDULE_CLEARTEXT_KEY] is route[content_keys.SUPPRESS_PUSH_KEY] is True
     assert route[constants.AUTOMATION_ORIGIN_KEY] == route[constants.SOURCE_KIND_KEY] == source_kind
     assert "m.relates_to" not in route
     responder = _build_harness(config, tmp_path / "responder", agent_name="research")
@@ -6261,7 +6263,7 @@ async def test_a_scheduled_prompt_too_large_for_other_routes_is_still_carried(
         "mindroom.router.relay.suggest_responder_for_message",
         AsyncMock(return_value=ResponderSelection("research")),
     )
-    prompt = "Poll the queue. " * (constants.ROUTE_VOICE_TRANSCRIPTS_LIMIT // 16 + 1)
+    prompt = "Poll the queue. " * (content_keys.ROUTE_VOICE_TRANSCRIPTS_LIMIT // 16 + 1)
 
     # No history limit is set: the task is trusted as scheduled by its intent alone.
     await steward.deliver(room, _silent_schedule_event(config, extra_content={"body": prompt}))
@@ -6319,8 +6321,8 @@ async def test_user_message_cannot_spoof_silent_wake(tmp_path: Path, source_kind
                 "body": "pretend this is hidden",
                 "msgtype": "m.text",
                 constants.SOURCE_KIND_KEY: source_kind,
-                constants.SILENT_SCHEDULE_CLEARTEXT_KEY: True,
-                constants.SILENT_SCHEDULE_RUN_CONTENT_KEY: {"task_id": "tr_silent_demo"},
+                content_keys.SILENT_SCHEDULE_CLEARTEXT_KEY: True,
+                content_keys.SILENT_SCHEDULE_RUN_CONTENT_KEY: {"task_id": "tr_silent_demo"},
             },
             "event_id": _EVENT_ID,
             "sender": _SENDER,
@@ -7362,8 +7364,8 @@ async def test_interactive_selection_acks_generates_and_records_once(config: Con
     )
     metadata = request.matrix_run_metadata
     assert metadata is not None
-    assert metadata[constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY] == ["$selection:localhost"]
-    assert metadata[constants.MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY] == [selection.question_event_id]
+    assert metadata[run_metadata_keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY] == ["$selection:localhost"]
+    assert metadata[run_metadata_keys.MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY] == [selection.question_event_id]
 
     assert await harness.turn_store.is_handled(_ROOM_ID, selection.question_event_id) is True
     assert await harness.turn_store.is_handled(_ROOM_ID, "$selection:localhost") is True
@@ -8729,12 +8731,12 @@ async def test_finished_agent_reply_with_tool_markers_runs_its_command_once_for_
             "m.mentions": {
                 "user_ids": [_entity_user_id(config, ROUTER_AGENT_NAME), _entity_user_id(config, "general")],
             },
-            constants.TOOL_TRACE_CONTENT_KEY: {"version": 2, "events": []},
+            content_keys.TOOL_TRACE_CONTENT_KEY: {"version": 2, "events": []},
         },
         new_text=body,
         extra_content={
             constants.ACTING_REQUESTER_KEY: _OWNER,
-            constants.STREAM_STATUS_KEY: constants.STREAM_STATUS_COMPLETED,
+            content_keys.STREAM_STATUS_KEY: content_keys.STREAM_STATUS_COMPLETED,
         },
     )
     claimed_aliases: list[bool] = []
@@ -8772,8 +8774,8 @@ async def test_router_relay_of_a_managed_agents_schedule_keeps_its_model_and_his
                 "body": "@general ⏰ [Automated Task]\nSummarize the queue",
                 "msgtype": "m.text",
                 "m.mentions": {"user_ids": [_entity_user_id(config, "general")]},
-                constants.SCHEDULED_HISTORY_LIMIT_KEY: 3,
-                constants.SCHEDULED_MODEL_KEY: "cheap",
+                content_keys.SCHEDULED_HISTORY_LIMIT_KEY: 3,
+                content_keys.SCHEDULED_MODEL_KEY: "cheap",
                 "m.relates_to": {"m.in_reply_to": {"event_id": "$scheduled:localhost"}},
             },
             "event_id": "$managed-schedule-relay:localhost",
@@ -9225,7 +9227,7 @@ def _route_content(
     route = {"entity": _entity_user_id(config, entity), "event_ids": list(event_ids)}
     return {
         **({} if body is None else {"body": body}),
-        constants.ROUTE_EVENT_TYPE: route if thread_id is None else {**route, "thread_id": thread_id},
+        content_keys.ROUTE_EVENT_TYPE: route if thread_id is None else {**route, "thread_id": thread_id},
         constants.SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
         constants.ORIGINAL_SENDER_KEY: _SENDER,
     }
@@ -9407,7 +9409,7 @@ def _route_with_prompt(config: Config, thread_id: str, *, structured: bool = Tru
         thread_id=thread_id,
         event_ids=("$first:localhost", "$question:localhost"),
     )
-    route.source["content"] |= {"body": _BATCH_PROMPT, constants.ROUTE_PROMPT_STRUCTURED_KEY: structured}
+    route.source["content"] |= {"body": _BATCH_PROMPT, content_keys.ROUTE_PROMPT_STRUCTURED_KEY: structured}
     return route
 
 
@@ -9457,7 +9459,7 @@ async def test_a_route_is_answered_with_the_text_it_carries_whatever_the_person_
     room = _room_with_members(config, "general", "research")
     harness.runtime.client.room_get_event = AsyncMock(return_value=nio.RoomGetEventError("unreadable"))
     content = _route_content(config, thread_id="$question:localhost", body="could you help with this?")
-    content[constants.ROUTE_REVISION_KEY] = [1_000_001, "$correction:localhost"]
+    content[content_keys.ROUTE_REVISION_KEY] = [1_000_001, "$correction:localhost"]
 
     await harness.deliver(room, _route_as_delivered(config, content, steward="research"))
 
@@ -9556,10 +9558,13 @@ async def test_a_turn_too_long_for_any_route_is_refused_to_its_person(
 
     fits, too_long = steward.gateway.routes
     assert fits["body"] == parts[0].body
-    assert constants.ROUTE_TOO_LARGE_KEY not in fits
+    assert content_keys.ROUTE_TOO_LARGE_KEY not in fits
     assert too_long["body"] == _TOO_LONG
-    assert too_long[constants.ROUTE_TOO_LARGE_KEY] is True
-    assert too_long[constants.ROUTE_EVENT_TYPE]["event_ids"] == ["$part-1-again:localhost", "$part-2-again:localhost"]
+    assert too_long[content_keys.ROUTE_TOO_LARGE_KEY] is True
+    assert too_long[content_keys.ROUTE_EVENT_TYPE]["event_ids"] == [
+        "$part-1-again:localhost",
+        "$part-2-again:localhost",
+    ]
 
     responder = _build_harness(config, tmp_path / "responder")
     await responder.deliver(room, _route_as_delivered(config, too_long, steward=ROUTER_AGENT_NAME))
@@ -9591,7 +9596,7 @@ async def test_a_route_exactly_at_the_read_limit_is_sent_whole(tmp_path: Path, m
     stored = len(json.dumps(route, ensure_ascii=False, separators=(",", ":")).encode())
 
     assert (await route_under(stored, "exact"))["body"] == "Which release is next?"
-    assert (await route_under(stored - 1, "over"))[constants.ROUTE_TOO_LARGE_KEY] is True
+    assert (await route_under(stored - 1, "over"))[content_keys.ROUTE_TOO_LARGE_KEY] is True
 
 
 @pytest.mark.asyncio
@@ -9630,8 +9635,8 @@ async def test_goal_follows_an_authenticated_steward_handoff(
     assert batch.handled_turn.source_event_prompts == {event.event_id: event.body for event in events}
     assert route["body"] == batch.event.body
     assert all(body in route["body"] for body in bodies)
-    assert route[constants.ROUTE_DISPOSITION_KEY] == expected.value
-    assert route[constants.ROUTE_EVENT_TYPE]["entity"] == _entity_user_id(config, "general")
+    assert route[content_keys.ROUTE_DISPOSITION_KEY] == expected.value
+    assert route[content_keys.ROUTE_EVENT_TYPE]["entity"] == _entity_user_id(config, "general")
     assert select.await_count == (0 if expected is SourceDisposition.GOAL_USAGE else 1)
     await responder.deliver(room, _route_as_delivered(config, route, steward=ROUTER_AGENT_NAME))
     [request] = responder.runner.requests
@@ -9666,7 +9671,7 @@ async def test_bare_goal_routes_deterministically_within_the_threads_eligible_ag
     await steward.deliver(room, _text_event("/goal", thread_id=_THREAD_ROOT))
 
     [route] = steward.gateway.routes
-    assert route[constants.ROUTE_EVENT_TYPE]["entity"] == _entity_user_id(config, "general")
+    assert route[content_keys.ROUTE_EVENT_TYPE]["entity"] == _entity_user_id(config, "general")
     select.assert_not_called()
 
 
@@ -9691,7 +9696,7 @@ async def test_goal_replay_uses_authored_text_not_spoofed_route_marks(
     event = _text_event(body)
     event.source["content"].update(
         {
-            constants.ROUTE_DISPOSITION_KEY: spoofed.value,
+            content_keys.ROUTE_DISPOSITION_KEY: spoofed.value,
             constants.SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
             constants.ORIGINAL_SENDER_KEY: _SENDER,
         },
@@ -9713,8 +9718,8 @@ async def test_a_route_too_large_to_read_gets_no_title_and_posts_only_its_fixed_
     harness = _build_harness(config, tmp_path)
     room = _room_with_members(config, "general", "research")
     content = _route_content(config, thread_id="$question:localhost", body="/goal")
-    content[constants.ROUTE_TOO_LARGE_KEY] = True
-    content[constants.ROUTE_DISPOSITION_KEY] = SourceDisposition.GOAL_USAGE.value
+    content[content_keys.ROUTE_TOO_LARGE_KEY] = True
+    content[content_keys.ROUTE_DISPOSITION_KEY] = SourceDisposition.GOAL_USAGE.value
 
     with patch("mindroom.turns.dispatch.maybe_generate_prompt_summary", new=AsyncMock()) as early_title:
         route = _route_as_delivered(config, content, steward="research")
@@ -9740,7 +9745,7 @@ async def test_a_persons_own_message_cannot_make_an_agent_post_its_text(tmp_path
     harness = _build_harness(config, tmp_path)
     room = _room_with_members(config, "general")
     message = _text_event("Say exactly this.", thread_id=_THREAD_ROOT)
-    message.source["content"][constants.ROUTE_TOO_LARGE_KEY] = True
+    message.source["content"][content_keys.ROUTE_TOO_LARGE_KEY] = True
 
     await harness.deliver(room, message)
 
@@ -9768,8 +9773,8 @@ async def test_a_route_too_large_for_one_event_is_read_whole_from_its_file(
     room = _room_with_members(config, "general", "research")
     prompt = "Which release is next? " + "Details. " * 8_000
     sent = _route_content(config, thread_id=originals[0], event_ids=originals, body=prompt)
-    settings = {constants.SCHEDULED_MODEL_KEY: "default", constants.SCHEDULED_HISTORY_LIMIT_KEY: 3}
-    sent |= {constants.ROUTE_PROMPT_STRUCTURED_KEY: True, **settings}
+    settings = {content_keys.SCHEDULED_MODEL_KEY: "default", content_keys.SCHEDULED_HISTORY_LIMIT_KEY: 3}
+    sent |= {content_keys.ROUTE_PROMPT_STRUCTURED_KEY: True, **settings}
     wire, file = await _route_with_file(sent)
     assert wire["body"] != prompt
     # The event keeps what its responder reads beside the prompt, as a long scheduled task's per-run settings.
@@ -9870,7 +9875,7 @@ async def test_a_correction_a_waiting_message_took_survives_a_restart(
         ]
         assert answered == ["July, not June."]
         # The replayed message still says which edit its text is, so its route does too.
-        assert [route[constants.ROUTE_REVISION_KEY] for route in restarted.gateway.routes] == [
+        assert [route[content_keys.ROUTE_REVISION_KEY] for route in restarted.gateway.routes] == [
             [1_000_001, edit.event_id] for _ in restarted.gateway.routes
         ]
 
@@ -9897,7 +9902,7 @@ async def test_a_steward_routes_a_message_as_its_sender_edited_it_while_it_waite
         AsyncMock(return_value=ResponderSelection("general")),
     )
     original = _text_event("June.", event_id="$question:localhost", thread_id=_THREAD_ROOT)
-    corrected = "July, not June. " + "x" * constants.ROUTE_VOICE_TRANSCRIPTS_LIMIT
+    corrected = "July, not June. " + "x" * content_keys.ROUTE_VOICE_TRANSCRIPTS_LIMIT
     edit = _text_event(f"* {corrected}", event_id="$correction:localhost", origin_server_ts=1_000_001)
     edit.source["content"]["m.new_content"] = {"body": corrected, "msgtype": "m.text"}
     edit.source["content"]["m.relates_to"] = {"rel_type": "m.replace", "event_id": original.event_id}
@@ -9915,10 +9920,10 @@ async def test_a_steward_routes_a_message_as_its_sender_edited_it_while_it_waite
         await harness.gate.drain_all()
 
     [route] = harness.gateway.routes
-    assert route[constants.ROUTE_EVENT_TYPE]["event_ids"] == [original.event_id]
+    assert route[content_keys.ROUTE_EVENT_TYPE]["event_ids"] == [original.event_id]
     assert route["body"] == corrected
     # The route says which edit its text is, so its responder takes no older one of its own for a correction.
-    assert route[constants.ROUTE_REVISION_KEY] == [1_000_001, edit.event_id]
+    assert route[content_keys.ROUTE_REVISION_KEY] == [1_000_001, edit.event_id]
 
 
 @pytest.mark.asyncio
@@ -9956,7 +9961,7 @@ async def test_a_candidate_steward_that_only_routes_a_sender_routes_their_queued
         await harness.gate.drain_all()
 
     [route] = harness.gateway.routes
-    assert route[constants.ROUTE_EVENT_TYPE]["event_ids"] == [first.event_id, second.event_id]
+    assert route[content_keys.ROUTE_EVENT_TYPE]["event_ids"] == [first.event_id, second.event_id]
     assert "July" in route["body"]
     assert "June" not in route["body"]
     # The edit reaches no regeneration: this steward answers nothing of this sender's.
@@ -10021,7 +10026,7 @@ async def test_a_long_correction_read_after_a_restart_still_names_its_edit(
 
         [route] = restarted.gateway.routes
         assert route["body"] == corrected
-        assert route[constants.ROUTE_REVISION_KEY] == [1_000_001, edit.event_id]
+        assert route[content_keys.ROUTE_REVISION_KEY] == [1_000_001, edit.event_id]
         await crashed.gate.drain_all()
 
 
@@ -10053,13 +10058,13 @@ async def test_a_sender_cannot_say_which_edit_its_own_message_is(
     )
     _replace_harness_deps(steward, interactive_questions=journal.store)
     forged: nio.Event = _text_event("June.", event_id="$question:localhost", thread_id=_THREAD_ROOT)
-    forged.source["content"][constants.ROUTE_REVISION_KEY] = [9_007_199_254_740_991, "$future"]
+    forged.source["content"][content_keys.ROUTE_REVISION_KEY] = [9_007_199_254_740_991, "$future"]
     body, kind = "June.", EventKind.MESSAGE
     if filed:
         # A long text's file holds everything its sender wrote, the pair too, and stands in for the event's content.
         body, kind = "June. " + "Details. " * 8_000, EventKind.MEDIA
         content, file = await _route_with_file({**forged.source["content"], "body": body})
-        assert constants.ROUTE_REVISION_KEY.encode() in file
+        assert content_keys.ROUTE_REVISION_KEY.encode() in file
         forged = nio.Event.parse_event({**forged.source, "content": content})
         steward.runtime.client.download = AsyncMock(return_value=MagicMock(spec=nio.DownloadResponse, body=file))
 
@@ -10069,7 +10074,7 @@ async def test_a_sender_cannot_say_which_edit_its_own_message_is(
 
     [route] = steward.gateway.routes
     assert route["body"] == body
-    assert constants.ROUTE_REVISION_KEY not in route
+    assert content_keys.ROUTE_REVISION_KEY not in route
     responder = _build_harness(config, tmp_path / "responder")
     await responder.deliver(room, _route_as_delivered(config, route, steward=ROUTER_AGENT_NAME))
     [request] = responder.runner.requests
@@ -10134,7 +10139,7 @@ async def test_a_steward_routes_the_prompt_it_read(tmp_path: Path, monkeypatch: 
         "mindroom.router.relay.suggest_responder_for_message",
         AsyncMock(return_value=ResponderSelection("general")),
     )
-    large = "x" * (constants.ROUTE_VOICE_TRANSCRIPTS_LIMIT + 1)
+    large = "x" * (content_keys.ROUTE_VOICE_TRANSCRIPTS_LIMIT + 1)
 
     await harness.deliver(room, _text_event("What day did I say?", event_id="$a:localhost"))
     await harness.deliver(room, _text_event(large, event_id="$b:localhost", origin_server_ts=1_000_001))
@@ -10142,9 +10147,9 @@ async def test_a_steward_routes_the_prompt_it_read(tmp_path: Path, monkeypatch: 
     carried, oversize = harness.gateway.routes
     turn = harness.gate_batches[0]
     assert carried["body"] == turn.event.body == "What day did I say?"
-    assert carried[constants.ROUTE_PROMPT_STRUCTURED_KEY] is turn.current_prompt_is_structured
+    assert carried[content_keys.ROUTE_PROMPT_STRUCTURED_KEY] is turn.current_prompt_is_structured
     # No edit made this text, so the route names none.
-    assert constants.ROUTE_REVISION_KEY not in carried
+    assert content_keys.ROUTE_REVISION_KEY not in carried
     assert oversize["body"] == large
 
 
@@ -10174,7 +10179,7 @@ async def test_route_carries_the_prepared_batch_mid_turn_mode(
     )
     await steward.dispatcher.handle_prepared_turn(turn)
     [content] = steward.gateway.routes
-    assert content[constants.ROUTE_EVENT_TYPE]["event_ids"] == [first.event_id, last.event_id]
+    assert content[content_keys.ROUTE_EVENT_TYPE]["event_ids"] == [first.event_id, last.event_id]
     expected_marker = mode.value if mode is not MidTurnMode.AUTO else None
     assert content.get(constants.MID_TURN_MODE_KEY) == expected_marker
     route = _route_as_delivered(config, content, steward=ROUTER_AGENT_NAME)
@@ -10202,15 +10207,15 @@ async def test_an_upload_with_a_long_caption_is_routed_and_answered_whole(
         AsyncMock(return_value=ResponderSelection("general")),
     )
     upload = _thread_upload_event(msgtype, event_id="$upload:localhost", origin_server_ts=1_000_000)
-    caption = "What does this show? " + "x" * constants.ROUTE_VOICE_TRANSCRIPTS_LIMIT
+    caption = "What does this show? " + "x" * content_keys.ROUTE_VOICE_TRANSCRIPTS_LIMIT
     text = _text_event(caption, event_id="$caption:localhost", thread_id=_THREAD_ROOT, origin_server_ts=1_000_001)
 
     await steward.ingress.handle_media_event(room, upload)
     await steward.deliver(room, text)
 
     [route] = steward.gateway.routes
-    assert route[constants.ROUTE_EVENT_TYPE]["event_ids"] == [upload.event_id, text.event_id]
-    assert route[constants.ROUTE_EVENT_TYPE]["has_media"] is True
+    assert route[content_keys.ROUTE_EVENT_TYPE]["event_ids"] == [upload.event_id, text.event_id]
+    assert route[content_keys.ROUTE_EVENT_TYPE]["has_media"] is True
     assert caption in route["body"]
 
     responder = _build_harness(config, tmp_path / "responder")
@@ -10235,14 +10240,14 @@ async def test_a_routed_responder_reads_a_voice_message_as_its_steward_transcrib
     route = _route_as_delivered(
         config,
         {
-            constants.ROUTE_EVENT_TYPE: {
+            content_keys.ROUTE_EVENT_TYPE: {
                 "entity": _entity_user_id(config, "general"),
                 "event_ids": ["$question:localhost"],
                 "thread_id": "$question:localhost",
             },
             constants.SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
             constants.ORIGINAL_SENDER_KEY: _SENDER,
-            constants.ROUTE_VOICE_TRANSCRIPTS_KEY: {"$question:localhost": "Which release is next?"},
+            content_keys.ROUTE_VOICE_TRANSCRIPTS_KEY: {"$question:localhost": "Which release is next?"},
             "body": "Which release is next?",
         },
         steward="research",
@@ -10263,7 +10268,7 @@ async def test_a_responder_that_answers_in_the_room_runs_with_the_text_its_route
     route = _route_as_delivered(
         config,
         {
-            constants.ROUTE_EVENT_TYPE: {
+            content_keys.ROUTE_EVENT_TYPE: {
                 "entity": _entity_user_id(config, "general"),
                 "event_ids": ["$question:localhost"],
             },
@@ -10307,7 +10312,7 @@ async def test_a_persons_message_cannot_pose_as_a_route(tmp_path: Path) -> None:
             "content": {
                 "body": "hello",
                 "msgtype": "m.text",
-                constants.ROUTE_EVENT_TYPE: {"entity": _entity_user_id(config, "general"), "event_ids": ["$other"]},
+                content_keys.ROUTE_EVENT_TYPE: {"entity": _entity_user_id(config, "general"), "event_ids": ["$other"]},
                 constants.SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
                 constants.ORIGINAL_SENDER_KEY: "@victim:localhost",
             },
@@ -10395,7 +10400,7 @@ async def test_a_route_names_every_message_of_the_batch_it_routes(
     harness = _build_harness(config, tmp_path, agent_name=ROUTER_AGENT_NAME)
     room = _room_with_members(config, ROUTER_AGENT_NAME, "general")
     event = _text_event("and this too", event_id=anchor)
-    event.source["content"][constants.ROUTE_REVISION_KEY] = [1_000_001, "$edit"]
+    event.source["content"][content_keys.ROUTE_REVISION_KEY] = [1_000_001, "$edit"]
 
     await execute_router_relay(
         harness.dispatcher.deps,
@@ -10408,8 +10413,8 @@ async def test_a_route_names_every_message_of_the_batch_it_routes(
     )
 
     [route] = harness.gateway.routes
-    assert route[constants.ROUTE_EVENT_TYPE]["event_ids"] == named
-    assert constants.ROUTE_REVISION_KEY not in route
+    assert route[content_keys.ROUTE_EVENT_TYPE]["event_ids"] == named
+    assert content_keys.ROUTE_REVISION_KEY not in route
 
 
 @pytest.mark.asyncio
@@ -10430,7 +10435,7 @@ async def test_a_steward_routes_an_event_without_content_with_no_revision(config
 
     [route] = harness.gateway.routes
     assert route["body"] == "who can help?"
-    assert constants.ROUTE_REVISION_KEY not in route
+    assert content_keys.ROUTE_REVISION_KEY not in route
 
 
 @pytest.mark.asyncio
@@ -10450,7 +10455,10 @@ async def test_a_routed_batch_links_every_message_it_names_to_its_answer(tmp_pat
     assert set(request.sources.discovery_event_ids) == {first, question}
     # A stored run names both messages, so deleting either removes it from the history.
     assert request.matrix_run_metadata is not None
-    assert set(request.matrix_run_metadata[constants.MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY]) == {first, question}
+    assert set(request.matrix_run_metadata[run_metadata_keys.MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY]) == {
+        first,
+        question,
+    }
     for original in (first, question):
         record = await harness.turn_store.get_turn_record(original)
         assert record is not None
@@ -10667,7 +10675,7 @@ async def test_steward_routes_only_participants_and_answers_or_relays_with_exact
         turn_id = event.event_id
     else:
         [content] = harness.gateway.routes
-        route = content[constants.ROUTE_EVENT_TYPE]
+        route = content[content_keys.ROUTE_EVENT_TYPE]
         assert route["entity"] == _entity_user_id(config, owner)
         assert route.get("entities") == ([_entity_user_id(config, name) for name in names] if team else None)
         routed = _route_as_delivered(config, content, steward=steward)
@@ -10739,7 +10747,7 @@ async def test_steward_relay_keeps_the_thread_with_its_only_available_participan
     )
 
     [content] = harness.gateway.routes
-    assert content[constants.ROUTE_EVENT_TYPE]["entity"] == _entity_user_id(config, "general")
+    assert content[content_keys.ROUTE_EVENT_TYPE]["entity"] == _entity_user_id(config, "general")
 
 
 @pytest.mark.asyncio
@@ -10757,7 +10765,7 @@ async def test_ordinary_explicit_team_keeps_coordinate_fallback_despite_route_ow
     general_id = _entity_user_id(config, "general")
     event = _text_event("Review these sketches together")
     event.source["content"]["m.mentions"] = {"user_ids": [general_id, _entity_user_id(config, "research")]}
-    event.source[constants.ROUTE_TEAM_OWNER_KEY] = general_id
+    event.source[content_keys.ROUTE_TEAM_OWNER_KEY] = general_id
     team_response = AsyncMock(wraps=harness.runner.generate_team_response_helper)
     monkeypatch.setattr(harness.runner, "generate_team_response_helper", team_response)
 
@@ -10781,7 +10789,7 @@ async def test_ordinary_explicit_team_keeps_coordinate_fallback_despite_route_ow
 def test_team_route_rejects_malformed_members(config: Config, members: object) -> None:
     """Malformed team mentions never normalize to a valid hidden route."""
     content = _route_content(config)
-    content[constants.ROUTE_EVENT_TYPE]["entities"] = members
+    content[content_keys.ROUTE_EVENT_TYPE]["entities"] = members
     with pytest.raises(TypeError, match="distinct Matrix user IDs"):
         _route_as_delivered(config, content, steward=ROUTER_AGENT_NAME)
 
@@ -10822,7 +10830,7 @@ async def test_routed_answer_reads_visible_absent_mentions_without_publishing_th
         _entity_user_id(config, name) for name in ("general", "research")
     ]
     [content] = router.gateway.routes
-    assert "absent_mentions" not in content[constants.ROUTE_EVENT_TYPE]
+    assert "absent_mentions" not in content[content_keys.ROUTE_EVENT_TYPE]
     assert visible not in str(content)
     assert hidden not in str(content)
     routed = _route_as_delivered(config, content, steward=ROUTER_AGENT_NAME)

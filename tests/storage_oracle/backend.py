@@ -16,10 +16,6 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from mindroom.agent_loop.run import resumed_record
-from mindroom.constants import (
-    MATRIX_EVENT_ID_METADATA_KEY,
-    MATRIX_SEEN_EVENT_IDS_METADATA_KEY,
-)
 from mindroom.delegation.state import DelegationState
 from mindroom.history.interrupted_replay import build_interrupted_replay_snapshot
 from mindroom.history.replay import current_summary_text
@@ -33,6 +29,7 @@ from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelIdentity
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import MessageMetrics, RunMetrics, TokenCounts
+from mindroom.run_metadata_keys import MATRIX_EVENT_ID_METADATA_KEY, MATRIX_SEEN_EVENT_IDS_METADATA_KEY
 from mindroom.session_storage.schema import TableNames
 from mindroom.session_storage.types import session_state_snapshot
 from mindroom.tool_system.events import ToolTraceEntry

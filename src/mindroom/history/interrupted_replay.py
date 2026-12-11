@@ -7,11 +7,7 @@ from dataclasses import dataclass, field, replace
 from itertools import chain, takewhile
 from typing import TYPE_CHECKING, Any, Literal
 
-from mindroom.constants import (
-    DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
-    MATRIX_EVENT_ID_METADATA_KEY,
-    MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
-)
+from mindroom.constants import DEFAULT_TOOL_TRACE_PREVIEW_LIMITS
 from mindroom.history.storage import run_folded_tool_call_ids
 from mindroom.history.summary_message import is_compaction_summary, mark_summary_follows, summary_follows
 from mindroom.llm.message_meta import MessageMeta
@@ -27,6 +23,7 @@ from mindroom.llm.messages import (
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.redaction import redact_sensitive_text
+from mindroom.run_metadata_keys import MATRIX_EVENT_ID_METADATA_KEY, MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
 from mindroom.tool_system.events import ToolTraceEntry, format_tool_completed_event, format_tool_started_event
 
 if TYPE_CHECKING:

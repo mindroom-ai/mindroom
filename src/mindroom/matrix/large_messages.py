@@ -19,29 +19,14 @@ import nio
 from aiohttp import ClientConnectionError
 
 from mindroom.constants import (
-    AI_RUN_METADATA_KEY,
     ATTACHMENT_IDS_KEY,
-    CALL_TRANSCRIPT_CONTENT_KEY,
-    EDIT_REPLACEMENT_ONLY_CONTENT_KEYS,
     HOOK_MESSAGE_RECEIVED_DEPTH_KEY,
     HOOK_SOURCE_KEY,
-    INLINE_MEDIA_CONTENT_KEY,
-    NONTERMINAL_STREAM_STATUSES,
     ORIGINAL_SENDER_KEY,
     PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
-    REASONING_CONTENT_KEY,
-    SCHEDULED_HISTORY_LIMIT_KEY,
-    SCHEDULED_MODEL_KEY,
-    SILENT_SCHEDULE_RUN_CONTENT_KEY,
     SKIP_MENTIONS_KEY,
     SOURCE_KIND_KEY,
-    STREAM_STATUS_KEY,
-    STREAM_VISIBLE_BODY_KEY,
-    STREAM_WARMUP_SUFFIX_KEY,
-    SUPPRESS_PUSH_KEY,
-    TODO_POKE_CONTENT_KEY,
-    TOOL_TRACE_CONTENT_KEY,
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
     VOICE_RAW_AUDIO_FALLBACK_KEY,
     VOICE_SOURCE_EVENT_ID_KEY,
@@ -62,7 +47,24 @@ from mindroom.matrix.media import (
 from mindroom.matrix.message_builder import markdown_to_html
 from mindroom.matrix.provenance import PROVENANCE_CONTENT_KEYS
 from mindroom.matrix.utf16 import utf16_length
+from mindroom.matrix_content_keys import (
+    CALL_TRANSCRIPT_CONTENT_KEY,
+    EDIT_REPLACEMENT_ONLY_CONTENT_KEYS,
+    INLINE_MEDIA_CONTENT_KEY,
+    NONTERMINAL_STREAM_STATUSES,
+    REASONING_CONTENT_KEY,
+    SCHEDULED_HISTORY_LIMIT_KEY,
+    SCHEDULED_MODEL_KEY,
+    SILENT_SCHEDULE_RUN_CONTENT_KEY,
+    STREAM_STATUS_KEY,
+    STREAM_VISIBLE_BODY_KEY,
+    STREAM_WARMUP_SUFFIX_KEY,
+    SUPPRESS_PUSH_KEY,
+    TODO_POKE_CONTENT_KEY,
+    TOOL_TRACE_CONTENT_KEY,
+)
 from mindroom.matrix_identifiers import has_agent_username
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.tool_system.events import has_placeholder_body, html_block_spans, tool_markers_out_of_text
 
 if TYPE_CHECKING:

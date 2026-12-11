@@ -11,9 +11,9 @@ from mindroom.authorization import (
     classify_responder_candidates_from_cached_room,
     is_sender_allowed_for_responder,
 )
-from mindroom.constants import NON_TURN_META_NOTICE_CONTENT_KEYS, THREAD_SUMMARY_CONTENT_KEY
 from mindroom.logging_config import get_logger
 from mindroom.matrix.conversation_reads import complete_thread_history
+from mindroom.matrix_content_keys import NON_TURN_META_NOTICE_CONTENT_KEYS, THREAD_SUMMARY_CONTENT_KEY
 from mindroom.requester_identity import is_human_requester_id
 
 if TYPE_CHECKING:

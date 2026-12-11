@@ -31,8 +31,6 @@ from mindroom.constants import (
     PER_FIRE_THREAD_ROOT_KEY,
     SKIP_MENTIONS_KEY,
     SOURCE_KIND_KEY,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_STREAMING,
     TURN_RESTRICTIONS_KEY,
 )
 from mindroom.contacts.parties import remote_party
@@ -48,6 +46,7 @@ from mindroom.matrix.room_reconciliation import RoomStateSnapshot
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 from mindroom.matrix.source_provenance import TurnSource
 from mindroom.matrix.state import MatrixState
+from mindroom.matrix_content_keys import STREAM_STATUS_KEY, STREAM_STATUS_STREAMING
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration.external_trigger_runtime import ExternalTriggerRuntimeCoordinator
 from mindroom.orchestrator import _MultiAgentOrchestrator

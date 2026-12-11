@@ -173,7 +173,7 @@ async def _session_storage(store: Path) -> AsyncIterator[None]:
 
 
 def _result_fields(result: HeadlessResult) -> Run:
-    from mindroom.constants import AI_RUN_METADATA_KEY  # noqa: PLC0415
+    from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY  # noqa: PLC0415
 
     metadata = result.run_metadata.get(AI_RUN_METADATA_KEY, {})
     model = metadata.get("model", {})

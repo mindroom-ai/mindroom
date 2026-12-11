@@ -20,17 +20,6 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing
-from mindroom.constants import (
-    AI_RUN_METADATA_KEY,
-    CONTINUED_RUNS_METADATA_KEY,
-    JOB_ACKNOWLEDGED_BY_KEY,
-    LEGACY_COST_ID,
-    MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
-    PRIOR_USAGE_BY_RUN_METADATA_KEY,
-    PRIOR_USAGE_RUN_METADATA_KEY,
-    SUBAGENT_COST_RUN_METADATA_KEY,
-    SUBAGENT_RECEIPTS_RUN_METADATA_KEY,
-)
 from mindroom.delegation import hooks as delegation_hooks
 from mindroom.delegation.background import _job_acknowledgers, delegation_child
 from mindroom.delegation.cost import (
@@ -62,6 +51,16 @@ from mindroom.reply_presentation import Presentation, encode_presentation
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import build_matrix_run_metadata
+from mindroom.run_metadata_keys import (
+    AI_RUN_METADATA_KEY,
+    CONTINUED_RUNS_METADATA_KEY,
+    LEGACY_COST_ID,
+    MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
+    PRIOR_USAGE_BY_RUN_METADATA_KEY,
+    PRIOR_USAGE_RUN_METADATA_KEY,
+    SUBAGENT_COST_RUN_METADATA_KEY,
+    SUBAGENT_RECEIPTS_RUN_METADATA_KEY,
+)
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.schema import quote_identifier
 from mindroom.tool_jobs.conversation_key import ConversationKey
@@ -69,6 +68,7 @@ from mindroom.tool_jobs.follow_ups import follow_up_event
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, register_background_runtime
 from mindroom.tool_system.tool_hooks import dispatch_external_tool_hooks
+from mindroom.workflow_constants import JOB_ACKNOWLEDGED_BY_KEY
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import make_test_agent_bot, unique_room_send_responses
 from tests.delegation_helpers import CostProbeTools, replay_run_metadata

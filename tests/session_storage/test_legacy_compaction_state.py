@@ -12,9 +12,9 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.constants import MINDROOM_HISTORY_METADATA_KEY
 from mindroom.history.types import HistoryScope, ScopeSummary
 from mindroom.llm.runs import RunRecord
+from mindroom.run_metadata_keys import MINDROOM_HISTORY_METADATA_KEY
 from mindroom.session_storage import legacy_compaction_state, summary_rows
 from mindroom.session_storage.agent_storage import (
     create_agent_state_storage,

@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING, Any, cast
 import nio
 
 from mindroom.approval.manager import get_approval_store
-from mindroom.constants import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.custom_tools.matrix_agent_discovery import CONTACT_STATUS_UNAVAILABLE
 from mindroom.custom_tools.room_read_history import (
     HISTORY_SCOPED_STATE_TYPES,
@@ -39,6 +38,7 @@ from mindroom.matrix.room_thread_reads import (
     get_room_threads_listing,
     recent_thread_reply_sources,
 )
+from mindroom.matrix_content_keys import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.requester_identity import equivalent_requester_ids
 from mindroom.thread_summary.state import current_thread_summary
 from mindroom.thread_tags import (

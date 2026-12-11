@@ -31,7 +31,7 @@ from mindroom.budgets.run_budget import (
     run_cost_budget_scope,
 )
 from mindroom.config.models import TOOL_PRESETS
-from mindroom.constants import resolve_runtime_paths, workflow_agent_scratch_dir
+from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools import workflow as workflow_tools
 from mindroom.custom_tools.workflow import _detached_store, _resumption
 from mindroom.delegation.lifecycle import running_child_id
@@ -67,6 +67,7 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import DetachedToolRuntime, tool_execution_scope
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, TurnRestrictions
+from mindroom.workflow_constants import workflow_agent_scratch_dir
 from mindroom.workflow_runs import agent_nodes, nodes
 from mindroom.workflow_runs.engine import WorkflowEngine
 from mindroom.workflow_runs.limits import WorkflowLimits

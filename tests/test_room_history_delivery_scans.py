@@ -8,7 +8,6 @@ from unittest.mock import AsyncMock
 import nio
 import pytest
 
-from mindroom.constants import DURABLE_DELIVERY_ID_KEY
 from mindroom.matrix.room_history_reads import (
     _MAX_EXACT_DELIVERY_SCAN_PAGES,
     UnresolvedOpaqueRoomHistoryError,
@@ -16,6 +15,7 @@ from mindroom.matrix.room_history_reads import (
     find_response_event_ids_via_room_messages,
     missing_outbox_delivery_copy_indices_via_room_messages,
 )
+from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY
 
 
 def raw_nio_event(event_source: dict[str, Any]) -> nio.Event:

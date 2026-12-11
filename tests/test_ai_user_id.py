@@ -37,16 +37,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing
-from mindroom.constants import (
-    AI_RUN_METADATA_KEY,
-    MATRIX_EVENT_ID_METADATA_KEY,
-    MATRIX_SEEN_EVENT_IDS_METADATA_KEY,
-    MATRIX_SOURCE_EVENT_IDS_METADATA_KEY,
-    MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY,
-    MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY,
-    RuntimePaths,
-    resolve_runtime_paths,
-)
+from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.error_handling import _ReplyErrorInfo, describe_reply_error
 from mindroom.execution_preparation import _PreparedExecutionContext
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
@@ -86,6 +77,14 @@ from mindroom.response_turn import (
     build_matrix_run_metadata,
     collect_streamed_response_content,
     stream_with_llm_request_log_context,
+)
+from mindroom.run_metadata_keys import (
+    AI_RUN_METADATA_KEY,
+    MATRIX_EVENT_ID_METADATA_KEY,
+    MATRIX_SEEN_EVENT_IDS_METADATA_KEY,
+    MATRIX_SOURCE_EVENT_IDS_METADATA_KEY,
+    MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY,
+    MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY,
 )
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession

@@ -2645,7 +2645,7 @@ The provider supports text and image input; the model is told when an audio, vid
 Use [reasoning levels](#reasoning-levels) to select effort with a model reference like `opus@high`.
 These conversations do not appear in Claude Code's own session history.
 MindRoom runs at most 8 Claude Code processes at a time; while all 8 are answering, another reply is retried and fails if none finishes meanwhile.
-[`mindroom doctor`](https://docs.mindroom.chat/cli/#doctor) starts Claude Code without sending it a prompt to check the installation and sign-in.
+[`mindroom doctor`](https://docs.mindroom.chat/cli/#doctor) checks the Claude Code installation and sign-in without sending a prompt, and installs the Claude Agent SDK if it's missing and auto-install is enabled.
 
 A reply fails with a message that names the fix in these cases:
 
@@ -2680,7 +2680,7 @@ The route sends text and images. Tools and approvals stay with MindRoom; Copilot
 `extra_kwargs.reasoning_effort` defaults to the selected model's setting. You can set `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` when the model supports it.
 Leave `extra_kwargs.reasoning_effort` unset with `id: auto`.
 [`mindroom config init --provider github_copilot`](https://docs.mindroom.chat/cli/#config-init) (alias `copilot`) generates a starter config with `id: auto` for Copilot Free and paid plans.
-[`mindroom doctor`](https://docs.mindroom.chat/cli/#doctor) checks authentication, model access, and the configured reasoning effort without sending a prompt or installing the SDK.
+[`mindroom doctor`](https://docs.mindroom.chat/cli/#doctor) checks authentication, model access, and the configured reasoning effort without sending a prompt, and installs the Copilot SDK if it's missing and auto-install is enabled.
 
 ## OpenRouter Provider Routing
 
@@ -20508,7 +20508,11 @@ Their outbound ETag REST polls stay pinned to `https://api.github.com` with at m
 Turn restrictions are enforced before tool approval and execution, independently of requester identity. External watch turns deny automation writes, and sources can add denials (Slack watches also deny Slack writes). Queued deliveries retain their original denials if a plugin reloads.
 Batching and durable job follow-ups combine denials; collection and replay cannot erase them. Delegation, scripts, workflows, and Matrix sends carry the denials forward without the original turn's GitHub exception. Only trusted managed Matrix senders can carry policy metadata.
 
-Headless workflow jobs use an open session’s private journal outside the agent workspace and workdir. Only the lead can admit jobs, and active work is drained at the end of its send. This capability is not inherited by workflow nodes or subagents and does not expose the managed runtime’s execution authorizer.
+Headless workflow jobs use an open session’s process-private, in-memory journal with no filesystem path.
+Closing the session discards the job journal without deleting workflow records when the caller supplies persistent `storage`.
+With the default `storage=None`, closing also removes the temporary storage root and its workflow records.
+Only the lead can admit jobs, and active work is drained at the end of its send.
+This capability is not inherited by workflow nodes or subagents and does not expose the managed runtime’s execution authorizer.
 The same-thread `watch_pr` exception requires GitHub verification before enqueue, and is bound to the admitted requester, agent, room, thread, and repository allowlist. Execution and persistence both verify the live YAML source, subscriber grant, and unchanged allowlist.
 
 A plugin's `origin_module` router answers every request on its hosts, `<label>.<plugin>.<MINDROOM_PLUGIN_ORIGIN_DOMAIN>`, on the listener `MINDROOM_PLUGIN_ORIGIN_PORT` turns on, beside the API; MindRoom adds no authentication there, only the API's request body limit, so the plugin's router decides who sees each page, and a plugin reaches only hosts with its own name, which comes from the host, never from the request's path or query.
@@ -21609,6 +21613,8 @@ To show a tool call's whole arguments as its reply's tool trace does, use the ho
 A tool that runs its own model calls, such as a research loop, builds a provider for a model named in `config.yaml` and sends it one prompt at a time:
 
 ```python
+import asyncio
+
 from pydantic import BaseModel
 
 from mindroom.plugin_api import (
@@ -21635,7 +21641,8 @@ async def find(question: str) -> Finding | str:
         thread_id=context.resolved_thread_id,
         explicit=context.active_model_name,
     )
-    provider = build_model_provider(
+    provider = await asyncio.to_thread(
+        build_model_provider,
         context.config,
         context.runtime_paths,
         resolve_turn_model(context.config, context.runtime_paths, scope, None).model_name,
@@ -25531,7 +25538,12 @@ In a standard agent turn with managed workflows enabled, `workflow_write(action=
 
 Use `job(action="wait", job_id=...)` for the result, `after_revision` to wake the wait when another node settles, or `job(action="collect")` to read ended results. The model can do other work while the workflow runs. It receives a coalesced notice when work finishes, but MindRoom never starts an extra model turn to deliver one.
 
-Active jobs are cancelled and drained when the send ends, is interrupted, or is cancelled. Wait or collect before answering if you need the result. `workflow_write(action="cancel", run_id=...)` and `job(action="cancel", job_id=...)` stop the owning job. Ended jobs remain accessible to subsequent sends in the same open session; closing the session deletes its private job journal, not the durable workflow records.
+Active jobs are cancelled and drained when the send ends, is interrupted, or is cancelled.
+Wait or collect before answering if you need the result.
+`workflow_write(action="cancel", run_id=...)` and `job(action="cancel", job_id=...)` stop the owning job.
+Ended jobs remain accessible to subsequent sends in the same open session.
+The in-memory job journal is discarded when the session closes.
+Pass persistent `storage` to keep workflow records after close; with the default `storage=None`, the temporary storage root and its workflow records are removed.
 Only the same agent and requester in the same conversation can inspect, save, or resume a run. Starting or resuming a workflow frees slots left by crashed hosts across that agent and requester’s conversations, without stopping live runs or granting access to other conversations’ runs.
 A subagent's runs belong to its own conversation, not the lead's.
 The workflow toolkit is not exposed to workflow nodes or Code Mode, and there are no human approvals or `ask_user` calls.

@@ -685,19 +685,22 @@ class _TeamTurn:
             on_model_resolved(runtime_model.model_name)
         owner = continuation_state.owner_run
         owner_effects = resolve_owner_run(owner)
-        built = build_team_spec(
-            members=members,
-            mode=self.spec.mode,
-            config=config,
-            runtime_paths=self.runtime_paths,
-            scope_context=run.scope,
-            execution_identity=execution_identity,
-            model_name=runtime_model.model_name,
-            configured_team_name=self.configured_team_name,
-            timezone=self.timezone,
-            system_enrichment=render_system_enrichment_block(self.ctx.system_enrichment_items),
-            owner_enrichment=render_system_enrichment_block(owner_effects.enrichment),
-            owner_tool_offers=owner_effects.owner_tool_offers,
+        built = await run_blocking_until_complete(
+            partial(
+                build_team_spec,
+                members=members,
+                mode=self.spec.mode,
+                config=config,
+                runtime_paths=self.runtime_paths,
+                scope_context=run.scope,
+                execution_identity=execution_identity,
+                model_name=runtime_model.model_name,
+                configured_team_name=self.configured_team_name,
+                timezone=self.timezone,
+                system_enrichment=render_system_enrichment_block(self.ctx.system_enrichment_items),
+                owner_enrichment=render_system_enrichment_block(owner_effects.enrichment),
+                owner_tool_offers=owner_effects.owner_tool_offers,
+            ),
         )
         prepared = await _prepare_materialized_team_execution(
             replace(
