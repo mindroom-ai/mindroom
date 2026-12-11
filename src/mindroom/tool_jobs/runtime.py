@@ -29,7 +29,6 @@ from mindroom.delegation.parent_updates import (
     can_wake_for_blocker,
     grant_parent_attachments,
     has_unseen_blocker,
-    latest_blocker_seq,
     mark_blocker_woke,
     mark_delivered,
     parse_parent_channel,
@@ -638,7 +637,13 @@ _SERVICE_ACCESS_PENDING_NOTE = (
 )
 
 
-def format_job_handle(job: BackgroundJob, *, access_pending: bool = False, wake_reason: str | None = None) -> str:
+def format_job_handle(
+    job: BackgroundJob,
+    *,
+    access_pending: bool = False,
+    wake_reason: str | None = None,
+    wait_guidance: bool = False,
+) -> str:
     """Return the job's summary as the machine-readable handle a detached or queued call returns."""
     summary = job_summary(job)
     if wake_reason is not None:
@@ -652,6 +657,17 @@ def format_job_handle(job: BackgroundJob, *, access_pending: bool = False, wake_
             f'Check with job(action="wait", job_id="{job.job_id}", wait_timeout=0) '
             f'or stop with job(action="cancel", job_id="{job.job_id}").'
         )
+    elif (
+        wait_guidance
+        and job.status == "running"
+        and not job.is_service
+        and DETACHED_WORKFLOW_ADMISSION not in job.adapter
+    ):
+        summary["note"] = (
+            "Running in the background. If you need the result before answering, "
+            f'call job(action="wait", job_id="{job.job_id}") (omit wait_timeout to wait until completion) '
+            "instead of polling. If you finish your reply now, MindRoom will follow up here when it ends."
+        )
     return json.dumps(summary)
 
 
@@ -663,12 +679,18 @@ class _JobWait:
     claim: JobClaim | None = None
     access_pending: bool = False
     wake_reason: str | None = None
+    wait_guidance: bool = False
 
     def handle(self, custom: Callable[[BackgroundJob], str] | None = None) -> str:
         """Render the waited snapshot using the job's custom handle or the default summary."""
         if custom is not None:
             return custom(self.job)
-        return format_job_handle(self.job, access_pending=self.access_pending, wake_reason=self.wake_reason)
+        return format_job_handle(
+            self.job,
+            access_pending=self.access_pending,
+            wake_reason=self.wake_reason,
+            wait_guidance=self.wait_guidance,
+        )
 
 
 @dataclass
@@ -2084,6 +2106,7 @@ class ToolJobRuntime:
     ) -> _JobWait:
         """Wait without cancelling execution, keeping or taking the outcome's claim unless another waiter has.
 
+        An unread blocker releases the wait even if it predates the wait or already triggered an idle follow-up.
         ``approval_timeout`` bounds how long the wait lasts once the job awaits approval, from when this wait sees it
         ask, however long the job ran before; ``work_timeout`` bounds the time the job spends not awaiting approval
         during this wait. A default service wait also gives the initial approval check its own ``approval_timeout``
@@ -2100,7 +2123,6 @@ class ToolJobRuntime:
             else _WorkAllowance(work_timeout, started, None if approval_timeout is None else started + approval_timeout)
         )
         retained = False
-        already_claimed = claim is not None
         async with self._lock:
             entry, readable = await self._waited_entry(job_id, owner, depth)
             job_id = entry.job.job_id
@@ -2117,8 +2139,6 @@ class ToolJobRuntime:
             claim = self._claim_waited_entry(entry, readable=readable, claim=claim)
             if claim is None:
                 return await self._unclaimed_wait(entry, readable=readable)
-            # A starting call owns its claim before entering this loop, so a blocker in that gap also releases it.
-            start_blocker_seq = 0 if already_claimed else latest_blocker_seq(parent_channel(entry.job))
         # A newer human message in the waiting reply's own conversation releases the wait unless the mid-turn judge
         # lets it wait; the job runs on.
         human = current_pending_human_messages()
@@ -2139,7 +2159,7 @@ class ToolJobRuntime:
                         retained = claim is not None
                         return _JobWait(snapshot, claim)
                     state = parent_channel(entry.job)
-                    if has_unseen_blocker(state, after_seq=start_blocker_seq):
+                    if has_unseen_blocker(state):
                         snapshot = await self._snapshot(entry)
                         await self._publish(entry, entry.job, parent_channel=mark_delivered(state, state.next_seq - 1))
                         return _JobWait(snapshot, wake_reason="blocker" if after_revision is not None else None)
@@ -2167,7 +2187,11 @@ class ToolJobRuntime:
                             if after_revision is not None or release is not None
                             else None
                         )
-                        return _JobWait(await self._snapshot(entry), wake_reason=reason)
+                        return _JobWait(
+                            await self._snapshot(entry),
+                            wake_reason=reason,
+                            wait_guidance=not early and reason is None,
+                        )
                     changed = entry.changed
                     endings = self._endings if has_unnoticed_endings is not None else None
                 human_wait_pause.update(awaiting=awaiting)
