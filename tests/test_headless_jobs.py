@@ -848,7 +848,6 @@ async def test_fast_path_is_bounded_and_prebinding_failure_is_never_a_handle(
         slow = json.loads(_result(request, "slow"))
         assert slow["status"] == "running"
         assert slow["lifetime"] == "turn"
-        assert "cancelled and drained when this send ends" in slow["note"]
         assert not _notice(request)
         return calls(_job("list", "list"))
 

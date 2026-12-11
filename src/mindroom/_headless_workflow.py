@@ -674,15 +674,17 @@ def prepare_workflow_job(
         await after(result=outcome.result)
         return outcome
 
-    def handle(job: BackgroundJob) -> dict[str, Any]:
-        return {
-            "job_id": job.job_id,
-            **({"run_id": run_id} if (run_id := job.adapter.get("workflow")) is not None else {}),
-            "status": job.status,
-            "progress_revision": job.progress_revision,
-            "lifetime": "turn",
-            "note": "Active jobs are cancelled and drained when this send ends; wait or collect before answering.",
-        }
+    def handle(job: BackgroundJob) -> str:
+        return json.dumps(
+            {
+                "job_id": job.job_id,
+                **({"run_id": run_id} if (run_id := job.adapter.get("workflow")) is not None else {}),
+                "status": job.status,
+                "progress_revision": job.progress_revision,
+                "lifetime": "turn",
+                "note": "Active jobs are cancelled and drained when this send ends; wait or collect before answering.",
+            },
+        )
 
     return JobSpec(
         tool_name="workflow",

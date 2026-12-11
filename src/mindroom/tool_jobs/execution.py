@@ -10,7 +10,6 @@ MindRoom agent's included, keeps the synchronous leaves it starts owned by the j
 from __future__ import annotations
 
 import asyncio
-import json
 from contextlib import asynccontextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -789,7 +788,7 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
             # Omitted/zero hands off any bound run, even if it finished during admission. A deadline
             # or steering before binding hands off only the job ID; no run is promised yet.
             assert job.handle is not None
-            result = json.dumps(job.handle(binding))
+            result = job.handle(binding)
         else:
             waited = await runtime.wait(
                 job_id,

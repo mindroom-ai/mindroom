@@ -869,12 +869,17 @@ def _fit_work_job_handle(text: str, limit: int) -> str | None:
         handle = _as_structured_result_dict(json.loads(text))
     except (ValueError, RecursionError):
         return None
+    if handle is None:
+        return None
+    job_id = handle.get("job_id")
+    note = handle.get("note")
     if (
-        handle is None
-        or handle.get("status") != "running"
-        or not isinstance(handle.get("job_id"), str)
-        or not any(isinstance(handle.get(key), str) for key in ("tool", "run_id"))
-        or not isinstance(handle.get("note"), str)
+        handle.get("status") != "running"
+        or not isinstance(job_id, str)
+        or not isinstance(handle.get("tool"), str)
+        or not isinstance(note, str)
+        or not note.startswith("Running in the background. If you need the result before answering, ")
+        or f'job(action="wait", job_id="{job_id}")' not in note
         or not {"access", "lifetime", "service", "wake_reason"}.isdisjoint(handle)
     ):
         return None

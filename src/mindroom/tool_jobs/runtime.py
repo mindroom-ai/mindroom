@@ -241,9 +241,9 @@ class JobSpec:
     (``kind="delegation"``) by the agent it runs. ``adapter`` is the exact mapping the runtime admits, saves, and hands
     to cleanup. ``cancel`` settles the job's own work after a cancellation or shutdown in this process, before the
     runtime's cleanup for its kind. ``refused`` undoes what preparing the job wrote when the runtime refuses the job
-    and holds none with its ID, and ``handle`` supplies the fields returned when a call stops waiting for the job,
-    defaulting to the job's summary. ``pre_execution_approval`` identifies an operation that checks approval before
-    doing work. ``progress_revision`` is the workflow cursor at admission, before the job starts.
+    and holds none with its ID, and ``handle`` words what a call that stops waiting for the job returns, the job's
+    summary when None. ``pre_execution_approval`` identifies an operation that checks approval before doing work.
+    ``progress_revision`` is the workflow cursor at admission, before the job starts.
     """
 
     tool_name: str
@@ -253,7 +253,7 @@ class JobSpec:
     operation: _Operation
     cancel: _Cleanup | None = None
     refused: Callable[[], Awaitable[object]] | None = None
-    handle: Callable[[BackgroundJob], dict[str, Any]] | None = None
+    handle: Callable[[BackgroundJob], str] | None = None
     pre_execution_approval: bool = False
     progress_revision: int | None = None
 
@@ -683,18 +683,10 @@ class _JobWait:
     wake_reason: str | None = None
     wait_guidance: bool = False
 
-    def handle(self, custom: Callable[[BackgroundJob], dict[str, Any]] | None = None) -> str:
+    def handle(self, custom: Callable[[BackgroundJob], str] | None = None) -> str:
         """Render the waited snapshot using the job's custom handle or the default summary."""
         if custom is not None:
-            summary = custom(self.job)
-            if (
-                self.wait_guidance
-                and not self.access_pending
-                and self.wake_reason is None
-                and (note := _work_job_wait_note(self.job)) is not None
-            ):
-                summary["note"] = note
-            return json.dumps(summary)
+            return custom(self.job)
         return format_job_handle(
             self.job,
             access_pending=self.access_pending,

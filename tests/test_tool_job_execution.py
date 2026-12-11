@@ -1668,9 +1668,9 @@ async def test_a_call_whose_access_resolves_during_its_wait_returns_its_handle(
     pin_background_tool_jobs(context.config, paths)
     register_background_runtime(paths, runtime)
 
-    def sentinel_handle(job: BackgroundJob) -> dict[str, str]:
+    def sentinel_handle(job: BackgroundJob) -> str:
         assert job.result is None
-        return {"job_id": job.job_id, "note": "custom pending handle"}
+        return "custom pending handle"
 
     class PayTools(Toolkit, ManagedJobToolkit):
         async def managed_job(self, *_args: object, **_kwargs: object) -> JobSpec:
@@ -1693,14 +1693,14 @@ async def test_a_call_whose_access_resolves_during_its_wait_returns_its_handle(
         assert ran == ["paid"]
         assert not tool.is_error
         tool_result = str(tool.result)
-        handle = json.loads(tool_result)
-        [job_id] = runtime._entries
         if custom_handle:
-            assert handle == {"job_id": job_id, "note": "custom pending handle"}
+            assert tool_result == "custom pending handle"
         else:
+            handle = json.loads(tool_result)
             assert (handle["tool"], handle["access"], handle["summary"]) == ("pay", "pending", None)
             assert 'retrieve a saved result with job(action="wait")' in handle["note"]
         assert "paid" not in tool_result
+        [job_id] = runtime._entries
         await wait_for_status(runtime, job_id, "completed")
         # Its outcome stays unconsumed for the wake.
         assert not runtime._entries[job_id].job.consumed

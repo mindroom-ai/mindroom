@@ -282,6 +282,21 @@ def test_saved_trace_keeps_a_parseable_wait_handle(
     assert saved.get("truncated", False) is not note_fits
 
 
+def test_oversized_result_with_an_unrelated_note_uses_ordinary_preview_truncation() -> None:
+    """Only the wait guidance can be dropped to fit an oversized result."""
+    result = json.dumps(
+        {
+            "job_id": "0123456789abcdef",
+            "tool": "build",
+            "status": "running",
+            "note": "The build is running tests. " * 12,
+        },
+    )
+    limits = ToolTracePreviewLimits(max_result_chars=200)
+    expected = f"{result[: limits.max_result_chars - 1]}…"
+    assert _format_tool_result_preview(result, preview_limits=limits) == (expected, True)
+
+
 def test_progress_outside_a_job_is_ignored() -> None:
     """A tool that reports progress while nothing listens keeps running."""
     report_tool_progress("nobody listens")
