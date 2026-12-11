@@ -97,6 +97,7 @@ from mindroom.tool_system.tool_hooks import (
     run_sync_tool_entrypoint,
     track_sync_tool_completion,
 )
+from mindroom.tool_system.tool_schema import WorkerToolArgumentsError
 from mindroom.tool_system.toolkits import (
     adapt_toolkit,
     configure_toolkit_functions,
@@ -1904,7 +1905,7 @@ async def test_a_routed_call_reaches_the_worker_as_sent_which_coerces_and_valida
     entrypoint = _offered_entrypoint(tool, "calculate")
 
     added = await entrypoint(action="add", a="3", b=4)
-    with pytest.raises(RuntimeError) as invalid:
+    with pytest.raises(WorkerToolArgumentsError, match=r"^Invalid tool arguments\Z"):
         await entrypoint(action="add", a="x", b=4)
 
     assert [payload["kwargs"] for payload in sent_payloads] == [
@@ -1912,10 +1913,6 @@ async def test_a_routed_call_reaches_the_worker_as_sent_which_coerces_and_valida
         {"action": "add", "a": "x", "b": 4},
     ]
     assert json.loads(added) == {"operation": "addition", "result": 7.0}
-    assert str(invalid.value).startswith(
-        "Sandbox tool execution failed: ValidationError: 1 validation error for CalculatorTools.calculate\na\n"
-        "  Input should be a valid number, unable to parse string as a number",
-    )
 
 
 @pytest.mark.asyncio
