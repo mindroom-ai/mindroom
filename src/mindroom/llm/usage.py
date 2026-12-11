@@ -396,11 +396,15 @@ class ProviderCall:
             values["tokens"] = counts
         if (requests := values.get("request_tokens")) is not None:
             decoded = tuple(map(_read_call_counts, requests)) if isinstance(requests, list | tuple) else (None,)
-            invalid = None in decoded
+            known = tuple(counts for counts in decoded if counts is not None)
+            invalid = len(known) != len(decoded) or (
+                isinstance(tokens := values.get("tokens"), TokenCounts)
+                and any(count < 0 for count in (tokens - sum(known, TokenCounts())).to_dict().values())
+            )
             if invalid and strict_request_tokens:
                 return None
             # Best-effort readers still keep the attempt's aggregate usage.
-            values["request_tokens"] = () if invalid else decoded
+            values["request_tokens"] = () if invalid else known
         return cls(**values)
 
 

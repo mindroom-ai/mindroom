@@ -352,14 +352,14 @@ def _corrupt_predecessor_provider_calls(
     storage: ConversationStore,
     run: RunRecord,
     *,
-    request_breakdown: bool = False,
+    request_tokens: list[dict[str, int]] | None = None,
 ) -> None:
     [prior_id] = recovery.predecessor_run_ids(run)
     calls = [{}]
-    if request_breakdown:
+    if request_tokens is not None:
         assert run.session_id is not None
         [predecessor] = storage.run_provider_calls(run.session_id, [prior_id], include_members=False, require_all=True)
-        calls = [predecessor.to_dict() | {"request_tokens": [{"input_tokens": -1}]}]
+        calls = [predecessor.to_dict() | {"request_tokens": request_tokens}]
     with storage.transaction(write=True) as connection:
         updated = connection.execute(
             f"UPDATE {storage.names.usage} SET usage_data = json_set(usage_data, '$.provider_calls', json(?)) "  # noqa: S608 - storage table name
@@ -370,17 +370,22 @@ def _corrupt_predecessor_provider_calls(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("request_breakdown", [False, True], ids=["attempt", "request-breakdown"])
+@pytest.mark.parametrize(
+    "request_tokens",
+    [None, [{"input_tokens": -1}], [{"input_tokens": 25_000}, {"input_tokens": 26_000}]],
+    ids=["attempt", "negative-request-counter", "request-sum-exceeds-aggregate"],
+)
 async def test_approval_refuses_malformed_predecessor_provider_calls(
     gated: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    request_breakdown: bool,
+    request_tokens: list[dict[str, int]] | None,
 ) -> None:
     """Malformed provider calls must not let a capped approval spend against an unverified floor."""
     # The billed empty retry produced no tool effects, so a refused approval should settle as a known failure.
+    predecessor_usage = usage(50_000, 0)
     gated.child_script(
-        answer("", usage(50_000, 0)),
+        answer("", predecessor_usage),
         calls(tool_call("append", "held", line="never written"), metrics=usage(400_000, 0)),
     )
     gated.script_agents(monkeypatch, provider=pipeline_provider)
@@ -392,7 +397,16 @@ async def test_approval_refuses_malformed_predecessor_provider_calls(
     paused = await recovery.paused_for_approval(child, config, paths)
     assert paused is not None
     storage = open_child_storage(config, paths, child_execution_identity(child))
-    _corrupt_predecessor_provider_calls(storage, paused, request_breakdown=request_breakdown)
+    _corrupt_predecessor_provider_calls(storage, paused, request_tokens=request_tokens)
+    [prior_id] = recovery.predecessor_run_ids(paused)
+    session_id = child.session_id
+    with pytest.raises(ValueError, match=f"Malformed provider calls for predecessor run: {prior_id}"):
+        storage.run_provider_calls(session_id, [prior_id], include_members=False, require_all=True)
+    if request_tokens is not None:
+        [predecessor] = storage.run_provider_calls(session_id, [prior_id], include_members=False, require_all=False)
+        assert predecessor.tokens == predecessor_usage.tokens
+        assert predecessor.request_tokens == ()
+
     _, record, unreadable = await recovery.read_child_checkpoint(child, config, paths, latest=True)
     assert record is None
     assert unreadable
