@@ -111,6 +111,47 @@ async def test_restarted_approval_accounts_for_own_and_received_spend(  # noqa: 
 
 
 @pytest.mark.asyncio
+async def test_approval_replaces_retained_spend_when_session_storage_returns(gated: WorkflowStack) -> None:
+    """A startup snapshot counts until the paused turn can supply its actual receipts."""
+    run = gated.store.get_run(gated.run_id)
+    gated.store.update_run(run.run_id, run.epoch, max_cost_usd=1.0)
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    gated.child_script(answer("helped", usage(350_000, 0)), agent="helper")
+    gated.child_script(
+        calls(tool_call("run_subagent", "help", task="Help", agent_name="helper"), metrics=usage(100_000, 0)),
+        calls(tool_call("append", "held", line="approved"), metrics=usage(300_000, 0)),
+    )
+    await gated.submit("@0", "agent", _PROMPT)
+    await gated.until(lambda: cards.asked == ["held"] and _node(gated).state is WorkflowNodeState.WAITING)
+    await gated.restart()
+
+    child = delegation_child(gated.node_job("@0"))
+    context = gated.context
+    path = open_child_storage(context.config, context.runtime_paths, child_execution_identity(child)).path
+    missing = path.rename(path.with_suffix(".offline"))
+    try:
+        assert await gated.recover() == [gated.run_id]
+        binding = lookup_workflow_budget_binding(gated.run_id)
+        assert binding is not None
+        meter = binding.budget.meter_snapshot()
+        assert meter.partial
+        assert meter.spent_usd == pytest.approx(0.75)
+    finally:
+        missing.rename(path)
+
+    spend_at_tool: list[float] = []
+    gated.counting_tool.before_effect = lambda: spend_at_tool.append(binding.budget.total_spend_usd)
+    gated.child_script(answer("sent", usage(50_000, 0)))
+    await cards.decide("held")
+    await gated.continue_agents()
+
+    assert await gated.result("@0", "agent", _PROMPT) == "sent"
+    assert spend_at_tool == pytest.approx([0.75])
+    assert gated.counting_tool.lines == ["approved"]
+    assert run_usage(gated.store, gated.run_id)["cost_usd"] == pytest.approx(0.80)
+
+
+@pytest.mark.asyncio
 async def test_sibling_can_exhaust_workflow_while_card_is_open(gated: WorkflowStack) -> None:
     """A saved approval is not proof of dispatch: recheck spend before executing the approved call."""
     run = gated.store.get_run(gated.run_id)

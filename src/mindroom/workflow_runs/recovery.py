@@ -131,7 +131,8 @@ async def recover_runs(  # noqa: C901, PLR0912
                         await asyncio.to_thread(engine.store.delete_intent, run.run_id, run.owner, run.epoch)
             else:
                 settled = await engine.settle(run, replay=True)
-                await engine.ensure_run_budget(settled)
+                if not await engine.ensure_run_budget(settled, defer_pending=True):
+                    continue
                 # What was asked about is the owner the run had: a run that another one took since is left to it.
                 mine = (
                     settled.state is WorkflowRunState.STARTING
@@ -139,12 +140,10 @@ async def recover_runs(  # noqa: C901, PLR0912
                     and settled.owner == run.owner
                     and not engine.attended(run.owner)
                 )
-                may_launch = (reply_owner is None or engine.attended(reply_owner)) and all(
-                    owner.state in SERVED_RUN_STATES for owner in owners
-                )
                 launched = (
                     mine
-                    and may_launch
+                    and (reply_owner is None or engine.attended(reply_owner))
+                    and all(owner.state in SERVED_RUN_STATES for owner in owners)
                     and await engine.launch(run.run_id, owner=run.owner, epoch=settled.epoch, recovering=True)
                 )
                 if launched and launched.attempt > settled.attempt:

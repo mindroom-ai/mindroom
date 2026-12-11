@@ -156,7 +156,7 @@ class UsageSummary:
 
 # LEGACY_COMPAT: Inclusive fallback rows for unreadable agent turns.
 # Legacy format: A numbered turn with just cost_usd and cost_unknown included its descendant receipts.
-# Last legacy release: v2026.12.371; split fallback postings retain provider_calls on the own-cost row.
+# Last legacy release: v2026.12.374; split fallback postings retain provider_calls on the own-cost row.
 # Handling: Leave the inclusive amount in place and do not restore or append separate receipts for it.
 # Coverage: tests/test_workflow_budget.py::test_recovery_does_not_rebill_receipts_in_posted_snapshot.
 def _inclusive_turn_usage(usage: dict[str, object]) -> bool:
@@ -891,6 +891,7 @@ class WorkflowRunStore:
             if epoch is not None:
                 _fenced(connection, run_id, epoch)
             if receipt_for is not None:
+                # This lookup is only for legacy inclusive fallback rows.
                 own = connection.execute(
                     "SELECT usage_json FROM workflow_usage WHERE run_id = ? AND key = ? AND generation = ? AND turn = ?",
                     (run_id, key, generation, str(receipt_for)),

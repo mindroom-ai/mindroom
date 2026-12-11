@@ -238,9 +238,15 @@ class WorkflowEngine:
         """Bind a newly reserved workflow in its caller's context."""
         self._budgets.bind(run, budget, standalone=standalone)
 
-    async def ensure_run_budget(self, run: WorkflowRun) -> None:
-        """Restore missing workflow scopes before launching an attempt."""
-        await self._budgets.ensure(run)
+    async def ensure_run_budget(self, run: WorkflowRun, *, defer_pending: bool = False) -> bool:
+        """Restore missing workflow scopes, returning false if a pending restore was deferred."""
+        try:
+            await self._budgets.ensure(run)
+        except DelegationPendingError:
+            if not defer_pending:
+                raise
+            return False
+        return True
 
     async def admit_node_turn(
         self,

@@ -361,6 +361,32 @@ def test_restoring_receipts_skips_subtrees_the_ledger_already_tracks() -> None:
     assert budget.remaining_for_child("parent") == pytest.approx(0.1)
 
 
+@pytest.mark.parametrize("receipts", [{"child": 0.35}, {}], ids=["real-receipt", "no-receipts"])
+def test_readable_receipts_replace_the_retained_fallback(receipts: dict[str, float]) -> None:
+    """Readable records supersede the unreadable snapshot, even when they contain no receipts."""
+    budget = RunCostBudget(1)
+    budget.register_child("parent", None, 0.9)
+    budget.record_spend("parent", 0.40, is_child=True)
+
+    budget.restore_child_receipts("parent", {}, unknown=True, retained_fallback_usd=0.35)
+    assert budget.total_spend_usd == pytest.approx(0.75)
+    assert budget.meter_snapshot().partial
+
+    budget.restore_child_receipts("parent", receipts, unknown=False)
+    assert budget.total_spend_usd == pytest.approx(0.40 + sum(receipts.values()))
+    assert not budget.meter_snapshot().partial
+
+
+def test_retained_fallback_does_not_add_to_a_known_receipt() -> None:
+    """An unreadable snapshot cannot introduce a second charge for a known descendant."""
+    budget = RunCostBudget(1)
+    budget.register_child("parent", None, 0.9)
+    budget.restore_child_receipts("parent", {"child": 0.35}, unknown=False)
+
+    budget.restore_child_receipts("parent", {}, unknown=True, retained_fallback_usd=0.35)
+    assert budget.total_spend_usd == pytest.approx(0.35)
+
+
 @pytest.mark.parametrize(("spend", "expected"), [(0.089, "allow"), (0.092, "wrap_up"), (0.10, "stop"), (0.11, "stop")])
 def test_explicit_cap_stops_even_when_outer_run_has_headroom(spend: float, expected: str) -> None:
     """An enclosing session's explicit cap allows synthesis only below that cap, even across sends."""

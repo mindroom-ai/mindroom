@@ -214,6 +214,7 @@ class BudgetCheckpoint:
     receipts: SubagentCost
     own_posted: bool
     receipts_posted: bool
+    retained_receipts_usd: float | None = None
 
     def restore(self, budget: RunCostBudget, parent: str | None, scope: str | None) -> None:
         """Restore only charges absent from the durable spend floor."""
@@ -227,7 +228,12 @@ class BudgetCheckpoint:
         if not self.own_posted:
             budget.record_spend(self.key, self.own_usd, is_child=True, unknown=self.unknown)
         if not self.receipts_posted:
-            budget.restore_child_receipts(self.key, self.receipts.receipts, unknown=self.receipts.unknown)
+            budget.restore_child_receipts(
+                self.key,
+                self.receipts.receipts,
+                unknown=self.receipts.unknown,
+                retained_fallback_usd=self.retained_receipts_usd,
+            )
         budget.unregister_child(self.key)  # A retained checkpoint is not an active fair-share branch.
 
 
@@ -270,17 +276,27 @@ class AgentRuntime:
                 continue
             turn, record = await read_child_checkpoint(saved, self.config, self.paths, latest=final)
             key = turn.delegation_id if final else turn.run_id
+            retained_receipts_usd = None
             if record is None:
                 own, unknown = _snapshot_own_cost(turn), True
-                sub = turn.subagents_cost_usd
-                receipts = SubagentCost({f"{key}:retained": sub} if sub is not None else {}, unknown=True)
+                receipts = SubagentCost({}, unknown=True)
+                retained_receipts_usd = turn.subagents_cost_usd
             else:
                 _, own, unknown = child_own_usage(record, self.config)
                 receipts = SubagentCost.from_metadata(record.metadata)
                 if LEGACY_COST_ID in receipts.receipts:
                     receipts.receipts[f"{key}:{LEGACY_COST_ID}"] = receipts.receipts.pop(LEGACY_COST_ID)
             checkpoints.append(
-                BudgetCheckpoint(key, turn, own, unknown, receipts, own_posted, sub_key in posted),
+                BudgetCheckpoint(
+                    key,
+                    turn,
+                    own,
+                    unknown,
+                    receipts,
+                    own_posted,
+                    sub_key in posted,
+                    retained_receipts_usd=retained_receipts_usd,
+                ),
             )
         return checkpoints
 

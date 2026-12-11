@@ -425,8 +425,7 @@ async def _execute_child(  # noqa: C901 - fresh and retained turns share the exe
                 tool.tool_call_id for tool in persisted.tools or () if tool.requires_confirmation
             ),
         )
-        assert refused is not None  # This job owns the paused turn under its liveness claim.
-        return _ChildOutcome(refused, {})
+        return _ChildOutcome(refused or persisted, {})
     await settle_child_response(
         child,
         persisted,

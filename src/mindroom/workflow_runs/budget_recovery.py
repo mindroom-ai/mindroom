@@ -75,6 +75,7 @@ class BudgetRecovery:
             scope,
             parent=scope_parent,
             explicit_cap_usd=run.max_cost_usd,
+            # A dedicated ledger has no enclosing caller to share a fair-share branch reserve with.
             standalone=standalone or dedicated,
             prior_spend_usd=prior_spend_usd,
             prior_cost_unknown=prior_cost_unknown,
@@ -96,6 +97,13 @@ class BudgetRecovery:
 
     async def ensure(self, run: WorkflowRun) -> None:
         """On the first admission, restore the outermost missing scope and its live descendants."""
+        if run.run_id in self.bindings or (
+            run.max_cost_usd is None
+            and run.parent_run_id is None
+            and nested_owner_parent(run.owner, None) is None
+            and current_run_cost_budget() is None
+        ):
+            return
         async with self._lock:
             if run.run_id in self.bindings:
                 return

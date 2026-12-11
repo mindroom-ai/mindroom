@@ -30,6 +30,7 @@ from mindroom.config.database import ResolvedStoreDatabase, StoreDatabaseConfig
 from mindroom.config.main import Config
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
+from mindroom.delegation.lifecycle import DelegationPendingError
 from mindroom.orchestration import tool_job_runtime as coordinator_module
 from mindroom.orchestration import workflow_runtime
 from mindroom.orchestration.script_runtime import _LiveScriptRuntimeResolver
@@ -59,7 +60,7 @@ from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrict
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
 from mindroom.workflow_runs import store as store_module
-from mindroom.workflow_runs.models import NodeRequest, WorkflowNode, WorkflowNodeState, WorkflowRunState
+from mindroom.workflow_runs.models import DispatchHandle, NodeRequest, WorkflowNode, WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.start import workflow_limits
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunNotFoundError, WorkflowRunStoreError
 from tests.access_schema_support import with_responder_access
@@ -832,6 +833,40 @@ async def test_refused_launch_of_an_automatic_resume_is_tried_again(stack: Workf
     assert stack.store.get_run(stack.run_id).attempt == 2
     # Said once for the attempt the run waits for, not with every try.
     assert [log["event"] for log in logs].count("workflow_launch_refused") == 1
+
+
+@pytest.mark.asyncio
+async def test_recovery_quietly_defers_until_agent_runtime_is_ready(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Maintenance can see an unfinished agent turn before the job runtime is published."""
+    run = stack.reserve(SCRIPT, max_cost_usd=1.0)
+    stack.store.put_node(
+        WorkflowNode(
+            run_id=run.run_id,
+            key="@0",
+            kind="agent",
+            lane="",
+            idx=0,
+            digest="first",
+            attempt=run.attempt,
+            request={},
+            state=WorkflowNodeState.WAITING,
+            handle=DispatchHandle("job", "retained-job", dispatched=True),
+        ),
+        run.epoch,
+    )
+    with monkeypatch.context() as startup:
+        startup.setattr(stack.engine, "agents", lambda: None)
+        with pytest.raises(DelegationPendingError, match="agent runtime is not ready"):
+            await stack.engine.ensure_run_budget(run)
+        with structlog.testing.capture_logs() as logs:
+            assert await stack.maintain() == []
+        assert not any(log["event"] == "workflow_run_recovery_failed" for log in logs)
+
+    assert await stack.maintain() == [run.run_id]
+    assert lookup_workflow_budget_binding(run.run_id) is not None
 
 
 @pytest.mark.asyncio

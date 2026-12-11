@@ -277,8 +277,16 @@ class RunCostBudget:
                 if explicit_cap_usd is not None:
                     budget._explicit_caps[scope_key] = explicit_cap_usd
 
-    def restore_child_receipts(self, parent: str, receipts: Mapping[str, float], *, unknown: bool) -> None:
+    def restore_child_receipts(
+        self,
+        parent: str,
+        receipts: Mapping[str, float],
+        *,
+        unknown: bool,
+        retained_fallback_usd: float | None = None,
+    ) -> None:
         """Restore inclusive receipts only for settled subtrees not already represented in the ledger."""
+        fallback_key = f"{parent}:retained"
         for budget, _ in self._ledgers():
             with budget._lock:
                 source = ("receipts", parent)
@@ -286,7 +294,16 @@ class RunCostBudget:
                     budget._unknown_sources.add(source)
                 else:
                     budget._unknown_sources.discard(source)
-                for key, usd in receipts.items():
+                if retained_fallback_usd is None:
+                    budget._child_spend.pop(fallback_key, None)
+                    budget._parents.pop(fallback_key, None)
+                    budget._branch.pop(fallback_key, None)
+                    restored = receipts
+                elif any(budget._parents.get(key) == parent for key in budget._child_spend):
+                    continue  # This turn's receipts are already represented.
+                else:
+                    restored = {fallback_key: retained_fallback_usd}
+                for key, usd in restored.items():
                     if key in budget._branch or key in budget._workflow_scopes:
                         continue
                     budget._parents[key] = parent
