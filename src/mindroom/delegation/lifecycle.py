@@ -672,9 +672,9 @@ async def _price_child(
         earlier_calls = None
     tokens, own_usd, own_unknown = child_own_usage(response, config, earlier_calls=earlier_calls or ())
     budget = current_run_cost_budget()
+    if budget is not None:
+        budget.set_unreadable(child.delegation_id, earlier_calls is None)
     if earlier_calls is None:
-        if budget is not None:
-            budget.mark_unreadable(child.delegation_id)
         # Without a complete read, the paused snapshot is a floor, not a replacement for recovered spend.
         if child.cost_usd is not None:
             retained_own = max(0.0, child.cost_usd - (child.subagents_cost_usd or 0.0))

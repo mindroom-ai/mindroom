@@ -838,8 +838,6 @@ async def _read_claimed_job(
         # A failed read does not acknowledge the outcome. The authorized job snapshot can still price a lower bound.
         await runtime.jobs.release_wait(job.job_id, claim)
         if isinstance(exc, checkpoint_read_errors()):
-            if (binding := lookup_workflow_budget_binding(node.run_id)) is not None:
-                binding.budget.mark_unreadable(run.budget_scope_key)
             logger.exception("workflow_agent_outcome_unreadable", run_id=node.run_id, key=node.key)
             usage = unreadable_turn_usage(node, child=delegation_child(job), attempt=_final_attempt(job, run, node))
             if job.status in ("cancelled", "failed") and job.adapter.get(_WORKFLOW_TIMED_OUT_KEY) is True:
@@ -860,7 +858,7 @@ def unreadable_turn_usage(
     """Keep what is known about dispatched work, using the same own and receipt keys as a readable turn."""
     attempt = node.attempt if attempt is None else attempt
     own = None if child is None else _snapshot_own_cost(child)
-    entry: dict[str, object] = {"cost_usd": own, "cost_unknown": True}
+    entry: dict[str, object] = {"cost_usd": own, "cost_unknown": True, "cost_unreadable": True}
     if own is not None:
         entry["provider_calls"] = []  # Own spend only; the unavailable record supplies no call details.
     usage: _TurnUsage = [(int(node.links.get("turn", 1)), attempt, entry)]
@@ -1383,7 +1381,7 @@ async def settle_agent(
             task.set_name(timed)
 
 
-async def _settle_turn(
+async def _settle_turn(  # noqa: C901 - settle usage and outcome before acknowledging the job
     engine: WorkflowEngine,
     run: WorkflowRun,
     node: WorkflowNode,
@@ -1406,6 +1404,11 @@ async def _settle_turn(
         logger.exception("workflow_agent_outcome_unreadable", run_id=node.run_id, key=node.key)
         # What the turn did is unknown, so its call is not one to run again without being asked to.
         child_outcome, usage, claim = _ChildOutcome("indeterminate", str(exc)), unreadable_turn_usage(node), None
+    if (
+        any(entry.get("cost_unreadable") is True for _, _, entry in usage)
+        and (binding := lookup_workflow_budget_binding(node.run_id)) is not None
+    ):
+        binding.budget.set_unreadable(run.budget_scope_key, True)
     # A further turn keeps whether an earlier one made or may have made a mutating call.
     turn = int(node.links.get("turn", 1))
     made = bool(node.links.get("made")) or any(

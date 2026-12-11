@@ -14,7 +14,7 @@ import pytest_asyncio
 from mindroom.ai_run_metadata import prior_usage_by_run
 from mindroom.budgets.run_budget import current_run_cost_budget, lookup_workflow_budget_binding
 from mindroom.config.models import ModelConfig, ModelPricing
-from mindroom.delegation import recovery
+from mindroom.delegation import lifecycle, recovery
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.continuation import continued_subagent_job
 from mindroom.delegation.lifecycle import DelegationPendingError, child_own_usage, child_run_context
@@ -24,6 +24,7 @@ from mindroom.delegation.storage import open_child_storage
 from mindroom.history.storage import new_scope_session
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import ProviderCall, RunMetrics
+from mindroom.providers.identity import model_identity
 from mindroom.run_metadata_keys import (
     CONTINUED_RUNS_METADATA_KEY,
     PRIOR_USAGE_BY_RUN_METADATA_KEY,
@@ -66,7 +67,7 @@ async def billed_predecessor(
     return await _pause_with_billed_predecessor(gated, monkeypatch, (600_000, 450_000), node_cap=True)
 
 
-async def _pause_with_billed_predecessor(
+async def _pause_after_model_switch(
     gated: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
     input_tokens: tuple[int, int],
@@ -83,18 +84,30 @@ async def _pause_with_billed_predecessor(
             tool_call("thread_model", "switch", action="switch", model_name="alternate", when="after-toolcall"),
             metrics=usage(input_tokens[0], 0),
         ),
-        calls(tool_call("append", "held", line="never written"), metrics=usage(input_tokens[1], 0)),
-        answer("Approval must not execute"),
+        calls(tool_call("append", "held", line="approved"), metrics=usage(input_tokens[1], 0)),
+        answer("sent"),
     )
     gated.script_agents(monkeypatch, provider=pipeline_provider)
     await gated.submit("@0", "agent", _PROMPT | ({"max_cost_usd": 1.0} if node_cap else {}))
     await gated.until(lambda: cards.asked == ["held"] and _node(gated).waiting_on == "approval")
-    assert (lookup_workflow_budget_binding(gated.run_id) is None) == node_cap
     child = await load_retained_subagent_turn(delegation_child(gated.node_job("@0")), paths)
     assert child is not None
     assert child.cost_usd == pytest.approx(sum(input_tokens) / 1_000_000)
     paused = await recovery.paused_for_approval(child, config, paths)
     assert paused is not None
+    return child, paused
+
+
+async def _pause_with_billed_predecessor(
+    gated: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    input_tokens: tuple[int, int],
+    *,
+    node_cap: bool,
+) -> tuple[DelegationChild, RunRecord]:
+    child, paused = await _pause_after_model_switch(gated, monkeypatch, input_tokens, node_cap=node_cap)
+    assert (lookup_workflow_budget_binding(gated.run_id) is None) == node_cap
+    config, paths = gated.context.config, gated.context.runtime_paths
     [prior_id] = prior_usage_by_run(paused.metadata)
     storage = open_child_storage(config, paths, child_execution_identity(child))
     # Model an attempt whose provider billed it but did not return metrics for the continuation to carry.
@@ -539,6 +552,26 @@ async def _assert_unstarted_approval_failed(gated: WorkflowStack) -> None:
     assert gated.counting_tool.lines == []
 
 
+async def _settle_sibling(gated: WorkflowStack, monkeypatch: pytest.MonkeyPatch, *, unreadable: bool) -> None:
+    release = asyncio.Event()
+    model = gated.child_script([Await(release.wait), *answer("Sibling answer", usage(100_000, 0))], agent="helper")
+    with monkeypatch.context() as patch:
+        if not unreadable:
+            config = gated.context.config
+            unpriced = ModelConfig(provider="openai", id="unpriced")
+            patch.setitem(config.models, "unpriced", unpriced)
+            patch.setattr(config.agents["helper"], "model", "unpriced")
+            model.identity = model_identity(unpriced)
+        await gated.submit("@1", "agent", _PROMPT | {"agent": "helper"})
+        if unreadable:
+            _break_sibling_reads(patch, delegation_child(gated.node_job("@1")).session_id)
+        release.set()
+        await gated.until(lambda: _node(gated, "@1").state not in LIVE_NODE_STATES)
+    sibling = _node(gated, "@1")
+    assert sibling.state is (WorkflowNodeState.INDETERMINATE if unreadable else WorkflowNodeState.COMPLETED)
+    assert gated.store.node_usage(gated.run_id, sibling.key, sibling.generation)["cost_unknown"] is True
+
+
 @pytest.mark.asyncio
 async def test_open_approval_refuses_when_a_sibling_outcome_becomes_unreadable(
     gated: WorkflowStack,
@@ -546,17 +579,79 @@ async def test_open_approval_refuses_when_a_sibling_outcome_becomes_unreadable(
 ) -> None:
     """Approval rechecks shared spend immediately before executing, even without a restart."""
     cards = await _pause_under_shared_cap(gated)
-    release = asyncio.Event()
-    gated.child_script([Await(release.wait), *answer("Sibling answer", usage(100_000, 0))], agent="helper")
-    await gated.submit("@1", "agent", _PROMPT | {"agent": "helper"})
-    child = delegation_child(gated.node_job("@1"))
-    _break_sibling_reads(monkeypatch, child.session_id)
-    release.set()
-    await gated.until(lambda: _node(gated, "@1").state is WorkflowNodeState.INDETERMINATE)
+    await _settle_sibling(gated, monkeypatch, unreadable=True)
     gated.child_script(answer("sent"))
     await cards.decide("held")
     await gated.until(lambda: _node(gated).state not in LIVE_NODE_STATES)
     await _assert_unstarted_approval_failed(gated)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unreadable", [True, False], ids=["unreadable", "unpriced"])
+async def test_restart_preserves_settled_sibling_spend_provenance(
+    gated: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    unreadable: bool,
+) -> None:
+    """Only an unreadable terminal sibling, not a readable unpriced one, blocks reopening an approval."""
+    cards = await _pause_under_shared_cap(gated)
+    await _settle_sibling(gated, monkeypatch, unreadable=unreadable)
+    assert await cards.decision("held") is None
+
+    await gated.kill()
+    gated.child_script(answer("sent"))
+    await gated.continue_agents()
+    await gated.until(lambda: len(cards.asked) == 2 or gated.node_job("@0").status == "failed")
+    if unreadable:
+        assert cards.asked == ["held"]
+        assert await cards.decision("held") == "denied"
+        run = gated.store.get_run(gated.run_id)
+        await settle_agent(gated.engine, run, _node(gated), run.epoch, block=False)
+        await _assert_unstarted_approval_failed(gated)
+    else:
+        assert cards.asked == ["held", "held"]
+        await cards.decide("held")
+        assert await gated.recover() == [gated.run_id]
+        assert await gated.result("@0", "agent", _PROMPT) == "sent"
+        assert gated.counting_tool.lines == ["approved"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unreadable_sibling", [False, True], ids=["read-recovers", "sibling-unresolved"])
+async def test_approval_rechecks_transiently_unreadable_pause_spend(
+    gated: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    unreadable_sibling: bool,
+) -> None:
+    """A complete pre-dispatch read clears the pause's fault, but not an unresolved sibling's fault."""
+    run = gated.store.get_run(gated.run_id)
+    gated.store.update_run(run.run_id, run.epoch, max_cost_usd=1.0)
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    error = sqlite3.OperationalError("database is busy")
+    error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+    with monkeypatch.context() as patch:
+        # This storage opener is used only by price_child, not when saving the pause or reading it for approval.
+        patch.setattr(lifecycle, "open_child_storage", Mock(side_effect=error))
+        await _pause_after_model_switch(gated, monkeypatch, (50_000, 400_000), node_cap=False)
+    binding = lookup_workflow_budget_binding(gated.run_id)
+    assert binding is not None
+    assert binding.budget.has_unreadable_spend()
+    if unreadable_sibling:
+        await _settle_sibling(gated, monkeypatch, unreadable=True)
+
+    await cards.decide("held")
+    if unreadable_sibling:
+        await gated.until(lambda: _node(gated).state not in LIVE_NODE_STATES)
+        assert gated.node_job("@0").status == "failed"
+        stopped = await _paused_run(gated)
+        assert stopped is not None
+        assert [tool.tool_call_id for tool in stopped.tools or () if tool.never_started] == ["held"]
+        assert gated.counting_tool.lines == []
+    else:
+        assert await gated.result("@0", "agent", _PROMPT) == "sent"
+        assert gated.counting_tool.lines == ["approved"]
 
 
 @pytest.mark.asyncio

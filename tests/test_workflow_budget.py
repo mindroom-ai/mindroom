@@ -689,7 +689,7 @@ async def test_recovery_replays_capped_workflow_when_dispatched_job_is_gone(stac
         await stack.result("@0", "agent", request)
     assert stopped.value.kind == "indeterminate"
     assert stack.counting_tool.lines == ["once"]
-    assert stack.tree_usage_entries() == [{"cost_usd": None, "cost_unknown": True}]
+    assert stack.tree_usage_entries() == [{"cost_usd": None, "cost_unknown": True, "cost_unreadable": True}]
 
 
 @pytest.mark.asyncio

@@ -281,11 +281,14 @@ class RunCostBudget:
                 if explicit_cap_usd is not None:
                     budget._explicit_caps[scope_key] = explicit_cap_usd
 
-    def mark_unreadable(self, key: str) -> None:
-        """Retain a failed checkpoint read in every ledger sharing its spend."""
+    def set_unreadable(self, key: str, unreadable: bool) -> None:
+        """Track a source's checkpoint readability in every ledger sharing its spend."""
         for budget, _ in self._ledgers():
             with budget._lock:
-                budget._unreadable_scopes.add(key)
+                if unreadable:
+                    budget._unreadable_scopes.add(key)
+                else:
+                    budget._unreadable_scopes.discard(key)
 
     def has_unreadable_spend(self) -> bool:
         """Check for storage loss, not merely missing pricing."""

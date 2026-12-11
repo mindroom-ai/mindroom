@@ -152,6 +152,7 @@ class UsageSummary:
     turn_costs: list[float]
     turn_keys: dict[tuple[str, int], set[str]]
     inclusive_turn_keys: set[tuple[str, int, str]]
+    has_unreadable_usage: bool = False
 
 
 # LEGACY_COMPAT: Inclusive fallback rows for unreadable agent turns.
@@ -995,9 +996,11 @@ class WorkflowRunStore:
         turn_costs: list[float] = []
         turn_keys: dict[tuple[str, int], set[str]] = defaultdict(set)
         inclusive_turn_keys = set()
+        has_unreadable_usage = False
         for row in rows:
             used = json.loads(row["usage_json"])
             all_entries.append(used)
+            has_unreadable_usage |= used.get("cost_unreadable") is True
             if attempt is None or row["attempt"] == attempt:
                 attempt_entries.append(used)
             if current_generations is None or current_generations.get(row["key"]) == row["generation"]:
@@ -1019,6 +1022,7 @@ class WorkflowRunStore:
             turn_costs=turn_costs,
             turn_keys=dict(turn_keys),
             inclusive_turn_keys=inclusive_turn_keys,
+            has_unreadable_usage=has_unreadable_usage,
         )
 
     def node_previews(self, run_id: str, *, max_chars: int = _PREVIEW_CHARS) -> dict[str, str]:

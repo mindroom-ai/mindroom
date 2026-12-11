@@ -144,10 +144,17 @@ class BudgetRecovery:
                     seen.add(run_id)
         return runs
 
-    def _floor(self, run: WorkflowRun) -> tuple[UsageSummary, float, bool]:
+    def _child_tree_unreadable(self, run_id: str) -> bool:
+        return any(
+            self.store.usage_summary(child.run_id).has_unreadable_usage or self._child_tree_unreadable(child.run_id)
+            for child in self.store.child_runs(run_id)
+        )
+
+    def _floor(self, run: WorkflowRun) -> tuple[UsageSummary, float, bool, bool]:
         summary = self.store.usage_summary(run.run_id, attempt=run.attempt)
         usage = run_usage(self.store, run.run_id, root_summary=summary)
-        return summary, usage["cost_usd"], bool(usage["cost_unknown"])
+        unreadable = summary.has_unreadable_usage or self._child_tree_unreadable(run.run_id)
+        return summary, usage["cost_usd"], bool(usage["cost_unknown"]), unreadable
 
     async def _rebuild(  # noqa: C901 - collect and validate the complete tree before publishing
         self,
@@ -157,15 +164,15 @@ class BudgetRecovery:
         """Read all checkpoints before exposing any recovered binding to another agent."""
         # The managed agent runtime is published only after it loads its retained jobs.
         runtime = self.engine.agents()
-        recovered: list[tuple[WorkflowRun, float, bool, bool, bool, list[BudgetCheckpoint]]] = []
+        recovered: list[tuple[WorkflowRun, float, bool, bool, bool, bool, list[BudgetCheckpoint]]] = []
         for run in await asyncio.to_thread(self._tree, root):
             if run.run_id in self.bindings:
                 continue
             # A node that settles after this scan can already be covered by the durable floor.
             nodes = await asyncio.to_thread(self.store.nodes, run.run_id, light=True)
-            summary, spend, floor_unknown = await asyncio.to_thread(self._floor, run)
+            summary, spend, floor_unknown, floor_unreadable = await asyncio.to_thread(self._floor, run)
             unknown = floor_unknown
-            unreadable = False
+            unreadable = floor_unreadable
             checkpoints = []
             for node in nodes:
                 if node.stale or node.state not in LIVE_NODE_STATES or node.handle is None or node.handle.kind != "job":
@@ -179,21 +186,23 @@ class BudgetRecovery:
                 else:
                     unreadable |= any(cp.unreadable for cp in retained)
                     checkpoints.extend(retained)
-            recovered.append((run, spend, floor_unknown, unknown, unreadable, checkpoints))
+            recovered.append((run, spend, floor_unknown, floor_unreadable, unknown, unreadable, checkpoints))
 
-        def latest_floors() -> list[tuple[WorkflowRun, tuple[float, bool]]]:
+        def latest_floors() -> list[tuple[WorkflowRun, tuple[float, bool, bool]]]:
             runs = (self.store.get_run(old.run_id) for old, *_ in recovered)
             return [(run, self._floor(run)[1:]) for run in runs]
 
         # Don't publish an incomplete tree after a busy read, an owner change, or new durable usage.
         latest = await asyncio.to_thread(latest_floors)
         if any(
-            self._stopped(run) or (run.epoch, run.owner) != (old.epoch, old.owner) or floor != (spend, floor_unknown)
-            for (run, floor), (old, spend, floor_unknown, *_) in zip(latest, recovered, strict=True)
+            self._stopped(run)
+            or (run.epoch, run.owner) != (old.epoch, old.owner)
+            or floor != (spend, floor_unknown, floor_unreadable)
+            for (run, floor), (old, spend, floor_unknown, floor_unreadable, *_) in zip(latest, recovered, strict=True)
         ):
             msg = "A workflow moved while recovering its budget."
             raise DelegationPendingError(msg)
-        for run, spend, _, unknown, unreadable, _ in recovered:
+        for run, spend, _, _, unknown, unreadable, _ in recovered:
             self.bind(run, caller, prior_spend_usd=spend, prior_cost_unknown=unknown, prior_unreadable=unreadable)
         for run, *_, checkpoints in recovered:
             if (binding := lookup_workflow_budget_binding(run.run_id)) is not None:
