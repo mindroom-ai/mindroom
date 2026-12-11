@@ -4709,8 +4709,17 @@ visibility = ["mindroom.cli.main", "mindroom.orchestrator"]
 
 [[modules]]
 path = "mindroom.api.api_socket_holder"
-depends_on = ["mindroom.origins", "mindroom.startup_errors"]
+depends_on = ["mindroom.api.socket_holder_cli", "mindroom.origins", "mindroom.startup_errors"]
 visibility = ["mindroom.api.startup_probes", "mindroom.orchestrator"]
+
+[[modules]]
+path = "mindroom.api.socket_holder_cli"
+depends_on = []
+visibility = ["mindroom.api.api_socket_holder"]
+
+[[interfaces]]
+from = ["mindroom.api.socket_holder_cli"]
+expose = ["main", "probe_control_socket"]
 
 [[modules]]
 path = "mindroom.api.skills"
