@@ -816,6 +816,7 @@ class AgentApprovalExecution:
             session=session,
             session_id=continuation.session_id,
             storage_factory=storage_factory,
+            execution_identity=execution_identity,
         )
         storage = scope_run_storage(scope_context, telemetry=telemetry)
         if proposal is not None and not is_goal_start(build.spec.model_functions.get(_GOAL_START.name)):

@@ -75,6 +75,7 @@ from mindroom.llm.provider import (
     Capabilities,
     ModelIdentity,
     ModelRequest,
+    ModelSelected,
     NativeCompactionReplay,
     RequestOverrides,
     ToolCallReady,
@@ -1769,6 +1770,29 @@ async def test_fork_fallback_refusal_and_timeout_budget() -> None:
             await summarize_runs(summarizer, None, runs, fork=fork)
         assert len(xml_primary.requests) == 1
         assert any(entry.get("fork_fallback_reason") == expected_reason for entry in logs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refused", [False, True])
+async def test_fork_attributes_an_inner_fallback_without_disqualifying_the_xml_primary(*, refused: bool) -> None:
+    primary = summary_model("Primary XML", model_id=_ID.id, provider=_ID.provider)
+    fallback = summary_model("Outer fallback", model_id="outer-fallback", provider=_ID.provider)
+    selected = ModelSelected(
+        identity=ModelIdentity(id="inner-fallback", provider=_ID.provider),
+        model_name="inner",
+        capabilities=primary.capabilities,
+    )
+    refusal = ModelSafeguardRefusal(provider=_ID.provider, usage=MessageMetrics(), model_id=selected.identity.id)
+    steps = [_raise_step(refusal)] if refused else summary_steps("Inner fork summary")
+    _, summarizer, fork, runs = _fork_case([selected, *steps], primary, xml_fallback=fallback)
+    state = ChunkState(summarizer.model, summarizer.fallbacks, fork=fork)
+
+    chunk = await summarize_chunk(summarizer, None, runs, state=state)
+
+    assert chunk is not None
+    assert (chunk.model_name, chunk.model_id) == (("primary", _ID.id) if refused else ("inner", selected.identity.id))
+    assert len(primary.requests) == int(refused)
+    assert not fallback.requests
 
 
 @pytest.mark.asyncio

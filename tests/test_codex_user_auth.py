@@ -567,6 +567,8 @@ async def test_compaction_fallback_uses_the_active_codex_login(
     assert session is not None
     set_force_compaction(storage, session=session, forced=True)
     accounts: list[str] = []
+    build_model = Mock(wraps=registry.build_model_provider)
+    monkeypatch.setattr(registry, "build_model_provider", build_model)
 
     def upstream(request: httpx2.Request) -> httpx.Response:
         accounts.append(request.headers["chatgpt-account-id"])
@@ -591,7 +593,7 @@ async def test_compaction_fallback_uses_the_active_codex_login(
 
         monkeypatch.setattr(registry, "_build_adapter", build)
         monkeypatch.setattr(registry, "build_openai_provider", build_openai)
-        active = registry.build_model_provider(config, paths, execution_identity=identity)
+        active = registry.build_model_provider(config, paths, "default", execution_identity=identity)
         assert (await complete(active, _REQUEST)).content == "Codex summary"
         prepared = await prepare_history_for_run_for_test(
             agent_name="test_agent",
@@ -601,12 +603,15 @@ async def test_compaction_fallback_uses_the_active_codex_login(
             runtime_paths=paths,
             execution_identity=identity,
             model=active,
-            storage=storage,
         )
 
     assert len(primary.requests) == (2 if overlap else 1)
     assert prepared.compaction_reply_outcome == "success"
     assert accounts == ["personal", "personal"]
+    # An authored alias builds its own per-user provider; only the bound alias can reuse the active one.
+    expected_builds = ["default", "summary"] if fallback in {None, "default"} else ["default", "summary", fallback]
+    assert [call.args[2] for call in build_model.call_args_list] == expected_builds
+    assert all(call.kwargs["execution_identity"] is identity for call in build_model.call_args_list)
 
 
 @pytest.mark.asyncio

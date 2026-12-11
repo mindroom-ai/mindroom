@@ -31,7 +31,7 @@ from mindroom.history.types import HistoryScope, ScopeSummary
 from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.llm.errors import RateLimited
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
-from mindroom.llm.messages import CONTEXT_GAUGE_KEY, Message
+from mindroom.llm.messages import COMPACTION_STATUS_KEY, CONTEXT_GAUGE_KEY, Message
 from mindroom.llm.provider import ModelIdentity, TextDelta, TurnCompleted, UsageReported
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.llm.usage import RunMetrics, TokenCounts
@@ -1427,7 +1427,7 @@ async def test_a_run_that_stopped_after_a_call_keeps_the_sent_meter_and_scope_su
     *,
     folded: bool,
 ) -> None:
-    """A model switch drops ordinary context but keeps the sent meter and marked standing context."""
+    """A model switch drops ordinary context but keeps runtime status and the marked stem."""
     reply = calls(tool_call("switch_thread_model", "c-switch", model_name="opus"))
     completed = reply[-1]
     assert isinstance(completed, TurnCompleted)
@@ -1442,6 +1442,7 @@ async def test_a_run_that_stopped_after_a_call_keeps_the_sent_meter_and_scope_su
     switch = toolkit(switch_thread_model, name="thread_model", stop_after_call=True)
     [prompt] = _prompt()
     standing = Message(role="user", content="standing context", is_turn_context=True)
+    status = runtime_enrichment_message(key=COMPACTION_STATUS_KEY, text="Compacted", event="notice")
     meter = runtime_enrichment_message(key=CONTEXT_GAUGE_KEY, text="[meter] ctx ~1k/2k 50% | step 2", event="notice")
     summary = (
         ScopeSummary(text="The earlier exchanges.", updated_at=datetime(2027, 1, 15, tzinfo=UTC)) if folded else None
@@ -1458,7 +1459,7 @@ async def test_a_run_that_stopped_after_a_call_keeps_the_sent_meter_and_scope_su
     _, record = await collect(
         run_agent(
             spec(model, switch),
-            [prompt, standing, *rendered, meter],
+            [prompt, standing, *rendered, status, meter],
             ctx=ctx,
             persist=persist_to(store, session),
             request_template=EMPTY_REQUEST,
@@ -1470,7 +1471,7 @@ async def test_a_run_that_stopped_after_a_call_keeps_the_sent_meter_and_scope_su
     assert completed_switch.stop_after_call
     stored = store.get_run(record.run_id)
     assert stored is not None
-    expected_context = [standing.id, meter.id] if folded else [meter.id]
+    expected_context = [standing.id, status.id, meter.id] if folded else [status.id, meter.id]
     assert [message.id for message in record.messages if message.is_turn_context] == expected_context
     assert [message.id for message in stored.messages if message.is_turn_context] == expected_context
     history = scope_history_messages(

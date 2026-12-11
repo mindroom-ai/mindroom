@@ -358,6 +358,7 @@ def _loop_hooks(
         mid_turn_compaction_hook(
             config=turn.config,
             runtime_paths=turn.runtime_paths,
+            execution_identity=turn.execution_identity,
             scope=scope,
             model_name=turn.model_name,
             model=model,

@@ -41,6 +41,7 @@ from mindroom.run_storage import RunStorage
 from mindroom.run_telemetry import project_run_telemetry
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.runtime_context import live_config_context
+from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from tests.agent_loop.helpers import collect, context, spec, toolkit
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
@@ -195,6 +196,7 @@ def _run_local_hook(
     model: ModelProvider,
     *,
     scope: HistoryScope = TEST_AGENT_SCOPE,
+    execution_identity: ToolExecutionIdentity | None = None,
 ) -> BeforeRequestHook:
     return mid_turn_compaction_hook(
         config=config,
@@ -208,6 +210,7 @@ def _run_local_hook(
         prompt_id=None,
         lifecycle=None,
         turn_recorder=None,
+        execution_identity=execution_identity,
     )
 
 
@@ -439,7 +442,16 @@ async def test_failed_automatic_compaction_retries_after_config_reload(
     repaired = summary_model(default="REPAIRED SUMMARY")
     summaries = {config.models["summary"].id: broken, "repaired-summary": repaired}
 
-    def build_provider(cfg: Config, _paths: RuntimePaths, name: str) -> ModelProvider:
+    identity = build_requester_execution_identity(agent_name="test_agent", runtime_paths=paths, requester_id="@a:test")
+
+    def build_provider(
+        cfg: Config,
+        _paths: RuntimePaths,
+        name: str,
+        *,
+        execution_identity: ToolExecutionIdentity | None,
+    ) -> ModelProvider:
+        assert execution_identity is identity
         return summaries[cfg.models[name].id]
 
     monkeypatch.setattr(provider_registry, "build_model_provider", build_provider)
@@ -451,7 +463,7 @@ async def test_failed_automatic_compaction_retries_after_config_reload(
             answer("Done."),
         ],
     )
-    hook = _run_local_hook(config, paths, model)
+    hook = _run_local_hook(config, paths, model, execution_identity=identity)
     with live_config_context(lambda: current):
         _, record = await collect(
             run_agent(

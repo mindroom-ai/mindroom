@@ -105,6 +105,7 @@ if TYPE_CHECKING:
     from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.summary_rows import FoldBasis
     from mindroom.session_storage.types import ConversationSession
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 logger = get_logger(__name__)
 
@@ -138,6 +139,7 @@ class _MidTurnCompaction:
     turn_recorder: TurnRecorder | None
     allow_tool_output_pruning: bool
     pruned_tool_output_version: int
+    execution_identity: ToolExecutionIdentity | None = None
     on_handoff_folded: Callable[[], None] | None = None
     show_tool_limit: bool = True
     child_limits: Callable[[AnyRunRecord], ChildMeterLimits | None] | None = None
@@ -319,6 +321,7 @@ def mid_turn_compaction_hook(
     prompt_id: str | None,
     lifecycle: CompactionLifecycle | None,
     turn_recorder: TurnRecorder | None,
+    execution_identity: ToolExecutionIdentity | None = None,
     inputs: HistoryPreparationInputs | None = None,
     allow_tool_output_pruning: bool = True,
     pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION,
@@ -351,6 +354,7 @@ def mid_turn_compaction_hook(
         turn_recorder=turn_recorder,
         allow_tool_output_pruning=allow_tool_output_pruning,
         pruned_tool_output_version=pruned_tool_output_version,
+        execution_identity=execution_identity,
         on_handoff_folded=on_handoff_folded,
         show_tool_limit=show_tool_limit,
         child_limits=child_limits,
@@ -527,7 +531,7 @@ def _report_manual_compaction(
             break
 
 
-async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> None:
+async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> None:  # noqa: C901 - fold lifecycle
     inputs, policy = compaction.resolve_live()
     plan = inputs.execution_plan
     messages = state.messages
@@ -591,8 +595,8 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
             if not requested:
                 compaction.stopped_config = policy.config
             return
-        # A run-local fold has not been committed yet; reject a rewrite that would not fit.
-        _require_fit(policy, fold.rewritten_tokens, fold.summary_message)
+        if fold.commit is not None:  # Scoped folds already checked fit before committing.
+            _require_fit(policy, fold.rewritten_tokens, fold.summary_message)
     except ConversationChangedError:
         # Stale basis or rejected append is transient: another writer changed the scope, so a later request can retry.
         report(failure="the conversation changed during compaction")
@@ -774,6 +778,7 @@ async def _summarize(
                     inputs.history_settings,
                     config=policy.config,
                     runtime_paths=compaction.runtime_paths,
+                    execution_identity=compaction.execution_identity,
                     active_model=compaction.model,
                     active_config=compaction.config,
                     session_id=record.session_id or "",
@@ -979,6 +984,7 @@ async def _compact_scope(
                     inputs.history_settings,
                     config=policy.config,
                     runtime_paths=compaction.runtime_paths,
+                    execution_identity=compaction.execution_identity,
                     active_model=compaction.model,
                     active_config=compaction.config,
                     session_id=session.session_id,

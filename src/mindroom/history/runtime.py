@@ -1074,6 +1074,7 @@ async def _compact_stored_scope(
                     resolved_inputs.history_settings,
                     config=config,
                     runtime_paths=runtime_paths,
+                    execution_identity=context.execution_identity,
                     active_model=model,
                     session_id=session.session_id,
                     scope=owner_scope(session),

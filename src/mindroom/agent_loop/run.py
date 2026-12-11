@@ -26,7 +26,7 @@ from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.failure_text import failure_text
 from mindroom.goal_mode import persist_goal_outcome
 from mindroom.llm.events import RunFinished
-from mindroom.llm.messages import is_context_gauge_message, is_own_model_message
+from mindroom.llm.messages import is_compaction_status_message, is_context_gauge_message, is_own_model_message
 from mindroom.llm.runs import RUN_LOOP_STOP_REASON, RunRecord, RunStatus, run_tool_executions
 from mindroom.llm.usage import RunMetrics
 from mindroom.logging_config import get_logger
@@ -491,7 +491,7 @@ def _end(record: AnyRunRecord, messages: Sequence[Message], started: float, stat
     need. A run that stopped after a call, or whose team member run did (``run_tool_executions``), drops it instead:
     such a stop is normally a model switch, whose continuation attempt replays this run and sends the turn context
     again. A scoped fold's marked standing context stays so replay can put its summary after the same stem.
-    Point-in-time context meters also stay so replay does not drop them from the sent prefix.
+    Context meters and compaction status notices also stay so replay keeps the sent prefix.
     """
     stopped = status is not RunStatus.paused and any(tool.stop_after_call for tool in run_tool_executions(record))
     record.messages = [
@@ -503,6 +503,7 @@ def _end(record: AnyRunRecord, messages: Sequence[Message], started: float, stat
             or not stopped
             or message.meta.compaction_summary_follows
             or is_context_gauge_message(message)
+            or is_compaction_status_message(message)
         )
     ]
     record.status = status
