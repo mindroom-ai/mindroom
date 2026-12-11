@@ -35,7 +35,7 @@ from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.entity_resolution import current_entity_id, persist_offline_entity_accounts
 from mindroom.llm.errors import ProviderUnavailable
-from mindroom.llm.provider import TurnCompleted
+from mindroom.llm.provider import TurnCompleted, UsageReported
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.providers import registry
 from mindroom.providers.openai.codex_auth import shared_codex_home, user_codex_home, write_codex_auth
@@ -44,6 +44,7 @@ from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from tests.api.conftest import publish_api_config
 from tests.minimal_agent_fixtures import ScriptedProvider
+from tests.providers.golden_support import pipeline_provider
 from tests.runtime_fakes import bind_test_embedded_runtime
 
 if TYPE_CHECKING:
@@ -81,6 +82,8 @@ class _Provider(ScriptedProvider):
     failure: Exception | None = None
     stop_reason: StopReason | None = None
     metrics: MessageMetrics | None = None
+    billed_requests: tuple[TokenCounts, ...] | None = None
+    prior_attempt: TokenCounts | None = None
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         self.arrived.put_nowait(None)
@@ -88,9 +91,14 @@ class _Provider(ScriptedProvider):
             await self.gate.wait()
         if self.failure is not None:
             raise self.failure
+        if self.prior_attempt is not None:
+            await request.on_send({})
+            yield UsageReported(MessageMetrics(tokens=self.prior_attempt), final=False)
         async for event in super().stream(request):
             if isinstance(event, TurnCompleted):
                 message = replace(event.message, metrics=self.metrics) if self.metrics is not None else event.message
+                if self.billed_requests is not None:
+                    yield UsageReported(message.metrics, request_tokens=self.billed_requests)
                 yield replace(event, message=message, stop_reason=self.stop_reason or event.stop_reason)
             else:
                 yield event
@@ -621,6 +629,62 @@ async def test_billed_rewrite_counts_immediately_and_after_a_restart(api: _Api, 
     await restarted_monitor._scan(requested=True)
     assert restarted_monitor.spend_ready_for(config)
     assert (await api.request("GET")).json()["model"] == "fallback"
+
+
+@pytest.mark.parametrize("dispatch", ["captured", "redispatched", "unwrapped"])
+async def test_copilot_refusal_does_not_apply_a_tier_to_combined_requests(api: _Api, dispatch: str) -> None:
+    """Live and retained usage price the individual requests or the same unsplit lower bound."""
+    api.provider.identity = replace(api.provider.identity, provider="GitHub Copilot")
+    config = api.publish(
+        models={
+            "default": {
+                "provider": "github_copilot",
+                "id": api.provider.identity.id,
+                "pricing": {
+                    "input": 1,
+                    "output": 1,
+                    "tiers": [{"above_input_tokens": 100_000, "input": 5, "output": 5}],
+                },
+            },
+            "fallback": _PRIMARY,
+        },
+        budgets={"monthly_limit_usd": 1, "fallback_model": "fallback"},
+    )
+    monitor = BudgetMonitor(runtime_paths=api.paths, config_provider=lambda: config)
+    bind_test_embedded_runtime(main.app, budget_monitor=monitor)
+    await monitor._scan(requested=True)
+    tokens = TokenCounts(input_tokens=60_000).with_totals()
+    api.provider.metrics = MessageMetrics(tokens=tokens + tokens)
+    api.provider.billed_requests = (tokens, tokens)
+    api.provider.stop_reason = "content_filter"
+    if dispatch == "redispatched":
+        api.provider.prior_attempt = tokens
+    if dispatch == "unwrapped":
+        api.build.return_value = WrappedProvider(api.provider, refusal_stream)
+    else:
+        api.build.return_value = pipeline_provider(api.provider)
+
+    assert (await api.request("POST")).status_code == 502
+    expected = pytest.approx(0.18 if dispatch == "redispatched" else 0.12)
+    [user] = monitor.status().users
+    assert (user.user_id, user.spend_usd) == (_ALICE, expected)
+    snapshot = await asyncio.to_thread(
+        collect_monthly_spend,
+        config,
+        api.paths,
+        datetime.now(UTC),
+        model_prices(config),
+    )
+    assert snapshot.spend_usd == {_ALICE: expected}
+    [usage] = api.usage_rows()
+    row = json.loads(usage)
+    assert not row.get("requests")
+    if dispatch == "unwrapped":
+        assert not row.get("provider_calls")
+    else:
+        calls = row["provider_calls"]
+        assert len(calls) == (2 if dispatch == "redispatched" else 1)
+        assert [item["input_tokens"] for item in calls[-1]["request_tokens"]] == [60_000, 60_000]
 
 
 async def test_pricing_hot_reload_waits_for_a_matching_spend_scan(api: _Api) -> None:

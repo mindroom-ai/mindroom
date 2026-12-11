@@ -33,7 +33,6 @@ from anthropic.types.beta import (
     BetaTextDelta,
     BetaThinkingDelta,
     BetaToolUseBlock,
-    BetaUsage,
 )
 
 from mindroom.constants import PROVIDER_ENV_KEYS
@@ -89,6 +88,7 @@ from mindroom.providers.anthropic.wire import (
     claude_body_parts,
     format_claude_messages,
     format_claude_tools,
+    parse_claude_iteration_tokens,
     parse_claude_usage,
     stop_reason_of,
     supports_forced_tool_use,
@@ -358,7 +358,12 @@ class ClaudeProvider:
                 async for event in events:
                     if event.type in _USAGE_EVENT_TYPES:
                         # The SDK has already added the event's usage to its accumulated message.
-                        yield UsageReported(parse_claude_usage(events.current_message_snapshot.usage), final=False)
+                        usage = events.current_message_snapshot.usage
+                        yield UsageReported(
+                            parse_claude_usage(usage),
+                            final=False,
+                            request_tokens=parse_claude_iteration_tokens(usage),
+                        )
                     elif isinstance(event, (ParsedMessageStopEvent, ParsedBetaMessageStopEvent)):
                         for ending in self._finished_turn(event.message, request, body, timer, cache_routing=routing):
                             yield ending
@@ -398,8 +403,8 @@ class ClaudeProvider:
         )
         # Thinking and earlier compaction iterations count toward usage, but may not have streamed.
         timer.decode_unreliable |= any(block.type in {"thinking", "redacted_thinking"} for block in response.content)
-        if isinstance(response.usage, BetaUsage) and len(response.usage.iterations or ()) > 1:
-            timer.decode_unreliable = True
+        request_tokens = parse_claude_iteration_tokens(response.usage)
+        timer.decode_unreliable |= request_tokens is not None
         stamp_finished_turn(message, self.identity, timer)
         if cache_routing is not None:
             message.meta = replace(message.meta, cache_routing=cache_routing)
@@ -435,6 +440,7 @@ class ClaudeProvider:
             message,
             stop_reason,
             raw_stop_reason=raw_stop_reason if stop_reason in ABNORMAL_STOP_REASONS else None,
+            request_tokens=request_tokens,
         )
 
     def _output_format(self, schema: type[BaseModel] | None) -> dict[str, Any] | None:

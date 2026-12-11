@@ -551,6 +551,17 @@ def test_pricing_cliffs_report_each_approach_and_crossing_once_without_consuming
     )
 
 
+def test_cache_only_pricing_tier_shows_the_changed_rates() -> None:
+    pricing = ModelPricing(
+        input=1,
+        output=2,
+        cache_read=0,
+        tiers=[ModelPricingTier(above_input_tokens=100_000, input=1, output=2, cache_read=0.5, cache_write=3)],
+    )
+    notice = _meter(_USER, size=RequestSize(100_001, True), pricing=pricing, limit=400_000)
+    _assert_meter_line(notice, "[meter] ctx 100k/400k 25% | tier >100k (cache read $0.5/M, cache write $3/M) | step 4")
+
+
 @pytest.mark.parametrize("size", [99_999, 100_000, 199_999, 200_000])
 def test_even_a_periodic_meter_cannot_push_the_request_across_a_pricing_cliff(size: int) -> None:
     assert _meter(*_PERIODIC, size=RequestSize(size, True), pricing=_CLIFFS, limit=400_000) is None

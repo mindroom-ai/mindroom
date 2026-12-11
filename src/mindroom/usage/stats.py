@@ -167,7 +167,6 @@ class UsageModelBreakdownRow:
     run_count: int
     cost_usd: float | None = dataclass_field(default=None, compare=False)
     cache_savings_usd: float | None = dataclass_field(default=None, compare=False)
-    cost_unknown: bool = dataclass_field(default=False, compare=False)
 
     def to_dict(self) -> dict[str, object]:
         """Return the public model breakdown row."""
@@ -385,7 +384,6 @@ class _Aggregate:
     count: int = 0
     cost_usd: float | None = None
     cache_savings_usd: float | None = None
-    cost_unknown: bool = False
 
     def add(self, totals: TokenCounts, *, count: int = 1) -> None:
         self.totals += totals
@@ -475,13 +473,13 @@ class _DailyUsageAccumulator:
         run: UsageRunNode,
         totals: TokenCounts,
         models: Mapping[tuple[str, str], TokenCounts],
+        requests: list[_DatedRequest] | None,
         *,
         source_path: str,
     ) -> None:
-        requests = _reconciled_requests(run, totals, models)
         if requests is not None:
             counted_models: set[tuple[str, str]] = set()
-            for index, request in enumerate(sorted(requests, key=lambda request: request.created_at)):
+            for index, request in enumerate(requests):
                 model_key = request.model_key
                 date = datetime.fromtimestamp(request.created_at, tz=UTC).date().isoformat()
                 self._add(
@@ -520,18 +518,16 @@ class _DailyUsageAccumulator:
             bucket = buckets.setdefault(key, _Aggregate())
             bucket.add(counters, count=model_count)
             if (priced := self.prices.get(key)) is None:
-                bucket.cost_unknown |= bool(self.prices)
                 continue
             groups = ((counters, False),) if request is None else request.groups()
             for tokens, per_request in groups:
-                amount, exact = (cost_usd(tokens, priced), True) if per_request else aggregate_cost_usd(tokens, priced)
+                amount = cost_usd(tokens, priced) if per_request else aggregate_cost_usd(tokens, priced)[0]
                 bucket.cost_usd = (bucket.cost_usd or 0.0) + amount
                 bucket.cache_savings_usd = (bucket.cache_savings_usd or 0.0) + cache_savings_usd(
                     tokens,
                     priced,
                     per_request=per_request,
                 )
-                bucket.cost_unknown |= not exact
 
     def rows(self) -> tuple[UsageDailyBreakdownRow, ...]:
         """Build the same sorted daily rows for overall and per-user usage."""
@@ -621,12 +617,12 @@ def _reconciled_requests(
     totals: TokenCounts,
     models: Mapping[tuple[str, str], TokenCounts],
 ) -> list[_DatedRequest] | None:
-    """Prefer reconciled attempt boundaries, then fall back to reconciled retained requests."""
+    """Return reconciled requests in chronological order, preferring attempt boundaries to retained rows."""
     retained = _retained_request_totals(run, models)
     attempts = _provider_request_totals(run, retained or [])
     for requests in (attempts, retained):
         if requests and _requests_reconcile(requests, totals, models):
-            return requests
+            return sorted(requests, key=lambda request: request.created_at)
     return None
 
 
@@ -759,12 +755,14 @@ class _ModelUsageAccumulator:
             self.user_totals.setdefault(run.requester_id, _Aggregate()).add(totals, count=run.run_count)
             _add_model_totals(self.user_buckets.setdefault(run.requester_id, {}), models, count=run.run_count)
         if self.daily_usage is not None:
-            self.daily_usage.add_run(run, totals, models, source_path=source_path)
+            requests = _reconciled_requests(run, totals, models)
+            self.daily_usage.add_run(run, totals, models, requests, source_path=source_path)
             if scope == "admin":
                 self.user_daily_usage.setdefault(run.requester_id, _DailyUsageAccumulator()).add_run(
                     run,
                     totals,
                     models,
+                    requests,
                     source_path=source_path,
                 )
 
@@ -998,8 +996,9 @@ def collect_admin_daily_usage_with_entities(
                 continue
             entity_daily = entity_days.setdefault(entity_id, _DailyUsageAccumulator(prices))
             for run, totals, models in entries:
-                daily_usage.add_run(run, totals, models, source_path=item.source.path_label)
-                entity_daily.add_run(run, totals, models, source_path=item.source.path_label)
+                requests = _reconciled_requests(run, totals, models)
+                daily_usage.add_run(run, totals, models, requests, source_path=item.source.path_label)
+                entity_daily.add_run(run, totals, models, requests, source_path=item.source.path_label)
     return (
         daily_usage.rows(),
         {entity_id: rows for entity_id, days in sorted(entity_days.items()) if (rows := days.rows())},
@@ -1047,6 +1046,7 @@ def collect_requester_daily_usage(
                     run,
                     totals,
                     models,
+                    _reconciled_requests(run, totals, models),
                     source_path=row.source.path_label,
                 )
     # The report's days and these requesters' days together take the same admitted runs, so they miss the same sources.
@@ -1294,7 +1294,6 @@ def _model_breakdown(buckets: Mapping[tuple[str, str], _Aggregate]) -> tuple[Usa
             aggregate.count,
             cost_usd=aggregate.cost_usd,
             cache_savings_usd=aggregate.cache_savings_usd,
-            cost_unknown=aggregate.cost_unknown,
         )
         for (provider, model), aggregate in _largest_first(buckets)
     )

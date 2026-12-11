@@ -20,6 +20,7 @@ from mindroom.budgets.pricing import (
     model_prices,
     price_run_usage,
 )
+from mindroom.budgets.run_budget import RunCostBudget
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing, ModelPricingTier
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
@@ -419,6 +420,36 @@ def test_tier_prices_the_whole_request_with_each_cache_convention(includes_cache
     assert aggregate_cost_usd(above, priced) == (pytest.approx(0.214002), False)
 
 
+def test_discounted_aggregate_does_not_lock_in_spend_above_the_cap() -> None:
+    pricing = ModelPricing(input=10, output=0, tiers=[ModelPricingTier(above_input_tokens=100_000, input=1, output=0)])
+    priced = PricedModel(pricing, input_includes_cache=True)
+    totals = TokenCounts(input_tokens=120_000)
+    cost, exact = aggregate_cost_usd(totals, priced)
+    assert (cost, exact) == (pytest.approx(0.12), False)
+
+    budget = RunCostBudget(0.50)
+    budget.record_spend("run", cost, is_child=False, unknown=not exact)
+    budget.record_spend("run", cost_usd(totals, priced), is_child=False)
+    assert budget.exhausted_run_limit() is None
+    assert budget.remaining_run_usd == pytest.approx(0.38)
+
+
+def test_aggregate_floor_uses_the_minimum_reachable_rate_for_each_component() -> None:
+    pricing = ModelPricing(
+        input=10,
+        output=10,
+        cache_read=2,
+        cache_write=8,
+        tiers=[
+            ModelPricingTier(above_input_tokens=100_000, input=1, output=20, cache_read=10, cache_write=2),
+            ModelPricingTier(above_input_tokens=110_000, input=5, output=1, cache_read=3, cache_write=3),
+            ModelPricingTier(above_input_tokens=120_000, input=0, output=0, cache_read=0, cache_write=0),
+        ],
+    )
+    totals = TokenCounts(input_tokens=90_000, cache_read_tokens=20_000, cache_write_tokens=10_000, output_tokens=10_000)
+    assert aggregate_cost_usd(totals, PricedModel(pricing, False)) == (pytest.approx(0.16), False)
+
+
 @pytest.mark.parametrize(
     ("remainder", "expected", "partial"),
     [
@@ -457,7 +488,8 @@ def test_run_reconciles_calls_by_billable_tokens_not_dollars(remainder: int, exp
     assert (replay, unknown) == (1.2, False)
 
 
-def test_duplicate_without_tokens_does_not_reprice_the_run_remainder() -> None:
+@pytest.mark.parametrize(("updated_input", "expected"), [(None, 1.2), (80_000, 0.16)])
+def test_duplicate_attempt_reuses_cost_when_tokens_are_unchanged(updated_input: int | None, expected: float) -> None:
     tokens = TokenCounts(input_tokens=120_000)
     settled = ProviderCall(
         provider_attempt_id="request",
@@ -469,17 +501,18 @@ def test_duplicate_without_tokens_does_not_reprice_the_run_remainder() -> None:
         cost_usd=1.2,
         tokens=tokens,
     )
-    later = replace(settled, tokens=None, cost_usd=None)
+    updated = TokenCounts(input_tokens=updated_input) if updated_input is not None else None
+    later = replace(settled, tokens=updated, cost_usd=None)
 
     cost, unknown, calls = price_run_usage(
-        RunMetrics(tokens=tokens),
+        RunMetrics(tokens=updated or tokens),
         (settled, later),
         model_provider="openai",
         model_id="long",
         prices={("openai", "long"): PricedModel(LONG_CONTEXT, True)},
     )
 
-    assert (cost, unknown, calls) == (1.2, False, (settled,))
+    assert (cost, unknown, calls) == (expected, False, (replace(settled, cost_usd=expected, tokens=updated or tokens),))
 
 
 def test_a_tiered_alias_is_not_lost_to_an_equally_weighted_flat_alias() -> None:

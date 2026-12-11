@@ -34,6 +34,8 @@ __all__ = [
 
 logger = get_logger(__name__)
 
+type _Rates = tuple[float, float, float, float]
+
 # These SDKs could already bundle multiple requests in old dispatches and assistant snapshots.
 _SDK_AGGREGATE_PROVIDERS = frozenset(ROUTE_PROVIDERS[route] for route in ("claude_code", "github_copilot"))
 
@@ -56,14 +58,25 @@ def _prompt_input_tokens(totals: TokenCounts, priced: PricedModel) -> int:
 def cost_usd(totals: TokenCounts, priced: PricedModel) -> float:
     """Price one request in full at its prompt-length tier."""
     rates = priced.pricing.rates_for_input_tokens(_prompt_input_tokens(totals, priced))
-    return _cost_at_rates(totals, priced, rates)
+    return _cost_at_rates(totals, priced, (rates.input, rates.cache_read_price, rates.cache_write_price, rates.output))
 
 
 def aggregate_cost_usd(totals: TokenCounts, priced: PricedModel) -> tuple[float, bool]:
-    """Estimate combined usage at base rates, and report whether every request must fit the base tier."""
-    threshold = priced.pricing.first_tier_tokens
-    exact = threshold is None or _prompt_input_tokens(totals, priced) <= threshold
-    return _cost_at_rates(totals, priced, priced.pricing), exact
+    """Price unsplit usage at a safe lower bound, exact when every request must fit the base tier."""
+    base = priced.pricing
+    threshold = base.first_tier_tokens
+    total_input = _prompt_input_tokens(totals, priced)
+    if threshold is None or total_input <= threshold:
+        return cost_usd(totals, priced), True
+    # With no request boundaries, no component can cost less than its cheapest reachable rate.
+    reachable = (base, *(tier for tier in base.tiers if total_input > tier.above_input_tokens))
+    rates = (
+        min(rate.input for rate in reachable),
+        min(rate.cache_read_price for rate in reachable),
+        min(rate.cache_write_price for rate in reachable),
+        min(rate.output for rate in reachable),
+    )
+    return _cost_at_rates(totals, priced, rates), False
 
 
 def request_token_groups(
@@ -93,16 +106,17 @@ def cache_savings_usd(totals: TokenCounts, priced: PricedModel, *, per_request: 
     ) / 1_000_000
 
 
-def _cost_at_rates(totals: TokenCounts, priced: PricedModel, pricing: _TokenRates) -> float:
+def _cost_at_rates(totals: TokenCounts, priced: PricedModel, rates: _Rates) -> float:
+    input_rate, cache_read, cache_write, output_rate = rates
     uncached_input = totals.input_tokens
     if priced.input_includes_cache:
         uncached_input = max(0, uncached_input - totals.cache_read_tokens - totals.cache_write_tokens)
     # Recorded output already includes reasoning and thinking tokens for every provider.
     return (
-        uncached_input * pricing.input
-        + totals.cache_read_tokens * pricing.cache_read_price
-        + totals.cache_write_tokens * pricing.cache_write_price
-        + totals.output_tokens * pricing.output
+        uncached_input * input_rate
+        + totals.cache_read_tokens * cache_read
+        + totals.cache_write_tokens * cache_write
+        + totals.output_tokens * output_rate
     ) / 1_000_000
 
 
@@ -253,7 +267,11 @@ def price_run_usage(
             if previous is None
             else replace(
                 call,
-                cost_usd=previous.cost_usd if call.cost_usd is None else call.cost_usd,
+                cost_usd=(
+                    previous.cost_usd
+                    if call.cost_usd is None and (call.tokens is None or call.tokens == previous.tokens)
+                    else call.cost_usd
+                ),
                 tokens=previous.tokens if call.tokens is None else call.tokens,
                 request_tokens=previous.request_tokens if call.tokens is None else call.request_tokens,
             )

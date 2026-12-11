@@ -613,7 +613,7 @@ def test_retained_sdk_dispatch_keeps_billable_request_boundaries(
 
     (day,), _ = collect_admin_daily_usage_with_entities(config=config, runtime_paths=paths)
     (model,) = day.model_breakdown
-    assert (model.cost_usd, model.cost_unknown) == (pytest.approx(cost), partial)
+    assert model.cost_usd == pytest.approx(cost)
     assert collect_monthly_spend(config, paths, NOW, model_prices(config)).spend_usd == {ALICE: pytest.approx(cost)}
     report = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True)
     expected_inputs = () if partial else known_inputs
@@ -731,11 +731,11 @@ def test_spend_matches_pricing_the_full_admin_report(tmp_path: Path, monkeypatch
 
 
 @pytest.mark.parametrize(
-    ("evidence", "expected", "savings", "partial"),
+    ("evidence", "expected", "savings"),
     [
-        ("calls", 0.714, 0.306, False),
-        ("requests", 0.714, 0.306, False),
-        ("unreconciled", 0.21, 0.09, True),
+        ("calls", 0.714, 0.306),
+        ("requests", 0.714, 0.306),
+        ("unreconciled", 0.21, 0.09),
     ],
 )
 def test_retained_tiers_price_requests_not_daily_totals(
@@ -744,8 +744,6 @@ def test_retained_tiers_price_requests_not_daily_totals(
     evidence: str,
     expected: float,
     savings: float,
-    *,
-    partial: bool,
 ) -> None:
     config = _config()
     config.models["astra"].pricing = ModelPricing(
@@ -783,7 +781,7 @@ def test_retained_tiers_price_requests_not_daily_totals(
     paths = _paths(tmp_path)
     (day,), _ = collect_admin_daily_usage_with_entities(config=config, runtime_paths=paths)
     (model,) = day.model_breakdown
-    assert (model.cost_usd, model.cost_unknown) == (pytest.approx(expected), partial)
+    assert model.cost_usd == pytest.approx(expected)
     assert model.cache_savings_usd == pytest.approx(savings)
     assert "cost_usd" not in model.to_dict()
     assert collect_monthly_spend(config, paths, NOW, model_prices(config)).spend_usd == {ALICE: pytest.approx(expected)}

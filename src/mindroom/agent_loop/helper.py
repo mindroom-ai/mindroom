@@ -16,6 +16,7 @@ from pydantic import BaseModel
 
 from mindroom.agent_loop.prompt import join_sections
 from mindroom.agent_loop.structured import output_format_prompt, parse_structured, structured_answer_text
+from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.message_meta import ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, ProviderCallSink, RequestOverrides, complete, count_turn_usage
@@ -69,16 +70,19 @@ async def complete_prompt[T: BaseModel](
     usage_id = run_id or str(uuid4())
     provider_calls: list[ProviderCall] = []
     started = perf_counter()
-    turn = await complete(
-        provider,
-        ModelRequest(
-            messages=messages,
-            output_schema=schema,
-            tool_choice=tool_choice,
-            overrides=overrides,
-            provider_call_sink=ProviderCallSink(record=provider_calls.append, run_id=usage_id),
-        ),
+    request = ModelRequest(
+        messages=messages,
+        output_schema=schema,
+        tool_choice=tool_choice,
+        overrides=overrides,
+        provider_call_sink=ProviderCallSink(record=provider_calls.append, run_id=usage_id),
     )
+    try:
+        turn = await complete(provider, request)
+    except ModelSafeguardRefusal as error:
+        if provider_calls:
+            error.provider_calls = tuple(provider_calls)
+        raise
     reply = turn.message
     provenance = reply.meta.model if isinstance(reply.meta.model, ModelProvenance) else None
     capabilities = turn.capabilities or provider.capabilities

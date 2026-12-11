@@ -22,9 +22,9 @@ from pydantic import BaseModel
 from structlog.testing import capture_logs
 
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks
-from mindroom.budgets.pricing import model_prices, price_run_usage
+from mindroom.budgets.pricing import model_prices, price_provider_calls, price_run_usage
 from mindroom.config.main import Config
-from mindroom.config.models import ModelConfig, ModelPricing
+from mindroom.config.models import ModelConfig, ModelPricing, ModelPricingTier
 from mindroom.constants import resolve_runtime_paths
 from mindroom.error_handling import describe_reply_error
 from mindroom.history.request_size import RequestSizer
@@ -58,7 +58,7 @@ from mindroom.llm.provider import (
 )
 from mindroom.llm.request_context import bind_request_headers
 from mindroom.llm.request_identity import is_v2_stamp, request_prefixes
-from mindroom.llm.usage import MessageMetrics, TokenCounts
+from mindroom.llm.usage import MessageMetrics, RunMetrics, TokenCounts
 from mindroom.loop_hooks import _prune_in_turn_tool_images_hook
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY, native_compaction_route
 from mindroom.providers.anthropic import messages as claude_messages
@@ -2188,6 +2188,28 @@ async def test_claude_mcp_url_path_reaches_the_wire_but_not_diagnostics(tmp_path
     assert record["model_params"] == adapter.model_params
 
 
+_COMPACTION_USAGE = {
+    **CLAUDE_USAGE,
+    "iterations": [
+        {
+            "type": "compaction",
+            "input_tokens": 60_000,
+            "output_tokens": 900,
+            "cache_read_input_tokens": 600,
+            "cache_creation_input_tokens": 0,
+        },
+        {
+            "type": "message",
+            "model": "claude-sonnet-5-5",
+            "input_tokens": 2_000,
+            "output_tokens": 9,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 50,
+        },
+    ],
+}
+
+
 @pytest.mark.asyncio
 async def test_native_compaction_sends_the_edit_and_replays_the_recorded_checkpoint(
     tmp_path: Path,
@@ -2195,30 +2217,10 @@ async def test_native_compaction_sends_the_edit_and_replays_the_recorded_checkpo
 ) -> None:
     """The request asks Claude to compact; the checkpoint it returns replaces the earlier prefix next time."""
     checkpoint = {"type": "compaction", "content": "Summary so far.", "encrypted_content": "opaque"}
-    usage = {
-        **CLAUDE_USAGE,
-        "iterations": [
-            {
-                "type": "compaction",
-                "input_tokens": 60000,
-                "output_tokens": 900,
-                "cache_read_input_tokens": 0,
-                "cache_creation_input_tokens": 0,
-            },
-            {
-                "type": "message",
-                "model": "claude-sonnet-5-5",
-                "input_tokens": 40,
-                "output_tokens": 9,
-                "cache_read_input_tokens": 5,
-                "cache_creation_input_tokens": 3,
-            },
-        ],
-    }
     text = [{"type": "text", "text": part} for part in ("Do", "ne.")]
     patch_turn_clock(monkeypatch, 0, 0.25, 1, 2, 3)
     wire = Wire(
-        sse_reply([checkpoint, *text], usage=usage),
+        sse_reply([checkpoint, *text], usage=_COMPACTION_USAGE),
         sse_reply([{"type": "text", "text": "Next."}]),
     )
     provider = route_provider("anthropic", tmp_path, wire, extra_kwargs={"base_url": "https://openrouter.ai/api"})
@@ -2250,11 +2252,11 @@ async def test_native_compaction_sends_the_edit_and_replays_the_recorded_checkpo
     assert state["items"] == [checkpoint, *text]
     metrics = first.message.metrics
     assert (metrics.tokens.input_tokens, metrics.tokens.output_tokens, metrics.tokens.total_tokens) == (
-        60040,
+        62_000,
         909,
-        60949,
+        62_909,
     )
-    assert metrics.context == TokenCounts(input_tokens=40, cache_read_tokens=5, cache_write_tokens=3)
+    assert metrics.context == TokenCounts(input_tokens=2_000, cache_write_tokens=50)
     assert (metrics.decode_duration, metrics.decode_output_tokens) == (None, 0)
 
     messages = [*_user("Long history."), first.message, Message(role="user", content="Continue.")]
@@ -2270,6 +2272,43 @@ async def test_native_compaction_sends_the_edit_and_replays_the_recorded_checkpo
     # The canonical history is untouched: the stored message still starts with its compaction block.
     assert (first.message.provider_data or {})["claude_blocks"][0]["type"] == "compaction"
     assert messages[0].content == "Be brief."
+
+
+@pytest.mark.asyncio
+async def test_native_compaction_prices_each_iteration_live_and_at_completion(tmp_path: Path) -> None:
+    """Neither the 60,600-token nor the 2,050-token iteration crosses the tier on its own."""
+    checkpoint = {"type": "compaction", "content": "Summary so far.", "encrypted_content": "opaque"}
+    wire = Wire(sse_reply([checkpoint, {"type": "text", "text": "Done."}], usage=_COMPACTION_USAGE))
+    adapter = route_provider("anthropic", tmp_path, wire, extra_kwargs={"base_url": "https://openrouter.ai/api"})
+    provider = pipeline_provider(adapter)
+    attempts: list[ProviderCall] = []
+    request = ModelRequest(
+        messages=_user("Long history."),
+        native_compaction=native_settings(adapter),
+        provider_call_sink=ProviderCallSink(record=attempts.append),
+    )
+    pricing = ModelPricing(input=1, output=0, tiers=[ModelPricingTier(above_input_tokens=62_000, input=5, output=0)])
+    model = ModelConfig(provider="anthropic", id=provider.identity.id, pricing=pricing)
+    prices = model_prices(Config(models={"default": model}))
+
+    with isolated_provider_environment():
+        events = [event async for event in provider.stream(request)]
+    live = [event.in_flight_call for event in events if isinstance(event, UsageReported) and not event.final]
+    assert live
+    for call in live:
+        assert call is not None
+        (priced,), unknown = price_provider_calls((call,), prices)
+        assert (priced.cost_usd, unknown) == (pytest.approx(0.06265), False)
+    finished = events[-1]
+    assert isinstance(finished, TurnCompleted)
+    cost, unknown, _ = price_run_usage(
+        RunMetrics(tokens=finished.message.metrics.tokens),
+        attempts,
+        model_provider=provider.identity.provider,
+        model_id=model.id,
+        prices=prices,
+    )
+    assert (cost, unknown) == (pytest.approx(0.06265), False)
 
 
 @pytest.mark.asyncio
@@ -2330,7 +2369,11 @@ async def test_direct_claude_compacts_without_streaming_or_reshaping_the_cached_
         tools=(ToolSpec(name="lookup", description="Look up a fact", parameters={"type": "object"}, strict=None),),
     )
     await claude_turn(provider, request)
-    compacted = await claude_turn(provider, replace(request, compact_on_demand=True, on_send=shows))
+    events = await claude_events(provider, replace(request, compact_on_demand=True, on_send=shows))
+    [reported] = [event for event in events if isinstance(event, UsageReported)]
+    assert reported.request_tokens is None  # A single billed iteration needs no breakdown.
+    compacted = events[-1]
+    assert isinstance(compacted, TurnCompleted)
     normal, compact = wire.body(0), wire.body(1)
     assert wire.requests[1].headers["anthropic-beta"].split(",").count("compact-2026-09-04") == 1
     assert wire.requests[1].extensions["timeout"]["read"] == 600.0

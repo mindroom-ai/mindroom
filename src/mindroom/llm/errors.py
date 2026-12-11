@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, ClassVar
 
 if TYPE_CHECKING:
-    from mindroom.llm.usage import MessageMetrics
+    from mindroom.llm.usage import MessageMetrics, ProviderCall
 
 # MindRoom's own ``ProviderError.code`` markers, which a code the provider sent never matches.
 # The marker for a tool call the provider could not parse from the model's output, such as Gemini's
@@ -160,6 +160,7 @@ class ModelSafeguardRefusal(ProviderError):  # noqa: N818
     """The model's safeguards stopped the response; final, so it is never retried or resent without media.
 
     ``usage`` is the refused response's usage, for a caller that reads only the finished turn, such as ``complete``.
+    ``provider_calls`` holds any dispatches the caller captured before the refusal.
     """
 
     def __init__(
@@ -170,6 +171,7 @@ class ModelSafeguardRefusal(ProviderError):  # noqa: N818
         message: str | None = None,
         provider_code: str | None = None,
         model_id: str | None = None,
+        provider_calls: tuple[ProviderCall, ...] = (),
     ) -> None:
         if message is None:
             message = (
@@ -186,6 +188,7 @@ class ModelSafeguardRefusal(ProviderError):  # noqa: N818
         )
         self.usage = usage
         self.model_id = model_id
+        self.provider_calls = provider_calls
 
 
 # Statuses after which an unchanged request can succeed: request timeout, OpenAI's transient conflict (409),

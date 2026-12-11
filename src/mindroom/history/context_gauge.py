@@ -306,7 +306,15 @@ def _pricing_parts(
 
 
 def _price_label(base: ModelPricing, tier: ModelPricingTier) -> str:
-    if base.input and base.output:
+    cache_changes = []
+    if (tier.input, tier.output) == (base.input, base.output):
+        if tier.cache_read_price != base.cache_read_price:
+            cache_changes.append(f"cache read ${tier.cache_read_price:g}/M")
+        if tier.cache_write_price != base.cache_write_price:
+            cache_changes.append(f"cache write ${tier.cache_write_price:g}/M")
+    if cache_changes:
+        hint = ", ".join(cache_changes)
+    elif base.input and base.output:
         hint = f"{tier.input / base.input:.3g}x"
         output_ratio = f"{tier.output / base.output:.3g}x"
         if hint != output_ratio:

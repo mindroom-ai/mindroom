@@ -22,13 +22,13 @@ from mindroom.api.app_state import app_state
 from mindroom.api.composer_access import authorize_composer_user
 from mindroom.api.config_lifecycle import bind_current_request_snapshot
 from mindroom.budgets.monitor import budget_model, is_priced_model
-from mindroom.budgets.pricing import cost_usd, model_prices, price_run_usage
+from mindroom.budgets.pricing import cost_usd, model_prices, price_run_usage, request_token_groups
 from mindroom.config.models import fallback_references
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.helper_usage import record_system_usage
 from mindroom.llm.errors import PROVIDER_LOGIN_REQUIRED, ModelSafeguardRefusal, ProviderError
 from mindroom.llm.provider import RequestOverrides
-from mindroom.llm.usage import HelperUsage, RequestUsage, RunMetrics
+from mindroom.llm.usage import HelperUsage, MessageMetrics, RequestUsage, RunMetrics
 from mindroom.logging_config import get_logger
 from mindroom.plugin_http import ClientUser, require_client_user
 from mindroom.providers import registry
@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     from mindroom.budgets.monitor import BudgetMonitor
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.llm.usage import TokenCounts
 
 __all__ = [
     "ComposerLimiter",
@@ -173,6 +174,11 @@ class ComposerLimiter:
                 del self._in_flight[user_id]
 
 
+def _is_single_request(tokens: TokenCounts, provider: str) -> bool:
+    """Whether counters with no finer breakdown describe one billable request on this route."""
+    return request_token_groups(tokens, None, provider=current_provider_name(provider))[0][1]
+
+
 @dataclass(frozen=True, slots=True)
 class _Editor:
     config: Config
@@ -224,13 +230,29 @@ class _Editor:
         timestamp = started_at.timestamp()
         metrics = RunMetrics()
         metrics.add(error.usage, model_id=model_id, provider=error.provider)
+        calls = error.provider_calls
+        # A logged completion contains the refusal's counters already. Add only other captured billable attempts.
+        prior_calls = calls
+        if (
+            calls
+            and (last := calls[-1]).outcome == "completed"
+            and (last.provider, last.model_id, last.tokens) == (error.provider, model_id, error.usage.tokens)
+        ):
+            prior_calls = calls[:-1]
+        for call in prior_calls:
+            if call.tokens is not None and call.model_id is not None:
+                metrics.add(MessageMetrics(tokens=call.tokens), model_id=call.model_id, provider=call.provider)
+        requests = ()
+        if not calls and _is_single_request(error.usage.tokens, error.provider):
+            requests = (RequestUsage(created_at=timestamp, metrics=error.usage),)
         await self.record_usage(
             HelperUsage(
-                run_id=str(uuid4()),
+                run_id=(calls[-1].run_id if calls else None) or str(uuid4()),
                 model=model_id,
                 provider=error.provider,
                 metrics=metrics,
-                requests=(RequestUsage(created_at=timestamp, metrics=error.usage),),
+                requests=requests,
+                provider_calls=calls,
                 created_at=timestamp,
             ),
             started_at,
@@ -246,6 +268,7 @@ class _Editor:
                 and (request := usage.requests[0]).metrics.reported
                 and request.metrics.tokens == usage.metrics.tokens
                 and usage.provider is not None
+                and _is_single_request(request.metrics.tokens, usage.provider)
                 and usage.model is not None
                 and (priced := prices.get((current_provider_name(usage.provider), usage.model))) is not None
             ):
