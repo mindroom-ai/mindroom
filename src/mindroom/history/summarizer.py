@@ -138,10 +138,9 @@ def _load_compaction_model(config: Config, runtime_paths: RuntimePaths, model_na
     return provider_registry.build_model_provider(config, runtime_paths, model_name)
 
 
-def _summary_model(config: Config, paths: RuntimePaths, name: str, budget: int) -> SummaryModel:
+def _keeps_thinking_setting(config: Config, name: str) -> bool:
     cfg = config.models.get(name)
-    keeps = bool(cfg and cfg.reasoning and cfg.reasoning.default == "off")
-    return SummaryModel(_load_compaction_model(config, paths, name), name, budget, keeps)
+    return bool(cfg and cfg.reasoning and cfg.reasoning.default == "off")
 
 
 def _serving_key(provider: str, model_id: str) -> tuple[str, str]:
@@ -149,17 +148,28 @@ def _serving_key(provider: str, model_id: str) -> tuple[str, str]:
     return _ROUTES_BY_LABEL.get(route, route), model_id
 
 
+def _model_key(identity: ModelIdentity) -> tuple[str, str]:
+    return _serving_key(identity.provider, identity.id)
+
+
 def _compaction_fallback_is_distinct(
     config: Config,
     *,
     primary_model_name: str,
     fallback_model_name: str,
+    fallback_identity: ModelIdentity | None = None,
     authored: bool = True,
 ) -> bool:
-    if fallback_model_name != primary_model_name:
-        a, b = config.models.get(primary_model_name), config.models.get(fallback_model_name)
-        if a is None or b is None or model_identity(a) != model_identity(b):
-            return True
+    primary = config.models.get(primary_model_name)
+    fallback = config.models.get(fallback_model_name)
+    if fallback_identity is None:
+        fallback_identity = model_identity(fallback) if fallback is not None else None
+    if primary is None or fallback_identity is None:
+        distinct = fallback_model_name != primary_model_name
+    else:
+        distinct = _model_key(model_identity(primary)) != _model_key(fallback_identity)
+    if distinct:
+        return True
     if authored:
         logger.warning(
             "Compaction fallback resolves to the primary serving model; skipping duplicate fallback",
@@ -180,8 +190,10 @@ def load_summarizer(
     on_usage: SummaryUsageRecorder | None,
     focus: str | None = None,
     on_model_attempt: Callable[[str], None] | None = None,
+    active_model: ModelProvider | None = None,
+    active_config: Config | None = None,
 ) -> Summarizer:
-    """Load the summary model and its distinct, usable fallbacks on the caller's worker thread."""
+    """Load summary models on a worker thread; the implicit fallback uses the turn's bound provider."""
     plan = execution_plan
     assert plan.summary_input_budget_tokens is not None
     steer = format_compaction_focus(focus)
@@ -190,9 +202,12 @@ def load_summarizer(
         msg = "Not enough summary input budget; shorten focus and try again."
         raise SummaryBudgetExceededError(msg)
     primary = plan.compaction_model_name
-    candidates = [(primary, input_budget)]
+    candidates: list[tuple[str, int, ModelProvider | None]] = [(primary, input_budget, None)]
     for candidate in plan.compaction_fallbacks:
         name = candidate.model_name
+        bound = None if candidate.authored else active_model
+        if not candidate.authored and bound is None:
+            continue
         budget = focused_summary_budget(candidate.input_budget_tokens, steer)
         if budget >= COMPACTION_SUMMARY_MIN_INPUT_TOKENS and all(
             _compaction_fallback_is_distinct(
@@ -200,17 +215,20 @@ def load_summarizer(
                 primary_model_name=earlier,
                 fallback_model_name=name,
                 authored=candidate.authored,
+                fallback_identity=bound.identity if bound is not None else None,
             )
-            for earlier, _ in candidates
+            for earlier, _, _ in candidates
         ):
-            candidates.append((name, budget))
+            candidates.append((name, budget, bound))
 
     models: list[SummaryModel] = []
     primary_error: Exception | None = None
     with refresh_active_ai_policy_scope(config):
-        for name, budget in candidates:
+        for name, budget, bound in candidates:
             try:
-                models.append(_summary_model(config, runtime_paths, name, budget))
+                provider = bound if bound is not None else _load_compaction_model(config, runtime_paths, name)
+                model_config = (active_config or config) if bound is not None else config
+                models.append(SummaryModel(provider, name, budget, _keeps_thinking_setting(model_config, name)))
             except Exception as exc:
                 if name == primary:
                     # Keep an AI policy denial fail-closed; only a dedicated summary model can be replaced at load.
@@ -277,15 +295,13 @@ def _elapsed_ms(started: float) -> int:
 
 
 def _fallback_candidates(st: ChunkState, exc: Exception) -> Iterator[SummaryModel]:
-    identity = st.current_model.model.identity
-    st.failed_models.add(_serving_key(identity.provider, identity.id))
+    st.failed_models.add(_model_key(st.current_model.model.identity))
     if isinstance(exc, ModelSafeguardRefusal) and exc.model_id is not None:
         st.failed_models.add(_serving_key(exc.provider, exc.model_id))
     while st.fallbacks:
         model, *remaining = st.fallbacks
         st.fallbacks = tuple(remaining)
-        identity = model.model.identity
-        if _serving_key(identity.provider, identity.id) not in st.failed_models:
+        if _model_key(model.model.identity) not in st.failed_models:
             yield model
 
 
@@ -298,7 +314,7 @@ def _handle_fork_failure(
     if isinstance(exc, ModelSafeguardRefusal):
         event, reason, cap_xml = "Compaction fork refused; falling back to XML summary", "safeguard_refusal", True
         # Switch before the XML request, once we can check which candidate can fit its input.
-        state.failed_models.add(_serving_key(identity.provider, identity.id))
+        state.failed_models.add(_model_key(identity))
         state.fork_refusal = exc
     else:
         cap_xml = is_summary_timeout(exc)
@@ -540,6 +556,7 @@ async def _summarize_xml_chunk(  # noqa: PLR0915
 
     min_tokens = await minimum_tokens()
     attempt = 1
+    selected_models: set[ModelIdentity] = set()
     while True:
         input_est = await asyncio.to_thread(estimator, summary_input)
         covered = len(original.runs) - len(source.runs)
@@ -568,6 +585,7 @@ async def _summarize_xml_chunk(  # noqa: PLR0915
                 keep_thinking_setting=summary_model.keeps_thinking_setting,
                 on_usage=summarizer.on_usage,
                 allow_transient_fallback=attempt >= retry.max_attempts,
+                on_model_selected=selected_models.add,
             )
         except Exception as exc:
             ms = _elapsed_ms(started)
@@ -595,6 +613,9 @@ async def _summarize_xml_chunk(  # noqa: PLR0915
                     attempt += 1
                     continue
 
+            # The provider's own fallback chain may have already exhausted an outer candidate.
+            st.failed_models.update(map(_model_key, selected_models))
+            selected_models = set()
             current = (summary_input, included_runs, source) if budget == summary_model.input_budget_tokens else None
             fallback = await _find_xml_fallback(st, exc, build, current)
             if fallback is None:

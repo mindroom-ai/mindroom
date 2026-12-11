@@ -83,6 +83,7 @@ from mindroom.llm.prompt_cache import (
 )
 from mindroom.llm.provider import (
     Capabilities,
+    ModelIdentity,
     ModelRequest,
     NativeCompactionReplay,
     TokenCounter,
@@ -113,12 +114,14 @@ from mindroom.session_storage.schema import quote_identifier
 from mindroom.session_storage.store import persist_to, watch_session_row
 from mindroom.teams.leader import LeaderRun
 from mindroom.token_counting.counts import count, utf8_byte_bound
-from mindroom.tool_jobs.notices import JobNotices, job_notice_context
+from mindroom.tool_jobs import notices as job_notices
+from mindroom.tool_jobs.notices import JobNotices, job_notice_context, job_notice_hook
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.events import CollectedStreamPresentation
 from mindroom.tool_system.owner_tools import tool_output_offer
 from mindroom.tool_system.runtime_context import DetachedRequesterContext, live_config_context, tool_runtime_context
+from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_origin import TurnIntent
@@ -2760,8 +2763,20 @@ async def test_failed_manual_compact_context_does_not_disable_automatic_mid_turn
         ],
     )
     hook_context, _observed = _observed_compaction_hooks(config, paths)
+    job_note = "Background job finished; collect its result."
 
-    with tool_runtime_context(hook_context):
+    async def ended_job(_notices: JobNotices) -> list[str]:
+        return [job_note]
+
+    monkeypatch.setattr(job_notices, "_unnoticed_notice", ended_job)
+    append_job_notice = job_notice_hook("test_agent")
+
+    async def before_compaction(state: LoopState) -> SendRequest:
+        if state.messages[-1].tool_call_id == "call-compact-again":
+            await append_job_notice(state.messages, ())
+        return SendRequest()
+
+    with tool_runtime_context(hook_context), job_notice_context(JobNotices()):
         output = await _run(
             _scoped_agent(
                 model,
@@ -2770,6 +2785,7 @@ async def test_failed_manual_compact_context_does_not_disable_automatic_mid_turn
                 storage,
                 tools=[probe, _ping],
                 extra_toolkits=(_compact_context_toolkit(config, paths),),
+                before_request=(before_compaction,),
             ),
             "Try manual compact then gather tool results",
         )
@@ -2783,8 +2799,9 @@ async def test_failed_manual_compact_context_does_not_disable_automatic_mid_turn
     failure = "Error: Mid-turn compaction failed (transient summary provider outage); context was NOT compacted."
     for call_id in ("call-compact", "call-compact-again"):
         result = results[call_id]
-        assert (result.content, result.tool_call_error) == (failure, True)
-        assert (executions[call_id].result, executions[call_id].is_error) == (failure, True)
+        expected = f"{failure}\n\n{job_note}" if call_id == "call-compact-again" else failure
+        assert (result.content, result.tool_call_error) == (expected, True)
+        assert (executions[call_id].result, executions[call_id].is_error) == (expected, True)
     assert results["call-ping"].content == _ping()
     # First call failed during manual compact_context; automatic mid-turn compaction still ran later in the same turn.
     assert calls_seen >= 2
@@ -2793,28 +2810,37 @@ async def test_failed_manual_compact_context_does_not_disable_automatic_mid_turn
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("strict", [False, True], ids=["volatile-notice", "strict-tool-result"])
+@pytest.mark.parametrize(
+    ("strict", "image"),
+    [(False, False), (True, False), (True, True)],
+    ids=["volatile-notice", "strict-tool-result", "strict-tool-result-with-media"],
+)
 async def test_indirect_compaction_failure_reaches_the_continuing_model(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     strict: bool,
+    image: bool,
 ) -> None:
     config, paths = _config(tmp_path, enabled=False)
+
+    def outer_tool() -> ToolValue:
+        return ToolValue(content="outer result", images=(Image(content=b"image", format="png"),) if image else ())
+
     model = ScriptedModel(
-        [calls(tool_call("_ping", "outer-call")), answer("Done")],
+        [calls(tool_call("outer_tool", "outer-call")), answer("Done")],
         capabilities=Capabilities(strict_tool_continuation=strict),
     )
     failing = summary_model(RuntimeError("summary unavailable"))
     install_model_providers(monkeypatch, {"summary": failing})
 
     def queue_from_inner_tool(state: LoopState) -> None:
-        if state.messages[-1].tool_call_id == "outer-call":
+        if any(m.tool_call_id == "outer-call" for m in state.messages[-2:]):
             assert state.run.compaction_requests is not None
             state.run.compaction_requests[TEST_AGENT_SCOPE] = MidTurnCompactionRequest(tool_call_ids=("inner-call",))
 
     record = await _run(
-        _Agent(model, config, paths, tools=[_ping], before_request=(_before_each_request(queue_from_inner_tool),)),
+        _Agent(model, config, paths, tools=[outer_tool], before_request=(_before_each_request(queue_from_inner_tool),)),
         "Do the task",
     )
 
@@ -2822,13 +2848,20 @@ async def test_indirect_compaction_failure_reaches_the_continuing_model(
     failure = "Error: Mid-turn compaction failed (summary unavailable); context was NOT compacted."
     messages = model.requests[1].messages
     if strict:
-        result = messages[-1]
-        assert (result.role, result.content) == ("tool", f"{_ping()}\n\n{failure}")
+        tail = messages[len(model.requests[0].messages) :]
+        assistant, result, *rest = tail
+        continuation = plan_continuation(answer_of(assistant.authored_text(), assistant.tool_calls or ()), tail)
+        assert continuation is not None
+        assert (result.role, result.content) == ("tool", f"outer result\n\n{failure}")
+        if image:
+            [media] = rest
+            assert continuation.media is media
+            assert media.images
         assert record.tools is not None
         assert record.tools[0].result == result.content
     else:
         result, notice = messages[-2:]
-        assert (result.role, result.content) == ("tool", _ping())
+        assert (result.role, result.content) == ("tool", "outer result")
         assert is_compaction_status_message(notice)
         assert failure in notice.get_content_string()
 
@@ -3475,6 +3508,7 @@ async def test_strict_continuation_gauge_waits_for_user_boundary_and_replays_onc
             answer("Still here."),
             answer("Done."),
         ],
+        identity=ModelIdentity(provider="OpenAI", id=config.models["default"].id),
         capabilities=Capabilities(strict_tool_continuation=True),
     )
     # Keep this gauge test uncompacted: the summary route is unavailable and the active alias is the same target.

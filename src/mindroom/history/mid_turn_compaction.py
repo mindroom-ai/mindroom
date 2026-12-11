@@ -52,7 +52,7 @@ from mindroom.history.tool_pruning import (
     is_prunable_tool_output,
     select_mid_turn_tier1_prune_ids,
 )
-from mindroom.history.types import owner_scope
+from mindroom.history.types import MID_TURN_COMPACTION_QUEUED_TEXT, owner_scope
 from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.hooks.types import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE
 from mindroom.llm.messages import (
@@ -495,29 +495,34 @@ def _report_manual_compaction(
         else "Mid-turn compaction skipped: nothing new to compact beyond the existing summary."
     )
     # Only the current tool batch is unsent. Earlier results (even if IDs were reused) are a cached prefix.
-    trailing = takewhile(lambda msg: msg.role != "assistant" and not msg.from_history, reversed(state.messages))
+    unsent = takewhile(lambda msg: msg.role != "assistant" and not msg.from_history, reversed(state.messages))
+    trailing = {msg.tool_call_id: msg for msg in unsent if msg.role == "tool" and msg.tool_call_id is not None}
     changed = {
-        message.tool_call_id: message
-        for message in trailing
-        if message.role == "tool" and message.tool_call_id is not None and message.tool_call_id in request.tool_call_ids
+        call_id: msg
+        for call_id, msg in trailing.items()
+        if call_id in request.tool_call_ids
+        and isinstance(msg.content, str)
+        and msg.content.startswith(MID_TURN_COMPACTION_QUEUED_TEXT)
     }
     for message in changed.values():
-        message.content = notice
+        # A job notice may already have been acknowledged and appended to the optimistic result.
+        message.content = notice + message.get_content_string().removeprefix(MID_TURN_COMPACTION_QUEUED_TEXT)
         message.tool_call_error = failure is not None
     if not changed:
-        if strict and state.messages and (last := state.messages[-1]).role == "tool" and not last.from_history:
+        if strict and trailing:
+            # A media follow-up can trail the tool result and must stay last for strict continuation.
+            call_id, last = next(iter(trailing.items()))
             if isinstance(last.content, list):
                 last.content = [*last.content, {"type": "text", "text": notice}]
             else:
                 last.content = f"{last.content}\n\n{notice}" if last.content else notice
-            if last.tool_call_id is not None:
-                changed[last.tool_call_id] = last
+            changed[call_id] = last
         else:
             state.messages.append(runtime_enrichment_message(COMPACTION_STATUS_KEY, notice, event="notice"))
     for execution in reversed(state.record.tools or []):
-        if (message := changed.pop(execution.tool_call_id, None)) is not None:
-            execution.result = stable_serialize(message.content)
-            execution.is_error = message.tool_call_error
+        if (updated := changed.pop(execution.tool_call_id, None)) is not None:
+            execution.result = stable_serialize(updated.content)
+            execution.is_error = updated.tool_call_error
         if not changed:
             break
 
@@ -769,6 +774,8 @@ async def _summarize(
                     inputs.history_settings,
                     config=policy.config,
                     runtime_paths=compaction.runtime_paths,
+                    active_model=compaction.model,
+                    active_config=compaction.config,
                     session_id=record.session_id or "",
                     scope=compaction.scope,
                     on_usage=_summary_usage_recorder(compaction, record),
@@ -972,6 +979,8 @@ async def _compact_scope(
                     inputs.history_settings,
                     config=policy.config,
                     runtime_paths=compaction.runtime_paths,
+                    active_model=compaction.model,
+                    active_config=compaction.config,
                     session_id=session.session_id,
                     scope=scope,
                     focus=focus,

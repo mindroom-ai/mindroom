@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 from mindroom.config.main import Config  # noqa: TC001
 from mindroom.constants import ROUTER_AGENT_NAME, RuntimePaths
 from mindroom.history.manual import resolve_manual_compaction_plan, schedule_compaction_before_next_reply
-from mindroom.history.types import HistoryScope, MidTurnCompactionRequest
+from mindroom.history.types import MID_TURN_COMPACTION_QUEUED_TEXT, HistoryScope, MidTurnCompactionRequest
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.context_scope import current_tool_call, get_tool_runtime_context
@@ -96,7 +96,7 @@ class CompactContextTools(Toolkit):
                 ids = (*ids, call_id)
             compaction_requests[scope] = MidTurnCompactionRequest(focus, ids)
             logger.info("Mid-turn compaction requested", agent=self._agent_name, scope=scope.key)
-            return "Compaction will run now before the next model request in this scope."
+            return MID_TURN_COMPACTION_QUEUED_TEXT
 
         unavailable = await schedule_compaction_before_next_reply(
             scope=scope,

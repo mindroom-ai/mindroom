@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 __all__ = [
     "COMPACTION_SUMMARY_MIN_INPUT_TOKENS",
     "COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS",
+    "MID_TURN_COMPACTION_QUEUED_TEXT",
     "NO_STORED_HISTORY",
     "CompactionAvailabilityReason",
     "CompactionDecision",
@@ -56,6 +57,7 @@ __all__ = [
 
 COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS = 1_000
 COMPACTION_SUMMARY_MIN_INPUT_TOKENS = 2 * COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS + 1
+MID_TURN_COMPACTION_QUEUED_TEXT = "Compaction will run now before the next model request in this scope."
 
 # Fields of the owner's history state, left out of the stored value at their defaults.
 _FORCE_COMPACTION = "force_compact_before_next_run"

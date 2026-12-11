@@ -470,7 +470,7 @@ async def _size_scope_replay(
             accepted_decision = replace(decision, reason="pruned_tool_outputs")
             return True
 
-        sized = await try_tier1_prune(
+        pruned_size = await try_tier1_prune(
             sizer=sizer,
             storage=scope_context.storage,
             session=session,
@@ -486,9 +486,9 @@ async def _size_scope_replay(
             storage_error_message="Could not persist pre-reply tool output pruning",
             accept=accept_pre_reply,
         )
-        if sized is not None:
+        if pruned_size is not None:
             assert accepted_decision is not None
-            return _SizedScopeReplay(trial_request, trial_native, sized, accepted_decision)
+            return _SizedScopeReplay(trial_request, trial_native, pruned_size, accepted_decision)
     return _SizedScopeReplay(probe_request, native_history, request_size, compaction_decision)
 
 
@@ -1074,6 +1074,7 @@ async def _compact_stored_scope(
                     resolved_inputs.history_settings,
                     config=config,
                     runtime_paths=runtime_paths,
+                    active_model=model,
                     session_id=session.session_id,
                     scope=owner_scope(session),
                     on_usage=scope_usage_recorder(storage, session.session_id),

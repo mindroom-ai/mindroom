@@ -22,16 +22,23 @@ import httpx2
 import pytest
 
 from mindroom.config.main import Config
-from mindroom.config.models import ModelConfig
+from mindroom.config.models import CompactionConfig, ModelConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager
-from mindroom.llm.errors import PROVIDER_LOGIN_REQUIRED, AuthenticationFailed, ProviderUnavailable
+from mindroom.history.storage import set_force_compaction
+from mindroom.llm.errors import (
+    PROVIDER_LOGIN_REQUIRED,
+    AuthenticationFailed,
+    ModelSafeguardRefusal,
+    ProviderUnavailable,
+)
 from mindroom.llm.media import File
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, NativeCompactionReplay, complete
 from mindroom.llm.request_context import bind_request_headers
 from mindroom.llm.request_identity import is_v2_stamp
+from mindroom.llm.usage import MessageMetrics
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY, after_checkpoint_state, native_compaction_route
 from mindroom.providers import registry
 from mindroom.providers.openai import cli_login
@@ -58,9 +65,12 @@ from mindroom.token_counting.counts import count
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from mindroom.usage.limit_store import get_passive_windows
 from mindroom.usage.provider_accounts import discover_accounts
+from tests.fakes.summary_model import summary_model
+from tests.history_helpers import _make_config, seeded_storage
 from tests.providers.golden_support import encoded_response, httpx2_transport
 from tests.providers.openai_family_support import unsigned_jwt
 from tests.providers.test_openai_family_wire import _completed, _item_event, _response, _responses_reply, _text_events
+from tests.support.turn_preparation import prepare_history_for_run_for_test
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -68,6 +78,8 @@ if TYPE_CHECKING:
     from openai import AsyncOpenAI
 
     from mindroom.constants import RuntimePaths
+    from mindroom.llm.provider import ModelProvider
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 _ALICE = "@alice:example.org"
 _ALIAS = "@alice-bridge:example.org"
@@ -502,6 +514,69 @@ def _reasoned_output(label: str, text: str) -> list[dict[str, object]]:
             "content": [{"type": "output_text", "text": text, "annotations": []}],
         },
     ]
+
+
+@pytest.mark.asyncio
+async def test_compaction_implicit_fallback_uses_the_active_codex_login(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, paths = _make_config(
+        tmp_path,
+        defaults_compaction=CompactionConfig(model="summary", reserve_tokens=500),
+        models={
+            "default": _CODEX.model_copy(update={"context_window": 48_000}),
+            "summary": ModelConfig(provider="anthropic", id="summary-model", context_window=48_000),
+        },
+    )
+    _save_account(paths, "personal")
+    identity = build_requester_execution_identity(agent_name="test_agent", runtime_paths=paths, requester_id=_ALICE)
+    primary = summary_model(ModelSafeguardRefusal(provider="anthropic", usage=MessageMetrics()), provider="Anthropic")
+    storage = seeded_storage(config, paths)
+    session = storage.load_session("session-1")
+    assert session is not None
+    set_force_compaction(storage, session=session, forced=True)
+    accounts: list[str] = []
+
+    def upstream(request: httpx2.Request) -> httpx.Response:
+        accounts.append(request.headers["chatgpt-account-id"])
+        return encoded_response(_responses_reply(*_text_events("Codex summary"), _completed()))
+
+    async with httpx2.AsyncClient(transport=httpx2_transport(upstream)) as client:
+        build_adapter = registry._build_adapter
+
+        def build(
+            model: ModelConfig,
+            config: Config,
+            paths: RuntimePaths,
+            *,
+            execution_identity: ToolExecutionIdentity | None,
+        ) -> ModelProvider:
+            if model.id == "summary-model":
+                return primary
+            return build_adapter(model, config, paths, execution_identity=execution_identity)
+
+        def build_openai(model: ModelConfig, runtime: ProviderRuntime) -> ModelProvider:
+            return build_provider(model, replace(runtime, http_client=client))
+
+        monkeypatch.setattr(registry, "_build_adapter", build)
+        monkeypatch.setattr(registry, "build_openai_provider", build_openai)
+        active = registry.build_model_provider(config, paths, execution_identity=identity)
+        assert (await complete(active, _REQUEST)).content == "Codex summary"
+        prepared = await prepare_history_for_run_for_test(
+            agent_name="test_agent",
+            full_prompt="Continue",
+            session_id=session.session_id,
+            config=config,
+            runtime_paths=paths,
+            execution_identity=identity,
+            model=active,
+            storage=storage,
+        )
+
+    assert len(primary.requests) == 1
+    assert prepared.compaction_reply_outcome == "success"
+    assert accounts == ["personal", "personal"]
 
 
 @pytest.mark.asyncio

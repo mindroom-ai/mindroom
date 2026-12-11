@@ -28,7 +28,7 @@ from mindroom.history.types import HistoryScope, ResolvedReplayPlan
 from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.messages import CONTEXT_GAUGE_KEY, Message, is_context_gauge_message
-from mindroom.llm.provider import DeferredTools, ModelRequest, NativeCompactionReplay, TurnCompleted
+from mindroom.llm.provider import DeferredTools, ModelIdentity, ModelRequest, NativeCompactionReplay, TurnCompleted
 from mindroom.llm.runs import RunRecord, TeamRunRecord
 from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics, TokenCounts
 from mindroom.prompt_message_tags import render_msg_tag
@@ -364,6 +364,58 @@ async def test_mid_turn_fold_resolves_the_reloaded_config(
         assert len(primary.requests) == 1
         assert backup.requests
         assert "BACKUP SUMMARY" in str(summaries)
+
+
+@pytest.mark.asyncio
+async def test_mid_turn_implicit_fallback_stays_bound_to_the_turn_after_reload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A live alias replacement cannot inherit the turn-start provider's summary budget or history."""
+    config, paths = _make_config(
+        tmp_path,
+        defaults_compaction=CompactionConfig(model="summary", reserve_tokens=500, replay_window_tokens=8_000),
+        models={
+            "default": ModelConfig(provider="openai", id="turn-start", context_window=48_000),
+            "summary": ModelConfig(provider="anthropic", id="summary-model", context_window=48_000),
+        },
+    )
+    reloaded = config.model_copy(deep=True)
+    reloaded.models["default"] = ModelConfig(provider="openai", id="replacement", context_window=4_000)
+    current = config
+
+    def reload_config() -> str:
+        nonlocal current
+        current = reloaded
+        return probe()
+
+    model = ScriptedModel(
+        [calls(tool_call("reload_config", "reload")), answer("PINNED SUMMARY"), answer("done")],
+        identity=ModelIdentity(provider="OpenAI", id="turn-start"),
+    )
+    primary = summary_model(ModelSafeguardRefusal(provider="anthropic", usage=MessageMetrics()), provider="Anthropic")
+    replacement = summary_model("REPLACEMENT SUMMARY", provider="OpenAI", model_id="replacement")
+    install_model_providers(monkeypatch, {"summary": primary, "default": replacement})
+    with live_config_context(lambda: current):
+        _, record = await collect(
+            run_agent(
+                spec(model, toolkit(reload_config)),
+                [Message(role="user", content="Do the task")],
+                ctx=context(),
+                hooks=LoopHooks(before_request=(_run_local_hook(config, paths, model),)),
+                persist=None,
+                request_template=EMPTY_REQUEST,
+            ),
+        )
+
+    assert not replacement.requests
+    assert record.content == "done"
+    _, fallback, continued = model.requests
+    assert [message.content for message in fallback.messages] == [
+        message.content for message in primary.requests[0].messages
+    ]
+    assert model.request_tokens(fallback) > 4_000
+    assert any("PINNED SUMMARY" in message.get_content_string() for message in continued.messages)
 
 
 @pytest.mark.asyncio

@@ -61,6 +61,7 @@ from mindroom.llm.provider import ModelIdentity
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import MessageMetrics
 from mindroom.prompts import COMPACTION_SUMMARY_PROMPT
+from mindroom.providers import registry
 from mindroom.providers.errors import classify_provider_error, provider_failure
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
@@ -86,6 +87,7 @@ from tests.support.turn_preparation import prepare_history_for_run_for_test
 if TYPE_CHECKING:
     from mindroom.llm.provider import ModelProvider, StopReason
     from mindroom.session_storage.store import ConversationStore
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 _SCOPE = HistoryScope(kind="agent", scope_id="test_agent")
 _HISTORY_SETTINGS = replay_settings()
@@ -1135,7 +1137,7 @@ async def test_dedicated_summary_model_refusal_on_second_chunk_falls_back_to_act
     primary = summary_model("first chunk summary", refusal, provider="anthropic", default=None)
     active = summary_model("integrated summary", model_id="test-model", provider="openai")
     backup = summary_model(RuntimeError("summary service unavailable"), model_id="backup-model", provider="anthropic")
-    install_model_providers(monkeypatch, {"summary": primary, "backup": backup, "default": active})
+    install_model_providers(monkeypatch, {"summary": primary, "backup": backup})
     summarizer = load_summarizer(
         inputs.execution_plan,
         settings,
@@ -1143,6 +1145,7 @@ async def test_dedicated_summary_model_refusal_on_second_chunk_falls_back_to_act
         runtime_paths=runtime_paths,
         session_id="session-1",
         scope=_SCOPE,
+        active_model=active,
         on_usage=None,
     )
     runs = [_completed_run("one", padding=16_000), _completed_run("two", padding=16_000)]
@@ -1160,6 +1163,53 @@ async def test_dedicated_summary_model_refusal_on_second_chunk_falls_back_to_act
 
 
 @pytest.mark.asyncio
+async def test_summary_does_not_retry_a_model_exhausted_by_the_provider_fallback_chain(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, paths = _make_config(tmp_path)
+    config.defaults.compaction = CompactionConfig(model="summary", reserve_tokens=500)
+    config.models["summary"] = ModelConfig(
+        provider="openai",
+        id="summary-model",
+        context_window=48_000,
+        fallbacks=["default"],
+    )
+    outage = classify_provider_error("Primary unavailable", provider="OpenAI", status_code=503)
+    active_outage = classify_provider_error("Active model unavailable", provider="OpenAI", status_code=503)
+    primary = summary_model(outage, outage, provider="OpenAI", default=None)
+    active = summary_model(active_outage, "Should not be retried", provider="OpenAI", model_id="test-model")
+
+    def build_adapter(
+        model: ModelConfig,
+        _config: Config,
+        _paths: RuntimePaths,
+        *,
+        execution_identity: ToolExecutionIdentity | None,
+    ) -> ModelProvider:
+        assert execution_identity is None
+        return primary if model.id == "summary-model" else active
+
+    monkeypatch.setattr(registry, "_build_adapter", build_adapter)
+    settings = config.resolve_scope("test_agent").history_settings
+    inputs = resolve_history_preparation_inputs(config=config, history_settings=settings, active_model_name="default")
+    summarizer = load_summarizer(
+        inputs.execution_plan,
+        settings,
+        config=config,
+        runtime_paths=paths,
+        session_id="session-1",
+        scope=_SCOPE,
+        active_model=active,
+        on_usage=None,
+    )
+    with pytest.raises(ProviderError, match="Active model unavailable"):
+        await summarize_runs(summarizer, None, [_completed_run("one")])
+
+    assert (len(primary.requests), len(active.requests)) == (2, 1)
+
+
+@pytest.mark.asyncio
 async def test_unloadable_dedicated_summary_model_uses_active_model(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1171,7 +1221,7 @@ async def test_unloadable_dedicated_summary_model_uses_active_model(
     inputs = resolve_history_preparation_inputs(config=config, history_settings=settings, active_model_name="default")
     # The dedicated model cannot be built; the active one is still usable.
     active = summary_model("recovered summary", model_id="test-model", provider="openai")
-    install_model_providers(monkeypatch, {"default": active})
+    install_model_providers(monkeypatch, {})
 
     summarizer = load_summarizer(
         inputs.execution_plan,
@@ -1180,6 +1230,7 @@ async def test_unloadable_dedicated_summary_model_uses_active_model(
         runtime_paths=runtime_paths,
         session_id="session-1",
         scope=_SCOPE,
+        active_model=active,
         on_usage=None,
     )
     summary, served = await summarize_runs(summarizer, None, [_completed_run("one")])
