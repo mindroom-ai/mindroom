@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from functools import cache
 from typing import TYPE_CHECKING, Literal
 
-from mindroom.budgets.pricing import aggregate_cost_usd, cache_savings_usd, cost_usd, model_prices
+from mindroom.budgets.pricing import aggregate_cost_usd, cache_savings_usd, cost_usd, model_prices, request_token_groups
 from mindroom.llm.usage import TokenCounts
 from mindroom.requester_identity import resolve_human_requester_alias
 from mindroom.usage.legacy_usage_storage import current_provider_name, legacy_request_model
@@ -481,17 +481,16 @@ class _DailyUsageAccumulator:
         requests = _reconciled_requests(run, totals, models)
         if requests is not None:
             counted_models: set[tuple[str, str]] = set()
-            for index, (created_at, model_key, request_totals) in enumerate(
-                sorted(requests, key=lambda request: request[0]),
-            ):
-                date = datetime.fromtimestamp(created_at, tz=UTC).date().isoformat()
+            for index, request in enumerate(sorted(requests, key=lambda request: request.created_at)):
+                model_key = request.model_key
+                date = datetime.fromtimestamp(request.created_at, tz=UTC).date().isoformat()
                 self._add(
                     date,
-                    request_totals,
-                    {model_key: request_totals},
+                    request.totals,
+                    {model_key: request.totals},
                     count=run.run_count if index == 0 else 0,
                     model_count=run.run_count if model_key not in counted_models else 0,
-                    per_request=True,
+                    request=request,
                 )
                 counted_models.add(model_key)
             return
@@ -513,7 +512,7 @@ class _DailyUsageAccumulator:
         *,
         count: int,
         model_count: int,
-        per_request: bool = False,
+        request: _DatedRequest | None = None,
     ) -> None:
         self.buckets.setdefault(date, _Aggregate()).add(totals, count=count)
         buckets = self.model_buckets.setdefault(date, {})
@@ -523,14 +522,16 @@ class _DailyUsageAccumulator:
             if (priced := self.prices.get(key)) is None:
                 bucket.cost_unknown |= bool(self.prices)
                 continue
-            amount, exact = (cost_usd(counters, priced), True) if per_request else aggregate_cost_usd(counters, priced)
-            bucket.cost_usd = (bucket.cost_usd or 0.0) + amount
-            bucket.cache_savings_usd = (bucket.cache_savings_usd or 0.0) + cache_savings_usd(
-                counters,
-                priced,
-                per_request=per_request,
-            )
-            bucket.cost_unknown |= not exact
+            groups = ((counters, False),) if request is None else request.groups()
+            for tokens, per_request in groups:
+                amount, exact = (cost_usd(tokens, priced), True) if per_request else aggregate_cost_usd(tokens, priced)
+                bucket.cost_usd = (bucket.cost_usd or 0.0) + amount
+                bucket.cache_savings_usd = (bucket.cache_savings_usd or 0.0) + cache_savings_usd(
+                    tokens,
+                    priced,
+                    per_request=per_request,
+                )
+                bucket.cost_unknown |= not exact
 
     def rows(self) -> tuple[UsageDailyBreakdownRow, ...]:
         """Build the same sorted daily rows for overall and per-user usage."""
@@ -568,19 +569,23 @@ class _RequestUsageAccumulator:
             requests = _reconciled_requests(run, totals, models)
             if requests is None:
                 self.unavailable_sources.add(row.source.path_label)
-            else:
-                self.requests.extend(
-                    UsageRequestBreakdownRow(
-                        entity=entity,
-                        user_id=run.requester_id,
-                        model_provider=provider,
-                        model=model,
-                        kind=run.kind,
-                        created_at=created_at,
-                        totals=request_totals,
-                    )
-                    for created_at, (provider, model), request_totals in requests
+                continue
+            groups = [(request, tokens, exact) for request in requests for tokens, exact in request.groups()]
+            if any(not exact for _, _, exact in groups):
+                self.unavailable_sources.add(row.source.path_label)
+                continue
+            self.requests.extend(
+                UsageRequestBreakdownRow(
+                    entity=entity,
+                    user_id=run.requester_id,
+                    model_provider=request.model_key[0],
+                    model=request.model_key[1],
+                    kind=run.kind,
+                    created_at=request.created_at,
+                    totals=tokens,
                 )
+                for request, tokens, _ in groups
+            )
 
     def rows(self) -> tuple[UsageRequestBreakdownRow, ...]:
         """Return stable chronological request facts without exposing storage ordering."""
@@ -599,7 +604,16 @@ class _RequestUsageAccumulator:
         )
 
 
-type _DatedRequest = tuple[int | float, tuple[str, str], TokenCounts]
+@dataclass(frozen=True, slots=True)
+class _DatedRequest:
+    created_at: int | float
+    model_key: tuple[str, str]
+    totals: TokenCounts
+    request_tokens: tuple[TokenCounts, ...] | None = None
+
+    def groups(self) -> tuple[tuple[TokenCounts, bool], ...]:
+        """Split the dated totals into individual requests and any aggregate remainder."""
+        return request_token_groups(self.totals, self.request_tokens, provider=self.model_key[0])
 
 
 def _reconciled_requests(
@@ -621,8 +635,8 @@ def _provider_request_totals(run: UsageRunNode, retained: list[_DatedRequest]) -
     if not run.provider_calls:
         return None
     dates: defaultdict[tuple[tuple[str, str], TokenCounts], deque[int | float]] = defaultdict(deque)
-    for created_at, key, tokens in sorted(retained, key=lambda row: row[0]):
-        dates[key, tokens].append(created_at)
+    for request in sorted(retained, key=lambda row: row.created_at):
+        dates[request.model_key, request.totals].append(request.created_at)
     calls = {call.provider_attempt_id: call for call in run.provider_calls}
     requests = []
     for call in sorted(calls.values(), key=lambda call: call.started_at):
@@ -635,11 +649,17 @@ def _provider_request_totals(run: UsageRunNode, retained: list[_DatedRequest]) -
             datetime.fromtimestamp(call.started_at, tz=UTC)
         except (OverflowError, OSError, ValueError):
             return None
-        requests.append((_request_date(call, dates.get((key, call.tokens))), key, call.tokens))
+        requests.append((call, key, call.tokens))
     # When the sources describe the same requests, use their retained dates regardless of dispatch timing.
-    if Counter((key, tokens) for _, key, tokens in requests) == Counter((key, tokens) for _, key, tokens in retained):
-        return retained
-    return requests
+    same = Counter((key, tokens) for _, key, tokens in requests) == Counter(
+        (request.model_key, request.totals) for request in retained
+    )
+    dated = []
+    for call, key, tokens in requests:
+        matches = dates.get((key, tokens))
+        date = matches.popleft() if same and matches else _request_date(call, matches)
+        dated.append(_DatedRequest(date, key, tokens, call.request_tokens))
+    return dated
 
 
 def _request_date(call: ProviderCall, matches: deque[int | float] | None) -> int | float:
@@ -674,7 +694,7 @@ def _retained_request_totals(
             if request_totals is None:
                 return None
             datetime.fromtimestamp(request.created_at, tz=UTC)
-            requests.append((request.created_at, model_key, request_totals))
+            requests.append(_DatedRequest(request.created_at, model_key, request_totals))
     except (OverflowError, OSError, ValueError):
         return None
     return requests
@@ -686,8 +706,9 @@ def _requests_reconcile(
     models: Mapping[tuple[str, str], TokenCounts],
 ) -> bool:
     by_model: dict[tuple[str, str], TokenCounts] = {}
-    for _, key, tokens in requests:
-        by_model[key] = by_model.get(key, TokenCounts()) + tokens
+    for request in requests:
+        key = request.model_key
+        by_model[key] = by_model.get(key, TokenCounts()) + request.totals
     return by_model == models and sum(by_model.values(), TokenCounts()) == totals
 
 
@@ -990,18 +1011,20 @@ def collect_requester_daily_usage(
     config: Config,
     runtime_paths: RuntimePaths,
     since: float,
+    prices: Mapping[tuple[str, str], PricedModel] | None = None,
 ) -> tuple[dict[str | None, tuple[UsageDailyBreakdownRow, ...]], UsageCoverage]:
     """Collect each canonical requester's daily usage by model across admin sources, with the scan's daily coverage.
 
     The rows and coverage equal the ``user_breakdown`` daily rows and the ``daily_coverage`` of
     ``collect_admin_usage(include_daily=True, since=since)``, without computing the report's other views.
+    ``prices`` overrides the config-derived rates applied to those rows.
     """
     canonical_requester = _canonical_requester_resolver(config, runtime_paths)
     scanned_sources: set[str] = set()
     seen_runs: set[tuple[str, str, str]] = set()
     unavailable_sources: set[str] = set()
     requester_days: dict[str | None, _DailyUsageAccumulator] = {}
-    prices = model_prices(config)
+    prices = model_prices(config) if prices is None else prices
     for discovered in discover_admin_usage_sources(config=config, runtime_paths=runtime_paths):
         if isinstance(discovered, UsageStorageDiagnostic):
             unavailable_sources.add(discovered.path_label)

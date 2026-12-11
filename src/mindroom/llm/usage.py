@@ -334,7 +334,8 @@ class ProviderCall:
     ``started_at`` is the dispatch time in Unix epoch seconds; durations are in milliseconds. An interrupted
     attempt can report tokens even without completing; ``tokens=None`` means no usage was reported.
     ``cost_usd`` prices this attempt alone; ``cost_unknown`` marks incomplete spend. ``node_name`` identifies
-    its workflow node when applicable.
+    its workflow node when applicable. ``request_tokens`` holds known billable requests within a dispatch whose
+    adapter may bundle several. Any remaining tokens are aggregate usage; None means no breakdown was recorded.
     """
 
     provider_attempt_id: str
@@ -352,6 +353,7 @@ class ProviderCall:
     cost_usd: float | None = None
     cost_unknown: bool = False
     node_name: str | None = None
+    request_tokens: tuple[TokenCounts, ...] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return the compact JSON shape, keeping zero timings and counters."""
@@ -389,13 +391,23 @@ class ProviderCall:
                 return None
             values[name] = float(value)
         if (tokens := values.get("tokens")) is not None:
-            if not isinstance(tokens, dict):
+            if (counts := _read_call_counts(tokens)) is None:
                 return None
-            counts = _known_fields(TokenCounts, tokens)
-            if any(type(count) is not int or count < 0 for count in counts.values()):
-                return None
-            values["tokens"] = TokenCounts(**counts)
+            values["tokens"] = counts
+        if (requests := values.get("request_tokens")) is not None:
+            decoded = tuple(map(_read_call_counts, requests)) if isinstance(requests, list | tuple) else (None,)
+            # An invalid breakdown does not make the attempt's aggregate usage disappear.
+            values["request_tokens"] = () if None in decoded else decoded
         return cls(**values)
+
+
+def _read_call_counts(value: object) -> TokenCounts | None:
+    if not isinstance(value, dict):
+        return None
+    counts = _known_fields(TokenCounts, value)
+    if any(type(count) is not int or count < 0 for count in counts.values()):
+        return None
+    return TokenCounts(**counts)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

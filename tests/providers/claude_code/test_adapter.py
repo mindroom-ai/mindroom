@@ -28,7 +28,9 @@ from structlog.testing import capture_logs
 
 from mindroom.agent_loop.tools import media_follow_up
 from mindroom.background_tasks import wait_for_background_tasks
+from mindroom.budgets.pricing import PricedModel, price_run_usage
 from mindroom.claude_sdk_process import ClaudeProcess
+from mindroom.config.models import ModelPricing, ModelPricingTier
 from mindroom.llm.errors import (
     QUOTA_EXHAUSTED,
     STREAM_DEGENERATE,
@@ -53,6 +55,7 @@ from mindroom.llm.provider import (
     UsageReported,
     complete,
 )
+from mindroom.llm.usage import RunMetrics
 from mindroom.providers.assistant_turn import TurnTimer
 from mindroom.providers.claude_code import adapter as adapter_module
 from mindroom.providers.claude_code import bridge as bridge_module
@@ -1860,6 +1863,48 @@ async def test_quarter_second_chunks_keep_exact_ticks(
 def _ledger(**counters: int) -> dict[str, int]:
     """Return one model's entry in the ledger a result carries."""
     return {"inputTokens": 0, "cacheCreationInputTokens": 0, "cacheReadInputTokens": 0, "outputTokens": 0, **counters}
+
+
+@pytest.mark.parametrize("evidence", ["streamed", "complete_only", "ledger_only"])
+async def test_claude_code_prices_each_billable_request_within_a_dispatch(tmp_path: Path, evidence: str) -> None:
+    steps = [{"text": "First.", "usage": {"input_tokens": 60_000}}]
+    if evidence == "ledger_only":
+        # The SDK ledger gives only the combined usage of two additional requests, not their boundaries.
+        steps.append({"result": {"modelUsage": {"claude-invented-1": _ledger(inputTokens=180_000, outputTokens=5)}}})
+    else:
+        steps.append(
+            {"text": "Second.", "usage": {"input_tokens": 60_000}, "complete_only": evidence == "complete_only"},
+        )
+    provider = pipeline_provider(fake_cli(tmp_path, {"turns": [steps]}).provider())
+    calls: list[ProviderCall] = []
+    events = await drain(
+        provider,
+        ModelRequest(messages=[user("Hi")], provider_call_sink=ProviderCallSink(record=calls.append)),
+    )
+    identity = provider.identity
+    prices = {
+        (identity.provider, identity.id): PricedModel(
+            ModelPricing(input=1, output=0, tiers=[ModelPricingTier(above_input_tokens=100_000, input=5, output=0)]),
+            input_includes_cache=False,
+        ),
+    }
+    [settled] = calls
+    reports = [event for event in events if isinstance(event, UsageReported)]
+    snapshots = [(report.in_flight_call, report.usage.tokens) for report in reports]
+    snapshots.append((settled, completed_turn(events).message.metrics.tokens))
+    for attempt, tokens in snapshots:
+        assert attempt is not None
+        cost, partial, _ = price_run_usage(
+            RunMetrics(tokens=tokens),
+            (attempt,),
+            model_provider=identity.provider,
+            model_id=identity.id,
+            prices=prices,
+        )
+        assert cost == pytest.approx(tokens.input_tokens / 1_000_000)
+        assert partial == (evidence == "ledger_only" and tokens.input_tokens == 180_000)
+    assert settled.tokens is not None
+    assert settled.tokens.input_tokens == (180_000 if evidence == "ledger_only" else 120_000)
 
 
 @pytest.mark.usefixtures("quarter_second_chunks")

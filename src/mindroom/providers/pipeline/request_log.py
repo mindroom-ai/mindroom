@@ -48,7 +48,7 @@ if TYPE_CHECKING:
         StopReason,
         StreamEvent,
     )
-    from mindroom.llm.usage import MessageMetrics, ProviderCallOutcome
+    from mindroom.llm.usage import MessageMetrics, ProviderCallOutcome, TokenCounts
 
 __all__ = ["RequestLog", "logged_stream"]
 
@@ -304,6 +304,7 @@ class _RequestAttempt:
     time_to_first_token_ms: float | None = None
     active_log_path: Path | None = None
     reported: ReportedUsage = field(default_factory=ReportedUsage)
+    request_tokens: tuple[TokenCounts, ...] | None = None
     served_provider: str | None = None
     stop_reason: StopReason | None = None
     raw_stop_reason: str | None = None
@@ -322,6 +323,7 @@ class _RequestAttempt:
         self.saw_response = True
         if isinstance(event, UsageReported):
             self.reported.observe(replace(event, usage=replace(event.usage)))
+            self.request_tokens = event.request_tokens
             self.unmetered_work = False
             if not self.reported.sums_attempts:
                 # Price the counters in this live-only report without assuming a transport interruption.
@@ -377,6 +379,7 @@ class _RequestAttempt:
             outcome=outcome,
             tokens=usage.tokens if usage is not None else None,
             cost_unknown=cost_unknown,
+            request_tokens=self.request_tokens,
         )
 
     async def finish(

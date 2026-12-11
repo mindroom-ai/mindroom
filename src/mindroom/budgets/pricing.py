@@ -10,6 +10,7 @@ from mindroom.llm.usage import TokenCounts
 from mindroom.logging_config import get_logger
 from mindroom.model_usage import provider_reports_cache_tokens_outside_input
 from mindroom.providers.identity import model_identity
+from mindroom.providers.names import ROUTE_PROVIDERS
 from mindroom.usage.legacy_usage_storage import current_provider_name
 
 if TYPE_CHECKING:
@@ -28,6 +29,7 @@ __all__ = [
     "model_prices",
     "price_provider_calls",
     "price_run_usage",
+    "request_token_groups",
 ]
 
 logger = get_logger(__name__)
@@ -59,6 +61,23 @@ def aggregate_cost_usd(totals: TokenCounts, priced: PricedModel) -> tuple[float,
     threshold = priced.pricing.first_tier_tokens
     exact = threshold is None or _prompt_input_tokens(totals, priced) <= threshold
     return _cost_at_rates(totals, priced, priced.pricing), exact
+
+
+def request_token_groups(
+    totals: TokenCounts,
+    requests: tuple[TokenCounts, ...] | None,
+    *,
+    provider: str,
+) -> tuple[tuple[TokenCounts, bool], ...]:
+    """Separate known billable requests (True) from any aggregate remainder (False)."""
+    if requests is None:
+        # Old Claude Code dispatches and assistant snapshots could already combine billable requests.
+        return ((totals, provider != ROUTE_PROVIDERS["claude_code"]),)
+    remainder = totals - sum(requests, TokenCounts())
+    if any(count < 0 for count in remainder.to_dict().values()):
+        return ((totals, False),)
+    known = tuple((tokens, True) for tokens in requests if tokens != TokenCounts())
+    return known if remainder == TokenCounts() else (*known, (remainder, False))
 
 
 def cache_savings_usd(totals: TokenCounts, priced: PricedModel, *, per_request: bool) -> float:
@@ -153,6 +172,15 @@ def _priced_counts(counts: TokenCounts) -> TokenCounts:
     )
 
 
+def _price_dispatch(call: ProviderCall, tokens: TokenCounts, priced: PricedModel) -> tuple[float, bool]:
+    amount, exact = 0.0, True
+    for counts, per_request in request_token_groups(tokens, call.request_tokens, provider=call.provider):
+        cost, known = (cost_usd(counts, priced), True) if per_request else aggregate_cost_usd(counts, priced)
+        amount += cost
+        exact &= known
+    return amount, exact
+
+
 def price_provider_calls(
     calls: Iterable[ProviderCall],
     prices: Mapping[tuple[str, str], PricedModel],
@@ -166,13 +194,16 @@ def price_provider_calls(
         call_unknown = call.cost_unknown or call.outcome == "interrupted"
         if tokens is None:
             call_unknown |= call.outcome == "completed" or call.time_to_first_token_ms is not None
-        elif call.cost_usd is None and (counts := _priced_counts(tokens)) != TokenCounts():
+        elif call.cost_usd is None and _priced_counts(tokens) != TokenCounts():
             model_id = call.model_id
             priced = prices.get((current_provider_name(call.provider), model_id)) if model_id is not None else None
-            if priced is not None and isfinite(amount := cost_usd(counts, priced)):
-                call = replace(call, cost_usd=amount)
-            else:
+            if priced is None:
                 call_unknown = True
+            else:
+                amount, exact = _price_dispatch(call, tokens, priced)
+                call_unknown |= not exact or not isfinite(amount)
+                if isfinite(amount):
+                    call = replace(call, cost_usd=amount)
         if call_unknown != call.cost_unknown:
             call = replace(call, cost_unknown=call_unknown)
         unknown |= call_unknown
@@ -222,6 +253,7 @@ def price_run_usage(
                 call,
                 cost_usd=previous.cost_usd if call.cost_usd is None else call.cost_usd,
                 tokens=previous.tokens if call.tokens is None else call.tokens,
+                request_tokens=previous.request_tokens if call.tokens is None else call.request_tokens,
             )
         )
     priced, calls_unknown = price_provider_calls(unique.values(), prices)

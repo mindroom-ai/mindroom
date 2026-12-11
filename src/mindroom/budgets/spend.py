@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from typing import TYPE_CHECKING
 
-from mindroom.budgets.pricing import aggregate_cost_usd
 from mindroom.usage.stats import collect_requester_daily_usage
 
 if TYPE_CHECKING:
@@ -60,7 +59,12 @@ def collect_monthly_spend(
     start, end = month_bounds(now)
     # Usage dated by its start, such as a voice call that began the day before, can hold requests in this month.
     since = datetime.combine(start - timedelta(days=1), time(), UTC).timestamp()
-    requester_days, coverage = collect_requester_daily_usage(config=config, runtime_paths=runtime_paths, since=since)
+    requester_days, coverage = collect_requester_daily_usage(
+        config=config,
+        runtime_paths=runtime_paths,
+        since=since,
+        prices=prices,
+    )
     spend: defaultdict[str, float] = defaultdict(float)
     unpriced: defaultdict[tuple[str, str], int] = defaultdict(int)
     for requester_id, days in requester_days.items():
@@ -68,12 +72,10 @@ def collect_monthly_spend(
             if not start <= date.fromisoformat(day.date) < end:
                 continue
             for row in day.model_breakdown:
-                priced = prices.get((row.model_provider, row.model))
-                if priced is None:
+                if (row.model_provider, row.model) not in prices:
                     unpriced[(row.model_provider, row.model)] += row.totals.total_tokens
-                elif requester_id is not None:
-                    cost = row.cost_usd if row.cost_usd is not None else aggregate_cost_usd(row.totals, priced)[0]
-                    spend[requester_id] += cost
+                elif requester_id is not None and row.cost_usd is not None:
+                    spend[requester_id] += row.cost_usd
     return SpendSnapshot(
         period_start=start,
         period_end=end,

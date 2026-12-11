@@ -223,6 +223,7 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](hooks.md) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
+Plugin API 1.64 adds optional `ProviderCall.request_tokens`, the known individual token counts when one dispatch combines multiple billable requests.
 Plugin API 1.63 adds [idempotent EventSource notices](#idempotent-notices).
 Plugin API 1.62 adds `function_action_toggles`, `disabled_function_rules`, and `FunctionDisableRule` to [tool registration](#decorator-fields).
 Plugin API 1.61 adds the optional `access_verifier` argument to `OAuthProvider`, along with `OAuthAccessVerificationContext` and `OAuthAccessVerificationResult`.

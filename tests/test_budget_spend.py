@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 from collections import defaultdict
 from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta
@@ -538,6 +539,82 @@ def _usage_row(
         runs=runs,
         runs_available=runs_available,
     )
+
+
+def test_monthly_spend_uses_supplied_rates_at_retained_request_boundaries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _config()
+    key = (_provider(config, tmp_path, "astra"), "gpt-6-astra")
+    run = _requested_run("tiered", (NOW, key, 80_000), (NOW, key, 120_000))
+    _wire(monkeypatch, {_source(): (run,)})
+    supplied = PricedModel(
+        ModelPricing(input=2, output=0, tiers=[ModelPricingTier(above_input_tokens=100_000, input=4, output=0)]),
+        input_includes_cache=True,
+    )
+
+    assert collect_monthly_spend(config, _paths(tmp_path), NOW, {key: supplied}).spend_usd == {
+        ALICE: pytest.approx(0.64),
+    }
+
+
+@pytest.mark.parametrize(
+    ("total_input", "known_inputs", "cost", "partial"),
+    [
+        (120_000, (60_000, 60_000), 0.12, False),
+        (180_000, (60_000,), 0.18, True),
+        (240_000, (120_000,), 0.72, True),
+        (120_000, None, 0.12, True),
+    ],
+    ids=["split", "unattributed-ledger", "known-tier-plus-ledger", "legacy"],
+)
+def test_retained_claude_code_dispatch_keeps_billable_request_boundaries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    total_input: int,
+    known_inputs: tuple[int, ...] | None,
+    cost: float,
+    *,
+    partial: bool,
+) -> None:
+    config = _config()
+    config.models["claude"] = ModelConfig(
+        provider="claude_code",
+        id="claude-invented-1",
+        pricing=ModelPricing(
+            input=1,
+            output=0,
+            tiers=[ModelPricingTier(above_input_tokens=100_000, input=5, output=0)],
+        ),
+    )
+    key = (_provider(config, tmp_path, "claude"), "claude-invented-1")
+    run = _requested_run("claude-code", (NOW, key, total_input))
+    call = ProviderCall(
+        provider_attempt_id="dispatch",
+        provider=key[0],
+        model_id=key[1],
+        outcome="completed",
+        # Matching retained counters keep the completion date even across a month boundary.
+        started_at=datetime(2026, 9, 30, 23, tzinfo=UTC).timestamp(),
+        duration_ms=1,
+        tokens=TokenCounts(**_counters(total_input)),
+        request_tokens=None if known_inputs is None else tuple(TokenCounts(**_counters(n)) for n in known_inputs),
+    )
+    retained = ProviderCall.from_dict(json.loads(json.dumps(call.to_dict())))
+    assert retained == call
+    _wire(monkeypatch, {_source(): (replace(run, provider_calls=(retained,)),)})
+    paths = _paths(tmp_path)
+
+    (day,), _ = collect_admin_daily_usage_with_entities(config=config, runtime_paths=paths)
+    (model,) = day.model_breakdown
+    assert (model.cost_usd, model.cost_unknown) == (pytest.approx(cost), partial)
+    assert collect_monthly_spend(config, paths, NOW, model_prices(config)).spend_usd == {ALICE: pytest.approx(cost)}
+    report = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True)
+    expected_inputs = () if partial else known_inputs
+    assert tuple(request.totals.input_tokens for request in report.request_breakdown) == expected_inputs
+    assert report.request_coverage is not None
+    assert report.request_coverage.unavailable_sources == int(partial)
 
 
 def test_spend_matches_pricing_the_full_admin_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
