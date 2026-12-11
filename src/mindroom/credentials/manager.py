@@ -145,6 +145,23 @@ def _credentials_aad(service: str) -> bytes:
     return service.encode("utf-8")
 
 
+def _unique_desktop_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    document = dict(pairs)
+    if len(document) != len(pairs):
+        msg = "Desktop credential JSON contains duplicate object keys"
+        raise ValueError(msg)
+    return document
+
+
+def _decode_credentials_json(payload: bytes, service: str) -> dict[str, Any]:
+    object_hook = _unique_desktop_json_object if service == "desktop" else None
+    data = json.loads(payload.decode("utf-8"), object_pairs_hook=object_hook)
+    if not isinstance(data, dict):
+        msg = "Credential payload must contain a JSON object"
+        raise TypeError(msg)
+    return data
+
+
 def _encrypted_credentials_payload(
     credentials: dict[str, Any],
     *,
@@ -166,11 +183,7 @@ def _decrypt_credentials_payload(payload: bytes, *, service: str, key: bytes) ->
     nonce = encrypted_payload[:_AES_GCM_NONCE_SIZE]
     ciphertext = encrypted_payload[_AES_GCM_NONCE_SIZE:]
     plaintext = AESGCM(key).decrypt(nonce, ciphertext, _credentials_aad(service))
-    data = json.loads(plaintext.decode("utf-8"))
-    if not isinstance(data, dict):
-        msg = "Encrypted credential payload must contain a JSON object"
-        raise TypeError(msg)
-    return data
+    return _decode_credentials_json(plaintext, service)
 
 
 def _ensure_private_directory(path: Path, *, harden_existing: bool = False) -> None:
@@ -571,11 +584,7 @@ class CredentialsManager:
                 service=normalized_service,
                 key=self._encryption_key,
             )
-        data = json.loads(payload.decode("utf-8"))
-        if not isinstance(data, dict):
-            msg = "Credential payload must contain a JSON object"
-            raise TypeError(msg)
-        return data
+        return _decode_credentials_json(payload, normalized_service)
 
     def load_credentials(self, service: str) -> dict[str, Any] | None:
         """Load credentials for a service.

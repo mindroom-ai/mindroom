@@ -2,16 +2,27 @@
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import json
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from functools import partial
 from threading import Barrier
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from mindroom.credentials.manager import get_runtime_credentials_manager
+from mindroom.config.runtime import validate_config_with_runtime
+from mindroom.credentials.manager import (
+    _ENCRYPTED_CREDENTIALS_MAGIC,
+    CredentialsManager,
+    CredentialsUnreadableError,
+    get_runtime_credentials_manager,
+)
 from mindroom.custom_tools.browser import BrowserTools
 from mindroom.custom_tools.desktop import DesktopTools
 from mindroom.desktop.client import DesktopRequestError, _DeviceCapabilitiesCache
@@ -24,18 +35,27 @@ from mindroom.desktop.configuration import (
 from mindroom.desktop.credentials import load_desktop_credentials, mutate_desktop_computer, pair_desktop_computer
 from mindroom.desktop.pairing import DesktopPairingError, claim_desktop_pairing, create_desktop_pairing
 from mindroom.desktop.protocol import DesktopPairingMetadata, DesktopResponse, desktop_pairing_verification
+from mindroom.tool_jobs.authorization import authority_snapshot, locally_allowed
+from mindroom.tool_jobs.instances import background_runtime_scope
+from mindroom.tool_jobs.runtime import BackgroundOutcome
+from mindroom.tool_system.construction import tool_config_signature
 from mindroom.tool_system.context_scope import tool_runtime_context
 from mindroom.tool_system.invocation import parse_tool_arguments
+from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeContext
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.toolkits import toolkit_function
 from tests.desktop_roster_helpers import seed_desktop_document
 from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.tool_job_helpers import job_owner, tool_job_runtime
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
+    from mindroom.desktop.protocol import DesktopCommand
+    from mindroom.matrix.device_identity import PinnedMatrixDevice
+    from mindroom.tool_jobs.runtime import BackgroundJob, JobGrant
 
 _USER = "@alice:example.org"
 _SCOPE = {"requester_id": _USER, "agent_name": "computer"}
@@ -47,7 +67,8 @@ _TOMBSTONE = {"v": 2, "legacy_untargeted_ok": False, "devices": []}
 @pytest.mark.parametrize(
     "document",
     [
-        {},
+        {"api_key": "unexpected"},
+        {"timeout_seconds": True},
         {"device_id": "ONE"},
         {**_TOMBSTONE, "v": 3},
         {**_TOMBSTONE, "v": 2.0},
@@ -87,6 +108,59 @@ def test_legacy_pin_has_a_stable_case_sensitive_reference() -> None:
     different_case = desktop_configuration_state({**_FLAT, "device_id": "one"})
     assert different_case.devices[0].summary.selector != one.summary.selector
     assert desktop_configuration_state(_TOMBSTONE).status is DesktopConfigurationStatus.SETUP_REQUIRED
+
+
+@pytest.mark.parametrize("timeout", [None, 42])
+def test_first_pairing_upgrades_legacy_settings_only_document(tmp_path: Path, timeout: int | None) -> None:
+    """Old dashboard setup documents are not pairings, but do not prevent the first pairing."""
+    paths = test_runtime_paths(tmp_path)
+    manager = get_runtime_credentials_manager(paths)
+    document = {} if timeout is None else {"timeout_seconds": timeout, "_source": "ui"}
+    seed_desktop_document(manager, document, **_SCOPE)
+    assert desktop_configuration_state(document).status is DesktopConfigurationStatus.SETUP_REQUIRED
+    token, verification = _claim(paths, "ONE", "one-key")
+    row = pair_desktop_computer(paths, **_SCOPE, token=token, verification=verification)
+    assert row.timeout_seconds == timeout
+    assert load_desktop_credentials(manager, **_SCOPE) == {
+        "v": 2,
+        "legacy_untargeted_ok": True,
+        "devices": [row.to_document()],
+    }
+
+
+@pytest.mark.parametrize("encrypted", [False, True], ids=["plaintext", "encrypted"])
+@pytest.mark.parametrize("duplicate", ["devices", "device_id"])
+def test_duplicate_desktop_json_keys_refuse_reads_and_mutations(
+    tmp_path: Path,
+    encrypted: bool,
+    duplicate: str,
+) -> None:
+    """A later envelope or row key cannot conceal conflicting data or let a mutation discard it."""
+    key = bytes(range(32))
+    manager = CredentialsManager(
+        tmp_path / "credentials",
+        encryption_key=base64.urlsafe_b64encode(key).decode() if encrypted else None,
+    )
+    store = manager.for_primary_runtime_scope(_USER, _SCOPE["agent_name"])
+    row = json.dumps(_ROW)
+    if duplicate == "device_id":
+        row = '{"device_id":"OTHER",' + row[1:]
+    envelope = '"devices":[],' if duplicate == "devices" else ""
+    payload = f'{{{envelope}"v":2,"legacy_untargeted_ok":false,"devices":[{row}]}}'.encode()
+    if encrypted:
+        nonce = bytes(12)
+        ciphertext = AESGCM(key).encrypt(nonce, payload, b"desktop")
+        payload = _ENCRYPTED_CREDENTIALS_MAGIC + base64.urlsafe_b64encode(nonce + ciphertext)
+    path = store.get_credentials_path("desktop")
+    path.write_bytes(payload)
+
+    with pytest.raises(ValueError, match="duplicate object keys"):
+        store.decode_credentials("desktop", payload)
+    with pytest.raises(CredentialsUnreadableError):
+        load_desktop_credentials(manager, **_SCOPE)
+    with pytest.raises(CredentialsUnreadableError):
+        mutate_desktop_computer(manager, **_SCOPE, target=("ONE", "first"))
+    assert path.read_bytes() == payload
 
 
 def test_resolver_uses_exact_precedence_and_never_falls_back() -> None:
@@ -404,3 +478,125 @@ async def test_offered_computer_selector_preserves_literal_null_words(
             send.assert_awaited_once()
             assert send.await_args.args[0].device_id == device_id
             send.reset_mock()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rotate", [False, True], ids=["disconnect", "rotate"])
+async def test_managed_desktop_shell_revokes_only_its_selected_pairing(  # noqa: PLR0915 - Keep the two-job lifecycle together.
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    rotate: bool,
+) -> None:
+    """Revoking A stops its job and owned shell; B's job keeps its grant."""
+    paths = test_runtime_paths(tmp_path)
+    manager = get_runtime_credentials_manager(paths)
+    seed_desktop_document(
+        manager,
+        {
+            **_TOMBSTONE,
+            "devices": [
+                {**_ROW, "label": "Office"},
+                {**_ROW, "device_id": "TWO", "pairing_ref": "second"},
+            ],
+        },
+        **_SCOPE,
+    )
+    config = validate_config_with_runtime(
+        {
+            "models": {"default": {"provider": "openai", "id": "test-model"}},
+            "agents": {"computer": {"display_name": "Computer", "role": "Test Desktop", "tools": []}},
+        },
+        paths,
+    )
+    owner = replace(
+        job_owner(),
+        agent_name="computer",
+        requester_id=_USER,
+        room_id="!room:example.org",
+    )
+    tools = builtin_tool_registry()
+    authority = {
+        **authority_snapshot(config, owner.agent_name),
+        "construction": {
+            "name": "desktop",
+            "config_signature": tool_config_signature({}),
+            "factory_origin": tools.origin("desktop"),
+        },
+    }
+
+    def grant(job: BackgroundJob) -> JobGrant:
+        allowed = locally_allowed(
+            config,
+            job.owner,
+            tools=tools,
+            tool_name=job.tool_name,
+            toolkit_name=job.toolkit_name,
+            origin=job.adapter.get("origin", {}),
+            depth=job.depth,
+            authority=job.adapter["authority"],
+            runtime_paths=paths,
+        )
+        return "allowed" if allowed else "denied"
+
+    polling = {name: asyncio.Event() for name in ("ONE", "TWO")}
+    killed = {name: asyncio.Event() for name in polling}
+    finish_second = asyncio.Event()
+
+    async def request(pin: PinnedMatrixDevice, command: DesktopCommand, *, timeout_seconds: float) -> DesktopResponse:
+        assert timeout_seconds > 0
+        result: dict[str, object] = {"state": "completed", "exit_code": 0}
+        if command.action == "run_shell":
+            result = {"state": "running", "handle": f"shell:{pin.device_id}"}
+        elif command.action == "check_shell":
+            polling[pin.device_id].set()
+            await (finish_second if pin.device_id == "TWO" else asyncio.Event()).wait()
+        else:
+            assert command.action == "kill_shell"
+            killed[pin.device_id].set()
+        return DesktopResponse(command.request_id, command.session_id, True, result=result)
+
+    runtime = await tool_job_runtime(paths.storage_root, grant=grant)
+    monkeypatch.setattr(
+        "mindroom.custom_tools.desktop_shell.desktop_response_router",
+        lambda _: SimpleNamespace(request=request),
+    )
+    desktop = DesktopTools(credentials_manager=manager)
+
+    async def operation(selector: str) -> BackgroundOutcome:
+        with tool_runtime_context(Mock(spec=ToolRuntimeContext, **_SCOPE, client=object(), runtime_paths=paths)):
+            result = await desktop.run_desktop_shell("pwd", computer=selector)
+        assert isinstance(result, str)
+        return BackgroundOutcome("succeeded", result)
+
+    async def launch(ref: str, selector: str, *, reattach: bool = False) -> None:
+        await runtime.start(
+            ref,
+            owner=owner,
+            tool_name="run_desktop_shell",
+            toolkit_name="desktop",
+            depth=0,
+            adapter={"authority": authority, "origin": {}},
+            operation=partial(operation, selector),
+            reattach=reattach,
+        )
+
+    try:
+        with background_runtime_scope(paths, runtime):
+            await launch("first", "Office")
+            await launch("second", "pair:second")
+            async with asyncio.timeout(5):
+                await asyncio.gather(*(event.wait() for event in polling.values()))
+            await launch("first", "Office", reattach=True)
+        if rotate:
+            token, verification = _claim(paths, "ONE", "one-new-key")
+            pair_desktop_computer(paths, **_SCOPE, token=token, verification=verification)
+        else:
+            mutate_desktop_computer(manager, **_SCOPE, target=("ONE", "first"))
+        await runtime.cancel_revoked()
+        async with asyncio.timeout(5):
+            await killed["ONE"].wait()
+        assert not killed["TWO"].is_set()
+        assert {job.job_id: job.status for job in runtime.live_jobs()}["second"] == "running"
+    finally:
+        finish_second.set()
+        await runtime.shutdown()

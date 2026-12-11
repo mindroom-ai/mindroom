@@ -17,7 +17,6 @@ from mindroom.desktop.configuration import (
     DesktopComputer,
     DesktopComputerError,
     DesktopConfigurationState,
-    DesktopConfigurationStatus,
     desktop_configuration_state,
 )
 from mindroom.desktop.pairing import DesktopPairingError, confirm_desktop_pairing
@@ -86,7 +85,8 @@ def _locked_desktop_roster(
         saved = store.read_saved_credentials(_DESKTOP_SERVICE)
         state = desktop_configuration_state(saved)
         state.require_valid()
-        yield store, state, saved is None
+        fresh = saved is None or (not state.devices and "v" not in saved)
+        yield store, state, fresh
 
 
 def _write_roster(store: CredentialsManager, devices: list[DesktopComputer], *, legacy: bool = False) -> None:
@@ -163,7 +163,7 @@ def _upsert_desktop_computer(
         hostname=pending.metadata.hostname or metadata.hostname or (same_device.hostname if same_device else None),
         platform=pending.metadata.platform or metadata.platform or (same_device.platform if same_device else None),
     )
-    row = DesktopComputer(pin, summary, previous.timeout_seconds if previous else None)
+    row = DesktopComputer(pin, summary, previous.timeout_seconds if previous else state.legacy_timeout_seconds)
     if previous is None:
         devices.append(row)
     else:
@@ -222,6 +222,26 @@ def has_ready_self_service_desktop(
     """Return whether self-service Desktop pairing is READY for one requester and agent."""
     if config.defaults.desktop_pairing != "self_service" or agent_name not in config.agents or not requester_id:
         return False
+    return bool(_paired_computers(runtime_paths, agent_name, requester_id))
+
+
+def has_desktop_pairing(
+    runtime_paths: RuntimePaths,
+    agent_name: str,
+    requester_id: str,
+    pairing_ref: str,
+) -> bool:
+    """Whether the requester and agent still have this exact pairing generation."""
+    return any(
+        row.summary.pairing_ref == pairing_ref for row in _paired_computers(runtime_paths, agent_name, requester_id)
+    )
+
+
+def _paired_computers(
+    runtime_paths: RuntimePaths,
+    agent_name: str,
+    requester_id: str,
+) -> tuple[DesktopComputer, ...]:
     try:
         credentials = load_desktop_credentials(
             get_runtime_credentials_manager(runtime_paths),
@@ -229,11 +249,12 @@ def has_ready_self_service_desktop(
             agent_name=agent_name,
         )
     except CredentialsUnreadableError:
-        return False
-    return desktop_configuration_state(credentials).status is DesktopConfigurationStatus.READY
+        return ()
+    return desktop_configuration_state(credentials).devices
 
 
 __all__ = [
+    "has_desktop_pairing",
     "has_ready_self_service_desktop",
     "load_desktop_credentials",
     "mutate_desktop_computer",

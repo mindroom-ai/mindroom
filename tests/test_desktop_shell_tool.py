@@ -140,7 +140,7 @@ def _setup_tool(
         requester_id=ALICE,
         agent_name="computer",
         client=object(),
-        runtime_paths=runtime_paths or SimpleNamespace(),
+        runtime_paths=runtime_paths or SimpleNamespace(storage_root=None),
     )
     monkeypatch.setattr("mindroom.custom_tools.desktop.get_tool_runtime_context", lambda: context)
     monkeypatch.setattr("mindroom.custom_tools.desktop_shell.desktop_response_router", lambda _client: router)
@@ -807,6 +807,9 @@ async def test_human_decision_wait_enters_during_slow_approval_inside_managed_jo
     wait_entered = asyncio.Event()
 
     class FakeJobRuntime:
+        def retained_job(self, _job_id: str) -> None:
+            return None
+
         @asynccontextmanager
         async def human_decision_wait(self, job_id: str, *, kind: str) -> AsyncIterator[None]:
             assert kind == "desktop"

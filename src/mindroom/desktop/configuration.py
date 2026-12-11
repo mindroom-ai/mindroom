@@ -82,6 +82,7 @@ class DesktopConfigurationState:
     devices: tuple[DesktopComputer, ...] = ()
     legacy_untargeted_ok: bool = False
     error: str | None = None
+    legacy_timeout_seconds: float | None = None
 
     def require_valid(self) -> None:
         """Reject invalid data before resolving, listing, or modifying any device."""
@@ -145,6 +146,16 @@ def desktop_configuration_state(credentials: object) -> DesktopConfigurationStat
 
 def _parse_roster(credentials: dict[str, object]) -> DesktopConfigurationState:
     if not {"v", "devices", "legacy_untargeted_ok"} & credentials.keys():
+        # LEGACY_COMPAT: The dashboard could save Desktop settings before there was a device pin.
+        # Legacy format: a flat, empty or timeout-only document, optionally marked with the dashboard source.
+        # Last legacy release: v2026.12.384 used flat documents; the replacement v2 roster is unreleased.
+        # Handling: leave it unpaired and carry the validated timeout into the first v2 row.
+        # Coverage: tests/test_desktop_roster.py::test_first_pairing_upgrades_legacy_settings_only_document.
+        if credentials.keys() <= {"timeout_seconds", "_source"}:
+            return DesktopConfigurationState(
+                DesktopConfigurationStatus.SETUP_REQUIRED,
+                legacy_timeout_seconds=desktop_timeout_seconds(credentials.get("timeout_seconds")),
+            )
         return DesktopConfigurationState(
             DesktopConfigurationStatus.READY,
             (_parse_computer(credentials, legacy=True),),

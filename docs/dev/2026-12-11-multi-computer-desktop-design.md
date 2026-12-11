@@ -15,7 +15,9 @@ timestamps (milliseconds). Display label, hostname, platform, and a timeout
 override are optional. The identity key is the case-sensitive pair of Matrix
 user and device IDs. Duplicate identities, duplicate refs, mixed formats and
 invalid versions or rows invalidate the entire document.
+Duplicate JSON members are rejected before decoding can hide conflicting roster data.
 
+Legacy settings-only documents remain unpaired and supply their saved timeout to the first pairing.
 Legacy flat pins are readable without a write. Their reference is derived from
 the identity, not its key, and unknown legacy timestamps are represented by
 zero. The first mutation writes only v2. Pairing a different identity appends;
@@ -49,6 +51,7 @@ Desktop and desktop-Browser replies identify the chosen computer with the
 canonical selector, and recovery calls use that same selector. Shell reports it
 in metadata and errors, not in the stdout/stderr streams or saved output bytes.
 Sequence streams are independent for each exact Matrix pin.
+A managed Desktop shell job records the selected pairing generation before sending its first request, so removing or replacing that computer cancels its work without affecting jobs on other computers.
 
 ## Olm compatibility
 

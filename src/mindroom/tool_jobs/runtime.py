@@ -387,6 +387,9 @@ def _admitted_operation(job: BackgroundJob) -> tuple[object, ...]:
     ignored = _JOB_POLICY_KEYS | {SOURCE_TURN_KEY}
     if job.kind == "tool":
         ignored.add(PRE_EXECUTION_APPROVAL_KEY)
+        if (job.toolkit_name, job.tool_name) == ("desktop", "run_desktop_shell"):
+            # The runner adds the exact pairing after resolving the accepted call's selector.
+            ignored.add("origin")
     elif job.kind == "workflow":
         ignored.add(JOB_ACKNOWLEDGED_BY_KEY)
         if DETACHED_WORKFLOW_ADMISSION in job.adapter:

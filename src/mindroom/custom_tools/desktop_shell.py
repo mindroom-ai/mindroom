@@ -144,6 +144,22 @@ async def _await_with_approval_status[T](coro: Awaitable[T], *, context: ToolRun
         raise
 
 
+async def _bind_managed_pairing(context: ToolRuntimeContext, scope: tuple[str, str], pairing_ref: str) -> None:
+    """Publish the actual target of a shell job before sending anything to the computer."""
+    job_id = current_job_id()
+    runtime = get_background_runtime(context.runtime_paths) if job_id is not None else None
+    if runtime is None or job_id is None:
+        return
+    job = runtime.retained_job(job_id)
+    # Inline calls made inside another kind of job do not own that job's provenance.
+    if job is None or (job.toolkit_name, job.tool_name) != ("desktop", "run_desktop_shell"):
+        return
+    if scope != (job.owner.requester_id, job.owner.agent_name):
+        msg = "Desktop pairing scope does not match the managed shell job's owner."
+        raise _DesktopShellError(msg)
+    await runtime.save_adapter(job_id, origin={**job.adapter.get("origin", {}), "desktop_pairing_ref": pairing_ref})
+
+
 def _unwrap_request_status(response: DesktopResponse, request_id: str) -> DesktopResponse | None:
     """Return the recorded response, None if still queued/running, or raise ``_DesktopShellError``."""
     if not response.ok:
@@ -536,6 +552,7 @@ async def run_desktop_shell_command(
     try:
         transport_timeout = row.timeout_seconds or desktop_timeout_seconds(default_timeout_seconds) or 30.0
         command_str, tail_lines, timeout_limit, cwd_str = _validate_args(args, tail, kill_after, cwd)
+        await _bind_managed_pairing(context, credential_scope, row.summary.pairing_ref)
         capture: output_capture.ShellOutputCapture | None = None
         if output_request is not None and output_request.path is not None:
             policy = output_request.policy
