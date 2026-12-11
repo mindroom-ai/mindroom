@@ -66,7 +66,7 @@ from mindroom.tool_system.invocation import (
 )
 from mindroom.tool_system.progress import structured_tool_result
 from mindroom.tool_system.runtime_context import DetachedToolRuntime, tool_execution_scope
-from mindroom.tool_system.tool_access import InvalidToolArgumentsError
+from mindroom.tool_system.tool_access import InvalidToolArgumentsError, validate_tool_arguments
 from mindroom.tool_system.tool_calls import sanitize_failure_text
 from mindroom.tool_system.tool_function import (
     OUTPUT_PATH_ARGUMENT,
@@ -1338,7 +1338,8 @@ def _validate_script_check_tool_arguments(prepared: _PreparedExecution, argument
     kwargs = {name: value for name, value in arguments.items() if name not in ignored}
     mark = tool_mark(entrypoint)
     if mark is not None and mark.parameters is not None:
-        # Explicitly authored tools do not install a Pydantic entrypoint.
+        # A passthrough's forwarding signature can be wider than its declared contract.
+        validate_tool_arguments(mark.parameters, kwargs)
         try:
             signature.bind(**kwargs)
         except TypeError:

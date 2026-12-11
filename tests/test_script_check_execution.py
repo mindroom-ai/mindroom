@@ -87,7 +87,7 @@ from mindroom.script_runs.store import ScriptRunStore, ScriptRunStoreError, mint
 from mindroom.script_runs.transport import GatewayTransportError, ScriptGatewayTransport
 from mindroom.script_runs.worker_client import ScriptWorkerClient
 from mindroom.shell.supervisor import _ShellSupervisorManager
-from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.authoring import Toolkit, passthrough_tool
 from mindroom.tool_system.invocation import run_tool_call
 from mindroom.tool_system.tool_function import ToolFunction, ToolGate
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
@@ -707,6 +707,49 @@ async def test_script_check_classifies_only_the_escaping_tool_rejection(
             assert cp.auto_wake_count == int(expected_delivery == "auto_wake")
             assert cp.state == {}
             assert h.trig_store.list_firings(trigger_id=rule.trigger_id) == []
+
+
+@pytest.mark.parametrize("runtime", [pytest.param("worker", marks=_LINUX_ONLY), "monty"])
+@pytest.mark.parametrize(
+    ("kwargs", "expected_error", "expected_calls"),
+    [
+        pytest.param("qurey=42", "tool_call_invalid", [], id="missing-required"),
+        pytest.param("query=42", "tool_call_invalid", [], id="wrong-type"),
+        pytest.param("query='example'", None, [{"query": "example"}], id="valid"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_script_check_validates_passthrough_schema_before_dispatch(
+    tmp_path: Path,
+    runtime: ScriptCheckRuntime,
+    kwargs: str,
+    expected_error: str | None,
+    expected_calls: list[dict[str, object]],
+) -> None:
+    """A discovered tool's open forwarding signature must not bypass its declared input contract."""
+    calls: list[dict[str, object]] = []
+
+    @passthrough_tool(
+        name="search",
+        description="Search a remote catalog.",
+        parameters={
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    )
+    def forward(**kwargs: object) -> None:
+        calls.append(kwargs)
+
+    with registered_toolkit("catalog", lambda: Toolkit(name="catalog", tools=[forward])):
+        async with _live_harness(tmp_path, tools=["triggers", "script", "catalog"], runtime=runtime) as h:
+            source = f'def check():\n    tool("catalog.search", {kwargs})\n'
+            rule = _create_live_rule(h, "sc_passthrough", source, runtime=runtime)
+            assert await h.service._poll_script_checks_once() == 0
+            checkpoint = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+            assert checkpoint.last_error_code == expected_error, checkpoint.last_error_message
+            assert calls == expected_calls
 
 
 @pytest.mark.parametrize("runtime", [pytest.param("worker", marks=_LINUX_ONLY), "monty"])
