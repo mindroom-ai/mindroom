@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import asyncio
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from html import unescape
 from time import time
 from typing import TYPE_CHECKING, Literal
@@ -74,7 +73,7 @@ class ContextMeterTelemetry:
     child_limits: ChildMeterLimits | None = None
 
 
-async def context_gauge(
+def context_gauge(
     request: ModelRequest,
     request_size: RequestSize,
     model: ModelProvider,
@@ -87,13 +86,8 @@ async def context_gauge(
     telemetry: Callable[[], ContextMeterTelemetry] = ContextMeterTelemetry,
     staged_input: bool = False,
     since_last_meter: float = 0.0,
-    optional_request: ModelRequest | None = None,
 ) -> Message | None:
-    """Return an append-only notice on a new threshold, after three answers, or after two minutes.
-
-    When ``optional_request`` extends the sized request with an optional tail, measure it before choosing the pricing
-    tier and fit the notice just before that tail. If the tail can be dropped, the notice must also be safe without it.
-    """
+    """Return an append-only notice on a new threshold, after three answers, or after two minutes."""
     if not _can_append(request, model, staged_input=staged_input):
         return None
     price_seen: set[str] | None = set() if pricing is not None and pricing.tiers else None
@@ -103,11 +97,6 @@ async def context_gauge(
         since_last_meter=since_last_meter,
         price_seen=price_seen,
     )
-    base_request, base_size = request, request_size
-    if optional_request is not None:
-        tokens = await asyncio.to_thread(_rendered_tokens, optional_request, request, request_size, model)
-        request_size = replace(request_size, tokens=tokens)
-        request = optional_request
     price_parts, next_cliff = _pricing_parts(request_size.tokens, pricing, price_seen)
     tier = _tier(request_size.tokens * 100 // warn_trigger) if warn_trigger is not None and warn_trigger > 0 else 0
     if tier > seen or price_parts:
@@ -137,69 +126,12 @@ async def context_gauge(
     )
     text = _METER_PREFIX + " | ".join(filter(None, parts))
     notice = runtime_enrichment_message(key=CONTEXT_GAUGE_KEY, text=text, event="notice")
-    fits = await _notice_fits(
-        request,
-        request_size,
-        model,
-        notice,
-        ceiling,
-        rendered=next_cliff is not None or optional_request is not None,
-    )
     if (
-        fits
-        and optional_request is not None
-        and not optional_request.requires_optional_tail
-        and pricing is not None
-        and (retry_tier := _next_pricing_tier(base_size.tokens, pricing)) is not None
+        ceiling is not None
+        and request_size.tokens + count(model.token_counter, notice.get_content_string(), upper_bound=True) > ceiling
     ):
-        fits = await _notice_fits(base_request, base_size, model, notice, retry_tier.above_input_tokens, rendered=True)
-    return notice if fits else None
-
-
-async def _notice_fits(
-    request: ModelRequest,
-    size: RequestSize,
-    model: ModelProvider,
-    notice: Message,
-    ceiling: int | None,
-    *,
-    rendered: bool,
-) -> bool:
-    if ceiling is None:
-        return True
-    if rendered:
-        return await asyncio.to_thread(_rendered_notice_fits, request, size, model, notice, ceiling)
-    added = count(model.token_counter, notice.get_content_string(), upper_bound=True)
-    return size.tokens + added <= ceiling
-
-
-def _rendered_notice_fits(
-    request: ModelRequest,
-    size: RequestSize,
-    model: ModelProvider,
-    notice: Message,
-    ceiling: int,
-) -> bool:
-    # A cliff check needs the tokenizer: the rendered estimate otherwise falls back to characters / 4.
-    added = model.token_counter.estimate(notice.get_content_string())
-    if added is None or size.tokens + added > ceiling:
-        return False
-    # Measure the candidate on the primary route so any separators or merged blocks are included.
-    messages = request.messages
-    insert_at = -1 if request.optional_tail_id is not None else len(messages)
-    metered = replace(request, messages=(*messages[:insert_at], notice, *messages[insert_at:]))
-    return _rendered_tokens(metered, request, size, model) <= ceiling
-
-
-def _rendered_tokens(request: ModelRequest, basis: ModelRequest, size: RequestSize, model: ModelProvider) -> int:
-    """Measure an appended request against the same size or usage anchor as its basis."""
-    tokens = model.request_tokens(request, start=size.anchor_index or 0)
-    if size.anchor_context is not None:
-        tokens += size.anchor_context.tokens
-    elif size.reported:
-        # After pruning, a usage-based size can survive without a directly matching answer.
-        tokens += size.tokens - model.request_tokens(basis)
-    return tokens
+        return None
+    return notice
 
 
 def _append_ceiling(request: ModelRequest, model: ModelProvider, ceiling: int | None) -> int | None:

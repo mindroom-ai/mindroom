@@ -36,12 +36,11 @@ from mindroom.agent_loop.model_loop import LoopHooks
 from mindroom.agent_loop.output_limit import OutputLimitPolicy
 from mindroom.budgets.pricing import model_prices, price_provider_calls, price_run_usage
 from mindroom.config.main import Config
-from mindroom.config.models import ModelConfig, ModelPricing, ModelPricingTier
+from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.error_handling import describe_reply_error
-from mindroom.history.context_gauge import ContextMeterTelemetry, context_gauge
-from mindroom.history.request_size import RequestSize, RequestSizer
+from mindroom.history.request_size import RequestSizer
 from mindroom.history.summary_call import generate_compaction_summary
 from mindroom.hooks.enrichment import continuation_notice_message, runtime_enrichment_message
 from mindroom.llm.errors import (
@@ -77,7 +76,6 @@ from mindroom.llm.provider import (
     RequestOverrides,
     StreamProgress,
     TextDelta,
-    TokenCounter,
     ToolCallReady,
     ToolSpec,
     TurnCompleted,
@@ -88,7 +86,6 @@ from mindroom.llm.request_context import bind_request_headers
 from mindroom.llm.request_identity import is_v2_stamp, request_prefixes, v2_digest, wire_context_key
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.model_defaults import AZURE_OPENAI_API_VERSION_DEFAULT
-from mindroom.model_usage import ContextTokens
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY, checkpoint_items, native_compaction_route
 from mindroom.prompts import INLINE_MEDIA_FALLBACK_PROMPT
 from mindroom.providers.openai import build as openai_build
@@ -5693,53 +5690,6 @@ async def test_chat_merges_a_context_meter_into_the_last_tool_result(
         {"role": "tool", "tool_call_id": "call_2", "content": expected},
     ]
     assert result.content == content
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("separator_headroom", [0, 2])
-async def test_chat_meter_cannot_cross_a_pricing_cliff_when_folded_into_tool_output(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    separator_headroom: int,
-) -> None:
-    adapter = _Built(tmp_path, _OPENAI_CHAT, _chat_reply()).adapter
-    monkeypatch.setattr(ChatAdapter, "token_counter", TokenCounter(estimate=len))
-    request = ModelRequest(
-        messages=[
-            _user(),
-            Message(role="assistant", tool_calls=_calls(_CALL_ID)),
-            Message(role="tool", tool_call_id=_CALL_ID, content="Rain."),
-        ],
-    )
-    cliff = 90_309
-    pricing = ModelPricing(input=1, output=1, tiers=[ModelPricingTier(above_input_tokens=cliff, input=2, output=2)])
-    expected = runtime_enrichment_message(
-        CONTEXT_GAUGE_KEY,
-        "[meter] ctx 90k | near >90.309k (2x) | step 4",
-        event="notice",
-    )
-    text_tokens = len(expected.get_content_string())
-    start = 1
-    tail_tokens = adapter.request_tokens(request, start=start)
-    tokens = cliff - text_tokens - separator_headroom
-    size = RequestSize(tokens, reported=True, anchor_index=start, anchor_context=ContextTokens(tokens - tail_tokens))
-
-    metered = replace(request, messages=[*request.messages, expected])
-    assert adapter.request_tokens(metered, start=start) - tail_tokens == text_tokens + 2
-    notice = await context_gauge(
-        request,
-        size,
-        adapter,
-        warn_trigger=None,
-        fold_trigger=None,
-        limit=None,
-        session=None,
-        pricing=pricing,
-        telemetry=lambda: ContextMeterTelemetry(step=4),
-    )
-    assert (notice.get_content_string() if notice else None) == (
-        expected.get_content_string() if separator_headroom else None
-    )
 
 
 @pytest.mark.asyncio

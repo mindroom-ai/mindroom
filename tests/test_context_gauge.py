@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from dataclasses import replace
 from time import time
 from typing import TYPE_CHECKING
@@ -58,19 +57,17 @@ def _meter(
     native: NativeCompactionReplay | None = None,
     pricing: ModelPricing | None = None,
 ) -> Message | None:
-    return asyncio.run(
-        context_gauge(
-            ModelRequest(messages=messages, native_compaction=native),
-            size,
-            model,
-            warn_trigger=warn,
-            fold_trigger=fold,
-            limit=limit,
-            session=None,
-            pricing=pricing,
-            telemetry=telemetry or (lambda: snapshot),
-            staged_input=staged_input,
-        ),
+    return context_gauge(
+        ModelRequest(messages=messages, native_compaction=native),
+        size,
+        model,
+        warn_trigger=warn,
+        fold_trigger=fold,
+        limit=limit,
+        session=None,
+        pricing=pricing,
+        telemetry=telemetry or (lambda: snapshot),
+        staged_input=staged_input,
     )
 
 
@@ -535,6 +532,13 @@ _CLIFFS = ModelPricing(
 )
 
 
+def test_pricing_cliffs_make_an_appendable_request_worth_sizing_before_periodic_cadence() -> None:
+    request = ModelRequest(messages=(_USER,))
+    assert not should_size_meter(request, _MODEL)
+    assert should_size_meter(request, _MODEL, pricing=_CLIFFS)
+    assert should_size_meter(ModelRequest(messages=_PERIODIC), _MODEL)
+
+
 def test_pricing_cliffs_report_each_approach_and_crossing_once_without_consuming_context_crossings() -> None:
     def at(tokens: int, *history: Message, warn: int | None = None) -> Message | None:
         return _meter(*history, _USER, size=RequestSize(tokens, False), pricing=_CLIFFS, warn=warn, limit=400_000)
@@ -570,6 +574,9 @@ def test_even_a_periodic_meter_cannot_push_the_request_across_a_pricing_cliff(si
     assert _meter(*_PERIODIC, size=RequestSize(size, True), pricing=_CLIFFS, limit=400_000) is None
 
 
-def test_meter_does_not_guess_at_rendered_headroom_when_the_tokenizer_is_unavailable() -> None:
+def test_pricing_ceiling_uses_the_notice_byte_bound_without_a_tokenizer() -> None:
     model = ScriptedModel([], token_counter=TokenCounter(estimate=lambda _: None))
-    assert _meter(*_PERIODIC, size=RequestSize(99_700, True), pricing=_CLIFFS, model=model, limit=None) is None
+    text = "[meter] ctx 100k | near >100k (5x) | step 4"
+    fits_at = 100_000 - len(_old(text).get_content_string().encode("utf-8"))
+    _assert_meter_line(_meter(_USER, size=RequestSize(fits_at, True), pricing=_CLIFFS, model=model, limit=None), text)
+    assert _meter(_USER, size=RequestSize(fits_at + 1, True), pricing=_CLIFFS, model=model, limit=None) is None

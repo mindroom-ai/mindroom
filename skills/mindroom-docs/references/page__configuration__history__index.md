@@ -109,8 +109,7 @@ During multi-step turns, the meter can appear after three completed model answer
 It reports context usage, cache warmth, step and tool counts, active time, and known spend.
 With automatic compaction off, the meter appears only when a prior usage report can size the next request.
 On models with [long-context pricing](https://docs.mindroom.chat/configuration/models/#long-context-pricing), it can also show `near >100k (5x)` from 80% of a pricing threshold, or `tier >100k (5x)` after exceeding it.
-These are estimates, not compaction triggers.
-The meter is omitted if its estimated tokens would push the request over the active model's next pricing threshold.
+These are advisory estimates based on the primary model's sized request, not compaction triggers; as with compaction limits, the meter is skipped if its estimated tokens would cross the primary model's next pricing threshold.
 
 ### Compacted history and redaction
 

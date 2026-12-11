@@ -242,7 +242,7 @@ class _MidTurnCompaction:
         priced = model_prices(self.config).get((identity.provider, identity.id))
         return priced.pricing if priced is not None else None
 
-    async def maybe_emit_gauge(
+    def maybe_emit_gauge(
         self,
         state: LoopState,
         request: ModelRequest,
@@ -252,29 +252,22 @@ class _MidTurnCompaction:
         fold_trigger: int | None = None,
         limit: int | None,
     ) -> None:
-        async def meter(final: ModelRequest) -> Message | None:
-            notice = await context_gauge(
-                request,
-                size,
-                self.model,
-                warn_trigger=warn_trigger,
-                fold_trigger=fold_trigger,
-                limit=limit,
-                session=scope_fold[1] if (scope_fold := self.scope_fold) is not None else None,
-                pricing=self._pricing,
-                telemetry=lambda: self._meter_telemetry(state),
-                staged_input=bool(state.staged_message_ids),
-                since_last_meter=self.meter_elapsed(state),
-                optional_request=final if final.optional_tail_id is not None else None,
-            )
-            if notice is not None:
-                self.last_meter_at = monotonic()
-            return notice
-
-        if self._pricing is not None and self._pricing.tiers:
-            state.request_notice = meter
-        elif (notice := await meter(request)) is not None:
+        notice = context_gauge(
+            request,
+            size,
+            self.model,
+            warn_trigger=warn_trigger,
+            fold_trigger=fold_trigger,
+            limit=limit,
+            session=scope_fold[1] if (scope_fold := self.scope_fold) is not None else None,
+            pricing=self._pricing,
+            telemetry=lambda: self._meter_telemetry(state),
+            staged_input=bool(state.staged_message_ids),
+            since_last_meter=self.meter_elapsed(state),
+        )
+        if notice is not None:
             state.messages.append(notice)
+            self.last_meter_at = monotonic()
 
     @property
     def scope_fold(self) -> tuple[ConversationStore, ConversationSession] | None:
@@ -461,7 +454,7 @@ async def _size_request_if_compaction_due(
     warning = plan.trigger_tokens
     if (native := request.native_compaction) is not None and native.threshold is not None:
         warning = native.threshold
-    await compaction.maybe_emit_gauge(
+    compaction.maybe_emit_gauge(
         state,
         request,
         request_size,
@@ -489,7 +482,7 @@ async def _maybe_emit_meter_without_full_size(
         return
     size = await asyncio.to_thread(compaction._sizer.size_from_anchor, request)
     if size is not None:
-        await compaction.maybe_emit_gauge(state, request, size, limit=limit)
+        compaction.maybe_emit_gauge(state, state.request(), size, limit=limit)
 
 
 async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> None:
