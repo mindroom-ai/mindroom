@@ -1285,6 +1285,49 @@ async def test_summary_provider_chain_skips_a_model_that_already_refused(
     assert (len(primary.requests), len(active.requests), len(backup.requests)) == (1, 2, 1)
 
 
+@pytest.mark.parametrize("active_window", [None, 1_500, 12_000], ids=["unknown", "too-small", "known"])
+def test_authored_active_fallback_uses_its_budget_unless_the_turn_has_a_known_limit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    active_window: int | None,
+) -> None:
+    config, paths = _make_config(tmp_path)
+    config.defaults.compaction = CompactionConfig(model="summary", fallback_model="backup", reserve_tokens=500)
+    config.models["default"].context_window = active_window
+    config.models["backup"] = config.models["default"].model_copy(update={"context_window": 48_000})
+    config.models["summary"] = ModelConfig(provider="anthropic", id="summary-model", context_window=48_000)
+    settings = config.resolve_scope("test_agent").history_settings
+    inputs = resolve_history_preparation_inputs(config=config, history_settings=settings, active_model_name="default")
+    active = summary_model(provider="openai", model_id="test-model")
+    install_model_providers(monkeypatch, {"summary": summary_model(provider="anthropic")})
+
+    summarizer = load_summarizer(
+        inputs.execution_plan,
+        settings,
+        config=config,
+        runtime_paths=paths,
+        session_id="session-1",
+        scope=_SCOPE,
+        active_model=active,
+        on_usage=None,
+    )
+
+    authored, *implicit = inputs.execution_plan.compaction_fallbacks
+    if active_window == 1_500:
+        assert not implicit
+        assert not summarizer.fallbacks
+        return
+    if active_window is None:
+        assert not implicit
+        expected = authored
+    else:
+        [expected] = implicit
+    [fallback] = summarizer.fallbacks
+    assert fallback.model is active
+    assert fallback.name == "backup"
+    assert fallback.input_budget_tokens == expected.input_budget_tokens
+
+
 @pytest.mark.asyncio
 async def test_unloadable_dedicated_summary_model_uses_active_model(
     tmp_path: Path,

@@ -519,8 +519,15 @@ def _reasoned_output(label: str, text: str) -> list[dict[str, object]]:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("fallback", "overlap"),
-    [(None, False), ("default", False), ("codex-alias", False), (None, True)],
-    ids=["implicit", "authored", "authored-alias", "provider-overlap"],
+    [
+        (None, False),
+        ("default", False),
+        ("codex-alias", False),
+        ("codex-provider-synonym", False),
+        ("codex-model-id-alias", False),
+        (None, True),
+    ],
+    ids=["implicit", "authored", "authored-alias", "provider-synonym", "effective-model-id", "provider-overlap"],
 )
 async def test_compaction_fallback_uses_the_active_codex_login(
     tmp_path: Path,
@@ -534,6 +541,10 @@ async def test_compaction_fallback_uses_the_active_codex_login(
         models={
             "default": _CODEX.model_copy(update={"context_window": 48_000}),
             "codex-alias": _CODEX.model_copy(update={"context_window": 48_000}),
+            "codex-provider-synonym": _CODEX.model_copy(update={"provider": "openai_codex", "context_window": 48_000}),
+            "codex-model-id-alias": _CODEX.model_copy(
+                update={"id": f"openai-codex/{_CODEX.id}", "context_window": 48_000},
+            ),
             "summary": ModelConfig(
                 provider="anthropic",
                 id="summary-model",

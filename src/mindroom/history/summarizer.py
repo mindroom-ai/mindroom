@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator, Sequence
 
     from mindroom.config.main import Config
+    from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
     from mindroom.history.summary_call import SummaryUsageRecorder
     from mindroom.history.summary_fork import SummaryFork
@@ -250,6 +251,15 @@ def load_summarizer(
     )
 
 
+def _matches_bound_destination(target: ModelConfig, pinned: ModelConfig, identity: ModelIdentity) -> bool:
+    # Compare provider and model ID canonically, but keep connection settings an exact match.
+    _, _, *target_options = target.configured_destination()
+    _, _, *pinned_options = pinned.configured_destination()
+    target_key = _model_key(model_identity(target))
+    pinned_key = _model_key(model_identity(pinned))
+    return target_key == pinned_key == _model_key(identity) and target_options == pinned_options
+
+
 def _compaction_candidates(
     plan: ResolvedHistoryExecutionPlan,
     config: Config,
@@ -260,7 +270,11 @@ def _compaction_candidates(
 ) -> list[tuple[str, int, ModelProvider | None]]:
     candidates: list[tuple[str, int, ModelProvider | None]] = [(plan.compaction_model_name, input_budget, None)]
     active = active_config.models.get(plan.active_model_name)
-    active_budget = next((c.input_budget_tokens for c in plan.compaction_fallbacks if not c.authored), 0)
+    # Without an implicit candidate, a known window is too small; an unknown window does not cap the authored budget.
+    active_budget = next(
+        (c.input_budget_tokens for c in plan.compaction_fallbacks if not c.authored),
+        0 if plan.active_context_window is not None else None,
+    )
     for candidate in plan.compaction_fallbacks:
         name = candidate.model_name
         budget = candidate.input_budget_tokens
@@ -272,12 +286,12 @@ def _compaction_candidates(
                 and plan.compaction_model_name != plan.active_model_name
                 and active is not None
                 and target is not None
-                and target.configured_destination() == active.configured_destination()
-                and _model_key(model_identity(target)) == _model_key(bound.identity)
+                and _matches_bound_destination(target, active, bound.identity)
             ):
                 if not is_model_allowed(config.ai_policy, config.models, name, purpose="chat"):
                     continue
-                budget = min(budget, active_budget)
+                if active_budget is not None:
+                    budget = min(budget, active_budget)
             else:
                 bound = None
         elif bound is None:
