@@ -11,6 +11,7 @@ from unittest.mock import Mock
 import pytest
 
 from mindroom.budgets.run_budget import BudgetLimit, RunCostBudget
+from mindroom.config.models import ModelPricing, ModelPricingTier
 from mindroom.history.context_gauge import (
     ChildMeterLimits,
     ContextMeterTelemetry,
@@ -54,6 +55,7 @@ def _meter(
     staged_input: bool = False,
     model: ScriptedModel = _MODEL,
     native: NativeCompactionReplay | None = None,
+    pricing: ModelPricing | None = None,
 ) -> Message | None:
     return context_gauge(
         ModelRequest(messages=messages, native_compaction=native),
@@ -63,6 +65,7 @@ def _meter(
         fold_trigger=fold,
         limit=limit,
         session=None,
+        pricing=pricing,
         telemetry=telemetry or (lambda: snapshot),
         staged_input=staged_input,
     )
@@ -517,3 +520,37 @@ def test_usage_projection_is_lazy_until_a_meter_is_due() -> None:
     telemetry.assert_not_called()
     assert _meter(*_PERIODIC, telemetry=telemetry) is not None
     telemetry.assert_called_once_with()
+
+
+_CLIFFS = ModelPricing(
+    input=1,
+    output=2,
+    tiers=[
+        ModelPricingTier(above_input_tokens=100_000, input=5, output=10),
+        ModelPricingTier(above_input_tokens=200_000, input=2, output=3),
+    ],
+)
+
+
+def test_pricing_cliffs_report_each_approach_and_crossing_once_without_consuming_context_crossings() -> None:
+    def at(tokens: int, *history: Message, warn: int | None = None) -> Message | None:
+        return _meter(*history, _USER, size=RequestSize(tokens, False), pricing=_CLIFFS, warn=warn, limit=400_000)
+
+    assert at(79_999) is None
+    near = at(80_000)
+    _assert_meter_line(near, "[meter] ctx ~80k/400k 20% | near >100k (5x) | step 4")
+    assert near is not None
+    assert at(90_000, near) is None
+    crossed = at(100_001, near)
+    _assert_meter_line(crossed, "[meter] ctx ~100k/400k 25% | tier >100k (5x) | step 4")
+    assert crossed is not None
+    assert at(110_000, crossed) is None
+    _assert_meter_line(
+        at(161_000, near, crossed, warn=200_000),
+        "[meter] ctx ~161k/200k 80% (lim 400k) | near >200k (2x/1.5x) | step 4",
+    )
+
+
+@pytest.mark.parametrize("size", [99_999, 100_000, 199_999, 200_000])
+def test_even_a_periodic_meter_cannot_push_the_request_across_a_pricing_cliff(size: int) -> None:
+    assert _meter(*_PERIODIC, size=RequestSize(size, True), pricing=_CLIFFS, limit=400_000) is None

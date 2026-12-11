@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from html import unescape
 from time import time
 from typing import TYPE_CHECKING, Literal
 
@@ -14,12 +15,13 @@ from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.llm.messages import CONTEXT_GAUGE_KEY, is_context_gauge_message, is_media_follow_up
 from mindroom.llm.prompt_cache import PromptCacheStatus
 from mindroom.native_compaction import native_replay
-from mindroom.token_counting.counts import count
+from mindroom.token_counting.counts import count, format_token_threshold
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from mindroom.budgets.run_budget import BudgetLimit, RunCostMeterSnapshot
+    from mindroom.config.models import ModelPricing, ModelPricingTier
     from mindroom.history.request_size import RequestSize
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest
@@ -35,7 +37,9 @@ __all__ = [
 _Tier = Literal[0, 50, 80]
 _PERIODIC_ANSWER_INTERVAL = 3
 _PERIODIC_SECONDS = 120
+_WARNING_PERCENT = 80
 _METER_PREFIX = "[meter] "
+_PRICE_MARKER = re.compile(r" \| ((?:near|tier) >[\d.k]+ \([^)]+\))")
 _CROSSING_LINE = re.compile(rf"^{re.escape(_METER_PREFIX)}ctx \S+ (\d+)% \((?:lim [^)]+|[58]0%\+)\)", re.MULTILINE)
 
 
@@ -78,6 +82,7 @@ def context_gauge(
     fold_trigger: int | None,
     limit: int | None,
     session: ConversationSession | None,
+    pricing: ModelPricing | None = None,
     telemetry: Callable[[], ContextMeterTelemetry] = ContextMeterTelemetry,
     staged_input: bool = False,
     since_last_meter: float = 0.0,
@@ -85,20 +90,32 @@ def context_gauge(
     """Return an append-only notice on a new threshold, after three answers, or after two minutes."""
     if not _can_append(request, model, staged_input=staged_input):
         return None
-    periodic_due, seen, boundary = _meter_history(request, model, since_last_meter=since_last_meter)
+    price_seen: set[str] | None = set() if pricing is not None and pricing.tiers else None
+    periodic_due, seen, boundary = _meter_history(
+        request,
+        model,
+        since_last_meter=since_last_meter,
+        price_seen=price_seen,
+    )
+    price_parts, next_cliff = _pricing_parts(request_size.tokens, pricing, price_seen)
     tier = _tier(request_size.tokens * 100 // warn_trigger) if warn_trigger is not None and warn_trigger > 0 else 0
-    new_tier = tier if tier > seen and tier > _stored_tier(session, boundary) else 0
-    if not new_tier and not periodic_due:
+    if tier > seen or price_parts:
+        seen = max(seen, _stored_tier(session, boundary, price_seen))
+        if price_parts:
+            price_parts, _ = _pricing_parts(request_size.tokens, pricing, price_seen)
+    new_tier = tier if tier > seen else 0
+    if not new_tier and not price_parts and not periodic_due:
         return None
     ceiling = _append_ceiling(request, model, fold_trigger if fold_trigger is not None else limit)
     if ceiling is not None and request_size.tokens >= ceiling:
         return None
     snapshot = telemetry()
-    if not new_tier and snapshot.step == 1:
+    if not new_tier and not price_parts and snapshot.step == 1:
         return None
 
     parts = (
         _context_part(request_size, warn_trigger, limit, new_tier),
+        *price_parts,
         _cache_part(request, request_size),
         _step_part(snapshot),
         _wall_part(snapshot),
@@ -107,12 +124,29 @@ def context_gauge(
     )
     text = _METER_PREFIX + " | ".join(filter(None, parts))
     notice = runtime_enrichment_message(key=CONTEXT_GAUGE_KEY, text=text, event="notice")
-    if (
-        ceiling is not None
-        and request_size.tokens + count(model.token_counter, notice.get_content_string(), upper_bound=True) > ceiling
-    ):
-        return None
-    return notice
+    return notice if _notice_fits(request, model, request_size.tokens, notice, ceiling, next_cliff) else None
+
+
+def _notice_fits(
+    request: ModelRequest,
+    model: ModelProvider,
+    tokens: int,
+    notice: Message,
+    ceiling: int | None,
+    next_cliff: int | None,
+) -> bool:
+    if ceiling is None and next_cliff is None:
+        return True
+    added = count(model.token_counter, notice.get_content_string(), upper_bound=True)
+    if ceiling is not None and tokens + added > ceiling:
+        return False
+    if next_cliff is None:
+        return True
+    # Include provider framing or merging with the previous user/tool block, not just notice text.
+    start = len(request.messages) - 1
+    with_notice = replace(request, messages=(*request.messages, notice))
+    delta = model.request_tokens(with_notice, start=start) - model.request_tokens(request, start=start)
+    return tokens + max(added, delta) <= next_cliff
 
 
 def _append_ceiling(request: ModelRequest, model: ModelProvider, ceiling: int | None) -> int | None:
@@ -167,6 +201,7 @@ def _meter_history(
     model: ModelProvider,
     *,
     since_last_meter: float,
+    price_seen: set[str] | None = None,
 ) -> tuple[bool, _Tier, Message | None]:
     messages = request.messages
     # Restored in-turn messages keep their wall timestamps, including across a long approval wait.
@@ -188,13 +223,17 @@ def _meter_history(
             break
         if is_context_gauge_message(message):
             metered = True
-            seen = max(seen, _notice_tier(message.get_content_string()))
+            seen = max(seen, _notice_tier(message.get_content_string(), price_seen))
         elif not metered and message.role == "assistant" and not message.from_history:
             answers += 1
     return answers >= _PERIODIC_ANSWER_INTERVAL or since_last_meter >= _PERIODIC_SECONDS, seen, boundary
 
 
-def _stored_tier(session: ConversationSession | None, boundary: Message | None) -> _Tier:
+def _stored_tier(
+    session: ConversationSession | None,
+    boundary: Message | None,
+    price_seen: set[str] | None,
+) -> _Tier:
     seen: _Tier = 0
     if session is None or (boundary is not None and not boundary.from_history):
         return seen
@@ -204,11 +243,13 @@ def _stored_tier(session: ConversationSession | None, boundary: Message | None) 
             if is_compaction_summary(message) or (boundary is not None and message.id == boundary.id):
                 return seen
             if is_context_gauge_message(message):
-                seen = max(seen, _notice_tier(message.get_content_string()))
+                seen = max(seen, _notice_tier(message.get_content_string(), price_seen))
     return seen
 
 
-def _notice_tier(text: str) -> _Tier:
+def _notice_tier(text: str, price_seen: set[str] | None) -> _Tier:
+    if price_seen is not None:
+        price_seen.update(_PRICE_MARKER.findall(unescape(text)))
     # LEGACY_COMPAT: Context-budget prose notices written before the factual meter.
     # Legacy format: prose without the meter prefix; the at-trigger warning starts with ``"Context reached the "``.
     # Last legacy release: v2026.12.209.
@@ -222,9 +263,42 @@ def _notice_tier(text: str) -> _Tier:
 
 
 def _tier(pct: int) -> _Tier:
-    if pct >= 80:
+    if pct >= _WARNING_PERCENT:
         return 80
     return 50 if pct >= 50 else 0
+
+
+def _pricing_parts(
+    tokens: int,
+    pricing: ModelPricing | None,
+    seen: set[str] | None,
+) -> tuple[tuple[str, ...], int | None]:
+    if pricing is None or seen is None:
+        return (), None
+    active = next((tier for tier in reversed(pricing.tiers) if tokens > tier.above_input_tokens), None)
+    upcoming = next((tier for tier in pricing.tiers if tokens <= tier.above_input_tokens), None)
+    parts = []
+    if active is not None and (marker := f"tier {_price_label(pricing, active)}") not in seen:
+        parts.append(marker)
+    if upcoming is None:
+        return tuple(parts), None
+    threshold = upcoming.above_input_tokens
+    if tokens * 100 >= _WARNING_PERCENT * threshold:
+        label = _price_label(pricing, upcoming)
+        if f"tier {label}" not in seen and (marker := f"near {label}") not in seen:
+            parts.append(marker)
+    return tuple(parts), threshold
+
+
+def _price_label(base: ModelPricing, tier: ModelPricingTier) -> str:
+    if base.input and base.output:
+        hint = f"{tier.input / base.input:.3g}x"
+        output_ratio = f"{tier.output / base.output:.3g}x"
+        if hint != output_ratio:
+            hint += f"/{output_ratio}"
+    else:
+        hint = f"${tier.input:g}/{tier.output:g} per 1M"
+    return f">{format_token_threshold(tier.above_input_tokens)} ({hint})"
 
 
 def _format_tokens(tokens: int) -> str:

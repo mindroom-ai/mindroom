@@ -33,7 +33,7 @@ budgets:
 
 Prices are USD per million tokens, set with the `pricing` field described in [Model Config Fields](https://docs.mindroom.chat/configuration/models/#model-config-fields).
 Give each paid model prices on one of its model entries: they apply to every entry with the same provider and model ID, including entries that differ only in API transport or ID prefix.
-The dashboard **Budgets** page edits the same settings and prices.
+The dashboard **Budgets** page edits base prices and preserves any [long-context tiers](https://docs.mindroom.chat/configuration/models/#long-context-pricing) set in `config.yaml`.
 To give a user a cap other than the default, see [Per-User Caps](#per-user-caps).
 
 ## Fields
@@ -64,6 +64,9 @@ Usage of models without prices, such as local models or subscription logins, cos
 `claude_agent` coding sessions are charged at the prices of the Anthropic model entry with the same model ID, however Claude Code is signed in.
 Memory extraction with `memory.llm.provider: openai` is charged at the prices of an `openai` model entry with the same model ID.
 A realtime voice call's speech tokens are charged at the prices of an `openai` model entry with the same model ID, and a live call's billed duration is not charged.
+Long-context rates apply to each request, not to the combined tokens of a reply or day.
+When retained request detail is missing or does not reconcile, budgets and 7-day usage analytics estimate spend at base rates.
+Live cost displays can mark such spend as partial if the combined prompt tokens could have crossed a pricing threshold.
 Reasoning and thinking tokens are charged at the output price.
 Audio tokens count at the model's text prices.
 Internal work with no requester (`system:internal`) and usage without a date or requester are not charged.

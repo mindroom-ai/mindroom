@@ -25,7 +25,7 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.agents import _apply_tool_approval_capability
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig, ModelConfig, ModelPricing
+from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig, ModelConfig, ModelPricing, ModelPricingTier
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.workflow import WorkflowTools
 from mindroom.delegation import lifecycle
@@ -2324,7 +2324,13 @@ async def test_workflow_help_teaches_the_sdk_and_lists_available_agents_models_a
             id="test-opus",
             reasoning=levels,
             context_window=200_000,
-            pricing=ModelPricing(input=2, output=8, cache_read=0.2, cache_write=2.5),
+            pricing=ModelPricing(
+                input=2,
+                output=8,
+                cache_read=0.2,
+                cache_write=2.5,
+                tiers=[ModelPricingTier(above_input_tokens=100_000, input=4, output=12, cache_read=0.4, cache_write=5)],
+            ),
         ),
         "haiku": ModelConfig(provider="anthropic", id="test-haiku"),
     }
@@ -2343,7 +2349,7 @@ async def test_workflow_help_teaches_the_sdk_and_lists_available_agents_models_a
 
     choices = (
         "haiku (test-haiku): unknown ctx, unknown rates; "
-        "opus[*low|high] (test-opus) [self-copy default]: 200k ctx, 2/8/0.2/2.5 "
+        "opus[*low|high] (test-opus) [self-copy default]: 200k ctx, 2/8/0.2/2.5, >100k: 4/12/0.4/5 "
         "(rates in USD/1M tokens: input/output/cache-read/cache-write)."
     )
     catalog = f"(append @<level> for reasoning effort; * = default): {choices}"

@@ -2236,7 +2236,7 @@ Composer edits count toward the signed-in user's [budget](https://docs.mindroom.
 | `api_key` | No | `null` | Model-specific API key used instead of the provider's shared key; equivalent to `extra_kwargs.api_key` |
 | `extra_kwargs` | No | `null` | Additional provider-specific parameters (see [Extra Kwargs](#extra-kwargs)) |
 | `context_window` | No | `null` | Provider context window in tokens, at least 1; budgets history replay and compaction (see [Context Window](https://docs.mindroom.chat/configuration/history/#context-window)); a `compaction.model` or `compaction.fallback_model` needs its own value |
-| `pricing` | No | `null` | Prices in USD per million tokens for [Budgets](https://docs.mindroom.chat/budgets/) and [reply costs](https://docs.mindroom.chat/usage/#reply-cost): `input` and `output` (both required), plus `cache_read` and `cache_write`, which default to the `input` price; set `cache_write` for Claude models, whose cache writes cost more than input |
+| `pricing` | No | `null` | Prices in USD per million tokens for [Budgets](https://docs.mindroom.chat/budgets/) and [reply costs](https://docs.mindroom.chat/usage/#reply-cost): `input` and `output` (both required), plus `cache_read` and `cache_write`, which default to the `input` price; set `cache_write` for Claude models, whose cache writes cost more than input; optional [`tiers`](#long-context-pricing) set long-context rates |
 | `stream_idle_timeout_seconds` | No | `null` | Seconds a streamed request may go without a provider event before it counts as stalled, at least 0; `0` disables the limit (see [Stalled Streams](#stalled-streams)) |
 | `reasoning` | No | `null` | Reasoning levels the model offers: `levels` (non-empty, no repeats) and `default` (one of `levels`), each one of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` (see [Reasoning Levels](#reasoning-levels)) |
 | `fallbacks` | No | `[]` | Other model names under `models:`, in order, to answer with when this model's provider cannot serve a request; no repeats, no self-reference, no cycles (see [Fallback Models](#fallback-models)) |
@@ -2258,6 +2258,28 @@ A local `icon` must be a PNG, JPEG, WebP, or GIF image of at most 1 MiB inside t
 A missing, unreadable, unsupported, or out-of-directory image falls back to the client's provider icon and does not prevent startup.
 External image URLs are not fetched.
 Blank `display_name` or `icon` values count as unset.
+
+### Long-context pricing
+
+Set `pricing.tiers` if the provider changes prices above a prompt length. For example:
+
+```yaml
+pricing:
+  input: 2
+  output: 8
+  cache_read: 0.2
+  cache_write: 2.5
+  tiers:
+    - above_input_tokens: 100000
+      input: 4
+      output: 12
+      cache_read: 0.4
+      cache_write: 5
+```
+
+Thresholds must be unique positive integers and may be listed in any order. Prompt tokens include cache reads and writes. At exactly `100000` tokens the request still uses base rates; at `100001` it uses the tier rates for the **whole request**, including output. With multiple tiers, the highest threshold exceeded wins.
+Each tier sets `input` and `output` and must explicitly set any cache rate that the base prices specify. Other omitted cache rates default to that tier's input price.
+The model choices shown by `run_subagent` and `workflow_write` include these thresholds and rates.
 
 ## Configuration Examples
 
@@ -4009,6 +4031,8 @@ With automatic compaction, a factual single-line meter appears at 50% and 80% of
 During multi-step turns, the meter can appear after three completed model answers since the start of the turn or the last notice.
 It reports context usage, cache warmth, step and tool counts, active time, and known spend.
 With automatic compaction off, the meter appears only when a prior usage report can size the next request.
+On models with [long-context pricing](https://docs.mindroom.chat/configuration/models/#long-context-pricing), it can also show `near >100k (5x)` from 80% of a pricing threshold, or `tier >100k (5x)` after exceeding it.
+These are estimates, not compaction triggers, and the meter is omitted if adding it would itself cross a pricing threshold.
 
 ### Compacted history and redaction
 
@@ -8141,7 +8165,7 @@ budgets:
 
 Prices are USD per million tokens, set with the `pricing` field described in [Model Config Fields](https://docs.mindroom.chat/configuration/models/#model-config-fields).
 Give each paid model prices on one of its model entries: they apply to every entry with the same provider and model ID, including entries that differ only in API transport or ID prefix.
-The dashboard **Budgets** page edits the same settings and prices.
+The dashboard **Budgets** page edits base prices and preserves any [long-context tiers](https://docs.mindroom.chat/configuration/models/#long-context-pricing) set in `config.yaml`.
 To give a user a cap other than the default, see [Per-User Caps](#per-user-caps).
 
 ## Fields
@@ -8172,6 +8196,9 @@ Usage of models without prices, such as local models or subscription logins, cos
 `claude_agent` coding sessions are charged at the prices of the Anthropic model entry with the same model ID, however Claude Code is signed in.
 Memory extraction with `memory.llm.provider: openai` is charged at the prices of an `openai` model entry with the same model ID.
 A realtime voice call's speech tokens are charged at the prices of an `openai` model entry with the same model ID, and a live call's billed duration is not charged.
+Long-context rates apply to each request, not to the combined tokens of a reply or day.
+When retained request detail is missing or does not reconcile, budgets and 7-day usage analytics estimate spend at base rates.
+Live cost displays can mark such spend as partial if the combined prompt tokens could have crossed a pricing threshold.
 Reasoning and thinking tokens are charged at the output price.
 Audio tokens count at the model's text prices.
 Internal work with no requester (`system:internal`) and usage without a date or requester are not charged.

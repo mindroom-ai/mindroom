@@ -112,6 +112,8 @@ With automatic compaction, a factual single-line meter appears at 50% and 80% of
 During multi-step turns, the meter can appear after three completed model answers since the start of the turn or the last notice.
 It reports context usage, cache warmth, step and tool counts, active time, and known spend.
 With automatic compaction off, the meter appears only when a prior usage report can size the next request.
+On models with [long-context pricing](models.md#long-context-pricing), it can also show `near >100k (5x)` from 80% of a pricing threshold, or `tier >100k (5x)` after exceeding it.
+These are estimates, not compaction triggers, and the meter is omitted if adding it would itself cross a pricing threshold.
 
 ### Compacted history and redaction
 

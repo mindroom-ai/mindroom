@@ -2839,7 +2839,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.custom_tools._model_catalog"
-depends_on = ["mindroom.turn_model", "mindroom.budgets.pricing", "mindroom.providers.identity"]
+depends_on = ["mindroom.turn_model", "mindroom.budgets.pricing", "mindroom.providers.identity", "mindroom.token_counting.counts"]
 visibility = ["mindroom.custom_tools.delegate", "mindroom.custom_tools.workflow"]
 
 [[modules]]
@@ -17273,6 +17273,7 @@ visibility = ["mindroom.history.manual", "mindroom.history.summarizer"]
 [[modules]]
 path = "mindroom.history.mid_turn_compaction"
 depends_on = [
+    "mindroom.budgets.pricing",
     "mindroom.budgets.run_budget",
     "mindroom.run_telemetry",
     "mindroom.history.message_content",

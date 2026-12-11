@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from mindroom.agent_loop.model_loop import SendRequest
+from mindroom.budgets.pricing import model_prices
 from mindroom.budgets.run_budget import current_run_cost_budget, current_wall_time_budget
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.helper_usage import get_helper_usage_owner
@@ -78,6 +79,7 @@ if TYPE_CHECKING:
 
     from mindroom.agent_loop.model_loop import BeforeRequestHook, LoopState, RequestDecision
     from mindroom.config.main import Config
+    from mindroom.config.models import ModelPricing
     from mindroom.constants import RuntimePaths
     from mindroom.history.context_gauge import ChildMeterLimits
     from mindroom.history.request_size import RequestSize, RequestSizer
@@ -234,6 +236,12 @@ class _MidTurnCompaction:
         anchor = self.last_meter_at if self.last_meter_at is not None else state.started_monotonic
         return 0.0 if anchor is None else monotonic() - anchor
 
+    @cached_property
+    def _pricing(self) -> ModelPricing | None:
+        identity = self.model.identity
+        priced = model_prices(self.config).get((identity.provider, identity.id))
+        return priced.pricing if priced is not None else None
+
     def maybe_emit_gauge(
         self,
         state: LoopState,
@@ -252,6 +260,7 @@ class _MidTurnCompaction:
             fold_trigger=fold_trigger,
             limit=limit,
             session=scope_fold[1] if (scope_fold := self.scope_fold) is not None else None,
+            pricing=self._pricing,
             telemetry=lambda: self._meter_telemetry(state),
             staged_input=bool(state.staged_message_ids),
             since_last_meter=self.meter_elapsed(state),
@@ -463,11 +472,15 @@ async def _maybe_emit_meter_without_full_size(
     *,
     limit: int | None,
 ) -> None:
-    if not state.record.model_calls or not should_emit_periodic_meter(
-        request,
-        compaction.model,
-        staged_input=bool(state.staged_message_ids),
-        since_last_meter=compaction.meter_elapsed(state),
+    tiered = compaction._pricing is not None and compaction._pricing.tiers
+    if not state.record.model_calls or (
+        not tiered
+        and not should_emit_periodic_meter(
+            request,
+            compaction.model,
+            staged_input=bool(state.staged_message_ids),
+            since_last_meter=compaction.meter_elapsed(state),
+        )
     ):
         return
     size = await asyncio.to_thread(compaction._sizer.size_from_anchor, request)

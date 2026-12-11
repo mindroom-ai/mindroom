@@ -54,7 +54,7 @@ Composer edits count toward the signed-in user's [budget](../budgets.md); at the
 | `api_key` | No | `null` | Model-specific API key used instead of the provider's shared key; equivalent to `extra_kwargs.api_key` |
 | `extra_kwargs` | No | `null` | Additional provider-specific parameters (see [Extra Kwargs](#extra-kwargs)) |
 | `context_window` | No | `null` | Provider context window in tokens, at least 1; budgets history replay and compaction (see [Context Window](history.md#context-window)); a `compaction.model` or `compaction.fallback_model` needs its own value |
-| `pricing` | No | `null` | Prices in USD per million tokens for [Budgets](../budgets.md) and [reply costs](../usage.md#reply-cost): `input` and `output` (both required), plus `cache_read` and `cache_write`, which default to the `input` price; set `cache_write` for Claude models, whose cache writes cost more than input |
+| `pricing` | No | `null` | Prices in USD per million tokens for [Budgets](../budgets.md) and [reply costs](../usage.md#reply-cost): `input` and `output` (both required), plus `cache_read` and `cache_write`, which default to the `input` price; set `cache_write` for Claude models, whose cache writes cost more than input; optional [`tiers`](#long-context-pricing) set long-context rates |
 | `stream_idle_timeout_seconds` | No | `null` | Seconds a streamed request may go without a provider event before it counts as stalled, at least 0; `0` disables the limit (see [Stalled Streams](#stalled-streams)) |
 | `reasoning` | No | `null` | Reasoning levels the model offers: `levels` (non-empty, no repeats) and `default` (one of `levels`), each one of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` (see [Reasoning Levels](#reasoning-levels)) |
 | `fallbacks` | No | `[]` | Other model names under `models:`, in order, to answer with when this model's provider cannot serve a request; no repeats, no self-reference, no cycles (see [Fallback Models](#fallback-models)) |
@@ -76,6 +76,28 @@ A local `icon` must be a PNG, JPEG, WebP, or GIF image of at most 1 MiB inside t
 A missing, unreadable, unsupported, or out-of-directory image falls back to the client's provider icon and does not prevent startup.
 External image URLs are not fetched.
 Blank `display_name` or `icon` values count as unset.
+
+### Long-context pricing
+
+Set `pricing.tiers` if the provider changes prices above a prompt length. For example:
+
+```yaml
+pricing:
+  input: 2
+  output: 8
+  cache_read: 0.2
+  cache_write: 2.5
+  tiers:
+    - above_input_tokens: 100000
+      input: 4
+      output: 12
+      cache_read: 0.4
+      cache_write: 5
+```
+
+Thresholds must be unique positive integers and may be listed in any order. Prompt tokens include cache reads and writes. At exactly `100000` tokens the request still uses base rates; at `100001` it uses the tier rates for the **whole request**, including output. With multiple tiers, the highest threshold exceeded wins.
+Each tier sets `input` and `output` and must explicitly set any cache rate that the base prices specify. Other omitted cache rates default to that tier's input price.
+The model choices shown by `run_subagent` and `workflow_write` include these thresholds and rates.
 
 ## Configuration Examples
 
