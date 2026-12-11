@@ -14,13 +14,13 @@ import pytest_asyncio
 from mindroom.ai_run_metadata import prior_usage_by_run
 from mindroom.budgets.run_budget import current_run_cost_budget, lookup_workflow_budget_binding
 from mindroom.config.models import ModelConfig, ModelPricing
-from mindroom.delegation import lifecycle, recovery
+from mindroom.delegation import execution, lifecycle, recovery
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.continuation import continued_subagent_job
 from mindroom.delegation.lifecycle import DelegationPendingError, child_own_usage, child_run_context
 from mindroom.delegation.sessions import load_retained_subagent_turn
 from mindroom.delegation.state import child_execution_identity, child_scope
-from mindroom.delegation.storage import open_child_storage
+from mindroom.delegation.storage import open_child_storage, probe_child_storage
 from mindroom.history.storage import new_scope_session
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import ProviderCall, RunMetrics
@@ -530,14 +530,14 @@ async def test_restarted_approval_distinguishes_unreadable_sibling_spend(
             assert gated.counting_tool.lines == ["approved"]
 
 
-def _break_sibling_reads(monkeypatch: pytest.MonkeyPatch, session_id: str) -> None:
-    probe = recovery.probe_child_storage
-
+def _break_sibling_reads(monkeypatch: pytest.MonkeyPatch, session_id: str, *, missing: bool = False) -> None:
     def unreadable(config: Config, paths: RuntimePaths, identity: ToolExecutionIdentity) -> ConversationStore | None:
         if identity.session_id == session_id:
+            if missing:
+                return None
             msg = "sibling session unreadable"
             raise sqlite3.DatabaseError(msg)
-        return probe(config, paths, identity)
+        return probe_child_storage(config, paths, identity)
 
     monkeypatch.setattr(recovery, "probe_child_storage", unreadable)
 
@@ -613,6 +613,63 @@ async def test_restart_preserves_settled_sibling_spend_provenance(
         assert cards.asked == ["held", "held"]
         await cards.decide("held")
         assert await gated.recover() == [gated.run_id]
+        assert await gated.result("@0", "agent", _PROMPT) == "sent"
+        assert gated.counting_tool.lines == ["approved"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restart", [False, True], ids=["live", "restart"])
+@pytest.mark.parametrize("started", [False, True], ids=["startup-failure", "missing-started-run"])
+async def test_failed_sibling_blocks_approval_only_if_it_started(
+    gated: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    restart: bool,
+    started: bool,
+) -> None:
+    """A fresh startup failure spends nothing; a missing run that reached execution may have spent the headroom."""
+    cards = await _pause_under_shared_cap(gated)
+    release = asyncio.Event()
+
+    async def fail_sibling(*_args: object, **_kwargs: object) -> None:
+        msg = "Sibling failed."
+        raise OSError(msg)
+
+    model = gated.child_script([Await(release.wait), Await(fail_sibling)], agent="helper")
+    with monkeypatch.context() as patch:
+        if not started:
+            patch.setattr(execution, "start_child_turn", fail_sibling)
+        sibling = await gated.submit("@1", "agent", _PROMPT | {"agent": "helper"})
+        if started:
+            await gated.until(lambda: model.requests)
+            _break_sibling_reads(patch, delegation_child(gated.node_job("@1")).session_id, missing=True)
+            release.set()
+        assert (await gated.settled(sibling)).state == "failed"
+        child = delegation_child(gated.node_job("@1"))
+        assert bool(child.record_locator) is started
+        assert child.cost_usd is child.subagents_cost_usd is None
+        assert len(model.requests) == int(started)
+        assert await recovery.read_child_run(child, gated.context.config, gated.context.runtime_paths) is None
+
+    if restart:
+        await gated.kill()
+    gated.child_script(answer("sent"))
+    if restart:
+        await gated.continue_agents()
+        await gated.until(lambda: len(cards.asked) == 2 or gated.node_job("@0").status == "failed")
+        if started:
+            assert await cards.decision("held") == "denied"
+            run = gated.store.get_run(gated.run_id)
+            await settle_agent(gated.engine, run, _node(gated), run.epoch, block=False)
+        else:
+            assert cards.asked == ["held", "held"]
+            await gated.recover()
+    if not (restart and started):
+        await cards.decide("held")
+    if started:
+        await gated.until(lambda: _node(gated).state not in LIVE_NODE_STATES)
+        await _assert_unstarted_approval_failed(gated)
+    else:
         assert await gated.result("@0", "agent", _PROMPT) == "sent"
         assert gated.counting_tool.lines == ["approved"]
 

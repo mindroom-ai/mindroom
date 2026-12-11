@@ -854,11 +854,14 @@ def unreadable_turn_usage(
     *,
     child: DelegationChild | None = None,
     attempt: int | None = None,
+    unreadable: bool = True,
 ) -> _TurnUsage:
     """Keep what is known about dispatched work, using the same own and receipt keys as a readable turn."""
     attempt = node.attempt if attempt is None else attempt
     own = None if child is None else _snapshot_own_cost(child)
-    entry: dict[str, object] = {"cost_usd": own, "cost_unknown": True, "cost_unreadable": True}
+    entry: dict[str, object] = {"cost_usd": own, "cost_unknown": True}
+    if unreadable:
+        entry["cost_unreadable"] = True
     if own is not None:
         entry["provider_calls"] = []  # Own spend only; the unavailable record supplies no call details.
     usage: _TurnUsage = [(int(node.links.get("turn", 1)), attempt, entry)]
@@ -971,7 +974,15 @@ async def _job_outcome(  # noqa: C901 - one settlement across current and cut-sh
             if not is_final:
                 usage.append((key, attempt, {"cost_usd": None, "cost_unknown": True, "mutation_unknown": True}))
             elif not vetoed:
-                usage.extend(unreadable_turn_usage(node, child=child, attempt=attempt))
+                # A fresh turn saves its locator before any model call can run.
+                never_started = (
+                    len(turns) == 1
+                    and not child.record_locator
+                    and child.cost_usd is None
+                    and child.subagents_cost_usd is None
+                    and job.status in {"failed", "cancelled"}
+                )
+                usage.extend(unreadable_turn_usage(node, child=child, attempt=attempt, unreadable=not never_started))
             continue
         prior = prior_usage_by_run(rec.metadata)
         used = turn_usage(tuple(prior.values()), rec.metrics)
