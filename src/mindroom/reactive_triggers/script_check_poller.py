@@ -98,9 +98,13 @@ class ScriptCheckPoller:
         """Allow new script_check admissions after a previous stop."""
         self._stopped = False
 
+    def close_admission(self) -> None:
+        """Stop admitting ticks, including from scans already in flight."""
+        self._stopped = True
+
     async def stop(self) -> None:
         """Cancel active poller tasks and drain tracked runner cleanup tasks."""
-        self._stopped = True
+        self.close_admission()
         while tasks := list(self._active_tasks):
             for task in tasks:
                 task.cancel()
@@ -339,6 +343,7 @@ class ScriptCheckPoller:
                 "state": next_state,
                 "next_poll_at": now + delay,
                 "consecutive_errors": 0,
+                "auto_wake_count": 0,
                 "last_error_code": None,
                 "last_error_message": None,
                 "active_error_streak_id": None,

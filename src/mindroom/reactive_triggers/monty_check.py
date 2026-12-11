@@ -10,13 +10,13 @@ from mindroom.monty_runtime import drive_monty, resolve_monty_binary
 from mindroom.reactive_triggers.script_check import (
     MAX_SCRIPT_CHECK_RESULT_BYTES,
     MAX_SCRIPT_CHECK_STATE_BYTES,
-    SCRIPT_CHECK_AGENT_ERROR,
-    SCRIPT_CHECK_MODULE_LOAD_TOOL_ERROR,
     SCRIPT_CHECK_STATE_PRELUDE,
     check_script_check_access,
     parse_script_check_tool_target,
     validate_script_check_source,
 )
+from mindroom.reactive_triggers.script_check_health import SCRIPT_CHECK_AGENT_ERROR, SCRIPT_CHECK_MODULE_LOAD_TOOL_ERROR
+from mindroom.script_runs.broker import script_check_receipt_error_code
 from mindroom.script_runs.launch_contract import MAX_SCRIPT_TOOL_REQUEST_BYTES
 from mindroom.script_runs.manager import script_execution_uses_worker
 from mindroom.script_runs.models import ScriptCallState, ScriptToolGrant
@@ -47,6 +47,8 @@ type _ToolCall = Callable[[str, ScriptToolGrant, dict[str, object]], Awaitable[o
 _TOOL_REQUEST_ENCODER = json.JSONEncoder(allow_nan=False, separators=(",", ":"))
 _MONTY_INSTALL_HINT = "Install the MindRoom python-sandbox extra to use Monty script checks."
 _BINDINGS = """\
+import json
+
 state = _CheckState(_initial_state)
 
 def tool(*args, **kwargs):
@@ -67,6 +69,10 @@ _encoded_state = _encode_json(state.snapshot(), "state", _MAX_STATE_BYTES)
 
 class MontyScriptCheckError(ValueError):
     """A Monty check failed without a usable result."""
+
+    def __init__(self, message: str, *, tool_error_code: str | None = None) -> None:
+        super().__init__(message)
+        self.tool_error_code = tool_error_code
 
 
 class MontyScriptCheckUnavailableError(MontyScriptCheckError):
@@ -221,8 +227,12 @@ async def run_monty_script_check(
     broker: ScriptToolBroker,
 ) -> dict[str, object]:
     """Run one check and await its tools through the existing broker."""
+    # Monty transports builtin exceptions by type and message; keep receipt classification on the host.
+    last_tool_error: tuple[str, str] | None = None
 
     async def call(call_id: str, grant: ScriptToolGrant, arguments: dict[str, object]) -> object:
+        nonlocal last_tool_error
+        last_tool_error = None
         request = {
             "run_id": run.run_id,
             "call_id": call_id,
@@ -242,9 +252,19 @@ async def run_monty_script_check(
         if receipt.state is ScriptCallState.COMPLETED:
             return receipt.result
         detail = receipt.error.get("message") if isinstance(receipt.error, dict) else receipt.error
-        raise RuntimeError(str(detail or "Script check tool call failed."))
+        message = str(detail or "Script check tool call failed.")
+        if error_code := script_check_receipt_error_code(receipt):
+            last_tool_error = (message, error_code)
+        raise RuntimeError(message)
 
-    output = await _run_monty(source, initial_state, timeout_seconds=run.max_runtime_seconds, call=call)
+    try:
+        output = await _run_monty(source, initial_state, timeout_seconds=run.max_runtime_seconds, call=call)
+    except MontyScriptCheckError as exc:
+        if last_tool_error is not None:
+            message, error_code = last_tool_error
+            if str(exc) == f"RuntimeError: {message}":
+                raise MontyScriptCheckError(message, tool_error_code=error_code) from None
+        raise
     assert isinstance(output, dict)
     return {
         "result": _decode_guest_json(output["result"], label="result", limit=MAX_SCRIPT_CHECK_RESULT_BYTES),

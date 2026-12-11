@@ -471,6 +471,7 @@ class ScriptCheckCheckpoint(BaseModel):
     state: dict[str, Any] = Field(default_factory=dict)
     next_poll_at: float | None = Field(default=None, allow_inf_nan=False)
     consecutive_errors: int = Field(default=0, ge=0)
+    auto_wake_count: int = Field(default=0, ge=0)
     last_error_code: str | None = None
     last_error_message: str | None = None
     active_error_streak_id: str | None = None
@@ -489,6 +490,7 @@ class TriggerHealthNoticeRecord(BaseModel):
     streak_id: str
     error_code: str
     error_message: str | None
+    delivery_mode: Literal["passive", "auto_wake", "passive_capped"] = "passive"
     failure_sent_at: float | None
     recovered_at: float | None
     attempt_count: int

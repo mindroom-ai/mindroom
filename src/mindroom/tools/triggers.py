@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from mindroom.reactive_triggers.authoring import is_script_check_write
 from mindroom.tool_system.declarations import ApprovalAlias, SetupType, ToolCategory, ToolFileAccess, ToolStatus
 from mindroom.tool_system.registration import register_tool_with_metadata
 
@@ -30,11 +31,7 @@ _NON_CODE_TRIGGER_ACTIONS = frozenset(
 
 
 def _judge_triggers_script_check(arguments: Mapping[str, object]) -> list[dict[str, object]] | None:
-    action = arguments.get("action")
-    if not isinstance(action, str) or not action.strip():
-        return None
-    normalized = action.strip()
-    if normalized == "watch_script":
+    if is_script_check_write(arguments):
         return [
             {
                 "action": "start",
@@ -43,7 +40,8 @@ def _judge_triggers_script_check(arguments: Mapping[str, object]) -> list[dict[s
                 "name": arguments.get("trigger_id") or arguments.get("description"),
             },
         ]
-    if normalized in _NON_CODE_TRIGGER_ACTIONS:
+    action = arguments.get("action")
+    if isinstance(action, str) and action.strip() in _NON_CODE_TRIGGER_ACTIONS:
         return []
     return None
 

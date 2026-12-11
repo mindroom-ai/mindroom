@@ -801,4 +801,15 @@ exclude_also = [ '^\s*\.\.\.$' ]
   "WorkerRelay",
   "WorkerTerminals",
 ]
+# Compatibility exports for health policy moved out of script_check.
+"mindroom.reactive_triggers.script_check" = [
+  "SCRIPT_CHECK_AGENT_ERROR",
+  "SCRIPT_CHECK_AUTO_WAKE_LIMIT",
+  "SCRIPT_CHECK_MODULE_LOAD_TOOL_ERROR",
+  "classify_script_check_error_code",
+  "is_deterministic_script_check_failure",
+  "script_check_exception_type",
+  "script_check_health_summary",
+  "script_check_health_wake_eligible",
+]
 "mindroom.workflow_runs.peers" = [ "is_sandboxed_workflow_request" ]

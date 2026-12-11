@@ -6132,6 +6132,7 @@ depends_on = [
     "mindroom.reactive_triggers.monty_check",
     "mindroom.reactive_triggers.models",
     "mindroom.reactive_triggers.script_check",
+    "mindroom.reactive_triggers.script_check_health",
     "mindroom.reactive_triggers.script_check_poller",
     "mindroom.tool_system.worker_routing",
     "mindroom.script_runs.models",
@@ -17754,6 +17755,7 @@ path = "mindroom.reactive_triggers.store"
 depends_on = [
     "mindroom.event_sources",
     "mindroom.reactive_triggers.models",
+    "mindroom.reactive_triggers.script_check_health",
     "mindroom.file_locks",
     "mindroom.logging_config",
     "mindroom.matrix.state",
@@ -17805,6 +17807,7 @@ depends_on = [
     "mindroom.reactive_triggers.external_sources",
     "mindroom.reactive_triggers.github_pr",
     "mindroom.reactive_triggers.script_check",
+    "mindroom.reactive_triggers.script_check_health",
     "mindroom.reactive_triggers.matching",
     "mindroom.reactive_triggers.models",
     "mindroom.reactive_triggers.store",
@@ -17839,18 +17842,25 @@ depends_on = [
     "mindroom.approval.tool_approval",
     "mindroom.matrix.room_reconciliation",
     "mindroom.reactive_triggers.models",
+    "mindroom.reactive_triggers.script_check_health",
     "mindroom.redaction",
     "mindroom.requester_identity",
     "mindroom.script_runs.manager",
 ]
 
 [[modules]]
+path = "mindroom.reactive_triggers.script_check_health"
+depends_on = ["mindroom.reactive_triggers.models"]
+
+[[modules]]
 path = "mindroom.reactive_triggers.monty_check"
 depends_on = [
     "mindroom.monty_runtime",
+    "mindroom.script_runs.broker",
     "mindroom.script_runs.launch_contract",
     "mindroom.script_sdk",
     "mindroom.reactive_triggers.script_check",
+    "mindroom.reactive_triggers.script_check_health",
     "mindroom.script_runs.manager",
     "mindroom.script_runs.models",
     "mindroom.workers.backend",
@@ -17930,8 +17940,13 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.reactive_triggers.authoring"
+depends_on = []
+
+[[modules]]
 path = "mindroom.custom_tools.triggers"
 depends_on = [
+    "mindroom.reactive_triggers.authoring",
     "mindroom.config.resolution",
     "mindroom.config.judgment_resolution",
     "mindroom.reactive_triggers.monty_check",
@@ -17946,6 +17961,7 @@ depends_on = [
     "mindroom.reactive_triggers.matching",
     "mindroom.reactive_triggers.models",
     "mindroom.reactive_triggers.script_check",
+    "mindroom.reactive_triggers.script_check_health",
     "mindroom.reactive_triggers.store",
     "mindroom.reactive_triggers.triage",
     "mindroom.thread_tags",
@@ -17976,6 +17992,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.tools.triggers"
 depends_on = [
+    "mindroom.reactive_triggers.authoring",
     "mindroom.custom_tools.triggers",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
@@ -21312,10 +21329,12 @@ depends_on = [
     "mindroom.script_runs.reasons",
     "mindroom.script_runs.store",
     "mindroom.tool_jobs.resources",
+    "mindroom.tool_system.authoring",
     "mindroom.tool_system.automation_approval",
     "mindroom.tool_system.invocation",
     "mindroom.tool_system.progress",
     "mindroom.tool_system.runtime_context",
+    "mindroom.tool_system.tool_access",
     "mindroom.tool_system.tool_calls",
     "mindroom.tool_system.tool_function",
     "mindroom.tool_system.tool_hooks",
@@ -21541,7 +21560,7 @@ depends_on = ["mindroom.logging_config"]
 
 [[modules]]
 path = "mindroom.tool_approval_grants"
-depends_on = ["mindroom.config.tool_aliases", "mindroom.mcp.config"]
+depends_on = ["mindroom.config.tool_aliases", "mindroom.mcp.config", "mindroom.reactive_triggers.authoring"]
 
 [[modules]]
 path = "mindroom.trafilatura_call_limit"
