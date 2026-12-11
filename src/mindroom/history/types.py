@@ -23,6 +23,7 @@ __all__ = [
     "NO_STORED_HISTORY",
     "CompactionAvailabilityReason",
     "CompactionDecision",
+    "CompactionFallbackCandidate",
     "CompactionLifecycle",
     "CompactionLifecycleFailure",
     "CompactionLifecycleProgress",
@@ -35,6 +36,7 @@ __all__ = [
     "HistoryPreparationInputs",
     "HistoryScope",
     "HistoryScopeState",
+    "MidTurnCompactionRequest",
     "NativeCompactionAnchor",
     "NativeHistory",
     "PendingIdleCompaction",
@@ -377,6 +379,23 @@ def with_force_compaction(metadata: dict[str, Any] | None) -> dict[str, Any]:
 
 
 @dataclass(frozen=True)
+class MidTurnCompactionRequest:
+    """A scope's next explicit fold and the unsent tool results that asked for it."""
+
+    focus: str | None = None
+    tool_call_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class CompactionFallbackCandidate:
+    """A configured model alias and its usable summary input budget."""
+
+    model_name: str
+    input_budget_tokens: int
+    authored: bool = False
+
+
+@dataclass(frozen=True)
 class ResolvedHistoryExecutionPlan:
     """Single source of truth for history-budget policy in one run scope."""
 
@@ -394,8 +413,7 @@ class ResolvedHistoryExecutionPlan:
     summary_input_budget_tokens: int | None
     compaction_timeout_seconds: float
     unavailable_reason: CompactionAvailabilityReason | None = None
-    compaction_fallback_model_name: str | None = None
-    compaction_fallback_summary_input_budget_tokens: int | None = None
+    compaction_fallbacks: tuple[CompactionFallbackCandidate, ...] = ()
     compaction_context_window: int | None = None
     active_model_name: str = ""
     fit_limit_tokens: int | None = None

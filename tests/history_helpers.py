@@ -207,7 +207,7 @@ def _summarizer(
     """Return a summarizer for the test agent's scope, by default with the production summary prompt."""
     return Summarizer(
         model=SummaryModel(model or summary_model(), name, input_budget_tokens),
-        fallback=fallback,
+        fallbacks=(fallback,) if fallback is not None else (),
         prompt=prompt,
         timeout_seconds=timeout_seconds,
         history_settings=history_settings,

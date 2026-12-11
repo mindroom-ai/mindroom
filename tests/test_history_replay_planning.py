@@ -40,6 +40,7 @@ from mindroom.history.storage import read_scope_state
 from mindroom.history.summarizer import _compaction_fallback_is_distinct
 from mindroom.history.types import (
     COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS,
+    CompactionFallbackCandidate,
     HistoryPolicy,
     HistoryScope,
     PreparedHistoryState,
@@ -705,7 +706,7 @@ def test_resolved_compaction_config_inherits_disabled_defaults_for_pure_model_fi
         assert compaction_config.fallback_model is None
 
 
-def test_resolve_history_execution_plan_carries_fallback_model_name(tmp_path: Path) -> None:
+def test_resolve_history_execution_plan_orders_explicit_and_active_fallbacks(tmp_path: Path) -> None:
     config = _fallback_inheritance_config(tmp_path, override=CompactionOverrideConfig(enabled=True))
 
     execution_plan = _resolve_history_execution_plan(
@@ -716,8 +717,10 @@ def test_resolve_history_execution_plan_carries_fallback_model_name(tmp_path: Pa
     )
 
     assert execution_plan.compaction_model_name == "summary-model"
-    assert execution_plan.compaction_fallback_model_name == "fallback-model"
-    assert execution_plan.compaction_fallback_summary_input_budget_tokens == 10_800
+    assert execution_plan.compaction_fallbacks == (
+        CompactionFallbackCandidate("fallback-model", 10_800, authored=True),
+        CompactionFallbackCandidate("default", 24_816),
+    )
 
 
 def test_resolve_history_execution_plan_uses_each_compaction_model_window_for_summary_budget(
@@ -753,7 +756,7 @@ def test_resolve_history_execution_plan_uses_each_compaction_model_window_for_su
 
     assert execution_plan.replay_window_tokens == 200_000
     assert execution_plan.summary_input_budget_tokens == 881_616
-    assert execution_plan.compaction_fallback_summary_input_budget_tokens == 161_616
+    assert [candidate.input_budget_tokens for candidate in execution_plan.compaction_fallbacks] == [161_616, 881_616]
 
 
 def test_compaction_fallback_is_distinct_guards_same_alias_and_same_target(tmp_path: Path) -> None:
@@ -831,7 +834,7 @@ def test_compaction_fallback_is_distinct_guards_same_alias_and_same_target(tmp_p
 
     assert warning_mock.call_count == 4
     assert all(
-        call.args[0] == "Compaction fallback resolves to the primary serving model; continuing without a fallback"
+        call.args[0] == "Compaction fallback resolves to the primary serving model; skipping duplicate fallback"
         for call in warning_mock.call_args_list
     )
     assert warning_mock.call_args_list[0].kwargs == {

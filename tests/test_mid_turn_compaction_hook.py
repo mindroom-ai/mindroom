@@ -293,7 +293,8 @@ async def test_mid_turn_fold_resolves_the_reloaded_config(
         return probe()
 
     refused = ModelSafeguardRefusal(provider="fake", usage=MessageMetrics())
-    primary, backup = summary_model(refused), summary_model(default="BACKUP SUMMARY")
+    primary = summary_model(refused, model_id="new-primary")
+    backup = summary_model(default="BACKUP SUMMARY", model_id="new-backup")
     built: list[str] = []
 
     def build_adapter(

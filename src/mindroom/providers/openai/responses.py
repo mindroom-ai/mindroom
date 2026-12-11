@@ -604,7 +604,12 @@ class ResponsesAdapter:
             # The stream stopped before the response ended, so the turn did not finish.
             return
         parts = accumulator.finish()
-        stop_reason = responses_stop_reason(parts.status, parts.incomplete_reason, tool_calls=bool(parts.tool_calls))
+        stop_reason = responses_stop_reason(
+            parts.status,
+            parts.incomplete_reason,
+            tool_calls=bool(parts.tool_calls),
+            refused=parts.refused and not (parts.content or "").strip(),
+        )
         for event in finished_turn(
             self.identity,
             timer,
@@ -615,6 +620,10 @@ class ResponsesAdapter:
             meta=replace(parts.meta, cache_routing=cache_routing) if cache_routing is not None else parts.meta,
             usage=parts.usage,
             stop_reason=stop_reason,
-            raw_stop_reason=(parts.incomplete_reason or parts.status if stop_reason in ABNORMAL_STOP_REASONS else None),
+            raw_stop_reason=(
+                ("refusal" if stop_reason == "refusal" else parts.incomplete_reason or parts.status)
+                if stop_reason in ABNORMAL_STOP_REASONS
+                else None
+            ),
         ):
             yield event

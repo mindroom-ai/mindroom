@@ -5406,6 +5406,7 @@ depends_on = [
     "mindroom.history.summary_input",
     "mindroom.llm",
     "mindroom.native_compaction",
+    "mindroom.providers.identity",
     "mindroom.providers.names",
     "mindroom.providers.registry",
     "mindroom.token_counting.counts",
@@ -17306,6 +17307,7 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.history.context_gauge",
     "mindroom.session_storage.summary_rows",
+    "mindroom.hooks.enrichment",
     "mindroom.hooks.types",
     "mindroom.tool_system.runtime_context",
 ]

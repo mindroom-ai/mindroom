@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.delegation.cost import SubagentCost
     from mindroom.history.tool_output_lookup import ToolOutputReader
-    from mindroom.history.types import HistoryScope, PreparedHistoryState, ResolvedReplayPlan
+    from mindroom.history.types import HistoryScope, MidTurnCompactionRequest, PreparedHistoryState, ResolvedReplayPlan
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelRequest
     from mindroom.llm.runs import RunRecord, TeamRunRecord
@@ -50,7 +50,7 @@ class LeaderRun:
     request_template: ModelRequest
     model_name: str
     tool_output_reader: ToolOutputReader
-    compaction_requests: dict[HistoryScope, str | None] = field(default_factory=dict)
+    compaction_requests: dict[HistoryScope, MidTurnCompactionRequest] = field(default_factory=dict)
     on_usage_updated: TeamUsageHook | None = None
     # Shared by start and same-turn resumes only; approval recovery constructs a new LeaderRun.
     _member_tool_output_readers: dict[str, ToolOutputReader] = field(default_factory=dict, init=False, repr=False)

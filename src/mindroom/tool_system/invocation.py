@@ -49,7 +49,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
 
     from mindroom.history.tool_output_lookup import ToolOutputReader
-    from mindroom.history.types import HistoryScope
+    from mindroom.history.types import HistoryScope, MidTurnCompactionRequest
     from mindroom.tool_system.tool_function import ToolFunction
 
 # What the loop sends the model for a call that names no function it offered.
@@ -88,7 +88,7 @@ class ToolCallContext:
     ``model_name`` is the configured model the run resolved, which ``run_tool_call`` binds as the tool runtime
     context's ``active_model_name`` around the call's middleware; None leaves that as the surrounding context names it.
     A team member's call carries the leader's model; its innermost step (``teams.members``) shows the tool the member's.
-    ``compaction_requests`` is the enclosing run's shared mapping of scopes to an optional mid-turn compaction focus, or
+    ``compaction_requests`` is the enclosing run's shared mapping of scopes to queued mid-turn compaction requests, or
     None when the call runs outside a model loop. ``tool_output_reader`` recalls pruned or folded results.
     """
 
@@ -100,7 +100,7 @@ class ToolCallContext:
     metadata: dict[str, Any] = field(default_factory=dict)
     history_scope: HistoryScope | None = None
     model_name: str | None = None
-    compaction_requests: dict[HistoryScope, str | None] | None = None
+    compaction_requests: dict[HistoryScope, MidTurnCompactionRequest] | None = None
     tool_output_reader: ToolOutputReader | None = None
     # A person's grant to execute this call (including a matching timed grant), not approval by policy alone.
     human_approved: bool = False

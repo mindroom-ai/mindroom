@@ -273,13 +273,13 @@ def _summarizer(
     fb = SummaryModel(fallback, "fallback", 50_000) if fallback else None
     return Summarizer(
         SummaryModel(primary, "primary", 50_000),
-        fb,
         COMPACTION_SUMMARY_PROMPT,
         timeout_s,
         _ALL_HISTORY_SETTINGS,
         sid,
         TEST_AGENT_SCOPE,
         on_usage,
+        fallbacks=(fb,) if fb is not None else (),
     )
 
 
@@ -862,10 +862,7 @@ async def test_wire_idle_fork_skips_when_model_or_cache_at_dispatch_is_unproven(
 
     idle = replace(summarizer, before_request=expire_cache) if skip_reason == "cache_cold" else summarizer
     with capture_logs() as logs:
-        assert (
-            await summarize_chunk(idle, None, [run], state=ChunkState(idle.model, None, fork=fork, fork_only=True))
-            is None
-        )
+        assert await summarize_chunk(idle, None, [run], state=ChunkState(idle.model, fork=fork, fork_only=True)) is None
     assert not sent
     assert any(
         log.get("compaction_strategy") == "skipped" and log.get("fork_skip_reason") == skip_reason for log in logs
@@ -873,7 +870,7 @@ async def test_wire_idle_fork_skips_when_model_or_cache_at_dispatch_is_unproven(
 
     # The same candidate can still be sent by the manual path while its configured policy says it is warm.
     now = _TS + 50 if skip_reason == "cache_cold" else now
-    chunk = await summarize_chunk(summarizer, None, [run], state=ChunkState(summarizer.model, None, fork=fork))
+    chunk = await summarize_chunk(summarizer, None, [run], state=ChunkState(summarizer.model, fork=fork))
     assert chunk is not None
     assert chunk.summary == "Summary"
     assert len(sent) == 1
@@ -922,7 +919,7 @@ async def test_wire_idle_fork_checks_openrouter_breakpoint_cache_usage(
     live = replace(request, messages=(*request.messages, answer))
     fork = SummaryFork(RequestSizer(model, "openrouter"), live, 100_000, 4_096, False)
     summarizer = replace(_summarizer(model), clock=lambda: _TS + 50)
-    state = ChunkState(summarizer.model, None, fork=fork, fork_only=True)
+    state = ChunkState(summarizer.model, fork=fork, fork_only=True)
 
     assert answer.metrics.tokens.total_tokens == 525
     assert answer.metrics.context == (None if idle_sends else TokenCounts(input_tokens=500))
@@ -1063,7 +1060,7 @@ async def test_wire_codex_fork_preserves_prompt_cache_key_and_session_id(
         runs = [_completed_run("r1", messages=[live.messages[1], turn.message])]
         queued = SummaryFork(RequestSizer(reloaded, "codex"), live_prefix, 200_000, 8_192, False)
         summarizer = _summarizer(reloaded, sid="sess-codex")
-        state = ChunkState(summarizer.model, None, fork=queued, fork_only=True)
+        state = ChunkState(summarizer.model, fork=queued, fork_only=True)
         with capture_logs() as logs:
             assert await summarize_chunk(summarizer, None, runs, state=state) is None
         assert len(recorded) == 1
@@ -1772,6 +1769,28 @@ async def test_fork_fallback_refusal_and_timeout_budget() -> None:
             await summarize_runs(summarizer, None, runs, fork=fork)
         assert len(xml_primary.requests) == 1
         assert any(entry.get("fork_fallback_reason") == expected_reason for entry in logs)
+
+
+@pytest.mark.asyncio
+async def test_fork_timeout_caps_primary_xml_retries_but_does_not_block_fallback() -> None:
+    primary = summary_model(
+        ProviderUnavailable("primary XML failed", provider=_ID.provider),
+        model_id=_ID.id,
+        provider=_ID.provider,
+        default=None,
+    )
+    fallback = summary_model("fallback XML", model_id="fallback-model")
+    fork_model, summarizer, fork, runs = _fork_case(
+        [_wait_step(asyncio.Event())],
+        primary,
+        xml_fallback=fallback,
+        timeout_s=0.01,
+    )
+
+    summary, served = await summarize_runs(summarizer, None, runs, fork=fork)
+
+    assert len(fork_model.requests) == 1
+    assert (summary, served.name, len(primary.requests), len(fallback.requests)) == ("fallback XML", "fallback", 1, 1)
 
 
 @pytest.mark.asyncio

@@ -561,6 +561,7 @@ class GeminiReply:
     usage: MessageMetrics | None = None
     finish_reason: str | None = None
     prompt_blocked: bool = False
+    prompt_block_reason: str | None = None
 
     @property
     def finished(self) -> bool:
@@ -584,6 +585,7 @@ def read_chunk(reply: GeminiReply, chunk: GenerateContentResponse) -> list[Strea
             return [hosted_tool_started("tool_use_prompt")] if has_tool_prompt else []
         # A blocked prompt gets feedback instead of a candidate, which ends the reply.
         reply.prompt_blocked = True
+        reply.prompt_block_reason = chunk.prompt_feedback.block_reason.value
         if usage_metadata is None:
             return []
         reply.usage = _usage_metrics(usage_metadata)
@@ -680,7 +682,9 @@ def _usage_metrics(usage: GenerateContentResponseUsageMetadata) -> MessageMetric
 
 
 def stop_reason(reply: GeminiReply) -> StopReason | None:
-    """Return the normalized reason the reply stopped, or None when the stream never finished a candidate."""
+    """Return the normalized reason the reply stopped, or None when neither a candidate nor prompt feedback ended it."""
+    if reply.prompt_blocked:
+        return "content_filter"
     if reply.finish_reason is None:
         return None
     if reply.finish_reason == "MAX_TOKENS":

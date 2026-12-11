@@ -58,7 +58,7 @@ from mindroom.llm.errors import (
 )
 from mindroom.llm.media import Audio, File, Image, Video
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
-from mindroom.llm.messages import CONTEXT_GAUGE_KEY, MEDIA_FOLLOW_UP_TEXT, Message
+from mindroom.llm.messages import COMPACTION_STATUS_KEY, CONTEXT_GAUGE_KEY, MEDIA_FOLLOW_UP_TEXT, Message
 from mindroom.llm.prompt_cache import (
     ELASTIC_PROMPT_CACHE,
     EXTENDED_PROMPT_CACHE,
@@ -863,15 +863,52 @@ async def test_responses_stop_populates_raw_stop_reason_only_when_abnormal(
     assert (completed.stop_reason, completed.raw_stop_reason) == (expected_stop, expected_raw)
 
 
+@pytest.mark.parametrize(
+    ("delta", "finish_reason", "raw_reason"),
+    [({"content": ""}, "content_filter", "content_filter"), ({"refusal": "I can't help."}, "stop", "refusal")],
+)
 @pytest.mark.asyncio
-async def test_a_chat_content_filter_stop_is_a_safeguard_refusal(tmp_path: Path) -> None:
-    """OpenRouter reports Claude's refusal as ``content_filter``; the reply must say so, not read as empty."""
-    built = _Built(tmp_path, _OPENAI_CHAT, _chat_reply(_chunk({"content": ""}, finish_reason="content_filter")))
+async def test_chat_safeguard_stop_is_a_refusal(
+    tmp_path: Path,
+    delta: dict[str, str],
+    finish_reason: str,
+    raw_reason: str,
+) -> None:
+    """Content-filter stops and refusal-only deltas are safeguards, not empty answers."""
+    built = _Built(tmp_path, _OPENAI_CHAT, _chat_reply(_chunk(delta, finish_reason=finish_reason)))
 
-    with pytest.raises(ModelSafeguardRefusal):
+    with pytest.raises(ModelSafeguardRefusal) as raised:
         await _turn(built, ModelRequest(messages=[_user()]))
 
+    assert raised.value.provider_code == raw_reason
     assert len(built.requests) == 1
+
+
+@pytest.mark.parametrize("streamed", [True, False], ids=["refusal-delta", "terminal-content"])
+@pytest.mark.asyncio
+async def test_responses_refusal_only_completion_is_a_safeguard_refusal(tmp_path: Path, streamed: bool) -> None:
+    """A completed response can report a refusal in streamed deltas or only in its final output."""
+    item = {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "refusal", "refusal": "I can't help."}],
+    }
+    delta = {
+        "type": "response.refusal.delta",
+        "sequence_number": 1,
+        "item_id": "msg_1",
+        "output_index": 0,
+        "content_index": 0,
+        "delta": "I can't help.",
+    }
+    events = [delta, _completed()] if streamed else [_completed([item])]
+    built = _Built(tmp_path, _OPENAI_RESPONSES, _responses_reply(*events))
+
+    with pytest.raises(ModelSafeguardRefusal) as raised:
+        await _turn(built, ModelRequest(messages=[_user()]))
+    assert raised.value.provider_code == "refusal"
 
 
 @pytest.mark.asyncio
@@ -5660,31 +5697,27 @@ def _context_meter() -> Message:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("content", "expected"),
-    [
-        ("Rain.", f"Rain.\n\n{_context_meter().content}"),
-        ("", _context_meter().content),
-        (
-            [{"type": "text", "text": "Rain."}],
-            [{"type": "text", "text": "Rain."}, {"type": "text", "text": _context_meter().content}],
-        ),
-    ],
-    ids=["text", "empty", "parts"],
-)
-async def test_chat_merges_a_context_meter_into_the_last_tool_result(
+@pytest.mark.parametrize("content", ["Rain.", "", [{"type": "text", "text": "Rain."}]], ids=["text", "empty", "parts"])
+@pytest.mark.parametrize("key", [CONTEXT_GAUGE_KEY, COMPACTION_STATUS_KEY])
+async def test_chat_merges_a_runtime_notice_into_the_last_tool_result(
     tmp_path: Path,
-    content: str | list[Any],
-    expected: str | list[Any],
+    content: str | list[dict[str, Any]],
+    key: str,
 ) -> None:
     built = _Built(tmp_path, _OPENAI_CHAT, _chat_reply())
     assistant = Message(role="assistant", tool_calls=_calls("call_1", "call_2"))
     earlier = Message(role="tool", tool_call_id="call_1", content="Wind.")
     result = Message(role="tool", tool_call_id="call_2", content=deepcopy(content))
-    meter = _context_meter()
+    notice = runtime_enrichment_message(key, "Runtime status.", event="notice")
 
-    await _adapter_turn(built, ModelRequest(messages=[_user(), assistant, earlier, result, meter]))
+    await _adapter_turn(built, ModelRequest(messages=[_user(), assistant, earlier, result, notice]))
 
+    text = notice.get_content_string()
+    expected = (
+        [*content, {"type": "text", "text": text}]
+        if isinstance(content, list)
+        else "\n\n".join(filter(None, (content, text)))
+    )
     assert built.body()["messages"][2:] == [
         {"role": "tool", "tool_call_id": "call_1", "content": "Wind."},
         {"role": "tool", "tool_call_id": "call_2", "content": expected},

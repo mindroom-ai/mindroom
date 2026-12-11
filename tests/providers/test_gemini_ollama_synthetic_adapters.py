@@ -2070,7 +2070,8 @@ async def test_gemini_blocked_prompt_ends_the_turn_empty_and_reports_its_prompt_
         (metrics.tokens.input_tokens, metrics.tokens.output_tokens, metrics.tokens.total_tokens) for metrics in usage
     ] == [(9, 0, 9)]
     assert completed.message.metrics.tokens.input_tokens == 9
-    assert (completed.message.content, completed.message.tool_calls, completed.stop_reason) == (None, None, None)
+    assert (completed.message.content, completed.message.tool_calls) == (None, None)
+    assert (completed.stop_reason, completed.raw_stop_reason) == ("content_filter", "PROHIBITED_CONTENT")
 
 
 @pytest.mark.asyncio

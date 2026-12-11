@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 from mindroom.config.main import Config  # noqa: TC001
 from mindroom.constants import ROUTER_AGENT_NAME, RuntimePaths
 from mindroom.history.manual import resolve_manual_compaction_plan, schedule_compaction_before_next_reply
-from mindroom.history.types import HistoryScope
+from mindroom.history.types import HistoryScope, MidTurnCompactionRequest
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.context_scope import current_tool_call, get_tool_runtime_context
@@ -77,8 +77,7 @@ class CompactContextTools(Toolkit):
         if scope.kind == "agent" and scope.scope_id != ROUTER_AGENT_NAME and scope.scope_id not in config.agents:
             return "Error: Compaction is unavailable for this scope because the agent is no longer configured."
 
-        compaction_requests = call.context.compaction_requests if call is not None else None
-        if compaction_requests is not None:
+        if call is not None and (compaction_requests := call.context.compaction_requests) is not None:
             plan = resolve_manual_compaction_plan(
                 scope,
                 config,
@@ -91,7 +90,11 @@ class CompactContextTools(Toolkit):
             )
             if isinstance(plan, str):
                 return f"Error: Compaction is unavailable for this scope because {plan}."
-            compaction_requests[scope] = focus
+            queued = compaction_requests.get(scope, MidTurnCompactionRequest())
+            ids = queued.tool_call_ids
+            if (call_id := call.context.call_id) is not None and call_id not in ids:
+                ids = (*ids, call_id)
+            compaction_requests[scope] = MidTurnCompactionRequest(focus, ids)
             logger.info("Mid-turn compaction requested", agent=self._agent_name, scope=scope.key)
             return "Compaction will run now before the next model request in this scope."
 

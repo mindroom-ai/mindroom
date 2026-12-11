@@ -346,8 +346,9 @@ class ChatAdapter:
                 )
             raise failure from error
         parts = accumulator.parts
+        final_deltas = accumulator.finish()
         stop_reason = self._resolve_terminal_stop(parts)
-        for event in accumulator.finish():
+        for event in final_deltas:
             yield timer.output(event)
         # A stream assembles its tool calls from their pieces, so each is complete only now.
         for call in parts.tool_calls:

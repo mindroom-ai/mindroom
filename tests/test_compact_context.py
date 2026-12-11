@@ -25,6 +25,7 @@ from mindroom.history.summary_message import compaction_summary_message, is_scop
 from mindroom.history.types import (
     CompactionLifecycleFailure,
     HistoryScope,
+    MidTurnCompactionRequest,
     with_force_compaction,
     with_force_compaction_flag,
 )
@@ -230,7 +231,7 @@ async def test_compact_context_rejects_focus_that_exhausts_the_summary_budget(
     store = create_session_storage("test_agent", config, paths, execution_identity=identity)
     seed_session(store, _session("session-1", runs=[_completed_run("earlier", agent_id="test_agent")]))
     [function] = adapt_toolkit(CompactContextTools("test_agent", config, paths, identity)).functions
-    requests: dict[HistoryScope, str | None] = {}
+    requests: dict[HistoryScope, MidTurnCompactionRequest] = {}
     context = ToolCallContext(
         run_id="current",
         session_id="session-1",
@@ -246,7 +247,7 @@ async def test_compact_context_rejects_focus_that_exhausts_the_summary_budget(
 
     accepted = await run_tool_call(function, {"focus": "Keep checks"}, context, middleware=())
     assert "Compaction will run" in str(accepted.value)
-    assert requests == ({_AGENT_SCOPE: "Keep checks"} if mid_turn else {})
+    assert requests == ({_AGENT_SCOPE: MidTurnCompactionRequest("Keep checks")} if mid_turn else {})
     assert has_queued_force_compaction(store, "session-1") is not mid_turn
 
 
@@ -264,7 +265,7 @@ async def test_compact_context_accepts_long_focus_and_normalizes_whitespace(
     seed_session(store, _session("session-1", runs=[_completed_run("earlier", agent_id="test_agent")]))
     tool = CompactContextTools("test_agent", config, paths, identity)
     [function] = adapt_toolkit(tool).functions
-    requests: dict[HistoryScope, str | None] = {}
+    requests: dict[HistoryScope, MidTurnCompactionRequest] = {}
     context = ToolCallContext(
         run_id="current",
         session_id="session-1",
@@ -278,7 +279,7 @@ async def test_compact_context_accepts_long_focus_and_normalizes_whitespace(
     assert accepted.succeeded
     assert "Compaction will run" in str(accepted.value)
     if mid_turn:
-        assert requests == {_AGENT_SCOPE: long_focus}
+        assert requests == {_AGENT_SCOPE: MidTurnCompactionRequest(long_focus)}
     else:
         stored = store.load_session("session-1")
         assert stored is not None
@@ -288,7 +289,7 @@ async def test_compact_context_accepts_long_focus_and_normalizes_whitespace(
     assert blank.succeeded
     assert "Compaction will run" in str(blank.value)
     if mid_turn:
-        assert requests == {_AGENT_SCOPE: None}
+        assert requests == {_AGENT_SCOPE: MidTurnCompactionRequest()}
     else:
         stored = store.load_session("session-1")
         assert stored is not None
@@ -422,7 +423,7 @@ async def test_compact_context_warm_fork_succeeds_when_cold_xml_cannot_fit_exist
     focus = "Keep the benchmark numbers."
     tool = CompactContextTools("test_agent", config, runtime_paths, identity)
     [function] = adapt_toolkit(tool).functions
-    mid_turn_requests: dict[HistoryScope, str | None] = {}
+    mid_turn_requests: dict[HistoryScope, MidTurnCompactionRequest] = {}
     mid_turn_ctx = ToolCallContext(
         run_id="current",
         session_id="session-1",
@@ -432,7 +433,7 @@ async def test_compact_context_warm_fork_succeeds_when_cold_xml_cannot_fit_exist
     mid_turn_result = await run_tool_call(function, {"focus": focus}, mid_turn_ctx, middleware=())
     assert mid_turn_result.succeeded
     assert "Compaction will run now" in str(mid_turn_result.value)
-    assert mid_turn_requests == {_AGENT_SCOPE: focus}
+    assert mid_turn_requests == {_AGENT_SCOPE: MidTurnCompactionRequest(focus)}
 
     assert await tool.compact_context(focus=focus) == COMPACT_CONTEXT_SUCCESS
     reloaded = storage.load_session("session-1")
@@ -1269,7 +1270,9 @@ async def test_compact_context_with_delegation_compacts_on_parent_resume(
         assert paused.status is RunStatus.paused
         if not continued_runs:
             assert summary_mock.await_count == 0
-            assert self.compaction_requests == {HistoryScope(kind="agent", scope_id="coder"): None}
+            assert self.compaction_requests == {
+                HistoryScope(kind="agent", scope_id="coder"): MidTurnCompactionRequest(tool_call_ids=("call-compact",)),
+            }
         continued_runs.append(paused.run_id)
         return original_continue(self, paused, decisions)
 
@@ -1326,7 +1329,9 @@ def test_compact_context_stays_in_loop_and_detached_job_clears_compaction_reques
     assert approval_can_run_as_job(function, tool) is False
     assert wait_mode(job_tool, depth=0, context=runtime_context) == "native"
 
-    live_requests: dict[HistoryScope, str | None] = {_AGENT_SCOPE: "Stay focused"}
+    live_requests: dict[HistoryScope, MidTurnCompactionRequest] = {
+        _AGENT_SCOPE: MidTurnCompactionRequest("Stay focused"),
+    }
     job_call = JobCall(
         tool=job_tool,
         arguments={},
@@ -1340,7 +1345,7 @@ def test_compact_context_stays_in_loop_and_detached_job_clears_compaction_reques
     )
     detached = _detached(job_call)
     assert detached.context.compaction_requests is None
-    assert live_requests == {_AGENT_SCOPE: "Stay focused"}
+    assert live_requests == {_AGENT_SCOPE: MidTurnCompactionRequest("Stay focused")}
 
 
 @pytest.mark.asyncio
@@ -1390,7 +1395,7 @@ async def test_compact_context_validates_against_live_config(
     identity = _execution_identity()
     tool = CompactContextTools("test_agent", config, paths, identity)
     [function] = adapt_toolkit(tool, key="compact_context").functions
-    requests: dict[HistoryScope, str | None] | None = {} if same_turn else None
+    requests: dict[HistoryScope, MidTurnCompactionRequest] | None = {} if same_turn else None
     call = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None, compaction_requests=requests)
     runtime = replace(_member_runtime_context(config, paths), config_provider=lambda: live)
 
@@ -1403,7 +1408,7 @@ async def test_compact_context_validates_against_live_config(
         )
         assert not requests
     elif same_turn:
-        assert requests == {_AGENT_SCOPE: "Keep the result"}
+        assert requests == {_AGENT_SCOPE: MidTurnCompactionRequest("Keep the result")}
         assert result.value == "Compaction will run now before the next model request in this scope."
     else:
         assert result.value == COMPACT_CONTEXT_SUCCESS

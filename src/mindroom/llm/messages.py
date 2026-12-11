@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
+COMPACTION_STATUS_KEY = "compaction_status"
 CONTEXT_GAUGE_KEY = "context_budget"
 
 
@@ -82,6 +83,14 @@ def is_continuation_notice(message: Message) -> bool:
 def is_context_gauge_message(message: Message) -> bool:
     """Return whether this runtime notice is an appended context budget meter."""
     return message.meta.runtime_event == "notice" and f'<item key="{CONTEXT_GAUGE_KEY}"' in message.get_content_string()
+
+
+def is_compaction_status_message(message: Message) -> bool:
+    """Return whether this runtime notice reports the outcome of a requested compaction."""
+    return (
+        message.meta.runtime_event == "notice"
+        and f'<item key="{COMPACTION_STATUS_KEY}"' in message.get_content_string()
+    )
 
 
 def is_consumable_runtime_event(message: Message) -> bool:
@@ -441,12 +450,14 @@ def stored_tool_call(call_id: str, name: str | None, arguments: str) -> dict[str
 
 
 __all__ = [
+    "COMPACTION_STATUS_KEY",
     "CONTEXT_GAUGE_KEY",
     "MEDIA_FOLLOW_UP_TEXT",
     "PRUNED_MEDIA_FOLLOW_UP_TEXT",
     "Message",
     "ToolResultView",
     "included_in_summary_input",
+    "is_compaction_status_message",
     "is_consumable_runtime_event",
     "is_context_gauge_message",
     "is_continuation_notice",

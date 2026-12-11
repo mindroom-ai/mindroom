@@ -251,11 +251,9 @@ async def test_compaction_model_reload_updates_effective_budgets(
             assert after.summary_input_budget_tokens > before[name].summary_input_budget_tokens
         else:
             assert after.summary_input_budget_tokens == before[name].summary_input_budget_tokens
-            assert after.compaction_fallback_summary_input_budget_tokens is not None
-            assert before[name].compaction_fallback_summary_input_budget_tokens is not None
             assert (
-                after.compaction_fallback_summary_input_budget_tokens
-                > before[name].compaction_fallback_summary_input_budget_tokens
+                after.compaction_fallbacks[0].input_budget_tokens
+                > before[name].compaction_fallbacks[0].input_budget_tokens
             )
 
 

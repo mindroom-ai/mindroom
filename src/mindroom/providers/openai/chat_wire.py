@@ -18,7 +18,12 @@ from functools import cache
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.llm.errors import MALFORMED_TOOL_CALL, ProviderError, ProviderUnavailable
-from mindroom.llm.messages import is_context_gauge_message, tool_result_view, with_joined_system
+from mindroom.llm.messages import (
+    is_compaction_status_message,
+    is_context_gauge_message,
+    tool_result_view,
+    with_joined_system,
+)
 from mindroom.llm.provider import (
     STRUCTURED_OUTPUT_TOOL,
     ReasoningDelta,
@@ -123,6 +128,7 @@ class ChatTurnParts:
 
     content: str | None = None
     reasoning: str | None = None
+    refusal: str = ""
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     provider_data: dict[str, Any] = field(default_factory=dict)
     usage: MessageMetrics | None = None
@@ -356,17 +362,17 @@ def _chat_messages(
             and sent
             and sent[-1]["role"] == "tool"
             and not (message.images or message.audio or message.videos or message.files)
-            and is_context_gauge_message(message)
+            and (is_context_gauge_message(message) or is_compaction_status_message(message))
         ):
             # A user boundary can make the chat template discard earlier assistant reasoning.
-            if not (meter_text := message.get_content_string()):
+            if not (notice_text := message.get_content_string()):
                 continue
             content = sent[-1]["content"]
             if isinstance(content, str):
-                sent[-1]["content"] = f"{content}\n\n{meter_text}" if content else meter_text
+                sent[-1]["content"] = f"{content}\n\n{notice_text}" if content else notice_text
                 continue
             if isinstance(content, list):
-                sent[-1]["content"] = [*content, {"type": "text", "text": meter_text}]
+                sent[-1]["content"] = [*content, {"type": "text", "text": notice_text}]
                 continue
         sent.append(
             _chat_message(
@@ -806,6 +812,8 @@ class ChatStream:
             if isinstance(native, str) and native:
                 self.parts.native_finish_reason = native
             if delta is not None:
+                if delta.refusal:
+                    self.parts.refusal += delta.refusal
                 events.extend(self._add_content(chunk, delta.content))
                 if delta.tool_calls:
                     work = [
@@ -907,4 +915,6 @@ class ChatStream:
             self._calls[index]["function"]["arguments"] = "".join(parts)
         calls = [self._calls[index] for index in sorted(self._calls)]
         self.parts.tool_calls = _completed_tool_calls(calls)
+        if self.parts.refusal and not ((self.parts.content or "").strip() or self.parts.tool_calls):
+            self.parts.native_finish_reason = "refusal"
         return events

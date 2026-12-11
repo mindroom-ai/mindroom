@@ -40,7 +40,12 @@ if TYPE_CHECKING:
     from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.history.tool_output_lookup import ToolOutputReader
     from mindroom.history.turn_recorder import TurnRecorder
-    from mindroom.history.types import HistoryScope, ResolvedHistorySettings, ResolvedReplayPlan
+    from mindroom.history.types import (
+        HistoryScope,
+        MidTurnCompactionRequest,
+        ResolvedHistorySettings,
+        ResolvedReplayPlan,
+    )
     from mindroom.llm.events import RunEvent
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelRequest, ModelSelected
@@ -101,7 +106,7 @@ def resume_inputs(
     user_id: str | None,
     model_name: str,
     history_scope: HistoryScope | None,
-    compaction_requests: dict[HistoryScope, str | None] | None = None,
+    compaction_requests: dict[HistoryScope, MidTurnCompactionRequest] | None = None,
     tool_output_reader: ToolOutputReader | None = None,
 ) -> tuple[list[Message], Callable[[str], RunContext]]:
     """Return the resume request of ``paused`` where ``storage`` stores it, and the context of its resumed run.
@@ -140,7 +145,7 @@ def resume_from_session(
     persist: Persist[RunRecord],
     request_template: ModelRequest,
     model_name: str,
-    compaction_requests: dict[HistoryScope, str | None] | None = None,
+    compaction_requests: dict[HistoryScope, MidTurnCompactionRequest] | None = None,
     tool_output_reader: ToolOutputReader | None = None,
     prepare_wire: _PrepareWire | None = None,
 ) -> AsyncIterator[RunEvent]:
@@ -287,7 +292,7 @@ class ResumeRunner:
         )
 
     @cached_property
-    def _compaction_requests(self) -> dict[HistoryScope, str | None]:
+    def _compaction_requests(self) -> dict[HistoryScope, MidTurnCompactionRequest]:
         return {}
 
     @cached_property

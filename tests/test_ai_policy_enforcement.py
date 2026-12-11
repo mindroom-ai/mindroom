@@ -422,7 +422,7 @@ def test_load_summarizer_uses_reloaded_principal_caps(runtime_paths: RuntimePath
         )
         if blocked == "backup":
             assert summarizer.model.name == "primary"
-            assert summarizer.fallback is None
+            assert not summarizer.fallbacks
 
 
 @pytest.mark.asyncio

@@ -533,7 +533,7 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901
     Tries ``fork`` once on the first pass and falls back to XML only when the caller allows it.
     """
     scope = owner_scope(persisted_session)
-    state = ChunkState(summarizer.model, summarizer.fallback, fork=fork, fork_only=fork_only)
+    state = ChunkState(summarizer.model, summarizer.fallbacks, fork=fork, fork_only=fork_only)
     last_chunk: SummaryChunk | None = None
     previous_summary = current_summary_text(persisted_session)
     remaining = list(runs)

@@ -109,6 +109,7 @@ if TYPE_CHECKING:
 __all__ = [
     "PreparedScopeHistory",
     "compact_scope_now",
+    "compaction_failure_reason",
     "finalize_history_preparation",
     "history_budget_for_runs",
     "note_prepared_history_timing",
@@ -220,6 +221,7 @@ class _ScopeCompactionLifecycleResult:
 
     outcome: CompactionOutcome | None
     reply_outcome: CompactionReplyOutcome
+    failure_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -543,7 +545,15 @@ async def _maybe_run_on_demand_native_compaction(
     session = scope_context.session
     assert session is not None
     summary_before = session.summary
-    prefix_tokens, compact = attempt
+    prefix_tokens, compact_native = attempt
+
+    async def compact(
+        progress: _Progress | None,
+        complete: _Complete,
+        _on_model_attempt: Callable[[str], None],
+    ) -> CompactionOutcome:
+        return await compact_native(progress, complete)
+
     native_result = await run_scope_compaction_with_lifecycle(
         mode="auto",
         session_id=scope_context.session_id,
@@ -893,7 +903,15 @@ def history_budget_for_runs(runs: Sequence[AnyRunRecord], limit: int, identity: 
 
 type _Progress = Callable[[CompactionLifecycleProgress], Awaitable[None]]
 type _Complete = Callable[[CompactionOutcome], Awaitable[CompactionOutcome]]
-type _ScopeCompactor = Callable[[_Progress | None, _Complete], Awaitable[CompactionOutcome | None]]
+type _ScopeCompactor = Callable[
+    [_Progress | None, _Complete, Callable[[str], None]],
+    Awaitable[CompactionOutcome | None],
+]
+
+
+def compaction_failure_reason(error: BaseException) -> str:
+    """Return a short, redacted reason safe for lifecycle notices and the continuing model."""
+    return " ".join(redact_sensitive_text(failure_text(error), max_length=400).split()) or type(error).__name__
 
 
 async def run_scope_compaction_with_lifecycle(
@@ -930,10 +948,12 @@ async def run_scope_compaction_with_lifecycle(
     # Later events carry back the handle start returned, so they are reported only when it returned one.
     notices = lifecycle if notice_event_id is not None else None
 
-    # Progress events report the model that actually served each persisted
-    # chunk, so failure notices after a fallback switch name the fallback
-    # instead of the configured primary.
+    # Report the model that actually ran even if its chunk failed before any progress could be committed.
     serving_summary_model = execution_plan.compaction_model_name
+
+    def on_model_attempt(model_name: str) -> None:
+        nonlocal serving_summary_model
+        serving_summary_model = model_name
 
     async def _fail(status: CompactionLifecycleStatus, failure_reason: str) -> None:
         failure = CompactionLifecycleFailure(
@@ -944,7 +964,7 @@ async def run_scope_compaction_with_lifecycle(
             summary_model=serving_summary_model,
             status=status,
             duration_ms=_elapsed_ms(compaction_start),
-            failure_reason=redact_sensitive_text(failure_reason),
+            failure_reason=failure_reason,
             history_budget_tokens=history_budget,
         )
         await notify(notices, f"failure:{status}", lambda lifecycle: lifecycle.complete_failure(failure))
@@ -965,27 +985,29 @@ async def run_scope_compaction_with_lifecycle(
         return outcome
 
     try:
-        outcome = await compact(_progress if notices is not None else None, _complete)
+        outcome = await compact(_progress if notices is not None else None, _complete, on_model_attempt)
     except asyncio.CancelledError as error:
         # A cancel cuts the compaction short; it did not fail. An automatic one rides on its reply, whose ending
         # already tells it was cut short, so its entry stays running. A manual notice has no other ending.
         if not completed_successfully and mode == "manual":
-            await _fail("failed", failure_text(error))
+            await _fail("failed", compaction_failure_reason(error))
         raise
     except Exception as error:
         status: CompactionLifecycleStatus = "timeout" if is_summary_timeout(error) else "failed"
-        await _fail(status, failure_text(error))
+        reason = compaction_failure_reason(error)
+        await _fail(status, reason)
         logger.exception(
             "Compaction failed; continuing without compaction",
             session_id=session_id,
             scope=scope.key,
             mode=mode,
         )
-        return _ScopeCompactionLifecycleResult(outcome=None, reply_outcome=status)
+        return _ScopeCompactionLifecycleResult(outcome=None, reply_outcome=status, failure_reason=reason)
 
     if outcome is None:
-        await _fail("failed", "No compactable history remained.")
-        return _ScopeCompactionLifecycleResult(outcome=None, reply_outcome="failed")
+        reason = "No compactable history remained."
+        await _fail("failed", reason)
+        return _ScopeCompactionLifecycleResult(outcome=None, reply_outcome="failed", failure_reason=reason)
 
     return _ScopeCompactionLifecycleResult(outcome=outcome, reply_outcome="success")
 
@@ -1032,7 +1054,11 @@ async def _compact_stored_scope(
     storage, session, plan = context.storage, context.session, resolved_inputs.execution_plan
     assert session is not None
 
-    async def compact(progress: _Progress | None, complete: _Complete) -> CompactionOutcome | None:
+    async def compact(
+        progress: _Progress | None,
+        complete: _Complete,
+        on_model_attempt: Callable[[str], None],
+    ) -> CompactionOutcome | None:
         async def clear_and_complete(outcome: CompactionOutcome) -> CompactionOutcome:
             await _clear_manual_compaction_request(storage=storage, session=session, state=state)
             return await complete(outcome)
@@ -1052,6 +1078,7 @@ async def _compact_stored_scope(
                     scope=owner_scope(session),
                     on_usage=scope_usage_recorder(storage, session.session_id),
                     focus=state.compaction_focus,
+                    on_model_attempt=on_model_attempt,
                 ),
                 available_history_budget=history_budget,
                 max_summary_tokens=max_summary_tokens,
