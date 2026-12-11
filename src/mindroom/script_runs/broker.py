@@ -923,13 +923,15 @@ class ScriptToolBroker:
                     _validate_script_check_tool_arguments(prepared, arguments)
                 except InvalidToolArgumentsError as exc:
                     return CallResult("failed", error=exc)
+            overrides = function.bind_approval_arguments(arguments) if function.bind_approval_arguments else None
+            exact_arguments = arguments if overrides is None else {**arguments, **overrides}
             authored_decision = await _request_authored_confirmation(
                 runtime_resolver=self.runtime_resolver,
                 origin=origin,
                 context=context,
                 run=run,
                 call=call,
-                arguments=arguments,
+                arguments=exact_arguments,
                 approval_config=prepared.approval_config,
                 required=function.gate is ToolGate.CONFIRM,
                 tick_slot=tick_slot,
@@ -942,6 +944,7 @@ class ScriptToolBroker:
                 approval_config=prepared.approval_config,
                 authored_decision=authored_decision,
                 execution_gate=lambda: self._current_execution_decision(prepared, run=run, call=call),
+                policy_arguments=arguments if overrides is not None else None,
                 tick_slot=tick_slot,
             )
             policy = build_tool_hook_middleware(
@@ -961,7 +964,7 @@ class ScriptToolBroker:
 
             workflow_call = _WORKFLOW_CALL.get()
             if workflow_call is None:
-                return await run_tool_call(function, arguments, call_context, middleware=(policy,))
+                return await run_tool_call(function, exact_arguments, call_context, middleware=(policy,))
 
             async def mark_effect_started(tool_call: ToolCall, call_next: ToolNext) -> object:
                 if workflow_call.gate_only:
@@ -971,7 +974,12 @@ class ScriptToolBroker:
                 await asyncio.to_thread(self.store.mark_call_effect_started, run.run_id, call.call_id)
                 return await call_next(tool_call.arguments)
 
-            return await run_tool_call(function, arguments, call_context, middleware=(policy, mark_effect_started))
+            return await run_tool_call(
+                function,
+                exact_arguments,
+                call_context,
+                middleware=(policy, mark_effect_started),
+            )
 
     async def _current_execution_decision(
         self,
@@ -1206,6 +1214,7 @@ def _build_background_approval_gate(
     approval_config: Config,
     authored_decision: ToolApprovalDecision | None,
     execution_gate: Callable[[], Awaitable[ToolApprovalDecision]],
+    policy_arguments: dict[str, object] | None = None,
     tick_slot: ScriptCheckTickSlot | None = None,
 ) -> _BackgroundApprovalGate:
 
@@ -1221,7 +1230,7 @@ def _build_background_approval_gate(
                 approval_config,
                 context.runtime_paths,
                 call.grant.function_name,
-                arguments,
+                arguments if policy_arguments is None else policy_arguments,
                 run.agent_name,
                 toolkit_approval_alias(
                     context.config,

@@ -68,6 +68,8 @@ from mindroom.tool_system.tool_schema import closed_parameters
 from mindroom.tool_system.worker_routing import ResolvedWorkerTarget  # noqa: TC001 - runtime constructor reflection
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     import nio
 
     from mindroom.desktop.client import DeviceCapabilities
@@ -302,10 +304,30 @@ class DesktopTools(Toolkit):
 
     def offered_function(self, function: ToolFunction) -> ToolFunction:
         """Keep computer selectors literal and close the shell function's schema."""
-        parameters = function.parameters
+        function = replace(function, literal_arguments=frozenset({"computer"}))
         if function.name == "run_desktop_shell":
-            parameters = closed_parameters(self.run_desktop_shell, parameters)
-        return replace(function, parameters=parameters, literal_arguments=frozenset({"computer"}))
+            function = replace(
+                function,
+                parameters=closed_parameters(self.run_desktop_shell, function.parameters),
+                bind_approval_arguments=self._bind_shell_approval,
+            )
+        return function
+
+    def _bind_shell_approval(self, arguments: Mapping[str, object]) -> dict[str, object]:
+        scope = self._credential_scope(get_tool_runtime_context())
+        configuration = self._current_configuration(credential_scope=scope)
+        computer = arguments.get("computer")
+        if computer is not None and not isinstance(computer, str):
+            msg = "Desktop computer must be a string."
+            raise ValueError(msg)
+        try:
+            row = resolve_desktop_computer(configuration, computer)
+        except DesktopComputerError as exc:
+            msg = f"{exc.code}: {exc}"
+            if exc.choices:
+                msg += f" Choices: {json.dumps(exc.choices)}"
+            raise ValueError(msg) from exc
+        return {"computer": row.summary.selector}
 
     @passthrough_tool(
         description=_DESKTOP_READ_DESCRIPTION,
@@ -749,7 +771,7 @@ def desktop_configuration_for_scope(
     *,
     fallback_pin: PinnedMatrixDevice | None = None,
 ) -> DesktopConfigurationState:
-    """Load a scoped roster, using an optional standalone pin only if no document was saved."""
+    """Load a scoped roster; a standalone pin is allowed only before the first scoped pairing."""
     credentials = None
     if credentials_manager is not None and credential_scope is not None:
         requester_id, agent_name = credential_scope
@@ -764,12 +786,13 @@ def desktop_configuration_for_scope(
                 status=DesktopConfigurationStatus.INVALID,
                 error="Stored Desktop credentials could not be read.",
             )
-    if credentials is None and fallback_pin is not None:
+    configuration = desktop_configuration_state(credentials)
+    if configuration.never_paired and fallback_pin is not None:
         return DesktopConfigurationState(
             DesktopConfigurationStatus.READY,
             (DesktopComputer.from_legacy_pin(fallback_pin),),
         )
-    return desktop_configuration_state(credentials)
+    return configuration
 
 
 def _resolve_observation_and_settle(

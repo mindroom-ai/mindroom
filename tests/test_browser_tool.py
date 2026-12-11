@@ -5209,6 +5209,19 @@ async def test_desktop_target_resolves_paired_credentials_with_precedence_and_wo
     assert json.loads(result)["computer"]["device_id"] == "STATICDEV"
     assert request.await_args.args[0] == PinnedMatrixDevice("@static:example.org", "STATICDEV", "static-key")
 
+    # A pre-upgrade dashboard timeout setting does not mean a pairing was made or revoked.
+    seed_desktop_document(
+        credentials_manager,
+        {"timeout_seconds": 42, "_source": "ui"},
+        requester_id="@alice:example.org",
+        agent_name="routed_agent",
+    )
+    request.reset_mock()
+    result = await with_static.browser_read(action="tabs")
+    assert isinstance(result, str)
+    assert json.loads(result)["computer"]["device_id"] == "STATICDEV"
+    request.assert_awaited_once()
+
     # 2. Paired READY beats stale static YAML pin and preserves BrowserTools's own 90s timeout + routing_agent_name.
     seed_desktop_document(
         credentials_manager,

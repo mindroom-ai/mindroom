@@ -83,6 +83,7 @@ class DesktopConfigurationState:
     legacy_untargeted_ok: bool = False
     error: str | None = None
     legacy_timeout_seconds: float | None = None
+    never_paired: bool = False
 
     def require_valid(self) -> None:
         """Reject invalid data before resolving, listing, or modifying any device."""
@@ -132,7 +133,7 @@ def _parse_computer(row: object, *, legacy: bool = False) -> DesktopComputer:
 def desktop_configuration_state(credentials: object) -> DesktopConfigurationState:
     """Parse legacy flat pins and v2 documents, rejecting malformed or conflicting rows."""
     if credentials is None:
-        return DesktopConfigurationState(DesktopConfigurationStatus.SETUP_REQUIRED)
+        return DesktopConfigurationState(DesktopConfigurationStatus.SETUP_REQUIRED, never_paired=True)
     if not isinstance(credentials, dict):
         return DesktopConfigurationState(
             DesktopConfigurationStatus.INVALID,
@@ -155,6 +156,7 @@ def _parse_roster(credentials: dict[str, object]) -> DesktopConfigurationState:
             return DesktopConfigurationState(
                 DesktopConfigurationStatus.SETUP_REQUIRED,
                 legacy_timeout_seconds=desktop_timeout_seconds(credentials.get("timeout_seconds")),
+                never_paired=True,
             )
         return DesktopConfigurationState(
             DesktopConfigurationStatus.READY,

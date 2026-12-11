@@ -93,7 +93,13 @@ class ApprovalGrantScope:
     invoking_agent: str
 
 
-_ACTION_SCOPED_TOOLS = frozenset({"memory", "todo", "scheduler", "attachment"})
+_BUILTIN_ARGUMENT_SCOPES = {
+    "memory": ("memory", "action"),
+    "todo": ("todo", "action"),
+    "scheduler": ("scheduler", "action"),
+    "attachment": ("attachment", "action"),
+    "run_desktop_shell": ("desktop", "computer"),
+}
 _TOOLKIT_DISPATCH_SCOPED_ARGS: dict[tuple[str, str], str] = {
     ("file_generation", "generate_file"): "format",
     ("visualization", "create_chart"): "chart_type",
@@ -131,8 +137,8 @@ def _action_scoped_tool(
     tools: ToolRegistry | None,
     toolkit_name: str | None,
 ) -> tuple[str, str] | None:
-    if tool_name in _ACTION_SCOPED_TOOLS:
-        return tool_name, "action"
+    if (builtin_scope := _BUILTIN_ARGUMENT_SCOPES.get(tool_name)) is not None:
+        return builtin_scope
     candidates = None if toolkit_name is None else _candidate_toolkits(config, toolkit_name)
     if (
         candidates is not None
@@ -180,7 +186,11 @@ def grant_operation(
     if (action_scope := _action_scoped_tool(config, tool_name, tools=tools, toolkit_name=toolkit_name)) is not None:
         scope_owner, dispatch_arg = action_scope
         dispatch_value = arguments.get(dispatch_arg)
-        if not isinstance(dispatch_value, str) or not dispatch_value.strip():
+        if (
+            not isinstance(dispatch_value, str)
+            or not dispatch_value.strip()
+            or (dispatch_arg == "computer" and not dispatch_value.startswith("pair:"))
+        ):
             return None
         return ApprovalOperation(approval_binding(config), tool_name, scope_owner, dispatch_value.strip())
     return ApprovalOperation(approval_binding(config), tool_name)

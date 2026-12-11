@@ -419,10 +419,11 @@ def reserve_detached_card(
     expires_at_ns: int,
     card: ApprovalCardReservation,
     grant_scope: ApprovalGrantScope | None = None,
+    arguments_digest: str | None = None,
 ) -> bool:
     """Reserve one detached call with its card, or apply an active grant in the card's place.
 
-    A call already reserved reserves nothing more and still succeeds; a departed membership refuses.
+    An existing reservation is reused only if it still matches the supplied exact-argument digest, if any.
     """
     if card.tool_call_id != call.tool_call_id:
         msg = f"Detached approval delivery {card.delivery_id!r} changed exact-call identity"
@@ -442,8 +443,11 @@ def reserve_detached_card(
         toolkit_name=toolkit_name,
         approver_user_id=card.approver_user_id,
         expires_at_ns=expires_at_ns,
+        arguments_digest=arguments_digest,
     ):
-        return True
+        if arguments_digest is None:
+            return True
+        return approval_calls.detached_arguments_match(transaction, principal_id, call, arguments_digest)
     _reserve_card(
         transaction,
         principal_id,

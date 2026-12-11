@@ -20,7 +20,7 @@ from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.contacts.parties import party_name, resolve_target
 from mindroom.entity_resolution import owner_matrix_id
-from mindroom.event_journal.approval_calls import BackgroundApprovalDecision, CallKey
+from mindroom.event_journal.approval_calls import BackgroundApprovalDecision, CallKey, approval_arguments_digest
 from mindroom.event_journal.approval_cards import (
     TIMEOUT_REASON,
     ApprovalCardReservation,
@@ -429,11 +429,16 @@ class ApprovalManager:
                 expires_at_ns=expires_at_ns,
                 card=reservation,
                 grant_scope=grant_scope,
+                arguments_digest=approval_arguments_digest(arguments) if tool_name == "run_desktop_shell" else None,
             )
             if not reserved:
                 return BackgroundApprovalDecision(
                     status="denied",
-                    reason="Approval card could not be published in this room.",
+                    reason=(
+                        "Approval card could not be published or no longer matches this call."
+                        if tool_name == "run_desktop_shell"
+                        else "Approval card could not be published in this room."
+                    ),
                 )
             await self._publish_reserved_cards([delivery_id])
             while True:

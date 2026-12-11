@@ -44,7 +44,7 @@ def approval_calls_for_cli_pause(
                 tool_name=tool.tool_name,
                 invoking_agent=invoking_agent,
                 toolkit_name=paused.toolkit_owners.get((invoking_agent, tool.tool_name)),
-                arguments_digest=approval_arguments_digest(tool.tool_args),
+                arguments_digest=approval_arguments_digest(tool.exact_arguments),
                 expires_at_ns=0,
                 decision=ApprovalDecision.APPROVED if requirement.confirmation else ApprovalDecision.DENIED,
                 reason=tool.confirmation_note,
@@ -115,7 +115,7 @@ async def advance_cli_delegation(
         cli_call=CliApprovalCall(
             toolkit=binding.approval_toolkit,
             function=binding.key.function,
-            arguments=deepcopy(tool.tool_args or {}),
+            arguments=deepcopy(tool.exact_arguments or {}),
             call_id=tool.tool_call_id,
             parent_bash_call_id=parent_bash_call_id,
             requirements=paused.requirements,

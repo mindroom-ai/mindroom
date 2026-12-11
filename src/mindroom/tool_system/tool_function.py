@@ -166,6 +166,8 @@ class ToolFunction:
     managed_description: str | None = None
     nullable_optional_parameters: frozenset[str] = frozenset()
     literal_arguments: frozenset[str] = frozenset()
+    # Freeze mutable targets before asking for approval, while rules still see the supplied arguments.
+    bind_approval_arguments: Callable[[Mapping[str, object]], dict[str, object]] | None = None
     compat_parameters: frozenset[str] = frozenset()
     strict: bool | None = None
     gate: ToolGate | None = None
@@ -228,6 +230,8 @@ class ToolFunction:
         execution = ToolExecution(tool_call_id=call_id, tool_name=self.name, tool_args=arguments)
         if self.gate in CONFIRMATION_GATES:
             execution.requires_confirmation = True
+            if self.bind_approval_arguments is not None:
+                execution.approval_argument_overrides = self.bind_approval_arguments(arguments or {})
         if self.gate is ToolGate.DELEGATION:
             execution.external_execution_required = True
         if self.gate is ToolGate.POLICY:

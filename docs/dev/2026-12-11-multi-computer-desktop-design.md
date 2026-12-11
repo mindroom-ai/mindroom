@@ -45,12 +45,13 @@ resolver: exact `pair:<ref>`, then exact case-sensitive device ID, then
 case-insensitive whole label or whole hostname (including its short name).
 Ambiguous and explicit missing or blank selectors never fall back. Listing is
 local and never contacts a helper; `status` in `desktop_read` is a live request.
-Desktop Browser can still use a configured standalone YAML pin when no scoped document exists.
+Desktop Browser can still use a configured standalone YAML pin when the scoped document is absent or contains only valid legacy settings.
 An empty tombstone, unreadable or invalid document, or failed scoped selection never falls back to that pin.
 Desktop and desktop-Browser replies identify the chosen computer with the
 canonical selector, and recovery calls use that same selector. Shell reports it
 in metadata and errors, not in the stdout/stderr streams or saved output bytes.
 Sequence streams are independent for each exact Matrix pin.
+A shell approval presents and binds the exact `pair:<ref>` before it is granted; approval rules still evaluate the supplied arguments. Renaming a computer cannot redirect an approval, and removing or replacing its pairing requires a new call and approval.
 A managed Desktop shell job records the selected pairing generation before sending its first request, so removing or replacing that computer cancels its work without affecting jobs on other computers.
 
 ## Olm compatibility

@@ -42,6 +42,7 @@ __all__ = [
     "approval_arguments_digest",
     "delete_reply_calls",
     "deny_pending",
+    "detached_arguments_match",
     "detached_decision",
     "insert_detached",
     "insert_reply_generation",
@@ -262,15 +263,16 @@ def insert_detached(
     toolkit_name: str | None,
     approver_user_id: str,
     expires_at_ns: int,
+    arguments_digest: str | None = None,
 ) -> bool:
     """Insert one detached call after the run's earlier calls, returning whether it is new."""
     inserted = transaction.fetchone(
         """
         INSERT INTO approval_calls (
             owner_id, generation, tool_call_id, principal_id, owner_kind, call_ordinal,
-            tool_name, toolkit_name, invoking_agent, approver_user_id, expires_at_ns
+            tool_name, toolkit_name, invoking_agent, approver_user_id, expires_at_ns, arguments_digest
         )
-        SELECT ?, ?, ?, ?, ?, COALESCE(MAX(call_ordinal) + 1, 0), ?, ?, ?, ?, ?
+        SELECT ?, ?, ?, ?, ?, COALESCE(MAX(call_ordinal) + 1, 0), ?, ?, ?, ?, ?, ?
         FROM approval_calls WHERE owner_id = ? AND generation = ?
         ON CONFLICT (owner_id, generation, tool_call_id) DO NOTHING
         RETURNING tool_call_id
@@ -286,11 +288,26 @@ def insert_detached(
             invoking_agent,
             approver_user_id,
             expires_at_ns,
+            arguments_digest,
             call.owner_id,
             call.generation,
         ),
     )
     return inserted is not None
+
+
+def detached_arguments_match(transaction: Transaction, principal_id: str, call: CallKey, digest: str) -> bool:
+    """Verify a detached approval was reserved for these exact arguments."""
+    return (
+        transaction.fetchone(
+            """
+        SELECT 1 FROM approval_calls WHERE principal_id = ? AND owner_id = ?
+          AND generation = ? AND tool_call_id = ? AND arguments_digest = ?
+        """,
+            (principal_id, call.owner_id, call.generation, call.tool_call_id, digest),
+        )
+        is not None
+    )
 
 
 def detached_decision(transaction: Transaction, principal_id: str, call: CallKey) -> BackgroundApprovalDecision | None:

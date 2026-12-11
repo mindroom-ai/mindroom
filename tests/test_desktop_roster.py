@@ -16,6 +16,9 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from mindroom.agent_loop.run import decide_requirements
+from mindroom.agent_loop.tools import dispatch_tool_calls, plan_tool_batch
+from mindroom.approval.response import plan_approval_calls, timed_grant_operation
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.credentials.manager import (
     _ENCRYPTED_CREDENTIALS_MAGIC,
@@ -35,6 +38,7 @@ from mindroom.desktop.configuration import (
 from mindroom.desktop.credentials import load_desktop_credentials, mutate_desktop_computer, pair_desktop_computer
 from mindroom.desktop.pairing import DesktopPairingError, claim_desktop_pairing, create_desktop_pairing
 from mindroom.desktop.protocol import DesktopPairingMetadata, DesktopResponse, desktop_pairing_verification
+from mindroom.llm.runs import RunRecord, ToolExecution
 from mindroom.tool_jobs.authorization import authority_snapshot, locally_allowed
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_jobs.runtime import BackgroundOutcome
@@ -43,9 +47,12 @@ from mindroom.tool_system.context_scope import tool_runtime_context
 from mindroom.tool_system.invocation import parse_tool_arguments
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeContext
-from mindroom.tool_system.tool_function import ToolValue
+from mindroom.tool_system.tool_function import ToolGate, ToolValue
 from mindroom.tool_system.toolkits import toolkit_function
+from mindroom.turn_restrictions import TurnRestrictions
+from tests.agent_loop.helpers import context
 from tests.desktop_roster_helpers import seed_desktop_document
+from tests.fakes.scripted_model import tool_call
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.tool_job_helpers import job_owner, tool_job_runtime
 
@@ -478,6 +485,106 @@ async def test_offered_computer_selector_preserves_literal_null_words(
             send.assert_awaited_once()
             assert send.await_args.args[0].device_id == device_id
             send.reset_mock()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disconnect", [False, True], ids=["same-pairing", "disconnected"])
+async def test_desktop_shell_approval_survives_alias_move_without_retargeting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    disconnect: bool,
+) -> None:
+    """An approval shown while Office names A cannot authorize B, even after a restart."""
+    paths = test_runtime_paths(tmp_path)
+    manager = get_runtime_credentials_manager(paths)
+    seed_desktop_document(
+        manager,
+        {
+            **_TOMBSTONE,
+            "devices": [
+                {**_ROW, "label": "Office"},
+                {**_ROW, "device_id": "TWO", "pairing_ref": "second"},
+            ],
+        },
+        **_SCOPE,
+    )
+    config = validate_config_with_runtime(
+        {
+            "models": {"default": {"provider": "openai", "id": "test-model"}},
+            "agents": {"computer": {"display_name": "Computer", "role": "Test Desktop", "tools": []}},
+            "tool_approval": {
+                "rules": [
+                    {"match": "run_desktop_shell", "arguments": {"computer": "Office"}, "action": "require_approval"},
+                ],
+            },
+        },
+        paths,
+    )
+    send = AsyncMock(return_value=DesktopResponse("request", "session", True, result={"exit_code": 0}))
+    monkeypatch.setattr(
+        "mindroom.custom_tools.desktop_shell.desktop_response_router",
+        lambda _: SimpleNamespace(request=send),
+    )
+    monkeypatch.setattr("mindroom.approval.response.human_gate", lambda *_args, **_kwargs: None)
+    desktop = DesktopTools(credentials_manager=manager)
+    live_context = Mock(
+        spec=ToolRuntimeContext,
+        **_SCOPE,
+        client=object(),
+        runtime_paths=paths,
+        turn_restrictions=TurnRestrictions(),
+        tool_output_paths=False,
+    )
+    with tool_runtime_context(live_context):
+        function = toolkit_function(desktop, "run_desktop_shell")
+        assert function is not None
+        batch = plan_tool_batch(
+            [tool_call("run_desktop_shell", "shell-1", args="pwd", computer="Office")],
+            {function.name: replace(function, gate=ToolGate.POLICY)},
+            calls_so_far=0,
+            max_tool_calls_per_turn=None,
+            entity="computer",
+            failing_tools={},
+        )
+        (call,) = batch.planned
+        plan = await plan_approval_calls(
+            [(call.execution, "computer")],
+            config=config,
+            runtime_paths=paths,
+            requester_id=_USER,
+            toolkit_owners={("computer", function.name): "desktop"},
+            room_id="!room:example.org",
+            thread_id=None,
+        )
+        (approval,) = plan.calls
+        assert approval.decision is None  # The alias-specific rule matched the original input.
+        assert plan.tools[0].exact_arguments == {"args": "pwd", "computer": "pair:first"}
+        grant = timed_grant_operation(config, plan.tools[0], approval, runtime_paths=paths)
+        assert grant is not None
+        assert "pair:first" in grant.key
+        mutate_desktop_computer(manager, **_SCOPE, target=("ONE", "first"), update_label=not disconnect)
+        mutate_desktop_computer(manager, **_SCOPE, target=("TWO", "second"), update_label=True, label="Office")
+
+        restored = ToolExecution.from_dict(call.execution.to_dict())
+        record = RunRecord(run_id="run", session_id="session", agent_id="computer", tools=[restored])
+        decide_requirements(record, approved=[approval], denied={}, external_results={})
+        restored.requires_confirmation = False
+        events = [
+            event
+            async for event in dispatch_tool_calls(
+                [replace(call, function=function, execution=restored)],
+                run=context(),
+                middleware=(),
+            )
+        ]
+    if disconnect:
+        send.assert_not_awaited()
+        assert events
+        assert restored.result is not None
+        assert "new call for approval" in restored.result
+    else:
+        send.assert_awaited_once()
+        assert send.await_args.args[0].device_id == "ONE"
 
 
 @pytest.mark.asyncio

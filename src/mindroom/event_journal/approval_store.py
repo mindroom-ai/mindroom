@@ -91,6 +91,7 @@ class ApprovalStore(PrincipalRows):
         expires_at_ns: int,
         card: ApprovalCardReservation,
         grant_scope: ApprovalGrantScope | None = None,
+        arguments_digest: str | None = None,
     ) -> bool:
         """Atomically reserve one detached call and its card, or apply an active grant in the card's place."""
         return await self._write(
@@ -105,6 +106,7 @@ class ApprovalStore(PrincipalRows):
             expires_at_ns=expires_at_ns,
             card=card,
             grant_scope=grant_scope,
+            arguments_digest=arguments_digest,
         )
 
     async def detached_decision(self, call: CallKey) -> BackgroundApprovalDecision | None:

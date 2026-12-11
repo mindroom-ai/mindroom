@@ -386,9 +386,12 @@ def plan_tool_batch(
         if is_goal_start(function) and (refusal := _goal_start_refusal(function, arguments or {}, len(tool_calls))):
             calls.append(_refused(call_id, function.name, refusal, arguments, counts=True))
             continue
-        calls.append(
-            PlannedCall(function=function, execution=function.planned_execution(call_id, arguments), index=index),
-        )
+        try:
+            execution = function.planned_execution(call_id, arguments)
+        except ValueError as exc:
+            calls.append(_refused(call_id, function.name, str(exc), arguments, counts=True))
+            continue
+        calls.append(PlannedCall(function=function, execution=execution, index=index))
     return ToolBatch(calls=tuple(calls), refused_for_failures=tuple(refused_for_failures))
 
 
@@ -525,7 +528,7 @@ async def _run_call(
         interval=_PROGRESS_FLUSH_SECONDS,
     ) as report:
         with tool_progress_reporter(report), track_tool_output_writes(enabled=read_only) as output_writes:
-            outcome = await execute_tool_call(call.function, execution.tool_args, context, middleware=middleware)
+            outcome = await execute_tool_call(call.function, execution.exact_arguments, context, middleware=middleware)
         # Once execution returns, cancellation of the final display scan must not erase its outcome.
         execution.read_only = read_only and not (
             outcome.is_error or output_writes.started or outcome.saved_output is not None

@@ -30,6 +30,7 @@ from mindroom.shell.output import (
 from mindroom.shell.policy import shell_args_to_command, shell_call_timeout
 from mindroom.tool_jobs.control import current_job_id
 from mindroom.tool_jobs.instances import get_background_runtime
+from mindroom.tool_system.context_scope import current_tool_call
 from mindroom.tool_system.output_files import ToolOutputFileHandled, current_tool_output_file_request
 from mindroom.tool_system.progress import report_tool_metadata, report_tool_progress
 
@@ -515,6 +516,30 @@ class _DesktopShellRunner:
         return self._format_finished(has_more=has_more, tail=tail)
 
 
+def _select_shell_computer(
+    configuration: DesktopConfigurationState,
+    computer: str | None,
+    *,
+    chat: bool,
+) -> DesktopComputer:
+    call = current_tool_call()
+    approved = call is not None and call.context.human_approved
+    if approved and (not isinstance(computer, str) or not computer.strip().startswith("pair:")):
+        msg = "This approval did not identify an exact Desktop pairing. Submit a new call for approval."
+        raise _DesktopShellError(msg)
+    try:
+        return resolve_desktop_computer(configuration, computer)
+    except DesktopComputerError as exc:
+        if exc.choices:
+            report_tool_metadata(code=exc.code, computers=exc.choices)
+            detail = f"{exc.code}: {exc} Choices: {json.dumps(exc.choices)}"
+        else:
+            detail = desktop_setup_error(configuration.error, chat=chat)
+        if approved:
+            detail = f"[{computer}] {detail} Submit a new call for approval if you want to use a different pairing."
+        raise _DesktopShellError(detail) from exc
+
+
 async def run_desktop_shell_command(
     *,
     args: str | list[str],
@@ -531,16 +556,9 @@ async def run_desktop_shell_command(
     output_request = current_tool_output_file_request()
     has_output_path = output_request is not None and output_request.path is not None
     try:
-        row = resolve_desktop_computer(configuration, computer)
-    except DesktopComputerError as exc:
-        if exc.choices:
-            report_tool_metadata(code=exc.code, computers=exc.choices)
-        detail = (
-            f"{exc.code}: {exc} Choices: {json.dumps(exc.choices)}"
-            if exc.choices
-            else desktop_setup_error(configuration.error, chat=credential_scope is not None)
-        )
-        return _not_started(f"Error: {detail}", has_output_path=has_output_path)
+        row = _select_shell_computer(configuration, computer, chat=credential_scope is not None)
+    except _DesktopShellError as exc:
+        return _not_started(f"Error: {exc}", has_output_path=has_output_path)
     report_tool_metadata(computer=row.receipt())
     identifier = f"[{row.summary.selector}]"
     if context is None:

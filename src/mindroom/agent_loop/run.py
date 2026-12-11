@@ -312,7 +312,7 @@ def decide_requirements(
         raise ValueError(msg)
     for call in approved:
         tool = requirements[call.tool_call_id].tool_execution
-        if tool.tool_name != call.tool_name or not call.binds_arguments(tool.tool_args):
+        if tool.tool_name != call.tool_name or not call.binds_arguments(tool.exact_arguments):
             msg = f"Approved call {call.tool_call_id!r} no longer matches the paused call; retry the request"
             raise ValueError(msg)
     for call in approved:

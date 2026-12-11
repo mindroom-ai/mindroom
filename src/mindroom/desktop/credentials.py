@@ -77,7 +77,7 @@ def _locked_desktop_roster(
     *,
     requester_id: str,
     agent_name: str,
-) -> Iterator[tuple[CredentialsManager, DesktopConfigurationState, bool]]:
+) -> Iterator[tuple[CredentialsManager, DesktopConfigurationState]]:
     store = _desktop_credentials_manager(credentials_manager, requester_id=requester_id, agent_name=agent_name)
     # Do not lock the replaceable document inode or anything in a worker workspace.
     lock_path = store.get_credentials_path(_DESKTOP_SERVICE).with_suffix(".lock")
@@ -85,8 +85,7 @@ def _locked_desktop_roster(
         saved = store.read_saved_credentials(_DESKTOP_SERVICE)
         state = desktop_configuration_state(saved)
         state.require_valid()
-        fresh = saved is None or (not state.devices and "v" not in saved)
-        yield store, state, fresh
+        yield store, state
 
 
 def _write_roster(store: CredentialsManager, devices: list[DesktopComputer], *, legacy: bool = False) -> None:
@@ -109,7 +108,7 @@ def pair_desktop_computer(
 ) -> DesktopComputer:
     """Confirm and publish a pairing under its requester-agent lock, without any Matrix I/O."""
     manager = get_runtime_credentials_manager(runtime_paths)
-    with _locked_desktop_roster(manager, requester_id=requester_id, agent_name=agent_name) as (store, state, fresh):
+    with _locked_desktop_roster(manager, requester_id=requester_id, agent_name=agent_name) as (store, state):
         with confirm_desktop_pairing(
             runtime_paths,
             requester_id=requester_id,
@@ -124,7 +123,7 @@ def pair_desktop_computer(
             alias = DesktopPairingMetadata.from_content(metadata.to_content()) if metadata else DesktopPairingMetadata()
             devices, row = _upsert_desktop_computer(state, pending, alias)
         # The token is now consumed. If file publication fails, a new setup code is required.
-        _write_roster(store, devices, legacy=fresh)
+        _write_roster(store, devices, legacy=state.never_paired)
         return row
 
 
@@ -184,7 +183,6 @@ def mutate_desktop_computer(
     with _locked_desktop_roster(credentials_manager, requester_id=requester_id, agent_name=agent_name) as (
         store,
         state,
-        _fresh,
     ):
         devices = list(state.devices)
         if target is None and not update_label:
