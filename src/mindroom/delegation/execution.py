@@ -544,11 +544,13 @@ async def _stop_before_approved_tools(
         except DelegationPendingError:
             continue
         limit, shared = stop
-        reason, status = "Child stopped at its cost limit before executing approved tools.", "cancelled"
         break
     else:
         limit, shared = None, False
+    if limit is None:
         reason, status = "Could not verify child spend before executing approved tools.", "failed"
+    else:
+        reason, status = "Child stopped at its cost limit before executing approved tools.", "cancelled"
     if job_stopped_by_shutdown():
         raise asyncio.CancelledError
     settled = await interrupt_child(

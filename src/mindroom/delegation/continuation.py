@@ -209,6 +209,7 @@ async def _refuse_paused(
             config=config,
             runtime_paths=runtime_paths,
             reason=refusal.reason,
+            status=refusal.status,
             budget_stop=refusal.limit,
             workflow_budget_stop=refusal.workflow_scope,
             undispatched_call_ids=confirmation_call_ids(run),

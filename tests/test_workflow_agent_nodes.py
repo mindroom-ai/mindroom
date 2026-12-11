@@ -694,7 +694,12 @@ async def test_outcome_that_the_node_could_not_take_is_given_back_to_its_job(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("read", "diagnostic"),
-    [("fails", "The session store is locked."), ("finds nothing", "The agent's turn left no record of how it ended.")],
+    [
+        ("sqlite", "The session store is locked."),
+        ("postgres", "The session store connection failed."),
+        ("identity", "Delegation session contains an outcome outside its requester identity"),
+        ("missing", "The agent's turn left no record of how it ended."),
+    ],
 )
 async def test_agent_whose_record_cannot_be_read_after_it_wrote_is_not_run_again(
     stack: WorkflowStack,
@@ -707,11 +712,13 @@ async def test_agent_whose_record_cannot_be_read_after_it_wrote_is_not_run_again
     A read that failed took nothing from the job, whose outcome stays the next reader's; a record that is not there
     is the job's whole outcome, which the node has taken.
     """
+    errors: dict[str, type[Exception]] = {"sqlite": sqlite3.OperationalError, "identity": RuntimeError}
+    if read == "postgres":
+        errors[read] = pytest.importorskip("psycopg").OperationalError
 
     async def unreadable(*_args: object, **_options: object) -> None:
-        if read == "fails":
-            msg = "The session store is locked."
-            raise sqlite3.OperationalError(msg)
+        if read in errors:
+            raise errors[read](diagnostic)
 
     monkeypatch.setattr(agent_nodes, "read_child_run", unreadable)
     stack.context.config.models["default"].pricing = ModelPricing(input=1, output=1)
@@ -729,9 +736,12 @@ async def test_agent_whose_record_cannot_be_read_after_it_wrote_is_not_run_again
     )
     await stack.until(lambda: not (stack.engine._runs.get(stack.run_id) and stack.engine._runs[stack.run_id].tasks))
     waited = await stack.jobs.wait(stack.node_job("@0").job_id, owner=stack.context.execution_identity, depth=0)
-    assert (waited.claim is not None, waited.job.consumed) == (True, read == "finds nothing")
+    assert (waited.claim is not None, waited.job.consumed) == (True, read == "missing")
     await stack.jobs.release_wait(waited.job.job_id, waited.claim)
     unknown_spend = [{"cost_usd": 0.000014, "cost_unknown": True, "provider_calls": []}]
+    if read == "identity":
+        # A snapshot cannot stand in for a record that failed its identity check.
+        unknown_spend = [{"cost_usd": None, "cost_unknown": True}]
     assert stack.tree_usage_entries() == unknown_spend
     await stack.end_attempt(ScriptRunState.FAILED)
     await stack.resume(stack.run_id)

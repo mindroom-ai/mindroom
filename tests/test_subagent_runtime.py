@@ -724,6 +724,7 @@ async def test_a_stopped_subagent_job_continues_only_for_a_synced_bot_and_a_prov
     )
     try:
         await runtime.recover()
+        coordinator._recovered = True
         # Membership resolves and the bot has not synced, then the bot synced and membership resolves again.
         for synced, state in ((False, "pending"), (False, "member"), (True, "pending")):
             bot.first_sync_complete, membership.state = synced, state
@@ -771,6 +772,7 @@ async def test_a_stopped_subagent_job_that_cannot_continue_leaves_the_published_
     )
     try:
         await runtime.recover()
+        coordinator._recovered = True
         # Its bot has not synced yet, so the job waits, listed.
         await coordinator._reconcile()
         assert [listed["job_id"] for listed in bot.client.room_put_state.await_args.kwargs["content"]["jobs"]] == [
@@ -817,6 +819,7 @@ async def test_a_stopped_subagent_job_whose_requesters_access_stays_unresolved_e
     )
     try:
         await runtime.recover()
+        coordinator._recovered = True
         await coordinator._reconcile()
         assert [waiting.job_id for waiting in runtime.awaiting_continuation()] == [job.job_id]
         monkeypatch.setattr(runtime_module, "_ACCESS_WAIT_SECONDS", 0)

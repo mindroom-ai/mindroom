@@ -34,6 +34,11 @@ if TYPE_CHECKING:
 
 __all__ = ["BudgetRecovery"]
 
+_UNVERIFIED_APPROVAL = NodeAdmissionRefusal(
+    "Could not verify child spend before reopening its approval card.",
+    status="failed",
+)
+
 
 class BudgetRecovery:
     """The engine's live budget registrations and the admission fence for its agent jobs."""
@@ -256,7 +261,7 @@ class BudgetRecovery:
             ):
                 return await self._refuse(run, budget, cap_parent, limit)
         if child is not None and child.status == "paused":
-            return await self._admit_paused(run, node, child, budget, cap_parent)
+            return await self._admit_paused(run, node, child, budget, parent, scope)
         return NodeAdmission(budget, cap_parent)
 
     async def _admit_paused(
@@ -266,21 +271,33 @@ class BudgetRecovery:
         child: DelegationChild,
         budget: RunCostBudget | None,
         parent: str | None,
+        scope: str | None,
     ) -> NodeAdmission | NodeAdmissionRefusal:
+        cap_parent = scope or parent
+        key = child.delegation_id
         # An uncapped workflow can still have a capped paused turn. This ledger is only for the check.
-        if budget is None and child.max_cost_usd is not None:
-            budget = RunCostBudget(child.max_cost_usd, child_budget_fraction=1)
-            runtime = self.engine.agents()
-            if runtime is None:
-                msg = "The workflow or agent runtime is not ready to continue its job."
-                raise DelegationPendingError(msg)
-            summary = await asyncio.to_thread(self.store.usage_summary, run.run_id)
-            for checkpoint in await runtime.budget_checkpoints(node, summary) or []:
-                if checkpoint.key == child.delegation_id:
-                    checkpoint.restore(budget, None, None)
-        if budget is not None and (limit := budget.child_admission_limit(child.delegation_id)).remaining_usd <= 0:
-            return await self._refuse(run, budget, child.delegation_id, limit)
-        return NodeAdmission(budget, parent)
+        check_budget = budget
+        if check_budget is None:
+            if child.max_cost_usd is None:
+                return NodeAdmission(None, cap_parent)
+            check_budget = RunCostBudget(child.max_cost_usd, child_budget_fraction=1)
+            parent = scope = None
+        elif (limit := check_budget.child_admission_limit(key)).remaining_usd <= 0:
+            return await self._refuse(run, check_budget, key, limit)
+        if (runtime := self.engine.agents()) is None:
+            msg = "The workflow or agent runtime is not ready to continue its job."
+            raise DelegationPendingError(msg)
+        summary = await asyncio.to_thread(self.store.usage_summary, run.run_id)
+        if (checkpoints := await runtime.budget_checkpoints(node, summary)) is None:
+            return _UNVERIFIED_APPROVAL
+        relevant = checkpoints if budget is not None else [cp for cp in checkpoints if cp.key == key]
+        for checkpoint in relevant:
+            checkpoint.restore(check_budget, parent, scope)
+        if budget is not None and (limit := budget.child_admission_limit(cap_parent)).remaining_usd <= 0:
+            return await self._refuse(run, budget, cap_parent, limit, shared=True)
+        if (limit := check_budget.child_admission_limit(key)).remaining_usd <= 0:
+            return await self._refuse(run, check_budget, key, limit)
+        return _UNVERIFIED_APPROVAL if any(cp.unreadable for cp in relevant) else NodeAdmission(budget, cap_parent)
 
     def _require_runtime(self, job_id: str | None) -> None:
         if job_id is not None and (

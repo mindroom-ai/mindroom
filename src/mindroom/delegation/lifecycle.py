@@ -250,19 +250,21 @@ class ChildRunObservation:
         response: RunRecord,
         config: Config,
         paths: RuntimePaths,
-    ) -> tuple[BudgetLimit, bool] | None:
+    ) -> tuple[BudgetLimit | None, bool] | None:
         """Meter a paused workflow turn after restoring its receipts, without consuming a wrap-up."""
         budget = current_run_cost_budget()
         if self.child.workflow_run_id is None or budget is None:
             return None
         # This prices all provider legs, including predecessors whose usage was not on the paused row.
-        await price_child(self.child, response, config, paths, strict_predecessors=True)
+        _, _, unreadable = await _price_child(self.child, response, config, paths, strict_predecessors=True)
         if self.caller_budget is not None:
             shared = budget.child_admission_limit(self.caller_budget_key)
             if shared.remaining_usd <= 0:
                 return shared, True
         limit = budget.child_admission_limit(self.child.delegation_id)
-        return (limit, False) if limit.remaining_usd <= 0 else None
+        if limit.remaining_usd <= 0:
+            return limit, False
+        return (None, False) if unreadable else None
 
     def owns(self, record: AnyRunRecord | None) -> TypeGuard[RunRecord]:
         """Return whether a record is of the child's current run and session, the run this context streams."""
@@ -635,11 +637,20 @@ async def price_child(
     response: RunRecord,
     config: Config,
     paths: RuntimePaths,
-    *,
-    strict_predecessors: bool = False,
 ) -> tuple[tuple[int, int] | None, float | None]:
     """Set the turn's cost from its attempts and received subagents, returning its own usage for the activity feed."""
+    tokens, own_usd, _ = await _price_child(child, response, config, paths, strict_predecessors=False)
+    return tokens, own_usd
 
+
+async def _price_child(
+    child: DelegationChild,
+    response: RunRecord,
+    config: Config,
+    paths: RuntimePaths,
+    *,
+    strict_predecessors: bool,
+) -> tuple[tuple[int, int] | None, float | None, bool]:
     def storage() -> ConversationStore:
         return open_child_storage(
             delegation_storage_config(config, child.storage_bindings),
@@ -679,7 +690,7 @@ async def price_child(
         observation.earlier_calls = earlier_calls or ()
         if budget is not None:
             budget.record_spend(child.delegation_id, own_usd, is_child=True, unknown=own_unknown)
-    return tokens, own_usd
+    return tokens, own_usd, earlier_calls is None
 
 
 def child_own_usage(
@@ -1581,6 +1592,7 @@ class NodeAdmissionRefusal:
     reason: str
     limit: BudgetLimit | None = None
     workflow_scope: bool = False
+    status: Literal["cancelled", "failed"] = "cancelled"
 
 
 async def workflow_node_admission(child: DelegationChild, job_id: str) -> NodeAdmission | NodeAdmissionRefusal:

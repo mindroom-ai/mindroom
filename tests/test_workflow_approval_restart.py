@@ -20,13 +20,14 @@ from mindroom.approval import manager as approval_manager
 from mindroom.budgets.run_budget import lookup_workflow_budget_binding
 from mindroom.delegation import continuation, recovery
 from mindroom.delegation.background import delegation_child
+from mindroom.delegation.lifecycle import child_own_usage
 from mindroom.delegation.recovery import read_child_run
 from mindroom.delegation.state import child_card_id
 from mindroom.event_journal.approval_calls import CallKey, tool_job_run_id
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.event_journal.opening import _event_journal_sqlite_path
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
-from mindroom.tool_jobs.runtime import JobRecoveryBlockedError
+from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
 from tests.fakes.scripted_model import answer, calls, tool_call, usage
@@ -206,21 +207,27 @@ async def test_cold_job_recovery_defers_a_locked_approval_checkpoint(
     before, job_id = cards.saved(), gated.node_job("@0").job_id
     await gated.kill(recover_jobs=False)
 
-    with monkeypatch.context() as patch:
-        patch.setattr(recovery, "probe_child_storage", Mock(side_effect=sqlite3.OperationalError("database is locked")))
-        with pytest.raises(JobRecoveryBlockedError, match="checkpoint is temporarily unavailable"):
-            await gated.jobs.recover()
-
-    assert cards.saved() == before
-    await gated.jobs.recover()
-    assert [job.job_id for job in gated.jobs.awaiting_continuation()] == [job_id]
-    assert await cards.decision("held") is None
-    gated.child_script(answer("sent"))
-    await gated.continue_agents()
-    assert await gated.recover() == [gated.run_id]
-    await cards.decide("held")
-    assert await gated.result("@0", "agent", _PROMPT) == "sent"
-    assert gated.counting_tool.lines == ["approved"]
+    # Use a fresh managed coordinator, not the harness's pre-registered runtime.
+    coordinator = replace(gated.coordinator)
+    paths = gated.context.runtime_paths
+    error = sqlite3.OperationalError("database is busy")
+    error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+    locked = Mock(side_effect=error)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(recovery, "probe_child_storage", locked)
+            await coordinator.sync()
+            await gated.until(lambda: locked.call_count >= 2)  # The worker also tried while it was busy.
+            assert get_background_runtime(paths) is None
+            assert cards.saved() == before
+        coordinator.runtime.changed.set()
+        await gated.until(lambda: get_background_runtime(paths) is coordinator.runtime)
+        [job] = coordinator.runtime.awaiting_continuation()
+        assert (job.job_id, job.status) == (job_id, "awaiting_approval")
+        assert cards.saved() == before
+        assert gated.counting_tool.lines == []
+    finally:
+        await coordinator.stop()
 
 
 async def _stopped(stack: WorkflowStack, stop: str) -> None:
@@ -230,6 +237,26 @@ async def _stopped(stack: WorkflowStack, stop: str) -> None:
     # The job that goes on with its paused turn never reads as working: a stop right now finds it waiting again.
     assert stack.node_job("@0").status == "awaiting_approval"
     assert await stack.recover() == [stack.run_id]
+
+
+@pytest.mark.asyncio
+async def test_capped_approval_continues_with_readable_unpriced_usage(gated: WorkflowStack) -> None:
+    """An unpriced checkpoint does not prevent reopening or executing a capped approval."""
+    run = gated.store.get_run(gated.run_id)
+    gated.store.update_run(run.run_id, run.epoch, max_cost_usd=1.0)
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    gated.child_script(calls(tool_call("append", "held", line="approved"), metrics=usage(400_000, 0)))
+    await gated.submit("@0", "agent", _PROMPT)
+    await gated.until(lambda: cards.asked == ["held"] and _node(gated).waiting_on == "approval")
+    paused = await _paused_run(gated)
+    assert paused is not None
+    assert child_own_usage(paused, gated.context.config) == ((400_000, 0), None, True)
+
+    await _stopped(gated, "graceful")
+    gated.child_script(answer("sent"))
+    await cards.decide("held")
+    assert await gated.result("@0", "agent", _PROMPT) == "sent"
+    assert gated.counting_tool.lines == ["approved"]
 
 
 @pytest.mark.asyncio

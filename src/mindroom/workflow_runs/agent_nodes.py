@@ -30,6 +30,7 @@ from mindroom.delegation.lifecycle import (
     DelegationPendingError,
     NodeAdmissionRefusal,
     authorize_delegation,
+    checkpoint_read_errors,
     child_own_usage,
     child_terminal_answer,
     delegation_cost_limit,
@@ -215,6 +216,7 @@ class BudgetCheckpoint:
     own_posted: bool
     receipts_posted: bool
     retained_receipts_usd: float | None = None
+    unreadable: bool = False
 
     def restore(self, budget: RunCostBudget, parent: str | None, scope: str | None) -> None:
         """Restore only charges absent from the durable spend floor."""
@@ -296,6 +298,7 @@ class AgentRuntime:
                     own_posted,
                     sub_key in posted,
                     retained_receipts_usd=retained_receipts_usd,
+                    unreadable=record is None,
                 ),
             )
         return checkpoints
@@ -837,7 +840,7 @@ async def _read_claimed_job(
     except BaseException as exc:
         # A failed read does not acknowledge the outcome. The authorized job snapshot can still price a lower bound.
         await runtime.jobs.release_wait(job.job_id, claim)
-        if isinstance(exc, OSError | sqlite3.DatabaseError):
+        if isinstance(exc, checkpoint_read_errors()):
             logger.exception("workflow_agent_outcome_unreadable", run_id=node.run_id, key=node.key)
             usage = unreadable_turn_usage(node, child=delegation_child(job), attempt=_final_attempt(job, run, node))
             if job.status in ("cancelled", "failed") and job.adapter.get(_WORKFLOW_TIMED_OUT_KEY) is True:

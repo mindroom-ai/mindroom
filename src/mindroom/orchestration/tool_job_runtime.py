@@ -296,6 +296,7 @@ class ToolJobRuntimeCoordinator:
     _runtime: ToolJobRuntime | None = field(default=None, init=False)
     _task: asyncio.Task[None] | None = field(default=None, init=False)
     _initialized: bool = field(default=False, init=False)
+    _recovered: bool = field(default=False, init=False)
     _journal: EventJournalStore | None = field(default=None, init=False)
     _publisher: JobStatePublisher = field(default_factory=JobStatePublisher, init=False)
     # Follow-ups this process admitted for jobs still waiting to be reported, which later passes leave alone.
@@ -614,10 +615,18 @@ class ToolJobRuntimeCoordinator:
                 error = self._task.exception()
                 if error is not None:
                     logger.error("Tool job worker stopped; restarting", error=str(error))
-            await runtime.recover()
-            register_background_runtime(self.runtime_paths, runtime)
+            try:
+                await self._recover(runtime)
+            except JobRecoveryBlockedError:
+                logger.warning("Tool job recovery blocked; retrying in worker")
             self._task = asyncio.create_task(self._run(), name="tool_job_worker")
         runtime.changed.set()
+
+    async def _recover(self, runtime: ToolJobRuntime) -> None:
+        if not self._recovered:
+            await runtime.recover()
+            self._recovered = True
+            register_background_runtime(self.runtime_paths, runtime)
 
     async def quiesce(self) -> None:
         """Stop the worker and execution while live response owners finish their receipts."""
@@ -658,7 +667,7 @@ class ToolJobRuntimeCoordinator:
             self._follow_up_known.clear()
             self._sent_notice_revisions.clear()
             self._follow_up_known_runtime = None
-            self._initialized = False
+            self._initialized = self._recovered = False
 
     async def _run(self) -> None:
         next_retention = 0.0
@@ -677,6 +686,7 @@ class ToolJobRuntimeCoordinator:
     async def _reconcile(self) -> None:
         """Stop revoked work, continue what a restart stopped, publish live jobs, and admit follow-ups."""
         runtime = self.runtime
+        await self._recover(runtime)
         await runtime.cancel_revoked(
             grant_snapshot=self._revocation_snapshot if self.stable_config_snapshots else None,
             cache_allowed=_cache_revocation_grant,
