@@ -324,7 +324,8 @@ class _RequestAttempt:
             self.reported.observe(replace(event, usage=replace(event.usage)))
             self.unmetered_work = False
             if not self.reported.sums_attempts:
-                call = self._snapshot(sink, identity, model_name, self.reported.received)
+                # Price the counters in this live-only report without assuming a transport interruption.
+                call = self._snapshot(sink, identity, model_name, self.reported.received, outcome="completed")
                 return replace(event, in_flight_call=call)
         elif isinstance(event, TurnCompleted):
             self.outcome = "completed"
@@ -356,6 +357,9 @@ class _RequestAttempt:
         identity: ModelIdentity,
         model_name: str,
         usage: MessageMetrics | None,
+        *,
+        outcome: ProviderCallOutcome,
+        cost_unknown: bool = False,
     ) -> ProviderCall | None:
         if sink is None or self.provider_attempt_id is None:
             return None
@@ -370,9 +374,9 @@ class _RequestAttempt:
             started_at=self.started_at,
             duration_ms=(monotonic() - self.started_monotonic) * 1000,
             time_to_first_token_ms=self.time_to_first_token_ms,
-            outcome=self.outcome,
+            outcome=outcome,
             tokens=usage.tokens if usage is not None else None,
-            cost_unknown=self.unmetered_work or (self.outcome == "completed" and self.reported.pending is not None),
+            cost_unknown=cost_unknown,
         )
 
     async def finish(
@@ -386,10 +390,15 @@ class _RequestAttempt:
         active_log_path, self.active_log_path = self.active_log_path, None
         try:
             received = self.reported.received
-            if (
-                sink is not None
-                and (call := self._snapshot(sink, inner.identity, log.model_name, received)) is not None
-            ):
+            call = self._snapshot(
+                sink,
+                inner.identity,
+                log.model_name,
+                received,
+                outcome=self.outcome,
+                cost_unknown=self.unmetered_work or (self.outcome == "completed" and self.reported.pending is not None),
+            )
+            if sink is not None and call is not None:
                 sink.record(call)
             # Preserve the request log's historical no-usage marker for all-zero reports.
             usage = received if received is not None and received.reported else None

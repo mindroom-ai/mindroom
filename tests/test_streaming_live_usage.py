@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -29,6 +30,7 @@ from mindroom.delegation.cost import SubagentCost, receive_subagent_cost, receiv
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
 from mindroom.history.types import PreparedHistoryState
 from mindroom.live_frames.publisher import LivePublisher
+from mindroom.llm.errors import ProviderUnavailable
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelIdentity, TextDelta, TurnCompleted, UsageReported
@@ -1455,51 +1457,57 @@ async def test_mid_stream_stop_without_usage_on_followup_request_preserves_prior
 
 
 @pytest.mark.asyncio
-async def test_live_stream_prices_the_in_flight_attempt_before_it_settles(tmp_path: Path) -> None:
-    """Each report supersedes the previous one; only the final attempt belongs in retained telemetry."""
+@pytest.mark.parametrize("interrupted", [False, True], ids=["completed", "interrupted"])
+async def test_live_stream_prices_the_in_flight_attempt_before_it_settles(tmp_path: Path, *, interrupted: bool) -> None:
+    """Live reports account for all their counters; only a genuine interruption leaves the settled cost unknown."""
     config = streaming_metadata_config(tmp_path, priced=True)
     config.models["default"].pricing = ModelPricing(
         input=1,
         output=1,
         tiers=[ModelPricingTier(above_input_tokens=100_000, input=5, output=5)],
     )
+
+    async def disconnect() -> None:
+        msg = "transport disconnected"
+        raise ProviderUnavailable(msg, provider="OpenAI")
+
+    end = [TextDelta("Partial"), Await(disconnect)] if interrupted else answer("Done", usage(120_000, 2000))
     model = pipeline_provider(
         ScriptedModel(
-            [
-                [
-                    UsageReported(usage(120_000, 0), final=False),
-                    UsageReported(usage(120_000, 1000), final=False),
-                    *answer("Done", usage(120_000, 2000)),
-                ],
-            ],
+            [[UsageReported(usage(120_000, 0), final=False), UsageReported(usage(120_000, 1000), final=False), *end]],
             identity=ModelIdentity(provider="OpenAI", id="gpt-primary"),
         ),
     )
     record = RunRecord(run_id="r", session_id="s", metrics=RunMetrics())
     progress = ReplyAiRunProgress()
-    amounts = []
+    samples = []
 
     def sample(state: LoopState) -> None:
         progress.update_from_run(config, model_name="default", record=state.record, messages=state.messages)
-        amounts.append((progress.payload() or {})["cost"]["usd"])
-        if state.request_index == 0:
-            assert not record.provider_calls
+        payload = progress.payload() or {}
+        samples.append((payload["cost"]["usd"], "cost_unknown" in payload, len(record.provider_calls)))
 
-    async for _ in run_model_loop(
-        model,
-        [Message(role="user", content="hi")],
-        PreparedTools(functions={}),
-        record=record,
-        run=RunContext(run_id="r", session=UnstoredSession("s")),
-        hooks=LoopHooks(on_usage_updated=sample),
-        max_tool_calls_per_turn=None,
-        request_template=EMPTY_REQUEST,
-    ):
-        pass
+    with pytest.raises(ProviderUnavailable, match="transport disconnected") if interrupted else nullcontext():
+        async for _ in run_model_loop(
+            model,
+            [Message(role="user", content="hi")],
+            PreparedTools(functions={}),
+            record=record,
+            run=RunContext(run_id="r", session=UnstoredSession("s")),
+            hooks=LoopHooks(on_usage_updated=sample),
+            max_tool_calls_per_turn=None,
+            request_template=EMPTY_REQUEST,
+        ):
+            pass
 
-    assert amounts == ["0.6", "0.605", "0.61", "0.61"]
+    assert samples[:2] == [("0.6", False, 0), ("0.605", False, 0)]
     [settled] = record.provider_calls
-    assert settled.tokens == usage(120_000, 2000).tokens
+    if interrupted:
+        assert samples[2:] == [("0.605", True, 1)]
+        assert (settled.outcome, settled.tokens) == ("interrupted", usage(120_000, 1000).tokens)
+    else:
+        assert samples[2:] == [("0.61", False, 0), ("0.61", False, 1)]
+        assert (settled.outcome, settled.tokens) == ("completed", usage(120_000, 2000).tokens)
 
 
 @pytest.mark.asyncio

@@ -133,7 +133,6 @@ __all__ = [
     "bot_in_room",
     "budget_for_child_admission",
     "caller_grants_child",
-    "child_own_usage",
     "child_run_context",
     "child_steering_before_request_hook",
     "child_steering_continue_hook",
@@ -157,6 +156,7 @@ __all__ = [
     "report_child_approval_wait",
     "reported_context_peak",
     "reserve_child_turn",
+    "retained_child_own_usage",
     "running_child_id",
     "running_child_run",
     "settle_child_response",
@@ -584,13 +584,13 @@ async def finish_child_turn(
     return await finish_child_record(child, config=config, runtime_paths=runtime_paths)
 
 
-async def price_child(
+async def retained_child_own_usage(
     child: DelegationChild,
     response: RunRecord,
     config: Config,
     paths: RuntimePaths,
-) -> tuple[tuple[int, int] | None, float | None]:
-    """Set the turn's cost from its attempts and received subagents, returning its own usage for the activity feed."""
+) -> tuple[tuple[int, int] | None, float | None, bool]:
+    """Price a retained child turn with the calls of the named predecessor runs in its session."""
 
     def storage() -> ConversationStore:
         return open_child_storage(
@@ -600,7 +600,17 @@ async def price_child(
         )
 
     earlier_calls = await prior_provider_calls(storage, child.session_id, response.metadata, include_members=False)
-    tokens, own_usd, own_unknown = child_own_usage(response, config, earlier_calls=earlier_calls)
+    return _child_own_usage(response, config, earlier_calls=earlier_calls)
+
+
+async def price_child(
+    child: DelegationChild,
+    response: RunRecord,
+    config: Config,
+    paths: RuntimePaths,
+) -> tuple[tuple[int, int] | None, float | None]:
+    """Set the turn's cost from its attempts and received subagents, returning its own usage for the activity feed."""
+    tokens, own_usd, own_unknown = await retained_child_own_usage(child, response, config, paths)
     # Keep the larger receipt subtotal: a crash can leave either the snapshot or the run row behind.
     received = SubagentCost.from_metadata(response.metadata)
     costs = (child.subagents_cost_usd, received.usd)
@@ -615,7 +625,7 @@ async def price_child(
     return tokens, own_usd
 
 
-def child_own_usage(
+def _child_own_usage(
     record: RunRecord,
     config: Config,
     *,
@@ -648,7 +658,7 @@ def _record_child_spend(
     record: RunRecord,
     config: Config,
 ) -> None:
-    _, cost, unknown = child_own_usage(record, config, earlier_calls=observation.earlier_calls)
+    _, cost, unknown = _child_own_usage(record, config, earlier_calls=observation.earlier_calls)
     budget.record_spend(observation.child.delegation_id, cost, is_child=True, unknown=unknown)
 
 
@@ -825,7 +835,7 @@ def _publish_usage(observation: ChildRunObservation, config: Config) -> None:
     if observation.owns(record):
         _publish(
             observation.child.delegation_id,
-            lambda feed: feed.usage(*child_own_usage(record, config, earlier_calls=observation.earlier_calls)[:2]),
+            lambda feed: feed.usage(*_child_own_usage(record, config, earlier_calls=observation.earlier_calls)[:2]),
         )
 
 
