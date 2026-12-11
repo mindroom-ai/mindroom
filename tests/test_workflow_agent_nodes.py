@@ -739,7 +739,7 @@ async def test_agent_whose_record_cannot_be_read_after_it_wrote_is_not_run_again
             "cost_usd": 0.000014,
             "cost_unknown": True,
             "_budget_callers": [],
-            **({"delegation_id": delegation_child(waited.job).delegation_id} if read == "finds nothing" else {}),
+            "delegation_id": delegation_child(waited.job).delegation_id,
         },
     ]
     assert stack.tree_usage_entries() == unknown_spend
