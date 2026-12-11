@@ -336,6 +336,8 @@ class ReactiveTriggerService:
         """Stop admitting new ticks and diagnostic wakes before shutdown awaits."""
         self._script_checks_stopped = True
         self._script_check_poll_requested = False
+        if self._script_check_poller is not None:
+            self._script_check_poller.close_admission()
 
     async def stop_script_checks(self) -> None:
         """Stop scheduling new script_check ticks, cancel active poller tasks, and drain runner cleanup."""

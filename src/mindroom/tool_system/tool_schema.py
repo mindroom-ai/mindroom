@@ -111,6 +111,10 @@ def closed_parameters(entrypoint: Callable[..., Any], parameters: Mapping[str, A
     return {**parameters, "required": required, "additionalProperties": False}
 
 
+class WorkerToolArgumentsError(RuntimeError):
+    """The tool worker's argument boundary rejected the call before entering the tool body."""
+
+
 def is_tool_signature_error(error: Exception, entrypoint: Callable[..., Any]) -> bool:
     """Tell whether validation rejected this entrypoint, not a helper called from its body."""
     return isinstance(error, ValidationError) and vars(error).get(_REJECTED_ENTRYPOINT) is inspect.unwrap(entrypoint)
@@ -279,6 +283,7 @@ def _inlined(node: Any, definitions: dict[str, Any], active: frozenset[str]) -> 
 
 
 __all__ = [
+    "WorkerToolArgumentsError",
     "closed_parameters",
     "is_tool_signature_error",
     "nullable_optional_parameters",

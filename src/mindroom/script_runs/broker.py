@@ -70,6 +70,7 @@ from mindroom.tool_system.tool_function import (
     turn_restrictions_refusal,
 )
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
+from mindroom.tool_system.tool_schema import WorkerToolArgumentsError
 from mindroom.tool_system.toolkit_connections import (
     RetainedToolkitCleanups,
     run_toolkit_lifecycle,
@@ -843,7 +844,11 @@ class ScriptToolBroker:
     ) -> dict[str, object]:
         if run.run_kind == "script_check" and result.invalid_arguments:
             assert result.error is not None
-            detail = InvalidToolArgumentsError.from_unexpected_keyword(function.parameters, arguments, result.error)
+            detail = (
+                result.error
+                if isinstance(result.error, WorkerToolArgumentsError)
+                else InvalidToolArgumentsError.from_unexpected_keyword(function.parameters, arguments, result.error)
+            )
             return {
                 "kind": INVALID_TOOL_ARGUMENTS_KIND,
                 "message": sanitize_failure_text(f"{function.name}: {detail or InvalidToolArgumentsError()}"),

@@ -9,6 +9,7 @@ import hashlib
 import json
 import symtable
 from dataclasses import dataclass
+from itertools import accumulate
 from typing import TYPE_CHECKING, Any, Literal, NoReturn
 
 from mindroom.approval.tool_approval import tool_may_require_approval
@@ -239,7 +240,13 @@ def _validate_defined_names(source_text: str, tree: ast.Module) -> None:
     ):
         return
 
-    module = symtable.symtable(source_text, "<script_check>", "exec")
+    annotations: list[ast.expr] = []
+    loads = [
+        node
+        for node in _walk_without_annotations(tree, annotations)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+    ]
+    module = symtable.symtable(_without_annotation_expressions(source_text, annotations), "<script_check>", "exec")
     defined = (
         set(dir(builtins))
         | SCRIPT_CHECK_RUNTIME_GLOBALS
@@ -267,20 +274,15 @@ def _validate_defined_names(source_text: str, tree: ast.Module) -> None:
             if symbol.is_referenced() and symbol.is_global():
                 referenced.add(name)
 
-    if missing := referenced - defined:
-        loads = (
-            (node.lineno, node.col_offset, node.id)
-            for node in _walk_without_annotations(tree)
-            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in missing
-        )
-        if first := min(loads, default=None):
-            line, _, name = first
-            similar = difflib.get_close_matches(name, sorted(defined), n=1, cutoff=0.75)
-            hint = f"Did you mean {similar[0]!r}?" if similar else f"If it is a module, add `import {name}`."
-            _reject(f"Line {line}: undefined name {name!r}. {hint} Pre-bound globals: json, state, tool.")
+    missing = referenced - defined
+    if first := min(((node.lineno, node.col_offset, node.id) for node in loads if node.id in missing), default=None):
+        line, _, name = first
+        similar = difflib.get_close_matches(name, sorted(defined), n=1, cutoff=0.75)
+        hint = f"Did you mean {similar[0]!r}?" if similar else f"If it is a module, add `import {name}`."
+        _reject(f"Line {line}: undefined name {name!r}. {hint} Pre-bound globals: json, state, tool.")
 
 
-def _walk_without_annotations(tree: ast.Module) -> Iterator[ast.AST]:
+def _walk_without_annotations(tree: ast.Module, annotations: list[ast.expr]) -> Iterator[ast.AST]:
     pending: list[ast.AST] = [tree]
     while pending:
         node = pending.pop()
@@ -291,11 +293,33 @@ def _walk_without_annotations(tree: ast.Module) -> Iterator[ast.AST]:
                 or (field == "returns" and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)))
                 or (field == "value" and isinstance(node, ast.TypeAlias))
             ):
+                if isinstance(value, ast.expr):
+                    annotations.append(value)
                 continue
             if isinstance(value, ast.AST):
                 pending.append(value)
             elif isinstance(value, list):
                 pending.extend(child for child in value if isinstance(child, ast.AST))
+
+
+def _without_annotation_expressions(source: str, annotations: list[ast.expr]) -> str:
+    # CPython 3.13 can count names inside local annotations as global references. Replace only the
+    # annotation expressions so symbol analysis sees the original bindings but none of those references.
+    if not annotations:
+        return source
+    text = source.encode("utf-8")
+    offsets = list(accumulate(map(len, text.splitlines(keepends=True)), initial=0))
+    parts: list[bytes] = []
+    previous_end = 0
+    for node in sorted(annotations, key=lambda item: (item.lineno, item.col_offset)):
+        assert node.end_lineno is not None
+        assert node.end_col_offset is not None
+        start = offsets[node.lineno - 1] + node.col_offset
+        end = offsets[node.end_lineno - 1] + node.end_col_offset
+        parts.extend((text[previous_end:start], b"None"))
+        previous_end = end
+    parts.append(text[previous_end:])
+    return b"".join(parts).decode("utf-8")
 
 
 def _ensure_json_str_keys(value: object, *, label: str) -> None:

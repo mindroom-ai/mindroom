@@ -43,7 +43,7 @@ from mindroom.tool_system.tool_function import (
     tool_outcome,
 )
 from mindroom.tool_system.tool_hooks import run_sync_tool_entrypoint
-from mindroom.tool_system.tool_schema import is_tool_signature_error
+from mindroom.tool_system.tool_schema import WorkerToolArgumentsError, is_tool_signature_error
 from mindroom.tool_system.toolkits import StreamCollector, model_arguments
 
 if TYPE_CHECKING:
@@ -339,7 +339,8 @@ async def run_tool_call(
         with bind_current_tool_call(call), tool_runtime_model_context(context.model_name):
             value = await _run_chain(call, middleware)
     except Exception as error:
-        return CallResult("failed", error=error, invalid_arguments=is_tool_signature_error(error, function.entrypoint))
+        rejected = isinstance(error, WorkerToolArgumentsError) or is_tool_signature_error(error, function.entrypoint)
+        return CallResult("failed", error=error, invalid_arguments=rejected)
     return _call_result(value)
 
 

@@ -113,6 +113,7 @@ from mindroom.tool_system.settings import (
     sanitize_tool_init_overrides,
     validate_authored_tool_entry_overrides,
 )
+from mindroom.tool_system.tool_access import InvalidToolArgumentsError
 from mindroom.tool_system.tool_environment import ToolEnvironment, collected_tool_environment
 from mindroom.tool_system.tool_function import (
     OUTPUT_PATH_ARGUMENT,
@@ -120,6 +121,7 @@ from mindroom.tool_system.tool_function import (
     ToolValue,
     normalize_output_path_argument,
 )
+from mindroom.tool_system.tool_schema import is_tool_signature_error
 from mindroom.tool_system.toolkits import requires_connect, toolkit_function
 from mindroom.tool_system.worker_media import serialize_worker_tool_result
 from mindroom.tool_system.worker_proxy_client import EXECUTE_KEEPALIVE_SECONDS, to_json_compatible
@@ -142,6 +144,7 @@ from mindroom.workers.backends.local import (
     local_worker_state_paths_for_root,
 )
 from mindroom.workers.protocol import (
+    INVALID_ARGUMENTS_METADATA,
     WORKER_PROTOCOL_VERSION,
     CancelRequest,
     CancelResponse,
@@ -1450,6 +1453,14 @@ async def _invoke_resolved_entrypoint(
         except OAuthConnectionRequired as exc:
             return _oauth_connection_required_response(prepared, exc)
         except Exception as exc:
+            if is_tool_signature_error(exc, entrypoint):
+                detail = InvalidToolArgumentsError.from_unexpected_keyword({}, prepared.kwargs, exc)
+                return ExecuteResponse(
+                    ok=False,
+                    error=str(detail or InvalidToolArgumentsError()),
+                    failure_kind="tool",
+                    metadata={INVALID_ARGUMENTS_METADATA: True},
+                )
             logger.warning(
                 "sandbox_tool_execution_failed",
                 tool_name=prepared.tool_name,

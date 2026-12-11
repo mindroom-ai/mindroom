@@ -38,9 +38,11 @@ from mindroom.tool_system.progress import (
     structured_result_requested,
 )
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue, tool_outcome
+from mindroom.tool_system.tool_schema import WorkerToolArgumentsError
 from mindroom.workers.in_flight import acquire_worker_in_flight
 from mindroom.workers.models import WorkerHandle, normalize_sandbox_runner_api_root, worker_api_endpoint
 from mindroom.workers.protocol import (
+    INVALID_ARGUMENTS_METADATA,
     WORKER_PROTOCOL_VERSION,
     CancelRequest,
     ExecuteRequest,
@@ -351,6 +353,12 @@ def _checked_worker_answer[Answer: ExecuteResponse | SaveAttachmentResponse | Vi
         error=error,
         failure_kind=answer.failure_kind,
     )
+    if (
+        isinstance(answer, ExecuteResponse)
+        and answer.failure_kind == "tool"
+        and (answer.metadata or {}).get(INVALID_ARGUMENTS_METADATA) is True
+    ):
+        raise WorkerToolArgumentsError(error)
     raise RuntimeError(error)
 
 

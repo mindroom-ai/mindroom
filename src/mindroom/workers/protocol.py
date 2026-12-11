@@ -23,6 +23,7 @@ from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, WorkerScope
 
 __all__ = [
+    "INVALID_ARGUMENTS_METADATA",
     "WORKER_PROTOCOL_VERSION",
     "CallEnvironment",
     "CancelRequest",
@@ -66,6 +67,9 @@ __all__ = [
 # A wire model change bumps this, except an opt-in field declared with ``exclude_if``;
 # `tests/test_worker_protocol_schema.py` pins each version's schema.
 WORKER_PROTOCOL_VERSION = 18
+
+# On a failed ExecuteResponse, only the worker's argument boundary sets this flag.
+INVALID_ARGUMENTS_METADATA = "invalid_arguments"
 
 FailureKind = Literal["tool", "worker"]
 

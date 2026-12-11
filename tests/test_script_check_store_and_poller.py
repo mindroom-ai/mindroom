@@ -7,6 +7,7 @@ import hashlib
 import re
 import sqlite3
 from contextlib import closing
+from threading import Event
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -351,6 +352,8 @@ def test_validate_source_reports_missing_import_at_runtime_reference() -> None:
         "def check():\n    y = 1\n    def inner():\n        nonlocal y\n        global x\n        x = y\n    inner()\n    return x",
         "class C:\n    x = 1\n    y = x\n    def method(self): return self.y\ndef check(): return C().method()",
         "from __future__ import annotations\ntype X = Unknown\nx: X\ndef check() -> Later: return agent('coder')",
+        "def helper():\n    from datetime import datetime\n    return datetime.now()\n"
+        "def check():\n    résumé = None; last_seen: (\n        datetime\n    )\n    return helper()",
         "from helpers import *\ndef check(): return from_helpers()",
         "def check():\n    globals()['dynamic'] = 1\n    return dynamic",
     ],
@@ -1145,6 +1148,48 @@ async def test_script_check_poller_two_owners_non_blocking_admission(tmp_path: P
     await asyncio.wait_for(a2_started.wait(), timeout=2.0)
     release_a2.set()
     await asyncio.wait_for(tasks_3[0], timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_script_check_shutdown_fences_pending_scan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A due-rule scan that finishes during shutdown cannot admit another task."""
+    paths = _paths(tmp_path, allow_local=True)
+    store = ReactiveTriggerStore(paths)
+    store.create_trigger(_sc_rule("pending"), initial_script_check_checkpoint=_sc_cp(next_poll_at=0.0))
+    config = _cfg(paths, allow_local=True)
+    runner = AsyncMock(return_value=ScriptCheckTickOutcome(status="ok"))
+    service = ReactiveTriggerService(
+        runtime_paths=paths,
+        config_provider=lambda: config,
+        bots=dict,
+        memberships=AgentReplyMembershipIndex(),
+        store=store,
+        script_check_runner=runner,
+    )
+    scan_started = asyncio.Event()
+    release_scan = Event()
+    loop = asyncio.get_running_loop()
+    scan = store.list_due_script_check_triggers
+
+    def paused_scan(**kwargs: Any) -> list[tuple[ReactiveTriggerRecord, ScriptCheckCheckpoint]]:  # noqa: ANN401
+        due = scan(**kwargs)
+        loop.call_soon_threadsafe(scan_started.set)
+        assert release_scan.wait(timeout=5.0)
+        return due
+
+    monkeypatch.setattr(store, "list_due_script_check_triggers", paused_scan)
+    try:
+        async with asyncio.TaskGroup() as tasks:
+            poll = tasks.create_task(service._poll_script_checks_once())
+            try:
+                await asyncio.wait_for(scan_started.wait(), timeout=3.0)
+                service.close_script_check_admission()
+            finally:
+                release_scan.set()
+        assert poll.result() == 0
+        runner.assert_not_awaited()
+    finally:
+        await service.stop()
 
 
 @pytest.mark.asyncio

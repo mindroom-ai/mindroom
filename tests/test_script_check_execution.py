@@ -30,6 +30,7 @@ from pydantic import TypeAdapter
 from structlog.testing import capture_logs
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.api.sandbox_runner import PreparedSandboxRunnerExecuteRequest, _invoke_resolved_entrypoint
 from mindroom.api.script_gateway import bind_script_tool_broker, serve_script_gateway_listener
 from mindroom.api.script_gateway import router as script_gateway_router
 from mindroom.approval.tool_approval import BackgroundScriptToolOrigin, ToolApprovalDecision
@@ -83,9 +84,11 @@ from mindroom.script_runs.worker_client import ScriptWorkerClient
 from mindroom.shell.supervisor import _ShellSupervisorManager
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.tool_function import ToolFunction, ToolGate
+from mindroom.tool_system.toolkits import toolkit_function
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.turn_restrictions import SCRIPT_CHECK_WRITE_CAPABILITY, TurnRestrictions
 from mindroom.workers.backend import WorkerStartTimeoutError
+from mindroom.workers.protocol import ExecuteRequest
 from tests.access_schema_support import joined_member_state_response
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.runtime_fixture_helpers import (
@@ -124,6 +127,7 @@ def _script_ctx(
     allow_local: bool = False,
     worker_tools: list[str] | None = None,
     worker_backend: str | None = None,
+    worker_proxy_url: str | None = None,
 ) -> ToolRuntimeContext:
     env = {"MATRIX_HOMESERVER": "https://example.org", "MATRIX_SERVER_NAME": "example.org"}
     if allow_local:
@@ -131,6 +135,8 @@ def _script_ctx(
     if worker_backend is not None:
         env["MINDROOM_WORKER_BACKEND"] = worker_backend
         env["MINDROOM_SCRIPT_GATEWAY_URL"] = "http://127.0.0.1:8765"
+    if worker_proxy_url is not None:
+        env["MINDROOM_SANDBOX_PROXY_URL"] = worker_proxy_url
     paths = resolve_primary_runtime_paths(
         config_path=tmp_path / "config.yaml",
         storage_path=tmp_path / "data",
@@ -305,6 +311,7 @@ async def _live_harness(
     hook_registry: HookRegistry | None = None,
     runtime: ScriptCheckRuntime = "worker",
     worker_tools: list[str] | None = None,
+    worker_proxy_url: str | None = None,
 ) -> AsyncIterator[SimpleNamespace]:
     if runtime == "monty":
         pytest.importorskip("pydantic_monty")
@@ -316,6 +323,7 @@ async def _live_harness(
         hook_registry=hook_registry,
         allow_local=runtime == "worker",
         worker_tools=worker_tools,
+        worker_proxy_url=worker_proxy_url,
     )
     send_log: list[dict[str, Any]] = []
     bot, memberships = _FakeBot(ctx, send_log=send_log), AgentReplyMembershipIndex()
@@ -584,11 +592,51 @@ async def test_watch_script_posts_sanitized_unexpected_keyword_failure(tmp_path:
         assert secret not in content["body"]
 
 
-@pytest.mark.parametrize("runtime", [pytest.param("worker", marks=_LINUX_ONLY), "monty"])
+@pytest.fixture
+def feed_tool_worker(monkeypatch: pytest.MonkeyPatch) -> list[ExecuteRequest]:
+    """Run the worker's validation and result serialization behind the real proxy's HTTP transport."""
+    requests: list[ExecuteRequest] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/execute")
+        wire = ExecuteRequest.model_validate_json(request.content)
+        requests.append(wire)
+        toolkit = _FeedToolkit(["a", "b"])
+        entrypoint = toolkit_function(toolkit, wire.function_name)
+        assert entrypoint is not None
+        prepared = PreparedSandboxRunnerExecuteRequest(
+            tool_name=wire.tool_name,
+            function_name=wire.function_name,
+            args=wire.args,
+            kwargs=wire.kwargs,
+        )
+        result = asyncio.run(_invoke_resolved_entrypoint(prepared, None, toolkit, entrypoint.entrypoint))
+        return httpx.Response(200, text=result.model_dump_json() + "\n")
+
+    def open_client(_factory: object, *, timeout: float) -> httpx.Client:
+        return httpx.Client(transport=httpx.MockTransport(handle), timeout=timeout)
+
+    monkeypatch.setattr("mindroom.tool_system.worker_proxy_client._open_worker_http_client", open_client)
+    monkeypatch.setattr("mindroom.tool_system.worker_proxy_client.worker_request_headers", lambda *_a, **_kw: {})
+    monkeypatch.setattr(
+        "mindroom.workers.backends.static_runner.StaticSandboxRunnerBackend.require_compatible_runner",
+        lambda _backend: None,
+    )
+    return requests
+
+
+@pytest.mark.parametrize(
+    ("runtime", "worker_routed"),
+    [
+        pytest.param("worker", False, marks=_LINUX_ONLY, id="worker-check-direct-tool"),
+        pytest.param("monty", False, id="monty-check-direct-tool"),
+        pytest.param("monty", True, id="monty-check-worker-routed-tool"),
+    ],
+)
 @pytest.mark.parametrize(
     ("body", "expected_error", "expected_delivery"),
     [
-        ("return tool('feed.limit_items', limt=1)", "tool_call_invalid", "auto_wake"),
+        ("return tool('feed.limit_items', limt='sample-input')", "tool_call_invalid", "auto_wake"),
         ("return tool('feed.limit_items', limit=[])", "tool_call_invalid", "auto_wake"),
         ("state['items'] = json.loads(tool('feed.limit_items', limit='1'))", None, None),
         ("return tool('feed.limit_items', limit=-1)", "script_error", "passive"),
@@ -607,14 +655,23 @@ async def test_script_check_classifies_only_the_escaping_tool_rejection(
     body: str,
     expected_error: str | None,
     expected_delivery: str | None,
+    worker_routed: bool,
+    feed_tool_worker: list[ExecuteRequest],
 ) -> None:
     """Validate at the actual call boundary and wake only for an uncaught invalid tool call."""
     with registered_toolkit("feed", lambda: _FeedToolkit(["a", "b"])):
-        async with _live_harness(tmp_path, tools=["triggers", "script", "feed"], runtime=runtime) as h:
+        async with _live_harness(
+            tmp_path,
+            tools=["triggers", "script", "feed"],
+            runtime=runtime,
+            worker_tools=["feed"] if worker_routed else None,
+            worker_proxy_url="http://worker.example" if worker_routed else None,
+        ) as h:
             rule = _create_live_rule(h, "sc_tool_call", f"def check():\n    {body}\n", runtime=runtime)
             assert await h.service._poll_script_checks_once() == 0
             first = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
-            assert first.last_error_code == expected_error
+            assert first.last_error_code == expected_error, first.last_error_message
+            assert bool(feed_tool_worker) == worker_routed
             if expected_error is None:
                 assert first.state == {"items": ["a"]}
                 assert h.trig_store.list_due_health_notices() == []
@@ -625,6 +682,9 @@ async def test_script_check_classifies_only_the_escaping_tool_rejection(
             assert (notice.error_code, notice.delivery_mode) == (expected_error, expected_delivery)
             if "flaky_op" in body:
                 assert "HTTP 500 upstream error" in notice.error_message
+            if "sample-input" in body:
+                assert 'Unexpected property "limt"' in notice.error_message
+                assert "sample-input" not in notice.error_message
             cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
             assert cp.auto_wake_count == int(expected_delivery == "auto_wake")
 
