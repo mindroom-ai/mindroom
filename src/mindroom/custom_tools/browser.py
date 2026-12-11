@@ -846,6 +846,7 @@ class BrowserTools(Toolkit):
             description=description_builder(offers_desktop=offers_desktop),
             parameters={**function.parameters, "properties": properties},
             compat_parameters=hidden,
+            literal_arguments=frozenset({"computer"}),
         )
 
     def runs_on_primary(self, function_name: str, arguments: Mapping[str, object]) -> bool:

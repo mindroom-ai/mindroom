@@ -86,6 +86,7 @@ from tests.api.conftest import (
     trusted_upstream_jwt_key,
     use_trusted_upstream_runtime,
 )
+from tests.desktop_roster_helpers import disconnect_test_computer, seed_desktop_document
 from tests.matrix_state_helpers import save_matrix_state
 from tests.oauth_test_utils import publish_oauth_credentials
 from tests.runtime_fakes import bind_test_embedded_runtime
@@ -2203,6 +2204,45 @@ def test_get_tools_reports_requester_scoped_github_manual_fallback(test_client: 
     bob_tool = bob_response.json()["tools"][0]
     assert bob_tool["status"] == "requires_config"
     assert bob_tool["manual_auth_configured"] is False
+
+
+def test_get_tools_reports_desktop_available_only_for_a_ready_roster(test_client: TestClient) -> None:
+    """The authenticated requester's last disconnect and invalid rosters do not advertise Desktop as available."""
+    runtime_paths = use_trusted_upstream_runtime(main.app)
+    requester_id = "@alice:example.org"
+    config = _config_with_worker_scope(None, allowed_users=[requester_id])
+    manager = get_runtime_credentials_manager(runtime_paths)
+    scope = {"requester_id": requester_id, "agent_name": "general"}
+    roster = {
+        "v": 2,
+        "legacy_untargeted_ok": False,
+        "devices": [
+            {
+                "device_user_id": requester_id,
+                "device_id": "DESKTOP",
+                "device_ed25519": "desktop-test-key",
+                "pairing_ref": "desktop-ref",
+                "paired_at_ms": 1,
+                "updated_at_ms": 1,
+            },
+        ],
+    }
+    headers = trusted_upstream_headers(matrix_user_id=requester_id)
+
+    def desktop_status() -> str:
+        response = test_client.get("/api/tools/?agent_name=general", headers=headers)
+        assert response.status_code == 200
+        body = response.json()
+        assert body["status_authoritative"] is True
+        return next(tool["status"] for tool in body["tools"] if tool["name"] == "desktop")
+
+    with patch("mindroom.api.config_lifecycle.read_committed_runtime_config", return_value=(config, runtime_paths)):
+        seed_desktop_document(manager, roster, **scope)
+        assert desktop_status() == "available"
+        disconnect_test_computer(manager, **scope)
+        assert desktop_status() == "requires_config"
+        seed_desktop_document(manager, {**roster, "devices": [{}]}, **scope)
+        assert desktop_status() == "requires_config"
 
 
 def test_get_tools_reports_requester_scoped_github_oauth_for_unscoped_agent(test_client: TestClient) -> None:

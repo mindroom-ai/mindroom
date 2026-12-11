@@ -301,10 +301,11 @@ class DesktopTools(Toolkit):
         )
 
     def offered_function(self, function: ToolFunction) -> ToolFunction:
-        """Close run_desktop_shell's parameters schema."""
+        """Keep computer selectors literal and close the shell function's schema."""
+        parameters = function.parameters
         if function.name == "run_desktop_shell":
-            return replace(function, parameters=closed_parameters(self.run_desktop_shell, function.parameters))
-        return function
+            parameters = closed_parameters(self.run_desktop_shell, parameters)
+        return replace(function, parameters=parameters, literal_arguments=frozenset({"computer"}))
 
     @passthrough_tool(
         description=_DESKTOP_READ_DESCRIPTION,

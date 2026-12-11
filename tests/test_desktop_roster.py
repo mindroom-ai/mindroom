@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -24,7 +24,11 @@ from mindroom.desktop.configuration import (
 from mindroom.desktop.credentials import load_desktop_credentials, mutate_desktop_computer, pair_desktop_computer
 from mindroom.desktop.pairing import DesktopPairingError, claim_desktop_pairing, create_desktop_pairing
 from mindroom.desktop.protocol import DesktopPairingMetadata, DesktopResponse, desktop_pairing_verification
+from mindroom.tool_system.context_scope import tool_runtime_context
+from mindroom.tool_system.invocation import parse_tool_arguments
+from mindroom.tool_system.runtime_context import ToolRuntimeContext
 from mindroom.tool_system.tool_function import ToolValue
+from mindroom.tool_system.toolkits import toolkit_function
 from tests.desktop_roster_helpers import seed_desktop_document
 from tests.runtime_fixture_helpers import test_runtime_paths
 
@@ -324,3 +328,76 @@ async def test_desktop_and_browser_list_select_and_recover_without_cross_device_
         assert payload["computer"]["selector"] == "pair:second"
         assert payload["request_id"] == "recover-this"
         assert 'computer="pair:second"' in (payload.get("message") or payload["error"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [
+        ("desktop_read", {"action": "status"}),
+        ("desktop_control", {"action": "launch_app", "app": "example.app"}),
+        ("run_desktop_shell", {"args": "pwd"}),
+        ("browser_read", {"action": "tabs", "target": "desktop"}),
+        ("browser_control", {"action": "stop", "target": "desktop"}),
+    ],
+)
+async def test_offered_computer_selector_preserves_literal_null_words(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    arguments: dict[str, str],
+) -> None:
+    """An unmatched literal never sends a command; JSON null and omission still select a sole computer."""
+    paths = test_runtime_paths(tmp_path)
+    manager = get_runtime_credentials_manager(paths)
+    seed_desktop_document(manager, {**_TOMBSTONE, "devices": [{**_ROW, "label": "Office"}]}, **_SCOPE)
+    send = AsyncMock(return_value=DesktopResponse("request", "session", True, result={"exit_code": 0}))
+    router = SimpleNamespace(
+        request=send,
+        capabilities=_DeviceCapabilitiesCache(),
+        browser_stable_targeting=lambda *_: None,
+    )
+    for module in ("desktop", "desktop_shell", "browser"):
+        monkeypatch.setattr(f"mindroom.custom_tools.{module}.desktop_response_router", lambda _: router)
+
+    toolkit = (
+        BrowserTools(paths, credentials_manager=manager)
+        if name.startswith("browser_")
+        else DesktopTools(credentials_manager=manager)
+    )
+    with tool_runtime_context(Mock(spec=ToolRuntimeContext, **_SCOPE, client=object())):
+        function = toolkit_function(toolkit, name)
+        assert function is not None
+
+        async def invoke(**extra: object) -> str:
+            parsed = parse_tool_arguments(json.dumps({**arguments, **extra}), function)
+            assert isinstance(parsed, dict)
+            result = await function.entrypoint(**parsed)
+            return result.content if isinstance(result, ToolValue) else result
+
+        for word in (" NuLl ", "NoNe"):
+            assert "computer_not_found" in await invoke(computer=word)
+        send.assert_not_awaited()
+        for extra in ({}, {"computer": None}):
+            await invoke(**extra)
+            send.assert_awaited_once()
+            assert send.await_args.args[0].device_id == "ONE"
+            send.reset_mock()
+
+        # With two paired computers, these labels must resolve explicitly rather than act as omission.
+        seed_desktop_document(
+            manager,
+            {
+                **_TOMBSTONE,
+                "devices": [
+                    {**_ROW, "label": "None"},
+                    {**_ROW, "device_id": "TWO", "pairing_ref": "second", "label": "Null"},
+                ],
+            },
+            **_SCOPE,
+        )
+        for word, device_id in ((" NuLl ", "TWO"), ("NoNe", "ONE")):
+            await invoke(computer=word)
+            send.assert_awaited_once()
+            assert send.await_args.args[0].device_id == device_id
+            send.reset_mock()

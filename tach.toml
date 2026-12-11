@@ -3785,6 +3785,7 @@ depends_on = [
     "mindroom.api.config_lifecycle",
     "mindroom.api.dashboard_credential_scope",
     "mindroom.config.models",
+    "mindroom.desktop.configuration",
     "mindroom.oauth.credential_lifecycle",
     "mindroom.tool_system.placement",
     "mindroom.tool_system.worker_routing",
