@@ -278,6 +278,7 @@ class BudgetRecovery:
                 and (limit := budget.workflow_correction_stop(branch, parent=parent, scope_key=scope)) is not None
             ):
                 return await self._refuse(run, budget, cap_parent, limit)
+        # As on main, allow fallbacks after indeterminate failures; only paused approvals reject unreadable spend.
         if child is not None and child.status == "paused":
             return await self._admit_paused(run, node, child, budget, parent, scope)
         return NodeAdmission(budget, cap_parent)

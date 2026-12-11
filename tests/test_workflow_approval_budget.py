@@ -346,31 +346,76 @@ async def test_approval_spend_floor_does_not_prove_headroom(
     assert entry["cost_unknown"] is True
 
 
+def _corrupt_predecessor_provider_calls(storage: ConversationStore, run: RunRecord) -> None:
+    [prior_id] = recovery.predecessor_run_ids(run)
+    with storage.transaction(write=True) as connection:
+        updated = connection.execute(
+            f"UPDATE {storage.names.usage} SET usage_data = json_set(usage_data, '$.provider_calls', json(?)) "  # noqa: S608 - storage table name
+            "WHERE session_id = ? AND run_id = ?",
+            ("[{}]", run.session_id, prior_id),
+        )
+        assert updated.rowcount == 1
+
+
 @pytest.mark.asyncio
 async def test_approval_refuses_malformed_predecessor_provider_calls(
     gated: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Malformed provider calls must not let a capped approval spend against an unverified floor."""
-    child, paused = await _pause_with_billed_predecessor(gated, monkeypatch, (50_000, 400_000), node_cap=True)
-    storage = open_child_storage(gated.context.config, gated.context.runtime_paths, child_execution_identity(child))
-    [prior_id] = recovery.predecessor_run_ids(paused)
-    with storage.transaction(write=True) as connection:
-        connection.execute(
-            f"UPDATE {storage.names.usage} SET usage_data = json_set(usage_data, '$.provider_calls', json(?)) "  # noqa: S608 - storage table name
-            "WHERE session_id = ? AND run_id = ?",
-            ("[{}]", child.session_id, prior_id),
-        )
-
+    # The billed empty retry produced no tool effects, so a refused approval should settle as a known failure.
+    gated.child_script(
+        answer("", usage(50_000, 0)),
+        calls(tool_call("append", "held", line="never written"), metrics=usage(400_000, 0)),
+    )
+    gated.script_agents(monkeypatch, provider=pipeline_provider)
     cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    await gated.submit("@0", "agent", _PROMPT | {"max_cost_usd": 1.0})
+    await gated.until(lambda: cards.asked == ["held"] and _node(gated).waiting_on == "approval")
+    child = delegation_child(gated.node_job("@0"))
+    config, paths = gated.context.config, gated.context.runtime_paths
+    paused = await recovery.paused_for_approval(child, config, paths)
+    assert paused is not None
+    storage = open_child_storage(config, paths, child_execution_identity(child))
+    _corrupt_predecessor_provider_calls(storage, paused)
+    _, record, unreadable = await recovery.read_child_checkpoint(child, config, paths, latest=True)
+    assert record is None
+    assert unreadable
+
     await cards.decide("held")
     await gated.until(lambda: _node(gated).state not in LIVE_NODE_STATES)
     assert gated.node_job("@0").status == "failed"
     assert gated.counting_tool.lines == []
-    stopped = storage.get_run(child.run_id)
+    stopped = storage.get_run(paused.run_id)
     assert stopped is not None
     assert stopped.status is RunStatus.error
     assert [tool.tool_call_id for tool in stopped.tools or () if tool.never_started] == ["held"]
+    node = _node(gated)
+    assert node.state is WorkflowNodeState.FAILED
+    assert node.error is not None
+    assert node.error["kind"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_completed_node_preserves_answer_with_malformed_predecessor_provider_calls(
+    gated: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without a cap, bad cost data must not discard a completed node's saved outcome."""
+    child, paused = await _pause_with_billed_predecessor(gated, monkeypatch, (50_000, 400_000), node_cap=False)
+    storage = open_child_storage(gated.context.config, gated.context.runtime_paths, child_execution_identity(child))
+    _corrupt_predecessor_provider_calls(storage, paused)
+
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    await cards.decide("held")
+    await gated.until(lambda: _node(gated).state not in LIVE_NODE_STATES)
+
+    assert gated.node_job("@0").status == "completed"
+    node = _node(gated)
+    assert (node.state, node.result) == (WorkflowNodeState.COMPLETED, "sent")
+    [entry] = gated.tree_usage_entries()
+    assert entry["cost_unreadable"] is True
+    assert entry["tool_calls"] == 2  # Both the predecessor's model switch and the approved append.
 
 
 @pytest.mark.parametrize("case", ["workflow", "node", "earlier-write", "unstarted-only", "within-budget"])

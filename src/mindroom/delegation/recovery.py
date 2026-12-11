@@ -160,7 +160,7 @@ def _with_child_evidence(
     read_calls = partial(storage.run_provider_calls, session_id, tuple(prior), include_members=False)
     try:
         calls = read_calls(require_all=tools is None or unreadable_runs is not None)
-    except KeyError:
+    except (KeyError, ValueError):
         if tools is None or unreadable_runs is None:
             raise
         unreadable_runs.add(run.run_id)
