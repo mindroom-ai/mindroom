@@ -1210,6 +1210,59 @@ async def test_summary_does_not_retry_a_model_exhausted_by_the_provider_fallback
 
 
 @pytest.mark.asyncio
+async def test_summary_provider_chain_skips_a_model_that_already_refused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, paths = _make_config(tmp_path)
+    config.defaults.compaction = CompactionConfig(model="summary", reserve_tokens=500)
+    config.models["summary"] = ModelConfig(provider="anthropic", id="summary-model", context_window=48_000)
+    config.models["summary-alias"] = config.models["summary"].model_copy()
+    config.models["backup"] = ModelConfig(provider="openai", id="backup-model", context_window=48_000)
+    config.models["default"] = ModelConfig(
+        provider="openai",
+        id="active-model-with-overlap",
+        context_window=48_000,
+        fallbacks=["summary-alias", "backup"],
+    )
+    refusal = ModelSafeguardRefusal(provider="anthropic", usage=MessageMetrics(), model_id="summary-model")
+    outage = classify_provider_error("Active model unavailable", provider="OpenAI", status_code=503)
+    primary = summary_model(refusal, "Should not be retried", provider="Anthropic")
+    active = summary_model(outage, outage, provider="OpenAI", model_id="active-model-with-overlap", default=None)
+    backup = summary_model("Summary from distinct fallback", provider="OpenAI", model_id="backup-model")
+    adapters = {provider.identity.id: provider for provider in (primary, active, backup)}
+
+    def build_adapter(
+        model: ModelConfig,
+        _config: Config,
+        _paths: RuntimePaths,
+        *,
+        execution_identity: ToolExecutionIdentity | None,
+    ) -> ModelProvider:
+        assert execution_identity is None
+        return adapters[model.id]
+
+    monkeypatch.setattr(registry, "_build_adapter", build_adapter)
+    settings = config.resolve_scope("test_agent").history_settings
+    inputs = resolve_history_preparation_inputs(config=config, history_settings=settings, active_model_name="default")
+    summarizer = load_summarizer(
+        inputs.execution_plan,
+        settings,
+        config=config,
+        runtime_paths=paths,
+        session_id="session-1",
+        scope=_SCOPE,
+        active_model=registry.build_model_provider(config, paths, "default"),
+        on_usage=None,
+    )
+
+    summary, _ = await summarize_runs(summarizer, None, [_completed_run("one")])
+
+    assert summary == "Summary from distinct fallback"
+    assert (len(primary.requests), len(active.requests), len(backup.requests)) == (1, 2, 1)
+
+
+@pytest.mark.asyncio
 async def test_unloadable_dedicated_summary_model_uses_active_model(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

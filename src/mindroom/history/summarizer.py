@@ -36,7 +36,7 @@ from mindroom.logging_config import get_logger
 from mindroom.native_compaction import checkpoint_tail, iter_readable_checkpoints, replay_basis
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.identity import model_identity
-from mindroom.providers.names import ROUTE_PROVIDERS, provider_route
+from mindroom.providers.names import serving_model_key
 from mindroom.timing import timed
 from mindroom.token_counting.counts import count
 
@@ -53,8 +53,6 @@ if TYPE_CHECKING:
     from mindroom.llm.usage import MessageMetrics, ProviderCall
 
 logger = get_logger(__name__)
-
-_ROUTES_BY_LABEL = {provider_route(label): route for route, label in ROUTE_PROVIDERS.items()}
 
 _FORK_FALLBACK_REASONS: tuple[tuple[type[Exception], str], ...] = (
     (CompactionForkToolCallError, "tool_call"),
@@ -143,13 +141,8 @@ def _keeps_thinking_setting(config: Config, name: str) -> bool:
     return bool(cfg and cfg.reasoning and cfg.reasoning.default == "off")
 
 
-def _serving_key(provider: str, model_id: str) -> tuple[str, str]:
-    route = provider_route(provider)
-    return _ROUTES_BY_LABEL.get(route, route), model_id
-
-
 def _model_key(identity: ModelIdentity) -> tuple[str, str]:
-    return _serving_key(identity.provider, identity.id)
+    return serving_model_key(identity.provider, identity.id)
 
 
 def _compaction_fallback_is_distinct(
@@ -297,7 +290,7 @@ def _elapsed_ms(started: float) -> int:
 def _fallback_candidates(st: ChunkState, exc: Exception) -> Iterator[SummaryModel]:
     st.failed_models.add(_model_key(st.current_model.model.identity))
     if isinstance(exc, ModelSafeguardRefusal) and exc.model_id is not None:
-        st.failed_models.add(_serving_key(exc.provider, exc.model_id))
+        st.failed_models.add(serving_model_key(exc.provider, exc.model_id))
     while st.fallbacks:
         model, *remaining = st.fallbacks
         st.fallbacks = tuple(remaining)
@@ -585,6 +578,7 @@ async def _summarize_xml_chunk(  # noqa: PLR0915
                 keep_thinking_setting=summary_model.keeps_thinking_setting,
                 on_usage=summarizer.on_usage,
                 allow_transient_fallback=attempt >= retry.max_attempts,
+                excluded_fallbacks=frozenset(st.failed_models),
                 on_model_selected=selected_models.add,
             )
         except Exception as exc:

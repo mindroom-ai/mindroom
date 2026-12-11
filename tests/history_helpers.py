@@ -817,6 +817,7 @@ class SummaryCalls:
         on_usage: SummaryUsageRecorder | None = None,
         keep_thinking_setting: bool = False,  # noqa: ARG002
         allow_transient_fallback: bool = False,  # noqa: ARG002
+        excluded_fallbacks: frozenset[tuple[str, str]] = frozenset(),  # noqa: ARG002
         on_model_selected: Callable[[ModelIdentity], None] | None = None,  # noqa: ARG002
     ) -> str:
         self.inputs.append(summary_input)

@@ -421,12 +421,14 @@ async def generate_compaction_summary(
     on_usage: SummaryUsageRecorder | None,
     keep_thinking_setting: bool = False,
     allow_transient_fallback: bool = False,
+    excluded_fallbacks: frozenset[tuple[str, str]] = frozenset(),
     on_model_selected: Callable[[ModelIdentity], None] | None = None,
 ) -> str:
     """Bound the provider request, then persist returned usage before validating the summary text it returns.
 
     ``keep_thinking_setting`` sends the model's thinking setting, which the request omits otherwise.
     ``allow_transient_fallback`` lets a configured fallback chain take over on transient errors on the final retry.
+    ``excluded_fallbacks`` keeps the provider chain off models the caller already exhausted.
     ``on_model_selected`` observes the identities the provider chain tries so the caller can avoid retrying them.
     """
     request = ModelRequest(
@@ -435,6 +437,7 @@ async def generate_compaction_summary(
             _SUMMARY_OVERRIDES,
             omit_thinking_setting=not keep_thinking_setting,
             transient_retries="fallback" if allow_transient_fallback else "caller",
+            excluded_fallbacks=excluded_fallbacks,
         ),
     )
     return await request_compaction_summary(
