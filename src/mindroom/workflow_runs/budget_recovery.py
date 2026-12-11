@@ -150,13 +150,16 @@ class BudgetRecovery:
         """Read all checkpoints before exposing any recovered binding to another agent."""
         # The managed agent runtime is published only after it loads its retained jobs.
         runtime = self.engine.agents()
-        recovered: list[tuple[WorkflowRun, float, bool, list[BudgetCheckpoint]]] = []
+        recovered: list[tuple[WorkflowRun, float, bool, bool, list[BudgetCheckpoint]]] = []
         for run in await asyncio.to_thread(self._tree, root):
             if run.run_id in self.bindings:
                 continue
-            summary, spend, unknown = await asyncio.to_thread(self._floor, run)
+            # A node that settles after this scan can already be covered by the durable floor.
+            nodes = await asyncio.to_thread(self.store.nodes, run.run_id, light=True)
+            summary, spend, floor_unknown = await asyncio.to_thread(self._floor, run)
+            unknown = floor_unknown
             checkpoints = []
-            for node in await asyncio.to_thread(self.store.nodes, run.run_id, light=True):
+            for node in nodes:
                 if node.stale or node.state not in LIVE_NODE_STATES or node.handle is None or node.handle.kind != "job":
                     continue
                 if runtime is None:
@@ -167,18 +170,23 @@ class BudgetRecovery:
                     unknown = True
                 else:
                     checkpoints.extend(retained)
-            recovered.append((run, spend, unknown, checkpoints))
-        # No partial publication on a busy read or a superseded owner. Bind all scopes before restoring receipts.
-        latest = await asyncio.to_thread(lambda: [self.store.get_run(run.run_id) for run, *_ in recovered])
+            recovered.append((run, spend, floor_unknown, unknown, checkpoints))
+
+        def latest_floors() -> list[tuple[WorkflowRun, tuple[float, bool]]]:
+            runs = (self.store.get_run(old.run_id) for old, *_ in recovered)
+            return [(run, self._floor(run)[1:]) for run in runs]
+
+        # Don't publish an incomplete tree after a busy read, an owner change, or new durable usage.
+        latest = await asyncio.to_thread(latest_floors)
         if any(
-            self._stopped(r) or (r.epoch, r.owner) != (old.epoch, old.owner)
-            for r, (old, *_) in zip(latest, recovered, strict=True)
+            self._stopped(run) or (run.epoch, run.owner) != (old.epoch, old.owner) or floor != (spend, floor_unknown)
+            for (run, floor), (old, spend, floor_unknown, *_) in zip(latest, recovered, strict=True)
         ):
             msg = "A workflow moved while recovering its budget."
             raise DelegationPendingError(msg)
-        for run, spend, unknown, _ in recovered:
+        for run, spend, _, unknown, _ in recovered:
             self.bind(run, caller, prior_spend_usd=spend, prior_cost_unknown=unknown)
-        for run, _, _, checkpoints in recovered:
+        for run, *_, checkpoints in recovered:
             if (binding := lookup_workflow_budget_binding(run.run_id)) is not None:
                 for checkpoint in checkpoints:
                     checkpoint.restore(binding.budget, binding.parent_child_id, binding.scope_key)

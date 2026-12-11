@@ -65,6 +65,7 @@ if TYPE_CHECKING:
 __all__ = [
     "ChildToolEvidence",
     "cancel_approval_delegations",
+    "confirmation_call_ids",
     "interrupt_child",
     "interrupt_stopped_child",
     "load_settled_subagent",
@@ -256,6 +257,12 @@ async def paused_for_approval(child: DelegationChild, config: Config, paths: Run
     waits = [tool for tool in (run.tools or ()) if tool.is_paused] if run is not None else []
     paused = run is not None and run.status == RunStatus.paused and bool(waits)
     return run if paused and not any(tool.external_execution_required for tool in waits) else None
+
+
+def confirmation_call_ids(run: RunRecord | None) -> frozenset[str]:
+    """Identify calls in the checkpoint that were still waiting for confirmation."""
+    tools = (run.tools or ()) if run is not None else ()
+    return frozenset(tool.tool_call_id for tool in tools if tool.requires_confirmation)
 
 
 async def _recover_subagent_turn(child: DelegationChild, *, config: Config, runtime_paths: RuntimePaths) -> None:

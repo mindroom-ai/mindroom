@@ -387,6 +387,17 @@ def test_retained_fallback_does_not_add_to_a_known_receipt() -> None:
     assert budget.total_spend_usd == pytest.approx(0.35)
 
 
+def test_zero_retained_fallback_does_not_make_unknown_spend_priced() -> None:
+    """A fallback snapshot with no known receipt dollars doesn't establish a priced zero."""
+    budget = RunCostBudget(1)
+    budget.register_child("parent", None, 0.9)
+    budget.restore_child_receipts("parent", {}, unknown=True, retained_fallback_usd=0.0)
+
+    meter = budget.meter_snapshot()
+    assert meter.spent_usd is None
+    assert meter.partial
+
+
 @pytest.mark.parametrize(("spend", "expected"), [(0.089, "allow"), (0.092, "wrap_up"), (0.10, "stop"), (0.11, "stop")])
 def test_explicit_cap_stops_even_when_outer_run_has_headroom(spend: float, expected: str) -> None:
     """An enclosing session's explicit cap allows synthesis only below that cap, even across sends."""

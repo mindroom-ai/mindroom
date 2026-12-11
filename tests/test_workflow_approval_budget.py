@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
@@ -13,10 +15,13 @@ from mindroom.budgets.run_budget import lookup_workflow_budget_binding
 from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.delegation import recovery
 from mindroom.delegation.background import delegation_child
+from mindroom.delegation.continuation import continued_subagent_job
+from mindroom.delegation.lifecycle import DelegationPendingError
 from mindroom.delegation.state import child_execution_identity
 from mindroom.delegation.storage import open_child_storage
 from mindroom.llm.runs import RunStatus
 from mindroom.llm.usage import ProviderCall
+from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.workflow_runs.agent_nodes import settle_agent
 from mindroom.workflow_runs.limits import run_usage
 from mindroom.workflow_runs.models import WorkflowNodeState
@@ -29,6 +34,8 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
+    from mindroom.delegation.state import DelegationChild
+    from mindroom.llm.runs import RunRecord
     from tests.workflow_helpers import WorkflowStack
 
 
@@ -108,6 +115,40 @@ async def test_restarted_approval_accounts_for_own_and_received_spend(  # noqa: 
             gated.child_script(answer("healthy sibling"))
             assert await gated.result("@1", "agent", _PROMPT) == "healthy sibling"
     assert run_usage(gated.store, gated.run_id)["cost_usd"] == pytest.approx(0.65 if case == "within-budget" else 1.05)
+
+
+@pytest.mark.asyncio
+async def test_refusing_restarted_approval_retries_a_busy_cleanup(
+    gated: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The paused checkpoint can be readable at admission but busy when its cleanup reopens it."""
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    gated.child_script(calls(tool_call("append", "held", line="never written"), metrics=usage(1_050_000, 0)))
+    await gated.submit("@0", "agent", _PROMPT | {"max_cost_usd": 1.0})
+    await gated.until(lambda: cards.asked == ["held"] and _node(gated).state is WorkflowNodeState.WAITING)
+    await gated.restart()
+    job = gated.node_job("@0")
+    busy = Mock(side_effect=sqlite3.OperationalError("database is locked"))
+
+    with monkeypatch.context() as patch, tool_runtime_context(gated.context):
+
+        def lock_after_admission(_child: DelegationChild, run: RunRecord) -> None:
+            assert run.status is RunStatus.paused
+            patch.setattr(recovery, "probe_child_storage", busy)
+
+        with pytest.raises(DelegationPendingError, match="checkpoint is temporarily unavailable"):
+            await continued_subagent_job(job, gated.jobs, reconcile_run=AsyncMock(side_effect=lock_after_admission))
+
+    assert gated.jobs.awaiting_continuation() == (job,)
+    assert await cards.decision("held") is None
+    await gated.continue_agents()
+    assert gated.node_job("@0").status == "cancelled"
+    assert await cards.decision("held") == "denied"
+    stopped = await _paused_run(gated)
+    assert stopped is not None
+    assert stopped.status is RunStatus.cancelled
+    assert gated.counting_tool.lines == []
 
 
 @pytest.mark.asyncio

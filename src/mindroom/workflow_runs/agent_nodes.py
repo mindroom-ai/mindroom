@@ -1043,7 +1043,7 @@ def _read_child_end(
     else:
         text = (record.unfinished_handoff(stopped) if record is not None else job.result) or _NO_ANSWER
     # An unread run may have written; a call still waiting for approval has not started.
-    made = any(not tool.read_only and not _never_started(tool) for tools in tool_evidence.values() for tool in tools)
+    made = any(_started_mutating_tool(tool) for tools in tool_evidence.values() for tool in tools)
     could_have_written = may_have_written(None if unread else made)
     deadline = _deadline_outcome(
         job,
@@ -1166,7 +1166,7 @@ async def _spent(
         "input_tokens": own_tokens.input_tokens,
         "output_tokens": own_tokens.output_tokens,
         "tool_calls": len(own_tools),
-        "mutating_tool_calls": sum(not tool.read_only and not _never_started(tool) for tool in own_tools),
+        "mutating_tool_calls": sum(_started_mutating_tool(tool) for tool in own_tools),
         "cost_usd": cost,
         "cost_unknown": any(unknown) or bool(received_delegation_ids(run.metadata)),
         "tokens": tokens.to_dict(),
@@ -1184,11 +1184,10 @@ async def _spent(
     }
 
 
-def _never_started(tool: ToolExecution) -> bool:
-    """Return whether a call of a child's run still waited for a decision, or did when a restart ended its turn."""
-    return not tool.external_execution_required and (
-        tool.never_started or (not tool.confirmed and (tool.is_paused or tool.result == RESTART_INTERRUPTION_REASON))
-    )
+def _started_mutating_tool(tool: ToolExecution) -> bool:
+    """Return whether a write had started, rather than still waiting for a decision when the turn paused or ended."""
+    awaiting_approval = not tool.confirmed and (tool.is_paused or tool.result == RESTART_INTERRUPTION_REASON)
+    return not tool.read_only and (tool.external_execution_required or not (tool.never_started or awaiting_approval))
 
 
 def _with_partial(message: str, partial_diagnostic: str | None) -> str:

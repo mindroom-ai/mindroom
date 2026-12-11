@@ -302,7 +302,7 @@ class RunCostBudget:
                 elif any(budget._parents.get(key) == parent for key in budget._child_spend):
                     continue  # This turn's receipts are already represented.
                 else:
-                    restored = {fallback_key: retained_fallback_usd}
+                    restored = {fallback_key: retained_fallback_usd} if retained_fallback_usd else {}
                 for key, usd in restored.items():
                     if key in budget._branch or key in budget._workflow_scopes:
                         continue
@@ -418,10 +418,7 @@ class RunCostBudget:
             with ledger._lock:
                 distances = {ancestor: distance for distance, ancestor in enumerate(ledger._ancestors(key))}
                 for ancestor, limit in ledger._explicit_cap_entries(key):
-                    unknown = any(
-                        ancestor == source if kind == "workflow" else ancestor in ledger._ancestors(source)
-                        for kind, source in ledger._unknown_sources
-                    )
+                    unknown = any(ancestor in ledger._ancestors(source) for _, source in ledger._unknown_sources)
                     rank = (limit.remaining_usd, not unknown, distances[ancestor])
                     if best_rank is None or rank < best_rank:
                         cap, partial, best_rank = limit, unknown, rank

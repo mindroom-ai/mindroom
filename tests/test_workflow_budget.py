@@ -8,6 +8,7 @@ import sqlite3
 from contextlib import AsyncExitStack, suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
 
@@ -24,6 +25,8 @@ from mindroom.config.models import ModelPricing
 from mindroom.delegation import recovery as child_recovery
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.lifecycle import (
+    DelegationPendingError,
+    NodeAdmission,
     budget_for_child_admission,
     child_run_context,
     detached_child_run_scope,
@@ -62,8 +65,10 @@ if TYPE_CHECKING:
     from mindroom.script_runs.models import ScriptRunRecord
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+    from mindroom.workflow_runs.agent_nodes import BudgetCheckpoint
     from mindroom.workflow_runs.engine import WorkflowEngine
-    from mindroom.workflow_runs.models import NodeReceipt, NodeRequest, WorkflowRun
+    from mindroom.workflow_runs.models import NodeReceipt, NodeRequest, WorkflowNode, WorkflowRun
+    from mindroom.workflow_runs.store import UsageSummary
     from tests.test_workflow_local_integration import LocalWorkflowStack
 
 _LIMIT = {"max_cost_usd": 1.0, "max_concurrent": 2}
@@ -790,6 +795,45 @@ async def test_recovery_accounts_for_sibling_checkpoints(  # noqa: C901, PLR0915
 
 async def _hold_node_settlement(*_args: object, **_kwargs: object) -> None:
     await asyncio.Event().wait()
+
+
+@pytest.mark.asyncio
+async def test_budget_recovery_retries_when_a_sibling_settles_during_rebuild(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Admission must discard the old floor and count a concurrently posted charge exactly once."""
+    run = await stack.start(max_cost_usd=1.0)
+    release = asyncio.Event()
+    model = stack.child_script([Await(release.wait), *_turn(0.60)])
+    receipt = await stack.submit("@0", "agent", {"prompt": "Work that settles during recovery"})
+    await stack.until(lambda: len(model.requests) == 1)
+    sibling = stack.store.get_node(run.run_id, "@0")
+    assert sibling is not None
+    stack.engine.unbind_run_budget(run.run_id)
+    new_node = replace(sibling, key="@1", idx=1, handle=None)
+    admit = partial(stack.engine.admit_node_turn, run.run_id, new_node.key, new_node.generation, new_node=new_node)
+    checkpoints = agent_nodes.AgentRuntime.budget_checkpoints
+
+    async def settle_after_read(
+        runtime: agent_nodes.AgentRuntime,
+        node: WorkflowNode,
+        summary: UsageSummary,
+    ) -> list[BudgetCheckpoint] | None:
+        retained = await checkpoints(runtime, node, summary)
+        release.set()
+        assert (await stack.settled(receipt)).state == "completed"
+        return retained
+
+    with monkeypatch.context() as patch:
+        patch.setattr(agent_nodes.AgentRuntime, "budget_checkpoints", settle_after_read)
+        with pytest.raises(DelegationPendingError, match="workflow moved while recovering its budget"):
+            await admit()
+    assert lookup_workflow_budget_binding(run.run_id) is None
+    admitted = await admit()
+    assert isinstance(admitted, NodeAdmission)
+    assert admitted.budget is not None
+    assert admitted.budget.child_admission_limit(admitted.parent) == BudgetLimit("explicit_cap", 0.60, 1.0)
 
 
 @pytest.mark.asyncio

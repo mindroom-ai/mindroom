@@ -43,7 +43,7 @@ from mindroom.delegation.lifecycle import (
     start_child_turn,
 )
 from mindroom.delegation.parent_updates import ParentChannelState, parent_channel_result
-from mindroom.delegation.recovery import interrupt_child, interrupt_stopped_child, read_child_run
+from mindroom.delegation.recovery import confirmation_call_ids, interrupt_child, interrupt_stopped_child, read_child_run
 from mindroom.delegation.sessions import SubagentSessionError, load_retained_subagent_turn, subagent_liveness
 from mindroom.delegation.state import (
     DELEGATION_FUNCTIONS,
@@ -421,9 +421,7 @@ async def _execute_child(  # noqa: C901 - fresh and retained turns share the exe
             reason="Child stopped at its cost limit before executing approved tools.",
             budget_stop=limit,
             workflow_budget_stop=shared,
-            undispatched_call_ids=frozenset(
-                tool.tool_call_id for tool in persisted.tools or () if tool.requires_confirmation
-            ),
+            undispatched_call_ids=confirmation_call_ids(persisted),
         )
         return _ChildOutcome(refused or persisted, {})
     await settle_child_response(

@@ -26,6 +26,7 @@ from mindroom.delegation.lifecycle import (
 from mindroom.delegation.parent_updates import PARENT_CHANNEL_KEY
 from mindroom.delegation.personas import follow_up_refusal
 from mindroom.delegation.recovery import (
+    confirmation_call_ids,
     interrupt_child,
     paused_for_approval,
     read_child_run,
@@ -210,15 +211,12 @@ async def _refuse_paused(
             reason=refusal.reason,
             budget_stop=refusal.limit,
             workflow_budget_stop=refusal.workflow_scope,
-            undispatched_call_ids=frozenset(
-                tool.tool_call_id for tool in (run.tools or ()) if tool.requires_confirmation
-            )
-            if run is not None
-            else frozenset(),
+            undispatched_call_ids=confirmation_call_ids(run),
         )
 
     try:
-        outcome = await reconcile_delegation(job, config=config, runtime_paths=runtime_paths, cleanup=settle)
+        with retry_checkpoint_read():
+            outcome = await reconcile_delegation(job, config=config, runtime_paths=runtime_paths, cleanup=settle)
     except JobRecoveryBlockedError as exc:
         raise DelegationPendingError(str(exc)) from exc
     return outcome if outcome is not None else refusal.reason

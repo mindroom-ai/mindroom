@@ -24,7 +24,7 @@ import structlog
 from mindroom import authorization
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.authorization import accessed_entities
-from mindroom.budgets.run_budget import lookup_workflow_budget_binding
+from mindroom.budgets.run_budget import BudgetLimit, lookup_workflow_budget_binding
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.database import ResolvedStoreDatabase, StoreDatabaseConfig
 from mindroom.config.main import Config
@@ -867,6 +867,37 @@ async def test_recovery_quietly_defers_until_agent_runtime_is_ready(
 
     assert await stack.maintain() == [run.run_id]
     assert lookup_workflow_budget_binding(run.run_id) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("snapshot", [False, True], ids=["restart-kill", "kill"])
+async def test_missing_nested_job_makes_recovered_parent_cap_partial(stack: WorkflowStack, *, snapshot: bool) -> None:
+    """Crash recovery forgets its old ledger; an unknown nested charge makes the parent's cap partial."""
+    parent = await stack.start(SCRIPT, max_cost_usd=1.0)
+    child = stack.reserve(SCRIPT, parent_run_id=parent.run_id, owner="nested:child")
+    stack.store.put_node(
+        WorkflowNode(
+            run_id=child.run_id,
+            key="@0",
+            kind="agent",
+            lane="",
+            idx=0,
+            digest="first",
+            attempt=child.attempt,
+            request={},
+            state=WorkflowNodeState.RUNNING,
+            handle=DispatchHandle("job", "missing-job", dispatched=True),
+        ),
+        child.epoch,
+    )
+    assert lookup_workflow_budget_binding(parent.run_id) is not None
+    await (stack.kill() if snapshot else stack.restart(kill=True))
+    assert lookup_workflow_budget_binding(parent.run_id) is None
+
+    await stack.engine.ensure_run_budget(child)
+    outer = lookup_workflow_budget_binding(parent.run_id)
+    assert outer is not None
+    assert outer.budget.child_cap_meter(parent.budget_scope_key) == (BudgetLimit("explicit_cap", 0, 1), True)
 
 
 @pytest.mark.asyncio
