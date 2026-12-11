@@ -30,6 +30,7 @@ __all__ = [
     "allowed_client_origin",
     "authenticated_client_user_id",
     "client_session_store",
+    "client_sessions_health",
     "exchange_openid_token",
     "has_any_session_subprotocol",
     "offered_credential",
@@ -196,6 +197,12 @@ def allowed_client_origin(websocket: WebSocket) -> bool:
     """
     paths = config_lifecycle.require_api_state(websocket.app).snapshot.runtime_paths
     return websocket.headers.get("origin") in allowed_client_origins(paths, COMPUTER_ALLOWED_ORIGINS_ENV)
+
+
+@router.get("/health")
+async def client_sessions_health() -> dict[str, str]:
+    """Report direct HTTP reachability without checking Matrix or other runtime services."""
+    return {"status": "ok", "service": "mindroom"}
 
 
 @router.post("")
