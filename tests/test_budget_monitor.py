@@ -30,8 +30,8 @@ from mindroom.config.main import Config
 from mindroom.config.matrix import MindRoomUserConfig
 from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.constants import ROUTER_AGENT_NAME, RuntimePaths, resolve_runtime_paths
-from mindroom.llm.runs import RunRecord
-from mindroom.llm.usage import ModelMetrics, RunMetrics, TokenCounts
+from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.llm.usage import ModelMetrics, ProviderCall, RunMetrics, TokenCounts
 from mindroom.providers.registry import build_model_provider
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
@@ -193,6 +193,59 @@ async def test_reaching_the_cap_exactly_applies_the_fallback(tmp_path: Path, mon
 
     assert _decide(monitor, ALICE, "astra") == "luna"
     await monitor.stop()
+
+
+@pytest.mark.asyncio
+async def test_startup_scan_enforces_exact_cap_on_summed_request_costs(tmp_path: Path) -> None:
+    config = _config(monthly_limit_usd=0.90)
+    config.agents["code"] = AgentConfig(display_name="Code")
+    config.models["astra"].pricing = ModelPricing(input=3, output=0)
+    monitor, _current = _monitor(tmp_path, config)
+    paths = monitor.runtime_paths
+    model = build_model_provider(config, paths, "astra").identity
+    requests = [
+        ProviderCall(
+            provider_attempt_id=f"request-{n}",
+            provider=model.provider,
+            model_id=model.id,
+            started_at=OCTOBER.timestamp(),
+            duration_ms=1,
+            outcome="completed",
+            tokens=TokenCounts(input_tokens=n).with_totals(),
+        )
+        for n in (100_000, 200_000)
+    ]
+    persist_session(
+        create_session_storage("code", config, paths, None),
+        ConversationSession(
+            kind="agent",
+            session_id="session-1",
+            owner_id="code",
+            runs=[
+                RunRecord(
+                    run_id="run-1",
+                    user_id=ALICE,
+                    status=RunStatus.completed,
+                    model_provider=model.provider,
+                    model=model.id,
+                    created_at=int(OCTOBER.timestamp()),
+                    metrics=RunMetrics(tokens=TokenCounts(input_tokens=300_000).with_totals()),
+                    provider_calls=requests,
+                ),
+            ],
+        ),
+    )
+
+    await monitor.sync(config)
+    try:
+        await _until(lambda: monitor.spend_ready_for(config))
+
+        (user,) = monitor.status().users
+        assert user.spend_usd == pytest.approx(0.90)
+        assert _decide(monitor, ALICE, "astra") == "luna"
+        assert user.over_budget
+    finally:
+        await monitor.stop()
 
 
 @pytest.mark.asyncio

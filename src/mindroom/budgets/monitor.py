@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.background_tasks import SupervisedLoop
 from mindroom.budgets.caps import BudgetCaps, UserCap, budget_caps_path
+from mindroom.budgets.limits import limit_reached
 from mindroom.budgets.pricing import model_prices
 from mindroom.budgets.spend import SpendSnapshot, collect_monthly_spend, month_bounds
 from mindroom.config.models import split_model_reference
@@ -143,7 +144,7 @@ def budget_model(
     if limit is None:
         return model_name
     spend = monitor._spend_usd(canonical_requester_id) if monitor is not None else 0.0
-    if spend < limit:
+    if not limit_reached(spend, limit):
         return model_name
     if log_fallback:
         logger.info(
@@ -347,7 +348,7 @@ class BudgetMonitor:
                     user_id=user_id,
                     spend_usd=user_spend,
                     limit_usd=limit,
-                    over_budget=limit is not None and user_spend >= limit,
+                    over_budget=limit is not None and limit_reached(user_spend, limit),
                     cap=cap,
                 ),
             )

@@ -16304,6 +16304,7 @@ path = "mindroom.budgets.monitor"
 depends_on = [
     "mindroom.background_tasks",
     "mindroom.budgets.caps",
+    "mindroom.budgets.limits",
     "mindroom.budgets.pricing",
     "mindroom.budgets.spend",
     "mindroom.config.models",
