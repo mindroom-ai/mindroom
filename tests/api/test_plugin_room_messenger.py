@@ -10,7 +10,8 @@ import json
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
-from types import SimpleNamespace
+from threading import Lock
+from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, patch
 
@@ -20,6 +21,7 @@ from fastapi import FastAPI, HTTPException, Request
 
 from mindroom.api.app_state import ensure_app_state
 from mindroom.api.client_sessions import client_session_store
+from mindroom.api.config_lifecycle import ApiSnapshot, ApiState
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
@@ -40,19 +42,25 @@ from mindroom.hooks.context import HookContextSupport
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.logging_config import get_logger
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
-from mindroom.matrix.state import matrix_state_for_runtime
+from mindroom.matrix.state import update_matrix_state
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix_content_keys import MEMBER_NOTIFICATION_CONTENT_KEY
 from mindroom.orchestration.plugin_http_runtime import bind_room_members
-from mindroom.plugin_http import RoomMessenger, require_room_messenger
+from mindroom.plugin_http import (
+    ClientUser,
+    RoomMessenger,
+    require_room_messenger,
+    require_room_reader,
+    stream_room_reader,
+)
 from mindroom.reactive_triggers.matching import is_reactive_trigger_event_content
 from mindroom.response_admission import ResponseAdmissionGate, admitted_response_decision
 from mindroom.thread_auto_reopen import extract_auto_reopen_reply
 from mindroom.thread_utils import analyze_message_mentions
 from mindroom.tool_system.plugins import PLUGIN_NAME_SCOPE_KEY
-from tests.api.test_plugin_room_readers import ALICE, BOB, CAROL, ROOM, _joined, _state
+from tests.api.test_plugin_room_readers import ALICE, BOB, CAROL, OTHER_ROOM, ROOM, _joined, _state
 from tests.bot_helpers import make_test_agent_bot
-from tests.contacts.test_admission import _contact
+from tests.contacts.test_admission import DAVE_BRIDGE, _contact
 from tests.contacts.test_admission import _setup as _contact_setup
 from tests.identity_helpers import persist_entity_accounts
 from tests.runtime_fixture_helpers import (
@@ -177,14 +185,14 @@ class _World:
     bots: dict[str, SimpleNamespace]
     tokens: list[str]
 
-    async def messenger(self, user_id: str | None, plugin: str = PLUGIN) -> RoomMessenger:
-        """The messenger a route of ``plugin`` gets with the chosen session, or no credentials."""
+    def request(self, user_id: str | None, plugin: str = PLUGIN) -> Request:
+        """A request to a route of ``plugin`` with the chosen session, or no credentials."""
         headers = []
         if user_id is not None:
             token = client_session_store(self.app).create(user_id).token
             self.tokens.append(token)
             headers = [(b"authorization", f"Bearer {token}".encode())]
-        request = Request(
+        return Request(
             {
                 "type": "http",
                 "app": self.app,
@@ -192,7 +200,10 @@ class _World:
                 PLUGIN_NAME_SCOPE_KEY: plugin,
             },
         )
-        return await require_room_messenger(request, ROOM)
+
+    async def messenger(self, user_id: str | None, plugin: str = PLUGIN) -> RoomMessenger:
+        """The messenger a route of ``plugin`` gets with the chosen session, or no credentials."""
+        return await require_room_messenger(self.request(user_id, plugin), ROOM)
 
 
 def _world(config: Config) -> _World:
@@ -425,7 +436,10 @@ async def test_notify_members_mentions_only_joined_humans(tmp_path: Path, target
     else:
         config = _config(tmp_path)
         paths = runtime_paths_for(config)
-        matrix_state_for_runtime(paths).add_account("agent_retired", "old_responder", None, domain="localhost")
+        update_matrix_state(
+            paths,
+            lambda state: state.add_account("agent_retired", "old_responder", None, domain="localhost"),
+        )
     world = _world(config)
     joined = (*MEMBERS, BRIDGE_BOT, INTERNAL_USER, RETIRED, REMOTE)
     world.client.joined_members.return_value = _joined(ROOM, dict.fromkeys(joined))
@@ -435,6 +449,100 @@ async def test_notify_members_mentions_only_joined_humans(tmp_path: Path, target
     assert refused.value.status_code == 400
     assert str(refused.value.detail).endswith(f"not {target}.")
     transport.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remote_room", [ROOM, OTHER_ROOM])
+async def test_human_members_matches_notification_targets(world: _World, tmp_path: Path, remote_room: str) -> None:
+    """Include joined humans and their display names, excluding a remote agent only in its admitted room."""
+    contacts_config, paths = _contact_setup(tmp_path)
+    config = bind_runtime_paths(
+        Config.model_validate(contacts_config.authored_model_dump() | world.config.authored_model_dump()),
+        paths,
+    )
+    publish_test_plugins(config, paths)
+    _contact(paths, requester=remote_party(REMOTE), room_id=remote_room)
+    update_matrix_state(
+        paths,
+        lambda state: state.add_account("agent_retired", "old_responder", None, domain="localhost"),
+    )
+    world = _world(config)
+    joined = dict.fromkeys((*MEMBERS, BRIDGE_BOT, INTERNAL_USER, RETIRED, REMOTE, DAVE_BRIDGE)) | {
+        CAROL: "Carol",
+        ALICE: "Alice in this room",
+        DAVE_BRIDGE: "Dave (bridged)",
+    }
+    world.client.joined_members.return_value = _joined(ROOM, joined)
+    request = world.request(CAROL)
+    reader = await require_room_reader(request, ROOM)
+    messenger = await require_room_messenger(request, ROOM)
+
+    humans = reader.human_members()
+    expected = {ALICE: "Alice in this room", CAROL: "Carol", BOB: None}
+    if remote_room != ROOM:
+        expected[REMOTE] = None
+    expected[DAVE_BRIDGE] = "Dave (bridged)"
+    assert isinstance(humans, MappingProxyType)
+    assert list(humans.items()) == list(expected.items())
+    with pytest.raises(TypeError):
+        humans[ALICE] = "Another name"  # type: ignore[index]
+
+    with _transport() as transport:
+        await messenger.notify_members("hello", mentions=humans)
+    assert _sent(transport, world.client)["m.mentions"] == {"user_ids": list(humans)}
+    with _transport() as transport:
+        for target in joined.keys() - humans.keys():
+            with pytest.raises(HTTPException) as refused:
+                await messenger.notify_members("hello", mentions=[target])
+            assert (refused.value.status_code, refused.value.detail) == (
+                400,
+                f"A notification mentions only people in this room, not {target}.",
+            )
+        transport.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("running", "detail"),
+    [(True, "No MindRoom agent is in this room."), (False, "No MindRoom agent is running; try again.")],
+)
+async def test_human_members_503_without_agent(world: _World, *, running: bool, detail: str) -> None:
+    """Even with a joined roster, filtering needs a running steward in the room."""
+    reader = await require_room_reader(world.request(CAROL), ROOM)
+    for bot in world.bots.values():
+        bot.running = running
+        bot.client.rooms.clear()
+
+    with pytest.raises(HTTPException) as refused:
+        reader.human_members()
+    assert (refused.value.status_code, refused.value.detail) == (503, detail)
+
+
+@pytest.mark.asyncio
+async def test_human_members_rechecks_bot_config_and_new_stream_roster(world: _World) -> None:
+    """A reload changes eligibility on the next call; a new stream reader also rereads the joined roster."""
+    paths = runtime_paths_for(world.config)
+    state = ApiState(Lock(), ApiSnapshot(1, paths, runtime_config=world.config))
+    ensure_app_state(world.app).api_state = state
+    request = world.request(CAROL)
+    world.client.joined_members.return_value = _joined(ROOM, {CAROL: "Carol", ALICE: "Alice", BRIDGE_BOT: "Bridge"})
+    reader = await stream_room_reader(request, ClientUser(CAROL), ROOM)
+    original = reader.human_members()
+    assert original == {CAROL: "Carol", ALICE: "Alice"}
+
+    reloaded = world.config.model_copy(update={"bot_accounts": [ALICE]})
+    state.snapshot = ApiSnapshot(2, paths, runtime_config=reloaded)
+    for bot in world.bots.values():
+        bot.config = reloaded
+    assert reader.human_members() == {CAROL: "Carol", BRIDGE_BOT: "Bridge"}
+
+    world.client.joined_members.return_value = _joined(
+        ROOM,
+        {CAROL: "Carol again", ALICE: "Alice", BOB: None, BRIDGE_BOT: "Bridge"},
+    )
+    refreshed = await stream_room_reader(request, ClientUser(CAROL), ROOM)
+    assert refreshed.human_members() == {CAROL: "Carol again", BOB: None, BRIDGE_BOT: "Bridge"}
+    assert original == {CAROL: "Carol", ALICE: "Alice"}
 
 
 @pytest.mark.asyncio
