@@ -612,58 +612,96 @@ class _DatedRequest:
         return request_token_groups(self.totals, self.request_tokens, provider=self.model_key[0])
 
 
+type _DatedAttempt = tuple[ProviderCall, _DatedRequest]
+
+
 def _reconciled_requests(
     run: UsageRunNode,
     totals: TokenCounts,
     models: Mapping[tuple[str, str], TokenCounts],
 ) -> list[_DatedRequest] | None:
     """Return reconciled requests in chronological order, preferring attempt boundaries to retained rows."""
-    retained = _retained_request_totals(run, models)
-    attempts = _provider_request_totals(run, retained or [])
-    for requests in (attempts, retained):
-        if requests and _requests_reconcile(requests, totals, models):
-            return sorted(requests, key=lambda request: request.created_at)
-    return None
-
-
-def _provider_request_totals(run: UsageRunNode, retained: list[_DatedRequest]) -> list[_DatedRequest] | None:
-    """Read dated attempt counters, keeping completion dates for matching ordinary request rows."""
-    if not run.provider_calls:
+    retained = _retained_request_totals(run, models) or []
+    attempts = _provider_requests(run)
+    if attempts and _requests_reconcile([request for _, request in attempts], totals, models):
+        requests = _date_attempts(attempts, retained)
+    elif retained and _requests_reconcile(retained, totals, models):
+        requests = _enrich_retained_requests(retained, attempts)
+    else:
         return None
-    dates: defaultdict[tuple[tuple[str, str], TokenCounts], deque[int | float]] = defaultdict(deque)
-    for request in sorted(retained, key=lambda row: row.created_at):
-        dates[request.model_key, request.totals].append(request.created_at)
-    calls = {call.provider_attempt_id: call for call in run.provider_calls}
-    requests = []
+    return sorted(requests, key=lambda request: request.created_at)
+
+
+def _provider_requests(run: UsageRunNode) -> list[_DatedAttempt]:
+    """Read deduplicated attempts with usable model, token, and timestamp evidence."""
+    calls = {call.provider_attempt_id: call for call in run.provider_calls or ()}
+    requests: list[_DatedAttempt] = []
     for call in sorted(calls.values(), key=lambda call: call.started_at):
         if call.tokens is None or call.tokens == TokenCounts():
             continue
         if call.model_id is None:
-            return None
+            return []
         key = (current_provider_name(call.provider), call.model_id)
         try:
             datetime.fromtimestamp(call.started_at, tz=UTC)
         except (OverflowError, OSError, ValueError):
-            return None
-        requests.append((call, key, call.tokens))
+            return []
+        requests.append((call, _DatedRequest(call.started_at, key, call.tokens, call.request_tokens)))
+    return requests
+
+
+def _date_attempts(attempts: list[_DatedAttempt], retained: list[_DatedRequest]) -> list[_DatedRequest]:
+    """Keep completion dates for matching retained request rows when using attempts for the run's totals."""
+    dates: defaultdict[tuple[tuple[str, str], TokenCounts], deque[int | float]] = defaultdict(deque)
+    for request in sorted(retained, key=lambda row: row.created_at):
+        dates[request.model_key, request.totals].append(request.created_at)
     # When the sources describe the same requests, use their retained dates regardless of dispatch timing.
-    same = Counter((key, tokens) for _, key, tokens in requests) == Counter(
-        (request.model_key, request.totals) for request in retained
+    same = Counter((req.model_key, req.totals) for _, req in attempts) == Counter(
+        (req.model_key, req.totals) for req in retained
     )
     dated = []
-    for call, key, tokens in requests:
-        matches = dates.get((key, tokens))
+    for call, request in attempts:
+        matches = dates.get((request.model_key, request.totals))
         date = matches.popleft() if same and matches else _request_date(call, matches)
-        dated.append(_DatedRequest(date, key, tokens, call.request_tokens))
+        dated.append(replace(request, created_at=date))
     return dated
+
+
+def _enrich_retained_requests(retained: list[_DatedRequest], attempts: list[_DatedAttempt]) -> list[_DatedRequest]:
+    """Use a partial attempt ledger only where a completed dispatch matches one retained request, and vice versa."""
+    if not any(request.request_tokens for _, request in attempts):
+        return retained
+    by_usage: defaultdict[tuple[tuple[str, str], TokenCounts], list[_DatedRequest]] = defaultdict(list)
+    for request in retained:
+        by_usage[request.model_key, request.totals].append(request)
+    claims: Counter[_DatedRequest] = Counter()
+    breakdowns: dict[_DatedRequest, tuple[TokenCounts, ...]] = {}
+    for call, attempt in attempts:
+        if call.outcome != "completed":
+            continue
+        start, end = _attempt_window(call)
+        matches = [row for row in by_usage[attempt.model_key, attempt.totals] if start <= row.created_at <= end]
+        claims.update(matches)
+        if len(matches) == 1 and attempt.request_tokens:
+            breakdowns[matches[0]] = attempt.request_tokens
+    return [
+        replace(row, request_tokens=breakdowns[row]) if row in breakdowns and claims[row] == 1 else row
+        for row in retained
+    ]
+
+
+def _attempt_window(call: ProviderCall) -> tuple[int, float]:
+    # Assistant message timestamps round down to whole seconds.
+    return int(call.started_at), call.started_at + call.duration_ms / 1000
 
 
 def _request_date(call: ProviderCall, matches: deque[int | float] | None) -> int | float:
     if call.outcome == "completed" and matches:
-        # With incomplete coverage, match only within the attempt. Message timestamps round down to whole seconds.
-        while matches and matches[0] < int(call.started_at):
+        # With incomplete coverage, match only within the attempt.
+        start, end = _attempt_window(call)
+        while matches and matches[0] < start:
             matches.popleft()
-        if matches and matches[0] <= call.started_at + call.duration_ms / 1000:
+        if matches and matches[0] <= end:
             return matches.popleft()
     return call.started_at
 

@@ -561,6 +561,63 @@ def test_monthly_spend_uses_supplied_rates_at_retained_request_boundaries(
 
 
 @pytest.mark.parametrize(
+    ("older_input", "started_ago", "cost", "exported"),
+    [
+        pytest.param(10_000, 1, 0.61, True, id="resumed"),
+        pytest.param(120_000, 1, 0.72, True, id="same-counters-distinct-times"),
+        pytest.param(120_000, 20, 0.24, False, id="ambiguous-window"),
+    ],
+)
+def test_resumed_dispatch_enriches_only_a_matched_retained_request(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    older_input: int,
+    started_ago: int,
+    cost: float,
+    *,
+    exported: bool,
+) -> None:
+    """A new attempt can supply boundaries even when only the retained requests cover the whole run."""
+    config = _config()
+    config.models["claude"] = ModelConfig(
+        provider="anthropic",
+        id="claude-sonnet-5-5",
+        pricing=ModelPricing(
+            input=1,
+            output=0,
+            tiers=[ModelPricingTier(above_input_tokens=100_000, input=5, output=0)],
+        ),
+    )
+    identity = model_identity(config.models["claude"])
+    key = (identity.provider, identity.id)
+    older = NOW - timedelta(seconds=10)
+    run = _requested_run("resumed", (older, key, older_input), (NOW, key, 120_000))
+    tokens = TokenCounts(**_counters(120_000))
+    resumed = ProviderCall(
+        provider_attempt_id="after-resume",
+        provider=key[0],
+        model_id=key[1],
+        outcome="completed",
+        started_at=NOW.timestamp() - started_ago,
+        duration_ms=1_000 * started_ago,
+        tokens=tokens,
+        request_tokens=(tokens,),
+    )
+    _wire(monkeypatch, {_source(): (replace(run, provider_calls=(resumed,)),)})
+    paths = _paths(tmp_path)
+
+    assert collect_monthly_spend(config, paths, NOW, model_prices(config)).spend_usd == {ALICE: pytest.approx(cost)}
+    (day,), _ = collect_admin_daily_usage_with_entities(config=config, runtime_paths=paths)
+    assert day.model_breakdown[0].cost_usd == pytest.approx(cost)
+    report = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True)
+    assert [(row.created_at, row.totals) for row in report.request_breakdown] == (
+        [(NOW.timestamp(), tokens)] if exported else []
+    )
+    assert report.request_coverage is not None
+    assert report.request_coverage.unavailable_sources == 1
+
+
+@pytest.mark.parametrize(
     ("provider", "total_input", "known_inputs", "cost", "partial"),
     [
         pytest.param("claude_code", 120_000, (60_000, 60_000), 0.12, False, id="claude-split"),
