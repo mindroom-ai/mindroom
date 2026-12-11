@@ -810,6 +810,24 @@ def test_a_metadata_patch_replaces_the_sessions_copy_in_a_new_list(store: Conver
 
 
 @pytest.mark.asyncio
+async def test_only_completed_tool_free_usage_only_runs_prove_no_tools(store: ConversationStore) -> None:
+    """The usage snapshot of a deleted turn is not evidence that it never ran a tool."""
+    session = _session()
+    persist = persist_to(store, session, replays=lambda _record: False)
+    await persist(_run("empty"))
+    await persist(_run("tool", tools=[ToolExecution(tool_call_id="call", tool_name="write")]))
+    await persist(_run("failed", status=RunStatus.error))
+    await persist_to(store, session, replays=lambda _record: False, usage_kind="routing")(_run("helper"))
+    await persist_to(store, session)(_run("deleted"))
+    assert delete_runs(store, ["deleted"], session_id=session.session_id) == {"deleted"}
+
+    run_ids = ["empty", "tool", "failed", "helper", "deleted"]
+    assert all(_has_usage(store, run_id) for run_id in run_ids)
+    assert store.tool_free_usage_runs(session.session_id, run_ids) == {"empty"}
+    assert store.tool_free_usage_runs("other-session", run_ids) == set()
+
+
+@pytest.mark.asyncio
 async def test_a_team_run_that_is_no_turn_takes_its_member_rows_and_fences_nothing(
     team_store: ConversationStore,
 ) -> None:

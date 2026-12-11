@@ -90,6 +90,7 @@ _PREPARED_READ_TIMEOUT_SECONDS = 1.0
 _SQLITE_HEADER_BYTES = 100  # https://sqlite.org/fileformat.html#the_database_header
 _NON_VISIBLE = frozenset(NON_VISIBLE_RUN_STATUS_VALUES)
 _RUN_ID_CONFLICT = "Run ID already belongs to another session in this conversation store"
+_USAGE_ONLY_NO_TOOLS = "usage_only_no_tools"
 # The run-row columns a run's stored dict fills: ``RunColumns``' fields, in their order.
 _RECORD_COLUMNS = tuple(field.name for field in fields(RunColumns))
 
@@ -711,6 +712,13 @@ class ConversationStore:
             delete_runs_in_transaction(connection, self.names, [run_id], session_id=session_id)
             _adopt_requester(connection, self.names, session_id, data.get("user_id"))
             snapshot = {**usage, "created_at": data.get("created_at") or now, "updated_at": now}
+            if (
+                usage.get("kind") is None
+                and data.get("status") == RunStatus.completed.value
+                and not data.get("tools")
+                and not data.get("member_responses")
+            ):
+                snapshot[_USAGE_ONLY_NO_TOOLS] = True
             _upsert_usage(connection, self.names, session_id, run_id, snapshot)
             _move_update_time(connection, self.names, session_id, now)
             return created, self._write_state(connection, session, created, state)
@@ -838,6 +846,17 @@ class ConversationStore:
             for calls in by_run.values():
                 calls.sort(key=lambda call: call.started_at)
         return tuple(call for calls in by_run.values() for call in calls)
+
+    def tool_free_usage_runs(self, session_id: str, run_ids: Sequence[str]) -> set[str]:
+        """Return named runs explicitly saved as completed, tool-free usage-only records."""
+        with self._read_connection() as connection:
+            predicate = matching(connection, "run_id")
+            rows = connection.execute(
+                f"SELECT run_id, usage_data FROM {relation(connection, self.names.usage)} WHERE session_id = ? "  # noqa: S608
+                f"AND {predicate}",
+                (session_id, array(connection, run_ids)),
+            )
+            return {run_id for run_id, raw in rows if (decoded_mapping(raw) or {}).get(_USAGE_ONLY_NO_TOOLS) is True}
 
     def list_runs(self, session_id: str) -> list[AnyRunRecord]:
         """Return every stored run of the session, member runs included, in ``seq`` order, each in its replay view."""

@@ -142,13 +142,17 @@ def _with_predecessors(
     prior = predecessor_run_ids(run.metadata)
     if tools is not None:
         tools[run.run_id] = run.tools or []
+        missing = []
         for run_id in prior:
-            if (
-                run_id not in tools
-                and (earlier := storage.get_run(run_id)) is not None
-                and earlier.session_id == session_id
-            ):
+            if run_id in tools:
+                continue
+            if (earlier := storage.get_run(run_id)) is not None and earlier.session_id == session_id:
                 tools[run_id] = earlier.tools or []
+            else:
+                missing.append(run_id)
+        # An ordinary usage row may outlive a deleted turn. Only an explicit usage-only marker proves no tools ran.
+        if missing:
+            tools.update((run_id, []) for run_id in storage.tool_free_usage_runs(session_id, missing))
     calls = storage.run_provider_calls(session_id, prior, include_members=False) if prior else ()
     return replace(run, provider_calls=[*calls, *run.provider_calls]) if calls else run
 

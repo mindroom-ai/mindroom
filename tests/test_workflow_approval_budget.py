@@ -18,6 +18,7 @@ from mindroom.delegation.sessions import load_retained_subagent_turn, update_sub
 from mindroom.delegation.state import child_execution_identity
 from mindroom.delegation.storage import open_child_storage
 from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
+from mindroom.llm.provider import TurnCompleted
 from mindroom.llm.runs import RunStatus
 from mindroom.llm.usage import ProviderCall
 from mindroom.workflow_runs.agent_nodes import settle_agent
@@ -115,6 +116,69 @@ async def test_restarted_approval_prices_own_and_received_spend(  # noqa: PLR091
             gated.child_script(answer("healthy sibling"))
             assert await gated.result("@1", "agent", _PROMPT) == "healthy sibling"
     assert run_usage(gated.store, gated.run_id)["cost_usd"] == pytest.approx(0.65 if case == "within-budget" else 1.05)
+
+
+@pytest.mark.asyncio
+async def test_provider_failure_after_a_billed_empty_reply_is_not_indeterminate(gated: WorkflowStack) -> None:
+    """An empty attempt's usage survives without making a later failure a possible write."""
+
+    async def fail() -> None:
+        msg = "synthetic model error"
+        raise RuntimeError(msg)
+
+    model = gated.child_script(answer("", usage(250_000, 0)), [Await(fail)])
+    with pytest.raises(NodeFailed) as failed:
+        await gated.result("@0", "agent", _PROMPT)
+    assert failed.value.receipt.state == "failed"
+    [entry] = gated.tree_usage_entries()
+    assert not entry.get("mutation_unknown")
+    assert entry["cost_usd"] == pytest.approx(0.25)
+    assert len(model.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_output_limit_after_a_billed_empty_reply_still_corrects_the_schema(gated: WorkflowStack) -> None:
+    """A billed, tool-free retry does not make a cut-off answer ineligible for correction."""
+    *steps, completed = answer('{"ok":')
+    assert isinstance(completed, TurnCompleted)
+    model = gated.child_script(
+        answer("", usage(250_000, 0)),
+        [*steps, replace(completed, stop_reason="output_limit")],
+        answer('{"ok": true}'),
+    )
+    request = _PROMPT | {"schema": {"type": "object", "required": ["ok"]}}
+    assert await gated.result("@0", "agent", request) == {"ok": True}
+    assert len(model.requests) == 3
+    entries = gated.tree_usage_entries()
+    assert all(not entry.get("mutation_unknown") for entry in entries)
+    assert run_usage(gated.store, gated.run_id)["cost_usd"] == pytest.approx(0.25)
+
+
+@pytest.mark.asyncio
+async def test_approval_refusal_after_a_billed_empty_reply_is_cancelled(gated: WorkflowStack) -> None:
+    """The empty reply counts toward the budget without weakening the held call's proof it never started."""
+    run = gated.store.get_run(gated.run_id)
+    gated.store.update_run(run.run_id, run.epoch, max_cost_usd=1.0)
+    cards: WorkflowApprovalCards = gated.cards  # type: ignore[attr-defined]
+    model = gated.child_script(
+        answer("", usage(600_000, 0)),
+        calls(tool_call("append", "held", line="never written"), metrics=usage(450_000, 0)),
+    )
+    await gated.submit("@0", "agent", _PROMPT)
+    await gated.until(lambda: cards.asked == ["held"] and workflow_node(gated).state is WorkflowNodeState.WAITING)
+    await gated.kill()
+    await gated.continue_agents()
+
+    assert await cards.decision("held") == "denied"
+    assert_budget_facts(delegation_child(gated.node_job("@0")).budget_status, 1.05, 1.0)
+    run = gated.store.get_run(gated.run_id)
+    await settle_agent(gated.engine, run, workflow_node(gated), run.epoch, block=False)
+    assert workflow_node(gated).state is WorkflowNodeState.CANCELLED
+    [entry] = gated.tree_usage_entries()
+    assert not entry.get("mutation_unknown")
+    assert entry["cost_usd"] == pytest.approx(1.05)
+    assert gated.counting_tool.lines == []
+    assert len(model.requests) == 2
 
 
 @pytest.mark.asyncio
