@@ -812,6 +812,17 @@ def test_314_runs_for_selected_or_missing_guarded_tests(tmp_path: Path, case: st
         ("src/mindroom/tools_metadata.json", "tests/test_model_defaults.py"),
         ("src/mindroom/desktop/browser_extension/manifest.json", "tests/test_desktop_extension_cdp_relay.py"),
         ("tests/fixtures/agno_parity/summary.json", "tests/test_compaction_summary_golden.py"),
+        ("evals/code_mode/run.py", "tests/evals/test_code_mode.py"),
+        ("evals/memory_recall/run.py", "tests/evals/test_memory_recall_run.py"),
+        ("evals/memory_recall/turns.py", "tests/test_prompt_cache_review.py"),
+        ("evals/tool_calling/run.py", "tests/evals/test_tool_calling.py"),
+        ("tailnet-gateway/testdata/status.json", "tests/api/test_tailnet_ssh_gateway_api.py"),
+        (".github/scripts/dependency-license-allowlist.toml", "tests/test_check_dependency_licenses.py"),
+        ("scripts/testing/fuzz_live_matrix.py", "tests/test_live_matrix_fuzz_sync_mode.py"),
+        ("scripts/utilities/import_slack_emoji.py", "tests/test_import_slack_emoji.py"),
+        ("local/instances/deploy/bridge.py", "tests/test_local_bridge_instructions.py"),
+        ("local/instances/deploy/docker-compose.yml", "tests/test_live_matrix_fuzz.py"),
+        ("tests/fixtures/dedicated_worker_launch/docker_shared.json", "tests/test_dedicated_worker_launch_goldens.py"),
         ("tests/fixtures/unclassified.json", None),
         ("tests/live_frames/fixtures/unclassified.json", None),
         ("skills/unclassified/SKILL.md", None),
@@ -831,23 +842,53 @@ def test_audited_rules_or_fail_closed(path: str, consumer: str | None) -> None:
 
 
 @pytest.mark.parametrize(
-    ("path", "owners"),
+    ("path", "targets"),
     [
-        ("tests/live_frames/fixtures/live-markdown-parity-v1.json", {"tests/live_frames/test_markdown_parity.py"}),
-        ("tests/fixtures/helper_usage_rows.json", {"tests/test_helper_usage_rows.py"}),
+        ("tests/live_frames/fixtures/live-markdown-parity-v1.json", "tests/live_frames/test_markdown_parity.py"),
+        ("tests/fixtures/helper_usage_rows.json", "tests/test_helper_usage_rows.py"),
         (
             "local/instances/deploy/Dockerfile.mindroom",
-            {
-                "tests/test_mindroom_dockerfiles.py",
-                "tests/test_worker_browser_proxy.py",
-                "tests/test_local_instance_deploy.py",
-                "tests/test_kind_build_load_images.py",
-            },
+            "tests/test_mindroom_dockerfiles.py tests/test_worker_browser_proxy.py tests/test_local_instance_deploy.py "
+            "tests/test_kind_build_load_images.py tests/test_live_matrix_fuzz.py",
         ),
+        (
+            "local/instances/deploy/Dockerfile.mindroom-minimal",
+            "tests/test_mindroom_dockerfiles.py tests/test_kind_build_load_images.py tests/test_live_matrix_fuzz.py",
+        ),
+        ("README.md", "tests/test_docs_links.py tests/test_release_workflow.py tests/test_ci_test_shards.py"),
+        (".github/plugin-fleet.json", "tests/test_plugin_check.py"),
+        ("scripts/sync_config.py", "tests/test_model_defaults.py tests/test_reexport_ratchet.py"),
+        (
+            "scripts/check_vulture.py",
+            "tests/test_vulture_whitelist.py tests/test_model_defaults.py tests/test_reexport_ratchet.py",
+        ),
+        ("scripts/check_schema_usage.py", "tests/test_model_defaults.py tests/test_reexport_ratchet.py"),
+        (
+            "scripts/local_mindroom_provisioning_service.py",
+            "tests/test_local_mindroom_provisioning_service.py tests/test_cli_setup_matrix.py "
+            "tests/test_model_defaults.py tests/test_reexport_ratchet.py",
+        ),
+        ("scripts/local_mindroom_provisioning_service.nix", "tests/test_local_mindroom_provisioning_service.py"),
+        (
+            "scripts/test-worker-computer.py",
+            "tests/test_worker_computer_acceptance.py tests/test_model_defaults.py tests/test_reexport_ratchet.py",
+        ),
+        ("scripts/README.md", "tests/test_live_matrix_fuzz.py"),
+        ("tests/fixtures/thread-workflow-cases.json", "tests/test_thread_workflow.py"),
+        (
+            "tests/fixtures/tool-positions-v1.json",
+            "tests/test_conversation_hydration.py tests/test_matrix_api_tool.py tests/test_matrix_message_tool.py "
+            "tests/test_matrix_user_tool.py tests/test_response_delivery_gateway.py "
+            "tests/test_thread_export_projected_history.py tests/test_thread_move_tool.py tests/test_tool_positions.py",
+        ),
+        ("tests/live_frames/fixtures/live-frames-v1.json", "tests/live_frames/test_frames.py"),
+        ("tests/live_frames/fixtures/subagent-frames-v1.json", "tests/live_frames/test_subagents.py"),
+        ("justfile", "tests/test_local_matrix_reset.py tests/test_live_matrix_fuzz.py"),
     ],
 )
-def test_exact_audited_rules_require_all_owners(path: str, owners: set[str]) -> None:
+def test_exact_audited_rules_require_all_owners(path: str, targets: str) -> None:
     """Exact rules add to observed edges but cannot silently drop any declared owner."""
+    owners = set(targets.split())
     reader, watcher, unrelated = (f"tests/test_{name}.py" for name in ("reader", "watcher", "unrelated"))
     files = dict.fromkeys(owners, _row()) | {
         reader: _row(opened=(path,)),
@@ -860,6 +901,24 @@ def test_exact_audited_rules_require_all_owners(path: str, owners: set[str]) -> 
     selected, reason = pytest_plan._select(ROOT, {path}, set(files), files)
     assert selected == files.keys()
     assert min(owners) in reason
+
+
+@pytest.mark.parametrize("path", [".pre-commit-config.yaml", "tests/workflow_live/README.md"])
+def test_zero_consumer_audited_rules_skip_without_observed_edges(tmp_path: Path, path: str) -> None:
+    """An audited zero-consumer change skips pytest instead of falling back to full."""
+    repo = _init_repo(tmp_path)
+    test = "tests/test_other.py"
+    base = _commit(repo, {test: "def test_ok(): pass\n", path: "Before\n"})
+    _git(repo, "switch", "-qc", "pr")
+    _commit(repo, {path: "After\n"})
+    _merge_into_main(repo, "pr")
+    tia_map = tmp_path / "tia-map.json.gz"
+    _map(tia_map, base, {test: _row()})
+
+    outputs = _plan(repo, tmp_path / "outputs", "pull_request", "--tia-map", str(tia_map))
+    assert outputs["mode"] == "skip"
+    assert outputs["reason"] == "No affected test files"
+    assert _selected(outputs) == []
 
 
 def test_shards_minimize_cost_using_actual_loads() -> None:
@@ -1038,9 +1097,18 @@ def test_fixture_plugin_execution_selects_sync_and_async_consumers(tmp_path: Pat
     assert pytest_plan._select(tmp_path, {target}, set(report), report)[0] == {sync, async_}
 
 
-@pytest.mark.parametrize("path", ["tests/pytest_fixtures/limits.py", "tests/pytest_fixtures/data/limits.json"])
-def test_fixture_plugin_directory_is_a_global_invalidator(tmp_path: Path, path: str) -> None:
-    """Changes anywhere in the plugin directory invalidate even a complete TIA map."""
+@pytest.mark.parametrize(
+    "path",
+    [
+        "tests/pytest_fixtures/limits.py",
+        "tests/pytest_fixtures/data/limits.json",
+        "scripts/testing/__init__.py",
+        "scripts/testing/pytest_plan.py",
+        "scripts/testing/pytest_probe.py",
+    ],
+)
+def test_global_paths_invalidate_a_complete_tia_map(tmp_path: Path, path: str) -> None:
+    """Global invalidators force a full plan even when an audited rule could otherwise match."""
     repo = _init_repo(tmp_path)
     tests = {"tests/test_one.py", "tests/test_two.py"}
     base = _commit(repo, dict.fromkeys(tests, "def test_ok(): pass\n") | {"tests/conftest.py": ""})
