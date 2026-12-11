@@ -22,7 +22,9 @@ zero. The first mutation writes only v2. Pairing a different identity appends;
 re-pairing refreshes the pin and ref in place and preserves the original timestamp
 and alias unless explicitly changed. `/desktop rotate` binds the setup token to
 the chosen ref and replaces only that generation; a stale ref or an already
-paired replacement identity is refused. `rename` changes only display metadata.
+paired replacement identity is refused.
+A different Matrix identity does not inherit the retired device’s hostname or platform, so the old hostname cannot target it by default.
+`rename` changes only display metadata.
 
 Each mutation uses the same separate `.lock` inode beside the primary-owned
 credential (never in a workspace). It covers reading the current state, checking

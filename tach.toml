@@ -3708,6 +3708,7 @@ depends_on = [
     "mindroom.api.credentials_target",
     "mindroom.credentials.policy",
     "mindroom.credentials.sync",
+    "mindroom.desktop.configuration",
     "mindroom.embeddings.embedder_health",
     "mindroom.embeddings.factory",
     "mindroom.tool_system.settings",

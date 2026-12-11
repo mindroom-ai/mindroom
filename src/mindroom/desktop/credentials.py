@@ -149,6 +149,7 @@ def _upsert_desktop_computer(
             raise DesktopPairingError(msg)
     now = time.time_ns() // 1_000_000
     old = previous.summary if previous else None
+    same_device = existing.summary if existing else None
     ref = secrets.token_urlsafe(12)
     while any(row.summary.pairing_ref == ref for row in devices):
         ref = secrets.token_urlsafe(12)
@@ -159,8 +160,8 @@ def _upsert_desktop_computer(
         old.paired_at_ms if old else now,
         max(now, old.updated_at_ms + 1) if old else now,
         label=metadata.label or pending.metadata.label or (old.label if old else None),
-        hostname=pending.metadata.hostname or metadata.hostname or (old.hostname if old else None),
-        platform=pending.metadata.platform or metadata.platform or (old.platform if old else None),
+        hostname=pending.metadata.hostname or metadata.hostname or (same_device.hostname if same_device else None),
+        platform=pending.metadata.platform or metadata.platform or (same_device.platform if same_device else None),
     )
     row = DesktopComputer(pin, summary, previous.timeout_seconds if previous else None)
     if previous is None:

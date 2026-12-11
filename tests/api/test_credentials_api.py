@@ -27,6 +27,7 @@ from mindroom.tool_system.worker_routing import (
     resolve_worker_target,
 )
 from tests.api.conftest import publish_api_config, trusted_upstream_headers, use_trusted_upstream_runtime
+from tests.desktop_roster_helpers import disconnect_test_computer, seed_desktop_document
 from tests.runtime_fakes import bind_test_embedded_runtime
 
 
@@ -2429,3 +2430,39 @@ def test_dashboard_cannot_modify_managed_desktop_roster(
     assert response.status_code == 400
     assert "managed by Desktop pairing" in response.json()["detail"]
     assert client.get("/api/credentials/list").status_code == 200
+
+
+def test_desktop_credentials_checks_require_a_ready_scoped_roster(client: TestClient) -> None:
+    """Status checks stop reporting a pairing when the last computer is disconnected, without hiding the document."""
+    runtime_paths = use_trusted_upstream_runtime(client.app)
+    publish_api_config(client.app, _config_with_worker_scope("shared"))
+    manager = get_runtime_credentials_manager(runtime_paths)
+    requester_id = "@alice:example.org"
+    scope = {"requester_id": requester_id, "agent_name": "general"}
+    headers = {**trusted_upstream_headers(matrix_user_id=requester_id), "Origin": "http://localhost"}
+    tombstone = {"v": 2, "legacy_untargeted_ok": False, "devices": []}
+
+    def checks() -> tuple[bool, int]:
+        status = client.get("/api/credentials/desktop/status?agent_name=general", headers=headers)
+        assert status.status_code == 200
+        tested = client.post("/api/credentials/desktop/test?agent_name=general", headers=headers)
+        return status.json()["has_credentials"], tested.status_code
+
+    seed_desktop_document(
+        manager,
+        {"device_user_id": requester_id, "device_id": "DESKTOP", "device_ed25519": "fixture"},
+        **scope,
+    )
+    assert checks() == (True, 200)
+    disconnect_test_computer(manager, **scope)
+    assert checks() == (False, 404)
+
+    raw = client.get("/api/credentials/desktop?agent_name=general", headers=headers)
+    assert raw.status_code == 200
+    assert raw.json()["credentials"] == tombstone
+    listed = client.get("/api/credentials/list?agent_name=general", headers=headers)
+    assert listed.status_code == 200
+    assert "desktop" in listed.json()
+
+    seed_desktop_document(manager, {**tombstone, "devices": [{}]}, **scope)
+    assert checks() == (False, 404)

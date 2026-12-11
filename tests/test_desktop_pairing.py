@@ -2450,7 +2450,13 @@ def test_desktop_commands_select_one_computer_for_rotate_rename_and_disconnect(t
     def command(text: str) -> str:
         return handle_desktop_command(text, scope=scope)
 
-    def confirm(offer: str, device_id: str, extra: str = "") -> str:
+    def confirm(
+        offer: str,
+        device_id: str,
+        extra: str = "",
+        *,
+        metadata: DesktopPairingMetadata | None = None,
+    ) -> str:
         match = re.search(r"--code ([A-Za-z0-9_-]+)", offer)
         assert match is not None
         code = match.group(1)
@@ -2461,10 +2467,16 @@ def test_desktop_commands_select_one_computer_for_rotate_rename_and_disconnect(t
             device_user_id=scope.requester_id,
             device_id=device_id,
             device_ed25519=f"{device_id}-key",
+            metadata=metadata,
         )
         return command(f"confirm {code} {desktop_pairing_verification(code, f'{device_id}-key')} {extra}")
 
-    assert "Desktop paired" in confirm(command("setup"), "ONE", '--label "Office Mac"')
+    assert "Desktop paired" in confirm(
+        command("setup"),
+        "ONE",
+        '--label "Office Mac"',
+        metadata=DesktopPairingMetadata(hostname="retired.local", platform="darwin"),
+    )
     assert "Desktop paired" in confirm(command("setup"), "TWO")
     summary = command("list")
     assert "Office Mac" in summary
@@ -2486,6 +2498,9 @@ def test_desktop_commands_select_one_computer_for_rotate_rename_and_disconnect(t
     assert "Desktop paired" in confirmation
     assert "Give Mac Access" not in confirmation
     assert "computer_not_found" in command(f"disconnect --computer {stale_selector} confirm")
+    for selector in ("retired.local", "retired"):
+        assert "computer_not_found" in command(f"disconnect --computer {selector}")
+    assert "darwin" not in command("status")
     assert "Desktop disconnected" in command('disconnect --computer "Travel Mac" confirm')
     assert "Office Mac" in command("status")
     assert "NEW" in command("status")

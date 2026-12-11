@@ -40,6 +40,7 @@ from mindroom.credentials.policy import (
 )
 from mindroom.credentials.service_names import validate_service_name
 from mindroom.credentials.sync import canonical_provider_service, resolve_provider_service_api_key
+from mindroom.desktop.configuration import DesktopConfigurationStatus, desktop_configuration_state
 from mindroom.embeddings.embedder_health import handle_embedder_credential_change
 from mindroom.embeddings.factory import embedder_client_signature
 from mindroom.tool_system.settings import validate_script_allowed_tools
@@ -185,6 +186,16 @@ class _DashboardCredentialAccess:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    def load_for_status(self, service: str) -> dict[str, Any] | None:
+        """Read credentials for status checks, excluding Desktop documents without a usable pairing."""
+        credentials = self.load(service)
+        if (
+            service.casefold() == "desktop"
+            and desktop_configuration_state(credentials).status is not DesktopConfigurationStatus.READY
+        ):
+            return None
+        return credentials
+
     def save(self, service: str, credentials: dict[str, Any]) -> None:
         """Save dashboard-visible credentials for one service."""
         reject_oauth_token_service(service)
@@ -293,7 +304,7 @@ async def get_credential_status(
         agent_name=agent_name,
         service_names=(service,),
     )
-    credentials = access.load(service)
+    credentials = access.load_for_status(service)
 
     if credentials:
         reject_oauth_credentials_document(credentials)
@@ -569,7 +580,7 @@ async def validate_credentials(
         agent_name=agent_name,
         service_names=(service,),
     )
-    credentials = access.load(service)
+    credentials = access.load_for_status(service)
 
     if not credentials:
         raise HTTPException(status_code=404, detail=f"No credentials found for {service}")
