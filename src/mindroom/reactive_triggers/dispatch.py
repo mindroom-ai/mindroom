@@ -731,7 +731,6 @@ def _build_health_notice_content(
         plain, mentions, markdown = format_entity_mention(rule.target.agent, config, runtime_paths)
         diagnostic = _build_script_check_diagnostic(rule.trigger_id, notice)
         body, formatted = f"{plain} {diagnostic}", f"{markdown} {diagnostic}"
-        health["error_code"] = notice.error_code
         extra = {
             EXACT_MENTIONS_KEY: True,
             ORIGINAL_SENDER_KEY: rule.owner_user_id,
@@ -744,24 +743,24 @@ def _build_health_notice_content(
         detail = " ".join((notice.error_message or "").split())
         body += f": {detail}" if detail else "."
         health["error_code"] = notice.error_code
-        if detail:
-            health["detail"] = detail
         if isinstance(rule.source, ScriptCheckSourceSpec) and notice.delivery_mode == "passive_capped":
-            body += (
-                f" Auto-wake is exhausted after {SCRIPT_CHECK_AUTO_WAKE_LIMIT} failed attempts without a successful check."
+            capped_note = (
+                f"Auto-wake is exhausted after {SCRIPT_CHECK_AUTO_WAKE_LIMIT} failed attempts without a successful check."
                 " Fix or disable this trigger."
             )
+            body += f" {capped_note}"
+            detail = f"{detail} {capped_note}" if detail else capped_note
+        if detail:
+            health["detail"] = detail
+    if not auto_wake:
+        extra[TRIGGER_HEALTH_KEY] = health
     return message_builder.build_message_content(
         body=body,
         formatted_body=message_builder.markdown_to_html(formatted or body),
         mentioned_user_ids=mentions,
         thread_event_id=thread_id,
         latest_thread_event_id=latest_thread_event_id,
-        extra_content={
-            **extra,
-            REACTIVE_TRIGGER_ID_KEY: rule.trigger_id,
-            TRIGGER_HEALTH_KEY: health,
-        },
+        extra_content={**extra, REACTIVE_TRIGGER_ID_KEY: rule.trigger_id},
     )
 
 

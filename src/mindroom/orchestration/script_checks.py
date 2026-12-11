@@ -169,16 +169,16 @@ def _evaluate_outcome(
     *,
     timed_out: bool,
 ) -> ScriptCheckTickOutcome:
-    # Classify the actual failure first; a caught denial still vetoes an otherwise successful check.
+    # Approval evaluation failures outrank guest errors; ordinary denials still veto a successful check.
     error_code = (
         "timeout"
         if timed_out or (final is not None and final.cancellation_reason == MAX_RUNTIME_EXCEEDED)
         else "process_exited_without_result"
         if not slot.submitted
-        else (slot.tool_error_code or classify_script_check_error_code(slot.error))
-        if slot.error is not None
         else "approval_evaluation_failed"
         if slot.approval_evaluation_error is not None
+        else (slot.tool_error_code or classify_script_check_error_code(slot.error))
+        if slot.error is not None
         else "approval_required"
         if slot.approval_denied
         else "tool_denied"
@@ -192,7 +192,7 @@ def _evaluate_outcome(
         if error_code in {"approval_required", "tool_denied"}:
             raw_error = raw_error or slot.denial_error
         elif error_code == "approval_evaluation_failed":
-            raw_error = raw_error or slot.approval_evaluation_error
+            raw_error = slot.approval_evaluation_error
         elif error_code == "timeout":
             raw_error = raw_error or "Script check exceeded its time limit."
         elif error_code in {"process_exited_without_result", "nonzero_exit"} and final is not None:

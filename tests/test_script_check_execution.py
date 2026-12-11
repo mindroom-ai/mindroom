@@ -2373,13 +2373,16 @@ async def test_script_check_hook_veto_blocks_commit_while_ordinary_errors_recove
 
 
 @pytest.mark.parametrize("runtime", [pytest.param("worker", marks=_LINUX_ONLY), "monty"])
-@pytest.mark.parametrize("catch", [False, True], ids=["escaping", "caught"])
+@pytest.mark.parametrize(
+    "after_catch",
+    [None, "return {'title': 'Would fire'}", "raise TypeError('guest type error')"],
+    ids=["escaping", "caught", "caught-then-type-error"],
+)
 @pytest.mark.asyncio
 async def test_script_check_approval_evaluation_failure_remains_passive(
     tmp_path: Path,
     runtime: ScriptCheckRuntime,
-    *,
-    catch: bool,
+    after_catch: str | None,
 ) -> None:
     """A timed-out approval script blocks the check but never wakes the agent."""
     (tmp_path / "broken_approval.py").write_text(
@@ -2387,8 +2390,8 @@ async def test_script_check_approval_evaluation_failure_remains_passive(
         encoding="utf-8",
     )
     call = 'tool("feed.fetch_items")'
-    body = f"try:\n        {call}\n    except RuntimeError:\n        pass" if catch else call
-    source = f"def check():\n    state.set('dirty', 1)\n    {body}\n    return {{'title': 'Would fire'}}\n"
+    body = f"try:\n        {call}\n    except RuntimeError:\n        pass\n    {after_catch}" if after_catch else call
+    source = f"def check():\n    state.set('dirty', 1)\n    {body}\n"
     feed = _FeedToolkit([])
     with registered_toolkit("feed", lambda: feed):
         async with _live_harness(
@@ -2407,6 +2410,7 @@ async def test_script_check_approval_evaluation_failure_remains_passive(
             assert await h.service._poll_script_checks_once() == 0
             cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
             assert (cp.state, cp.last_error_code, cp.auto_wake_count) == ({}, "approval_evaluation_failed", 0)
+            assert "failed with TimeoutError" in (cp.last_error_message or "")
             assert feed.reads == 0
             assert h.trig_store.list_firings(trigger_id=rule.trigger_id) == []
             (notice,) = h.trig_store.list_due_health_notices()
