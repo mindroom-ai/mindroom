@@ -7065,6 +7065,11 @@ depends_on = ["mindroom.memory.file_backend"]
 visibility = []
 
 [[modules]]
+path = "mindroom.memory.contracts"
+depends_on = []
+visibility = ["mindroom.plugin_api"]
+
+[[modules]]
 path = "mindroom.memory._policy"
 depends_on = ["mindroom.config.resolution"]
 visibility = [
@@ -7176,6 +7181,7 @@ visibility = [
 path = "mindroom.memory.shared"
 depends_on = []
 visibility = [
+    "mindroom.plugin_api",
     "mindroom.memory.auto_flush",
     "mindroom.memory.file_backend",
     "mindroom.memory._mem0_backend",
@@ -10081,6 +10087,8 @@ depends_on = [
     "mindroom.entity_directory",
     "mindroom.file_access",
     "mindroom.llm",
+    "mindroom.memory.contracts",
+    "mindroom.memory.shared",
     "mindroom.path_confinement",
     "mindroom.plugin_context",
     "mindroom.plugin_lifecycle",

@@ -71,6 +71,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.agent_message_snapshot import AgentMessageSnapshot
     from mindroom.matrix.conversation_reads import ConversationReader
     from mindroom.matrix.provenance import OutboundProvenance
+    from mindroom.memory.contracts import MemoryExposure
     from mindroom.message_target import MessageTarget
     from mindroom.run_telemetry import RunTelemetry
     from mindroom.runtime_protocols import OrchestratorRuntime
@@ -685,6 +686,7 @@ class BeforeResponseContext(HookContext):
     """Context for message:before_response hooks."""
 
     draft: ResponseDraft
+    memory_exposures: tuple[MemoryExposure, ...] = field(default=(), kw_only=True)
 
 
 @dataclass(slots=True)
@@ -692,6 +694,7 @@ class FinalResponseTransformContext(HookContext):
     """Context for message:final_response_transform hooks."""
 
     draft: FinalResponseDraft
+    memory_exposures: tuple[MemoryExposure, ...] = field(default=(), kw_only=True)
 
 
 @dataclass(slots=True)
@@ -700,6 +703,7 @@ class AfterResponseContext(HookContext):
 
     result: ResponseResult
     run: RunTelemetry | None = field(default=None, kw_only=True)
+    memory_exposures: tuple[MemoryExposure, ...] = field(default=(), kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
