@@ -61,7 +61,7 @@ from mindroom.run_metadata_keys import LEGACY_COST_ID
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.tool_jobs.results import read_result_payload
-from mindroom.tool_jobs.runtime import JobAccessError, JobUnavailableError
+from mindroom.tool_jobs.runtime import JobAccessError, JobUnavailableError, waited_for_approval
 from mindroom.tool_system.runtime_context import DetachedToolRuntime, ToolRuntimeContext, tool_execution_scope
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT
 from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload
@@ -277,7 +277,8 @@ class AgentRuntime:
             ):
                 continue
             turn, record, unreadable = await read_child_checkpoint(saved, self.config, self.paths, latest=final)
-            key = turn.delegation_id if final else turn.run_id
+            # Only an approval pause can keep spending under its delegation ID after restart.
+            key = turn.delegation_id if final and (turn.status == "paused" or waited_for_approval(job)) else turn.run_id
             retained_receipts_usd = None
             if record is None:
                 unreadable = unreadable or not _never_started_without_record(turns, turn, job, final=final)
@@ -1012,11 +1013,11 @@ async def _job_outcome(  # noqa: C901, PLR0912, PLR0915 - one settlement across 
         used = turn_usage(tuple(prior_usage_by_run(rec.metadata).values()), rec.metrics)
         predecessors = predecessor_run_ids(rec)
         missing = bool(predecessors - tool_evidence.keys())
-        usage_unreadable = missing or rec.run_id in unreadable_runs
+        usage_unreadable = rec.run_id in unreadable_runs
         missing_predecessor |= missing
         tools = {run_id: tool_evidence.get(run_id, []) for run_id in (rec.run_id, *predecessors)}
         worked = any(tools.values()) or _did_model_work(rec, used)
-        if usage_unreadable or worked or (is_final and job.status == "completed"):
+        if missing or usage_unreadable or worked or (is_final and job.status == "completed"):
             entry = await _spent(
                 rec,
                 used,
@@ -1445,8 +1446,9 @@ async def _post_settled_usage(
             final = child is turns[-1]
             own_key, sub_key = _usage_turn_keys(node, child, final=final)
             own, sub = posted.get(own_key, {}), posted.get(sub_key, {})
+            key = child.delegation_id if final and binding.budget.tracks_child(child.delegation_id) else child.run_id
             checkpoint = BudgetCheckpoint(
-                child.delegation_id if final else child.run_id,
+                key,
                 child,
                 cast("float | None", own.get("cost_usd")),
                 bool(own.get("cost_unknown")),

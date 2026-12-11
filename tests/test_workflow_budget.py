@@ -722,6 +722,33 @@ async def test_recovered_continuation_refuses_at_durable_cap_after_runtime_is_re
     assert (stop["binding_spend_usd"], stop["binding_cap_usd"]) == pytest.approx((1.20, 1.00))
 
 
+@pytest.mark.asyncio
+async def test_recovered_continuation_settles_without_rebilling_checkpoint(stack: WorkflowStack) -> None:
+    """Settling a continued turn keeps the old charge once and leaves headroom for the next node."""
+    stack.continues = lambda job: job.kind == "delegation"
+    run = await stack.start(max_cost_usd=1.0)
+    model = stack.child_script(
+        calls(tool_call("text", "checkpoint", size=1), metrics=_usd(0.60)),
+        [Await(asyncio.Event().wait), *answer("Never")],
+    )
+    request = {"prompt": "Continue after restart"}
+    await stack.submit("@0", "agent", request)
+    await stack.until(lambda: len(model.requests) == 2)
+    await stack.kill()
+
+    stack.child_script(answer("continued", _usd(0.10)))
+    await stack.continue_agents()
+    binding = lookup_workflow_budget_binding(run.run_id)
+    assert binding is not None
+    assert await stack.recover() == [run.run_id]
+    assert await stack.result("@0", "agent", request) == "continued"
+    assert run_usage(stack.store, run.run_id)["cost_usd"] == pytest.approx(0.70)
+    assert binding.budget.total_spend_usd == pytest.approx(0.70)
+
+    stack.child_script(answer("used the headroom", _usd(0.30)))
+    assert await stack.result("@1", "agent", {"prompt": "Use the remaining budget"}) == "used the headroom"
+
+
 @pytest.mark.parametrize("sibling", ["live", "ended", "posted", "unreadable", "busy"])
 @pytest.mark.asyncio
 async def test_recovery_accounts_for_sibling_checkpoints(  # noqa: C901, PLR0915 - one restart flow across storage states
@@ -734,7 +761,9 @@ async def test_recovery_accounts_for_sibling_checkpoints(  # noqa: C901, PLR0915
     run = await stack.start(max_cost_usd=1.4 if sibling == "posted" else 1.0)
     hold = [Await(asyncio.Event().wait), *answer("Never")]
     model = stack.child_script(calls(tool_call("text", "checkpoint", size=1), metrics=_usd(0.6)), hold)
-    await stack.submit("@0", "agent", {"prompt": "Continue only if affordable"})
+    request = {"prompt": "Continue only if affordable"}
+    sibling_request = {"prompt": "Sibling", "agent": "helper"}
+    await stack.submit("@0", "agent", request)
     await stack.until(lambda: len(model.requests) == 2)
     with monkeypatch.context() as patch:
         if sibling == "live":
@@ -746,7 +775,7 @@ async def test_recovery_accounts_for_sibling_checkpoints(  # noqa: C901, PLR0915
             if sibling != "posted":
                 patch.setattr(agent_nodes, "write_turn_usage", _hold_node_settlement)
             stack.child_script(answer("already ended", _usd(0.6)), agent="helper")
-        await stack.submit("@1", "agent", {"prompt": "Sibling", "agent": "helper"})
+        await stack.submit("@1", "agent", sibling_request)
         if sibling == "live":
             await stack.until(lambda: stack.counting_tool.lines == ["live"])
         else:
@@ -782,6 +811,11 @@ async def test_recovery_accounts_for_sibling_checkpoints(  # noqa: C901, PLR0915
     if sibling == "posted":
         await stack.until(lambda: stack.node_job("@0").status == "completed")
         assert len(continued.requests) == 1
+        assert binding.budget.total_spend_usd == pytest.approx(1.30)
+        assert await stack.recover() == [run.run_id]
+        assert await stack.result("@0", "agent", request) == "continuation"
+        assert await stack.result("@1", "agent", sibling_request) == "already ended"
+        assert run_usage(stack.store, run.run_id)["cost_usd"] == pytest.approx(1.30)
         assert binding.budget.total_spend_usd == pytest.approx(1.30)
     else:
         assert not continued.requests

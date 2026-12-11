@@ -490,6 +490,45 @@ async def test_approval_replaces_retained_spend_when_session_storage_returns(gat
 
 
 @pytest.mark.asyncio
+async def test_empty_response_retry_spend_does_not_block_sibling_approval(
+    gated: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The dropped empty run has billable usage even though it has no replayable tool evidence."""
+    run = gated.store.get_run(gated.run_id)
+    gated.store.update_run(run.run_id, run.epoch, max_cost_usd=1.0)
+    gated.child_script(
+        answer("", usage(200_000, 0)),
+        answer("retried", usage(100_000, 0)),
+        calls(tool_call("append", "held", line="approved"), metrics=usage(400_000, 0)),
+        answer("sent"),
+    )
+    gated.script_agents(monkeypatch, provider=pipeline_provider)
+    assert await gated.result("@1", "agent", _PROMPT) == "retried"
+    child = delegation_child(gated.node_job("@1"))
+    storage = open_child_storage(gated.context.config, gated.context.runtime_paths, child_execution_identity(child))
+    completed = storage.get_run(child.run_id)
+    assert isinstance(completed, RunRecord)
+    [empty_run_id] = recovery.predecessor_run_ids(completed)
+    assert storage.get_run(empty_run_id) is None
+    assert storage.run_provider_calls(child.session_id, [empty_run_id], include_members=False, require_all=True)
+
+    summary = gated.store.usage_summary(run.run_id)
+    assert summary.totals["cost_usd"] == pytest.approx(0.30)
+    assert not summary.has_unreadable_usage
+    binding = lookup_workflow_budget_binding(run.run_id)
+    assert binding is not None
+    assert not binding.budget.has_unreadable_spend()
+
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    await gated.submit("@0", "agent", _PROMPT)
+    await gated.until(lambda: cards.asked == ["held"] and _node(gated).waiting_on == "approval")
+    await cards.decide("held")
+    assert await gated.result("@0", "agent", _PROMPT) == "sent"
+    assert gated.counting_tool.lines == ["approved"]
+
+
+@pytest.mark.asyncio
 async def test_sibling_can_exhaust_workflow_while_card_is_open(gated: WorkflowStack) -> None:
     """A saved approval is not proof of dispatch: recheck spend before executing the approved call."""
     run = gated.store.get_run(gated.run_id)

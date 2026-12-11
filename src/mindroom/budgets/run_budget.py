@@ -331,6 +331,14 @@ class RunCostBudget:
                     budget._branch[key] = budget._branch[parent]
                     budget._child_spend[key] = usd
 
+    def tracks_child(self, key: str) -> bool:
+        """Return whether any ledger in this budget already tracks ``key``."""
+        for budget, _ in self._ledgers():
+            with budget._lock:
+                if key in budget._branch or key in budget._child_spend or key in budget._unreadable_scopes:
+                    return True
+        return False
+
     def unregister_child(self, key: str) -> None:
         """Release an attempt's slot while retaining charges already attributed to its branch."""
         for budget, _ in self._ledgers():
