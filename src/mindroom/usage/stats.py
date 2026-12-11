@@ -521,6 +521,15 @@ class _DailyUsageAccumulator:
                 continue
             groups = ((counters, False),) if request is None else request.groups()
             for tokens, per_request in groups:
+                if not any(
+                    (
+                        tokens.input_tokens,
+                        tokens.output_tokens,
+                        tokens.cache_read_tokens,
+                        tokens.cache_write_tokens,
+                    ),
+                ):
+                    continue
                 amount = cost_usd(tokens, priced) if per_request else aggregate_cost_usd(tokens, priced)[0]
                 bucket.cost_usd = (bucket.cost_usd or 0.0) + amount
                 bucket.cache_savings_usd = (bucket.cache_savings_usd or 0.0) + cache_savings_usd(

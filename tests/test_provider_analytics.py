@@ -1,15 +1,27 @@
 """Tiered retained costs in seven-day provider analytics."""
 
+from __future__ import annotations
+
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 
 import pytest
 
+from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing, ModelPricingTier
-from mindroom.llm.usage import TokenCounts
+from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.llm.usage import RunMetrics, TokenCounts
+from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.session_storage.types import ConversationSession
 from mindroom.usage.provider_analytics import attribute_7d_usage
 from mindroom.usage.provider_limits import _usage_sources_signature
-from mindroom.usage.stats import UsageDailyBreakdownRow, UsageModelBreakdownRow
+from mindroom.usage.stats import UsageDailyBreakdownRow, UsageModelBreakdownRow, collect_admin_daily_usage_with_entities
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.sessions import persist_runs
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def test_analytics_use_precomputed_tier_costs_and_base_rates_for_aggregate_fallback() -> None:
@@ -38,3 +50,34 @@ def test_analytics_use_precomputed_tier_costs_and_base_rates_for_aggregate_fallb
     before = _usage_sources_signature(config)
     config.models["long"].pricing = pricing.model_copy(update={"tiers": []})
     assert _usage_sources_signature(config) != before
+
+
+def test_analytics_leave_cost_unknown_for_retained_total_only_usage(tmp_path: Path) -> None:
+    """A retained token total without a billable split is not free usage."""
+    now = datetime(2026, 12, 10, tzinfo=UTC)
+    pricing = ModelPricing(input=1, output=1, tiers=[ModelPricingTier(above_input_tokens=100_000, input=5, output=5)])
+    config = Config(
+        agents={"agent": AgentConfig(display_name="Agent")},
+        models={"long": ModelConfig(provider="openai", id="long", pricing=pricing)},
+    )
+    paths = test_runtime_paths(tmp_path)
+    storage = create_session_storage("agent", config, paths, None)
+    persist_runs(
+        storage,
+        ConversationSession(kind="agent", session_id="session", owner_id="agent"),
+        RunRecord(
+            run_id="run",
+            status=RunStatus.completed,
+            model_provider="OpenAI",
+            model="long",
+            created_at=int(now.timestamp()),
+            metrics=RunMetrics(tokens=TokenCounts(total_tokens=120_000)),
+        ),
+    )
+
+    usage = collect_admin_daily_usage_with_entities(config=config, runtime_paths=paths)
+    result = attribute_7d_usage([], usage, config, now)
+
+    (model,) = result.top_models_7d
+    assert (model.model, model.tokens_7d) == ("long", 120_000)
+    assert model.cost_usd_7d is None
