@@ -64,11 +64,6 @@ class DesktopCommandScope:
     controller_identity: Callable[[str], DesktopControllerIdentity]
 
 
-def _chat_pairing_desktop_error(config: Config, agent_name: str) -> str | None:
-    """Return why an agent cannot own requester-scoped Desktop pairing."""
-    return desktop_pairing_error(config, agent_name)
-
-
 @dataclass(frozen=True, slots=True)
 class _ParsedDesktopCommand:
     operation: str
@@ -134,8 +129,9 @@ def _split_desktop_options(parts: list[str]) -> tuple[list[str], dict[str, str]]
         if not arg.startswith("--"):
             rest.append(arg)
             continue
+        # A selector or label can start with dashes too; the next word is the option's value.
         value = next(args, None)
-        if arg in options or value is None or value.startswith("--"):
+        if arg in options or value is None:
             return None
         options[arg] = value
     return rest, options
@@ -166,7 +162,7 @@ def desktop_room_agent(
     eligibility_check = (
         desktop_disconnect_error
         if parsed is not None and parsed.operation in {"disconnect", "list", "status", "rename"}
-        else _chat_pairing_desktop_error
+        else desktop_pairing_error
     )
     if target_agent is not None:
         if target_agent not in answering:
@@ -216,7 +212,7 @@ async def admits_desktop_revocation(
 
 
 def _validate_desktop_scope(scope: DesktopCommandScope) -> None:
-    eligibility_error = _chat_pairing_desktop_error(scope.config, scope.agent_name)
+    eligibility_error = desktop_pairing_error(scope.config, scope.agent_name)
     if eligibility_error is not None:
         raise DesktopPairingError(eligibility_error)
 

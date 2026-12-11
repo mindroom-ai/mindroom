@@ -5227,6 +5227,13 @@ async def test_desktop_target_resolves_paired_credentials_with_precedence_and_wo
     assert (sent_command.requester_id, sent_command.agent_name) == ("@alice:example.org", "routed_agent")
     assert request.await_args.kwargs["timeout_seconds"] == 90.0
 
+    # A static pin cannot satisfy an explicit miss against the requester's saved roster.
+    request.reset_mock()
+    error = await with_static.browser_read(action="tabs", computer="STATICDEV")
+    assert isinstance(error, ToolOutcome)
+    assert json.loads(error.content)["code"] == "computer_not_found"
+    request.assert_not_awaited()
+
     # 3. Paired INVALID fails closed and does NOT fall back to static config.
     seed_desktop_document(
         credentials_manager,

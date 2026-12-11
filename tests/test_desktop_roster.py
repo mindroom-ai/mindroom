@@ -377,6 +377,9 @@ async def test_offered_computer_selector_preserves_literal_null_words(
 
         for word in (" NuLl ", "NoNe"):
             assert "computer_not_found" in await invoke(computer=word)
+        if name.startswith("browser_"):
+            with pytest.raises(ValueError, match="computer requires target=desktop"):
+                await invoke(target="host", computer="null")
         send.assert_not_awaited()
         for extra in ({}, {"computer": None}):
             await invoke(**extra)

@@ -1502,23 +1502,21 @@ async def test_confirm_accepts_dash_prefixed_codes_in_named_and_unnamed_forms(
     )
     ver = desktop_pairing_verification(pairing.token, "dev1-key")
     agent_arg = "computer " if explicit_agent else ""
-    label_arg = ' --label "Office Mac"' if explicit_agent else ""
+    label_arg = ' --label "--Office Mac"' if explicit_agent else ""
     args_text = f"confirm {agent_arg}{pairing.token} {ver}{label_arg}"
     assert desktop_room_agent(config, runtime_paths, room, "@alice:localhost", args_text=args_text) == "computer"
-    reply = handle_desktop_command(
-        args_text,
-        scope=DesktopCommandScope(
-            config=config,
-            runtime_paths=runtime_paths,
-            agent_name="computer",
-            requester_id="@alice:localhost",
-            controller_identity=lambda _name: SimpleNamespace(
-                user_id="@mindroom_computer:localhost",
-                device_id="CLOUD",
-                ed25519="cloud-key",
-            ),
+    scope = DesktopCommandScope(
+        config=config,
+        runtime_paths=runtime_paths,
+        agent_name="computer",
+        requester_id="@alice:localhost",
+        controller_identity=lambda _name: SimpleNamespace(
+            user_id="@mindroom_computer:localhost",
+            device_id="CLOUD",
+            ed25519="cloud-key",
         ),
     )
+    reply = handle_desktop_command(args_text, scope=scope)
     assert "Desktop paired" in reply
     saved = load_desktop_credentials(
         get_runtime_credentials_manager(runtime_paths),
@@ -1526,7 +1524,14 @@ async def test_confirm_accepts_dash_prefixed_codes_in_named_and_unnamed_forms(
         agent_name="computer",
     )
     (computer,) = desktop_configuration_state(saved).devices
-    assert computer.summary.label == ("Office Mac" if explicit_agent else None)
+    assert computer.summary.label == ("--Office Mac" if explicit_agent else None)
+    if explicit_agent:
+        response = handle_desktop_command(
+            'rename --computer "--Office Mac" --label "--Studio Mac"',
+            scope=scope,
+        )
+        assert "Desktop renamed" in response
+        assert "--Studio Mac" in handle_desktop_command("list", scope=scope)
 
 
 @pytest.mark.asyncio
