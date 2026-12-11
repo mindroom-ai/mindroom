@@ -38,6 +38,7 @@ from mindroom.llm.provider import (
     json_output_prompt,
 )
 from mindroom.logging_config import get_logger
+from mindroom.providers.names import serving_model_key
 from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 
@@ -178,6 +179,10 @@ async def _sendable(
     """
     try:
         provider = await asyncio.to_thread(member.build)
+        if excluded := request.overrides.excluded_fallbacks:
+            identity = provider.identity
+            if serving_model_key(identity.provider, identity.id) in excluded:
+                return None
         sent = _fallback_request(request, model_name=member.name)
         if (
             sent.deferred_tools.names

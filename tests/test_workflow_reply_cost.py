@@ -16,16 +16,17 @@ from mindroom.ai import ai_response
 from mindroom.budgets.run_budget import BudgetLimit, RunCostBudget, run_cost_budget_scope
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.models import ModelPricing
-from mindroom.constants import AI_RUN_METADATA_KEY, JOB_ACKNOWLEDGED_BY_KEY, WORKFLOW_RECEIPT_PREFIX
 from mindroom.delegation.background import carried_job_cost, delegation_child
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.orchestration.tool_job_runtime import _continues
 from mindroom.reply_ai_run_progress import ReplyAiRunProgress
 from mindroom.response_turn import TurnSinks
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.script_runs import manager
 from mindroom.tool_jobs.consumption import StagedConsumptions
 from mindroom.tool_jobs.runtime import saved_jobs
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.workflow_constants import JOB_ACKNOWLEDGED_BY_KEY, WORKFLOW_RECEIPT_PREFIX
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs.models import WorkflowRunState
 from mindroom.workflow_runs.postgres_backend import PostgresConnection
@@ -468,10 +469,10 @@ async def test_collecting_a_recovered_stop_reconciles_child_spend_before_workflo
     writing, finish_write = asyncio.Event(), asyncio.Event()
     write_usage = agent_nodes.write_turn_usage
 
-    async def hold_usage(*args: Any) -> None:  # noqa: ANN401 - forwards the real usage writer
+    async def hold_usage(*args: Any) -> dict[int | str, dict[str, object]]:  # noqa: ANN401 - forwards the real usage writer
         writing.set()
         await finish_write.wait()
-        await write_usage(*args)
+        return await write_usage(*args)
 
     with monkeypatch.context() as patch:
         patch.setattr(agent_nodes, "write_turn_usage", hold_usage)

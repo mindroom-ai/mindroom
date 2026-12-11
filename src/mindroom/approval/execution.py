@@ -31,7 +31,6 @@ from mindroom.approval.tool_owners import (
 )
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.cancellation import current_task_is_process_shutdown
-from mindroom.constants import CONTINUED_RUNS_METADATA_KEY, GOAL_START_INVOCATION_METADATA_KEY
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.execution import (
     answered_delegation_calls,
@@ -79,6 +78,7 @@ from mindroom.response_turn import (
     paused_attempt_from_response,
     pending_approval_requirements,
 )
+from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY, GOAL_START_INVOCATION_METADATA_KEY
 from mindroom.run_storage import TerminalRecord, scope_run_storage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.lanes import run_session_storage_operation
@@ -381,6 +381,7 @@ async def _continue_persisted_agent(  # noqa: C901, PLR0912, PLR0915 - settle th
         model_name=model_name,
         storage=storage,
         user_id=continuation.requester_id,
+        execution_identity=continuation.execution_identity,
         steering=True,
         replay_stored_history=not continuation.history_replay_disabled,
         continue_after_text=continue_after_text,
@@ -816,6 +817,7 @@ class AgentApprovalExecution:
             session=session,
             session_id=continuation.session_id,
             storage_factory=storage_factory,
+            execution_identity=execution_identity,
         )
         storage = scope_run_storage(scope_context, telemetry=telemetry)
         if proposal is not None and not is_goal_start(build.spec.model_functions.get(_GOAL_START.name)):

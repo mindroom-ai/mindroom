@@ -9,7 +9,6 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.history.compaction import compact_scope_history, scope_usage_recorder
 from mindroom.history.native_checkpoint import (
     compact_native_scope,
@@ -30,6 +29,7 @@ from mindroom.model_usage import message_context_tokens
 from mindroom.native_compaction import native_checkpoint_id
 from mindroom.providers.identity import model_identity
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.session_storage.lanes import run_session_storage_operation
 
 if TYPE_CHECKING:
@@ -406,7 +406,6 @@ async def compact_idle_scope(  # noqa: C901 - share completion for native checkp
 
     summarizer = Summarizer(
         model=SummaryModel(fork.sizer.model, plan.active_model_name, fork.input_limit_tokens),
-        fallback=None,
         prompt=config.get_prompt("COMPACTION_SUMMARY_PROMPT"),
         timeout_seconds=timeout,
         history_settings=inputs.history_settings,

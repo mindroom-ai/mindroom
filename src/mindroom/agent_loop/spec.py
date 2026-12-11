@@ -11,7 +11,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from mindroom.history.tool_output_lookup import ToolOutputReader
-    from mindroom.history.types import HistoryScope
+    from mindroom.history.types import HistoryScope, MidTurnCompactionRequest
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider
     from mindroom.session_storage.types import ConversationSession
@@ -80,7 +80,7 @@ class RunContext:
     run stores none of its team's. ``history_scope`` is the stored conversation a team run and its member runs belong
     to, which tools that address history by scope read; None for an agent's own run, whose scope is its agent's.
     ``model_name`` is the configured model the run resolved, which its tool calls carry; a team's member runs carry
-    the leader's. ``compaction_requests`` maps scopes queued for immediate compaction to their optional focus.
+    the leader's. ``compaction_requests`` maps scopes to their queued mid-turn compaction requests.
     Team members share the leader's requests. None means the caller executes tools without a following model loop.
     ``tool_output_reader`` lets the run's tools recall eligible tool results.
     """
@@ -92,7 +92,7 @@ class RunContext:
     metadata: dict[str, Any] | None = None
     history_scope: HistoryScope | None = None
     model_name: str | None = None
-    compaction_requests: dict[HistoryScope, str | None] | None = field(default_factory=dict)
+    compaction_requests: dict[HistoryScope, MidTurnCompactionRequest] | None = field(default_factory=dict)
     tool_output_reader: ToolOutputReader | None = None
 
     @property

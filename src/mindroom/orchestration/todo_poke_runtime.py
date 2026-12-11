@@ -11,7 +11,7 @@ import nio
 
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder
 from mindroom.background_tasks import SupervisedLoop, run_coroutine_until_complete
-from mindroom.constants import ORIGINAL_SENDER_KEY, TODO_POKE_CONTENT_KEY
+from mindroom.constants import ORIGINAL_SENDER_KEY
 from mindroom.custom_tools.todo_poke import (
     ThreadHumanActivity,
     TodoPokeDeliveryUnavailableError,
@@ -31,6 +31,7 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.client_room_admin import get_joined_rooms
 from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix_content_keys import TODO_POKE_CONTENT_KEY, is_member_notification
 from mindroom.requester_identity import is_human_requester_id, mindroom_user_id
 from mindroom.scheduling.tasks import pending_schedule_thread_ids_from_state
 from mindroom.thread_workflow import suppressed_lifecycle_thread_ids
@@ -200,6 +201,7 @@ class TodoPokeRuntimeCoordinator:
                         poke_cursor = cursor
                     if (
                         latest_human_cursor is None
+                        and not is_member_notification(msg.content)
                         and msg.sender not in former_bot_ids
                         and is_human_requester_id(msg.sender, config, self.runtime_paths)
                         and not carries_agent_authored_marker(msg.content)

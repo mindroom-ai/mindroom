@@ -20,8 +20,8 @@ from mindroom.ai_runtime import reply_ended_for_follow_up
 from mindroom.approval.receipt_readers import add_approval_receipt_reader
 from mindroom.approval.resume import approval_decisions, with_resumed_turn_log_context
 from mindroom.approval.tool_owners import require_original_toolkit, required_approval_tool_names
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.config.resolution import entity_timezone
-from mindroom.constants import is_silent_schedule_no_report_response, without_no_report_lines
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.execution import drive_delegation_stream, resume_from_approval
 from mindroom.delegation.state import member_call_id, member_delegation_card, pending_call_slot
@@ -34,6 +34,7 @@ from mindroom.hooks.enrichment import render_system_enrichment_block
 from mindroom.llm.provider import ModelRequest, RequestOverrides
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.loop_hooks import HookTurn, leader_loop_hooks
+from mindroom.matrix_content_keys import is_silent_schedule_no_report_response, without_no_report_lines
 from mindroom.owner_run_options import resolve_owner_run
 from mindroom.response_turn import CompletedApprovalRun, pause_without_approval_error, paused_attempt_from_response
 from mindroom.run_storage import scope_run_storage
@@ -463,18 +464,21 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
         if team_name is None:
             entity_name = materialized_team_label(members.display_names)
         owner_effects = resolve_owner_run(record=persisted)
-        built = build_team_spec(
-            members=members,
-            mode=mode,
-            config=config,
-            runtime_paths=runtime_paths,
-            scope_context=scope,
-            execution_identity=execution_identity,
-            model_name=model_name,
-            configured_team_name=team_name,
-            timezone=entity_timezone(config, configured_team_name),
-            system_enrichment=render_system_enrichment_block(system_enrichment_items),
-            owner_tool_offers=owner_effects.owner_tool_offers,
+        built = await run_blocking_until_complete(
+            partial(
+                build_team_spec,
+                members=members,
+                mode=mode,
+                config=config,
+                runtime_paths=runtime_paths,
+                scope_context=scope,
+                execution_identity=execution_identity,
+                model_name=model_name,
+                configured_team_name=team_name,
+                timezone=entity_timezone(config, configured_team_name),
+                system_enrichment=render_system_enrichment_block(system_enrichment_items),
+                owner_tool_offers=owner_effects.owner_tool_offers,
+            ),
         )
         await _build_paused_members(built.spec, persisted)
         plan = configured_replay_plan(
@@ -521,6 +525,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
                     storage=storage,
                     replay_plan=plan,
                     prompt_id=None,
+                    execution_identity=execution_identity,
                     checkpoints=False,
                     continue_after_text=owner_effects.continue_after_text,
                     on_login_fallback=attempt.login_fallback.note,

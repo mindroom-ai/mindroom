@@ -8,25 +8,31 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
 
 from mindroom.approval import manager as approval_manager
+from mindroom.budgets.run_budget import lookup_workflow_budget_binding
 from mindroom.delegation import continuation, recovery
 from mindroom.delegation.background import delegation_child
+from mindroom.delegation.lifecycle import child_own_usage
 from mindroom.delegation.recovery import read_child_run
 from mindroom.delegation.state import child_card_id
 from mindroom.event_journal.approval_calls import CallKey, tool_job_run_id
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.event_journal.opening import _event_journal_sqlite_path
+from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
+from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.workflow_runs import engine as engine_module
-from mindroom.workflow_runs.models import WorkflowNodeState
+from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
 from tests.fakes.scripted_model import answer, calls, tool_call, usage
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.tool_job_helpers import (
     _JOB_CARD_PRINCIPAL,
     FakeApprovalTransport,
@@ -41,6 +47,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
+    from mindroom.config.models import ModelPricing
     from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
     from mindroom.workflow_runs.models import WorkflowNode
 
@@ -112,8 +119,26 @@ class _Cards:
 
 @pytest_asyncio.fixture
 async def gated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[WorkflowStack]:
-    """The harness with the real job runtime and scripted agents; `append` asks for an approval, on `stack.cards`."""
-    with workflow_stack(tmp_path, extra_tools=("workflow",)) as stack:
+    """A workflow whose append tool requires a real approval decision."""
+    async with approval_stack(tmp_path, monkeypatch) as stack:
+        yield stack
+
+
+@asynccontextmanager
+async def approval_stack(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    pricing: ModelPricing | None = None,
+) -> AsyncIterator[WorkflowStack]:
+    """Open the real approval and job runtimes with scripted child models."""
+    with workflow_stack(
+        tmp_path,
+        extra_tools=("workflow",),
+        other_agents=("helper",),
+        delegate_to=("helper",),
+        pricing=pricing,
+    ) as stack:
         monkeypatch.setattr(engine_module, "RECHECK_SECONDS", 0.05)
         stack.continues = lambda job: job.kind == "delegation"
         await stack.open_jobs()
@@ -171,6 +196,58 @@ async def test_paused_child_run_survives_a_graceful_restart_and_a_kill(gated: Wo
     assert gated.counting_tool.lines == ["a"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True], ids=["recovers", "shutdown"])
+async def test_cold_job_recovery_defers_a_locked_approval_checkpoint(
+    gated: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    cancel: bool,
+) -> None:
+    """Startup cannot admit replay until the runtime has recovered, and can shut down while it waits."""
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    gated.child_script(calls(tool_call("append", "held", line="approved")))
+    await gated.submit("@0", "agent", _PROMPT)
+    await gated.until(lambda: cards.asked == ["held"] and _node(gated).waiting_on == "approval")
+    before, job_id = cards.saved(), gated.node_job("@0").job_id
+    await gated.kill(recover_jobs=False)
+
+    # Use a fresh managed coordinator, not the harness's pre-registered runtime.
+    coordinator = replace(gated.coordinator)
+    paths = gated.context.runtime_paths
+    error = sqlite3.OperationalError("database is busy")
+    error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+    locked = Mock(side_effect=error)
+    sync_task = asyncio.create_task(coordinator.sync())
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(recovery, "probe_child_storage", locked)
+            await gated.until(lambda: locked.call_count >= 1)
+            coordinator.runtime.changed.set()
+            await gated.until(lambda: locked.call_count >= 2)
+            assert not sync_task.done()
+            assert get_background_runtime(paths) is None
+            assert cards.saved() == before
+            if cancel:
+                sync_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await sync_task
+                assert get_background_runtime(paths) is None
+                assert cards.saved() == before
+                return
+        coordinator.runtime.changed.set()
+        await asyncio.wait_for(sync_task, timeout=SETTLE_TIMEOUT_SECONDS)
+        assert get_background_runtime(paths) is coordinator.runtime
+        [job] = coordinator.runtime.awaiting_continuation()
+        assert (job.job_id, job.status) == (job_id, "awaiting_approval")
+        assert cards.saved() == before
+        assert gated.counting_tool.lines == []
+    finally:
+        sync_task.cancel()
+        await asyncio.gather(sync_task, return_exceptions=True)
+        await coordinator.stop()
+
+
 async def _stopped(stack: WorkflowStack, stop: str) -> None:
     """Stop the primary in the way *stop* names and run the next one's passes: the agents' jobs, then the runs."""
     await (stack.restart() if stop == "graceful" else stack.kill())
@@ -178,6 +255,59 @@ async def _stopped(stack: WorkflowStack, stop: str) -> None:
     # The job that goes on with its paused turn never reads as working: a stop right now finds it waiting again.
     assert stack.node_job("@0").status == "awaiting_approval"
     assert await stack.recover() == [stack.run_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read", ["admit_node_turn", "node_work_left"])
+async def test_cold_continuation_retries_busy_workflow_read(
+    gated: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    read: str,
+) -> None:
+    """Contention during a continuation pass leaves the approval job pending for the next pass."""
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    gated.child_script(calls(tool_call("append", "held", line="approved")))
+    await gated.submit("@0", "agent", _PROMPT)
+    await gated.until(lambda: cards.asked == ["held"] and _node(gated).waiting_on == "approval")
+    await gated.kill()
+    job = gated.node_job("@0")
+    before = cards.saved()
+    busy = sqlite3.OperationalError("database is busy")
+    busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
+
+    with monkeypatch.context() as patch:
+        patch.setattr(gated.engine, read, AsyncMock(side_effect=[busy]))
+        await gated.continue_agents()
+    assert gated.jobs.awaiting_continuation() == (job,)
+    assert cards.saved() == before
+
+    gated.child_script(answer("sent"))
+    await gated.continue_agents()
+    await gated.until(lambda: cards.asked == ["held", "held"])
+    await cards.decide("held")
+    assert await gated.recover() == [gated.run_id]
+    assert await gated.result("@0", "agent", _PROMPT) == "sent"
+    assert gated.counting_tool.lines == ["approved"]
+
+
+@pytest.mark.asyncio
+async def test_capped_approval_continues_with_readable_unpriced_usage(gated: WorkflowStack) -> None:
+    """An unpriced checkpoint does not prevent reopening or executing a capped approval."""
+    run = gated.store.get_run(gated.run_id)
+    gated.store.update_run(run.run_id, run.epoch, max_cost_usd=1.0)
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    gated.child_script(calls(tool_call("append", "held", line="approved"), metrics=usage(400_000, 0)))
+    await gated.submit("@0", "agent", _PROMPT)
+    await gated.until(lambda: cards.asked == ["held"] and _node(gated).waiting_on == "approval")
+    paused = await _paused_run(gated)
+    assert paused is not None
+    assert child_own_usage(paused, gated.context.config) == ((400_000, 0), None, True)
+
+    await _stopped(gated, "graceful")
+    gated.child_script(answer("sent"))
+    await cards.decide("held")
+    assert await gated.result("@0", "agent", _PROMPT) == "sent"
+    assert gated.counting_tool.lines == ["approved"]
 
 
 @pytest.mark.asyncio
@@ -357,3 +487,30 @@ async def test_ordinary_subagent_approval_wait_at_a_restart_is_unchanged(gated: 
     assert run is not None
     assert (ended.status, run.status, gated.jobs.awaiting_continuation()) == ("interrupted", RunStatus.error, ())
     assert (await cards.decision("c2"), await cards.decision("c3")) == ("denied", "denied")
+
+
+@pytest.mark.asyncio
+async def test_job_first_recovery_waits_for_reply_owner(gated: WorkflowStack) -> None:
+    """Even an approved tool cannot resume before the reply that owns its workflow."""
+    root = await gated.start(owner="turn:reply:delivery", max_cost_usd=1.0)
+    cards = await _waiting_on_two_cards(gated, decided=True)
+    await gated.kill()
+    job_id = gated.node_job("@0").job_id
+    before = cards.asked.copy()
+    model = gated.child_script(answer("must not run"))
+    await gated.continue_agents()
+
+    assert [job.job_id for job in gated.jobs.awaiting_continuation()] == [job_id]
+    assert lookup_workflow_budget_binding(root.run_id) is None
+    assert await cards.decision("c3") is None
+    assert (cards.asked, gated.counting_tool.lines, model.requests) == (before, ["a"], [])
+
+    async def reply_closed(agent: str, reply: str, delivery: str) -> bool:
+        assert (agent, reply, delivery) == (root.agent_name, "reply", "delivery")
+        return False
+
+    assert await gated.maintain(reply_open=reply_closed) == []
+    assert gated.store.get_run(root.run_id).state is WorkflowRunState.INTERRUPTED
+    await gated.until(lambda: gated.node_job("@0").status in TERMINAL_STATUSES)
+    assert gated.node_job("@0").status == "cancelled"
+    assert await cards.decision("c3") == "denied"

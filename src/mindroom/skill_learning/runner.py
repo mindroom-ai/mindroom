@@ -16,7 +16,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Protocol
 
 from mindroom.background_tasks import create_background_task, retry_delay_seconds, run_blocking_until_complete
-from mindroom.constants import DEFAULT_COMPACTION_TIMEOUT_SECONDS, SKILL_REVIEW_NOTICE_CONTENT_KEY, SKIP_MENTIONS_KEY
+from mindroom.constants import DEFAULT_COMPACTION_TIMEOUT_SECONDS, SKIP_MENTIONS_KEY
 from mindroom.entity_resolution import persisted_bot_user_ids
 from mindroom.history.run_visibility import is_model_history_visible_run
 from mindroom.llm.request_context import bind_llm_request_log_context
@@ -24,6 +24,7 @@ from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.message_builder import build_message_content
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
+from mindroom.matrix_content_keys import SKILL_REVIEW_NOTICE_CONTENT_KEY
 from mindroom.redaction import redact_sensitive_text
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.runtime_resolution import resolve_agent_execution, resolve_agent_storage

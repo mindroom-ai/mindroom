@@ -19,7 +19,6 @@ from mindroom.coalescing.ingress_lanes import ReceiptLaneKey
 from mindroom.coalescing.ingress_ticket import IngressTicket
 from mindroom.commands.parsing import CommandType, command_input
 from mindroom.config.judgment_resolution import participation as agent_participation
-from mindroom.constants import ROUTE_REVISION_KEY, ROUTE_TEAM_OWNER_KEY
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_handoff import (
     DispatchEvent,
@@ -57,6 +56,7 @@ from mindroom.matrix.message_content import is_v2_sidecar_text_preview
 from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.matrix.thread_membership import RelatedEventUnavailableError, ThreadMembershipLookupError
 from mindroom.matrix.transport_progress import is_unfinished_reply
+from mindroom.matrix_content_keys import ROUTE_REVISION_KEY, ROUTE_TEAM_OWNER_KEY
 from mindroom.mid_turn import mid_turn_mode
 from mindroom.model_selection import model_selection_names_runtime, model_selection_targets_other_runtime
 from mindroom.thread_utils import (

@@ -10,6 +10,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Literal
 from weakref import WeakValueDictionary
 
@@ -249,6 +250,7 @@ class ReactiveTriggerService:
         self._pr_poll_requested = False
         self._script_check_poll_requested = False
         self._script_checks_stopped = False
+        self._process_shutting_down = False
         self._github_pr_poller = (
             None
             if self._store is None
@@ -306,6 +308,8 @@ class ReactiveTriggerService:
 
     async def sync(self, config: Config) -> None:
         """Start or stop the background loop to match the active reactive trigger policy."""
+        if self._process_shutting_down:
+            return
         if self._store is not None and config.triggers.is_reactive_active:
             self.start()
             self._schedule_thread_tag_reconcile()
@@ -317,29 +321,40 @@ class ReactiveTriggerService:
         """Bind or clear the script_check tick runner callable."""
         if self._script_check_poller is not None:
             self._script_check_poller.set_tick_runner(runner)
-        if runner is not None:
+        if runner is not None and not self._process_shutting_down:
             self._script_checks_stopped = False
             if self._script_check_poller is not None:
                 self._script_check_poller.resume()
 
     def start(self) -> None:
         """Start the supervised background loop unless it is already running."""
-        if self._store is None:
+        if self._process_shutting_down or self._store is None:
             return
         self._script_checks_stopped = False
         if self._script_check_poller is not None:
             self._script_check_poller.resume()
         self._loop.start()
 
-    async def stop_script_checks(self) -> None:
-        """Stop scheduling new script_check ticks, cancel active poller tasks, and drain runner cleanup."""
+    def begin_shutdown(self) -> None:
+        """Permanently close tick and diagnostic wake admission for process shutdown."""
+        self._process_shutting_down = True
+        self._close_script_check_admission()
+
+    def _close_script_check_admission(self) -> None:
         self._script_checks_stopped = True
         self._script_check_poll_requested = False
+        if self._script_check_poller is not None:
+            self._script_check_poller.close_admission()
+
+    async def stop_script_checks(self) -> None:
+        """Stop scheduling new script_check ticks, cancel active poller tasks, and drain runner cleanup."""
+        self._close_script_check_admission()
         if self._script_check_poller is not None:
             await self._script_check_poller.stop()
 
     async def stop(self) -> None:
         """Stop the background loop, cancel reconcile/restore/poll tasks, and reset transient wait/restore caches."""
+        self._close_script_check_admission()
         reconcile_task = self._reconcile_task
         self._reconcile_task = None
         if reconcile_task is not None:
@@ -1422,9 +1437,12 @@ class ReactiveTriggerService:
                 config=self.config_provider(),
                 runtime_paths=self.runtime_paths,
                 memberships=self.memberships,
+                before_auto_wake=partial(self._recheck_health_wake, store, rule, notice.id),
+                is_wake_allowed=self._is_health_wake_allowed,
             )
             if result.status == "retry":
-                await self._run_store_update_safe(store.defer_health_notice, notice.id)
+                if result.reason != "stale_health_wake":
+                    await self._run_store_update_safe(store.defer_health_notice, notice.id)
                 break
             delivered = result.status == "delivered"
             sent += int(delivered)
@@ -1434,6 +1452,22 @@ class ReactiveTriggerService:
             if not await self._run_store_update_safe(store.mark_health_notice_failure_sent, notice.id, shield=True):
                 break
         return sent
+
+    def _is_health_wake_allowed(self) -> bool:
+        return not self._process_shutting_down and not self._script_checks_stopped
+
+    async def _recheck_health_wake(
+        self,
+        store: ReactiveTriggerStore,
+        rule: ReactiveTriggerRecord,
+        notice_id: int,
+    ) -> bool:
+        live = await asyncio.to_thread(store.get_open_health_notice_rule, notice_id, rule_uid=rule.rule_uid)
+        return (
+            self._is_health_wake_allowed()
+            and live is not None
+            and (live.source, live.target, live.owner_user_id) == (rule.source, rule.target, rule.owner_user_id)
+        )
 
     async def _load_firing_rule(
         self,

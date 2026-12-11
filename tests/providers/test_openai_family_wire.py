@@ -58,7 +58,7 @@ from mindroom.llm.errors import (
 )
 from mindroom.llm.media import Audio, File, Image, Video
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
-from mindroom.llm.messages import CONTEXT_GAUGE_KEY, MEDIA_FOLLOW_UP_TEXT, Message
+from mindroom.llm.messages import COMPACTION_STATUS_KEY, CONTEXT_GAUGE_KEY, MEDIA_FOLLOW_UP_TEXT, Message
 from mindroom.llm.prompt_cache import (
     ELASTIC_PROMPT_CACHE,
     EXTENDED_PROMPT_CACHE,
@@ -631,11 +631,15 @@ async def test_chat_stream_skips_null_choices_keepalive(tmp_path: Path) -> None:
     assert len(built.requests) == 1
 
 
+@pytest.mark.parametrize("refusal", [{}, {"refusal": "I can't provide that."}], ids=["reasoning-only", "refusal-delta"])
 @pytest.mark.asyncio
-async def test_openrouter_recitation_finish_reason_maps_to_content_filter_and_logs(tmp_path: Path) -> None:
-    """OpenRouter reasoning-only + finish_reason='error', native_finish_reason='RECITATION' becomes content_filter."""
+async def test_openrouter_recitation_finish_reason_maps_to_content_filter_and_logs(
+    tmp_path: Path,
+    refusal: dict[str, str],
+) -> None:
+    """OpenRouter RECITATION stays a content filter even when the stream contains a refusal delta."""
     reply = _streamed_chat(
-        _openrouter_choice_chunk({"reasoning": "Thinking..."}),
+        _openrouter_choice_chunk({"reasoning": "Thinking...", **refusal}),
         _openrouter_choice_chunk({}, finish_reason="error", native_finish_reason="RECITATION"),
         _DONE,
     )
@@ -863,15 +867,68 @@ async def test_responses_stop_populates_raw_stop_reason_only_when_abnormal(
     assert (completed.stop_reason, completed.raw_stop_reason) == (expected_stop, expected_raw)
 
 
+@pytest.mark.parametrize(
+    ("delta", "finish_reason", "raw_reason"),
+    [({"content": ""}, "content_filter", "content_filter"), ({"refusal": "I can't help."}, "stop", "refusal")],
+)
 @pytest.mark.asyncio
-async def test_a_chat_content_filter_stop_is_a_safeguard_refusal(tmp_path: Path) -> None:
-    """OpenRouter reports Claude's refusal as ``content_filter``; the reply must say so, not read as empty."""
-    built = _Built(tmp_path, _OPENAI_CHAT, _chat_reply(_chunk({"content": ""}, finish_reason="content_filter")))
+async def test_chat_safeguard_stop_is_a_refusal(
+    tmp_path: Path,
+    delta: dict[str, str],
+    finish_reason: str,
+    raw_reason: str,
+) -> None:
+    """Content-filter stops and refusal-only deltas are safeguards, not empty answers."""
+    built = _Built(tmp_path, _OPENAI_CHAT, _chat_reply(_chunk(delta, finish_reason=finish_reason)))
 
-    with pytest.raises(ModelSafeguardRefusal):
+    with pytest.raises(ModelSafeguardRefusal) as raised:
         await _turn(built, ModelRequest(messages=[_user()]))
 
+    assert raised.value.provider_code == raw_reason
     assert len(built.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_openrouter_refusal_delta_preserves_the_native_finish_reason(tmp_path: Path) -> None:
+    reply = _streamed_chat(
+        _openrouter_choice_chunk({"refusal": "I can't help."}),
+        _openrouter_choice_chunk({}, finish_reason="stop", native_finish_reason="stop"),
+        _DONE,
+    )
+    model_cfg = {"provider": "openrouter", "id": "google/gemini-4-neon", "api_key": "k"}
+    built = _Built(tmp_path, model_cfg, reply)
+
+    with pytest.raises(ModelSafeguardRefusal) as raised:
+        await _turn(built, ModelRequest(messages=[_user()]))
+
+    assert raised.value.provider_code == "stop"
+
+
+@pytest.mark.parametrize("streamed", [True, False], ids=["refusal-delta", "terminal-content"])
+@pytest.mark.asyncio
+async def test_responses_refusal_only_completion_is_a_safeguard_refusal(tmp_path: Path, streamed: bool) -> None:
+    """A completed response can report a refusal in streamed deltas or only in its final output."""
+    item = {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "refusal", "refusal": "I can't help."}],
+    }
+    delta = {
+        "type": "response.refusal.delta",
+        "sequence_number": 1,
+        "item_id": "msg_1",
+        "output_index": 0,
+        "content_index": 0,
+        "delta": "I can't help.",
+    }
+    events = [delta, _completed()] if streamed else [_completed([item])]
+    built = _Built(tmp_path, _OPENAI_RESPONSES, _responses_reply(*events))
+
+    with pytest.raises(ModelSafeguardRefusal) as raised:
+        await _turn(built, ModelRequest(messages=[_user()]))
+    assert raised.value.provider_code == "refusal"
 
 
 @pytest.mark.asyncio
@@ -5663,19 +5720,19 @@ def _context_meter() -> Message:
 @pytest.mark.parametrize(
     ("content", "expected"),
     [
-        ("Rain.", f"Rain.\n\n{_context_meter().content}"),
-        ("", _context_meter().content),
+        ("Rain.", f"Rain.\n\n{_context_meter().get_content_string()}"),
+        ("", _context_meter().get_content_string()),
         (
             [{"type": "text", "text": "Rain."}],
-            [{"type": "text", "text": "Rain."}, {"type": "text", "text": _context_meter().content}],
+            [{"type": "text", "text": "Rain."}, {"type": "text", "text": _context_meter().get_content_string()}],
         ),
     ],
     ids=["text", "empty", "parts"],
 )
 async def test_chat_merges_a_context_meter_into_the_last_tool_result(
     tmp_path: Path,
-    content: str | list[Any],
-    expected: str | list[Any],
+    content: str | list[dict[str, Any]],
+    expected: str | list[dict[str, Any]],
 ) -> None:
     built = _Built(tmp_path, _OPENAI_CHAT, _chat_reply())
     assistant = Message(role="assistant", tool_calls=_calls("call_1", "call_2"))
@@ -5699,10 +5756,11 @@ async def test_chat_merges_a_context_meter_into_the_last_tool_result(
         _user(_context_meter().get_content_string()),  # A real user can write the same text as a meter.
         Message(role="user", content="Queued input.", meta=MessageMeta(queued_message_notice=True)),
         continuation_notice_message("Keep going."),
+        runtime_enrichment_message(COMPACTION_STATUS_KEY, "Compaction failed.", event="notice"),
         Message(role="user", content=MEDIA_FOLLOW_UP_TEXT, images=[Image(url="https://example.com/forecast.png")]),
         replace(_context_meter(), images=[Image(url="https://example.com/forecast.png")]),
     ],
-    ids=["user", "queued", "continuation", "media-follow-up", "meter-with-media"],
+    ids=["user", "queued", "continuation", "compaction-status", "media-follow-up", "meter-with-media"],
 )
 async def test_chat_preserves_user_messages_after_a_tool_and_a_meter_after_a_user(
     tmp_path: Path,

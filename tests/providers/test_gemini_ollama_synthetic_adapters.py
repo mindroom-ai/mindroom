@@ -7,15 +7,17 @@ import base64
 import copy
 import hashlib
 import json
+import threading
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import DEFAULT, AsyncMock, MagicMock, Mock
 
 import aiohttp
 import google.auth.exceptions
 import httpx
 import pytest
+from google import genai
 from google.genai.types import GenerateContentConfig, HttpOptions, ResourceScope
 from google.oauth2.credentials import Credentials
 from pydantic import BaseModel
@@ -32,6 +34,7 @@ from mindroom.llm.errors import (
     ContextWindowExceeded,
     InvalidRequest,
     ModelOutputLimitError,
+    ModelSafeguardRefusal,
     ProviderError,
     ProviderUnavailable,
     RateLimited,
@@ -40,7 +43,7 @@ from mindroom.llm.errors import (
 )
 from mindroom.llm.media import Audio, File, Image, Video
 from mindroom.llm.message_meta import MessageMeta
-from mindroom.llm.messages import CONTEXT_GAUGE_KEY, Message, stored_tool_call
+from mindroom.llm.messages import COMPACTION_STATUS_KEY, CONTEXT_GAUGE_KEY, Message, stored_tool_call
 from mindroom.llm.provider import (
     ModelRequest,
     ReasoningDelta,
@@ -50,6 +53,7 @@ from mindroom.llm.provider import (
     ToolSpec,
     TurnCompleted,
     UsageReported,
+    complete,
 )
 from mindroom.llm.request_context import bind_request_headers
 from mindroom.llm.request_identity import is_v2_stamp, request_prefixes
@@ -59,6 +63,7 @@ from mindroom.providers import google_adc
 from mindroom.providers.gemini import adapter as gemini_adapter
 from mindroom.providers.gemini import files as gemini_files
 from mindroom.providers.gemini import wire as gemini_wire
+from mindroom.providers.ollama import adapter as ollama_adapter
 from mindroom.providers.ollama.adapter import build_provider as build_ollama_provider
 from mindroom.providers.pipeline import fallback as fallback_stage
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
@@ -159,6 +164,138 @@ def _completed(events: list[StreamEvent]) -> TurnCompleted:
     completed = events[-1]
     assert isinstance(completed, TurnCompleted)
     return completed
+
+
+type _LazyAdapter = gemini_adapter.GeminiProvider | ollama_adapter.OllamaProvider
+
+
+@pytest.fixture(params=["gemini", "ollama"])
+def lazy_adapter(
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[_LazyAdapter, Mock]:
+    """Send through the real SDK with a mock transport and a spy on its constructor."""
+    is_gemini = request.param == "gemini"
+
+    def respond(_: httpx.Request) -> httpx.Response:
+        return gemini_sse(_gemini_chunk({"text": "ok"})) if is_gemini else ollama_ndjson(_ollama_done(content="ok"))
+
+    adapter = build_adapter(GEMINI if is_gemini else OLLAMA, tmp_path, respond)
+    assert isinstance(adapter, (gemini_adapter.GeminiProvider, ollama_adapter.OllamaProvider))
+    module, name = (genai, "Client") if is_gemini else (ollama_adapter, "AsyncClient")
+    constructor = Mock(wraps=getattr(module, name))
+    monkeypatch.setattr(module, name, constructor)
+    return adapter, constructor
+
+
+async def _stream_to_completion(adapter: _LazyAdapter, request: ModelRequest | None = None) -> TurnCompleted:
+    return _completed([event async for event in adapter.stream(request or _request())])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cold_requests", [1, 2], ids=["single", "concurrent"])
+async def test_lazy_client_is_built_once_off_loop_and_reused(
+    lazy_adapter: tuple[_LazyAdapter, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    cold_requests: int,
+) -> None:
+    """Cold requests share one off-loop construction; a warm request uses the cached client directly."""
+    adapter, constructor = lazy_adapter
+    loop_thread = threading.get_ident()
+
+    def check_thread(**_kwargs: object) -> object:
+        assert threading.get_ident() != loop_thread
+        return DEFAULT
+
+    if cold_requests == 2:
+        # Both workers must reach the real lock before either can construct the client.
+        lock, ready = adapter._client_lock, threading.Barrier(2, timeout=10)
+
+        def enter() -> None:
+            ready.wait()
+            lock.acquire()
+
+        observed_lock = MagicMock()
+        observed_lock.__enter__.side_effect = enter
+        observed_lock.__exit__.side_effect = lock.__exit__
+        monkeypatch.setattr(adapter, "_client_lock", observed_lock)
+
+    constructor.side_effect = check_thread
+    offload = AsyncMock(wraps=asyncio.to_thread)
+    monkeypatch.setattr(asyncio, "to_thread", offload)
+    await asyncio.gather(*(_stream_to_completion(adapter) for _ in range(cold_requests)))
+    assert sum(call.args[0] == adapter._sdk_client for call in offload.call_args_list) == cold_requests
+    offload.reset_mock()
+
+    client = adapter._client
+    await _stream_to_completion(adapter)
+    assert adapter._client is client
+    assert not any(call.args[0] == adapter._sdk_client for call in offload.call_args_list)
+    constructor.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_cold_stream_still_publishes_the_client(
+    lazy_adapter: tuple[_LazyAdapter, Mock],
+) -> None:
+    """Cancelling the waiter does not discard the client built by the running worker."""
+    adapter, constructor = lazy_adapter
+    loop = asyncio.get_running_loop()
+    started, release = asyncio.Event(), threading.Event()
+
+    def block(**_kwargs: object) -> object:
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(10)
+        return DEFAULT
+
+    def read_published_client() -> object:
+        with adapter._client_lock:
+            return adapter._client
+
+    constructor.side_effect = block
+    async with asyncio.TaskGroup() as tasks:
+        first = tasks.create_task(_stream_to_completion(adapter))
+        try:
+            await asyncio.wait_for(started.wait(), 10)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+        finally:
+            release.set()
+
+    client = await asyncio.to_thread(read_published_client)
+    assert client is not None
+    await _stream_to_completion(adapter)
+    assert adapter._client is client
+    constructor.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_lazy_client_construction_failure_leaves_the_stream_unsent_and_retries(
+    lazy_adapter: tuple[_LazyAdapter, Mock],
+) -> None:
+    """A constructor error is classified before sending and does not poison the client cache."""
+    adapter, constructor = lazy_adapter
+    error, expected = (
+        (ValueError("No API key was provided."), AuthenticationFailed)
+        if isinstance(adapter, gemini_adapter.GeminiProvider)
+        else (httpx.ConnectError("constructor failed"), ProviderUnavailable)
+    )
+    constructor.side_effect = [error, DEFAULT]
+    on_send = AsyncMock()
+    request = _request(on_send=on_send)
+    with pytest.raises(expected) as raised:
+        await _stream_to_completion(adapter, request)
+    assert raised.value.__cause__ is error
+    if isinstance(raised.value, AuthenticationFailed):
+        assert raised.value.code == MISSING_API_KEY
+    assert adapter._client is None
+    on_send.assert_not_called()
+
+    await _stream_to_completion(adapter, request)
+    assert constructor.call_count == 2
+    on_send.assert_awaited_once()
 
 
 # ---------------------------------------------------------------------------
@@ -1935,7 +2072,22 @@ async def test_gemini_blocked_prompt_ends_the_turn_empty_and_reports_its_prompt_
         (metrics.tokens.input_tokens, metrics.tokens.output_tokens, metrics.tokens.total_tokens) for metrics in usage
     ] == [(9, 0, 9)]
     assert completed.message.metrics.tokens.input_tokens == 9
-    assert (completed.message.content, completed.message.tool_calls, completed.stop_reason) == (None, None, None)
+    assert (completed.message.content, completed.message.tool_calls) == (None, None)
+    assert (completed.stop_reason, completed.raw_stop_reason) == ("content_filter", "PROHIBITED_CONTENT")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish", ["MODEL_ARMOR", "ESCALATION"])
+async def test_gemini_candidate_filter_preserves_its_finish_reason(tmp_path: Path, finish: str) -> None:
+    """A candidate blocked after prompt admission reaches the refusal stage with its raw provider reason."""
+    adapter = build_adapter(GEMINI, tmp_path, lambda _request: gemini_sse(_gemini_chunk(finish=finish)))
+    provider = pipeline_provider(adapter)
+
+    with pytest.raises(ModelSafeguardRefusal) as raised:
+        await complete(provider, _request())
+
+    assert raised.value.provider_code == finish
+    assert raised.value.model_id == provider.identity.id
 
 
 @pytest.mark.asyncio
@@ -3196,8 +3348,9 @@ async def test_synthetic_times_its_turn_from_its_first_text() -> None:
 
 
 @pytest.mark.asyncio
-async def test_synthetic_finishes_its_planned_response_after_a_meter_follows_the_shell_result() -> None:
-    """The meter is neither a new user prompt nor a replacement for the shell result."""
+@pytest.mark.parametrize("notice_key", [CONTEXT_GAUGE_KEY, COMPACTION_STATUS_KEY])
+async def test_synthetic_finishes_its_planned_response_after_a_notice_follows_the_shell_result(notice_key: str) -> None:
+    """Runtime notices are neither new user prompts nor replacements for the shell result."""
     provider = build_synthetic_provider(_synthetic_config(chars_per_second=0, tool_call_probability=1.0))
     shell = ToolSpec(name="run_shell_command", description=None, parameters={"type": "object"}, strict=None)
     initial = _request(tools=(shell,))
@@ -3208,10 +3361,10 @@ async def test_synthetic_finishes_its_planned_response_after_a_meter_follows_the
     answered = replace(initial, messages=(*initial.messages, first.message, result))
     suffix = _completed([event async for event in provider.stream(answered)])
     assert suffix.message.get_content_string()
-    meter = runtime_enrichment_message(key=CONTEXT_GAUGE_KEY, text="[meter] ctx ~1k/2k 50% | step 2", event="notice")
+    notice = runtime_enrichment_message(key=notice_key, text="Context status", event="notice")
 
-    metered = replace(answered, messages=(*answered.messages, meter))
-    completed = _completed([event async for event in provider.stream(metered)])
+    with_notice = replace(answered, messages=(*answered.messages, notice))
+    completed = _completed([event async for event in provider.stream(with_notice)])
 
     assert completed.message.content == suffix.message.content
     assert completed.stop_reason == "end"

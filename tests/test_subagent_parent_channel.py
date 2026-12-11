@@ -31,7 +31,13 @@ from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import follow_up_event
 from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
 from mindroom.tool_jobs.notices import JobNotices, job_notice_context, job_notice_hook
-from mindroom.tool_jobs.runtime import BackgroundOutcome, JobSpec, format_job_handle, register_background_runtime
+from mindroom.tool_jobs.runtime import (
+    BackgroundOutcome,
+    JobSpec,
+    format_job_handle,
+    parent_channel,
+    register_background_runtime,
+)
 from mindroom.tool_system.runtime_context import register_tool_runtime_media_attachment, tool_runtime_context
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.turn_restrictions import (
@@ -60,6 +66,7 @@ from tests.tool_job_helpers import (
     admit_delegation_job,
     admit_delegation_spec,
     job_coordinator,
+    start_delegation_job,
     tool_job_runtime,
     wait_for_status,
 )
@@ -299,6 +306,55 @@ async def test_foreground_blocker_then_bounded_idle_wakes(  # noqa: PLR0915
         finish.set()
         await runtime.shutdown()
         release_background_tool_jobs(paths, instance)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("idle_woke", [False, True], ids=["unnoticed", "woke-without-delivery"])
+async def test_wait_delivers_a_blocker_sent_before_it_started(tmp_path: Path, idle_woke: bool) -> None:
+    """A standalone wait releases for an unread blocker, even after a follow-up was queued for it."""
+    _, owner, child = _prepared_child(_runtime_paths(tmp_path))
+    runtime = await tool_job_runtime(tmp_path)
+    finish = asyncio.Event()
+
+    async def operation() -> BackgroundOutcome:
+        await finish.wait()
+        return BackgroundOutcome("completed", "done")
+
+    try:
+        job = await start_delegation_job(runtime, child, owner=owner, operation=operation)
+        blocker = await runtime.record_parent_update(
+            job.job_id,
+            delegation_id=child.delegation_id,
+            message="need input",
+            attachment_ids=(),
+            kind="blocker",
+        )
+        assert blocker is not None
+        if idle_woke:
+            await runtime.mark_blocker_woke(job.job_id, blocker.seq)
+        [retained] = runtime.retained_jobs()
+        state = parent_channel(retained)
+        assert state.delivered_seq == 0
+        assert state.woke_seq == (blocker.seq if idle_woke else 0)
+
+        async with asyncio.timeout(2):
+            waited = await runtime.wait(job.job_id, owner=owner, depth=0, claim=None)
+        handle = json.loads(waited.handle())
+        assert (handle["status"], waited.claim) == ("running", None)
+        assert handle["parent_updates"] == [{"seq": blocker.seq, "kind": "blocker", "message": "need input"}]
+        assert "note" not in handle
+        [retained] = runtime.retained_jobs()
+        assert parent_channel(retained).delivered_seq == blocker.seq
+
+        async with asyncio.timeout(JOB_TEST_TIMEOUT), asyncio.TaskGroup() as tasks:
+            waiting = tasks.create_task(runtime.wait(job.job_id, owner=owner, depth=0))
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(asyncio.shield(waiting), 0.02)
+            finish.set()
+        completed = waiting.result()
+        assert (completed.job.status, completed.job.result) == ("completed", "done")
+    finally:
+        await runtime.shutdown()
 
 
 def test_follow_up_source_flag_is_independent_of_event_id() -> None:

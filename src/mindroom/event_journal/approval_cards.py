@@ -15,7 +15,7 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from mindroom.constants import DURABLE_DELIVERY_ID_KEY
+from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.tool_approval_grants import ApprovalGrantScope
 

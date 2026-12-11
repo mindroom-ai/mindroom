@@ -24,17 +24,11 @@ from mindroom.background_tasks import (
     run_coroutine_until_complete,
     wait_for_future_until_complete,
 )
-from mindroom.constants import (
-    JOB_ACKNOWLEDGED_BY_KEY,
-    WORKFLOW_RECEIPT_PREFIX,
-    WORKFLOW_SCOPE_RECEIPT_PREFIX,
-)
 from mindroom.delegation.parent_updates import (
     PARENT_CHANNEL_KEY,
     can_wake_for_blocker,
     grant_parent_attachments,
     has_unseen_blocker,
-    latest_blocker_seq,
     mark_blocker_woke,
     mark_delivered,
     parse_parent_channel,
@@ -65,11 +59,17 @@ from mindroom.tool_jobs.control import (
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.instances import get_background_runtime, tool_job_instance
 from mindroom.tool_jobs.resources import execution_resources
+from mindroom.tool_jobs.wait_note import work_job_wait_note
 from mindroom.tool_system.call_record import recording_tool_calls
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.progress import LatestProgress, shown_progress, tool_progress_reporter
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, parse_tool_execution_identity_payload
 from mindroom.turn_restrictions import TurnRestrictions, from_legacy_hook_source, parse_turn_restrictions
+from mindroom.workflow_constants import (
+    JOB_ACKNOWLEDGED_BY_KEY,
+    WORKFLOW_RECEIPT_PREFIX,
+    WORKFLOW_SCOPE_RECEIPT_PREFIX,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Sequence
@@ -638,7 +638,20 @@ _SERVICE_ACCESS_PENDING_NOTE = (
 )
 
 
-def format_job_handle(job: BackgroundJob, *, access_pending: bool = False, wake_reason: str | None = None) -> str:
+def _work_job_wait_note(job: BackgroundJob) -> str | None:
+    """Give timed-out running work jobs guidance without promising follow-up for turn-bounded jobs."""
+    if job.status != "running" or job.is_service or DETACHED_WORKFLOW_ADMISSION in job.adapter:
+        return None
+    return work_job_wait_note(job.job_id)
+
+
+def format_job_handle(
+    job: BackgroundJob,
+    *,
+    access_pending: bool = False,
+    wake_reason: str | None = None,
+    wait_guidance: bool = False,
+) -> str:
     """Return the job's summary as the machine-readable handle a detached or queued call returns."""
     summary = job_summary(job)
     if wake_reason is not None:
@@ -652,6 +665,8 @@ def format_job_handle(job: BackgroundJob, *, access_pending: bool = False, wake_
             f'Check with job(action="wait", job_id="{job.job_id}", wait_timeout=0) '
             f'or stop with job(action="cancel", job_id="{job.job_id}").'
         )
+    elif wait_guidance and (note := _work_job_wait_note(job)) is not None:
+        summary["note"] = note
     return json.dumps(summary)
 
 
@@ -663,12 +678,18 @@ class _JobWait:
     claim: JobClaim | None = None
     access_pending: bool = False
     wake_reason: str | None = None
+    wait_guidance: bool = False
 
     def handle(self, custom: Callable[[BackgroundJob], str] | None = None) -> str:
         """Render the waited snapshot using the job's custom handle or the default summary."""
         if custom is not None:
             return custom(self.job)
-        return format_job_handle(self.job, access_pending=self.access_pending, wake_reason=self.wake_reason)
+        return format_job_handle(
+            self.job,
+            access_pending=self.access_pending,
+            wake_reason=self.wake_reason,
+            wait_guidance=self.wait_guidance,
+        )
 
 
 @dataclass
@@ -2084,6 +2105,7 @@ class ToolJobRuntime:
     ) -> _JobWait:
         """Wait without cancelling execution, keeping or taking the outcome's claim unless another waiter has.
 
+        An unread blocker releases the wait even if it predates the wait or already triggered an idle follow-up.
         ``approval_timeout`` bounds how long the wait lasts once the job awaits approval, from when this wait sees it
         ask, however long the job ran before; ``work_timeout`` bounds the time the job spends not awaiting approval
         during this wait. A default service wait also gives the initial approval check its own ``approval_timeout``
@@ -2100,7 +2122,6 @@ class ToolJobRuntime:
             else _WorkAllowance(work_timeout, started, None if approval_timeout is None else started + approval_timeout)
         )
         retained = False
-        already_claimed = claim is not None
         async with self._lock:
             entry, readable = await self._waited_entry(job_id, owner, depth)
             job_id = entry.job.job_id
@@ -2117,8 +2138,6 @@ class ToolJobRuntime:
             claim = self._claim_waited_entry(entry, readable=readable, claim=claim)
             if claim is None:
                 return await self._unclaimed_wait(entry, readable=readable)
-            # A starting call owns its claim before entering this loop, so a blocker in that gap also releases it.
-            start_blocker_seq = 0 if already_claimed else latest_blocker_seq(parent_channel(entry.job))
         # A newer human message in the waiting reply's own conversation releases the wait unless the mid-turn judge
         # lets it wait; the job runs on.
         human = current_pending_human_messages()
@@ -2139,7 +2158,7 @@ class ToolJobRuntime:
                         retained = claim is not None
                         return _JobWait(snapshot, claim)
                     state = parent_channel(entry.job)
-                    if has_unseen_blocker(state, after_seq=start_blocker_seq):
+                    if has_unseen_blocker(state):
                         snapshot = await self._snapshot(entry)
                         await self._publish(entry, entry.job, parent_channel=mark_delivered(state, state.next_seq - 1))
                         return _JobWait(snapshot, wake_reason="blocker" if after_revision is not None else None)
@@ -2167,7 +2186,11 @@ class ToolJobRuntime:
                             if after_revision is not None or release is not None
                             else None
                         )
-                        return _JobWait(await self._snapshot(entry), wake_reason=reason)
+                        return _JobWait(
+                            await self._snapshot(entry),
+                            wake_reason=reason,
+                            wait_guidance=not early and reason is None,
+                        )
                     changed = entry.changed
                     endings = self._endings if has_unnoticed_endings is not None else None
                 human_wait_pause.update(awaiting=awaiting)

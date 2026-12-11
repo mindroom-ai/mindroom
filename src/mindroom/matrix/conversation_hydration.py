@@ -58,7 +58,6 @@ from typing import TYPE_CHECKING
 import nio
 from nio.api import RelationshipType
 
-from mindroom.constants import UNREADABLE_EDIT_NOTICE, UNREADABLE_SIDECAR_NOTICE
 from mindroom.event_journal.history_recovery import HistoryRecoveryOutcome, HistoryRecoveryState
 from mindroom.event_journal.models import HydrationPolicy, RefreshRequest
 from mindroom.event_journal.projection import (
@@ -76,6 +75,7 @@ from mindroom.matrix.message_content import resolve_event_source_content
 from mindroom.matrix.provenance import PROVENANCE_CONTENT_KEYS
 from mindroom.matrix.sidecar_content import holds_unresolved_sidecar, without_sidecar_reference
 from mindroom.matrix.transport_progress import is_transport_progress_revision, is_unfinished_reply
+from mindroom.matrix_content_keys import UNREADABLE_EDIT_NOTICE, UNREADABLE_SIDECAR_NOTICE
 from mindroom.matrix_identifiers import has_agent_username, storable_matrix_id
 from mindroom.runtime_protocols import SupportsClientConfig  # noqa: TC001
 from mindroom.tool_system.events import tool_markers_in_text

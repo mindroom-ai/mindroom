@@ -7,12 +7,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.budgets.pricing import format_cost_usd, run_cost_summary
-from mindroom.constants import (
-    AI_RUN_METADATA_KEY,
-    AI_RUN_METADATA_VERSION,
-    PRIOR_USAGE_BY_RUN_METADATA_KEY,
-    PRIOR_USAGE_RUN_METADATA_KEY,
-)
 from mindroom.delegation.cost import merge_by_key, received_cost_breakdown, received_reply_cost_unknown, stored_by_id
 from mindroom.llm.messages import is_own_model_message
 from mindroom.llm.usage import RunMetrics
@@ -24,6 +18,12 @@ from mindroom.model_usage import (
 )
 from mindroom.providers.identity import model_identity
 from mindroom.providers.names import provider_route
+from mindroom.run_metadata_keys import (
+    AI_RUN_METADATA_KEY,
+    AI_RUN_METADATA_VERSION,
+    PRIOR_USAGE_BY_RUN_METADATA_KEY,
+    PRIOR_USAGE_RUN_METADATA_KEY,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

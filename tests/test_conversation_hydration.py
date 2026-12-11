@@ -16,19 +16,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom.attachments.storage import register_thread_history_media_attachments
-from mindroom.constants import (
-    ACTING_REQUESTER_KEY,
-    STREAM_STATUS_APPROVAL_PENDING,
-    STREAM_STATUS_CANCELLED,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_ERROR,
-    STREAM_STATUS_INTERRUPTED,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_PENDING,
-    STREAM_STATUS_STREAMING,
-    TURN_RESTRICTIONS_KEY,
-    UNREADABLE_EDIT_NOTICE,
-)
+from mindroom.constants import ACTING_REQUESTER_KEY, TURN_RESTRICTIONS_KEY
 from mindroom.event_journal import reads
 from mindroom.event_journal.history_recovery import HistoryRecoveryState
 from mindroom.event_journal.models import EventClass, EventKind, HydrationPolicy
@@ -53,6 +41,17 @@ from mindroom.matrix.conversation_reads import (
 )
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.matrix.sidecar_content import holds_unresolved_sidecar
+from mindroom.matrix_content_keys import (
+    STREAM_STATUS_APPROVAL_PENDING,
+    STREAM_STATUS_CANCELLED,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_ERROR,
+    STREAM_STATUS_INTERRUPTED,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_PENDING,
+    STREAM_STATUS_STREAMING,
+    UNREADABLE_EDIT_NOTICE,
+)
 from tests.journal_helpers import record_room_history_recovery
 from tests.runtime_fixture_helpers import TEST_ACCESS_TOKEN, FakeMediaResponse, serve_media_download
 from tests.tool_position_helpers import _SENT_CASES, _sent, _wire, reply_with_calls

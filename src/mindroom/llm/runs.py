@@ -101,6 +101,8 @@ class ToolExecution:
     tool_args: dict[str, Any] | None = None
     # Only a finished call observed without output writes earns durable replay proof.
     read_only: bool = False
+    # Positive evidence that the call was cancelled before dispatch.
+    never_started: bool = False
     is_error: bool | None = None
     result: str | None = None
     child_run_id: str | None = None
@@ -184,6 +186,8 @@ class ToolExecution:
         # Coverage: tests/test_tool_read_only.py::test_tool_execution_persists_only_positive_read_only_proof
         if values.get("read_only") is not True:
             values.pop("read_only", None)
+        if values.get("never_started") is not True:
+            values.pop("never_started", None)
         return cls(**values)
 
 
@@ -497,6 +501,12 @@ class RunRecord(_RunRecordCommon):
         if decision == "wrap_up":
             return "wrap_up"
         return "stop" if decision == "stop" else None
+
+    @property
+    def child_workflow_budget_stop(self) -> bool:
+        """Whether this stop exhausted shared workflow headroom, not just the node cap."""
+        stop = (self.metadata or {}).get(CHILD_BUDGET_STOP)
+        return isinstance(stop, dict) and stop.get("workflow_scope") is True
 
     @property
     def loop_stop_reason(self) -> str | None:

@@ -23,16 +23,11 @@ from mindroom.constants import (
     ORIGINAL_SENDER_KEY,
     ROUTER_AGENT_NAME,
     SKIP_MENTIONS_KEY,
-    STREAM_STATUS_APPROVAL_PENDING,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_PENDING,
-    STREAM_STATUS_STREAMING,
-    TOOL_TRACE_CONTENT_KEY,
     TURN_RESTRICTIONS_KEY,
     WAKE_MENTIONED_KEY,
 )
 from mindroom.custom_tools.thread_move import ThreadMoveTools, _plan_thread_copy
+from mindroom.event_journal.models import EventClass
 from mindroom.matrix.client_delivery import (
     DeliveredMatrixEvent,
     MatrixDeliveryFailure,
@@ -40,12 +35,23 @@ from mindroom.matrix.client_delivery import (
     send_message_result,
 )
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.matrix.mentions import format_message_with_mentions
 from mindroom.matrix.provenance import stamped
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.thread_history_result import thread_history_result
+from mindroom.matrix_content_keys import (
+    MEMBER_NOTIFICATION_CONTENT_KEY,
+    STREAM_STATUS_APPROVAL_PENDING,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_PENDING,
+    STREAM_STATUS_STREAMING,
+    TOOL_TRACE_CONTENT_KEY,
+)
 from mindroom.message_target import MessageTarget
+from mindroom.reactive_triggers.matching import is_reactive_trigger_event_content
 from mindroom.thread_tags import (
     RESOLVED_THREAD_TAG,
     SNOOZED_THREAD_TAG,
@@ -237,6 +243,47 @@ def test_plan_copies_only_allowlisted_keys() -> None:
         COPIED_MENTIONS_KEY,
         ORIGINAL_SENDER_KEY,
     }
+
+
+@pytest.mark.parametrize("marker", [True, False, 1, "true"], ids=["true", "false", "integer", "string"])
+def test_plan_copies_member_notifications_as_context_without_mentions(marker: object) -> None:
+    """Only literal notification markers survive the move and opt out of dispatch and room watches."""
+    message = _message(
+        HUMAN_ID,
+        {
+            "msgtype": "m.text",
+            "body": "Build finished @code",
+            "m.mentions": {"user_ids": [HUMAN_ID]},
+            MEMBER_NOTIFICATION_CONTENT_KEY: marker,
+        },
+    )
+    [copied] = _plan(message, mentioned_user_ids=[CODE_ID])
+
+    assert copied["m.mentions"] == {}
+    assert copied[SKIP_MENTIONS_KEY] is True
+    if marker is True:
+        assert copied[MEMBER_NOTIFICATION_CONTENT_KEY] is True
+        assert COPIED_MENTIONS_KEY not in copied
+    else:
+        assert MEMBER_NOTIFICATION_CONTENT_KEY not in copied
+        assert copied[COPIED_MENTIONS_KEY] == [CODE_ID]
+
+    views = ingestion_timeline_views(
+        room_id=TARGET_ROOM_ID,
+        source={
+            "type": "m.room.message",
+            "event_id": "$copy:example.org",
+            "sender": CODE_ID,
+            "origin_server_ts": 1000,
+            "content": copied,
+        },
+        self_sender=HUMAN_ID,
+        provenance=nio.TimelineEventProvenance.LIVE,
+        sender_is_managed=lambda sender: sender == CODE_ID,
+    )
+    assert views is not None
+    assert views[0].event_class is (EventClass.CONTEXT_ONLY if marker is True else EventClass.ACTIONABLE)
+    assert is_reactive_trigger_event_content(copied) is (marker is True)
 
 
 @pytest.mark.parametrize(
@@ -1257,11 +1304,11 @@ async def test_move_thread_encrypted_to_encrypted_carries_filtered_inline_media_
     """Encrypted moves carry only referenced inline media and register it in the target room for later edits."""
     from types import SimpleNamespace  # noqa: PLC0415
 
-    from mindroom.constants import INLINE_MEDIA_CONTENT_KEY  # noqa: PLC0415
     from mindroom.matrix.client_delivery import edit_message_outcome  # noqa: PLC0415
     from mindroom.matrix.encrypted_file import encrypted_file_content_from_values  # noqa: PLC0415
     from mindroom.matrix.inline_media import _REGISTRY, attach_inline_media  # noqa: PLC0415
     from mindroom.matrix.message_builder import build_message_content  # noqa: PLC0415
+    from mindroom.matrix_content_keys import INLINE_MEDIA_CONTENT_KEY  # noqa: PLC0415
 
     _REGISTRY.clear()
     try:

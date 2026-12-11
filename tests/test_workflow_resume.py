@@ -7,11 +7,14 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import sqlite3
 import threading
 from contextlib import suppress
 from dataclasses import replace
 from datetime import datetime, timedelta
+from functools import partial
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import pytest
 import pytest_asyncio
@@ -674,6 +677,24 @@ async def test_resume_whose_script_cannot_start_fails_the_run_with_the_reason(st
     run = await stack.resume(stack.run_id)
 
     assert (run.state, run.error, run.attempt) == (WorkflowRunState.FAILED, "No worker is available.", 1)
+
+
+@pytest.mark.asyncio
+async def test_attend_cancels_reopened_run_when_launch_cannot_read_budget(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An inline resume must clean up its committed reservation when budget recovery fails at launch."""
+    await stack.end_attempt(ScriptRunState.FAILED)
+    owner = "turn:reply:delivery"
+    reopen = partial(stack.engine.reopen, stack.run_id, stack.context, owner=owner, max_cost_usd=1.0)
+    monkeypatch.setattr(stack.store, "owner_chain", Mock(side_effect=sqlite3.DatabaseError("Cannot read owners")))
+
+    with pytest.raises(sqlite3.DatabaseError, match="Cannot read owners"):
+        await stack.engine.attend(owner, reopen, stack.context)
+
+    run = stack.store.get_run(stack.run_id)
+    assert (run.state, run.owner, run.attempt) == (WorkflowRunState.CANCELLED, owner, 1)
 
 
 @pytest_asyncio.fixture

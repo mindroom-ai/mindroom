@@ -26,7 +26,7 @@ from mindroom.ai_run_metadata import with_prior_usage
 from mindroom.approval.execution import AgentApprovalExecution
 from mindroom.approval.resume import ResumeRunner
 from mindroom.config.main import Config
-from mindroom.constants import CONTINUED_RUNS_METADATA_KEY, resolve_runtime_paths
+from mindroom.constants import resolve_runtime_paths
 from mindroom.delegation.cost import (
     SubagentCost,
     carried_subagent_cost,
@@ -50,6 +50,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.providers import registry as provider_registry
 from mindroom.response_runner import _paused_with_committed_presentation
 from mindroom.response_turn import PausedAnswer, ResponsePausedForApproval, TurnSinks
+from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.store import persist_to
@@ -198,6 +199,7 @@ def turn_tool_context(
 class ScriptedAgents:
     """One scripted model per agent, handed to ``create_agent`` for the agent its execution identity names.
 
+    An explicitly scripted model alias takes precedence over identity, except for the shared chat default.
     ``by_session`` serves a model by the identity's session first, for an agent that delegates to itself.
     ``team`` leads every configured team's reply; ``built_models`` names the model each agent build asked for.
     """
@@ -218,13 +220,19 @@ class ScriptedAgents:
         model_name: str = "default",
         *,
         execution_identity: ToolExecutionIdentity | None = None,
-        purpose: AIPurpose = "chat",  # noqa: ARG002 - mirror the provider builder signature
+        purpose: AIPurpose = "chat",
     ) -> ModelProvider:
+        use_named_model = model_name in self.models and (model_name != "default" or purpose != "chat")
         # A team leader builds with the team's identity; each agent builds with its own.
-        if self.team is not None and execution_identity is not None and execution_identity.agent_name in config.teams:
+        if (
+            not use_named_model
+            and self.team is not None
+            and execution_identity is not None
+            and execution_identity.agent_name in config.teams
+        ):
             return self.team
         self.built_models.append(model_name)
-        if execution_identity is None:
+        if use_named_model or execution_identity is None:
             return self.models[model_name]
         if (session := execution_identity.session_id) is not None and session in self.by_session:
             return self.by_session[session]

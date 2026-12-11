@@ -1783,6 +1783,7 @@ class _MultiAgentOrchestrator:
         # First, so integration events that arrive from now on are refused instead of reaching stopping bots.
         integration_runtimes = self._unbind_integrations()
         bind_tool_approval_decisions(None)
+        self.reactive_triggers.begin_shutdown()
         self.fleet.begin_process_shutdown()
         self._skill_reviews.begin_shutdown()
         self.agent_cli_registry.close()
@@ -2196,6 +2197,8 @@ async def _finish_runtime_shutdown(
     stall_detector: EventLoopStallDetector | None,
 ) -> None:
     """Finish one runtime cleanup sequence without duplicating partial teardown."""
+    if orchestrator is not None:
+        orchestrator.reactive_triggers.begin_shutdown()
     await _cancel_task_if_pending(shutdown_wait_task)
     if api_task is not None:
         # Every exit has set shutdown_requested, which stops the server, so a failed run's API gets a signal's window.
@@ -2371,6 +2374,12 @@ async def _run_runtime(  # noqa: C901, PLR0915
             poisoned_session_agent = agent_name
             shutdown_requested.set()
 
+    async def wait_for_shutdown_request(reactive_triggers: ReactiveTriggerService) -> bool:
+        requested = await shutdown_requested.wait()
+        # Close admission before the runtime monitor can wait for the embedded API to drain.
+        reactive_triggers.begin_shutdown()
+        return requested
+
     try:
         await runtime_lifetime.enter_async_context(runtime_http_pool.connections())
         # Drop any stale worker manager before startup work builds the active runtime.
@@ -2468,7 +2477,10 @@ async def _run_runtime(  # noqa: C901, PLR0915
             )
 
         orchestrator_task = asyncio.create_task(orchestrator.start(), name="orchestrator")
-        shutdown_wait_task = asyncio.create_task(shutdown_requested.wait(), name="application_shutdown_wait")
+        shutdown_wait_task = asyncio.create_task(
+            wait_for_shutdown_request(orchestrator.reactive_triggers),
+            name="application_shutdown_wait",
+        )
         await _wait_for_runtime_completion(
             orchestrator_task=orchestrator_task,
             shutdown_wait_task=shutdown_wait_task,

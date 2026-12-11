@@ -16,7 +16,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from structlog.testing import capture_logs
 
-from mindroom.constants import ROOM_THREAD_MODE_EVENT_TYPE, TURN_RESTRICTIONS_KEY
+from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.room_thread_pages import RoomThreadsPageError
 from mindroom.matrix.room_thread_reads import (
@@ -24,6 +24,7 @@ from mindroom.matrix.room_thread_reads import (
     enumerate_room_thread_root_ids,
     get_room_threads_listing,
 )
+from mindroom.matrix_content_keys import ROOM_THREAD_MODE_EVENT_TYPE
 from mindroom.thread_tags import (
     COERCED_TAG_MAX_LENGTH,
     THREAD_TAGS_EVENT_TYPE,
@@ -2333,6 +2334,35 @@ async def test_insufficient_power_is_a_permission_error() -> None:
 
     with pytest.raises(ThreadTagsPermissionError):
         await _write_operation(client, "set")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("thresholds", "error"),
+    [
+        ({"events": {THREAD_TAGS_EVENT_TYPE: "100"}}, ThreadTagsPermissionError),
+        ({"state_default": " +100 "}, ThreadTagsPermissionError),
+        ({"state_default": "50.0"}, ThreadTagsError),
+        ({"events": "bad"}, ThreadTagsError),
+        ({"events": {THREAD_TAGS_EVENT_TYPE: None}, "state_default": 50}, ThreadTagsError),
+    ],
+)
+async def test_thread_tags_write_rejects_high_legacy_or_malformed_thresholds(
+    thresholds: dict[str, object],
+    error: type[ThreadTagsError],
+) -> None:
+    """Honor legacy state thresholds and refuse to write when the threshold is unknown."""
+    actor = "@actor:localhost"
+    room_id = "!room:localhost"
+    client = _tag_writer_client(actor, {})
+    client.room_get_state_event.side_effect = [
+        nio.RoomGetStateEventResponse({"users": {actor: 50}, **thresholds}, "m.room.power_levels", "", room_id),
+        nio.RoomGetStateEventResponse({"room_version": "9"}, "m.room.create", "", room_id),
+    ]
+    with pytest.raises(error, match="Matrix power level") as exc_info:
+        await set_thread_tag(client, room_id, "$thread-root:localhost", "resolved", set_by=actor)
+    assert exc_info.type is error
+    client.room_put_state.assert_not_awaited()
 
 
 @pytest.mark.asyncio

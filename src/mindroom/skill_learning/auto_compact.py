@@ -195,6 +195,11 @@ def _prepare_auto_compaction(
     return None
 
 
+def _require_current_compaction(can_apply: Callable[[], bool]) -> None:
+    if not can_apply():
+        raise compact.CompactionCancelledError
+
+
 @with_agent_ai_policy_scope
 async def compact_recent_oversized_skill(
     config: Config,
@@ -234,9 +239,7 @@ async def compact_recent_oversized_skill(
         )
         if prepared is None:
             return outcome
-        if not can_apply():
-            outcome.status = "cancelled"
-            return outcome
+        _require_current_compaction(can_apply)
         outcome.name, outcome.directory, outcome.before = prepared.markdown.name, prepared.directory, prepared.before
         on_usage = partial(
             record_helper_usage,
@@ -264,7 +267,7 @@ async def compact_recent_oversized_skill(
             prepared.opaque_bytes,
             identity=identity,
             timeout_seconds=timeout_seconds,
-            may_retry=can_apply,
+            may_dispatch=can_apply,
             on_usage=on_usage,
         )
         outcome.summary = redact_sensitive_text(plan.summary, max_length=500)
@@ -278,10 +281,10 @@ async def compact_recent_oversized_skill(
                 on_applied(outcome)
 
         async with library_turn(skills_root):
-            if not can_apply():
-                outcome.status = "cancelled"
-                return outcome
+            _require_current_compaction(can_apply)
             await run_coroutine_until_complete(apply())
+    except compact.CompactionCancelledError:
+        outcome.status = "cancelled"
     except (AIPolicyError, ProviderError, OSError, ValueError, SQLiteError) as exc:
         # TimeoutError is an OSError; SkillEditError is a ValueError.
         outcome.status = "changed" if isinstance(exc, compact.SkillChangedError) else "error"

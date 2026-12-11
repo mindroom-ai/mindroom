@@ -13,7 +13,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from mindroom.constants import (
+from mindroom.matrix.inline_media import copy_referenced_inline_media
+from mindroom.matrix.large_messages import calculate_event_size, is_edit_message
+from mindroom.matrix.message_builder import build_thread_relation, markdown_to_html
+from mindroom.matrix_content_keys import (
     COMPACTIONS_CONTENT_KEY,
     INLINE_MEDIA_CONTENT_KEY,
     REASONING_CONTENT_KEY,
@@ -21,9 +24,6 @@ from mindroom.constants import (
     STREAM_VISIBLE_BODY_KEY,
     TOOL_TRACE_CONTENT_KEY,
 )
-from mindroom.matrix.inline_media import copy_referenced_inline_media
-from mindroom.matrix.large_messages import calculate_event_size, is_edit_message
-from mindroom.matrix.message_builder import build_thread_relation, markdown_to_html
 from mindroom.tool_system.events import (
     ToolTraceEntry,
     build_tool_trace_content,

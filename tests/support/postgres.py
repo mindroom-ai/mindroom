@@ -19,8 +19,6 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.file_locks import advisory_file_lock
-
 if TYPE_CHECKING:
     from collections.abc import Iterator
     from contextlib import AbstractContextManager
@@ -285,6 +283,8 @@ def ensure_docker_library_image(docker: str, image: str) -> str:
     candidates = tuple(f"{prefix}/{image}" for prefix in _DOCKER_IMAGE_MIRROR_PREFIXES)
     if cached := _cached_docker_image(docker, candidates):
         return cached
+
+    from mindroom.file_locks import advisory_file_lock  # noqa: PLC0415
 
     # Use the temp root captured before pytest-shm redirects each worker's TMPDIR.
     user = os.getuid()

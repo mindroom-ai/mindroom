@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from mindroom.agent_loop.output_limit import OutputLimitPolicy
-from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.history import message_content
 from mindroom.history.interrupted_replay import (
     _build_interrupted_replay_run,
@@ -32,12 +31,13 @@ from mindroom.history.request_messages import (
 from mindroom.history.storage import new_scope_session
 from mindroom.history.summary_message import compaction_summary_message, mark_summary_follows
 from mindroom.history.types import HistoryScope, ScopeSummary
-from mindroom.hooks.enrichment import continuation_notice_message
+from mindroom.hooks.enrichment import continuation_notice_message, runtime_enrichment_message
 from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Audio, File, Image, Video
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
-from mindroom.llm.messages import Message, included_in_summary_input, is_continuation_notice
+from mindroom.llm.messages import COMPACTION_STATUS_KEY, Message, included_in_summary_input, is_continuation_notice
 from mindroom.llm.runs import AnyRunRecord, RunRecord, RunStatus, TeamRunRecord
 from mindroom.media_inputs import MediaInputs
+from mindroom.run_metadata_keys import MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.session_storage.types import ConversationSession
 from tests.llm.agno_dict_helpers import stored_run_record
 from tests.session_storage.goldens import LEGACY_AGNO3, loaded_sessions
@@ -939,9 +939,10 @@ def test_continuation_notice_replays_between_answers_without_using_a_history_slo
     notice = Message.from_dict(continuation_notice_message("Continue working").to_dict())
     second = Message(role="assistant", content="Made the corrections")
     trailing = continuation_notice_message("One more update")
-    run = _agent_run("earlier", messages=[prompt, first, notice, second, trailing])
+    folded = runtime_enrichment_message(key=COMPACTION_STATUS_KEY, text="Compacted", event="notice")
+    run = _agent_run("earlier", messages=[prompt, first, notice, folded, second, trailing])
 
-    for limit, expected in [(2, [first, notice, second, trailing]), (1, [second, trailing]), (0, [])]:
+    for limit, expected in [(2, [first, notice, folded, second, trailing]), (1, [second, trailing]), (0, [])]:
         replayed = _replay([run], num_history_messages=limit)
         assert [message.id for message in replayed] == [message.id for message in expected]
     assert is_continuation_notice(notice)

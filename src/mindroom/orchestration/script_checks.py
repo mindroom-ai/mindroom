@@ -26,6 +26,7 @@ from mindroom.reactive_triggers.script_check import (
     read_owner_joined,
     sanitize_script_check_output_excerpt,
 )
+from mindroom.reactive_triggers.script_check_health import classify_script_check_error_code
 from mindroom.reactive_triggers.script_check_poller import ScriptCheckTickOutcome, ScriptCheckTickRunner
 from mindroom.script_runs.manager import (
     ScriptRunManager,
@@ -168,17 +169,20 @@ def _evaluate_outcome(
     *,
     timed_out: bool,
 ) -> ScriptCheckTickOutcome:
+    # Approval evaluation failures outrank guest errors; ordinary denials still veto a successful check.
     error_code = (
-        "approval_required"
-        if slot.approval_denied
-        else "tool_denied"
-        if slot.tool_denied
-        else "timeout"
+        "timeout"
         if timed_out or (final is not None and final.cancellation_reason == MAX_RUNTIME_EXCEEDED)
         else "process_exited_without_result"
         if not slot.submitted
-        else "script_error"
+        else "approval_evaluation_failed"
+        if slot.approval_evaluation_error is not None
+        else (slot.tool_error_code or classify_script_check_error_code(slot.error))
         if slot.error is not None
+        else "approval_required"
+        if slot.approval_denied
+        else "tool_denied"
+        if slot.tool_denied
         else None
         if _is_clean_exit(final)
         else "nonzero_exit"
@@ -186,7 +190,9 @@ def _evaluate_outcome(
     if error_code is not None:
         raw_error = slot.error
         if error_code in {"approval_required", "tool_denied"}:
-            raw_error = slot.denial_error or raw_error
+            raw_error = raw_error or slot.denial_error
+        elif error_code == "approval_evaluation_failed":
+            raw_error = slot.approval_evaluation_error
         elif error_code == "timeout":
             raw_error = raw_error or "Script check exceeded its time limit."
         elif error_code in {"process_exited_without_result", "nonzero_exit"} and final is not None:
@@ -403,6 +409,7 @@ class _ScriptCheckRunner:
                 return _failed_tick("monty_unavailable", str(exc), run_id=run_id)
             except MontyScriptCheckError as exc:
                 slot.error = str(exc)
+                slot.tool_error_code = exc.tool_error_code
             else:
                 slot.result = output["result"]
                 slot.state = cast("dict[str, object]", output["state"])

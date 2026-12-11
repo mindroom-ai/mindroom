@@ -9,14 +9,7 @@ from urllib.parse import quote
 
 from aiohttp import ClientError
 
-from mindroom.constants import (
-    COPIED_MENTIONS_KEY,
-    INLINE_MEDIA_CONTENT_KEY,
-    ORIGINAL_SENDER_KEY,
-    SKIP_MENTIONS_KEY,
-    TOOL_TRACE_CONTENT_KEY,
-    UNFINISHED_REPLY_STATUSES,
-)
+from mindroom.constants import COPIED_MENTIONS_KEY, ORIGINAL_SENDER_KEY, SKIP_MENTIONS_KEY
 from mindroom.custom_tools.attachment_helpers import (
     resolve_current_room_thread_root,
     resolve_requested_room_id,
@@ -39,6 +32,13 @@ from mindroom.matrix.member_display_names import room_member_display_names
 from mindroom.matrix.message_builder import build_thread_relation
 from mindroom.matrix.provenance import TurnOutput, stamped
 from mindroom.matrix.sidecar_content import holds_unresolved_sidecar
+from mindroom.matrix_content_keys import (
+    INLINE_MEDIA_CONTENT_KEY,
+    MEMBER_NOTIFICATION_CONTENT_KEY,
+    TOOL_TRACE_CONTENT_KEY,
+    UNFINISHED_REPLY_STATUSES,
+    is_member_notification,
+)
 from mindroom.requester_identity import is_historical_managed_entity_id
 from mindroom.thread_tags import (
     RESOLVED_THREAD_TAG,
@@ -115,7 +115,9 @@ def _plan_thread_copy(
         # Copies are history, never requests: no mention in them may wake an agent.
         content[SKIP_MENTIONS_KEY] = True
         content["m.mentions"] = {}
-        if mentioned := mentioned_user_ids(message.content):
+        if is_member_notification(message.content):
+            content[MEMBER_NOTIFICATION_CONTENT_KEY] = True
+        elif mentioned := mentioned_user_ids(message.content):
             # The copy keeps counting them as mentioned earlier in the thread, so a team the thread formed carries on.
             content[COPIED_MENTIONS_KEY] = mentioned
         trace = content.get(TOOL_TRACE_CONTENT_KEY)

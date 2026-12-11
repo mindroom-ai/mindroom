@@ -28,16 +28,7 @@ from mindroom.approval.response import continuation_target
 from mindroom.approval.tool_owners import required_approval_tool_names
 from mindroom.config.main import Config
 from mindroom.config.models import CompactionConfig, ModelConfig
-from mindroom.constants import (
-    AI_RUN_METADATA_KEY,
-    CONTINUED_RUNS_METADATA_KEY,
-    MATRIX_EVENT_ID_METADATA_KEY,
-    MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
-    PRIOR_USAGE_BY_RUN_METADATA_KEY,
-    PRIOR_USAGE_RUN_METADATA_KEY,
-    SUBAGENT_COST_RUN_METADATA_KEY,
-    resolve_runtime_paths,
-)
+from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.custom_tools.sleep import SleepTools
 from mindroom.delegation.cost import SubagentCost, receive_subagent_cost
@@ -77,6 +68,15 @@ from mindroom.response_turn import (
     ResponsePausedForApproval,
     TurnResume,
     TurnSinks,
+)
+from mindroom.run_metadata_keys import (
+    AI_RUN_METADATA_KEY,
+    CONTINUED_RUNS_METADATA_KEY,
+    MATRIX_EVENT_ID_METADATA_KEY,
+    MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
+    PRIOR_USAGE_BY_RUN_METADATA_KEY,
+    PRIOR_USAGE_RUN_METADATA_KEY,
+    SUBAGENT_COST_RUN_METADATA_KEY,
 )
 from mindroom.run_telemetry import TurnTelemetry
 from mindroom.session_storage.agent_storage import create_session_storage

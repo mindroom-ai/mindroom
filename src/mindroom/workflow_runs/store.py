@@ -13,7 +13,6 @@ from datetime import datetime
 from threading import Condition, Lock, local
 from typing import TYPE_CHECKING, Any, cast
 
-from mindroom.constants import workflow_agent_scratch_dir, workflow_runs_dir
 from mindroom.database_runtime import effective_store_database
 from mindroom.durable_write import create_directory_durable, write_json_file_durable
 from mindroom.postgres_utils import release_postgres_pool, run_with_retry
@@ -26,6 +25,7 @@ from mindroom.turn_restrictions import (
     decode_stored_turn_restrictions,
     encode_stored_turn_restrictions,
 )
+from mindroom.workflow_constants import workflow_agent_scratch_dir, workflow_runs_dir
 from mindroom.workflow_runs.models import (
     LIVE_NODE_STATES,
     LIVE_RUN_STATES,
@@ -150,6 +150,29 @@ class UsageSummary:
     by_node: dict[str, UsageTotals]
     by_generation: dict[tuple[str, int], UsageTotals]
     turn_costs: list[float]
+    turn_keys: dict[tuple[str, int], set[str]]
+    inclusive_turn_keys: set[tuple[str, int, str]]
+    has_unreadable_usage: bool = False
+
+
+# LEGACY_COMPAT: Unreadable agent-turn fallbacks; last legacy release v2026.12.374.
+# Legacy format: Numbered cost_usd/cost_unknown rows held either a null cost or spend including receipts;
+# earlier turns added mutation_unknown.
+# Handling: Preserve unreadability (now explicit in cost_unreadable); do not rebill inclusive receipts.
+# Coverage: tests/test_workflow_budget.py::test_recovery_does_not_rebill_receipts_in_posted_snapshot
+# and tests/test_workflow_approval_budget.py::test_restarted_approval_preserves_legacy_unreadable_spend.
+def _inclusive_turn_usage(usage: dict[str, object]) -> bool:
+    return (
+        usage.keys() == {"cost_usd", "cost_unknown"} and usage["cost_unknown"] is True and usage["cost_usd"] is not None
+    )
+
+
+def _legacy_unreadable_turn_usage(turn: str, usage: dict[str, object]) -> bool:
+    if usage.get("cost_unknown") is not True:
+        return False
+    if turn.isdecimal():
+        return usage.keys() == {"cost_usd", "cost_unknown"}
+    return usage.keys() == {"cost_usd", "cost_unknown", "mutation_unknown"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -503,6 +526,18 @@ class WorkflowRunStore:
         """Return the runs that nodes of *run_id* started."""
         return self._select_runs("parent_run_id = ?", [run_id])
 
+    def owner_chain(self, run: WorkflowRun) -> list[WorkflowRun] | None:
+        """Return the current nested owners from nearest to root, or None for a cycle."""
+        owners = []
+        seen = {run.run_id}
+        while (parent := nested_owner_parent(run.owner, run.parent_run_id)) is not None:
+            if parent in seen:
+                return None
+            seen.add(parent)
+            run = self.get_run(parent)
+            owners.append(run)
+        return owners
+
     def live_owned_runs(self, run_id: str) -> list[tuple[str, str]]:
         """Return IDs and current owners of live runs started or resumed inline by *run_id*."""
         prefix = f"{NESTED_CALLER_OWNER_PREFIX}{run_id}:"
@@ -853,16 +888,26 @@ class WorkflowRunStore:
         usage: dict[str, object],
         *,
         epoch: int | None = None,
+        receipt_for: int | None = None,
     ) -> bool:
         """Append one model turn's usage; a repeat of the same turn changes nothing and returns false.
 
         *turn* is a number for a turn of the node's own agent, and `sub:<delegation id>` for what the subagents of
         that agent's turn cost. With *epoch*, a write from a superseded attempt is refused.
+        With *receipt_for*, skip a receipt already covered by that numbered turn's inclusive fallback row.
         """
 
         def add(connection: WorkflowConnection) -> bool:
             if epoch is not None:
                 _fenced(connection, run_id, epoch)
+            if receipt_for is not None:
+                # This lookup is only for legacy inclusive fallback rows.
+                own = connection.execute(
+                    "SELECT usage_json FROM workflow_usage WHERE run_id = ? AND key = ? AND generation = ? AND turn = ?",
+                    (run_id, key, generation, str(receipt_for)),
+                ).fetchone()
+                if own is not None and _inclusive_turn_usage(json.loads(own["usage_json"])):
+                    return False
             inserted = connection.execute(
                 "INSERT INTO workflow_usage (run_id, key, generation, turn, attempt, usage_json) "
                 "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
@@ -958,6 +1003,9 @@ class WorkflowRunStore:
         by_key: dict[str, list[dict[str, Any]]] = {}
         by_generation: dict[tuple[str, int], list[dict[str, Any]]] = {}
         turn_costs: list[float] = []
+        turn_keys: dict[tuple[str, int], set[str]] = defaultdict(set)
+        inclusive_turn_keys = set()
+        has_unreadable_usage = False
         for row in rows:
             used = json.loads(row["usage_json"])
             all_entries.append(used)
@@ -966,7 +1014,12 @@ class WorkflowRunStore:
             if current_generations is None or current_generations.get(row["key"]) == row["generation"]:
                 by_key.setdefault(row["key"], []).append(used)
             by_generation.setdefault((row["key"], row["generation"]), []).append(used)
-            if "sub:" not in str(row["turn"]) and (cost := used.get("cost_usd")) is not None:
+            turn = str(row["turn"])
+            has_unreadable_usage |= used.get("cost_unreadable") is True or _legacy_unreadable_turn_usage(turn, used)
+            turn_keys[row["key"], row["generation"]].add(turn)
+            if turn.isdecimal() and _inclusive_turn_usage(used):
+                inclusive_turn_keys.add((row["key"], row["generation"], turn))
+            if "sub:" not in turn and (cost := used.get("cost_usd")) is not None:
                 turn_costs.append(cost)
         totals = sum_usage(all_entries)
         attempt_cost = float(totals["cost_usd"]) if attempt is None else float(sum_usage(attempt_entries)["cost_usd"])
@@ -976,6 +1029,9 @@ class WorkflowRunStore:
             by_node={key: sum_usage(entries) for key, entries in by_key.items()},
             by_generation={key: sum_usage(entries) for key, entries in by_generation.items()},
             turn_costs=turn_costs,
+            turn_keys=dict(turn_keys),
+            inclusive_turn_keys=inclusive_turn_keys,
+            has_unreadable_usage=has_unreadable_usage,
         )
 
     def node_previews(self, run_id: str, *, max_chars: int = _PREVIEW_CHARS) -> dict[str, str]:
@@ -1114,7 +1170,7 @@ class WorkflowRunStore:
 
         return self.write(admit, run_id=run_id)
 
-    def prune(
+    def prune(  # noqa: C901 - Keep the transactional recheck and deletion together.
         self,
         finished_before: str,
         held: Collection[str] | None = (),
@@ -1131,24 +1187,14 @@ class WorkflowRunStore:
         The timestamps are compared as instants, because their text leaves out a zero fraction of a second.
         """
         cutoff = datetime.fromisoformat(finished_before)
+        with self.read_connection() as connection:
+            if not _prune_candidates(connection, cutoff, held, keep_headless=keep_headless, lock=False):
+                return 0
 
         def delete(connection: WorkflowConnection) -> list[str]:
-            pg = isinstance(connection, PostgresConnection)
-            scope = " AND room_id NOT LIKE ?" if pg and keep_headless else ""
-            params = (*_TERMINAL_STATE_VALUES, _HEADLESS_ROOMS) if scope else _TERMINAL_STATE_VALUES
-            # Ordered row locks keep the candidate states/timestamps stable against a concurrent reopen.
-            lock = " ORDER BY run_id FOR NO KEY UPDATE" if pg else ""
-            rows = connection.execute(
-                f"SELECT run_id, job_id, finished_at, parent_run_id FROM workflow_runs "  # noqa: S608
-                f"WHERE state IN ({_TERMINAL_STATE_PLACEHOLDERS}) AND finished_at IS NOT NULL{scope}{lock}",
-                params,
-            ).fetchall()
-            rows = [row for row in rows if row["job_id"] is None or (held is not None and row["job_id"] not in held)]
-            deps: dict[str, set[str]] = {
-                row["run_id"]: {row["parent_run_id"]} if row["parent_run_id"] is not None else set()
-                for row in rows
-                if datetime.fromisoformat(row["finished_at"]) < cutoff
-            }
+            deps = _prune_candidates(connection, cutoff, held, keep_headless=keep_headless, lock=True)
+            if not deps:
+                return []
             for link in connection.execute(
                 "SELECT DISTINCT run_id, owner_run_id FROM workflow_usage_owners WHERE run_id != owner_run_id",
             ):
@@ -1160,7 +1206,7 @@ class WorkflowRunStore:
                 kept |= staying
                 deps = {run_id: owners for run_id, owners in deps.items() if run_id not in staying}
             run_ids = list(deps)
-            if pg:
+            if isinstance(connection, PostgresConnection):
                 if run_ids:
                     connection.execute("DELETE FROM workflow_runs WHERE run_id = ANY(?::text[])", (run_ids,))
             else:
@@ -1372,6 +1418,33 @@ def open_workflow_run_store(
     if require_existing and settings.backend == "sqlite" and not sqlite_path.is_file():
         raise FileNotFoundError(sqlite_path)
     return WorkflowRunStore.from_database(settings, sqlite_path=sqlite_path)
+
+
+def _prune_candidates(
+    connection: WorkflowConnection,
+    cutoff: datetime,
+    held: Collection[str] | None,
+    *,
+    keep_headless: bool,
+    lock: bool,
+) -> dict[str, set[str]]:
+    """Find expired terminal runs and their parents, locking the candidates only in the write transaction."""
+    pg = isinstance(connection, PostgresConnection)
+    scope = " AND room_id NOT LIKE ?" if pg and keep_headless else ""
+    params = (*_TERMINAL_STATE_VALUES, _HEADLESS_ROOMS) if scope else _TERMINAL_STATE_VALUES
+    # Ordered row locks keep the candidate states/timestamps stable against a concurrent reopen.
+    locking = " ORDER BY run_id FOR NO KEY UPDATE" if pg and lock else ""
+    rows = connection.execute(
+        f"SELECT run_id, job_id, finished_at, parent_run_id FROM workflow_runs "  # noqa: S608
+        f"WHERE state IN ({_TERMINAL_STATE_PLACEHOLDERS}) AND finished_at IS NOT NULL{scope}{locking}",
+        params,
+    )
+    return {
+        row["run_id"]: {row["parent_run_id"]} if row["parent_run_id"] is not None else set()
+        for row in rows
+        if (row["job_id"] is None or (held is not None and row["job_id"] not in held))
+        and datetime.fromisoformat(row["finished_at"]) < cutoff
+    }
 
 
 def _usage_owner(connection: WorkflowConnection, run_id: str) -> tuple[str, str] | None:
@@ -1854,6 +1927,8 @@ _SCHEMA_STATEMENTS = (
     "CREATE INDEX IF NOT EXISTS workflow_runs_parent_run_idx ON workflow_runs(parent_run_id)",
     "CREATE INDEX IF NOT EXISTS workflow_runs_owner_state_idx "
     "ON workflow_runs(agent_name, owner_user_id, parent_run_id, state)",
+    "CREATE INDEX IF NOT EXISTS workflow_runs_maintenance_idx "
+    "ON workflow_runs(created_at DESC, run_id DESC, state, finished_at, job_id, parent_run_id, owner)",
     """
     CREATE TABLE IF NOT EXISTS workflow_nodes (
         run_id TEXT NOT NULL REFERENCES workflow_runs(run_id) ON DELETE CASCADE,

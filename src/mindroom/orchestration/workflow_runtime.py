@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from contextlib import suppress
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from threading import Lock
+from time import monotonic
 from typing import TYPE_CHECKING
 
 from mindroom.constants import runtime_matrix_homeserver
@@ -32,6 +35,75 @@ if TYPE_CHECKING:
 __all__ = ["WorkflowRuntimeLifecycle", "build_workflow_runtime"]
 
 logger = get_logger(__name__)
+
+
+@dataclass(slots=True)
+class _OffloadSpan:
+    op: str
+    submitted_at: float = field(default_factory=monotonic)
+    started_at: float | None = None
+    finished_at: float | None = None
+    timed_out: bool = False
+
+
+@dataclass(slots=True)
+class _MaintenancePass:
+    phase: str = "recover"
+    started_at: float = field(default_factory=monotonic)
+    _active: _OffloadSpan | None = None  # Only accessed on the event loop.
+    _lock: Lock = field(default_factory=Lock)
+
+    async def offload[T](self, op: str, operation: Callable[[], T], /) -> T:
+        span = self._active = _OffloadSpan(op)
+
+        def worker() -> T:
+            with self._lock:
+                started = span.started_at = monotonic()
+            try:
+                return operation()
+            finally:
+                with self._lock:
+                    finished = span.finished_at = monotonic()
+                    timed_out = span.timed_out
+                if timed_out:
+                    with suppress(Exception):
+                        logger.warning(
+                            "workflow_maintenance_offload_finished_after_timeout",
+                            op=span.op,
+                            queue_wait_ms=(started - span.submitted_at) * 1000,
+                            exec_ms=(finished - started) * 1000,
+                            total_ms=(finished - span.submitted_at) * 1000,
+                        )
+
+        # Retain the span on cancellation so the timeout handler can see it.
+        try:
+            result = await asyncio.to_thread(worker)
+        except Exception:
+            self._active = None
+            raise
+        self._active = None
+        return result
+
+    def log_timeout(self, budget_seconds: float) -> None:
+        span = self._active
+        with self._lock:
+            now = monotonic()
+            started = span.started_at if span is not None else None
+            finished = span.finished_at if span is not None else None
+            if span is not None:
+                span.timed_out = True
+        queue_until = started if started is not None else now
+        exec_until = finished if finished is not None else now
+        logger.exception(
+            "workflow_maintenance_pass_failed",
+            phase=self.phase,
+            budget_seconds=budget_seconds,
+            elapsed_ms=(now - self.started_at) * 1000,
+            offload_op=span.op if span is not None else None,
+            worker_started=started is not None,
+            queue_wait_ms=None if span is None else (queue_until - span.submitted_at) * 1000,
+            worker_elapsed_ms=None if started is None else (exec_until - started) * 1000,
+        )
 
 
 @dataclass(slots=True)
@@ -62,17 +134,27 @@ class WorkflowRuntimeLifecycle:
         The script runtime prunes its own runs after this, inside the same pass, so this gets half of the pass's time,
         and an error or a timeout here is logged and waits for the next pass.
         """
+        trace = _MaintenancePass()
+        budget_seconds = self.script_runtime.pass_timeout_seconds / 2
         try:
-            async with asyncio.timeout(self.script_runtime.pass_timeout_seconds / 2):
+            async with asyncio.timeout(budget_seconds):
                 paths = self.script_runtime.runtime_paths
                 standing, admission = partial(workflow_job_standing, paths), partial(workflow_job_admission, paths)
-                await recover_runs(self.engine, standing, admission, reply_open=self.reply_open)
+                await recover_runs(self.engine, standing, admission, reply_open=self.reply_open, offload=trace.offload)
+                trace.phase = "prune"
                 cutoff = datetime.now(UTC) - timedelta(seconds=self.script_runtime.retention_seconds)
                 # A report that a job has not saved as its own end is kept, also while nobody can say which those are.
                 undelivered = undelivered_workflow_jobs(paths)
-                await asyncio.to_thread(self.engine.store.prune, utc_timestamp(cutoff), undelivered, keep_headless=True)
+                prune = partial(self.engine.store.prune, utc_timestamp(cutoff), undelivered, keep_headless=True)
+                await trace.offload("prune", prune)
+        except TimeoutError:
+            trace.log_timeout(budget_seconds)
         except Exception:
-            logger.exception("workflow_maintenance_pass_failed")
+            logger.exception(
+                "workflow_maintenance_pass_failed",
+                phase=trace.phase,
+                elapsed_ms=(monotonic() - trace.started_at) * 1000,
+            )
 
     def _agents(self) -> AgentRuntime | None:
         """Return the job runtime agent turns run on with the live configuration, or None while either is missing."""

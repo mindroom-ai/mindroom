@@ -25,6 +25,7 @@ from mindroom.delegation.cost import SubagentCost, receive_subagent_cost, subage
 from mindroom.delegation.hooks import after_delegation, before_delegation
 from mindroom.delegation.job_approvals import request_child_approvals
 from mindroom.delegation.lifecycle import (
+    DelegationPendingError,
     authorize_delegation,
     budget_for_child_admission,
     child_run_context,
@@ -43,7 +44,7 @@ from mindroom.delegation.lifecycle import (
     start_child_turn,
 )
 from mindroom.delegation.parent_updates import ParentChannelState, parent_channel_result
-from mindroom.delegation.recovery import interrupt_child, interrupt_stopped_child, read_child_run
+from mindroom.delegation.recovery import confirmation_call_ids, interrupt_child, interrupt_stopped_child, read_child_run
 from mindroom.delegation.sessions import SubagentSessionError, load_retained_subagent_turn, subagent_liveness
 from mindroom.delegation.state import (
     DELEGATION_FUNCTIONS,
@@ -81,7 +82,7 @@ from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.tool_jobs.background_after import BACKGROUND_AFTER, application_arguments, read_background_after
-from mindroom.tool_jobs.control import job_owns_execution
+from mindroom.tool_jobs.control import job_owns_execution, job_stopped_by_shutdown
 from mindroom.tool_jobs.runtime import parent_channel
 from mindroom.tool_jobs.settings import toolkit_is_background_excluded
 from mindroom.tool_system.context_bound_streams import callback_event_stream, closing_async_stream
@@ -347,7 +348,7 @@ def _require_child_context(
     return context
 
 
-async def _execute_child(
+async def _execute_child(  # noqa: C901, PLR0911 - fresh and retained turns share the execution boundary
     child: DelegationChild,
     *,
     observation: ChildRunObservation,
@@ -410,6 +411,8 @@ async def _execute_child(
     )
     observation.running = persisted
     observation.restore_approval_spend(carried_cost)
+    if (refused := await _stop_before_approved_tools(observation, persisted, config, runtime_paths)) is not None:
+        return _ChildOutcome(refused, {})
     await settle_child_response(
         child,
         persisted,
@@ -473,17 +476,21 @@ async def _execute_child(
         model_name=child.model_name,
         storage=RunStorage(store, session, child_scope(child)),
         user_id=identity.requester_id,
+        execution_identity=identity,
         # A job asks for its child's approvals and resumes each paused row once, so nothing settles from that row and
         # the resume checkpoints as the child's fresh run does: a crash then keeps its work for its continuation.
         checkpoints=job_owns_execution(),
     )
+    # A sibling can spend the remaining workflow budget while resume setup awaits.
+    refused = await _stop_before_approved_tools(observation, persisted, config, runtime_paths, live_only=True)
+    if refused is not None:
+        return _ChildOutcome(refused, {})
     with tool_runtime_context(child_tool_runtime_context(context, child, config=config)):
         response = await _continue_child(
             runner,
             run_child,
             child,
             persisted,
-            identity=identity,
             refresh_scheduler=refresh_scheduler,
             approval_calls=approval_calls,
         )
@@ -521,6 +528,53 @@ async def _execute_child(
                 include_folded_tool_outputs=False,
             )
     return _ChildOutcome(response, toolkit_owners)
+
+
+async def _stop_before_approved_tools(
+    observation: ChildRunObservation,
+    persisted: RunRecord,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    live_only: bool = False,
+) -> RunRecord | None:
+    """Retry transient spend reads early; settle without dispatch if the cap binds or spend cannot be verified."""
+    for retry in range(1 if live_only else 5):
+        if retry:
+            await asyncio.sleep(0.02 * retry)
+        if job_stopped_by_shutdown():
+            raise asyncio.CancelledError
+        try:
+            stop = (
+                observation.live_approval_budget_stop()
+                if live_only
+                else await observation.approval_budget_stop(persisted, config, runtime_paths)
+            )
+            if stop is None:
+                return None
+        except DelegationPendingError:
+            continue
+        limit, shared = stop
+        break
+    else:
+        limit, shared = None, False
+    if limit is None:
+        reason, status = "Could not verify child spend before executing approved tools.", "failed"
+    else:
+        reason, status = "Child stopped at its cost limit before executing approved tools.", "cancelled"
+    if job_stopped_by_shutdown():
+        raise asyncio.CancelledError
+    settled = await interrupt_child(
+        observation.child,
+        config=config,
+        runtime_paths=runtime_paths,
+        reason=reason,
+        status=status,
+        budget_stop=limit,
+        workflow_budget_stop=shared,
+        undispatched_call_ids=confirmation_call_ids(persisted),
+    )
+    return settled or persisted
 
 
 async def _start_child_envelope(
@@ -595,7 +649,6 @@ async def _continue_child(
     child: DelegationChild,
     persisted: RunRecord,
     *,
-    identity: ToolExecutionIdentity,
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     approval_calls: Sequence[ApprovalCall],
 ) -> RunRecord:
@@ -609,7 +662,7 @@ async def _continue_child(
         run_child=run_child,
         config=runner.config,
         runtime_paths=runner.runtime_paths,
-        execution_identity=identity,
+        execution_identity=runner.execution_identity,
         delegation_depth=child.depth,
         refresh_scheduler=refresh_scheduler,
         approval_calls=driver_calls,

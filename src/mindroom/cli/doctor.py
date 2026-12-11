@@ -677,13 +677,13 @@ def _check_claude_code(models: Mapping[str, ModelConfig], runtime_paths: Runtime
 
     passed = failed = warnings = 0
     checked: set[str | None] = set()
+    sdk_unavailable = False
     for model_config in models.values():
         try:
             provider = build_provider(
                 apply_reasoning_level(model_config),
                 runtime_paths,
                 execution_identity=None,
-                auto_install=False,
             )
             if provider.cli_path in checked:
                 continue
@@ -693,6 +693,7 @@ def _check_claude_code(models: Mapping[str, ModelConfig], runtime_paths: Runtime
             # A process that did not start may start the next time. A refusal, a wrong setting, or a missing or
             # unfit Claude Agent SDK needs the user.
             valid, detail = (None if isinstance(exc, ProviderError) and exc.retryable else False), str(exc)
+            sdk_unavailable = isinstance(exc, ImportError)
         else:
             valid, detail = True, ""
         p, f, w = _print_validation(
@@ -703,6 +704,8 @@ def _check_claude_code(models: Mapping[str, ModelConfig], runtime_paths: Runtime
             "claude_code: could not check Claude Code",
         )
         passed, failed, warnings = passed + p, failed + f, warnings + w
+        if sdk_unavailable:
+            break
     return passed, failed, warnings
 
 
@@ -716,6 +719,7 @@ def _check_github_copilot(
     from mindroom.providers.registry import configured_model  # noqa: PLC0415 - loads the provider families
 
     passed = failed = warnings = 0
+    sdk_unavailable = False
     valid: bool | None
     for name in model_names:
         try:
@@ -723,7 +727,18 @@ def _check_github_copilot(
             if variable := unset_api_key_variable(resolved, runtime_paths):
                 valid, detail = False, f"{variable} not set"
             else:
-                provider = build_provider(resolved, runtime_paths, execution_identity=None, auto_install=False)
+                try:
+                    provider = build_provider(
+                        resolved,
+                        runtime_paths,
+                        execution_identity=None,
+                        auto_install=not sdk_unavailable,
+                    )
+                except ImportError:
+                    if sdk_unavailable:
+                        continue
+                    sdk_unavailable = True
+                    raise
                 asyncio.run(provider.preflight())
                 valid, detail = True, ""
         except OSError as exc:

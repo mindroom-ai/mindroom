@@ -41,7 +41,6 @@ from mindroom.approval.response import require_ordered_pause_presentation
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.models import CompactionConfig, ModelConfig
-from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.delegation.cost import SubagentCost
 from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, CallKey, approval_arguments_digest
@@ -78,6 +77,7 @@ from mindroom.response_turn import (
     TurnResume,
     apply_exact_approval_decisions,
 )
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_agent_state_storage, create_session_storage
 from mindroom.session_storage.store import persist_to

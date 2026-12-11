@@ -129,8 +129,8 @@ class ClaudeCodeProvider:
         messages = request.messages
         try:
             system, blocks = await asyncio.to_thread(rebuild_input, messages, self.identity.provider)
-            if not no_tools:
-                # A decision request, unlike an ordinary turn, must not retire the conversation's processes.
+            if not no_tools and request.overrides.prompt_cache is not False:
+                # A one-off decision or summary must not retire the conversation's processes.
                 held = {call["id"] for message in messages for call in message.tool_calls or ()}
                 stale = SESSIONS.superseded(self._conversation, held)
                 if session is None and stale:
@@ -161,6 +161,9 @@ class ClaudeCodeProvider:
         timer = TurnTimer()
         # The live process already read any notice in its prefix; hashing the history belongs off the event loop.
         prefixes = await asyncio.to_thread(request_prefixes, self, request, count_queued_notices=True)
+        keep_idle = (
+            bool(self.scope) and not disables_tools(request.tool_choice) and request.overrides.prompt_cache is not False
+        )
         # A process rests under the identity of the request it answered, which precedes its answer in the next one.
         answered = max((i for i, message in enumerate(request.messages) if message.role == "assistant"), default=None)
         tail = [] if answered is None else list(request.messages[answered:])
@@ -177,12 +180,11 @@ class ClaudeCodeProvider:
             try:
                 async for event in read_step(session, self.identity, timer):
                     answer = session.answer
-                    # A process parked on tool calls waits for their results. An idle one waits for the next message
-                    # of its conversation, which a request that could call no tool, such as a summary, never gets.
+                    # A process parked on tool calls waits for their results. A one-off request does not go idle.
                     if (
                         isinstance(event, TurnCompleted)
                         and answer is not None
-                        and (answer.calls or (self.scope and not disables_tools(request.tool_choice)))
+                        and (answer.calls or keep_idle)
                         and prefixes[-1] is not None
                     ):
                         # It rests before the turn is handed over, since the caller may stop reading there.

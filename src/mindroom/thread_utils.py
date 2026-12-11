@@ -12,11 +12,8 @@ from mindroom.commands.parsing import command_input, command_parser, goal_has_ta
 from mindroom.constants import (
     COPIED_MENTIONS_KEY,
     EXACT_MENTIONS_KEY,
-    NON_TURN_META_NOTICE_CONTENT_KEYS,
     ROUTER_AGENT_NAME,
     TEAM_MEMBERS_CONTENT_KEY,
-    THREAD_SUMMARY_CONTENT_KEY,
-    TODO_POKE_CONTENT_KEY,
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
     VOICE_TRANSCRIPT_KEY,
     WAKE_MENTIONED_KEY,
@@ -27,6 +24,12 @@ from mindroom.entity_resolution import entity_identity_registry, persisted_owner
 from mindroom.matrix.mentions import resolve_mentioned_user_ids_from_text
 from mindroom.matrix.room_membership import cached_joined_member_ids, room_membership_is_complete
 from mindroom.matrix.visible_body import skips_mentions, visible_content_from_content
+from mindroom.matrix_content_keys import (
+    NON_TURN_META_NOTICE_CONTENT_KEYS,
+    THREAD_SUMMARY_CONTENT_KEY,
+    TODO_POKE_CONTENT_KEY,
+    is_member_notification,
+)
 from mindroom.requester_identity import is_human_requester_id, resolve_human_requester_alias
 
 if TYPE_CHECKING:
@@ -371,12 +374,14 @@ def thread_participation_messages(
 ) -> Iterator[tuple[ResolvedVisibleMessage, str | None, tuple[str, ...] | None]]:
     """Yield local conversation messages with their managed sender and, only for ad hoc replies, member names."""
     for msg in local_thread_history(history, room_id):
+        content = msg.content
+        if is_member_notification(content):
+            continue
         sender = registry.current_entity_name_for_user_id(msg.sender, include_router=True)
         if sender is None:
             yield msg, None, None
             continue
         # Only a managed sender can mark a message as runtime bookkeeping or an ad hoc team reply.
-        content = msg.content
         if (
             source_kind_from_content(content) == TRUSTED_INTERNAL_RELAY_SOURCE_KIND
             or content.get(VOICE_TRANSCRIPT_KEY)
@@ -484,6 +489,7 @@ def has_multiple_non_agent_users_in_thread(
     destination-local participation governs routing. MindRoom commands and
     bare ``/goal`` usage do not count as conversational participation, including
     commands already claimed by a responder whose spelling no longer parses.
+    Member notifications do not count, even from senders not managed here.
     Each distinct sender is classified once: long threads repeat a few
     senders, and classifying one is far costlier than reading a message.
     """
@@ -498,6 +504,8 @@ def has_multiple_non_agent_users_in_thread(
     if current_sender_id is not None and (current_human := canonical_human_id(current_sender_id)) is not None:
         non_agent_senders.add(current_human)
     for msg in local_thread_history(thread_history, room_id):
+        if is_member_notification(msg.content):
+            continue
         canonical_id = canonical_human_id(msg.sender)
         if (
             canonical_id is None

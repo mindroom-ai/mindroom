@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from mindroom.ai_policy import current_ai_policy_scope
 from mindroom.authorization import ReplyMembershipPendingError, accessed_entities, is_sender_allowed_for_responder
-from mindroom.constants import CONVERSATION_CONTENT_KEY, EXACT_MENTIONS_KEY
+from mindroom.constants import EXACT_MENTIONS_KEY
 from mindroom.contacts.parties import remote_target
 from mindroom.contacts.turns import contact_room
 from mindroom.custom_tools.job import JobTools
@@ -28,6 +28,7 @@ from mindroom.delegation.lifecycle import (
     bot_in_room,
     caller_grants_child,
     delegation_grant,
+    retry_checkpoint_read,
     workflow_runs_agent,
 )
 from mindroom.delegation.parent_updates import latest_blocker_seq
@@ -40,6 +41,7 @@ from mindroom.matrix.mentions import format_user_mention
 from mindroom.matrix.message_builder import build_message_content, markdown_to_html
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.state import matrix_state_for_runtime
+from mindroom.matrix_content_keys import CONVERSATION_CONTENT_KEY
 from mindroom.matrix_identifiers import is_concrete_matrix_user_id
 from mindroom.message_target import MessageTarget
 from mindroom.requester_identity import is_human_requester_id
@@ -61,6 +63,7 @@ from mindroom.tool_jobs.runtime import (
     BackgroundJob,
     JobAccessError,
     JobGrant,
+    JobRecoveryBlockedError,
     ToolJobRuntime,
     is_workflow_node_job,
     parent_channel,
@@ -293,6 +296,7 @@ class ToolJobRuntimeCoordinator:
     _runtime: ToolJobRuntime | None = field(default=None, init=False)
     _task: asyncio.Task[None] | None = field(default=None, init=False)
     _initialized: bool = field(default=False, init=False)
+    _recovered: bool = field(default=False, init=False)
     _journal: EventJournalStore | None = field(default=None, init=False)
     _publisher: JobStatePublisher = field(default_factory=JobStatePublisher, init=False)
     # Follow-ups this process admitted for jobs still waiting to be reported, which later passes leave alone.
@@ -388,17 +392,18 @@ class ToolJobRuntimeCoordinator:
             # A gated tool call that runs as a job may wait on its approval card.
             return end_tool_call_approval(job)
         config = self.config_provider()
-        return await reconcile_delegation(
-            job,
-            config=config,
-            cleanup=partial(
-                interrupt_stopped_child,
+        with retry_checkpoint_read(JobRecoveryBlockedError):
+            return await reconcile_delegation(
+                job,
                 config=config,
+                cleanup=partial(
+                    interrupt_stopped_child,
+                    config=config,
+                    runtime_paths=self.runtime_paths,
+                    cancel_reason="Background execution was cancelled; tools were not replayed.",
+                ),
                 runtime_paths=self.runtime_paths,
-                cancel_reason="Background execution was cancelled; tools were not replayed.",
-            ),
-            runtime_paths=self.runtime_paths,
-        )
+            )
 
     async def _reply_stopped(self, job: BackgroundJob) -> bool:
         """Return whether the reply that started a job recorded a Stop since the job began.
@@ -610,10 +615,22 @@ class ToolJobRuntimeCoordinator:
                 error = self._task.exception()
                 if error is not None:
                     logger.error("Tool job worker stopped; restarting", error=str(error))
-            await runtime.recover()
-            register_background_runtime(self.runtime_paths, runtime)
+            await self._recover(runtime)
             self._task = asyncio.create_task(self._run(), name="tool_job_worker")
         runtime.changed.set()
+
+    async def _recover(self, runtime: ToolJobRuntime) -> None:
+        while not self._recovered:
+            runtime.changed.clear()
+            try:
+                await runtime.recover()
+            except JobRecoveryBlockedError:
+                logger.warning("Tool job recovery blocked; retrying")
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(runtime.changed.wait(), timeout=_RETRY_SECONDS)
+            else:
+                self._recovered = True
+                register_background_runtime(self.runtime_paths, runtime)
 
     async def quiesce(self) -> None:
         """Stop the worker and execution while live response owners finish their receipts."""
@@ -654,7 +671,7 @@ class ToolJobRuntimeCoordinator:
             self._follow_up_known.clear()
             self._sent_notice_revisions.clear()
             self._follow_up_known_runtime = None
-            self._initialized = False
+            self._initialized = self._recovered = False
 
     async def _run(self) -> None:
         next_retention = 0.0

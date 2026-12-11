@@ -12,7 +12,7 @@ from mindroom.ai_run_metadata import (
     prior_usage_by_run,
 )
 from mindroom.budgets.pricing import format_cost_usd, model_prices
-from mindroom.constants import AI_RUN_METADATA_KEY, AI_RUN_METADATA_VERSION
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY, AI_RUN_METADATA_VERSION
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

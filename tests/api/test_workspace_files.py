@@ -7,8 +7,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import errno
 import hashlib
+import hmac
 import json
+import os
+import threading
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 from urllib.parse import quote
@@ -17,7 +21,9 @@ import aiohttp
 import nio
 import pytest
 from fastapi import HTTPException
+from fastapi.routing import iter_route_contexts
 from fastapi.testclient import TestClient
+from starlette.requests import ClientDisconnect
 
 from mindroom.api import agent_streams, main, workspace_files
 from mindroom.api.client_sessions import client_session_store
@@ -25,7 +31,7 @@ from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
-from mindroom.workspace_files import operations, watch
+from mindroom.workspace_files import operations, raw, watch
 from tests.access_schema_support import joined_members_response
 from tests.api.test_plugin_room_agents import ALICE, BOB, CAROL, ROOM, _agents, _Room, _room, _turn_root
 from tests.runtime_fixture_helpers import test_runtime_paths
@@ -37,6 +43,9 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from httpx import Response
+    from starlette.types import Message, Scope
+
+__all__ = []
 
 pytestmark = pytest.mark.usefixtures("enforce_turn_authorization")
 
@@ -539,3 +548,486 @@ async def test_a_client_that_stops_reading_is_told_to_connect_again(monkeypatch:
             await workspace_files._send_changes(_StalledSocket(), next_changes)  # type: ignore[arg-type]
 
     assert ended.value.status_code == 503
+
+
+@pytest.fixture
+def raw_root(client: _Client) -> Path:
+    """Create the shared workspace Bob may read."""
+    root = _turn_root(client.room, "coder", BOB)
+    root.mkdir(parents=True)
+    return root
+
+
+def _raw_ticket(client: _Client, path: str, *, user_id: str = BOB) -> str:
+    response = client.post(user_id, "coder", "raw-ticket", {"path": path})
+    assert response.status_code == 200, response.text
+    return str(response.json()["ticket"])
+
+
+_MP4 = b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isommp41"
+_RAW_HEADERS = {
+    "accept-ranges": "bytes",
+    "cache-control": "no-store",
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+}
+
+
+@pytest.fixture
+def raw_video(client: _Client, raw_root: Path) -> tuple[bytes, str]:
+    """A video with distinct offsets, large enough to require multiple reads."""
+    payload = _MP4 + bytes(range(256)) * 720
+    (raw_root / "demo.mp4").write_bytes(payload)
+    return payload, _raw_ticket(client, "demo.mp4")
+
+
+def test_ticket_uses_canonical_path_and_expires(
+    client: _Client,
+    raw_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reader can mint a ticket through an internal link; fetching it is independent of the link and session."""
+    (raw_root / "videos").mkdir()
+    (raw_root / "videos" / "demo.mp4").write_bytes(_MP4)
+    (raw_root / "link").symlink_to("videos", target_is_directory=True)
+    monkeypatch.setattr(raw, "time", lambda: 1000)
+    minted = client.post(BOB, "coder", "raw-ticket", {"path": "./link//demo.mp4"})
+    assert minted.status_code == 200
+    assert minted.headers["cache-control"] == "no-store"
+    ticket = minted.json()["ticket"]
+    assert ticket.startswith("v1.")
+    assert minted.json()["expires_at"] == 1060
+    (raw_root / "link").unlink()
+
+    url = client._url("coder", "raw")
+    monkeypatch.setattr(raw, "time", lambda: 1060)
+    for method in ("GET", "HEAD"):
+        answer = client.http.request(method, url, params={"ticket": ticket})
+        assert (answer.status_code, answer.content) == (200, _MP4 if method == "GET" else b"")
+        assert answer.headers["content-disposition"] == 'inline; filename="demo.mp4"'
+    monkeypatch.setattr(raw, "time", lambda: 1060.001)
+    assert client.http.get(url, params={"ticket": ticket}).status_code == 401
+
+
+@pytest.mark.parametrize("target", ["~clip.mp4", "clip\\part.mp4"])
+def test_ticket_reopens_literal_posix_names_reached_through_an_internal_link(
+    client: _Client,
+    raw_root: Path,
+    target: str,
+) -> None:
+    """Canonical filenames reached through links need not be valid client path syntax."""
+    (raw_root / target).write_bytes(_MP4)
+    alias = raw_root / "clip.mp4"
+    alias.symlink_to(target)
+    assert client.post(BOB, "coder", "raw-ticket", {"path": target}).status_code == 400
+    ticket = _raw_ticket(client, alias.name)
+    alias.unlink()
+
+    answer = client.http.get(client._url("coder", "raw"), params={"ticket": ticket})
+    assert (answer.status_code, answer.content) == (200, _MP4)
+
+
+def test_minting_requires_a_session_room_and_confined_regular_file(client: _Client, raw_root: Path) -> None:
+    """Bad authentication and inaccessible, invalid or non-regular paths never get a ticket."""
+    (raw_root / "ok").write_bytes(b"ok")
+    (raw_root / "folder").mkdir()
+    (raw_root / "out").symlink_to(raw_root.parent / "outside")
+    os.mkfifo(raw_root / "pipe")
+    url = client._url("coder", "raw-ticket")
+    assert client.http.post(url, json={"path": "ok"}).status_code == 401
+    for user, path, status in (
+        ("@outsider:localhost", "ok", 403),
+        (CAROL, "ok", 403),
+        (BOB, "absent", 404),
+        (BOB, "folder", 400),
+        (BOB, "pipe", 400),
+        (BOB, "out", 403),
+        (BOB, "", 400),
+        (BOB, "../outside", 400),
+    ):
+        assert client.post(user, "coder", "raw-ticket", {"path": path}).status_code == status
+    agents = _agents()
+    agents["coder"].tools = []
+    client.room.serve(Config(agents=agents))
+    assert client.post(BOB, "coder", "raw-ticket", {"path": "ok"}).status_code == 403
+
+
+@pytest.mark.parametrize(
+    ("method", "header", "status", "start", "stop"),
+    [
+        ("GET", None, 200, 0, None),
+        ("GET", "bytes=0-1023", 206, 0, 1024),
+        ("GET", "bytes=1024-70000", 206, 1024, 70001),
+        ("GET", "bytes=70000-", 206, 70000, None),
+        ("GET", "bytes=-512", 206, -512, None),
+        ("GET", "bytes=-999999", 206, 0, None),
+        ("GET", "BYTES=70000-999999", 206, 70000, None),
+        ("GET", "items=0-10", 200, 0, None),
+        ("GET", "bytes=0-10, 20-30", 200, 0, None),
+        ("HEAD", None, 200, 0, None),
+        ("HEAD", "bytes=1024-70000", 200, 0, None),
+        ("HEAD", "bytes=999999-", 200, 0, None),
+    ],
+)
+def test_raw_streaming_ranges(
+    client: _Client,
+    raw_video: tuple[bytes, str],
+    method: str,
+    header: str | None,
+    status: int,
+    start: int,
+    stop: int | None,
+) -> None:
+    """Even a partial response uses the file's actual type and serves exactly its advertised byte slice."""
+    payload, ticket = raw_video
+    result = client.http.request(
+        method,
+        client._url("coder", "raw"),
+        params={"ticket": ticket},
+        headers={} if header is None else {"Range": header},
+    )
+    expected = payload[start:stop]
+    first, end, _ = slice(start, stop).indices(len(payload))
+    assert result.status_code == status
+    assert result.content == (expected if method == "GET" else b"")
+    assert dict(result.headers) == _RAW_HEADERS | {
+        "content-type": "video/mp4",
+        "content-disposition": 'inline; filename="demo.mp4"',
+        "content-length": str(len(expected)),
+    } | ({"content-range": f"bytes {first}-{end - 1}/{len(payload)}"} if status == 206 else {})
+
+
+def test_raw_if_range_without_a_validator_serves_the_full_file(client: _Client, raw_video: tuple[bytes, str]) -> None:
+    """If-Range cannot match because raw responses have no validators."""
+    payload, ticket = raw_video
+    result = client.http.get(
+        client._url("coder", "raw"),
+        params={"ticket": ticket},
+        headers={"Range": "bytes=0-1023", "If-Range": '"unknown-etag"'},
+    )
+    assert (result.status_code, result.content) == (200, payload)
+    assert result.headers["content-length"] == str(len(payload))
+    assert "content-range" not in result.headers
+
+
+@pytest.mark.parametrize("header", ["bytes=999999-", "bytes=50-10", "bytes=abc"])
+def test_raw_unsatisfiable(client: _Client, raw_video: tuple[bytes, str], header: str) -> None:
+    """An unsatisfiable GET advertises the full file size with 416 and no body."""
+    payload, ticket = raw_video
+    url = client._url("coder", "raw")
+    result = client.http.get(url, params={"ticket": ticket}, headers={"Range": header})
+    assert (result.status_code, result.content) == (416, b"")
+    assert dict(result.headers) == _RAW_HEADERS | {"content-range": f"bytes */{len(payload)}", "content-length": "0"}
+
+
+def test_raw_empty_file(client: _Client, raw_root: Path) -> None:
+    """An empty file can be fetched, but no nonempty range of it can be served."""
+    (raw_root / "empty").touch()
+    params = {"ticket": _raw_ticket(client, "empty")}
+    url = client._url("coder", "raw")
+    full = client.http.get(url, params=params)
+    partial = client.http.get(url, params=params, headers={"Range": "bytes=0-"})
+    assert (full.status_code, full.content, full.headers["content-length"]) == (200, b"", "0")
+    assert (partial.status_code, partial.content, partial.headers["content-range"]) == (416, b"", "bytes */0")
+
+
+def test_raw_has_no_json_size_cap(client: _Client, raw_root: Path) -> None:
+    """A large workspace file streams in full while the JSON route still refuses it."""
+    with (raw_root / "large.mp4").open("wb") as file:
+        file.write(_MP4)
+        file.seek((5 << 20) + (1 << 19) - 1)
+        file.write(b"!")
+    response = client.http.get(client._url("coder", "raw"), params={"ticket": _raw_ticket(client, "large.mp4")})
+    assert response.status_code == 200
+    assert response.content == (raw_root / "large.mp4").read_bytes()
+    assert client.get(BOB, "coder", "file", path="large.mp4").status_code == 413
+
+
+def test_raw_refuses_missing_tampered_and_mis_scoped_tickets(client: _Client, raw_video: tuple[bytes, str]) -> None:
+    """Only an authentic ticket for this room and agent authorizes a fetch, regardless of a session header."""
+    _, ticket = raw_video
+    url = client._url("coder", "raw")
+    prefix, signature = ticket.rsplit(".", 1)
+    tampered = f"{prefix}.{'B' if signature[0] == 'A' else 'A'}{signature[1:]}"
+    assert client.get(BOB, "coder", "raw").status_code == 401
+    assert client.http.get(url, params={"ticket": tampered}).status_code == 401
+    for wrong_url in (url.replace(ROOM, "!other:localhost"), client._url("notes", "raw")):
+        assert client.http.get(wrong_url, params={"ticket": ticket}).status_code == 403
+
+
+@pytest.mark.parametrize("revocation", ["room", "workspace", "path"])
+def test_raw_checks_live_access(
+    client: _Client,
+    raw_root: Path,
+    raw_video: tuple[bytes, str],
+    revocation: str,
+) -> None:
+    """A previously valid ticket cannot bypass changed membership, access rules, or path confinement."""
+    _, ticket = raw_video
+    if revocation == "room":
+        client.room.client.joined_members.return_value = joined_members_response(ROOM, ALICE, *client.room.ids.values())
+    elif revocation == "workspace":
+        agents = _agents()
+        agents["coder"].access = ResponderAccessConfig(users=[ALICE])
+        client.room.serve(Config(agents=agents))
+    else:
+        outside = raw_root.parent / "outside"
+        (raw_root / "demo.mp4").rename(outside)
+        (raw_root / "demo.mp4").symlink_to(outside)
+    assert client.http.get(client._url("coder", "raw"), params={"ticket": ticket}).status_code == 403
+
+
+def test_raw_ticket_does_not_follow_a_workspace_root_change(client: _Client, raw_root: Path) -> None:
+    """A reload from shared to private invalidates the old ticket even though its user still has access."""
+    path = "clip.mp4"
+    (raw_root / path).write_bytes(b"shared")
+    url = client._url("coder", "raw")
+    params = {"ticket": _raw_ticket(client, path, user_id=ALICE)}
+    shared = client.http.get(url, params=params)
+    assert (shared.status_code, shared.content) == (200, b"shared")
+
+    agents = _agents()
+    agents["coder"].private = AgentPrivateConfig(per="user")
+    config = Config(agents=agents)
+    client.room.serve(config)
+    client.room.apply(config)
+    assert client.put(ALICE, "coder", "file", {"path": path, "content": "private"}).status_code == 200
+    assert (raw_root / path).read_bytes() == b"shared"
+
+    private = client.http.get(url, params={"ticket": _raw_ticket(client, path, user_id=ALICE)})
+    assert (private.status_code, private.content) == (200, b"private")
+    denied = client.http.get(url, params=params)
+    assert denied.status_code == 403
+
+
+@pytest.mark.parametrize("replace_parent", [False, True], ids=["file", "parent"])
+def test_raw_rejects_an_internal_link_replacing_the_signed_path(
+    client: _Client,
+    raw_root: Path,
+    replace_parent: bool,
+) -> None:
+    """A ticket cannot follow a new link, even to another file inside the same workspace."""
+    signed = raw_root / "signed" / "demo.mp4"
+    other = raw_root / "other" / "demo.mp4"
+    signed.parent.mkdir()
+    other.parent.mkdir()
+    signed.write_bytes(_MP4)
+    other.write_bytes(b"another file")
+    ticket = _raw_ticket(client, "signed/demo.mp4")
+    replaced, target = (signed.parent, other.parent) if replace_parent else (signed, other)
+    replaced.rename(raw_root / "old")
+    replaced.symlink_to(target, target_is_directory=replace_parent)
+
+    result = client.http.get(client._url("coder", "raw"), params={"ticket": ticket})
+    assert result.status_code == 403
+    assert result.json() == {"detail": "The signed file path was replaced by a link."}
+
+
+@pytest.mark.parametrize("path", ["../file", "/file", "", ".", "file\0"])
+def test_reopen_raw_file_rejects_invalid_canonical_paths(tmp_path: Path, path: str) -> None:
+    """Only a nonempty, relative POSIX path is eligible for ticket redemption."""
+    with pytest.raises(HTTPException) as invalid:
+        operations.reopen_raw_file(tmp_path, path)
+    assert invalid.value.status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("filename", "payload"),
+    [
+        ('vidé"o.mp4', b"<!DOCTYPE html><script>alert(1)</script>"),
+        ("page.html", b"<html></html>"),
+        ("icon.svg", b'<svg xmlns="http://www.w3.org/2000/svg"/>'),
+        ("module.js", b"console.log('hello')"),
+        ("clip.webm", b"\x1a\x45\xdf\xa3\x81\x00"),
+    ],
+)
+def test_raw_downloads_unrecognized_content(client: _Client, raw_root: Path, filename: str, payload: bytes) -> None:
+    """Active content and files without a recognized media signature download with inert metadata."""
+    (raw_root / filename).write_bytes(payload)
+    response = client.http.get(client._url("coder", "raw"), params={"ticket": _raw_ticket(client, filename)})
+    assert (response.status_code, response.content) == (200, payload)
+    assert response.headers["content-type"] == "application/octet-stream"
+    assert response.headers["x-content-type-options"] == "nosniff"
+    disposition = response.headers["content-disposition"]
+    if filename.startswith("vidé"):
+        assert disposition == """attachment; filename="vid?\\"o.mp4"; filename*=UTF-8''vid%C3%A9%22o.mp4"""
+    else:
+        assert disposition == f'attachment; filename="{filename}"'
+
+
+def test_raw_endpoints_are_direct_http_only() -> None:
+    """Neither route is on Matrix HTTP; the combined playback route stays out of OpenAPI."""
+    workspace = "/api/rooms/{room_id}/agents/{agent_user_id}/workspace"
+    routes = {f"{workspace}/raw-ticket": {"POST"}, f"{workspace}/raw": {"GET", "HEAD"}}
+    assert {
+        route.path: route.methods for route in iter_route_contexts(main.app.routes) if route.path in routes
+    } == routes
+    assert not any(route.path in routes for route in iter_route_contexts(main.client_api_app.routes))
+    paths = main.app.openapi()["paths"]
+    assert "post" in paths[f"{workspace}/raw-ticket"]
+    assert f"{workspace}/raw" not in paths
+
+
+def test_raw_ticket_format_and_claim_validation() -> None:
+    """Use a standard HMAC over ASCII version and payload; signed invalid claims still fail verification."""
+    key = bytes(32)
+    agent = "@agent:localhost"
+    root_id = "opaque-root"
+    ticket, expires_at = raw.sign_raw_ticket(
+        key,
+        user_id=BOB,
+        room_id=ROOM,
+        agent_user_id=agent,
+        root_id=root_id,
+        path="demo.mp4",
+        now=10,
+    )
+    claims = raw.verify_raw_ticket(key, ticket, now=expires_at)
+    assert claims == raw.RawTicketClaims(BOB, ROOM, agent, root_id, "demo.mp4", 70)
+    message, tag = ticket.rsplit(".", 1)
+    assert tag == base64.urlsafe_b64encode(hmac.digest(key, message.encode("ascii"), "sha256")).decode().rstrip("=")
+    encoded = message.split(".")[1]
+    fields = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+    invalid = [b"v2." + encoded.encode(), b"v1.+/", b"v1.a", b"v1.eA"]
+    patches: list[dict[str, object]] = [
+        {"user_id": ""},
+        {"room_id": []},
+        {"root_id": ""},
+        {"path": None},
+        {"expires_at": True},
+        {"unknown": 0},
+    ]
+    invalid.extend(
+        b"v1." + base64.urlsafe_b64encode(json.dumps(fields | patch).encode()).rstrip(b"=") for patch in patches
+    )
+    for bad_message in invalid:
+        signature = base64.urlsafe_b64encode(hmac.digest(key, bad_message, "sha256")).rstrip(b"=")
+        with pytest.raises(raw.InvalidRawTicketError):
+            raw.verify_raw_ticket(key, (bad_message + b"." + signature).decode(), now=10)
+
+
+def test_byte_range_parser_validates_ascii_and_handles_large_decimal_offsets() -> None:
+    """Clamp ordinary oversize bounds while rejecting malformed or excessively long integers."""
+    huge = "9" * 5000
+    assert raw.parse_byte_range("  ", 5) is None
+    assert raw.parse_byte_range("bytes=0002-999999", 5) == raw.ByteRange(2, 4)
+    assert raw.parse_byte_range("bytes=-999999", 5) == raw.ByteRange(0, 4)
+    malformed = ("bytes=-", "bytes=1-2-3", "bytes=\uff12-", "bytes=-0")
+    oversized = (f"bytes={huge}-", f"bytes=2-{huge}", f"bytes=-{huge}")
+    for header in (*malformed, *oversized):
+        with pytest.raises(raw.UnsatisfiableRangeError) as invalid:
+            raw.parse_byte_range(header, 5)
+        assert invalid.value.size == 5
+
+
+@pytest.mark.parametrize(
+    ("filename", "head", "media_type"),
+    [
+        ("a.mov", b"\x00\x00\x00\x10ftypqt  " + bytes(4), "video/quicktime"),
+        ("a.bin", b"\x00\x00\x00\x14ftypXAVC" + bytes(4) + b"mp42", "video/mp4"),
+        ("a.bin", b"\x00\x00\x00\x10ftypM4A " + bytes(4), "audio/mp4"),
+        ("a.m4a", _MP4, "audio/mp4"),
+        ("a.bin", b"\x00\x00\x00\x14ftypmif1" + bytes(4) + b"avif", "image/avif"),
+        ("a.heic", b"\x00\x00\x00\x18ftypheic" + bytes(4) + b"mif1heic", "application/octet-stream"),
+        ("a.m4a", b"\x00\x00\x00\x10ftypmif1" + bytes(4), "application/octet-stream"),
+        ("a.bin", b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm", "video/webm"),
+        ("a.weba", b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm", "audio/webm"),
+        ("a.webm", b"\x1a\x45\xdf\xa3\x81\x00", "application/octet-stream"),
+        ("a.webm", b"\x1a\x45\xdf\xa3<?xml version='1.0'?>", "application/octet-stream"),
+        ("a.bin", b"OggS\0\x80theora", "video/ogg"),
+        ("a.ogv", b"OggS", "video/ogg"),
+        ("a.bin", b"OggS", "audio/ogg"),
+        ("a.bin", b"RIFF\0\0\0\0WAVE", "audio/wav"),
+        ("a.bin", b"fLaC", "audio/flac"),
+        ("a.bin", b"ID3\x04", "audio/mpeg"),
+        ("a.bin", b"\xff\xfb\x90\0", "audio/mpeg"),
+        ("a.aac", b"\xff\xf1\x50\x80\x04\x1f\xfc", "audio/aac"),
+        ("a.mp3", b"\xff\xff\xff\xff", "application/octet-stream"),
+        ("a.bin", b"\x89PNG\r\n\x1a\n", "image/png"),
+        ("a.bin", b"\xff\xd8\xff", "image/jpeg"),
+        ("a.bin", b"GIF89a", "image/gif"),
+        ("a.bin", b"RIFF\0\0\0\0WEBP", "image/webp"),
+        ("a.bin", b"%PDF-1.7", "application/pdf"),
+        ("a.png", b"not a PNG", "application/octet-stream"),
+        ("a.mp4", b"var ftypName = 'just text'", "application/octet-stream"),
+    ],
+)
+def test_safe_media_type_needs_a_recognized_signature(filename: str, head: bytes, media_type: str) -> None:
+    """Recognize only the safe inline types, with extension hints only inside a recognized container."""
+    assert raw.sniff_safe_media(filename, head) == (
+        media_type,
+        "attachment" if media_type == "application/octet-stream" else "inline",
+    )
+
+
+def test_content_disposition_strips_controls_and_escapes_quoted_strings() -> None:
+    """Header syntax is safe even for quotes, backslashes and non-printing characters in a name."""
+    assert raw.content_disposition("inline", 'a\0\n\rb\t\\".mp4\x7f') == 'inline; filename="ab\\\\\\".mp4"'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_at", ["http.response.start", "http.response.body", None])
+async def test_raw_response_closes_fd_on_disconnect_or_early_eof(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fail_at: str | None,
+) -> None:
+    """The response owns the descriptor, even if the send fails or the file was truncated after opening."""
+    path = tmp_path / "file"
+    path.write_bytes(b"short" + b"\0" * 100_000)
+    opened = operations.open_raw_file(tmp_path, "file")
+    response = workspace_files._RawResponse(opened.fd, 0, opened.size, 200, {})
+    path.write_bytes(b"short")
+    scope: Scope = {"type": "http", "asgi": {"spec_version": "2.4"}}
+    chunks: list[bytes] = []
+    pread = os.pread
+
+    def bounded_pread(fd: int, length: int, offset: int) -> bytes:
+        assert 0 < length <= 65536
+        return pread(fd, length, offset)
+
+    monkeypatch.setattr(os, "pread", bounded_pread)
+
+    async def receive() -> Message:
+        pytest.fail("ASGI 2.4 sends signal disconnects")
+
+    async def send(message: Message) -> None:
+        if message["type"] == fail_at:
+            raise BrokenPipeError
+        if message["type"] == "http.response.body":
+            chunks.append(message["body"])
+
+    if fail_at is None:
+        await response(scope, receive, send)
+        assert chunks == [b"short", b""]
+    else:
+        with pytest.raises(ClientDisconnect):
+            await response(scope, receive, send)
+    with pytest.raises(OSError, match=os.strerror(errno.EBADF)) as closed:
+        os.fstat(opened.fd)
+    assert closed.value.errno == errno.EBADF
+
+
+@pytest.mark.asyncio
+async def test_cancelling_a_raw_open_closes_the_unclaimed_fd(tmp_path: Path) -> None:
+    """Cancellation cannot leave a worker's file descriptor without an owner."""
+    (tmp_path / "file").touch()
+    loop = asyncio.get_running_loop()
+    started: asyncio.Future[int] = loop.create_future()
+    finish = threading.Event()
+
+    def slow_open(root: Path, path: str) -> operations.OpenedRawFile:
+        opened = operations.open_raw_file(root, path)
+        loop.call_soon_threadsafe(started.set_result, opened.fd)
+        finish.wait(timeout=5)
+        return opened
+
+    task = asyncio.create_task(workspace_files._open_raw(slow_open, tmp_path, "file"))
+    fd = await started
+    task.cancel()
+    finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    with pytest.raises(OSError, match=os.strerror(errno.EBADF)) as closed:
+        os.fstat(fd)
+    assert closed.value.errno == errno.EBADF

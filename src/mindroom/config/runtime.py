@@ -32,6 +32,7 @@ from mindroom.config.main import (
 )
 from mindroom.config.models import ToolConfigEntry, unsupported_level_message
 from mindroom.config.personal_agents import (
+    PersonalAgentRoster,
     expand_personal_agents,
     personal_agent_roster_lock_path,
     read_personal_agent_roster_file,
@@ -59,7 +60,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Collection
     from pathlib import Path
 
-    from mindroom.config.personal_agents import PersonalAgentRoster
     from mindroom.config.plugin import PluginEntryConfig
     from mindroom.constants import RuntimePaths
     from mindroom.mcp.config import MCPServerConfig
@@ -107,13 +107,19 @@ def validate_config_with_runtime_tools(
     *,
     tolerate_plugin_load_errors: bool = False,
     roster: PersonalAgentRoster | None = None,
+    read_personal_agent_roster: bool = True,
     tool_registry_overlay: Callable[[Config, ToolRegistry], ToolRegistry] | None = None,
 ) -> tuple[Config, ToolRegistry, tuple[SkippedPlugin, ...]]:
-    """Validate a config and retain the candidate tools and plugin skips for the config actually returned."""
+    """Validate a config and retain the candidate tools and plugin skips for the config actually returned.
+
+    Without an explicit roster, headless callers can opt out of reading it and validate the templates offline.
+    """
     candidate = roster is not None
+    allow_unexpanded_personal_agents = roster is None and not read_personal_agent_roster
+    roster = PersonalAgentRoster() if allow_unexpanded_personal_agents else roster
     try:
         roster = read_personal_agent_roster_file(runtime_paths) if roster is None else roster
-        expansion = expand_personal_agents(data, roster.entries)
+        expansion = expand_personal_agents(data, None if allow_unexpanded_personal_agents else roster.entries)
     except ValueError as exc:
         raise ConfigRuntimeValidationError(str(exc)) from exc
 
@@ -137,6 +143,7 @@ def validate_config_with_runtime_tools(
         tolerate_plugin_load_errors=tolerate_plugin_load_errors,
         tool_registry_overlay=tool_registry_overlay,
         created_agent_names=created_agent_names,
+        allow_unexpanded_personal_agents=allow_unexpanded_personal_agents,
     )
     if expansion.probe_data is not None:
         # A template or override nobody uses yet must fail now, not at a later reload that onboards someone.
@@ -148,6 +155,7 @@ def validate_config_with_runtime_tools(
                 tolerate_plugin_load_errors=tolerate_plugin_load_errors,
                 tool_registry_overlay=tool_registry_overlay,
                 created_agent_names=created_agent_names,
+                allow_unexpanded_personal_agents=allow_unexpanded_personal_agents,
             )
         except (ValidationError, ConfigRuntimeValidationError) as exc:
             msg = f"personal_agents would generate an invalid agent for a new user: {config_validation_summary(exc)}"
@@ -173,6 +181,7 @@ def validate_config_with_runtime_tools(
                 tolerate_plugin_load_errors=tolerate_plugin_load_errors,
                 tool_registry_overlay=tool_registry_overlay,
                 created_agent_names=created_agent_names,
+                allow_unexpanded_personal_agents=allow_unexpanded_personal_agents,
             )
         except (ValidationError, ConfigRuntimeValidationError) as exc:
             if candidate:
@@ -191,9 +200,16 @@ def _validate_runtime_data(
     *,
     tolerate_plugin_load_errors: bool,
     created_agent_names: frozenset[str],
+    allow_unexpanded_personal_agents: bool,
     tool_registry_overlay: Callable[[Config, ToolRegistry], ToolRegistry] | None = None,
 ) -> tuple[Config, ToolRegistry, tuple[SkippedPlugin, ...]]:
-    config = Config.model_validate(data, context={"runtime_paths": runtime_paths})
+    config = Config.model_validate(
+        data,
+        context={
+            "runtime_paths": runtime_paths,
+            "allow_unexpanded_personal_agents": allow_unexpanded_personal_agents,
+        },
+    )
     config.record_reserved_created_agent_names(created_agent_names)
     # A sandbox runner runs tool calls, never a model, and its config snapshot carries no models.
     if not runtime_paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"]):

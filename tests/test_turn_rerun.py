@@ -14,7 +14,7 @@ from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.agent import AgentConfig
 from mindroom.config.models import ModelConfig
-from mindroom.constants import CONTINUED_RUNS_METADATA_KEY, TURN_RESTRICTIONS_KEY
+from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.history.conversation_text import is_draft_run
@@ -24,6 +24,7 @@ from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_run
 from mindroom.reply_lifecycle import ReplyState, SpanOutcome
+from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY
 from mindroom.skill_learning.transcript import build_session_digest
 from mindroom.tool_system.runtime_context import require_tool_runtime_context
 from mindroom.turn_record import SourceDisposition, SourceEventMetadata, TurnRecord

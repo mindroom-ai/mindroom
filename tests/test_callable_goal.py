@@ -31,7 +31,6 @@ from mindroom.approval.auto_approve_windows import end_auto_approve, start_auto_
 from mindroom.approval.response import plan_approval_calls, timed_grant_operation
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
-from mindroom.constants import MATRIX_SOURCE_EVENT_IDS_METADATA_KEY
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, CallKey, approval_arguments_digest
 from mindroom.event_journal.approval_continuations import ApprovalFailure
 from mindroom.final_delivery import AwaitingApproval, Completed, FinalDeliveryOutcome, TurnProgress
@@ -61,6 +60,7 @@ from mindroom.response_turn import (
     ResponseTurnContext,
     TurnResume,
 )
+from mindroom.run_metadata_keys import MATRIX_SOURCE_EVENT_IDS_METADATA_KEY
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.runtime_context import tool_runtime_context

@@ -272,9 +272,9 @@ def _leader_run(
     config: Config,
     runtime_paths: RuntimePaths,
     storage: RunStorage,
+    execution_identity: ToolExecutionIdentity | None,
     compaction_lifecycle: CompactionLifecycle | None,
     turn_recorder: TurnRecorder | None,
-    wait_for_connectivity: bool,
     on_usage_updated: TeamUsageHook | None = None,
     on_login_fallback: Callable[[ModelSelected], None] | None = None,
     continue_after_text: tuple[ContinueAfterTextHook, ...] = (),
@@ -294,6 +294,7 @@ def _leader_run(
                 storage=storage,
                 replay_plan=history.replay_plan,
                 prompt_id=prepared.turn.prompt.id,
+                execution_identity=execution_identity,
                 lifecycle=compaction_lifecycle,
                 turn_recorder=turn_recorder,
                 history_inputs=history.resolved_inputs,
@@ -305,7 +306,10 @@ def _leader_run(
             ),
         ),
         request_template=with_native_history(
-            ModelRequest(messages=(), overrides=RequestOverrides(wait_for_connectivity=wait_for_connectivity)),
+            ModelRequest(
+                messages=(),
+                overrides=RequestOverrides(wait_for_connectivity=execution_channel(execution_identity) == "matrix"),
+            ),
             history.native_history,
         ),
         model_name=prepared.runtime_model_name,
@@ -499,9 +503,9 @@ async def detached_team_events(
             config=config,
             runtime_paths=runtime_paths,
             storage=scope_run_storage(scope_context),
+            execution_identity=execution_identity,
             compaction_lifecycle=None,
             turn_recorder=None,
-            wait_for_connectivity=execution_channel(execution_identity) == "matrix",
             continue_after_text=owner_effects.continue_after_text,
             model_call_budget=model_call_budget,
         )
@@ -685,19 +689,22 @@ class _TeamTurn:
             on_model_resolved(runtime_model.model_name)
         owner = continuation_state.owner_run
         owner_effects = resolve_owner_run(owner)
-        built = build_team_spec(
-            members=members,
-            mode=self.spec.mode,
-            config=config,
-            runtime_paths=self.runtime_paths,
-            scope_context=run.scope,
-            execution_identity=execution_identity,
-            model_name=runtime_model.model_name,
-            configured_team_name=self.configured_team_name,
-            timezone=self.timezone,
-            system_enrichment=render_system_enrichment_block(self.ctx.system_enrichment_items),
-            owner_enrichment=render_system_enrichment_block(owner_effects.enrichment),
-            owner_tool_offers=owner_effects.owner_tool_offers,
+        built = await run_blocking_until_complete(
+            partial(
+                build_team_spec,
+                members=members,
+                mode=self.spec.mode,
+                config=config,
+                runtime_paths=self.runtime_paths,
+                scope_context=run.scope,
+                execution_identity=execution_identity,
+                model_name=runtime_model.model_name,
+                configured_team_name=self.configured_team_name,
+                timezone=self.timezone,
+                system_enrichment=render_system_enrichment_block(self.ctx.system_enrichment_items),
+                owner_enrichment=render_system_enrichment_block(owner_effects.enrichment),
+                owner_tool_offers=owner_effects.owner_tool_offers,
+            ),
         )
         prepared = await _prepare_materialized_team_execution(
             replace(
@@ -778,9 +785,9 @@ class _TeamTurn:
             config=config,
             runtime_paths=self.runtime_paths,
             storage=storage,
+            execution_identity=execution_identity,
             compaction_lifecycle=self.ctx.compaction_lifecycle,
             turn_recorder=run.record,
-            wait_for_connectivity=execution_channel(execution_identity) == "matrix",
             on_usage_updated=on_usage_updated,
             continue_after_text=owner_effects.continue_after_text,
             on_login_fallback=attempt.login_fallback.note,

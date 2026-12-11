@@ -19,7 +19,7 @@ from structlog.testing import capture_logs
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig
-from mindroom.constants import JOB_ACKNOWLEDGED_BY_KEY
+from mindroom.constants import ToolTracePreviewLimits
 from mindroom.custom_tools.job import JobTools
 from mindroom.delegation.background import _job_acknowledgers, carried_job_cost
 from mindroom.delegation.cost import receipts_metadata
@@ -27,6 +27,7 @@ from mindroom.event_journal import tool_jobs as event_journal_tool_jobs
 from mindroom.event_journal.schema import SQLITE_DIALECT, schema_statements
 from mindroom.event_journal.store import ToolJobStore
 from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
+from mindroom.llm.events import ReportedCall
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.mid_turn import MidTurnGate, MidTurnMode
 from mindroom.response_lifecycle import _Conversation
@@ -40,6 +41,7 @@ from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_backg
 from mindroom.tool_jobs.notices import _job_notice_text
 from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload, read_result_payload
 from mindroom.tool_jobs.runtime import (
+    DETACHED_WORKFLOW_ADMISSION,
     BackgroundJob,
     BackgroundOutcome,
     JobAccessError,
@@ -51,8 +53,11 @@ from mindroom.tool_jobs.runtime import (
     legacy_call_job_id,
     register_background_runtime,
 )
+from mindroom.tool_system.events import format_tool_completed_event, serialize_tool_trace_entry
 from mindroom.tool_system.progress import report_tool_progress
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.workflow_constants import JOB_ACKNOWLEDGED_BY_KEY
+from tests.agent_tool_helpers import toolkit_offers
 from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths
 from tests.tool_job_helpers import (
     JOB_TEST_TIMEOUT,
@@ -104,10 +109,83 @@ def test_access_pending_handle_only_promises_reports_for_work(service: bool) -> 
         depth=0,
         adapter={"service": True} if service else {},
     )
-    handle = json.loads(format_job_handle(job, access_pending=True))
+    handle = json.loads(format_job_handle(job, access_pending=True, wait_guidance=True))
     assert handle["access"] == "pending"
     assert 'you can retrieve a saved result with job(action="wait")' in handle["note"]
     assert ("uncollected results are reported here or " in handle["note"]) is not service
+
+
+def test_saved_tool_trace_does_not_strip_a_tool_authored_wait_note() -> None:
+    """A note that quotes the exact generated advice but adds tool detail gets ordinary truncation."""
+    job = BackgroundJob("0123456789abcdef", job_owner(), "build", depth=0)
+    handle = json.loads(format_job_handle(job, wait_guidance=True))
+    handle["note"] += " The build is verifying checksums before it returns."
+    result = json.dumps(handle)
+    limit = len(result) - 10
+    call = ReportedCall("call", job.tool_name, {}, result=result)
+    trace = format_tool_completed_event(call, preview_limits=ToolTracePreviewLimits(max_result_chars=limit))
+
+    saved = serialize_tool_trace_entry(trace)
+    assert saved["result_preview"] == f"{result[: limit - 1]}…"
+    assert saved["truncated"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "wake_reason"),
+    [
+        ("service", None),
+        ("detached", None),
+        ("revision-timeout", "timeout"),
+        ("revision-progress", "progress"),
+        ("headless-timeout", "timeout"),
+        ("headless-release", "released"),
+    ],
+)
+async def test_running_wait_handle_without_matrix_guidance(tmp_path: Path, mode: str, wake_reason: str | None) -> None:
+    """Services have their own note; turn-bounded jobs and wake reasons do not promise Matrix follow-ups."""
+    runtime, owner = await tool_job_runtime(tmp_path), job_owner()
+
+    async def operation() -> BackgroundOutcome:
+        await asyncio.Event().wait()
+        return BackgroundOutcome("completed", "done")
+
+    adapter: dict[str, object] = {"service": True} if mode == "service" else {}
+    if mode == "detached":
+        adapter = {DETACHED_WORKFLOW_ADMISSION: "fingerprint"}
+    release = asyncio.Event() if mode.startswith("headless-") else None
+    if release is not None and mode == "headless-release":
+        release.set()
+    try:
+        job = await start_job(
+            runtime,
+            "running",
+            tool_name="tool",
+            depth=0,
+            adapter=adapter,
+            owner=owner,
+            kind="tool" if mode == "service" else "workflow",
+            progress_revision=1 if mode == "revision-progress" else None,
+            operation=operation,
+        )
+        waited = await runtime.wait(
+            job.job_id,
+            owner=owner,
+            depth=0,
+            timeout=0,
+            after_revision=0 if mode.startswith("revision-") else None,
+            release=release,
+        )
+        handle = json.loads(waited.handle())
+        assert handle["status"] == "running"
+        assert handle.get("wake_reason") == wake_reason
+        if mode == "service":
+            assert "Running service" in handle["note"]
+            assert "will not automatically report back" in handle["note"]
+        else:
+            assert "note" not in handle
+    finally:
+        await runtime.shutdown()
 
 
 @pytest.mark.asyncio
@@ -204,6 +282,7 @@ async def test_a_wait_that_starts_while_access_resolves_gives_back_its_claim(tmp
         assert other.claim is None
         assert not other.access_pending
         assert other.job.progress == "processing payment"
+        assert "note" not in json.loads(other.handle())
 
         grant["access"] = "pending"
         waited = await runtime.wait("job-1", owner=owner, depth=0, claim=claim)
@@ -1184,6 +1263,7 @@ async def test_human_followup_releases_wait_without_pausing_next_tool(tmp_path: 
         signal.clear()
         assert result.job.status == "running"
         assert result.claim is None
+        assert "note" not in json.loads(result.handle())
         proceed.set()
         await asyncio.wait_for(finished.wait(), JOB_TEST_TIMEOUT)
         assert (await runtime.wait(job.job_id, owner=job_owner(), depth=0)).job.result == "done"
@@ -2040,6 +2120,7 @@ async def test_terminal_operation_stays_pending_until_cancellation_cleanup_settl
         waiting = await runtime.wait(job.job_id, owner=job_owner(), depth=0, timeout=0)
         assert waiting.claim is None
         assert waiting.job.status == "cancel_requested"
+        assert "note" not in json.loads(waiting.handle())
         assert pending_outcomes(runtime) == []
         assert not cancelling.done()
     finally:
@@ -2151,6 +2232,7 @@ async def test_wait_budget_never_cancels_owned_execution(tmp_path: Path, budget:
             operation=operation,
         )
         await started.wait()
+        assert "note" not in json.loads(format_job_handle(job))
         waiter = asyncio.create_task(runtime.wait(job.job_id, owner=job_owner(), depth=0, timeout=budget))
         if budget is None:
             with pytest.raises(TimeoutError):
@@ -2164,11 +2246,35 @@ async def test_wait_budget_never_cancels_owned_execution(tmp_path: Path, budget:
             finish.set()
             result = await runtime.wait(job.job_id, owner=job_owner(), depth=0)
         assert result.job.result == "once"
+        assert "note" not in json.loads(result.handle())
         assert calls == 1
     finally:
         if waiter is not None:
             waiter.cancel()
             await asyncio.gather(waiter, return_exceptions=True)
+        await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_approval_wait_handles_omit_running_guidance(tmp_path: Path) -> None:
+    """A job waiting on approval does not tell the parent to keep waiting instead of answering."""
+    runtime, owner = await tool_job_runtime(tmp_path), job_owner()
+
+    async def operation() -> BackgroundOutcome:
+        await asyncio.Event().wait()
+        return BackgroundOutcome("completed", "done")
+
+    try:
+        await start_job(runtime, "approval", tool_name="tool", depth=0, adapter={}, owner=owner, operation=operation)
+        await runtime.set_awaiting_approval("approval", awaiting=True)
+        async with asyncio.timeout(JOB_TEST_TIMEOUT):
+            timed_out = await runtime.wait("approval", owner=owner, depth=0, approval_timeout=0)
+            mismatched = await runtime.wait("approval", owner=owner, depth=0, while_waiting_on="user")
+        for waited in (timed_out, mismatched):
+            handle = json.loads(waited.handle())
+            assert handle["status"] == "awaiting_approval"
+            assert "note" not in handle
+    finally:
         await runtime.shutdown()
 
 
@@ -2767,6 +2873,22 @@ async def _job_tools_harness(
         await runtime.shutdown()
 
 
+def test_job_wait_instructions(tmp_path: Path) -> None:
+    """Matrix callers are told how to wait without polling, while headless callers must finish in this send."""
+    paths = _runtime_paths(tmp_path)
+    tools = JobTools(paths)
+    assert tools.instructions is not None
+    assert 'job(action="wait", job_id=...)' in tools.instructions
+    assert "without `wait_timeout` instead of polling" in tools.instructions
+    assert JobTools(paths, detached=True).instructions == (
+        "Headless workflow jobs run only inside this send; wait or collect before answering."
+    )
+    description = toolkit_offers(tools, "job").parameters["properties"]["wait_timeout"]["description"]
+    assert "newer user message" in description
+    assert "unread blocker" in description
+    assert "even one sent before the wait" in description
+
+
 @pytest.mark.asyncio
 async def test_job_wait_marks_pending_access_without_output(tmp_path: Path) -> None:
     """The management tool does not disclose an ended job's output until its grant resolves."""
@@ -2836,7 +2958,11 @@ async def test_prefix_wait_timeout_releases_claim_for_followup_and_collect(tmp_p
     async with _job_tools_harness(tmp_path) as (runtime, owner, tools):
         try:
             await start_job(runtime, full_id, tool_name="tool", depth=0, adapter={}, owner=owner, operation=running_op)
-            assert full_id in str(await tools.job("wait", job_id=prefix, wait_timeout=0.01))
+            handle = json.loads(await tools.job("wait", job_id=prefix, wait_timeout=0.01))
+            assert (handle["job_id"], handle["status"]) == (full_id, "running")
+            assert f'job(action="wait", job_id="{full_id}")' in handle["note"]
+            assert "omit wait_timeout" in handle["note"]
+            assert "follow up here" in handle["note"]
             assert runtime.awaited_job_ids() == frozenset()
 
             release.set()

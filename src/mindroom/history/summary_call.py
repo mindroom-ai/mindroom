@@ -26,6 +26,7 @@ from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     ModelIdentity,
     ModelRequest,
+    ModelSelected,
     ModelTurn,
     ProviderCallSink,
     RequestOverrides,
@@ -36,12 +37,13 @@ from mindroom.llm.provider import (
 from mindroom.llm.usage import MessageMetrics
 from mindroom.logging_config import get_logger
 from mindroom.native_compaction import checkpoint_items, native_checkpoint_id, on_demand_checkpoint_item
+from mindroom.providers.names import serving_model_key
 from mindroom.timing import timed
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.context_scope import turn_disallows_tools
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable
+    from collections.abc import Awaitable, Callable
 
     from mindroom.llm.provider import ModelProvider
     from mindroom.llm.usage import ProviderCall
@@ -64,11 +66,6 @@ __all__ = [
 logger = get_logger(__name__)
 
 _COMPACTION_CANCEL_DRAIN_TIMEOUT_SECONDS = 1.0
-# ``SummaryRetryPolicy`` alone retries a failed summary, and a one-off summary never reuses its prefix. Leaving out the
-# authored thinking setting keeps a model that thinks only when asked, such as Claude 4.x, from spending the
-# output budget the summary needs; a model that thinks by default still thinks. The transport timeout stays the route's
-# own, so a shorter authored provider timeout still applies; the summary call's wall deadline bounds every request.
-_SUMMARY_OVERRIDES = RequestOverrides(transient_retries="caller", prompt_cache=False, omit_thinking_setting=True)
 
 
 class SummaryUsageRecorder(Protocol):
@@ -272,6 +269,7 @@ async def _request_summary(
     request: ModelRequest,
     provider_done: asyncio.Future[None],
     on_usage: SummaryUsageRecorder | None,
+    on_model_selected: Callable[[ModelSelected], None] | None,
 ) -> ModelTurn:
     """Send a summary in its own attempt scope, then persist its attempts and billed usage."""
     tracker = StreamTracker(model.identity)
@@ -284,6 +282,8 @@ async def _request_summary(
         async with closing_async_stream(events):
             async for event in events:
                 tracker.observe(event)
+                if isinstance(event, ModelSelected) and on_model_selected is not None:
+                    on_model_selected(event)
                 if isinstance(event, TurnCompleted):
                     completed = event
     except (Exception, asyncio.CancelledError) as error:
@@ -303,7 +303,7 @@ async def _request_summary(
     if failure is not None:
         raise failure
     assert completed is not None
-    return ModelTurn(message=completed.message, stop_reason=completed.stop_reason)
+    return ModelTurn(message=completed.message, stop_reason=completed.stop_reason, identity=tracker.identity)
 
 
 @timed("system_prompt_assembly.history_prepare.compaction.summary_model_request")
@@ -313,6 +313,7 @@ async def _request_compaction_turn(
     request: ModelRequest,
     timeout_seconds: float,
     on_usage: SummaryUsageRecorder | None,
+    on_model_selected: Callable[[ModelSelected], None] | None = None,
 ) -> ModelTurn:
     """Bound one compaction request and persist usage before the caller validates the result."""
     # Portable summaries build a fresh request, and any fallback may have its own hosted tools.
@@ -320,7 +321,7 @@ async def _request_compaction_turn(
         request = request.without_tools()
     provider_done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
     response_task = asyncio.create_task(
-        _request_summary(model, request, provider_done, on_usage),
+        _request_summary(model, request, provider_done, on_usage, on_model_selected),
         name="compaction_summary_request",
     )
     try:
@@ -372,6 +373,7 @@ async def request_compaction_summary(
     timeout_seconds: float,
     on_usage: SummaryUsageRecorder | None,
     reject_tool_calls: bool = False,
+    on_model_selected: Callable[[ModelSelected], None] | None = None,
 ) -> str:
     """Return a completed text summary, never a provider-native checkpoint."""
     turn = await _request_compaction_turn(
@@ -379,6 +381,7 @@ async def request_compaction_summary(
         request=request,
         timeout_seconds=timeout_seconds,
         on_usage=on_usage,
+        on_model_selected=on_model_selected,
     )
     if native_checkpoint_id(turn.message) is not None:
         msg = "provider compacted during a text summary request; refusing to persist its output"
@@ -389,13 +392,22 @@ async def request_compaction_summary(
     if reject_tool_calls and (turn.tool_calls or turn.stop_reason == "tool_use"):
         msg = "compaction fork attempted a tool call; refusing to persist summary"
         raise CompactionForkToolCallError(msg)
-    normalized_text = _normalize_compaction_summary_text(turn.content)
+    content = turn.content
+    normalized_text = _normalize_compaction_summary_text(content)
     if not normalized_text:
         message = turn.message
+        # An empty string can be a signed Claude thinking block with its text omitted.
+        has_reasoning = message.reasoning_content is not None or message.redacted_reasoning_content is not None
+        if turn.stop_reason == "end" and has_reasoning and not content.strip() and not turn.tool_calls:
+            identity = answering_identity(message, turn.identity or model.identity)
+            route, _ = serving_model_key(identity.provider, identity.id)
+            if route in {"anthropic", "vertexai_claude", "bedrock_claude"}:
+                # Claude can withhold the entire answer despite reporting a normal stop. Shrinking won't fix it.
+                raise ModelSafeguardRefusal(provider=identity.provider, model_id=identity.id, usage=turn.usage)
         msg = (
             "summary generation returned no result "
             f"(output_tokens={turn.usage.tokens.output_tokens}, "
-            f"has_reasoning={bool(message.reasoning_content or message.redacted_reasoning_content)})"
+            f"has_reasoning={has_reasoning})"
         )
         raise _CompactionSummaryEmptyResultError(msg)
     # A route that reports no stop reason counts as complete.
@@ -414,18 +426,25 @@ async def generate_compaction_summary(
     on_usage: SummaryUsageRecorder | None,
     keep_thinking_setting: bool = False,
     allow_transient_fallback: bool = False,
+    excluded_fallbacks: frozenset[tuple[str, str]] = frozenset(),
+    on_model_selected: Callable[[ModelSelected], None] | None = None,
 ) -> str:
     """Bound the provider request, then persist returned usage before validating the summary text it returns.
 
     ``keep_thinking_setting`` sends the model's thinking setting, which the request omits otherwise.
     ``allow_transient_fallback`` lets a configured fallback chain take over on transient errors on the final retry.
+    ``excluded_fallbacks`` keeps the provider chain off models the caller already exhausted.
+    ``on_model_selected`` observes provider-chain dispatches for deduplication and reporting.
     """
     request = ModelRequest(
         messages=build_summary_request_messages(summary_prompt=summary_prompt, summary_input=summary_input),
-        overrides=replace(
-            _SUMMARY_OVERRIDES,
+        # A one-off summary never reuses its prefix. Omit opt-in thinking by default to leave room for the summary.
+        # The caller controls retries and the wall deadline; the route's shorter transport timeout still applies.
+        overrides=RequestOverrides(
+            prompt_cache=False,
             omit_thinking_setting=not keep_thinking_setting,
             transient_retries="fallback" if allow_transient_fallback else "caller",
+            excluded_fallbacks=excluded_fallbacks,
         ),
     )
     return await request_compaction_summary(
@@ -433,6 +452,7 @@ async def generate_compaction_summary(
         request=request,
         timeout_seconds=timeout_seconds,
         on_usage=on_usage,
+        on_model_selected=on_model_selected,
     )
 
 

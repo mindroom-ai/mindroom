@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import contextmanager, suppress
 from itertools import product
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -28,7 +29,12 @@ from tests.process_helpers import ensure_high_fd_headroom
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+    from pathlib import Path
     from typing import IO
+
+
+# Half of pytest's --timeout 60 (pyproject.toml), leaving time for the test and cleanup.
+_XVFB_READY_TIMEOUT_SECONDS = 30.0
 
 
 @pytest.fixture
@@ -268,31 +274,107 @@ def test_wait_until_readable_handles_high_fd_pipe(request: pytest.FixtureRequest
         os.close(write_fd)
 
 
+@contextmanager
+def _run_xvfb(
+    command: list[str],
+    stderr_path: Path,
+    *,
+    ready_timeout: float = _XVFB_READY_TIMEOUT_SECONDS,
+    stop_timeout: float = 5.0,
+) -> Iterator[tuple[subprocess.Popen[str], str]]:
+    with (
+        stderr_path.open("wb") as stderr,
+        subprocess.Popen(command, stdout=subprocess.PIPE, stderr=stderr, encoding="ascii", errors="replace") as server,
+    ):
+        try:
+            assert server.stdout is not None
+            # Xvfb writes the full line to -displayfd in one write.
+            line = server.stdout.readline() if _wait_until_readable(server.stdout, timeout=ready_timeout) else None
+            number = line.strip() if line is not None else ""
+            if not number.isdecimal():
+                if line is not None and not line.endswith("\n") and server.poll() is None:
+                    # EOF can arrive just before the server exits.
+                    with suppress(subprocess.TimeoutExpired):
+                        server.wait(timeout=1.0)
+                reason = "Xvfb did not report readiness" if line is None else "Xvfb did not assign a display"
+                diagnostics = stderr_path.read_text(encoding="utf-8", errors="replace")
+                msg = f"{reason} (returncode={server.poll()}):\n{diagnostics}"
+                raise AssertionError(msg)
+            yield server, f":{number}"
+        finally:
+            if server.poll() is None:
+                server.terminate()
+                try:
+                    server.wait(timeout=stop_timeout)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait(timeout=stop_timeout)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux pipe selection")
+def test_xvfb_readiness_failure_reports_exit_and_stderr(tmp_path: Path) -> None:
+    """An early exit before reporting a display includes the server diagnostics."""
+    script = "import os, sys; print('startup failed', file=sys.stderr, flush=True); os.close(1); sys.exit(7)"
+    with (
+        pytest.raises(AssertionError, match="returncode=7") as error,
+        _run_xvfb([sys.executable, "-c", script], tmp_path / "xvfb.stderr"),
+    ):
+        pytest.fail("unexpected display")
+    assert "startup failed" in str(error.value)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux pipe selection and signals")
+@pytest.mark.parametrize("ignore_sigterm", [False, True], ids=["graceful", "sigkill-fallback"])
+def test_xvfb_teardown_tries_sigterm_first(tmp_path: Path, ignore_sigterm: bool) -> None:
+    """Only a server that keeps running after SIGTERM needs SIGKILL."""
+    script = f"""
+import signal, sys
+
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
+# Block before reporting readiness so sigwait can consume a SIGTERM that
+# arrives immediately afterward, instead of losing the wakeup in signal.pause().
+signal.pthread_sigmask(signal.SIG_BLOCK, {{signal.SIGTERM}})
+print(123, flush=True)
+while True:
+    signal.sigwait({{signal.SIGTERM}})
+    print('received SIGTERM', file=sys.stderr, flush=True)
+    if not {ignore_sigterm!r}:
+        sys.exit(0)
+"""
+    stderr_path = tmp_path / "xvfb.stderr"
+    with _run_xvfb([sys.executable, "-c", script], stderr_path, stop_timeout=2.0) as (server, display):
+        assert display == ":123"
+    assert server.returncode == (-signal.SIGKILL if ignore_sigterm else 0)
+    assert "received SIGTERM" in stderr_path.read_text(encoding="utf-8")
+
+
 @pytest.fixture
 def xvfb(
     monkeypatch: pytest.MonkeyPatch,
     request: pytest.FixtureRequest,
+    tmp_path: Path,
 ) -> Iterator[tuple[subprocess.Popen[str], str]]:
     """Supply a disposable display that is never connected to the user's desktop."""
     if sys.platform != "linux" or shutil.which("Xvfb") is None:
         pytest.skip("requires Xvfb on Linux")
     extra_args = getattr(request, "param", ())
-    with subprocess.Popen(
-        ["Xvfb", "-displayfd", "1", "-screen", "0", "320x240x24", "-nolisten", "tcp", "-noreset", *extra_args],
-        stdout=subprocess.PIPE,
-        text=True,
-    ) as server:
-        try:
-            assert server.stdout is not None
-            assert _wait_until_readable(server.stdout, timeout=10), "Xvfb did not report readiness"
-            number = server.stdout.readline().strip()
-            assert number.isdecimal(), "Xvfb did not assign a display"
-            display = f":{number}"
-            monkeypatch.setenv("DISPLAY", display)
-            yield server, display
-        finally:
-            server.kill()
-            server.wait(timeout=10)
+    command = [
+        "Xvfb",
+        "-displayfd",
+        "1",
+        "-screen",
+        "0",
+        "320x240x24",
+        "-nolisten",
+        "tcp",
+        "-noreset",
+        "-extension",
+        "GLX",
+        *extra_args,
+    ]
+    with _run_xvfb(command, tmp_path / "xvfb.stderr") as (server, display):
+        monkeypatch.setenv("DISPLAY", display)
+        yield server, display
 
 
 def _load_x11_keymap(display: str, symbols: str) -> None:

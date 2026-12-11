@@ -21,7 +21,6 @@ from dotenv.variables import parse_variables
 
 from mindroom import runtime_env_policy
 from mindroom.atomic_file import atomic_write_bytes_at
-from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
 from mindroom.path_confinement import (
     LinuxMount,
     linux_mounts,
@@ -33,26 +32,16 @@ from mindroom.providers.names import provider_route
 from mindroom.runtime_env_policy import CONTROL_STATE_PATH_ENV
 
 __all__ = [
-    "ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY",
     "ACTING_REQUESTER_KEY",
     "AGENT_AUTHORED_KEY",
     "AGENT_NAME_PATTERN",
     "AGENT_STATE_MIGRATION_RECEIPT",
     "AGENT_STATE_MIGRATION_STAGING",
-    "AI_RUN_METADATA_KEY",
-    "AI_RUN_METADATA_VERSION",
     "ATTACHMENT_IDS_KEY",
     "AUTOMATION_ORIGIN_KEY",
-    "AUTOMATION_ORIGIN_RUN_METADATA_KEY",
-    "CALL_CONTENT_KEY",
-    "CALL_TRANSCRIPT_CONTENT_KEY",
     "CLASSIC_SYNC_TIMELINE_LIMIT",
     "CLAUDE_CODE_PARKED_TTL_SECONDS",
-    "COMPACTIONS_CONTENT_KEY",
-    "COMPACTION_NOTICE_CONTENT_KEY",
     "CONFIG_CONFIRMATION_REACTION_KEY",
-    "CONTINUED_RUNS_METADATA_KEY",
-    "CONVERSATION_CONTENT_KEY",
     "COPIED_MENTIONS_KEY",
     "DEFAULT_COMPACTION_TIMEOUT_SECONDS",
     "DEFAULT_KNOWLEDGE_REFRESH_SUBPROCESS_TIMEOUT_SECONDS",
@@ -67,107 +56,38 @@ __all__ = [
     "DEFAULT_TOOL_TRACE_PREVIEW_LIMITS",
     "DEFAULT_WORKER_GRANTABLE_CREDENTIALS",
     "DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX",
-    "DIRECT_CHILD_RUNS_KEY",
-    "DURABLE_DELIVERY_ID_KEY",
-    "EDIT_REPLACEMENT_ONLY_CONTENT_KEYS",
     "EXACT_MENTIONS_KEY",
     "EXECUTION_ENV_TOOL_NAMES",
     "FORK_CONTENT_KEY",
-    "GOAL_START_INVOCATION_METADATA_KEY",
     "HOOK_MESSAGE_RECEIVED_DEPTH_KEY",
     "HOOK_SOURCE_KEY",
-    "HOOK_SOURCE_RUN_METADATA_KEY",
-    "INLINE_MEDIA_CONTENT_KEY",
-    "JOB_ACKNOWLEDGED_BY_KEY",
     "KNOWLEDGE_FILE_INDEX_CONCURRENCY_ENV",
     "KNOWLEDGE_REFRESH_SUBPROCESS_TIMEOUT_ENV",
-    "LEGACY_COST_ID",
-    "MATRIX_EVENT_ID_METADATA_KEY",
-    "MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY",
-    "MATRIX_RESPONSE_EVENT_ID_METADATA_KEY",
-    "MATRIX_SEEN_EVENT_IDS_METADATA_KEY",
-    "MATRIX_SOURCE_EVENT_IDS_METADATA_KEY",
-    "MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY",
-    "MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY",
-    "MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY",
     "MAX_ALLOWED_CONCURRENT_KNOWLEDGE_FILE_INDEXES",
     "MAX_DELEGATION_DEPTH",
     "MAX_TOOL_TRACE_PREVIEW_CHARS",
     "MID_TURN_MODE_KEY",
-    "MINDROOM_HISTORY_METADATA_KEY",
-    "NONTERMINAL_STREAM_STATUSES",
-    "NON_TURN_META_NOTICE_CONTENT_KEYS",
     "ORIGINAL_SENDER_KEY",
     "OWNER_MATRIX_USER_ID_ENV",
     "OWNER_MATRIX_USER_ID_PLACEHOLDER",
-    "OWNER_RUN_METADATA_KEY",
     "PER_FIRE_THREAD_ROOT_EVENT_ID_KEY",
     "PER_FIRE_THREAD_ROOT_KEY",
     "PRIMARY_STORAGE_DIRS",
-    "PRIOR_USAGE_BY_RUN_METADATA_KEY",
-    "PRIOR_USAGE_RUN_METADATA_KEY",
     "PROMPT_CACHE_IDLE_SECONDS",
     "PROVIDER_ENV_KEYS",
-    "REASONING_CONTENT_KEY",
-    "RECEIVED_DELEGATIONS_KEY",
     "REDACTION_LOOKAHEAD_CHARS",
     "REDACTION_MAX_TEXT_INPUT_CHARS",
     "RESERVED_ENTITY_NAMES",
-    "RESOLVED_IN_TURN_KEY",
     "RETAINED_MEDIA_MAX_BYTES",
-    "ROOM_THREAD_MODE_EVENT_TYPE",
     "ROUTER_AGENT_NAME",
     "ROUTER_DISPLAY_NAME",
-    "ROUTE_DISPOSITION_KEY",
-    "ROUTE_EVENT_TYPE",
-    "ROUTE_HAS_MEDIA_KEY",
-    "ROUTE_PROMPT_FILE_KEY",
-    "ROUTE_PROMPT_STRUCTURED_KEY",
-    "ROUTE_REVISION_KEY",
-    "ROUTE_TEAM_OWNER_KEY",
-    "ROUTE_TOO_LARGE_KEY",
-    "ROUTE_TOO_LARGE_NOTICE",
-    "ROUTE_VOICE_TRANSCRIPTS_KEY",
-    "ROUTE_VOICE_TRANSCRIPTS_LIMIT",
-    "SCHEDULED_HISTORY_LIMIT_KEY",
-    "SCHEDULED_MODEL_KEY",
-    "SCHEDULED_TASK_EVENT_TYPE",
-    "SILENT_SCHEDULE_CLEARTEXT_KEY",
-    "SILENT_SCHEDULE_EVENT_TYPE",
-    "SILENT_SCHEDULE_NO_REPLY_TOKEN",
-    "SILENT_SCHEDULE_RUN_CONTENT_KEY",
-    "SILENT_SCHEDULE_RUN_EVENT_TYPE",
-    "SKILL_REVIEW_NOTICE_CONTENT_KEY",
     "SKIP_MENTIONS_KEY",
     "SOURCE_KIND_KEY",
     "STARTUP_MANIFEST_EAGER_SETUP_PLUGINS",
     "STARTUP_MANIFEST_SANDBOX_MOUNT",
-    "STREAM_STATUS_APPROVAL_PENDING",
-    "STREAM_STATUS_CANCELLED",
-    "STREAM_STATUS_COMPLETED",
-    "STREAM_STATUS_ERROR",
-    "STREAM_STATUS_INTERRUPTED",
-    "STREAM_STATUS_KEY",
-    "STREAM_STATUS_PENDING",
-    "STREAM_STATUS_STREAMING",
-    "STREAM_VISIBLE_BODY_KEY",
-    "STREAM_WARMUP_SUFFIX_KEY",
-    "SUBAGENT_COST_RUN_METADATA_KEY",
-    "SUBAGENT_RECEIPTS_RUN_METADATA_KEY",
     "SUBMISSION_CONTENT_KEY",
-    "SUPPRESS_PUSH_KEY",
     "TEAM_MEMBERS_CONTENT_KEY",
-    "THREAD_SUMMARY_CONTENT_KEY",
-    "TODO_POKE_CONTENT_KEY",
-    "TOOL_TRACE_CONTENT_KEY",
-    "TRIGGER_HEALTH_KEY",
-    "TRIGGER_HEALTH_SOURCE_KIND",
-    "TURN_INTENT_RUN_METADATA_KEY",
     "TURN_RESTRICTIONS_KEY",
-    "UI_ACTION_CONTENT_KEY",
-    "UNFINISHED_REPLY_STATUSES",
-    "UNREADABLE_EDIT_NOTICE",
-    "UNREADABLE_SIDECAR_NOTICE",
     "VISIBLE_ROUTER_VOICE_ECHO_KEY",
     "VOICE_PREFIX",
     "VOICE_RAW_AUDIO_FALLBACK_KEY",
@@ -176,11 +96,6 @@ __all__ = [
     "VOICE_TRANSCRIPT_KEY",
     "WAKE_MENTIONED_KEY",
     "WORKER_RUNTIME_PATH_ENV_NAMES",
-    "WORKFLOW_PEER_ACK_SEQS",
-    "WORKFLOW_PEER_CONTINUED",
-    "WORKFLOW_PEER_CONTINUED_ANSWER",
-    "WORKFLOW_RECEIPT_PREFIX",
-    "WORKFLOW_SCOPE_RECEIPT_PREFIX",
     "WORKSPACE_ENV_OVERLAY_TRANSIENT_NAMES",
     "WORKSPACE_HOME_CONTRACT_ENV_NAMES",
     "EnvValueSource",
@@ -202,7 +117,6 @@ __all__ = [
     "exported_process_env",
     "find_config_path",
     "is_hosted_matrix_homeserver",
-    "is_silent_schedule_no_report_response",
     "is_workspace_env_overlay_name_allowed",
     "isolated_runtime_paths",
     "kubernetes_worker_storage_subpath_prefix",
@@ -238,9 +152,6 @@ __all__ = [
     "subprocess_path_with_prepends",
     "tracking_dir",
     "trusted_tool_runtime_env_values",
-    "without_no_report_lines",
-    "workflow_agent_scratch_dir",
-    "workflow_runs_dir",
     "workspace_avatar_path",
     "workspace_home_identity_env",
     "write_startup_manifest",
@@ -1418,17 +1329,6 @@ def subagent_sessions_dir(runtime_paths: RuntimePaths) -> Path:
     return runtime_paths.storage_root / "subagent_sessions"
 
 
-def workflow_runs_dir(runtime_paths: RuntimePaths) -> Path:
-    """Return the primary's local workflow state directory, even when its database is remote."""
-    assert runtime_paths.control_state_root is not None
-    return runtime_paths.control_state_root / "workflow_runs"
-
-
-def workflow_agent_scratch_dir(directory: Path, run_id: str) -> Path:
-    """Return the directory of agent scratch paths kept until this workflow run is pruned."""
-    return directory / "agent-scratch" / hashlib.sha256(run_id.encode()).hexdigest()
-
-
 def config_relative_path(
     raw_path: str | Path,
     runtime_paths: RuntimePaths,
@@ -1560,47 +1460,10 @@ AGENT_AUTHORED_KEY = "io.mindroom.agent_authored"
 # The human or configured bot account an entity's reply was written for; entities it mentions act for that requester.
 ACTING_REQUESTER_KEY = "com.mindroom.acting_requester"
 SOURCE_KIND_KEY = "com.mindroom.source_kind"
-# Outbound notice metadata, not an inbound turn source.
-TRIGGER_HEALTH_SOURCE_KIND = "trigger_health"
-TRIGGER_HEALTH_KEY = "io.mindroom.trigger_health"
 # Preserves a trusted automation source kind across router relays whose SOURCE_KIND_KEY is "trusted_internal_relay".
 AUTOMATION_ORIGIN_KEY = "com.mindroom.automation_origin"
 PER_FIRE_THREAD_ROOT_KEY = "com.mindroom.per_fire_thread_root"
 PER_FIRE_THREAD_ROOT_EVENT_ID_KEY = "com.mindroom.per_fire_thread_root_event_id"
-SCHEDULED_HISTORY_LIMIT_KEY = "com.mindroom.history_limit"
-SCHEDULED_MODEL_KEY = "com.mindroom.scheduled_model"
-SILENT_SCHEDULE_EVENT_TYPE = "io.mindroom.scheduled.trigger"
-SILENT_SCHEDULE_RUN_EVENT_TYPE = "io.mindroom.scheduled.run"
-SILENT_SCHEDULE_RUN_CONTENT_KEY = "io.mindroom.scheduled_run"
-SILENT_SCHEDULE_CLEARTEXT_KEY = "io.mindroom.silent_scheduled"
-# The hidden event a room's steward sends to the responder it selected for a message that names nobody.
-# Its content holds, under this same key, the responder's Matrix ID as `entity`, optional team member IDs as `entities`, the person's events as
-# `event_ids` (the answer replies to the last), and the thread the answer belongs in as `thread_id`.
-ROUTE_EVENT_TYPE = "io.mindroom.route"
-# On the normalized turn source: whether the steward routed original media, even if registration failed.
-ROUTE_HAS_MEDIA_KEY = "io.mindroom.route_has_media"
-# Journal-only field outside the normalized message content: which bot may execute a team route.
-ROUTE_TEAM_OWNER_KEY = "io.mindroom.route_team_owner"
-# In a route's content: whether its `body`, the steward's prompt for the turn, holds the steward's own message tags.
-ROUTE_PROMPT_STRUCTURED_KEY = "io.mindroom.route_prompt_structured"
-# In a route handed to its responder: the long-text file of a route whose prompt is too long for one event.
-ROUTE_PROMPT_FILE_KEY = "io.mindroom.route_prompt_file"
-# In a route's content: the turn is too long to read, and its responder posts ROUTE_TOO_LARGE_NOTICE instead of a reply.
-ROUTE_TOO_LARGE_KEY = "io.mindroom.route_too_large"
-ROUTE_TOO_LARGE_NOTICE = "Your message is too long for me to read."
-# In a waiting message's content and its route's: the sender's edit its text is, as [origin_server_ts, event ID].
-ROUTE_REVISION_KEY = "io.mindroom.route_revision"
-ROUTE_DISPOSITION_KEY = "io.mindroom.route_disposition"
-# What a read appends to the body of a message whose long-text file, or later edit, it could not read.
-UNREADABLE_SIDECAR_NOTICE = "[The rest of this message could not be loaded.]"
-UNREADABLE_EDIT_NOTICE = "[A later edit of this message could not be read.]"
-# In a route's content: the steward's transcript of each voice message it routes, by event ID.
-ROUTE_VOICE_TRANSCRIPTS_KEY = "io.mindroom.voice_transcripts"
-# Transcripts over this many encoded bytes are left to the responder's own checkpoint.
-ROUTE_VOICE_TRANSCRIPTS_LIMIT = 16 * 1024
-# Room state holding one scheduled task, keyed by its task ID.
-SCHEDULED_TASK_EVENT_TYPE = "com.mindroom.scheduled.task"
-SILENT_SCHEDULE_NO_REPLY_TOKEN = "NO_REPLY"  # noqa: S105 - Public no-report marker, not a credential.
 HOOK_SOURCE_KEY = "com.mindroom.hook_source"
 TURN_RESTRICTIONS_KEY = "com.mindroom.turn_restrictions"
 HOOK_MESSAGE_RECEIVED_DEPTH_KEY = "com.mindroom.message_received_depth"
@@ -1622,126 +1485,14 @@ WAKE_MENTIONED_KEY = "io.mindroom.wake_mentioned"
 VOICE_RAW_AUDIO_FALLBACK_KEY = "com.mindroom.voice_raw_audio_fallback"
 VOICE_TRANSCRIPT_KEY = "com.mindroom.voice_transcript"
 ATTACHMENT_IDS_KEY = "com.mindroom.attachment_ids"
-AI_RUN_METADATA_VERSION = 1
-AI_RUN_METADATA_KEY = "io.mindroom.ai_run"
 # Agent names on a managed account's ad hoc team reply.
 TEAM_MEMBERS_CONTENT_KEY = "io.mindroom.team_members"
-MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY = "matrix_turn_discovery_event_ids"
-MATRIX_EVENT_ID_METADATA_KEY = "matrix_event_id"
-# Run metadata key holding the trusted hook source of the message that started the run, such as an automation prompt.
-HOOK_SOURCE_RUN_METADATA_KEY = "hook_source"
-# Run metadata key holding trusted automation provenance, even when the router relayed the turn for a person.
-AUTOMATION_ORIGIN_RUN_METADATA_KEY = "automation_origin"
-# Run metadata key holding the intent of the message that started the run, such as a background job follow-up.
-TURN_INTENT_RUN_METADATA_KEY = "turn_intent"
-OWNER_RUN_METADATA_KEY = "mindroom_owner_run"
-# Exact delivery and revision on which the goal proposal was offered.
-GOAL_START_INVOCATION_METADATA_KEY = "goal_start_invocation"
-# Run metadata key holding the usage of the attempts the run's turn spent before it, summed, as run metrics are stored.
-PRIOR_USAGE_RUN_METADATA_KEY = "mindroom_prior_usage"
-# Run metadata key holding that usage by the run id of each attempt, so two runs' views of one turn merge by attempt.
-PRIOR_USAGE_BY_RUN_METADATA_KEY = "mindroom_prior_usage_by_run"
-# Run metadata key holding what the subagent turns whose results the run's turn received cost so far, in USD.
-SUBAGENT_COST_RUN_METADATA_KEY = "mindroom_subagent_cost_usd"
-# Run metadata key holding that cost by the delegation id of each received turn, which the sum above totals.
-SUBAGENT_RECEIPTS_RUN_METADATA_KEY = "mindroom_subagent_receipts"
-RECEIVED_DELEGATIONS_KEY = "mindroom_received_delegations"
-DIRECT_CHILD_RUNS_KEY = "mindroom_direct_child_runs"
-WORKFLOW_RECEIPT_PREFIX = "wf:"
-WORKFLOW_SCOPE_RECEIPT_PREFIX = "workflow:"
-JOB_ACKNOWLEDGED_BY_KEY = "acknowledged_by_run"
-WORKFLOW_PEER_ACK_SEQS = "workflow_peer_ack_seqs"
-WORKFLOW_PEER_CONTINUED = "workflow_peer_continued"
-WORKFLOW_PEER_CONTINUED_ANSWER = "workflow_peer_continued_answer"
-# The id a turn's carried cost is kept under when it was stored as one sum, without the ids above.
-LEGACY_COST_ID = "legacy"
-ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY = "absent_mentioned_entities"
-MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY = "matrix_message_target"
-MATRIX_RESPONSE_EVENT_ID_METADATA_KEY = "matrix_response_event_id"
-# The recovered runs a turn's replay continued, which its answer's message is linked to as well.
-CONTINUED_RUNS_METADATA_KEY = "mindroom_continued_runs"
-MATRIX_SEEN_EVENT_IDS_METADATA_KEY = "matrix_seen_event_ids"
-MATRIX_SOURCE_EVENT_IDS_METADATA_KEY = "matrix_source_event_ids"
-MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY = "matrix_source_event_prompts"
-MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY = "matrix_source_event_revisions"
-# Session metadata key holding the database owner's history state: its force-compaction flag.
-MINDROOM_HISTORY_METADATA_KEY = "mindroom_history"
-COMPACTION_NOTICE_CONTENT_KEY = "io.mindroom.compaction"
-# The automatic history compactions a reply ran, in start order, recorded on the reply itself.
-COMPACTIONS_CONTENT_KEY = "io.mindroom.compactions"
-SKILL_REVIEW_NOTICE_CONTENT_KEY = "io.mindroom.skill_review"
-TODO_POKE_CONTENT_KEY = "io.mindroom.todo_poke"
-UI_ACTION_CONTENT_KEY = "io.mindroom.ui_action"
-# MindRoom runtime meta notices that are never conversation turns (excludes thread summaries).
-NON_TURN_META_NOTICE_CONTENT_KEYS = (
-    COMPACTION_NOTICE_CONTENT_KEY,
-    SKILL_REVIEW_NOTICE_CONTENT_KEY,
-    UI_ACTION_CONTENT_KEY,
-)
-# Per-message map of encrypted inline <img src="mxc://..."> URIs to their Matrix EncryptedFile descriptors.
-INLINE_MEDIA_CONTENT_KEY = "io.mindroom.inline_media"
-THREAD_SUMMARY_CONTENT_KEY = "io.mindroom.thread_summary"
-# Marks a notice that asks its reader to reply in its thread, so clients show it as a conversation, not a status.
-CONVERSATION_CONTENT_KEY = "io.mindroom.conversation"
-# The row names its call in its content, and so does the transcript message.
-CALL_CONTENT_KEY = "io.mindroom.call"
-ROOM_THREAD_MODE_EVENT_TYPE = "io.mindroom.thread_mode"
-# A finished call's duration and spoken turns by sender ID, on its transcript message.
-CALL_TRANSCRIPT_CONTENT_KEY = "io.mindroom.call_transcript"
-STREAM_STATUS_KEY = "io.mindroom.stream_status"
-# Marks a finalized reply or handoff that should not trigger push while work continues.
-SUPPRESS_PUSH_KEY = "io.mindroom.suppress_push"
-# Marks a managed reply sent by a turn that resolved its thread (or continuing a segmented reply), so it never auto-reopens it.
-RESOLVED_IN_TURN_KEY = "io.mindroom.resolved_in_turn"
-# The model reasoning a streamed reply showed, with how long it was observed, on the reply's terminal update.
-REASONING_CONTENT_KEY = "io.mindroom.reasoning"
-STREAM_VISIBLE_BODY_KEY = "io.mindroom.visible_body"
-STREAM_WARMUP_SUFFIX_KEY = "io.mindroom.warmup_suffix"
-TOOL_TRACE_CONTENT_KEY = "io.mindroom.tool_trace"
-# Rich payloads that belong to a Matrix edit's replacement, not its fallback.
-EDIT_REPLACEMENT_ONLY_CONTENT_KEYS = frozenset(
-    (INLINE_MEDIA_CONTENT_KEY, TOOL_TRACE_CONTENT_KEY, WORKFLOW_RUN_CONTENT_KEY),
-)
-# The identity of the outbox row a payload was frozen for; a write sent outside the outbox carries none.
-DURABLE_DELIVERY_ID_KEY = "io.mindroom.delivery_id"
-STREAM_STATUS_PENDING = "pending"
-STREAM_STATUS_STREAMING = "streaming"
-STREAM_STATUS_APPROVAL_PENDING = "approval_pending"
-STREAM_STATUS_COMPLETED = "completed"
-STREAM_STATUS_CANCELLED = "cancelled"
-STREAM_STATUS_INTERRUPTED = "interrupted"
-STREAM_STATUS_ERROR = "error"
-# A reply with one of these statuses is still being streamed.
-NONTERMINAL_STREAM_STATUSES = frozenset({STREAM_STATUS_PENDING, STREAM_STATUS_STREAMING})
-# A reply with one of these statuses is still being written or waits for a tool approval.
-UNFINISHED_REPLY_STATUSES = frozenset(
-    {STREAM_STATUS_PENDING, STREAM_STATUS_STREAMING, STREAM_STATUS_APPROVAL_PENDING},
-)
 
 # Placeholder used in starter config templates. `mindroom connect` can
 # automatically replace this token with the owner Matrix user ID returned
 # by the provisioning service.
 OWNER_MATRIX_USER_ID_PLACEHOLDER = "__MINDROOM_OWNER_USER_ID_FROM_PAIRING__"
 OWNER_MATRIX_USER_ID_ENV = "MINDROOM_OWNER_USER_ID"
-
-
-def _is_no_report_line(line: str) -> bool:
-    """Return whether one line holds only the no-report token, in any case."""
-    return line.strip().casefold() == SILENT_SCHEDULE_NO_REPLY_TOKEN.casefold()
-
-
-def is_silent_schedule_no_report_response(response_text: str) -> bool:
-    """Return whether one silent-schedule final text reports nothing: it is blank, or its last non-blank line is the token.
-
-    The token matches in any case, and the line holds nothing else, so a report must not end with it.
-    """
-    lines = response_text.strip().splitlines()
-    return not lines or _is_no_report_line(lines[-1])
-
-
-def without_no_report_lines(text: str) -> str:
-    """Return ``text`` without the lines that hold only the no-report token, which a reply never shows."""
-    return "\n".join(line for line in text.splitlines() if not _is_no_report_line(line)).rstrip()
 
 
 # Canonical mapping from provider name to the environment variable it requires.
@@ -1760,7 +1511,7 @@ PROVIDER_ENV_KEYS: dict[str, str] = {
 }
 # Dedicated workers start with no mirrored/shared credentials by default.
 # Any service exposure into an isolated worker runtime must be explicitly authored.
-DEFAULT_WORKER_GRANTABLE_CREDENTIALS = frozenset()
+DEFAULT_WORKER_GRANTABLE_CREDENTIALS: frozenset[str] = frozenset()
 
 
 def env_key_for_provider(provider: str) -> str | None:

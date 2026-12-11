@@ -1619,7 +1619,7 @@
             }
           ],
           "default": null,
-          "description": "Optional model config name retried once when the summary model refuses for safeguards; summary input is rebuilt under the fallback model's context budget when needed",
+          "description": "Optional model config name tried after the primary summary model fails or refuses, before trying the agent's active model if distinct and able to fit summary input",
           "title": "Fallback Model",
           "x-mindroom": {
             "reference": "model"
@@ -1753,7 +1753,7 @@
             }
           ],
           "default": null,
-          "description": "Optional model config name retried once when the summary model refuses for safeguards; summary input is rebuilt under the fallback model's context budget when needed",
+          "description": "Optional model config name tried after the primary summary model fails or refuses, before trying the agent's active model if distinct and able to fit summary input",
           "title": "Fallback Model",
           "x-mindroom": {
             "reference": "model"

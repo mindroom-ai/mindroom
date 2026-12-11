@@ -31,7 +31,14 @@ from mindroom.history.request_size import RequestFrame, RequestSize, RequestSize
 from mindroom.history.runtime import compact_scope_now, prepare_scope_history
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.storage import new_scope_session, read_scope_state, set_force_compaction
-from mindroom.history.summarizer import ChunkState, Summarizer, SummaryModel, summarize_chunk, summarize_runs
+from mindroom.history.summarizer import (
+    ChunkState,
+    Summarizer,
+    SummaryModel,
+    load_summarizer,
+    summarize_chunk,
+    summarize_runs,
+)
 from mindroom.history.summary_call import (
     CompactionForkToolCallError,
     _CompactionSummaryTimeoutError,
@@ -53,6 +60,7 @@ from mindroom.history.types import HistoryPreparationInputs, ScopeSummary
 from mindroom.hooks.enrichment import is_transient_context
 from mindroom.llm.errors import (
     MALFORMED_TOOL_CALL,
+    QUOTA_EXHAUSTED,
     AuthenticationFailed,
     ContextWindowExceeded,
     ModelSafeguardRefusal,
@@ -75,6 +83,7 @@ from mindroom.llm.provider import (
     Capabilities,
     ModelIdentity,
     ModelRequest,
+    ModelSelected,
     NativeCompactionReplay,
     RequestOverrides,
     ToolCallReady,
@@ -89,6 +98,7 @@ from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.media_inputs import MediaInputs
 from mindroom.prompts import CODEX_DEFAULT_INSTRUCTIONS, COMPACTION_SUMMARY_PROMPT
 from mindroom.providers.openai.build import ProviderRuntime, build_provider
+from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.guidance_retry import guidance_retry_stream
 from mindroom.providers.pipeline.prompt_hold import prompt_hold_path
 from mindroom.providers.pipeline.wrapped import WrappedProvider
@@ -273,13 +283,13 @@ def _summarizer(
     fb = SummaryModel(fallback, "fallback", 50_000) if fallback else None
     return Summarizer(
         SummaryModel(primary, "primary", 50_000),
-        fb,
         COMPACTION_SUMMARY_PROMPT,
         timeout_s,
         _ALL_HISTORY_SETTINGS,
         sid,
         TEST_AGENT_SCOPE,
         on_usage,
+        fallbacks=(fb,) if fb is not None else (),
     )
 
 
@@ -862,10 +872,7 @@ async def test_wire_idle_fork_skips_when_model_or_cache_at_dispatch_is_unproven(
 
     idle = replace(summarizer, before_request=expire_cache) if skip_reason == "cache_cold" else summarizer
     with capture_logs() as logs:
-        assert (
-            await summarize_chunk(idle, None, [run], state=ChunkState(idle.model, None, fork=fork, fork_only=True))
-            is None
-        )
+        assert await summarize_chunk(idle, None, [run], state=ChunkState(idle.model, fork=fork, fork_only=True)) is None
     assert not sent
     assert any(
         log.get("compaction_strategy") == "skipped" and log.get("fork_skip_reason") == skip_reason for log in logs
@@ -873,7 +880,7 @@ async def test_wire_idle_fork_skips_when_model_or_cache_at_dispatch_is_unproven(
 
     # The same candidate can still be sent by the manual path while its configured policy says it is warm.
     now = _TS + 50 if skip_reason == "cache_cold" else now
-    chunk = await summarize_chunk(summarizer, None, [run], state=ChunkState(summarizer.model, None, fork=fork))
+    chunk = await summarize_chunk(summarizer, None, [run], state=ChunkState(summarizer.model, fork=fork))
     assert chunk is not None
     assert chunk.summary == "Summary"
     assert len(sent) == 1
@@ -922,7 +929,7 @@ async def test_wire_idle_fork_checks_openrouter_breakpoint_cache_usage(
     live = replace(request, messages=(*request.messages, answer))
     fork = SummaryFork(RequestSizer(model, "openrouter"), live, 100_000, 4_096, False)
     summarizer = replace(_summarizer(model), clock=lambda: _TS + 50)
-    state = ChunkState(summarizer.model, None, fork=fork, fork_only=True)
+    state = ChunkState(summarizer.model, fork=fork, fork_only=True)
 
     assert answer.metrics.tokens.total_tokens == 525
     assert answer.metrics.context == (None if idle_sends else TokenCounts(input_tokens=500))
@@ -1063,7 +1070,7 @@ async def test_wire_codex_fork_preserves_prompt_cache_key_and_session_id(
         runs = [_completed_run("r1", messages=[live.messages[1], turn.message])]
         queued = SummaryFork(RequestSizer(reloaded, "codex"), live_prefix, 200_000, 8_192, False)
         summarizer = _summarizer(reloaded, sid="sess-codex")
-        state = ChunkState(summarizer.model, None, fork=queued, fork_only=True)
+        state = ChunkState(summarizer.model, fork=queued, fork_only=True)
         with capture_logs() as logs:
             assert await summarize_chunk(summarizer, None, runs, state=state) is None
         assert len(recorded) == 1
@@ -1671,6 +1678,56 @@ async def test_mid_turn_run_local_oversized_fork_falls_back_to_xml(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alias", ["backup", "default"], ids=["distinct-alias", "bound-alias"])
+async def test_promoted_fallback_uses_its_own_provider_even_with_a_warm_fork(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    alias: str,
+) -> None:
+    config, paths, _ = _fork_config(tmp_path, model="other", reserve_tokens=500)
+    config.models["backup"] = config.models["default"].model_copy()
+    assert config.defaults.compaction is not None
+    config.defaults.compaction.fallback_model = alias
+    active = ScriptedModel([summary_steps("Active fork summary")])
+    backup = summary_model("Backup XML summary", model_id=active.identity.id, provider=active.identity.provider)
+    install_model_providers(monkeypatch, {"default": active, "backup": backup})
+    inputs = _inputs(config)
+    summarizer = load_summarizer(
+        inputs.execution_plan,
+        inputs.history_settings,
+        config=config,
+        runtime_paths=paths,
+        session_id="session-1",
+        scope=TEST_AGENT_SCOPE,
+        active_model=active,
+        on_usage=None,
+    )
+    run = _warm_run(active, ModelRequest(messages=()), 1_000)
+    fork = SummaryFork(
+        RequestSizer(active, "openai"),
+        ModelRequest(messages=(*_SYS, *run.messages)),
+        100_000,
+        4_096,
+        False,
+    )
+    assert _gate(fork, now=time.time())[1] is None
+
+    summary, served = await summarize_runs(summarizer, None, [run], fork=fork)
+
+    assert served == alias
+    if alias == "backup":
+        assert not active.requests
+        [request] = backup.requests
+        assert "<new_conversation>" in request.messages[-1].get_content_string()
+        assert summary == "Backup XML summary"
+    else:
+        assert not backup.requests
+        [request] = active.requests
+        assert is_transient_context(request.messages[-1].content)
+        assert summary == "Active fork summary"
+
+
 def _fork_case(
     steps: list[Any],
     xml_primary: ScriptedModel,
@@ -1752,7 +1809,7 @@ async def test_fork_fallback_refusal_and_timeout_budget() -> None:
     _, summarizer, fork, runs = _fork_case([_raise_step(refusal)], xml_primary, xml_fallback=xml_fallback)
     with capture_logs() as logs:
         summary, served = await summarize_runs(summarizer, None, runs, fork=fork)
-    assert (summary, served.name, xml_primary.requests, len(xml_fallback.requests)) == (
+    assert (summary, served, xml_primary.requests, len(xml_fallback.requests)) == (
         "xml-from-fallback",
         "fallback",
         [],
@@ -1772,6 +1829,122 @@ async def test_fork_fallback_refusal_and_timeout_budget() -> None:
             await summarize_runs(summarizer, None, runs, fork=fork)
         assert len(xml_primary.requests) == 1
         assert any(entry.get("fork_fallback_reason") == expected_reason for entry in logs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        AuthenticationFailed("bad key", provider="openai"),
+        ProviderError("no quota", provider="openai", code=QUOTA_EXHAUSTED),
+    ],
+    ids=["auth", "quota"],
+)
+async def test_warm_fork_reserves_the_outer_fallback_for_xml(error: ProviderError) -> None:
+    primary = summary_model(error, error, model_id=_ID.id, provider=_ID.provider, default=None)
+    fallback = summary_model("Fallback summary", model_id="outer-fallback", provider="openai", default=None)
+    chain = (ChainModel("fallback", None, lambda: fallback, "fork-outer-backup"),)
+    wrapped = WrappedProvider(
+        primary,
+        partial(fallback_stream, model_name="primary", chain=chain, cooldown_key=f"fork-primary:{error}"),
+    )
+    run = _warm_run(primary, ModelRequest(messages=()), 1_000)
+    fork = SummaryFork(
+        RequestSizer(wrapped, "openai"),
+        ModelRequest(messages=(*_SYS, *run.messages)),
+        100_000,
+        4_096,
+        False,
+    )
+    summarizer = _summarizer(wrapped, fallback=fallback)
+
+    assert await summarize_runs(summarizer, None, [run], fork=fork) == ("Fallback summary", "fallback")
+    assert is_transient_context(primary.requests[0].messages[-1].content)
+    [request] = fallback.requests
+    assert "<new_conversation>" in request.messages[-1].get_content_string()
+    assert not request.portable_replay  # Direct XML dispatch, not the primary model's provider fallback.
+    if isinstance(error, AuthenticationFailed):
+        assert len(primary.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_warm_fork_remembers_failed_routes_before_a_provider_fallback_refuses() -> None:
+    auth_error = AuthenticationFailed("bad key", provider=_ID.provider)
+    primary = summary_model(auth_error, auth_error, model_id=_ID.id, provider=_ID.provider, default=None)
+    inner = summary_model(
+        ModelSafeguardRefusal(provider="openai", usage=MessageMetrics()),
+        model_id="inner-fallback",
+        provider="openai",
+        default=None,
+    )
+    outer = summary_model("XML fallback summary", model_id="outer-fallback", provider="openai", default=None)
+    chain = (ChainModel("inner", None, lambda: inner, "fork-auth-refusal-inner"),)
+    wrapped = WrappedProvider(
+        primary,
+        partial(fallback_stream, model_name="primary", chain=chain, cooldown_key="fork-auth-refusal-primary"),
+    )
+    run = _warm_run(primary, ModelRequest(messages=()), 1_000)
+    fork = SummaryFork(
+        RequestSizer(wrapped, "openai"),
+        ModelRequest(messages=(*_SYS, *run.messages)),
+        100_000,
+        4_096,
+        False,
+    )
+
+    assert await summarize_runs(_summarizer(wrapped, fallback=outer), None, [run], fork=fork) == (
+        "XML fallback summary",
+        "fallback",
+    )
+    assert len(primary.requests) == len(inner.requests) == 1
+    assert is_transient_context(primary.requests[0].messages[-1].content)
+    [request] = outer.requests
+    assert "<new_conversation>" in request.messages[-1].get_content_string()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refused", [False, True])
+async def test_fork_attributes_an_inner_fallback_without_disqualifying_the_xml_primary(*, refused: bool) -> None:
+    primary = summary_model("Primary XML", model_id=_ID.id, provider=_ID.provider)
+    fallback = summary_model("Outer fallback", model_id="outer-fallback", provider=_ID.provider)
+    selected = ModelSelected(
+        identity=ModelIdentity(id="inner-fallback", provider=_ID.provider),
+        model_name="inner",
+        capabilities=primary.capabilities,
+    )
+    refusal = ModelSafeguardRefusal(provider=_ID.provider, usage=MessageMetrics(), model_id=selected.identity.id)
+    steps = [_raise_step(refusal)] if refused else summary_steps("Inner fork summary")
+    _, summarizer, fork, runs = _fork_case([selected, *steps], primary, xml_fallback=fallback)
+    state = ChunkState(summarizer.model, summarizer.fallbacks, fork=fork)
+
+    chunk = await summarize_chunk(summarizer, None, runs, state=state)
+
+    assert chunk is not None
+    assert (chunk.model_name, chunk.model_id) == (("primary", _ID.id) if refused else ("inner", selected.identity.id))
+    assert len(primary.requests) == int(refused)
+    assert not fallback.requests
+
+
+@pytest.mark.asyncio
+async def test_fork_timeout_caps_primary_xml_retries_but_does_not_block_fallback() -> None:
+    primary = summary_model(
+        ProviderUnavailable("primary XML failed", provider=_ID.provider),
+        model_id=_ID.id,
+        provider=_ID.provider,
+        default=None,
+    )
+    fallback = summary_model("fallback XML", model_id="fallback-model")
+    fork_model, summarizer, fork, runs = _fork_case(
+        [_wait_step(asyncio.Event())],
+        primary,
+        xml_fallback=fallback,
+        timeout_s=0.01,
+    )
+
+    summary, served = await summarize_runs(summarizer, None, runs, fork=fork)
+
+    assert len(fork_model.requests) == 1
+    assert (summary, served, len(primary.requests), len(fallback.requests)) == ("fallback XML", "fallback", 1, 1)
 
 
 @pytest.mark.asyncio

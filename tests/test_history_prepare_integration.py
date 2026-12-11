@@ -24,10 +24,7 @@ from mindroom.ai import ai_response
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.main import Config
 from mindroom.config.models import CompactionConfig, DefaultsConfig, ModelConfig
-from mindroom.constants import (
-    DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES,
-    MATRIX_SEEN_EVENT_IDS_METADATA_KEY,
-)
+from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES
 from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.execution_preparation import (
     _PreparedExecutionContext,
@@ -52,6 +49,7 @@ from mindroom.media_inputs import MediaInputs
 from mindroom.memory.functions import MemoryPromptParts
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption
 from mindroom.prompt_message_tags import render_msg_tag
+from mindroom.run_metadata_keys import MATRIX_SEEN_EVENT_IDS_METADATA_KEY
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.token_counting.requests import MEDIA_ALLOWANCE_TOKENS

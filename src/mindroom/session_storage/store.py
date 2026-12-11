@@ -31,7 +31,6 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 from urllib.parse import quote
 from uuid import uuid4
 
-from mindroom.constants import RECEIVED_DELEGATIONS_KEY
 from mindroom.delegation.cost import receipts_metadata, received_delegation_ids, stored_receipts, subagent_cost_metadata
 from mindroom.history.types import HistoryScope, ScopeSummary, history_scope_state_from_metadata, owner_scope
 from mindroom.llm.message_meta import ModelProvenance
@@ -41,6 +40,7 @@ from mindroom.llm.usage import HelperUsage, RequestUsage, RunMetrics
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY
 from mindroom.path_confinement import OS_NOISE_ENTRY_NAMES, read_regular_file_within_root
 from mindroom.postgres_utils import run_with_retry
+from mindroom.run_metadata_keys import RECEIVED_DELEGATIONS_KEY
 from mindroom.session_storage.activity import SessionActivity, notify_session_activity
 from mindroom.session_storage.codec import (
     RunColumns,
@@ -813,9 +813,11 @@ class ConversationStore:
         run_ids: Sequence[str],
         *,
         include_members: bool,
+        require_all: bool = False,
     ) -> tuple[ProviderCall, ...]:
-        """Read the named runs' attempts in run order, even if only their usage snapshots survive."""
+        """Read named runs' attempts from their usage snapshots; reject missing or corrupt rows in strict mode."""
         by_run: dict[str, list[ProviderCall]] = {run_id: [] for run_id in run_ids}
+        found: set[str] = set()
         with self._read_connection() as connection:
             owner = "run_id"
             if include_members:
@@ -832,8 +834,25 @@ class ConversationStore:
                 (session_id, array(connection, run_ids)),
             )
             for run_id, raw in rows:
-                if calls := provider_calls_from_dicts((decoded_mapping(raw) or {}).get("provider_calls")):
-                    by_run[run_id].extend(calls)
+                if (data := decoded_mapping(raw)) is None:
+                    if require_all:
+                        msg = f"Invalid usage row for predecessor run: {run_id}"
+                        raise ValueError(msg)
+                    continue
+                raw_calls = data.get("provider_calls")
+                calls = provider_calls_from_dicts(raw_calls) or ()
+                if (
+                    require_all
+                    and raw_calls is not None
+                    and (not isinstance(raw_calls, list) or len(calls) != len(raw_calls))
+                ):
+                    msg = f"Malformed provider calls for predecessor run: {run_id}"
+                    raise ValueError(msg)
+                found.add(run_id)
+                by_run[run_id].extend(calls)
+        if require_all and (missing := sorted(set(run_ids) - found)):
+            msg = f"Missing usage rows for predecessor runs: {', '.join(missing)}"
+            raise KeyError(msg)
         if include_members:
             for calls in by_run.values():
                 calls.sort(key=lambda call: call.started_at)

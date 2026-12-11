@@ -90,7 +90,6 @@ _CHAT_STOP_REASONS: dict[str, StopReason] = {
     "length": "output_limit",
     "tool_calls": "tool_use",
     "function_call": "tool_use",
-    "content_filter": "content_filter",
 }
 
 
@@ -123,6 +122,7 @@ class ChatTurnParts:
 
     content: str | None = None
     reasoning: str | None = None
+    refused: bool = False
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     provider_data: dict[str, Any] = field(default_factory=dict)
     usage: MessageMetrics | None = None
@@ -130,11 +130,20 @@ class ChatTurnParts:
     native_finish_reason: str | None = None
 
 
-def chat_stop_reason(finish_reason: str | None, native_finish_reason: str | None = None) -> StopReason | None:
+def chat_stop_reason(
+    finish_reason: str | None,
+    native_finish_reason: str | None = None,
+    *,
+    refused: bool = False,
+) -> StopReason | None:
     """Map a Chat Completions ``finish_reason`` and native reason to the normalized stop vocabulary."""
     if native_finish_reason in GEMINI_FILTERED_FINISH_REASONS:
         return "content_filter"
     if native_finish_reason == "refusal":
+        return "refusal"
+    if finish_reason == "content_filter":
+        return "content_filter"
+    if refused:
         return "refusal"
     if finish_reason is None:
         return None
@@ -154,6 +163,7 @@ def chat_turn_error(parts: ChatTurnParts, *, provider: str) -> ProviderError | N
         parts.finish_reason == "error"
         and parts.native_finish_reason not in GEMINI_FILTERED_FINISH_REASONS
         and parts.native_finish_reason != "refusal"
+        and not parts.refused
     ):
         detail = f" ({parts.native_finish_reason})" if parts.native_finish_reason else ""
         return ProviderUnavailable(
@@ -359,6 +369,7 @@ def _chat_messages(
             and is_context_gauge_message(message)
         ):
             # A user boundary can make the chat template discard earlier assistant reasoning.
+            # Compaction status stays separate: a summary fork may already have sent the preceding tool result.
             if not (meter_text := message.get_content_string()):
                 continue
             content = sent[-1]["content"]
@@ -806,6 +817,7 @@ class ChatStream:
             if isinstance(native, str) and native:
                 self.parts.native_finish_reason = native
             if delta is not None:
+                self.parts.refused |= bool(delta.refusal)
                 events.extend(self._add_content(chunk, delta.content))
                 if delta.tool_calls:
                     work = [
@@ -907,4 +919,5 @@ class ChatStream:
             self._calls[index]["function"]["arguments"] = "".join(parts)
         calls = [self._calls[index] for index in sorted(self._calls)]
         self.parts.tool_calls = _completed_tool_calls(calls)
+        self.parts.refused &= not ((self.parts.content or "").strip() or self.parts.tool_calls)
         return events

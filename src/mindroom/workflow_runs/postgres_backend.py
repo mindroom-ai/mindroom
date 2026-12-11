@@ -288,6 +288,8 @@ _SCHEMA = (
     "CREATE INDEX IF NOT EXISTS workflow_runs_script_run_idx ON workflow_runs(script_run_id)",
     "CREATE INDEX IF NOT EXISTS workflow_runs_parent_run_idx ON workflow_runs(parent_run_id)",
     "CREATE INDEX IF NOT EXISTS workflow_runs_owner_state_idx ON workflow_runs(agent_name, owner_user_id, parent_run_id, state)",
+    "CREATE INDEX IF NOT EXISTS workflow_runs_maintenance_idx "
+    "ON workflow_runs(created_at DESC, run_id DESC, state, finished_at, job_id, parent_run_id, owner)",
     """
     CREATE TABLE IF NOT EXISTS workflow_nodes (
         run_id TEXT COLLATE "C" NOT NULL REFERENCES workflow_runs(run_id) ON DELETE CASCADE,

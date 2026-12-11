@@ -17,12 +17,13 @@ from weakref import WeakValueDictionary
 
 import nio
 
-from mindroom import constants, interactive
+from mindroom import interactive, run_metadata_keys
+from mindroom import matrix_content_keys as content_keys
 from mindroom import reply_lifecycle as rl
 from mindroom.ai_run_metadata import build_terminal_note_ai_run_metadata_content, model_payload
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.cancellation import USER_STOP_CANCEL_MSG, current_task_is_process_shutdown
-from mindroom.constants import DURABLE_DELIVERY_ID_KEY, ROUTE_EVENT_TYPE, SKIP_MENTIONS_KEY
+from mindroom.constants import SKIP_MENTIONS_KEY, SOURCE_KIND_KEY
 from mindroom.error_handling import describe_reply_error, model_error_labels, with_error_fallback
 from mindroom.event_journal.matrix_delivery import (
     MatrixDeliveryWorker,
@@ -301,7 +302,7 @@ def _ensure_terminal_ai_run_metadata(
     required: bool = False,
 ) -> None:
     """Guarantee that a finalized write never leaves ``io.mindroom.ai_run`` status-less or drops an earlier one."""
-    ai_run = extra_content.get(constants.AI_RUN_METADATA_KEY)
+    ai_run = extra_content.get(run_metadata_keys.AI_RUN_METADATA_KEY)
     failure = stream.failed_reply if stream is not None else None
     status = "error" if failure is not None else "completed"
     if isinstance(ai_run, dict):
@@ -328,7 +329,7 @@ def _ensure_terminal_ai_run_metadata(
                 provisional=provisional,
             ),
         )
-        ai_run = extra_content.get(constants.AI_RUN_METADATA_KEY)
+        ai_run = extra_content.get(run_metadata_keys.AI_RUN_METADATA_KEY)
     if failure is not None and isinstance(ai_run, dict):
         ai_run = {**ai_run, "status": "error"}
         if "error" not in ai_run:
@@ -341,7 +342,7 @@ def _ensure_terminal_ai_run_metadata(
                 provider=provider,
             ).to_wire(fallback=failure.text.strip())
     if isinstance(ai_run, dict):
-        extra_content[constants.AI_RUN_METADATA_KEY] = ai_run
+        extra_content[run_metadata_keys.AI_RUN_METADATA_KEY] = ai_run
 
 
 type _SilentRunSnapshot = tuple[tuple[ToolTraceEntry, ...], dict[str, Any]]
@@ -354,8 +355,8 @@ def _capture_silent_run(request: FinalDeliveryRequest) -> _SilentRunSnapshot:
     stream = request.stream_completion
     trace = stream.span.tool_trace if stream is not None else tuple(request.tool_trace or ())
     trace = deepcopy(trace + request.hidden_tool_trace)
-    ai_run = (request.extra_content or {}).get(constants.AI_RUN_METADATA_KEY)
-    return trace, {constants.AI_RUN_METADATA_KEY: deepcopy(ai_run)} if isinstance(ai_run, dict) else {}
+    ai_run = (request.extra_content or {}).get(run_metadata_keys.AI_RUN_METADATA_KEY)
+    return trace, {run_metadata_keys.AI_RUN_METADATA_KEY: deepcopy(ai_run)} if isinstance(ai_run, dict) else {}
 
 
 async def _silent_run_trace(handle: SpanHandle, captured: tuple[ToolTraceEntry, ...]) -> dict[str, object]:
@@ -431,7 +432,7 @@ def _reply_row_wire_content(claimed: MatrixDelivery) -> dict[str, Any]:
     new_text = stored_text if stored_text is not None else str(payload.get("body", ""))
     envelope = build_edit_event_content(event_id=claimed.edits_event_id, new_content=payload, new_text=new_text)
     envelope.update(format="org.matrix.custom.html", formatted_body=payload.get("formatted_body", new_text))
-    envelope[DURABLE_DELIVERY_ID_KEY] = payload.get(DURABLE_DELIVERY_ID_KEY)
+    envelope[content_keys.DURABLE_DELIVERY_ID_KEY] = payload.get(content_keys.DURABLE_DELIVERY_ID_KEY)
     return envelope
 
 
@@ -911,7 +912,7 @@ class DeliveryGateway:
         """Audit rows use the same outbox but do not project or complete a visible response."""
         return replace(
             self._recovery_worker(),
-            event_type=constants.SILENT_SCHEDULE_RUN_EVENT_TYPE,
+            event_type=content_keys.SILENT_SCHEDULE_RUN_EVENT_TYPE,
             completes_turns=False,
             observe_delivered=None,
         )
@@ -1155,7 +1156,7 @@ class DeliveryGateway:
         handle = write.handle
         schedule = handle.silent_schedule if handle is not None else write.silent_schedule
         if schedule is not None and not write.placeholder_only:
-            content[constants.SILENT_SCHEDULE_RUN_CONTENT_KEY] = {"version": 1, **schedule}
+            content[content_keys.SILENT_SCHEDULE_RUN_CONTENT_KEY] = {"version": 1, **schedule}
         prepared = await self._capture_reply_row(write, target, content, new_text, result, provenance=provenance)
         if isinstance(prepared, MatrixDeliveryFailure):
             return prepared
@@ -1262,7 +1263,7 @@ class DeliveryGateway:
                 else None
             )
             if isinstance(content, Mapping):
-                await recorder.mark_delivered(content.get(constants.COMPACTIONS_CONTENT_KEY))
+                await recorder.mark_delivered(content.get(content_keys.COMPACTIONS_CONTENT_KEY))
 
     async def _run_reply_effects(self, effects: tuple[PostCommitEffect, ...]) -> None:
         """Run the work a committed reply transition left for after its commit."""
@@ -1421,7 +1422,7 @@ class DeliveryGateway:
             provisional=provisional,
         )
         extra_content: dict[str, Any] = {
-            constants.STREAM_STATUS_KEY: rendered.stream_status,
+            content_keys.STREAM_STATUS_KEY: rendered.stream_status,
             **build_terminal_note_ai_run_metadata_content(
                 rendered.stream_status,
                 model=None if resolved_provisional is not None and "model" in resolved_provisional else resolved_model,
@@ -1431,7 +1432,7 @@ class DeliveryGateway:
         }
         compactions = write.handle.compactions.content() if write.handle is not None else None
         if compactions is not None:
-            extra_content[constants.COMPACTIONS_CONTENT_KEY] = compactions
+            extra_content[content_keys.COMPACTIONS_CONTENT_KEY] = compactions
         delivered = await self._send_reply_write(
             write,
             target,
@@ -1910,7 +1911,7 @@ class DeliveryGateway:
             room_id,
             content,
             provenance=provenance,
-            message_type=ROUTE_EVENT_TYPE,
+            message_type=content_keys.ROUTE_EVENT_TYPE,
             sidecar_required=True,
         )
         return outcome.event_id if isinstance(outcome, DeliveredMatrixEvent) else None
@@ -2055,10 +2056,10 @@ class DeliveryGateway:
             required=True,
         )
         content = {
-            constants.SUPPRESS_PUSH_KEY: True,
-            constants.SILENT_SCHEDULE_CLEARTEXT_KEY: True,
-            constants.SOURCE_KIND_KEY: request.identity.response_envelope.source_kind,
-            constants.SILENT_SCHEDULE_RUN_CONTENT_KEY: metadata,
+            content_keys.SUPPRESS_PUSH_KEY: True,
+            content_keys.SILENT_SCHEDULE_CLEARTEXT_KEY: True,
+            SOURCE_KIND_KEY: request.identity.response_envelope.source_kind,
+            content_keys.SILENT_SCHEDULE_RUN_CONTENT_KEY: metadata,
             **ai_run_content,
             **await _silent_run_trace(handle, captured_trace),
         }
@@ -2069,7 +2070,9 @@ class DeliveryGateway:
         delivery_id = str(
             uuid5(
                 NAMESPACE_URL,
-                json.dumps([constants.SILENT_SCHEDULE_RUN_EVENT_TYPE, room_id, source["trigger_event_id"], agent_name]),
+                json.dumps(
+                    [content_keys.SILENT_SCHEDULE_RUN_EVENT_TYPE, room_id, source["trigger_event_id"], agent_name],
+                ),
             ),
         )
         frozen = matrix_delivery_payload(self.deps.outbox.principal_id, delivery_id, DeliveryStage.FINAL, content)
@@ -2080,7 +2083,7 @@ class DeliveryGateway:
                 room_id,
                 value,
                 room_encrypted=True,  # A plaintext room may enable encryption before the row retries.
-                message_type=constants.SILENT_SCHEDULE_RUN_EVENT_TYPE,
+                message_type=content_keys.SILENT_SCHEDULE_RUN_EVENT_TYPE,
             ),
         )
 
@@ -2258,16 +2261,16 @@ class DeliveryGateway:
         if stream is not None:
             checkpoint = stream.live_checkpoint if stream.live_checkpoint is not None else checkpoint
             if stream.reasoning_content is not None:
-                extra_content[constants.REASONING_CONTENT_KEY] = stream.reasoning_content
+                extra_content[content_keys.REASONING_CONTENT_KEY] = stream.reasoning_content
             if (
-                constants.COMPACTIONS_CONTENT_KEY not in extra_content
+                content_keys.COMPACTIONS_CONTENT_KEY not in extra_content
                 and (compactions := handle.compactions.content()) is not None
             ):
-                extra_content[constants.COMPACTIONS_CONTENT_KEY] = compactions
+                extra_content[content_keys.COMPACTIONS_CONTENT_KEY] = compactions
         if checkpoint is not None:
             extra_content[LIVE_CHECKPOINT_KEY] = dict(checkpoint)
         if edited_existing or stream is not None:
-            extra_content[constants.STREAM_STATUS_KEY] = constants.STREAM_STATUS_COMPLETED
+            extra_content[content_keys.STREAM_STATUS_KEY] = content_keys.STREAM_STATUS_COMPLETED
         _ensure_terminal_ai_run_metadata(
             extra_content,
             reply_model=handle.reply_model,
@@ -2325,7 +2328,7 @@ class DeliveryGateway:
             # its approval pause showed, without the no-report token, so its approval finishes, resumed or approved in
             # place; with nothing left to show it ends with the nothing-to-show note's text, never its placeholder.
             # Redacting the message would cut the run from history.
-            shown = constants.without_no_report_lines(draft.response_text)
+            shown = content_keys.without_no_report_lines(draft.response_text)
             draft.response_text = shown or note_segment(NoteKind.NOTHING_TO_SHOW).text
         elif suppression_reason is not None:
             return await self._suppress_final(
@@ -2503,7 +2506,7 @@ class DeliveryGateway:
             reply_to_event_id=reply_to_event_id,
             extra_content={
                 "msgtype": "m.notice",
-                constants.COMPACTION_NOTICE_CONTENT_KEY: notice_metadata,
+                content_keys.COMPACTION_NOTICE_CONTENT_KEY: notice_metadata,
                 SKIP_MENTIONS_KEY: True,
             },
         )
@@ -2597,7 +2600,7 @@ class DeliveryGateway:
             formatted_body=f"<em>{html_escape(body).replace(chr(10), '<br/>')}</em>",
             extra_content={
                 "msgtype": "m.notice",
-                constants.COMPACTION_NOTICE_CONTENT_KEY: metadata,
+                content_keys.COMPACTION_NOTICE_CONTENT_KEY: metadata,
                 SKIP_MENTIONS_KEY: True,
             },
         )
@@ -2646,14 +2649,14 @@ class DeliveryGateway:
         has_interactive_prompt: bool,
     ) -> None:
         """Tag a finalized reply with suppress_push when background work continues."""
-        ai_run = extra_content.get(constants.AI_RUN_METADATA_KEY)
+        ai_run = extra_content.get(run_metadata_keys.AI_RUN_METADATA_KEY)
         if (
             not has_interactive_prompt
-            and not (isinstance(ai_run, Mapping) and ai_run.get("status") == constants.STREAM_STATUS_ERROR)
+            and not (isinstance(ai_run, Mapping) and ai_run.get("status") == content_keys.STREAM_STATUS_ERROR)
             and self.deps.should_suppress_final_push is not None
             and await self.deps.should_suppress_final_push(target, identity)
         ):
-            extra_content[constants.SUPPRESS_PUSH_KEY] = True
+            extra_content[content_keys.SUPPRESS_PUSH_KEY] = True
 
     async def _deliver_stream(
         self,

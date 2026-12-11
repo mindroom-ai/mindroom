@@ -8,22 +8,31 @@ from typing import TYPE_CHECKING
 from mindroom.ai import run_delegated_child_response
 from mindroom.ai_run_metadata import prior_usage_by_run
 from mindroom.budgets.limits import remaining_cost_usd
-from mindroom.constants import RECEIVED_DELEGATIONS_KEY
-from mindroom.delegation.background import carried_job_cost, delegation_child
+from mindroom.delegation.background import carried_job_cost, delegation_child, reconcile_delegation
 from mindroom.delegation.cost import SubagentCost
 from mindroom.delegation.execution import delegation_call_job
 from mindroom.delegation.lifecycle import (
+    DelegationPendingError,
+    NodeAdmissionRefusal,
     authorize_delegation,
     child_own_usage,
     delegation_grant,
     original_prompt,
     prepare_child_turn,
+    retry_checkpoint_read,
     workflow_call_prompt,
+    workflow_node_admission,
     workflow_work_left,
 )
 from mindroom.delegation.parent_updates import PARENT_CHANNEL_KEY
 from mindroom.delegation.personas import follow_up_refusal
-from mindroom.delegation.recovery import paused_for_approval, read_child_run, settled_subagent
+from mindroom.delegation.recovery import (
+    confirmation_call_ids,
+    interrupt_child,
+    paused_for_approval,
+    read_child_run,
+    settled_subagent,
+)
 from mindroom.delegation.sessions import SubagentSessionError
 from mindroom.delegation.state import (
     APPROVAL_TOOLKITS_KEY,
@@ -34,7 +43,8 @@ from mindroom.delegation.state import (
 from mindroom.delegation.workers import validate_sandbox_child
 from mindroom.history.interrupted_replay import render_stopped_attempt
 from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT, is_recovered_run
-from mindroom.tool_jobs.runtime import waited_for_approval, waited_for_user
+from mindroom.run_metadata_keys import RECEIVED_DELEGATIONS_KEY
+from mindroom.tool_jobs.runtime import JobRecoveryBlockedError, waited_for_approval, waited_for_user
 from mindroom.tool_system.events import format_tool_completed_event
 from mindroom.tool_system.runtime_context import live_plugins, require_tool_runtime_context
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT
@@ -46,7 +56,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.state import DelegationChild
     from mindroom.llm.runs import RunRecord
-    from mindroom.tool_jobs.runtime import BackgroundJob, JobSpec, ToolJobRuntime
+    from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, JobSpec, ToolJobRuntime
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = ["continued_subagent_job"]
@@ -65,12 +75,12 @@ _RESTART_CONTINUATION_LIMIT = 2
 _MAX_TASK_CHARACTERS = 8_000
 
 
-async def continued_subagent_job(  # noqa: C901 - one restart decision from recovery through job creation
+async def continued_subagent_job(  # noqa: C901, PLR0911, PLR0912 - one restart decision from recovery through job creation
     job: BackgroundJob,
     runtime: ToolJobRuntime,
     *,
     reconcile_run: Callable[[DelegationChild, RunRecord], Awaitable[None]] | None = None,
-) -> JobSpec | str:
+) -> JobSpec | BackgroundOutcome | str:
     """Return what subagent job ``job`` runs on as after a restart cut its child's turn short, or why it ends instead.
 
     Called in the tool context of the job's conversation, as a reply's ``continue_subagent`` call is. The child's
@@ -94,16 +104,23 @@ async def continued_subagent_job(  # noqa: C901 - one restart decision from reco
     for_user = waited_for_user(job)
     if continuations >= _RESTART_CONTINUATION_LIMIT and not (for_user or waited_for_approval(job)):
         return f"restarts already cut it short {continuations + 1} times"
-    child = await _stopped_turn(job, config, runtime_paths)
-    if isinstance(child, str):
-        return child
-    sent = await _sent_or_resumed(job, child, config, runtime_paths)
-    if isinstance(sent, str):
-        return sent
-    prompt, paused, run = sent
-    # Settle effects of the already recovered turn before authorizing further work.
+    with retry_checkpoint_read():
+        child = await _stopped_turn(job, config, runtime_paths)
+        if isinstance(child, str):
+            return child
+        sent = await _sent_or_resumed(job, child, config, runtime_paths)
+        admission = await workflow_node_admission(child, job.job_id) if child.workflow_run_id is not None else None
+    run = sent[2] if not isinstance(sent, str) else None
+    # Refusing new work must not discard a saved peer acknowledgement.
     if run is not None and reconcile_run is not None:
         await reconcile_run(child, run)
+    if isinstance(admission, NodeAdmissionRefusal):
+        if child.status == "paused":
+            return await _refuse_paused(job, admission, run, config, runtime_paths)
+        return admission.reason
+    if isinstance(sent, str):
+        return sent
+    prompt, paused, _ = sent
     authorized = _authorize_continuation(
         child,
         prompt,
@@ -142,7 +159,8 @@ async def continued_subagent_job(  # noqa: C901 - one restart decision from reco
         follow_up.workflow_node_key = child.workflow_node_key
         follow_up.workflow_generation = child.workflow_generation
     if child.workflow_run_id is not None:
-        follow_up.node_timeout_seconds = await workflow_work_left(child, job.job_id)
+        with retry_checkpoint_read():
+            follow_up.node_timeout_seconds = await workflow_work_left(child, job.job_id)
     if carried_cost is not None:
         follow_up.cost_usd = follow_up.subagents_cost_usd = carried_cost.usd
         follow_up.subagents_cost_unknown = carried_cost.unknown
@@ -177,6 +195,33 @@ async def continued_subagent_job(  # noqa: C901 - one restart decision from reco
             carried_cost=carried_cost,
         )
     return spec
+
+
+async def _refuse_paused(
+    job: BackgroundJob,
+    refusal: NodeAdmissionRefusal,
+    run: RunRecord | None,
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> BackgroundOutcome | str:
+    async def settle(child: DelegationChild) -> None:
+        await interrupt_child(
+            child,
+            config=config,
+            runtime_paths=runtime_paths,
+            reason=refusal.reason,
+            status=refusal.status,
+            budget_stop=refusal.limit,
+            workflow_budget_stop=refusal.workflow_scope,
+            undispatched_call_ids=confirmation_call_ids(run),
+        )
+
+    try:
+        with retry_checkpoint_read():
+            outcome = await reconcile_delegation(job, config=config, runtime_paths=runtime_paths, cleanup=settle)
+    except JobRecoveryBlockedError as exc:
+        raise DelegationPendingError(str(exc)) from exc
+    return outcome if outcome is not None else refusal.reason
 
 
 def _remaining_restart_cap(
@@ -335,10 +380,11 @@ async def _stopped_turn(job: BackgroundJob, config: Config, runtime_paths: Runti
     if child.delegation_id not in (saved.delegation_id, saved.previous_delegation_id if continued else None):
         return "its subagent is on another turn than the one the job ran"
     # Only the call of a workflow run waits here from a wait for approvals, with the turn that asked still paused.
+    if child.workflow_run_id is not None and child.status == "running":
+        msg = "Waiting for the workflow agent's retained turn to settle."
+        raise DelegationPendingError(msg)
     if not interrupted_by_restart(child) and not (child.status == "paused" and waited_for_approval(job)):
         return f"its turn ended {child.status} before the restart settled it"
-    if child.workflow_run_id is not None and await workflow_call_prompt(child) is None:
-        return "the call of its workflow run has an outcome already, or its run is gone"
     return child
 
 

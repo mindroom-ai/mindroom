@@ -11,6 +11,7 @@ from uuid import uuid4
 
 import pytest
 
+from mindroom.budgets.run_budget import BudgetLimit
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.database import StoreDatabaseConfig
 from mindroom.delegation.audit import start_child_record
@@ -23,7 +24,7 @@ from mindroom.delegation.lifecycle import (
     start_child_turn,
 )
 from mindroom.delegation.records import DelegationRecordLocator, DelegationRecordOwner
-from mindroom.delegation.recovery import _cancel_delegations, interrupt_child, read_child_run
+from mindroom.delegation.recovery import _cancel_delegations, interrupt_child, read_child_checkpoint, read_child_run
 from mindroom.delegation.sessions import reserve_subagent_turn
 from mindroom.delegation.state import (
     DELEGATION_STATE_KEY,
@@ -239,6 +240,21 @@ async def test_read_child_from_sqlite_session_database(tmp_path: Path, journal_m
 
 
 @pytest.mark.asyncio
+async def test_child_checkpoint_does_not_hide_requester_identity_mismatch(tmp_path: Path) -> None:
+    """A checkpoint for the wrong requester is an integrity failure, not missing storage."""
+    config, paths, child = _config(), test_runtime_paths(tmp_path), _child()
+    store = open_child_storage(config, paths, _identity("child", child.session_id))
+    store.save_run(
+        new_scope_session(session_id=child.session_id, scope=child_scope(child)),
+        RunRecord(run_id=child.run_id, session_id=child.session_id, user_id="@other:example.test"),
+        record_usage=False,
+    )
+
+    with pytest.raises(RuntimeError, match="outside its requester identity"):
+        await read_child_checkpoint(child, config, paths, latest=False)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("entry", ["database", "sessions", "state"])
 async def test_read_child_never_creates_a_missing_link_target(tmp_path: Path, entry: str) -> None:
     """A dangling database or sessions link reads as missing; a state root outside the namespace is refused."""
@@ -253,6 +269,7 @@ async def test_read_child_never_creates_a_missing_link_target(tmp_path: Path, en
             await read_child_run(child, config, paths)
     else:
         assert await read_child_run(child, config, paths) is None
+        assert await read_child_checkpoint(child, config, paths, latest=False) == (child, None, False)
     assert not (tmp_path / "missing").exists()
 
 
@@ -543,6 +560,56 @@ async def test_settling_pre_marker_run_preserves_live_child_budget_stop(tmp_path
 
     assert child.budget_stopped
     assert child.runtime_facts["stop_reason"] == "cost_limit"
+
+
+@pytest.mark.asyncio
+async def test_budget_cancellation_only_marks_undispatched_approval_calls(tmp_path: Path) -> None:
+    """The terminal checkpoint proves a pending approval did not run, not an external or finished call."""
+    paths, config = test_runtime_paths(tmp_path), _config()
+    child = _child()
+    await reserve_child_turn(child, owner=_identity("leader", "parent-session"), runtime_paths=paths)
+    await _start(child, config, paths)
+    identity = _identity(child.child_agent_name, child.session_id)
+    run = RunRecord(
+        run_id=child.run_id,
+        session_id=child.session_id,
+        user_id=identity.requester_id,
+        status=RunStatus.paused,
+        tools=[
+            ToolExecution(tool_call_id="pending", tool_name="write", requires_confirmation=True),
+            ToolExecution(
+                tool_call_id="external",
+                tool_name="write",
+                requires_confirmation=True,
+                external_execution_required=True,
+            ),
+            ToolExecution(tool_call_id="finished", tool_name="write", result="already wrote"),
+        ],
+    )
+    store = open_child_storage(config, paths, identity)
+    session = new_scope_session(session_id=child.session_id, scope=child_scope(child))
+    store.save_run(session, run, record_usage=False)
+
+    await interrupt_child(
+        child,
+        config=config,
+        runtime_paths=paths,
+        reason="Stopped at the workflow cost limit",
+        budget_stop=BudgetLimit("explicit_cap", 1.25, 1.0),
+        workflow_budget_stop=True,
+        undispatched_call_ids=frozenset({"pending", "external", "finished"}),
+    )
+
+    stored = await read_child_run(child, config, paths)
+    assert stored is not None
+    assert stored.status is RunStatus.cancelled
+    assert stored.child_workflow_budget_stop
+    assert stored.tools is not None
+    pending, external, finished = stored.tools
+    assert pending.to_dict()["never_started"] is True
+    assert "never_started" not in external.to_dict()
+    assert "never_started" not in finished.to_dict()
+    assert finished.result == "already wrote"
 
 
 @pytest.mark.asyncio

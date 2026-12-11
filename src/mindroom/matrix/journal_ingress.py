@@ -7,11 +7,11 @@ acknowledgement belong to matrix/durable_ingestion.py.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Protocol, cast
 
 import nio
 
-from mindroom.constants import ROUTE_EVENT_TYPE, ROUTE_REVISION_KEY, SILENT_SCHEDULE_EVENT_TYPE
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.projection import ProjectedEvent, thread_root
 from mindroom.logging_config import get_logger
@@ -29,12 +29,18 @@ from mindroom.matrix.media import (
     parse_matrix_media_event_source,
 )
 from mindroom.matrix.transport_progress import is_transport_progress_revision, is_unfinished_reply
+from mindroom.matrix_content_keys import (
+    ROUTE_EVENT_TYPE,
+    ROUTE_REVISION_KEY,
+    SILENT_SCHEDULE_EVENT_TYPE,
+    is_member_notification,
+)
 from mindroom.matrix_identifiers import has_agent_username, storable_matrix_id
 from mindroom.router.route_event import ROUTE_CONTENT_FORBIDDEN_KEYS, ROUTE_SOURCE_MARKS
 from mindroom.tool_system.events import tool_markers_in_text
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable
 
     from mindroom.event_journal.models import JournalEvent
 
@@ -142,6 +148,11 @@ def _happened_while_member(provenance: nio.TimelineEventProvenance) -> bool:
     return provenance is not nio.TimelineEventProvenance.HISTORY
 
 
+def _is_member_notification(content: Mapping[str, object]) -> bool:
+    new = content.get("m.new_content")
+    return is_member_notification(content) or (isinstance(new, Mapping) and is_member_notification(new))
+
+
 def _event_class_for(
     provenance: nio.TimelineEventProvenance,
     event: nio.Event,
@@ -166,6 +177,8 @@ def _event_class_for(
 
     That subsumes the narrower rule this used to carry for this bot's own
     stream frames: those are notices, so they are covered by being notices.
+
+    Member notifications are context-only regardless of sender, but use push-capable message types.
 
     A msgtype nio could not type is another exception, for a plainer reason:
     `RoomMessageUnknown` carries no `body`, so there is no utterance for a turn
@@ -197,6 +210,8 @@ def _event_class_for(
     if isinstance(event, nio.RoomMessageNotice | nio.RoomMessageUnknown):
         return EventClass.CONTEXT_ONLY
     content = event.source.get("content")
+    if kind in {EventKind.MESSAGE, EventKind.MEDIA} and isinstance(content, dict) and _is_member_notification(content):
+        return EventClass.CONTEXT_ONLY
     if isinstance(event, TEXTUAL_MESSAGE_EVENT_TYPE) and is_unfinished_reply(content or {}):
         return EventClass.CONTEXT_ONLY
     if (

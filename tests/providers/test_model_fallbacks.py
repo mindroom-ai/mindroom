@@ -23,7 +23,7 @@ from mindroom.budgets.pricing import model_prices, run_cost_usd
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing, ReasoningConfig
-from mindroom.constants import AI_RUN_METADATA_KEY, resolve_runtime_paths
+from mindroom.constants import resolve_runtime_paths
 from mindroom.error_handling import describe_reply_error
 from mindroom.history.request_size import RequestSizer
 from mindroom.history.summarizer import SummaryModel, summarize_chunk
@@ -79,6 +79,7 @@ from mindroom.providers.pipeline.connectivity import connectivity_retry_stream
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.providers.registry import _fallback_chain, build_model_provider
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from tests.fakes.request_sizing import PlainRequestSizing
 from tests.fakes.token_counter import fake_token_counter
 from tests.providers.bare_adapter import drain, drain_into
@@ -1413,19 +1414,19 @@ async def test_compaction_chunk_final_transient_failover_and_distinct_refuser_ch
     assert chunk.summary == "Compact summary."
     assert (len(primary.requests), len(backup.requests)) == (2, 1)
 
-    # 2. Primary fails over to B on quota and B refuses: refusal fallback ALSO configured as B is NOT invoked again.
+    # 2. The outer loop owns B. After B refuses, its duplicate in the provider chain must not run.
     fallback_stage._COOLDOWN_UNTIL.clear()
     quota_primary = _Model("primary", [[_quota()]])
     refusal = ModelSafeguardRefusal(provider="backup-provider", model_id="backup-id", usage=MessageMetrics())
-    avail_b = _Model("backup", [[refusal]])
-    refusal_b = _Model("backup", [_answer("backup", "must not run")])
+    inner_b = _Model("backup", [_answer("backup", "must not run")])
+    outer_b = _Model("backup", [[refusal]])
     summarizer_same_b = _summarizer(
-        _with_fallbacks(quota_primary, avail_b),
+        _with_fallbacks(quota_primary, inner_b),
         16_000,
         name="primary",
-        fallback=SummaryModel(refusal_b, "backup", 16_000),
+        fallback=SummaryModel(outer_b, "backup", 16_000),
     )
     with pytest.raises(ModelSafeguardRefusal):
         await summarize_chunk(summarizer_same_b, None, runs)
-    assert len(avail_b.requests) == 1
-    assert refusal_b.requests == []
+    assert inner_b.requests == []
+    assert len(outer_b.requests) == 1

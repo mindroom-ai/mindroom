@@ -16,7 +16,7 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.coalescing.batch import tagged_coalesced_prompt
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
-from mindroom.constants import ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY, resolve_runtime_paths
+from mindroom.constants import resolve_runtime_paths
 from mindroom.conversation_resolver import ConversationResolver, MessageContext
 from mindroom.dispatch_source import EDIT_SOURCE_KIND
 from mindroom.edit_regenerator import EditRegenerator, EditRegeneratorDeps
@@ -28,6 +28,7 @@ from mindroom.matrix.event_info import EventInfo
 from mindroom.message_target import MessageTarget
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.response_sources import Owned, Unclaimed, UnclaimedReason
+from mindroom.run_metadata_keys import ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY
 from mindroom.teams.formation import TeamIntent, TeamMemberStatus, TeamOutcome, TeamResolution, TeamResolutionMember
 from mindroom.teams.spec import TeamMode
 from mindroom.thread_utils import analyze_message_mentions

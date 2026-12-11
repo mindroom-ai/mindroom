@@ -7,14 +7,7 @@ import typing
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
-from mindroom.constants import (
-    ORIGINAL_SENDER_KEY,
-    PER_FIRE_THREAD_ROOT_KEY,
-    SCHEDULED_HISTORY_LIMIT_KEY,
-    SCHEDULED_MODEL_KEY,
-    SKIP_MENTIONS_KEY,
-    SOURCE_KIND_KEY,
-)
+from mindroom.constants import ORIGINAL_SENDER_KEY, PER_FIRE_THREAD_ROOT_KEY, SKIP_MENTIONS_KEY, SOURCE_KIND_KEY
 from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.failure_text import failure_text
 from mindroom.hooks.context import HookBindings, ScheduleFiredContext
@@ -32,6 +25,7 @@ from mindroom.matrix.mentions import format_message_with_mentions
 from mindroom.matrix.message_builder import build_message_content, silent_wake_extra_content, wake_event_type
 from mindroom.matrix.provenance import FrozenContent
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
+from mindroom.matrix_content_keys import SCHEDULED_HISTORY_LIMIT_KEY, SCHEDULED_MODEL_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.scheduling.recurring_schedule import (
     RecurringDeliveryHeldError,

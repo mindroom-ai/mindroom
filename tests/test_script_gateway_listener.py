@@ -63,8 +63,9 @@ class _ReceiptBroker:
         state: dict[str, object],
         state_changed: bool,
         error: str | None,
+        error_call_id: str | None = None,
     ) -> None:
-        raise AssertionError((run_id, authorization, result, state, state_changed, error))
+        raise AssertionError((run_id, authorization, result, state, state_changed, error, error_call_id))
 
 
 class _CliOwner:

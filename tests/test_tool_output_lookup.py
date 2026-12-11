@@ -20,7 +20,6 @@ from mindroom.agents import create_agent
 from mindroom.ai import ai_response
 from mindroom.approval.resume import resume_inputs
 from mindroom.config.agent import AgentConfig
-from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.history.storage import remove_history_of_redacted_events, update_pruned_tool_outputs
 from mindroom.history.tool_output_lookup import PrunedToolOutputLookupResult, ToolOutputReader, bind_tool_output_reader
@@ -32,6 +31,7 @@ from mindroom.llm.provider import Capabilities
 from mindroom.llm.runs import RunStatus
 from mindroom.llm.tool_search import portable_tool_search_request, resolve_call_tool_calls
 from mindroom.loop_hooks import offered_tool_output_version
+from mindroom.run_metadata_keys import MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage import store as store_module
 from mindroom.session_storage.agent_storage import create_session_storage, create_state_storage

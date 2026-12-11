@@ -33,7 +33,6 @@ from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, ModelConfig, ModelPricing
-from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.helper_usage import HelperUsageOwner, get_helper_usage_owner, record_helper_usage
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.hooks.context import HookBindings
@@ -60,6 +59,7 @@ from mindroom.matrix_rtc.call_tools import (
 from mindroom.matrix_rtc.voice_agent import CallAgentResponse
 from mindroom.memory.functions import MemoryPromptParts
 from mindroom.message_target import MessageTarget
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage.store import ConversationStore
 from mindroom.shell.background_scope import ShellBackgroundScope

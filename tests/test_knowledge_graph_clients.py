@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
+import time
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -56,6 +58,38 @@ def _config() -> Config:
         models={"luna": ModelConfig(provider="openai", id="gpt-6-luna")},
         knowledge_graph={"model": "luna"},
     )
+
+
+@pytest.mark.asyncio
+async def test_llm_client_does_not_block_runtime_loop_during_provider_build(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The runtime loop can service a heartbeat while extraction's provider build is blocked."""
+    config = _config()
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
+    loop = asyncio.get_running_loop()
+    client = MindRoomLLMClient(lambda: config, paths, loop)
+    model = _json_model('{"names": []}')
+    beat = threading.Event()
+    lag = 0.0
+    responsive = False
+
+    def heartbeat(started: float) -> None:
+        nonlocal lag
+        lag = time.perf_counter() - started
+        beat.set()
+
+    def build(*_args: object, **_kwargs: object) -> ScriptedModel:
+        nonlocal responsive
+        loop.call_soon_threadsafe(heartbeat, time.perf_counter())
+        responsive = beat.wait(timeout=2.0)
+        return model
+
+    monkeypatch.setattr(provider_registry, "build_model_provider", build)
+    assert await client._generate_response([GraphitiMessage(role="user", content="x")], _Entities) == {"names": []}
+    await asyncio.sleep(0)  # Let a delayed heartbeat run before reporting its lag.
+    assert responsive, f"runtime heartbeat lag: {lag:.6f}s (stalled during provider construction)"
 
 
 @pytest.mark.asyncio

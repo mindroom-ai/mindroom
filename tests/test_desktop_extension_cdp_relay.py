@@ -2267,14 +2267,10 @@ async def test_unpacked_popup_detects_chat_first_update_in_chromium(tmp_path: Pa
             channel="chromium",
             args=[f"--disable-extensions-except={installed}", f"--load-extension={installed}"],
             ignore_default_args=["--disable-extensions"],
-            timeout=10_000,
             **launch_options,
         )
         try:
-            worker = next(iter(context.service_workers), None) or await context.wait_for_event(
-                "serviceworker",
-                timeout=10_000,
-            )
+            worker = next(iter(context.service_workers), None) or await context.wait_for_event("serviceworker")
             popup = await context.new_page()
             await popup.goto(worker.url.rsplit("/", 1)[0] + "/popup.html")
             await popup.locator("#version-label").filter(has_text="v1.0.0").wait_for()
@@ -2283,11 +2279,7 @@ async def test_unpacked_popup_detects_chat_first_update_in_chromium(tmp_path: Pa
             shutil.copytree(bundle, installed, dirs_exist_ok=True)
 
             await (
-                popup.locator("#update-text")
-                .filter(has_text=f"Extension v{manifest['version']} available")
-                .wait_for(
-                    timeout=10_000,
-                )
+                popup.locator("#update-text").filter(has_text=f"Extension v{manifest['version']} available").wait_for()
             )
             assert await popup.locator("#version-label").inner_text() == "v1.0.0"
         finally:

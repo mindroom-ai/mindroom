@@ -42,23 +42,7 @@ from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.config.participation import ParticipationConfig
-from mindroom.constants import (
-    AI_RUN_METADATA_KEY,
-    CONTINUED_RUNS_METADATA_KEY,
-    MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
-    ORIGINAL_SENDER_KEY,
-    SILENT_SCHEDULE_CLEARTEXT_KEY,
-    SILENT_SCHEDULE_EVENT_TYPE,
-    SILENT_SCHEDULE_RUN_CONTENT_KEY,
-    SILENT_SCHEDULE_RUN_EVENT_TYPE,
-    SOURCE_KIND_KEY,
-    STREAM_STATUS_APPROVAL_PENDING,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_STREAMING,
-    SUPPRESS_PUSH_KEY,
-    TOOL_TRACE_CONTENT_KEY,
-    TURN_RESTRICTIONS_KEY,
-)
+from mindroom.constants import ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY, TURN_RESTRICTIONS_KEY
 from mindroom.delivery_gateway import DeliveryGateway
 from mindroom.dispatch_source import (
     EXTERNAL_TRIGGER_SOURCE_KIND,
@@ -90,6 +74,17 @@ from mindroom.llm.usage import MessageMetrics
 from mindroom.matrix.large_messages import fits_one_event
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix.visible_body import visible_content_from_content
+from mindroom.matrix_content_keys import (
+    SILENT_SCHEDULE_CLEARTEXT_KEY,
+    SILENT_SCHEDULE_EVENT_TYPE,
+    SILENT_SCHEDULE_RUN_CONTENT_KEY,
+    SILENT_SCHEDULE_RUN_EVENT_TYPE,
+    STREAM_STATUS_APPROVAL_PENDING,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_STREAMING,
+    SUPPRESS_PUSH_KEY,
+    TOOL_TRACE_CONTENT_KEY,
+)
 from mindroom.message_target import MessageTarget
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_run
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
@@ -104,6 +99,11 @@ from mindroom.reply_presentation import (
 from mindroom.reply_scope import ReplyRuntime
 from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.response_sources import Owned, SourceFate
+from mindroom.run_metadata_keys import (
+    AI_RUN_METADATA_KEY,
+    CONTINUED_RUNS_METADATA_KEY,
+    MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
+)
 from mindroom.streaming import _flush_phase_boundary_if_needed
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.events import tool_markers_in_text

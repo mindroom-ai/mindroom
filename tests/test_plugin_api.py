@@ -698,6 +698,7 @@ _MEMBERS = {
     },
     "mindroom.plugin_http.RoomMessenger": {
         "notice": "(self, text, *, thread_id, content)",
+        "notify_members": "(self, text, *, mentions, thread_id, content)",
         "relay": "(self, text, *, mentions, thread_id, content)",
     },
     "mindroom.plugin_http.RoomPower": {
@@ -864,7 +865,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 63), "44302177bd7448949972dded880483d089d69e0e2c180d66c2f3f91491b7f0f6")
+_PINNED_VERSION = ((1, 64), "8db3630fc384bfb4b694795a8380fcbd131a98590db9d0990b0969edf1479365")
 
 
 def _is_enum(obj: object) -> bool:

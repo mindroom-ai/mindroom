@@ -55,6 +55,7 @@ from mindroom.matrix.room_reconciliation import read_room_state
 from mindroom.matrix.state import resolve_room_id
 from mindroom.oauth.providers import OAuthConnectionRequired, oauth_connection_required_payload
 from mindroom.reactive_triggers import github_pr as ghpr
+from mindroom.reactive_triggers.authoring import has_script_source, is_script_check_write
 from mindroom.reactive_triggers.external_sources import (
     check_external_event_source_access,
     validate_subscription_against_source,
@@ -99,8 +100,8 @@ from mindroom.reactive_triggers.script_check import (
     build_script_check_dry_run_event,
     check_script_check_access,
     clamp_script_check_poll_interval,
-    script_check_health_summary,
 )
+from mindroom.reactive_triggers.script_check_health import script_check_health_summary
 from mindroom.reactive_triggers.store import (
     ReactiveTriggerDuplicateError,
     ReactiveTriggerLimitError,
@@ -172,6 +173,8 @@ _UPDATABLE_FIELDS: tuple[str, ...] = (
     "include_bots",
     "match",
     "poll_interval_seconds",
+    "source",
+    "path",
     "triage_instructions",
     "triage_judgment",
     "triage_threshold",
@@ -1218,7 +1221,7 @@ class TriggersTools(Toolkit):
         offer_output_path=False,
         required_capability=lambda args: (
             (AUTOMATION_WRITE_CAPABILITY, SCRIPT_CHECK_WRITE_CAPABILITY)
-            if args.get("action") == "watch_script"
+            if is_script_check_write(args)
             else AUTOMATION_WRITE_CAPABILITY
         ),
         capability_verifier=_verify_watch_pr_restriction,
@@ -1290,12 +1293,12 @@ class TriggersTools(Toolkit):
         - `watch_room` (`prompt`): messages (`room_id`, `thread_id`, `senders`, case-insensitive regex `pattern`, `include_bots`=False, never self; `once`=False).
         - `watch_thread` (`prompt`): tag transition (`room_id`, `thread_id`, `tag`='resolved', `transition`='added', `once`=True).
         - `watch_pr` (`repo` 'owner/repo' or GitHub repository URL, PR `number`): open GitHub PR and Check Runs (`events`, `ignore_actors`, `include_bots`=False, `auto_disable_on_close`=True, `reopen_on_fire`=True, `expires_in_hours`=720, `poll_interval_seconds`).
-        - `watch_script` (`prompt`, Python `source` or workspace `.py` `path`): `def check():` uses `tool(toolkit, function, **kwargs)` or `tool('toolkit.function', **kwargs)` and dict-like `state` (`state[k] = v`; in Monty, use `state.keys()` for iteration, size, or emptiness, `state.copy()` instead of `dict(state)`, and `state.pop(...)` instead of `del`), returns `None` or dict to wake (`poll_interval_seconds`=300, `once`=False).
+        - `watch_script` (`prompt`, Python `source` or workspace `.py` `path`): `def check():` uses `tool(toolkit, function, **kwargs)` or `tool('toolkit.function', **kwargs)` and dict-like `state` (`state[k] = v`; in Monty, use `state.keys()` for iteration, size, or emptiness, `state.copy()` instead of `dict(state)`, and `state.pop(...)` instead of `del`), returns `None` or dict to wake (`poll_interval_seconds`=300, `once`=False). Tools may return JSON strings; `json` is pre-imported.
         - `subscribe_event` (`source_id`, listed by `triggers_read` outside shared rooms, `kind`, `prompt`): `match` exact `event.data` dot-paths; source defaults apply, `once=True` for one notification.
         - `create` (`public_key`, and `trigger_id` outside shared rooms): raw base64/OpenSSH/PEM; `key_id`='default', `allowed_kinds`, `replay_window_seconds`, `max_body_bytes`, `heartbeat_interval_seconds` (30-604800; send `trigger.heartbeat` once per interval, not per poll).
         For polling, prefer `watch_script`; use `create` only for senders that can't run inside MindRoom.
         Before reporting success, have the real watcher process send a test delivery, not your shell.
-        - `update` (`trigger_id`, owner only): patch reactive rule (`enabled` supported; `''` clears `pattern`/`triage_instructions`, `[]` clears `senders`) or direct `heartbeat_interval_seconds` (`0` clears); either can update `silent`, `draft_only`, or `reopen_on_fire`.
+        - `update` (`trigger_id`, owner only): patch reactive rule (`enabled` supported; `''` clears `pattern`/`triage_instructions`, `[]` clears `senders`) or direct `heartbeat_interval_seconds` (`0` clears); either can update `silent`, `draft_only`, or `reopen_on_fire`. For `watch_script`, pass `source` or `path` to replace code in place from a human turn in the source room with the executing agent.
         - `set_enabled` (`trigger_id`, `enabled`=False), `delete` (`trigger_id`), `rotate_key` (`trigger_id`, `public_key`, optional `key_id`).
 
         Reactive IDs auto-generate; `room_id`, `target_room_id`, and `target_agent` default to current. `target_thread_id` defaults to current thread in current room (same-room `watch_room`: `'origin'`); `'room'` means main timeline. `new_thread=True` starts a thread (group via `thread_key`); `reopen_on_fire` clears `resolved`.
@@ -1838,11 +1841,28 @@ class TriggersTools(Toolkit):
 
         now = time.time()
         validated = await _build_updated_reactive_record(context, existing=existing, args=args, now=now, call=call)
+        source_text = None
+        if has_script_source(args):
+            source = validated.source
+            assert isinstance(source, ScriptCheckSourceSpec)
+            current_room_id = resolve_room_id(context.room_id, context.runtime_paths)
+            if context.agent_name != source.agent or current_room_id != source.room_id:
+                msg = "Replace script_check code from a turn with the executing agent in its source room."
+                raise ValueError(msg)
+            script_manager = _require_script_check_authoring(context)
+            source_text, digest, runtime = await resolve_script_check_source(
+                context.config,
+                context.runtime_paths,
+                source.agent,
+                partial(script_manager.resolve_source, context, source=args["source"], path=args["path"]),
+            )
+            source = source.model_copy(update={"source_digest": digest, "runtime": runtime})
+            validated = validated.model_copy(update={"source": source})
         reenabling = (
             not effective_trigger_state(existing, now=now)[0] and effective_trigger_state(validated, now=now)[0]
         )
-        if reenabling and isinstance(existing.source, ScriptCheckSourceSpec):
-            _require_script_check_reenable(context, existing.source)
+        if reenabling and isinstance(validated.source, ScriptCheckSourceSpec):
+            _require_script_check_reenable(context, validated.source)
         refreshed_tag_present = await _read_reenable_tag_state(context, existing, enabling=reenabling)
 
         def _persist() -> ReactiveTriggerRecord:
@@ -1853,6 +1873,7 @@ class TriggersTools(Toolkit):
                 expected_rule_uid=existing.rule_uid,
                 authorize=(partial(call.authorize, reactive_lookup=True) if call.scoped else None),
                 update_enabled=args["enabled"] is not None,
+                script_check_source_utf8=source_text,
                 refresh_state_on_reenable=True,
                 refreshed_tag_present=refreshed_tag_present,
                 max_per_owner=pol.max_reactive_triggers_per_owner,
@@ -2304,6 +2325,9 @@ def _validate_heartbeat_interval(interval: object, *, allow_clear: bool = False)
 
 def _validate_update_args(args: _TriggerParams) -> str:
     resolved_trigger_id = _require_non_empty_arg(args["trigger_id"], "trigger_id", "update")
+    if args["source"] is not None and args["path"] is not None:
+        msg = "Provide exactly one of source or path."
+        raise ValueError(msg)
     if all(args[name] is None for name in _UPDATABLE_FIELDS):
         msg = "Provide at least one field to update."
         raise ValueError(msg)
@@ -2662,6 +2686,9 @@ def _validate_source_update_field_compatibility(source: TriggerSourceSpec, args:
         raise ValueError(msg)
     if args["match"] is not None and not isinstance(source, ExternalEventSourceSpec):
         msg = "match is only valid for external_event triggers."
+        raise ValueError(msg)
+    if has_script_source(args) and not isinstance(source, ScriptCheckSourceSpec):
+        msg = "source or path is only valid for script_check triggers."
         raise ValueError(msg)
     if args["poll_interval_seconds"] is not None and not isinstance(source, ScriptCheckSourceSpec):
         msg = "poll_interval_seconds is only valid for script_check triggers."

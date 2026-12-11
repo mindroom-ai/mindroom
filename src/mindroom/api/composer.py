@@ -342,8 +342,7 @@ async def rewrite_composer_text(
         started_at = datetime.now(UTC)
         try:
             async with asyncio.timeout(_REWRITE_TIMEOUT_SECONDS):
-                provider = await asyncio.to_thread(
-                    registry.build_composer_model_provider,
+                provider = await registry.abuild_composer_model_provider(
                     editor.config,
                     editor.paths,
                     model_name=model_name,

@@ -3,7 +3,7 @@
 Every durable operation is a plain synchronous function of one transaction.
 Admission needs its journal insert, membership check, and projection update to
 commit together, so the unit of durability is the transaction rather than the
-individual statement, and both backends implement exactly that.
+individual statement, and every backend implements exactly that.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
-__all__ = ["Backend", "Operation", "PublishSignals", "Row", "Transaction"]
+__all__ = ["Backend", "Operation", "PublishSignals", "Row", "Transaction", "TransactionBackend"]
 
 type _Params = Sequence[Any]
 type Row = Mapping[str, Any]
@@ -47,8 +47,8 @@ class Transaction(Protocol):
 type Operation[T] = Callable[[Transaction], T]
 
 
-class Backend(Protocol):
-    """A durable store that can run read and write transactions."""
+class TransactionBackend(Protocol):
+    """A store that can run read and write transactions."""
 
     async def write[T](self, operation: Operation[T]) -> T:
         """Run one operation atomically through the serialized writer and await its commit."""
@@ -57,6 +57,10 @@ class Backend(Protocol):
     async def read[T](self, operation: Operation[T]) -> T:
         """Run one operation in a read transaction, against one snapshot of committed state."""
         ...
+
+
+class Backend(TransactionBackend, Protocol):
+    """A durable journal with runtime ownership and independent recovery reads."""
 
     async def recovery_read[T](self, operation: Operation[T]) -> T:
         """Run one shutdown handoff read independently of ordinary backlog."""

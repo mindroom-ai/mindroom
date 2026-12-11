@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from collections.abc import Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
@@ -91,6 +92,7 @@ class OllamaProvider:
     capabilities: Capabilities
     settings: OllamaSettings
     _client: AsyncClient | None = field(default=None, init=False, repr=False)
+    _client_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
     # Ollama keeps no history of its own.
     native_history_route: ClassVar[None] = None
 
@@ -164,7 +166,7 @@ class OllamaProvider:
         reply = _OllamaReply()
         timer = TurnTimer()
         try:
-            client = self._sdk_client()
+            client = self._client if self._client is not None else await asyncio.to_thread(self._sdk_client)
             await request.on_send(call)
             chunks = await client.chat(**call)
             async with aclosing(cast("AsyncGenerator[ChatResponse]", chunks)) as responses:
@@ -236,7 +238,9 @@ class OllamaProvider:
 
     def _sdk_client(self) -> AsyncClient:
         if self._client is None:
-            self._client = AsyncClient(**self.client_options())
+            with self._client_lock:
+                if self._client is None:
+                    self._client = AsyncClient(**self.client_options())
         return self._client
 
     def client_options(self) -> dict[str, Any]:
