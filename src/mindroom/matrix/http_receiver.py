@@ -7,9 +7,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict, defaultdict
+from contextvars import Context
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import nio
 
@@ -19,6 +20,7 @@ from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.matrix.http_asgi import invoke_client_api_asgi
 from mindroom.matrix.http_media import download_encrypted_http_body, upload_encrypted_http_body
 from mindroom.matrix.http_protocol import (
+    ERROR_CODES,
     HTTP_HELLO_REQUEST_TYPE,
     HTTP_HELLO_RESPONSE_TYPE,
     HTTP_REQUEST_TYPE,
@@ -66,8 +68,35 @@ _NOTICE_INTERVAL = 2.0
 _RETRY_AFTER_MS = int(_NOTICE_INTERVAL * 1000)
 _NOTICE_CONCURRENCY = 8
 _RATE_USERS = 1024
+_SUMMARY_INTERVAL = 30.0
+_WARNING_REASONS = frozenset({"timeout", "internal_error", "delivery_failed", "refusal_delivery_failed"})
+_OBSERVED_REASONS = (
+    ERROR_CODES
+    | _WARNING_REASONS
+    | {
+        "duplicate_in_flight",
+        "rate_limited_global",
+        "rate_limited_user_inflight",
+        "rate_limited_global_users",
+        "rate_limited_user_window",
+        "sender_device_changed",
+        "cancelled",
+    }
+)
 type _Key = tuple[str, str, str]
 type _StartTask = Callable[[Coroutine[object, object, None]], asyncio.Task[None]]
+type _Kind = Literal["hello", "request"]
+type _Stage = Literal["reserve", "drop", "dispatch", "delivery", "refusal_delivery"]
+
+
+def _elapsed_bucket(received_at: float | None) -> str:
+    if received_at is None:
+        return "n/a"
+    elapsed = time.monotonic() - received_at
+    for upper, bucket in ((1, "<1s"), (5, "1-5s"), (15, "5-15s")):
+        if elapsed < upper:
+            return bucket
+    return ">=15s"
 
 
 @dataclass
@@ -101,6 +130,43 @@ class MatrixHttpTarget:
     _tasks: set[asyncio.Task[None]] = field(default_factory=set, init=False)
     _notices: int = field(default=0, init=False)
     _notice_times: OrderedDict[tuple[str, str], float] = field(default_factory=OrderedDict, init=False)
+    _failures: defaultdict[tuple[_Kind, _Stage, str], Counter[str]] = field(
+        default_factory=lambda: defaultdict(Counter),
+        init=False,
+    )
+    _summary_timer: asyncio.TimerHandle | None = field(default=None, init=False)
+
+    def _record_failure(self, kind: _Kind, stage: _Stage, reason: str, received_at: float | None = None) -> None:
+        # Drop exceptions accept arbitrary strings; never retain one as a label.
+        label = reason if reason in _OBSERVED_REASONS else "other"
+        self._failures[kind, stage, label][_elapsed_bucket(received_at)] += 1
+        if self._summary_timer is None and not self.closing:
+            self._summary_timer = asyncio.get_running_loop().call_later(
+                _SUMMARY_INTERVAL,
+                self._flush_failure_summary,
+                context=Context(),
+            )
+
+    def _flush_failure_summary(self) -> None:
+        if self._summary_timer is not None:
+            self._summary_timer.cancel()
+            self._summary_timer = None
+        if not self._failures:
+            return
+        log = logger.warning if any(reason in _WARNING_REASONS for _, _, reason in self._failures) else logger.info
+        outcomes = [
+            {
+                "kind": kind,
+                "stage": stage,
+                "reason": reason,
+                "count": buckets.total(),
+                "elapsed_buckets": dict(buckets),
+            }
+            for (kind, stage, reason), buckets in sorted(self._failures.items())
+        ]
+        self._failures.clear()
+        # A shutdown caller can also carry bound request context.
+        Context().run(log, "matrix_http_failure_summary", outcomes=outcomes)
 
     def _try_reserve_bytes(self, size: int) -> bool:
         """Reserve bytes without yielding; every caller shares the same event loop."""
@@ -140,14 +206,24 @@ class MatrixHttpTarget:
         def finished(done: asyncio.Task[None]) -> None:
             self._notices -= 1
             self._tasks.discard(done)
-            if not done.cancelled() and done.exception() is not None:
-                logger.debug("matrix_http_refusal_delivery_failed")
+            exc = None if done.cancelled() else done.exception()
+            if isinstance(exc, ToDeviceDroppedError):
+                self._record_failure("request", "drop", exc.reason, now)
+            elif exc is not None:
+                Context().run(logger.debug, "matrix_http_refusal_delivery_failed", error_type=type(exc).__name__)
+                self._record_failure("request", "refusal_delivery", "refusal_delivery_failed", now)
 
         task.add_done_callback(finished)
 
     async def drain(self, timeout_seconds: float = 5.0, *, stop_grace: asyncio.Event | None = None) -> None:
         """Close admission, then cancel and join any work left when grace ends or is interrupted."""
         self.closing = True
+        try:
+            await self._drain_tasks(timeout_seconds, stop_grace)
+        finally:
+            self._flush_failure_summary()
+
+    async def _drain_tasks(self, timeout_seconds: float, stop_grace: asyncio.Event | None) -> None:
         pending = self._tasks.copy()
         if not pending:
             return
@@ -194,9 +270,11 @@ class MatrixHttpReceiver:
         hello = None
         if event.type == HTTP_HELLO_REQUEST_TYPE and (hello := self._hello_for_admission(raw)) is None:
             return None
+        kind: _Kind = "hello" if hello is not None else "request"
         admission = target.hello_admission if hello is not None else target.request_admission
         key = (pin.user_id, pin.device_id, request_id)
         if (reason := admission.reserve(key, pin)) is not None:
+            target._record_failure(kind, "reserve", reason)
             if hello is None and reason != "duplicate_in_flight":
                 code = (
                     "overloaded" if reason in {"rate_limited_global", "rate_limited_user_inflight"} else "rate_limited"
@@ -216,12 +294,16 @@ class MatrixHttpReceiver:
             else:
                 await self._request(event, pin, target, key, received)
 
+        def on_error(exc: Exception, received_at: float) -> None:
+            Context().run(logger.debug, "matrix_http_delivery_failed", error_type=type(exc).__name__)
+            target._record_failure(kind, "delivery", "delivery_failed", received_at)
+
         task = self.start_task(
             admission.run_admitted(
                 key,
                 respond,
-                on_drop=lambda _reason, _received: None,
-                on_error=lambda exc, _: logger.debug("matrix_http_delivery_failed", error_type=type(exc).__name__),
+                on_drop=lambda reason, received: target._record_failure(kind, "drop", reason, received),
+                on_error=on_error,
             ),
         )
         target._tasks.add(task)
@@ -301,9 +383,9 @@ class MatrixHttpReceiver:
         key: _Key,
         received: tuple[float, int],
     ) -> None:
+        monotonic_received, wall_received = received
         try:
             request = HttpMatrixRequest.from_content(event.source.get("content"))
-            monotonic_received, wall_received = received
             request.check_freshness(target.boot_epoch, wall_received)
             remaining = monotonic_received + request.timeout_seconds - time.monotonic()
             if remaining <= 0:
@@ -318,8 +400,10 @@ class MatrixHttpReceiver:
         except ToDeviceDroppedError:
             raise
         except Exception as exc:
-            logger.warning("matrix_http_dispatch_failed", error_type=type(exc).__name__)
+            Context().run(logger.debug, "matrix_http_dispatch_failed", error_type=type(exc).__name__)
             response = _error(target, key, "internal_error")
+        if response.error is not None:
+            target._record_failure("request", "dispatch", response.error.code, monotonic_received)
         await self._reply(event, pin, response)
 
     async def _dispatch(
