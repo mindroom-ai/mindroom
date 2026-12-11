@@ -812,12 +812,19 @@ async def test_anchor_only_meter_sees_a_large_tool_result_cross_the_pricing_clif
 
 
 @pytest.mark.asyncio
-async def test_anchor_only_meter_sizes_a_failed_manual_compaction_notice(
+@pytest.mark.parametrize(
+    ("context_window", "status_text"),
+    [(None, "compaction is unavailable"), (48_000, "nothing new to compact")],
+    ids=["unavailable", "nothing-to-fold"],
+)
+async def test_anchor_only_meter_sizes_a_manual_compaction_status_notice(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    context_window: int | None,
+    status_text: str,
 ) -> None:
-    """An appended failure notice counts toward the same request's pricing cliff."""
-    config, paths = _make_config(tmp_path, context_window=None)
+    """An appended failure or skip notice counts toward the same request's pricing cliff."""
+    config, paths = _make_config(tmp_path, context_window=context_window)
     configured = config.models["default"]
     configured.pricing = ModelPricing(
         input=1,
@@ -845,9 +852,9 @@ async def test_anchor_only_meter_sizes_a_failed_manual_compaction_notice(
 
     status = state.messages[1]
     assert is_compaction_status_message(status)
-    assert "compaction is unavailable" in status.get_content_string()
-    meter = state.messages[-1]
-    assert is_context_gauge_message(meter)
+    assert status_text in status.get_content_string()
+    [meter] = [message for message in state.messages if is_context_gauge_message(message)]
+    assert meter is state.messages[-1]
     assert "tier >2k (5x)" in unescape(meter.get_content_string())
     assert not requests
 

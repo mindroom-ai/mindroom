@@ -559,49 +559,51 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
         layout = _layout(messages, compaction.prompt_id, scoped=scope_fold is not None)
         if not layout.folded and all(is_compaction_summary(message) for message in layout.history):
             # Nothing but an earlier summary would fold, so compacting again cannot shrink the request.
-            report()
-            return
-        hook_mode: CompactionMode = "manual" if requested else "auto"
-        fold = await _summarize(
-            compaction,
-            policy,
-            layout,
-            messages,
-            state.record,
-            scope_fold,
-            request_size.tokens,
-            # Size the lead request with staged input, but do not let a summary fork read it yet.
-            _watch_fork_send(
-                replace(live_request, messages=tuple(state.history_messages))
-                if state.staged_message_ids
-                else live_request,
-                request,
-            ),
-            # The rewritten request replays no checkpoint, which the summary replaced.
-            lambda rewritten: compaction.model.request_tokens(
-                replace(state.request(rewritten), native_compaction=None),
-            ),
-            on_committed=take_request,
-            hook_mode=hook_mode,
-            focus=request.focus if request is not None else None,
-        )
-        if isinstance(fold, str):
-            report(failure=fold)
-            # A failed manual compact_context request must not stop automatic compaction.
-            if not requested:
-                compaction.stopped_config = policy.config
-            return
+            fold: _Fold | str | None = None
+        else:
+            hook_mode: CompactionMode = "manual" if requested else "auto"
+            fold = await _summarize(
+                compaction,
+                policy,
+                layout,
+                messages,
+                state.record,
+                scope_fold,
+                request_size.tokens,
+                # Size the lead request with staged input, but do not let a summary fork read it yet.
+                _watch_fork_send(
+                    replace(live_request, messages=tuple(state.history_messages))
+                    if state.staged_message_ids
+                    else live_request,
+                    request,
+                ),
+                # The rewritten request replays no checkpoint, which the summary replaced.
+                lambda rewritten: compaction.model.request_tokens(
+                    replace(state.request(rewritten), native_compaction=None),
+                ),
+                on_committed=take_request,
+                hook_mode=hook_mode,
+                focus=request.focus if request is not None else None,
+            )
     except ConversationChangedError:
         # Stale basis or rejected append is transient: another writer changed the scope, so a later request can retry.
-        report(failure="the conversation changed during compaction")
-        return
+        failure = "the conversation changed during compaction"
     except Exception as error:
         if not requested:
             raise
         logger.exception("Could not prepare the requested mid-turn compaction", run_id=state.record.run_id)
-        report(failure=compaction_failure_reason(error))
-        return
-    await _finish_fold(compaction, state, policy, fold, folded_messages=layout.folded, requested=requested)
+        failure = compaction_failure_reason(error)
+    else:
+        if isinstance(fold, _Fold):
+            await _finish_fold(compaction, state, policy, fold, folded_messages=layout.folded, requested=requested)
+            return
+        failure = fold
+        # A failed manual compact_context request must not stop automatic compaction.
+        if failure is not None and not requested:
+            compaction.stopped_config = policy.config
+    report(failure=failure)
+    if requested:
+        await _maybe_emit_meter_without_full_size(compaction, state, limit=plan.limit_tokens)
 
 
 async def _finish_fold(
