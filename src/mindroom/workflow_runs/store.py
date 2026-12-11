@@ -151,6 +151,18 @@ class UsageSummary:
     by_generation: dict[tuple[str, int], UsageTotals]
     turn_costs: list[float]
     turn_keys: dict[tuple[str, int], set[str]]
+    inclusive_turn_keys: set[tuple[str, int, str]]
+
+
+# LEGACY_COMPAT: Inclusive fallback rows for unreadable agent turns.
+# Legacy format: A numbered turn with just cost_usd and cost_unknown included its descendant receipts.
+# Last legacy release: v2026.12.371; split fallback postings retain provider_calls on the own-cost row.
+# Handling: Leave the inclusive amount in place and do not restore or append separate receipts for it.
+# Coverage: tests/test_workflow_budget.py::test_recovery_does_not_rebill_receipts_in_posted_snapshot.
+def _inclusive_turn_usage(usage: dict[str, object]) -> bool:
+    return (
+        usage.keys() == {"cost_usd", "cost_unknown"} and usage["cost_unknown"] is True and usage["cost_usd"] is not None
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -866,16 +878,25 @@ class WorkflowRunStore:
         usage: dict[str, object],
         *,
         epoch: int | None = None,
+        receipt_for: int | None = None,
     ) -> bool:
         """Append one model turn's usage; a repeat of the same turn changes nothing and returns false.
 
         *turn* is a number for a turn of the node's own agent, and `sub:<delegation id>` for what the subagents of
         that agent's turn cost. With *epoch*, a write from a superseded attempt is refused.
+        With *receipt_for*, skip a receipt already covered by that numbered turn's inclusive fallback row.
         """
 
         def add(connection: WorkflowConnection) -> bool:
             if epoch is not None:
                 _fenced(connection, run_id, epoch)
+            if receipt_for is not None:
+                own = connection.execute(
+                    "SELECT usage_json FROM workflow_usage WHERE run_id = ? AND key = ? AND generation = ? AND turn = ?",
+                    (run_id, key, generation, str(receipt_for)),
+                ).fetchone()
+                if own is not None and _inclusive_turn_usage(json.loads(own["usage_json"])):
+                    return False
             inserted = connection.execute(
                 "INSERT INTO workflow_usage (run_id, key, generation, turn, attempt, usage_json) "
                 "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
@@ -972,6 +993,7 @@ class WorkflowRunStore:
         by_generation: dict[tuple[str, int], list[dict[str, Any]]] = {}
         turn_costs: list[float] = []
         turn_keys: dict[tuple[str, int], set[str]] = defaultdict(set)
+        inclusive_turn_keys = set()
         for row in rows:
             used = json.loads(row["usage_json"])
             all_entries.append(used)
@@ -980,8 +1002,11 @@ class WorkflowRunStore:
             if current_generations is None or current_generations.get(row["key"]) == row["generation"]:
                 by_key.setdefault(row["key"], []).append(used)
             by_generation.setdefault((row["key"], row["generation"]), []).append(used)
-            turn_keys[row["key"], row["generation"]].add(str(row["turn"]))
-            if "sub:" not in str(row["turn"]) and (cost := used.get("cost_usd")) is not None:
+            turn = str(row["turn"])
+            turn_keys[row["key"], row["generation"]].add(turn)
+            if turn.isdecimal() and _inclusive_turn_usage(used):
+                inclusive_turn_keys.add((row["key"], row["generation"], turn))
+            if "sub:" not in turn and (cost := used.get("cost_usd")) is not None:
                 turn_costs.append(cost)
         totals = sum_usage(all_entries)
         attempt_cost = float(totals["cost_usd"]) if attempt is None else float(sum_usage(attempt_entries)["cost_usd"])
@@ -992,6 +1017,7 @@ class WorkflowRunStore:
             by_generation={key: sum_usage(entries) for key, entries in by_generation.items()},
             turn_costs=turn_costs,
             turn_keys=dict(turn_keys),
+            inclusive_turn_keys=inclusive_turn_keys,
         )
 
     def node_previews(self, run_id: str, *, max_chars: int = _PREVIEW_CHARS) -> dict[str, str]:

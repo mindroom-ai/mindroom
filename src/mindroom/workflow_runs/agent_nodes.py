@@ -263,7 +263,10 @@ class AgentRuntime:
             if final and job.adapter.get(DELEGATION_VETOED_KEY) is True:
                 continue
             own_key, sub_key = _usage_turn_keys(node, saved, final=final)
-            if str(own_key) in posted and sub_key in posted:
+            own_posted = str(own_key) in posted
+            if own_posted and (
+                sub_key in posted or (node.key, node.generation, str(own_key)) in summary.inclusive_turn_keys
+            ):
                 continue
             turn, record = await read_child_checkpoint(saved, self.config, self.paths, latest=final)
             key = turn.delegation_id if final else turn.run_id
@@ -277,7 +280,7 @@ class AgentRuntime:
                 if LEGACY_COST_ID in receipts.receipts:
                     receipts.receipts[f"{key}:{LEGACY_COST_ID}"] = receipts.receipts.pop(LEGACY_COST_ID)
             checkpoints.append(
-                BudgetCheckpoint(key, turn, own, unknown, receipts, str(own_key) in posted, sub_key in posted),
+                BudgetCheckpoint(key, turn, own, unknown, receipts, own_posted, sub_key in posted),
             )
         return checkpoints
 
@@ -839,7 +842,10 @@ def unreadable_turn_usage(
     """Keep what is known about dispatched work, using the same own and receipt keys as a readable turn."""
     attempt = node.attempt if attempt is None else attempt
     own = None if child is None else _snapshot_own_cost(child)
-    usage: _TurnUsage = [(int(node.links.get("turn", 1)), attempt, {"cost_usd": own, "cost_unknown": True})]
+    entry: dict[str, object] = {"cost_usd": own, "cost_unknown": True}
+    if own is not None:
+        entry["provider_calls"] = []  # Own spend only; the unavailable record supplies no call details.
+    usage: _TurnUsage = [(int(node.links.get("turn", 1)), attempt, entry)]
     if child is not None and child.subagents_cost_usd is not None:
         _, sub_key = _usage_turn_keys(node, child, final=True)
         usage.append((sub_key, attempt, {"cost_usd": child.subagents_cost_usd}))
@@ -854,7 +860,8 @@ async def write_turn_usage(store: WorkflowRunStore, node: WorkflowNode, epoch: i
     """Append this node generation's usage, refusing a superseded attempt's writes."""
     add = partial(store.add_usage, node.run_id, node.key, node.generation, epoch=epoch)
     for turn, attempt, entry in usage:
-        await asyncio.to_thread(add, turn, attempt, entry)
+        receipt_for = int(node.links.get("turn", 1)) if str(turn).startswith("sub:") else None
+        await asyncio.to_thread(add, turn, attempt, entry, receipt_for=receipt_for)
 
 
 def _job_turns(job: BackgroundJob) -> list[DelegationChild]:

@@ -731,7 +731,7 @@ async def test_agent_whose_record_cannot_be_read_after_it_wrote_is_not_run_again
     waited = await stack.jobs.wait(stack.node_job("@0").job_id, owner=stack.context.execution_identity, depth=0)
     assert (waited.claim is not None, waited.job.consumed) == (True, read == "finds nothing")
     await stack.jobs.release_wait(waited.job.job_id, waited.claim)
-    unknown_spend = [{"cost_usd": 0.000014, "cost_unknown": True}]
+    unknown_spend = [{"cost_usd": 0.000014, "cost_unknown": True, "provider_calls": []}]
     assert stack.tree_usage_entries() == unknown_spend
     await stack.end_attempt(ScriptRunState.FAILED)
     await stack.resume(stack.run_id)

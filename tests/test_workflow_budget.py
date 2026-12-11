@@ -793,12 +793,11 @@ async def _hold_node_settlement(*_args: object, **_kwargs: object) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("read_error", [False, True], ids=["missing-row", "unreadable-store"])
+@pytest.mark.parametrize("posting", ["missing-row", "unreadable-store", "released-inclusive", "released-now-readable"])
 async def test_recovery_does_not_rebill_receipts_in_posted_snapshot(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    read_error: bool,
+    posting: str,
 ) -> None:
     """Rebuilding a capped workflow counts a posted unreadable turn and its receipts only once."""
     run = await stack.start(max_cost_usd=0.8)
@@ -807,16 +806,23 @@ async def test_recovery_does_not_rebill_receipts_in_posted_snapshot(
         calls(tool_call("run_subagent", "help", task="Help", agent_name="helper"), metrics=_usd(0.10)),
         answer("done", _usd(0.15)),
     )
+    request = {"prompt": "Delegate and report"}
 
     async def read_unavailable(*_args: object, **_kwargs: object) -> None:
-        if read_error:
+        if posting == "unreadable-store":
             msg = "Unreadable child turn"
             raise OSError(msg)
 
     with monkeypatch.context() as patch:
         patch.setattr(agent_nodes, "read_child_run", read_unavailable)
         patch.setattr(stack.engine, "settle_node", _hold_node_settlement)
-        await stack.submit("@0", "agent", {"prompt": "Delegate and report"})
+        if posting.startswith("released-"):
+            patch.setattr(agent_nodes, "write_turn_usage", _hold_node_settlement)
+        await stack.submit("@0", "agent", request)
+        if posting.startswith("released-"):
+            await stack.until(lambda: stack.node_job("@0").status == "completed")
+            # v2026.12.371 posted the inclusive snapshot under the numbered turn alone.
+            stack.store.add_usage(run.run_id, "@0", 1, 1, run.attempt, {"cost_usd": 0.60, "cost_unknown": True})
         await stack.until(lambda: run_usage(stack.store, run.run_id)["cost_usd"] == pytest.approx(0.60))
         child = delegation_child(stack.node_job("@0"))
         assert child.subagents_cost_usd == pytest.approx(0.35)
@@ -825,12 +831,15 @@ async def test_recovery_does_not_rebill_receipts_in_posted_snapshot(
     def probe(config: Config, paths: RuntimePaths, identity: ToolExecutionIdentity) -> ConversationStore | None:
         return None if identity.session_id == child.session_id else probe_child_storage(config, paths, identity)
 
-    monkeypatch.setattr(child_recovery, "probe_child_storage", probe)
+    if posting != "released-now-readable":
+        monkeypatch.setattr(child_recovery, "probe_child_storage", probe)
     assert await stack.recover() == [run.run_id]
     binding = lookup_workflow_budget_binding(run.run_id)
     assert binding is not None
     assert binding.budget.total_spend_usd == pytest.approx(0.60)
     assert binding.budget.meter_snapshot().partial
+    await stack.settled(await stack.submit("@0", "agent", request))
+    assert run_usage(stack.store, run.run_id)["cost_usd"] == pytest.approx(0.60)
     stack.child_script(answer("sibling continued", _usd(0.10)))
     assert await stack.result("@1", "agent", {"prompt": "Sibling"}) == "sibling continued"
     assert run_usage(stack.store, run.run_id)["cost_usd"] == pytest.approx(0.70)
