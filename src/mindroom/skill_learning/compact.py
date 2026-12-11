@@ -66,6 +66,7 @@ __all__ = [
     "AUTO_BACKUP_DIR",
     "CompactedSkill",
     "CompactedSupportFile",
+    "CompactionCancelledError",
     "CompactionResult",
     "SkillChangedError",
     "SkillSize",
@@ -101,6 +102,10 @@ metadata: {{mindroom: {{learned: true}}}}
 
 Leave generous headroom: aim for about 7,500 characters for SKILL.md (cap {MAX_LEARNED_SKILL_MD_CHARS:,}), 8,000 characters per support file (cap {MAX_LEARNED_SUPPORT_FILE_CHARS:,}), and 36,000 UTF-8 bytes overall including preserved opaque assets (cap {MAX_LEARNED_SKILL_TOTAL_BYTES:,}). Follow the remaining support slots and UTF-8 byte budget shown after accounting for opaque assets. Do not return those assets.
 Return UTF-8 text support files at relative POSIX paths. Omitted text support files will be removed; update links accordingly. Summarize the changes briefly."""
+
+
+class CompactionCancelledError(Exception):
+    """Compaction was fenced before inference or publication."""
 
 
 class SkillChangedError(SkillEditError):
@@ -514,7 +519,7 @@ async def plan_compaction(
             purpose="memory",
         )
         if not may_dispatch():
-            raise asyncio.CancelledError
+            raise CompactionCancelledError
 
         async def request(request_prompt: str) -> CompactedSkill | str:
             answer = await complete_prompt(

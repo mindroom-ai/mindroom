@@ -85,7 +85,6 @@ if TYPE_CHECKING:
 __all__ = [
     "abuild_composer_model_provider",
     "abuild_model_provider",
-    "build_composer_model_provider",
     "build_model_provider",
     "check_extra_kwargs",
     "configured_model",
@@ -275,7 +274,7 @@ def build_model_provider(
     )
 
 
-def build_composer_model_provider(
+def _build_composer_model_provider(
     config: Config,
     runtime_paths: RuntimePaths,
     model_name: str,
@@ -342,7 +341,7 @@ async def abuild_composer_model_provider(
 ) -> ModelProvider:
     """Build a composer provider using its filtered fallback chain and the requester's detached budget monitor."""
     return await asyncio.to_thread(
-        build_composer_model_provider,
+        _build_composer_model_provider,
         config,
         runtime_paths,
         model_name=model_name,

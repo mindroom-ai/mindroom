@@ -132,7 +132,7 @@ async def test_async_builder_keeps_loop_responsive_and_preserves_context(
     with rebind_ai_policy_scope(scope):
         if composer:
             identity = Mock(spec=ToolExecutionIdentity)
-            monkeypatch.setattr(registry, "build_composer_model_provider", builder)
+            monkeypatch.setattr(registry, "_build_composer_model_provider", builder)
             result = await registry.abuild_composer_model_provider(
                 config,
                 runtime_paths,
@@ -1500,7 +1500,7 @@ def test_tool_free_readiness_rejects_openrouter_presets_and_sonar(
     assert supports_tool_free_requests(model, runtime_paths) is supported
 
 
-_SYNC_PROVIDER_BUILDERS = {"build_model_provider", "build_composer_model_provider"}
+_SYNC_PROVIDER_BUILDERS = {"build_model_provider", "_build_composer_model_provider"}
 
 
 def _provider_builder_sources() -> Iterator[tuple[Path, ast.Module]]:
