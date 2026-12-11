@@ -18,6 +18,7 @@ _MINDROOM_DOCKERFILES = (
     _REPO_ROOT / "local/instances/deploy/Dockerfile.mindroom-minimal",
 )
 _RUNTIME_DEPLOYMENT_TEMPLATE = _REPO_ROOT / "cluster/k8s/runtime/templates/deployment.yaml"
+_INSTANCE_DEPLOYMENT_TEMPLATE = _REPO_ROOT / "cluster/k8s/instance/templates/deployment-mindroom.yaml"
 _INSTANCE_HELPERS_TEMPLATE = _REPO_ROOT / "cluster/k8s/instance/templates/_helpers.tpl"
 _PLATFORM_BACKEND_DOCKERFILE = _REPO_ROOT / "saas-platform/Dockerfile.platform-backend"
 _PLATFORM_FRONTEND_DOCKERFILE = _REPO_ROOT / "saas-platform/Dockerfile.platform-frontend"
@@ -127,6 +128,21 @@ def test_kubernetes_command_overrides_run_under_tini() -> None:
     _assert_command_starts_with_tini(runtime_template, "/app/.venv/bin/mindroom")
     _assert_command_starts_with_tini(runtime_template, "/app/run-sandbox-runner.sh")
     _assert_command_starts_with_tini(instance_helpers, "/app/run-sandbox-runner.sh")
+
+
+def test_socket_holder_images_ship_the_standalone_entrypoint() -> None:
+    """The chart selects a script shipped by both runtime images and runs the daemon under tini."""
+    script = "/app/src/mindroom/api/socket_holder_cli.py"
+    assert (_REPO_ROOT / script.removeprefix("/app/")).is_file()
+    for dockerfile in _MINDROOM_DOCKERFILES:
+        text = dockerfile.read_text(encoding="utf-8")
+        assert "COPY src /app/src" in text
+        assert "compileall -q /app/src" in text
+
+    for template in (_RUNTIME_DEPLOYMENT_TEMPLATE, _INSTANCE_DEPLOYMENT_TEMPLATE):
+        holder = template.read_text(encoding="utf-8").split("- name: api-socket-holder", maxsplit=1)[1]
+        _assert_command_starts_with_tini(holder.split("startupProbe:", maxsplit=1)[0], "/bin/sh")
+        assert f"python -I -S {script}" in holder
 
 
 def test_sandbox_runner_script_imports_existing_public_runtime_serializer() -> None:

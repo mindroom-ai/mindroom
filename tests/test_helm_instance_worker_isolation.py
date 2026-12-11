@@ -8,6 +8,7 @@ import fcntl
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -3517,7 +3518,12 @@ def test_runtime_chart_dedicated_workers_skip_static_runner_storage() -> None:
     ("chart", "host", "port"),
     [("instance", "0.0.0.0", 8765), ("runtime", "127.0.0.1", 18765), ("runtime", "::", 18765)],  # noqa: S104
 )
-def test_static_runner_api_socket_is_private_to_runtime_and_native_sidecar(chart: str, host: str, port: int) -> None:
+def test_static_runner_api_socket_is_private_to_runtime_and_native_sidecar(
+    chart: str,
+    host: str,
+    port: int,
+    tmp_path: Path,
+) -> None:
     """A native sidecar startup probe reserves the external port before the worker can bind it."""
     if chart == "instance":
         deployment = _resource(_render_instance_chart(), "Deployment", "mindroom-demo")
@@ -3537,30 +3543,18 @@ def test_static_runner_api_socket_is_private_to_runtime_and_native_sidecar(chart
     mount = {"name": "api-socket", "mountPath": "/run/mindroom-api"}
     socket_path = "/run/mindroom-api/holder.sock"
     assert holder["restartPolicy"] == "Always"
+    dispatch = holder["command"][4]
+    shell = ["/bin/sh", "-c", dispatch, "_"]
     assert holder["startupProbe"] == {
-        "exec": {
-            "command": [
-                "/app/.venv/bin/python",
-                "-P",
-                "-s",
-                "-m",
-                "mindroom.api.api_socket_holder",
-                "--probe",
-                socket_path,
-            ],
-        },
-        "periodSeconds": 1,
+        "exec": {"command": [*shell, "--probe", socket_path]},
+        "periodSeconds": 2,
         "timeoutSeconds": 5,
         "failureThreshold": 30,
     }
     assert holder["command"] == [
         "tini",
         "--",
-        "/app/.venv/bin/python",
-        "-P",
-        "-s",
-        "-m",
-        "mindroom.api.api_socket_holder",
+        *shell,
         "--listen-host",
         host,
         "--listen-port",
@@ -3568,6 +3562,25 @@ def test_static_runner_api_socket_is_private_to_runtime_and_native_sidecar(chart
         "--control-socket",
         socket_path,
     ]
+    assert holder["resources"]["requests"]["cpu"] == "10m"
+    assert holder["resources"]["limits"]["cpu"] == "200m"
+    assert holder["resources"]["limits"]["memory"] == "128Mi"
+
+    script = tmp_path / "socket_holder_cli.py"
+    python = tmp_path / "python"
+    python.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\"\n", encoding="utf-8")
+    python.chmod(0o700)
+    shell[2] = dispatch.replace("/app/.venv/bin/python", shlex.quote(str(python))).replace(
+        "/app/src/mindroom/api/socket_holder_cli.py",
+        shlex.quote(str(script)),
+    )
+    args = ["--probe", "space and $HOME/holder.sock"]
+    fallback = subprocess.check_output([*shell, *args], text=True, timeout=5)
+    assert fallback.splitlines() == ["-P", "-s", "-m", "mindroom.api.api_socket_holder", *args]
+    script.touch()
+    standalone = subprocess.check_output([*shell, *args], text=True, timeout=5)
+    assert standalone.splitlines() == ["-I", "-S", str(script), *args]
+
     assert holder["image"] == mindroom["image"]
     assert holder["imagePullPolicy"] == mindroom["imagePullPolicy"]
     assert holder["securityContext"] == mindroom["securityContext"]

@@ -248,13 +248,14 @@ spec:
               - ALL
       # Kubelet waits for the TCP bind before starting the sandbox runner.
       - name: api-socket-holder
+        {{- $socketHolderDispatch := `if [ -f /app/src/mindroom/api/socket_holder_cli.py ]; then exec /app/.venv/bin/python -I -S /app/src/mindroom/api/socket_holder_cli.py "$@"; fi; exec /app/.venv/bin/python -P -s -m mindroom.api.api_socket_holder "$@"` }}
         restartPolicy: Always
         image: {{ .Values.mindroom_image | default "ghcr.io/mindroom-ai/mindroom:latest" }}
         imagePullPolicy: {{ .Values.mindroom_image_pull_policy | default "Always" }}
-        command: ["tini", "--", "/app/.venv/bin/python", "-P", "-s", "-m", "mindroom.api.api_socket_holder", "--listen-host", "0.0.0.0", "--listen-port", "8765", "--control-socket", "/run/mindroom-api/holder.sock"]
+        command: ["tini", "--", "/bin/sh", "-c", {{ $socketHolderDispatch | quote }}, "_", "--listen-host", "0.0.0.0", "--listen-port", "8765", "--control-socket", "/run/mindroom-api/holder.sock"]
         startupProbe:
-          exec: { command: ["/app/.venv/bin/python", "-P", "-s", "-m", "mindroom.api.api_socket_holder", "--probe", "/run/mindroom-api/holder.sock"] }
-          periodSeconds: 1
+          exec: { command: ["/bin/sh", "-c", {{ $socketHolderDispatch | quote }}, "_", "--probe", "/run/mindroom-api/holder.sock"] }
+          periodSeconds: 2
           timeoutSeconds: 5
           failureThreshold: 30
         securityContext:
@@ -263,7 +264,7 @@ spec:
             drop: [ALL]
         resources:
           requests: { cpu: 10m, memory: 32Mi, ephemeral-storage: 64Mi }
-          limits: { cpu: 100m, memory: 128Mi, ephemeral-storage: 128Mi }
+          limits: { cpu: 200m, memory: 128Mi, ephemeral-storage: 128Mi }
         volumeMounts:
         - name: api-socket
           mountPath: /run/mindroom-api
