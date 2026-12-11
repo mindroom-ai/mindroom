@@ -632,22 +632,8 @@ def _admit_call(
         catalog._call_count += 1
         outcome = turn_restrictions_refusal(binding.function, denial)
         return _failure(binding, call_id, arguments, outcome.content)
-    return _plan_admitted_call(binding, call_id, arguments, resumed=requirement is not None)
-
-
-def _plan_admitted_call(
-    binding: PreparedAgentToolBinding,
-    call_id: str,
-    arguments: dict[str, object],
-    *,
-    resumed: bool,
-) -> AgentToolCallStep | AgentToolCallWaiting | None:
-    catalog = binding.catalog
-    try:
-        with catalog.tool_scope():
-            execution = None if resumed else binding.function.planned_execution(call_id, arguments)
-    except ValueError as exc:
-        return _failure(binding, call_id, arguments, str(exc))
+    # A call that resumes from its decision runs now, so only a fresh call plans its execution.
+    execution = binding.function.planned_execution(call_id, arguments) if requirement is None else None
     if execution is not None and execution.is_paused:
         if execution.external_execution_required:
             catalog._call_count += 1
@@ -689,8 +675,6 @@ async def _execute_agent_tool_call(
         if early is not None:
             yield early
             return
-        if requirement is not None:
-            arguments = requirement.tool_execution.exact_arguments or {}
         call = ReportedCall(call_id, binding.key.function, deepcopy(arguments))
         # The start reports a copy, so a consumer that edits its arguments changes neither the call nor its completion.
         yield AgentToolCallStep("started", binding.key, deepcopy(call))

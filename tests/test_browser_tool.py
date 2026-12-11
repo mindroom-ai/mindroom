@@ -5279,9 +5279,11 @@ async def test_desktop_target_resolves_paired_credentials_with_precedence_and_wo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("static_pin", [False, True], ids=["scoped-only", "static-pin"])
 async def test_desktop_target_corrupt_paired_credentials_fails_closed_without_static_fallback(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    static_pin: bool,
 ) -> None:
     """A corrupt/unreadable scoped Desktop pairing file fails closed and never falls back to a static pin."""
     paths = resolve_primary_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "state")
@@ -5321,15 +5323,15 @@ async def test_desktop_target_corrupt_paired_credentials_fails_closed_without_st
 
     browser = BrowserTools(
         paths,
-        default_target="desktop",
-        device_user_id="@static:example.org",
-        device_id="STATICDEV",
-        device_ed25519="static-key",
+        device_user_id="@static:example.org" if static_pin else None,
+        device_id="STATICDEV" if static_pin else None,
+        device_ed25519="static-key" if static_pin else None,
         credentials_manager=credentials_manager,
         worker_target=worker_target,
     )
-
-    error = await browser.browser_read(action="tabs")
+    for name in ("browser_read", "browser_control"):
+        assert {"target", "computer"} <= toolkit_offers(browser, name).parameters["properties"].keys()
+    error = await browser.browser_read(action="tabs", target="desktop")
     assert isinstance(error, ToolOutcome)
     assert "could not be read" in json.loads(error.content)["error"]
     assert DESKTOP_REQUESTER_REPAIR_GUIDANCE in json.loads(error.content)["error"]

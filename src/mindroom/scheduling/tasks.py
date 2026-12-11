@@ -1202,11 +1202,6 @@ async def schedule_approved_tool_call(
         raise SchedulingError(msg)
     config = context.current_config
     task_runtime = _context_task_runtime(context)
-    bind_arguments = call.function.bind_approval_arguments
-    try:
-        exact_arguments = arguments if bind_arguments is None else {**arguments, **bind_arguments(arguments)}
-    except ValueError as exc:
-        raise SchedulingError(str(exc)) from exc
     send_at, approver_id = await _checked_scheduled_call(
         context,
         call=call,
@@ -1254,7 +1249,7 @@ async def schedule_approved_tool_call(
         agent_name=agent_name,
         toolkit_name=call.toolkit_name,
         tool_name=tool_name,
-        arguments_json=canonical_arguments(exact_arguments),
+        arguments_json=canonical_arguments(arguments),
         workflow_digest=scheduled_call_workflow_digest(task_id, workflow),
         execute_at_ns=int(send_at.timestamp() * 1_000_000_000),
     )

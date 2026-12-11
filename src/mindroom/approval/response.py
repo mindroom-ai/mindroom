@@ -181,7 +181,7 @@ async def plan_approval_calls(
             tool_name=tool.tool_name,
             invoking_agent=invoking_agent,
             toolkit_name=toolkit_owners.get((invoking_agent, tool.tool_name)),
-            arguments_digest=approval_arguments_digest(tool.exact_arguments),
+            arguments_digest=approval_arguments_digest(tool.tool_args),
             expires_at_ns=int(
                 (now + timedelta(seconds=decisions[tool.tool_call_id][1])).timestamp() * 1_000_000_000,
             ),
@@ -221,7 +221,7 @@ def timed_grant_operation(
     return grant_operation(
         config,
         call.tool_name,
-        dict(tool.exact_arguments or {}),
+        dict(tool.tool_args or {}),
         tools=resolved_tools,
         toolkit_name=call.toolkit_name,
     )
@@ -256,7 +256,7 @@ async def _publish_cards(
             tool_call_id=call.tool_call_id,
             tool_name=call.tool_name,
             toolkit_name=call.toolkit_name,
-            arguments=deepcopy(dict(tool.exact_arguments or {})),
+            arguments=deepcopy(dict(tool.tool_args or {})),
             room_id=target.room_id,
             requester_id=continuation.requester_id,
             approver_user_id=approver,

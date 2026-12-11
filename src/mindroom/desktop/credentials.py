@@ -123,7 +123,9 @@ def pair_desktop_computer(
             alias = DesktopPairingMetadata.from_content(metadata.to_content()) if metadata else DesktopPairingMetadata()
             devices, row = _upsert_desktop_computer(state, pending, alias)
         # The token is now consumed. If file publication fails, a new setup code is required.
-        _write_roster(store, devices, legacy=state.never_paired)
+        # A true legacy flag implies one row. Refreshing its pin does not change its identity.
+        legacy = state.never_paired or (state.legacy_untargeted_ok and state.devices[0].identity == row.identity)
+        _write_roster(store, devices, legacy=legacy)
         return row
 
 

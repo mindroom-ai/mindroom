@@ -5908,7 +5908,7 @@ This page lists every command and covers `/help`, `/hi`, `/config`, and the `/go
 | `/jobs` | List the background jobs running in this thread, or in the whole room when sent outside any thread | [Background jobs](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs) |
 | `/cancel_job <id\|all>` | Cancel a background job by the short ID `/jobs` shows, or all of them in this thread, or in the whole room when sent outside any thread | [Background jobs](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs) |
 | `/answer [id] <answer>` | Answer a question a workflow run asked you in this thread, with an option's number or text; the ID is needed only when several questions are open | [Questions](https://docs.mindroom.chat/tools/workflows/#questions) |
-| `/desktop [setup\|status\|confirm\|rotate\|disconnect]` | Manage your Desktop target for one agent | [Desktop](https://docs.mindroom.chat/tools/desktop/#desktop) |
+| `/desktop [setup\|status\|list\|confirm\|rotate\|rename\|disconnect]` | Manage your paired computers for one agent | [Desktop](https://docs.mindroom.chat/tools/desktop/#desktop) |
 | `/mode <agent> minimal\|standard\|show\|reset` | Switch one agent between standard tools and a Bash-only interface | [Minimal Agent Mode](https://docs.mindroom.chat/tools/agent-cli/#mode) |
 | `/compact [agent_or_team]` | Compact context now, after any in-progress reply (bare `/compact` applies to every agent or configured team you may address that has a conversation here) | [History](https://docs.mindroom.chat/configuration/history/#manual-compaction) |
 | `/model [name\|name@level\|list\|reset]` | Show or switch the model used in the current thread | [Models](https://docs.mindroom.chat/configuration/models/#model) |
@@ -11881,7 +11881,7 @@ Set `defaults.desktop_pairing: explicit_only` to restrict pairing to agents that
 Never put device identity fields in agent YAML for the `desktop` tool; each user pairs their own computer through chat.
 Pairings are already scoped to one requester and one agent, so add `private: {per: user_agent}` only when the agent's whole runtime and state should also be requester-private.
 The tool needs a live Matrix room and runs in the primary agent process, so it is unavailable in [OpenAI-compatible API](https://docs.mindroom.chat/openai-api/) runs.
-To drive the user's signed-in browser, also configure the [`browser`](https://docs.mindroom.chat/tools/web-scraping-and-browser/#browser) tool with the bridge's device identity and follow [Use the Signed-In Browser Profile](#use-the-signed-in-browser-profile).
+To drive the user's signed-in browser, also enable the [`browser`](https://docs.mindroom.chat/tools/web-scraping-and-browser/#browser) tool and follow [Use the Signed-In Browser Profile](#use-the-signed-in-browser-profile).
 
 ## 2. Pair the Computer
 
@@ -12299,6 +12299,8 @@ MindRoom's normal [tool output files](https://docs.mindroom.chat/tools/execution
 
 A timeout returns the original `request_id` and an unknown outcome; the action may still be queued or may have run (and `run_desktop_shell` automatically recovers uncertain transport replies via `request_status` without replaying commands).
 Call `desktop_read(action="request_status", request_id="...")` to read `queued`, `running`, `completed`, `unknown`, or `not_found`, including after the bridge restarts.
+For Desktop or desktop Browser recovery, pass the original result's canonical `pair:<ref>` as `computer` so recovery goes back to the same pairing even if a label changed.
+If that pairing has been removed or replaced, do not retry the original action on another computer.
 Only the requester and agent that sent the action can read its outcome; other callers get `not_found`, and `not_found` does not prove that the action never ran.
 Do not repeat an uncertain action automatically; observe current state first, because some apps change their UI and still report an error.
 Work interrupted by a bridge restart is never replayed and can report `unknown`.
@@ -12340,9 +12342,9 @@ Adding a rule matching `run_desktop_shell` adds a chat confirmation before a she
 
 ## Operations
 
-- **Rotate the local device**: Run `mindroom desktop login --replace`, revoke the old device in your Matrix account settings, then run `!desktop rotate` in the agent chat and follow its pairing command.
+- **Rotate the local device**: Run `mindroom desktop login --replace`, revoke the old device in your Matrix account settings, then run `!desktop rotate --computer <selector>` in the agent chat and follow its pairing command.
   `--replace` does not revoke the old device by itself.
-  If a `browser` tool uses the desktop target, update its `device_id` and `device_ed25519` settings to the new device, or its calls fail.
+  If the `browser` tool uses a standalone Desktop pin instead of your paired computers, update its `device_id` and `device_ed25519` settings to the new device.
 - **Add or change cloud controllers**: The v2 command journal (`commands.sqlite3`) and `v: 2` native config isolate command history and allowlists per controller inside one storage directory, so a single bridge can serve multiple paired cloud controllers or rotate an existing controller device without switching `--storage-path`.
   In MindRoom Chat, use **Give Mac Access** in the new agent's room to add another pairing without removing existing access.
   Run `mindroom desktop setup` to re-pair or rotate an existing terminal controller in place, or to replace a single-controller terminal setup.
@@ -12355,23 +12357,30 @@ Adding a rule matching `run_desktop_shell` adds a chat confirmation before a she
 
 ### `!desktop`
 
-Manage your Desktop pairing for one Desktop-enabled agent.
+Manage your paired computers for one Desktop-enabled agent.
 Run these commands in a private Matrix room containing only you and one Desktop-enabled agent, plus the owner account if it is in the room:
 
 ```text
 !desktop setup
 !desktop status
-!desktop confirm <code> <verification>
-!desktop rotate
-!desktop disconnect
-!desktop disconnect confirm
+!desktop list
+!desktop confirm <code> <verification> [--label <name>]
+!desktop rotate [--computer <selector>]
+!desktop rename [--computer <selector>] --label <name>
+!desktop disconnect [--computer <selector>]
+!desktop disconnect --computer <selector> confirm
 ```
 
-`!desktop setup` starts manual pairing, and `!desktop confirm` completes it with the exact command that local setup prints.
-`!desktop rotate` starts the same flow while leaving the current pairing active until confirmation.
-`!desktop status`, or `!desktop` alone, reports whether a Desktop target is configured for you and this agent.
+`!desktop setup` adds a new computer without removing existing pairings; run the setup flow for each computer you want to add.
+Complete each setup with the confirmation command that local setup prints.
+`!desktop list` lists paired computers and their canonical `pair:<ref>` selectors, and `!desktop status` reports whether Desktop is configured for you and this agent.
+Use `--computer <selector>` to rotate, rename, or disconnect a specific computer by its label, hostname, device ID, or canonical selector.
+Rotation replaces only the selected pairing and leaves it active until confirmation.
+Give each computer a distinct name with a command such as `!desktop rename --computer pair:<ref> --label "Office Mac"`.
+For tool calls, use `desktop_read(action="list_computers")` to see the choices, then pass the selector as `computer` to Desktop tools, shell, or Browser with `target="desktop"`.
+A selector is required when more than one computer is paired; if a name is ambiguous, use the canonical selector from the list.
 In MindRoom Chat for macOS, bare `/desktop` opens the access sheet instead of reporting status. Subcommands such as `/desktop status` still go to the agent.
-`!desktop disconnect` asks for confirmation, and `!desktop disconnect confirm` removes your pairing for this agent, so its `desktop` calls need setup again.
+`!desktop disconnect` prints a confirmation command that removes only the selected pairing.
 The agent can report setup status, but it cannot start, confirm, rotate, or disconnect pairing on your behalf.
 
 ## Current Limits

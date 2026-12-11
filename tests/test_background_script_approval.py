@@ -200,54 +200,6 @@ async def test_background_approval_fails_closed_when_room_departure_is_fenced(tm
 
 
 @pytest.mark.asyncio
-async def test_detached_desktop_approval_cannot_be_reused_for_another_pairing(tmp_path: Path) -> None:
-    """Re-entering a detached call may reuse its decision only for the originally approved computer."""
-    manager, journal, _ = await _approval_manager(tmp_path)
-    origin = BackgroundScriptToolOrigin(
-        run_id="run-1",
-        call_id="call-1",
-        requester_id="@alice:localhost",
-        toolkit_name="desktop",
-        function_name="run_desktop_shell",
-    )
-
-    async def request(computer: str) -> BackgroundApprovalDecision:
-        return await manager.request_background_approval(
-            owner_kind="script",
-            origin=origin,
-            room_id="!room:localhost",
-            thread_id="$thread",
-            agent_name="watcher",
-            requester_id="@alice:localhost",
-            approver_user_id="@alice:localhost",
-            tool_name="run_desktop_shell",
-            arguments={"args": "pwd", "computer": computer},
-            timeout_seconds=30.0,
-        )
-
-    waiting = asyncio.create_task(request("pair:first"))
-    try:
-        async with asyncio.timeout(_SETTLED_DECISION_WAIT_SECONDS):
-            await _wait_for_pending_card(journal)
-            await handle_card_response_for_test(
-                manager,
-                room_id="!room:localhost",
-                sender_id="@alice:localhost",
-                card_event_id="$approval",
-                status="approved",
-                authorize_responder=lambda _entity_name: True,
-            )
-            assert (await waiting).status == "approved"
-            assert (await request("pair:first")).status == "approved"
-            assert (await request("pair:second")).status == "denied"
-    finally:
-        waiting.cancel()
-        await asyncio.gather(waiting, return_exceptions=True)
-        await manager.shutdown()
-        await journal.close()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "status",
     ["approved", "denied"],

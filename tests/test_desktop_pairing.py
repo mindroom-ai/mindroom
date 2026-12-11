@@ -182,6 +182,37 @@ def test_pairing_binds_claim_and_confirmation_to_requester_agent(tmp_path: Path)
         pass
 
 
+@pytest.mark.parametrize("retry", [None, DesktopPairingMetadata(label="Travel")])
+def test_repeated_desktop_claim_preserves_unsupplied_metadata(
+    tmp_path: Path,
+    retry: DesktopPairingMetadata | None,
+) -> None:
+    """A retry can update a supplied field without clearing the other fields at confirmation."""
+    paths = test_runtime_paths(tmp_path)
+    pairing = create_desktop_pairing(paths, requester_id="@alice:example.org", agent_name="computer")
+    identity = {
+        "token": pairing.token,
+        "agent_name": "computer",
+        "device_user_id": "@alice:example.org",
+        "device_id": "DEVICE",
+        "device_ed25519": "fingerprint",
+    }
+    initial = DesktopPairingMetadata(hostname="desk.local", platform="darwin", label="Desk")
+    claim_desktop_pairing(paths, **identity, metadata=initial)
+    expected = (
+        initial if retry is None else DesktopPairingMetadata(hostname="desk.local", platform="darwin", label="Travel")
+    )
+    assert claim_desktop_pairing(paths, **identity, metadata=retry).metadata == expected
+    with confirm_desktop_pairing(
+        paths,
+        token=pairing.token,
+        requester_id="@alice:example.org",
+        agent_name="computer",
+        verification=desktop_pairing_verification(pairing.token, "fingerprint"),
+    ) as confirmed:
+        assert confirmed.metadata == expected
+
+
 def test_pairing_stores_only_a_hash_and_expires(tmp_path: Path) -> None:
     """The raw bearer code is not persisted and an expired code cannot be claimed."""
     runtime_paths = test_runtime_paths(tmp_path)

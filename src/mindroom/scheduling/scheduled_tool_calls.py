@@ -283,27 +283,10 @@ def _prepare_run(  # noqa: PLR0911 - one refusal per broken condition
     invalid = _invalid_arguments(resolved.function, json.loads(arguments_text))
     if invalid is not None:
         return invalid
-    if (reason := _changed_approval_target(resolved.function, call.arguments_json, arguments_text)) is not None:
-        return reason
     approver_id = resolve_tool_approval_approver(context.config, context.runtime_paths, call.requester_id)
     if approver_id is None:
         return "only a human requester's approval can run a scheduled call"
     return resolved.function, arguments_text, approver_id
-
-
-def _changed_approval_target(function: ToolFunction, saved_json: str, requested_json: str) -> str | None:
-    bind_arguments = function.bind_approval_arguments
-    if bind_arguments is None:
-        return None
-    saved, requested = json.loads(saved_json), json.loads(requested_json)
-    try:
-        target = bind_arguments(saved)
-    except ValueError:
-        target = None
-    # A stale card without an exact target or with a revoked target never covers a fresh resolution.
-    if target is None or any(saved.get(key) != value or requested.get(key) != value for key, value in target.items()):
-        return "the approved target is missing or has changed; schedule a new call for approval"
-    return None
 
 
 def _hidden_entrypoint_arguments_valid(

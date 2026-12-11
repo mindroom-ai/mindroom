@@ -181,7 +181,7 @@ def validate_approval_tool_owners(
         tool = requirement.tool_execution
         if (
             tool.tool_name != call.tool_name
-            or not call.binds_arguments(tool.exact_arguments)
+            or not call.binds_arguments(tool.tool_args)
             or (requirement.member_agent_id is not None and requirement.member_agent_id != call.invoking_agent)
         ):
             msg = "Saved approval function, arguments, or member no longer match the pending call; retry the request"

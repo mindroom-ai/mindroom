@@ -383,18 +383,21 @@ def job_visible_to_current_follow_up(job: BackgroundJob) -> bool:
 
 
 def _admitted_operation(job: BackgroundJob) -> tuple[object, ...]:
-    """A reattaching call matches the operation, not its provenance or approval phase."""
+    """A reattaching call matches the operation, not metadata added by the running job."""
     ignored = _JOB_POLICY_KEYS | {SOURCE_TURN_KEY}
     if job.kind == "tool":
         ignored.add(PRE_EXECUTION_APPROVAL_KEY)
-        if (job.toolkit_name, job.tool_name) == ("desktop", "run_desktop_shell"):
-            # The runner adds the exact pairing after resolving the accepted call's selector.
-            ignored.add("origin")
     elif job.kind == "workflow":
         ignored.add(JOB_ACKNOWLEDGED_BY_KEY)
         if DETACHED_WORKFLOW_ADMISSION in job.adapter:
             ignored.update(("workflow", "workflow_owner", "title"))
     adapter = {key: value for key, value in job.adapter.items() if key not in ignored}
+    if (job.kind, job.toolkit_name, job.tool_name) == ("tool", "desktop", "run_desktop_shell") and isinstance(
+        origin := adapter.get("origin"),
+        dict,
+    ):
+        # The runner adds the exact pairing after resolving the accepted call's selector.
+        adapter["origin"] = {key: value for key, value in origin.items() if key != "desktop_pairing_ref"}
     return (job.tool_name, job.toolkit_name, job.kind, job.source_event_id, job.source_kind, adapter)
 
 

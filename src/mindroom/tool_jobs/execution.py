@@ -927,8 +927,6 @@ async def _run_operation(
         decision = await approval()
         if not decision.approved:
             return BackgroundOutcome("denied", denial_note_for(decision.reason))
-        if decision.argument_overrides is not None:
-            call = replace(call, arguments={**call.arguments, **decision.argument_overrides})
         if decision.human_approved:
             call = replace(call, context=replace(call.context, human_approved=True))
     with authorized_tool_call(owner, call):

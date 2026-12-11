@@ -51,7 +51,6 @@ Desktop and desktop-Browser replies identify the chosen computer with the
 canonical selector, and recovery calls use that same selector. Shell reports it
 in metadata and errors, not in the stdout/stderr streams or saved output bytes.
 Sequence streams are independent for each exact Matrix pin.
-A shell approval presents and binds the exact `pair:<ref>` before it is granted; approval rules still evaluate the supplied arguments. Renaming a computer cannot redirect an approval, and removing or replacing its pairing requires a new call and approval.
 A managed Desktop shell job records the selected pairing generation before sending its first request, so removing or replacing that computer cancels its work without affecting jobs on other computers.
 
 ## Olm compatibility
@@ -69,9 +68,7 @@ The requester-scoped RPCs are:
 - `device_update_request.v1` → `device_update_confirmed.v1` (same exact target,
   explicit label or null to clear).
 
-A legacy client may use untargeted `disconnect_request.v1` only while the scope
-has a single never-replaced pairing and `legacy_untargeted_ok` is true. Adding a
-second computer, replacing a pairing, or removing a device disables it
-permanently. Removing the last device leaves an empty v2 tombstone with the flag
-false: the tool and revocation admission see **no pairing**, and re-pairing cannot
-restore untargeted disconnect.
+A legacy client may use untargeted `disconnect_request.v1` while the scope has a single pairing and `legacy_untargeted_ok` is true.
+Re-pairing the same Matrix user ID and device ID in place preserves that flag so deployed clients can still disconnect until they support `disconnect_request.v2`.
+Adding a second computer, replacing it with a different identity, or removing any device disables untargeted disconnect permanently.
+Removing the last device leaves an empty v2 tombstone with the flag false: the tool and revocation admission see **no pairing**, and re-pairing cannot restore untargeted disconnect.

@@ -68,8 +68,6 @@ from mindroom.tool_system.tool_schema import closed_parameters
 from mindroom.tool_system.worker_routing import ResolvedWorkerTarget  # noqa: TC001 - runtime constructor reflection
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
     import nio
 
     from mindroom.desktop.client import DeviceCapabilities
@@ -304,30 +302,10 @@ class DesktopTools(Toolkit):
 
     def offered_function(self, function: ToolFunction) -> ToolFunction:
         """Keep computer selectors literal and close the shell function's schema."""
-        function = replace(function, literal_arguments=frozenset({"computer"}))
+        parameters = function.parameters
         if function.name == "run_desktop_shell":
-            function = replace(
-                function,
-                parameters=closed_parameters(self.run_desktop_shell, function.parameters),
-                bind_approval_arguments=self._bind_shell_approval,
-            )
-        return function
-
-    def _bind_shell_approval(self, arguments: Mapping[str, object]) -> dict[str, object]:
-        scope = self._credential_scope(get_tool_runtime_context())
-        configuration = self._current_configuration(credential_scope=scope)
-        computer = arguments.get("computer")
-        if computer is not None and not isinstance(computer, str):
-            msg = "Desktop computer must be a string."
-            raise ValueError(msg)
-        try:
-            row = resolve_desktop_computer(configuration, computer)
-        except DesktopComputerError as exc:
-            msg = f"{exc.code}: {exc}"
-            if exc.choices:
-                msg += f" Choices: {json.dumps(exc.choices)}"
-            raise ValueError(msg) from exc
-        return {"computer": row.summary.selector}
+            parameters = closed_parameters(self.run_desktop_shell, parameters)
+        return replace(function, parameters=parameters, literal_arguments=frozenset({"computer"}))
 
     @passthrough_tool(
         description=_DESKTOP_READ_DESCRIPTION,

@@ -105,7 +105,7 @@ class InlineApprovals:
                 tool_call_id=execution.tool_call_id,
                 tool_name=name,
                 toolkit_name=call.function.toolkit,
-                arguments=deepcopy(execution.exact_arguments or {}),
+                arguments=deepcopy(execution.tool_args or {}),
                 agent=agent,
                 session_id=state.run.session_id,
                 run_id=state.run.run_id,

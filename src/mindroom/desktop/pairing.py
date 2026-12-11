@@ -251,20 +251,24 @@ def claim_desktop_pairing(
         if pending.claimed and claimed_identity != new_identity:
             msg = "Desktop pairing code was already claimed by another device."
             raise DesktopPairingError(msg)
-        connection.execute(
+        saved = connection.execute(
             """
             UPDATE desktop_pairings
-            SET device_user_id = ?, device_id = ?, device_ed25519 = ?, hostname = ?, platform = ?, label = ?
+            SET device_user_id = ?, device_id = ?, device_ed25519 = ?,
+                hostname = COALESCE(?, hostname), platform = COALESCE(?, platform), label = COALESCE(?, label)
             WHERE token_hash = ?
+            RETURNING hostname, platform, label
             """,
             (*new_identity, metadata.hostname, metadata.platform, metadata.label, _token_hash(token)),
-        )
+        ).fetchone()
+        assert saved is not None
+        hostname, platform, label = saved
         return replace(
             pending,
             device_user_id=device_user_id,
             device_id=device_id,
             device_ed25519=device_ed25519,
-            metadata=metadata,
+            metadata=DesktopPairingMetadata(hostname=hostname, platform=platform, label=label),
         )
 
 

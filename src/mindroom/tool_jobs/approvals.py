@@ -117,7 +117,6 @@ class ToolJobApproval:
     approved: bool
     reason: str | None
     human_approved: bool = False
-    argument_overrides: dict[str, object] | None = None
 
 
 async def ask_tool_call_approval(
@@ -132,26 +131,20 @@ async def ask_tool_call_approval(
 ) -> ToolJobApproval:
     """Decide one gated tool call that runs as a job, from policy or the requester's answer on the job's card.
 
-    The card and execution use the same resolved arguments, while policy reads the original input.
-    ``response_event_id`` names the reply that made the call.
+    The policy, the card, and the execution all read the same frozen arguments. ``response_event_id`` names the event
+    of the reply that made the call, for the card to name.
     """
     call_id = call.context.call_id
     assert call_id is not None, "a managed call has its exact call identity"
     if call.tool.function.require_explicit_approval:
         return ToolJobApproval(False, "This tool requires explicit in-turn approval and cannot run as a job.")
-    function = call.tool.function
-    name = function.name
-    try:
-        overrides = function.bind_approval_arguments(call.arguments) if function.bind_approval_arguments else None
-    except ValueError as exc:
-        return ToolJobApproval(False, str(exc))
+    name = call.tool.function.name
     # Only the approval policy gates a call that asks as its job; a tool's own confirmation keeps pausing the reply.
     tool = ToolExecution(
         tool_call_id=call_id,
         tool_name=name,
         tool_args=dict(call.arguments),
         approval_type=POLICY_CONFIRMATION_APPROVAL_TYPE,
-        approval_argument_overrides=overrides,
     )
     plan = await plan_approval_calls(
         ((tool, owner.agent_name),),
@@ -173,7 +166,7 @@ async def ask_tool_call_approval(
         response_event_id=response_event_id,
         pre_execution=True,
     )
-    return ToolJobApproval(approved, reason, approved and plan.calls[0].human_approval_required is True, overrides)
+    return ToolJobApproval(approved, reason, human_approved=approved and plan.calls[0].human_approval_required is True)
 
 
 async def ask_tool_call_review(
@@ -277,7 +270,7 @@ async def _decide(
         requester_id=owner.requester_id,
         approver_user_id=approver,
         tool_name=call.tool_name,
-        arguments=dict(tool.exact_arguments or {}),
+        arguments=dict(tool.tool_args or {}),
         timeout_seconds=max(0.0, (call.expires_at_ns - time.time_ns()) / 1_000_000_000),
         # Timed approvals bind to the conversation the job's reply answered, exactly as a paused reply's do.
         entity_name=owner.recipient,

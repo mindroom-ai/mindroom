@@ -194,7 +194,7 @@ def _approved_goal_start(
         or tool.is_error is not None
         or tool.tool_call_id != call.tool_call_id
         or tool.tool_name != call.tool_name
-        or not call.binds_arguments(tool.exact_arguments)
+        or not call.binds_arguments(tool.tool_args)
     ):
         return None
     arguments = tool.tool_args or {}
@@ -216,7 +216,7 @@ def _stamp_goal_start(owner: OwnerRun, call: ApprovalCall, record: AnyRunRecord)
             and tool.is_error is False
             and tool.stop_after_call
             and tool.approval_type == EXPLICIT_CONFIRMATION_APPROVAL_TYPE
-            and call.binds_arguments(tool.exact_arguments)
+            and call.binds_arguments(tool.tool_args)
             for tool in record.tools or ()
         )
     ):

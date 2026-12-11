@@ -8,24 +8,29 @@ import os
 import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 
-from mindroom.credentials.manager import CredentialsManager
+from mindroom.config.runtime import validate_config_with_runtime
+from mindroom.credentials.manager import CredentialsManager, get_runtime_credentials_manager
 from mindroom.custom_tools import desktop_shell as desktop_shell_mod
 from mindroom.custom_tools.desktop import DesktopTools
 from mindroom.desktop.client import DesktopRequestError
 from mindroom.desktop.configuration import DesktopComputer
+from mindroom.desktop.credentials import mutate_desktop_computer, pair_desktop_computer
 from mindroom.desktop.media import DesktopMediaError
+from mindroom.desktop.pairing import claim_desktop_pairing, create_desktop_pairing
 from mindroom.desktop.protocol import (
     DESKTOP_SHELL_PROTOCOL_VERSION,
     DesktopCommand,
     DesktopProtocolError,
     DesktopResponse,
     EncryptedDesktopMedia,
+    desktop_pairing_verification,
 )
 from mindroom.desktop.shell import DesktopShell
 from mindroom.desktop.shell_actions import execute_shell
@@ -34,19 +39,30 @@ from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.matrix.olm_to_device import OlmToDeviceError
 from mindroom.shell.background_scope import shell_background_scope
 from mindroom.shell.policy import shell_call_timeout, shell_job_wait_seconds
+from mindroom.tool_jobs.authorization import authority_snapshot, locally_allowed
 from mindroom.tool_jobs.control import JobControl, current_job_id, job_control_context
 from mindroom.tool_jobs.execution import _default_wait, _project_definitions
+from mindroom.tool_jobs.instances import background_runtime_scope
+from mindroom.tool_jobs.runtime import BackgroundOutcome, JobAccessError
+from mindroom.tool_system.construction import tool_config_signature
+from mindroom.tool_system.context_scope import tool_runtime_context
 from mindroom.tool_system.output_files import ToolOutputFilePolicy, with_output_files
 from mindroom.tool_system.progress import structured_tool_result, tool_progress_reporter
 from mindroom.tool_system.registry import builtin_tool_registry
+from mindroom.tool_system.runtime_context import ToolRuntimeContext
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
 from mindroom.tools.desktop import desktop_tools
 from tests.desktop_helpers import ALICE
+from tests.desktop_roster_helpers import seed_desktop_document
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.tool_job_helpers import job_owner, tool_job_runtime
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
     from pathlib import Path
+
+    from mindroom.tool_jobs.runtime import BackgroundJob, JobClaim, JobGrant
 
 
 _COMPUTER = DesktopComputer.from_legacy_pin(
@@ -1565,3 +1581,156 @@ async def test_shell_uses_selected_pin_and_reports_it_without_changing_output(mo
     assert result == "stdout\nStderr:\nstderr"
     assert send.call_args.args[0].device_id == "TWO"
     assert metadata["computer"] == {"selector": "pair:second", "label": "Travel", "hostname": None, "device_id": "TWO"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rotate", [False, True], ids=["disconnect", "rotate"])
+async def test_managed_desktop_shell_revokes_only_its_selected_pairing(  # noqa: PLR0915 - Keep the two-job lifecycle together.
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    rotate: bool,
+) -> None:
+    """Revoking A stops its job and owned shell; B's job keeps its grant."""
+    scope = {"requester_id": ALICE, "agent_name": "computer"}
+    first = {
+        "device_user_id": ALICE,
+        "device_id": "ONE",
+        "device_ed25519": "one-key",
+        "pairing_ref": "first",
+        "paired_at_ms": 10,
+        "updated_at_ms": 11,
+    }
+    paths = test_runtime_paths(tmp_path)
+    manager = get_runtime_credentials_manager(paths)
+    seed_desktop_document(
+        manager,
+        {
+            "v": 2,
+            "legacy_untargeted_ok": False,
+            "devices": [
+                {**first, "label": "Office"},
+                {**first, "device_id": "TWO", "pairing_ref": "second"},
+            ],
+        },
+        **scope,
+    )
+    config = validate_config_with_runtime(
+        {
+            "models": {"default": {"provider": "openai", "id": "test-model"}},
+            "agents": {"computer": {"display_name": "Computer", "role": "Test Desktop", "tools": []}},
+        },
+        paths,
+    )
+    owner = replace(
+        job_owner(),
+        agent_name="computer",
+        requester_id=ALICE,
+        room_id="!room:example.org",
+    )
+    tools = builtin_tool_registry()
+    authority = {
+        **authority_snapshot(config, owner.agent_name),
+        "construction": {
+            "name": "desktop",
+            "config_signature": tool_config_signature({}),
+            "factory_origin": tools.origin("desktop"),
+        },
+    }
+
+    def grant(job: BackgroundJob) -> JobGrant:
+        allowed = locally_allowed(
+            config,
+            job.owner,
+            tools=tools,
+            tool_name=job.tool_name,
+            toolkit_name=job.toolkit_name,
+            origin=job.adapter.get("origin", {}),
+            depth=job.depth,
+            authority=job.adapter["authority"],
+            runtime_paths=paths,
+        )
+        return "allowed" if allowed else "denied"
+
+    polling = {name: asyncio.Event() for name in ("ONE", "TWO")}
+    killed = {name: asyncio.Event() for name in polling}
+    finish_second = asyncio.Event()
+
+    async def request(pin: PinnedMatrixDevice, command: DesktopCommand, *, timeout_seconds: float) -> DesktopResponse:
+        assert timeout_seconds > 0
+        result: dict[str, object] = {"state": "completed", "exit_code": 0}
+        if command.action == "run_shell":
+            result = {"state": "running", "handle": f"shell:{pin.device_id}"}
+        elif command.action == "check_shell":
+            polling[pin.device_id].set()
+            await (finish_second if pin.device_id == "TWO" else asyncio.Event()).wait()
+        else:
+            assert command.action == "kill_shell"
+            killed[pin.device_id].set()
+        return DesktopResponse(command.request_id, command.session_id, True, result=result)
+
+    runtime = await tool_job_runtime(paths.storage_root, grant=grant)
+    monkeypatch.setattr(
+        "mindroom.custom_tools.desktop_shell.desktop_response_router",
+        lambda _: SimpleNamespace(request=request),
+    )
+    desktop = DesktopTools(credentials_manager=manager)
+
+    async def operation(selector: str) -> BackgroundOutcome:
+        with tool_runtime_context(Mock(spec=ToolRuntimeContext, **scope, client=object(), runtime_paths=paths)):
+            result = await desktop.run_desktop_shell("pwd", computer=selector)
+        assert isinstance(result, str)
+        return BackgroundOutcome("completed", result)
+
+    async def launch(ref: str, selector: str, *, reattach: bool = False, policy: str = "original") -> JobClaim | None:
+        _, claim = await runtime.start(
+            ref,
+            owner=owner,
+            tool_name="run_desktop_shell",
+            toolkit_name="desktop",
+            depth=0,
+            adapter={"authority": authority, "origin": {"policy": policy}},
+            operation=partial(operation, selector),
+            reattach=reattach,
+        )
+        return claim
+
+    try:
+        with background_runtime_scope(paths, runtime):
+            await launch("first", "Office")
+            second_claim = await launch("second", "pair:second")
+            assert second_claim is not None
+            async with asyncio.timeout(5):
+                await asyncio.gather(*(event.wait() for event in polling.values()))
+            await launch("first", "Office", reattach=True)
+            with pytest.raises(JobAccessError):
+                await launch("first", "Office", reattach=True, policy="changed")
+        if rotate:
+            token = create_desktop_pairing(paths, **scope).token
+            claim_desktop_pairing(
+                paths,
+                token=token,
+                agent_name="computer",
+                device_user_id=ALICE,
+                device_id="ONE",
+                device_ed25519="one-new-key",
+            )
+            pair_desktop_computer(
+                paths,
+                **scope,
+                token=token,
+                verification=desktop_pairing_verification(token, "one-new-key"),
+            )
+        else:
+            mutate_desktop_computer(manager, **scope, target=("ONE", "first"))
+        await runtime.cancel_revoked()
+        async with asyncio.timeout(5):
+            await killed["ONE"].wait()
+        assert not killed["TWO"].is_set()
+        assert {job.job_id: job.status for job in runtime.live_jobs()}["second"] == "running"
+        finish_second.set()
+        async with asyncio.timeout(5):
+            result = await runtime.wait("second", owner=owner, depth=0, claim=second_claim)
+        assert result.job.status == "completed"
+    finally:
+        finish_second.set()
+        await runtime.shutdown()

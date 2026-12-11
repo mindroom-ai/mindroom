@@ -112,8 +112,6 @@ class ToolExecution:
     confirmation_note: str | None = None
     external_execution_required: bool | None = None
     approval_type: str | None = None
-    # Server-resolved arguments shown to the approver and used on dispatch, not policy inputs.
-    approval_argument_overrides: dict[str, object] | None = None
     # Internal proof that this native dispatch was bound to an owner-run completion tool.
     owner_run_option: str | None = None
     # The id a delegation call's child and hooks are kept under, given by the driver the first time it advances the
@@ -124,13 +122,6 @@ class ToolExecution:
     counts_as_tool_failure: bool = field(default=True, compare=False, repr=False)
     # Only the trusted approval decision on this dispatch sets this, never a stored run record.
     human_approved: bool = field(default=False, compare=False, repr=False)
-
-    @property
-    def exact_arguments(self) -> dict[str, Any] | None:
-        """Return the presented and executable arguments, keeping the original input for policy and replay."""
-        if self.approval_argument_overrides is None:
-            return self.tool_args
-        return {**(self.tool_args or {}), **self.approval_argument_overrides}
 
     @property
     def is_paused(self) -> bool:

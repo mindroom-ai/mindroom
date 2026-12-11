@@ -809,7 +809,7 @@ class BrowserTools(Toolkit):
                 self._credentials_manager,
                 scope,
             ).status
-            is DesktopConfigurationStatus.READY
+            is not DesktopConfigurationStatus.SETUP_REQUIRED
         )
 
     def offered_function(self, function: ToolFunction) -> ToolFunction:
