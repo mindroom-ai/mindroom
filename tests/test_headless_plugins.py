@@ -669,7 +669,7 @@ async def test_required_live_load_rolls_back_modules_cache_and_tasks(
         broken.read_text() + "\nif __name__.startswith('mindroom_plugin_'): raise RuntimeError('live failure')\n",
     )
     data["plugins"].append({"path": str(broken.parent), "required": True})
-    with pytest.raises(PluginValidationError, match=r"Required plugin .* failed to load: .*live failure"):
+    with pytest.raises(HeadlessConfigError, match=r"Required plugin .* failed to load: .*live failure"):
         await run_turn(data, agent="coder", prompt="go", storage=tmp_path)
     assert plugins._PUBLISHED is before
     assert plugins._canonical_plugin_modules() == modules

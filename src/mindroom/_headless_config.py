@@ -26,11 +26,13 @@ from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.placement import tool_placement
+from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.tool_system.plugins import (
     HeadlessPluginOwnershipError,
     load_headless_plugins,
     mask_runtime_unavailable_tools,
     raise_if_required_plugin_skipped,
+    validate_memory_plugins,
     with_toolkit_grants,
 )
 from mindroom.tool_system.registry import ToolMetadataValidationError
@@ -334,11 +336,15 @@ def load_and_check_plugins(
 ) -> ConfigPlugins:
     try:
         plugins = load_headless_plugins(config, paths)
+        # An additive generation can contain providers outside this invocation's configured roots.
+        validate_memory_plugins(config, plugins.memory_factories())
         if local.toolkits or local.hooks:
             plugins = replace(plugins, local_toolkits=local.toolkits, local_hooks=local.hooks)
         tools = plugins.tools
     except (HeadlessPluginOwnershipError, ToolMetadataValidationError) as exc:
         raise HeadlessConfigError([str(exc)]) from exc
+    except PluginValidationError as exc:
+        raise HeadlessConfigError([f"Plugin validation failed: {exc}"]) from exc
     if problems := _agent_problems(config, paths, identity.agent_name, tools=tools):
         raise HeadlessConfigError(problems)
     _check_mode(config, paths, identity, tools, minimal=minimal, workflow=workflow)

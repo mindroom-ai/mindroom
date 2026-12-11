@@ -9216,6 +9216,7 @@ depends_on = []
 [[modules]]
 path = "mindroom.cli.config"
 depends_on = [
+    "mindroom.tool_system.plugin_imports",
     "mindroom.ai_policy_audit",
     "mindroom.cli.local_model_config",
     "mindroom.atomic_file",
@@ -10896,6 +10897,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.tool_system.plugins"
 depends_on = [
+    "mindroom.config.resolution",
     "mindroom.command_registry",
     "mindroom.egress_broker.env",
     "mindroom.http_validation",
@@ -21135,6 +21137,7 @@ visibility = ["mindroom.headless"]
 [[modules]]
 path = "mindroom._headless_config"
 depends_on = [
+    "mindroom.tool_system.plugin_imports",
     "mindroom._headless_workflow",
     "mindroom.agent_cli.minimal_mode_preflight",
     "mindroom.config.resolution",
