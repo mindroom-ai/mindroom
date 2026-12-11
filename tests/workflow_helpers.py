@@ -191,7 +191,7 @@ class FakeWorkflowGateway:
         if (method, route) == ("GET", "run"):
             return {"run_id": "wf-" + "b" * 32, "attempt": 1, "args": self.args}
         if method == "GET" and route.startswith("sources/"):
-            name = route.removeprefix("sources/")
+            name = route.removeprefix("sources/").partition("?")[0]
             raw = self.sources[name]
             return {
                 "name": name,
