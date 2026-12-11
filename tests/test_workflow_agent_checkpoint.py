@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import replace
+from math import nextafter
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock
 
@@ -18,6 +19,8 @@ from mindroom.delegation.lifecycle import DelegationPendingError, NodeAdmissionR
 from mindroom.delegation.state import SPENT_RUNS_KEY, SPENT_WORKFLOW_TURNS_KEY, child_scope
 from mindroom.delegation.storage import open_child_storage
 from mindroom.history.storage import new_scope_session
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import ProviderCall, RunMetrics
 from mindroom.session_storage.store import ConversationStore
@@ -44,6 +47,74 @@ def stack(tmp_path: Path) -> Iterator[WorkflowStack]:
     """A workflow store, with the helper identity available for reading agent checkpoints."""
     with workflow_stack(tmp_path, other_agents=("helper",), pricing=ModelPricing(input=1.0, output=1.0)) as harness:
         yield harness
+
+
+@pytest.mark.asyncio
+async def test_completed_turn_rounding_keeps_spend_known(stack: WorkflowStack) -> None:
+    """Recovering a completed turn's own subtotal and receipts can differ by one float step."""
+    run = stack.reserve(max_cost_usd=1.0)
+    owner = replace(job_owner(), agent_name="watcher")
+    child = replace(
+        job_child(),
+        child_agent_name="helper",
+        cost_usd=0.1 + 0.2,
+        subagents_cost_usd=0.2,
+    )
+    identity = replace(owner, agent_name=child.child_agent_name, session_id=child.session_id)
+    child.execution_identity = serialize_tool_execution_identity(identity)
+    job = BackgroundJob(
+        job_id="job",
+        owner=owner,
+        tool_name="run_subagent",
+        depth=0,
+        kind="delegation",
+        status="completed",
+        adapter={"child": child_snapshot(child)},
+    )
+    node = WorkflowNode(
+        run_id=run.run_id,
+        key="@0",
+        lane="main",
+        kind="agent",
+        idx=0,
+        digest="digest",
+        request={},
+        attempt=run.attempt,
+        state=WorkflowNodeState.RUNNING,
+        handle=DispatchHandle("job", job.job_id, True),
+    )
+    receipt_usd = nextafter(0.2, 0.0)
+    record = RunRecord(
+        run_id=child.run_id,
+        session_id=child.session_id,
+        user_id=identity.requester_id,
+        agent_id=child.child_agent_name,
+        status=RunStatus.completed,
+        model="test-model",
+        model_provider="OpenAI",
+        messages=[
+            Message(role="assistant", content="Done", meta=MessageMeta(model=ModelProvenance("test-model", "OpenAI"))),
+        ],
+        metrics=RunMetrics(tokens=usd_usage(0.1).tokens),
+        metadata=receipts_metadata({"received": receipt_usd}),
+    )
+    config, paths = stack.context.config, stack.context.runtime_paths
+    storage = open_child_storage(config, paths, identity)
+    persist_runs(storage, new_scope_session(session_id=child.session_id, scope=child_scope(child)), record)
+    runtime = AgentRuntime(Mock(spec=ToolJobRuntime, retained_job=Mock(return_value=job)), config, paths)
+
+    [checkpoint] = await runtime.budget_checkpoints(node)
+    outcome, usage = await agent_nodes._job_outcome(job, runtime, run, node)
+    assert not isinstance(outcome, Exception)
+    assert outcome.kind == "completed"
+    [(_, _, own), (_, _, descendants)] = usage
+    assert (checkpoint.unknown, own.get("cost_unknown", False), descendants.get("cost_unknown", False)) == (
+        False,
+        False,
+        False,
+    )
+    assert checkpoint.receipts.receipts == {"received": receipt_usd}
+    assert not checkpoint.receipts.unknown
 
 
 @pytest.mark.asyncio

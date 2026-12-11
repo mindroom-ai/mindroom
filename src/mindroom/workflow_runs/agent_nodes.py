@@ -10,7 +10,7 @@ import time
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, replace
 from functools import partial
-from math import inf
+from math import inf, isclose
 from typing import TYPE_CHECKING, cast
 
 from mindroom.ai import run_delegated_child_response
@@ -312,7 +312,7 @@ class AgentRuntime:
             receipts = SubagentCost.from_metadata(record.metadata if record is not None else None)
             identified = receipts.usd or 0.0
             cost, clamped, theirs = _turn_spend(turn, cost, identified, final=final)
-            if theirs is not None and theirs > identified:
+            if theirs is not None and _exceeds(theirs, identified):
                 receipts.add({f"{turn.delegation_id}:retained": theirs - identified})
                 receipts.unknown = True
             if LEGACY_COST_ID in receipts.receipts:
@@ -944,6 +944,7 @@ def _job_turns(job: BackgroundJob) -> list[DelegationChild]:
         # tests/test_workflow_agent_checkpoint.py::test_retained_spend_survives_settlement_and_rebuild.
         delegate, cap, *costs = spent.get(run_id, (f"run:{run_id}", None))
         own, descendants = costs or (None, None)
+        # Earlier turns store their own subtotal in cost_usd; the final turn stores its total.
         turns.append(
             replace(
                 child,
@@ -963,6 +964,10 @@ def _usage_turn_keys(node: WorkflowNode, turn: DelegationChild, *, final: bool) 
     return f"{_EARLIER_TURN}{turn.run_id}", f"{_EARLIER_TURN}sub:{turn.run_id}"
 
 
+def _exceeds(floor: float, actual: float) -> bool:
+    return floor > actual and not isclose(floor, actual, rel_tol=1e-9, abs_tol=1e-12)
+
+
 def _turn_spend(
     turn: DelegationChild,
     own: float | None,
@@ -972,7 +977,7 @@ def _turn_spend(
 ) -> tuple[float | None, bool, float | None]:
     """Return the own subtotal, whether it was clamped, and the descendant subtotal."""
     floor_own = turn.own_cost_usd if final else turn.cost_usd
-    clamped = floor_own is not None and (own is None or floor_own > own)
+    clamped = floor_own is not None and (own is None or _exceeds(floor_own, own))
     theirs = max((usd for usd in (descendants, turn.subagents_cost_usd) if usd is not None), default=None)
     return floor_own if clamped else own, clamped, theirs
 
@@ -1070,6 +1075,8 @@ async def _job_outcome(
             unread |= not is_final
             usage.extend(_missing_turn_usage(node, turn, attempt, final=is_final))
         else:
+            missing_predecessor = any(run_id not in tool_evidence for run_id in predecessor_run_ids(rec.metadata))
+            unread |= missing_predecessor
             posted = await _readable_turn_usage(
                 runtime,
                 node,
@@ -1079,6 +1086,7 @@ async def _job_outcome(
                 rec,
                 final=is_final,
                 completed=job.status == "completed",
+                missing_predecessor=missing_predecessor,
             )
             usage.extend(posted)
     if read_error is not None:
@@ -1109,6 +1117,7 @@ async def _readable_turn_usage(
     *,
     final: bool,
     completed: bool,
+    missing_predecessor: bool,
 ) -> _TurnUsage:
     key, sub_key = _usage_turn_keys(node, turn, final=final)
     prior = prior_usage_by_run(record.metadata)
@@ -1117,7 +1126,12 @@ async def _readable_turn_usage(
     worked = any(tools.values()) or _did_model_work(record, used)
     entry = None
     # A retained own subtotal is evidence of work even if the run no longer shows it.
-    if worked or (turn.own_cost_usd if final else turn.cost_usd) is not None or (final and completed):
+    if (
+        missing_predecessor
+        or worked
+        or (turn.own_cost_usd if final else turn.cost_usd) is not None
+        or (final and completed)
+    ):
         entry = await _spent(
             record,
             used,
@@ -1134,6 +1148,8 @@ async def _readable_turn_usage(
     if entry is not None:
         if clamped:
             entry.update(cost_usd=cost, cost_unknown=True)
+        if missing_predecessor:
+            entry["mutation_unknown"] = True
         # Approval resumes share a record; restart continuations have their own step counts.
         if record.model_calls is not None:
             entry["steps"] = record.model_calls
@@ -1143,7 +1159,7 @@ async def _readable_turn_usage(
     if theirs is not None:
         # An entry of its own: a turn without a price keeps what its subagents are known to have cost.
         receipt: dict[str, object] = {"cost_usd": theirs, "delegation_id": turn.delegation_id}
-        if descendants is None or theirs > descendants:
+        if descendants is None or _exceeds(theirs, descendants):
             receipt["cost_unknown"] = True
         usage.append((sub_key, attempt, receipt))
     if final and turn.subagents_cost_unknown:

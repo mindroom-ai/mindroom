@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from math import inf
+from math import inf, isclose
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
@@ -651,7 +651,13 @@ async def price_child(
     """Set the turn's cost from its attempts and received subagents, returning its own usage for the activity feed."""
     earlier_calls = await _retained_predecessor_calls(child, response, config, paths)
     tokens, own_usd, own_unknown = child_own_usage(response, config, earlier_calls=earlier_calls)
-    # Keep the larger receipt subtotal: a crash can leave either the snapshot or the run row behind.
+    # A crash can leave either the snapshot or the run row behind; keep the larger subtotals.
+    retained_own = child.own_cost_usd
+    if retained_own is not None and (
+        own_usd is None or (retained_own > own_usd and not isclose(retained_own, own_usd, rel_tol=1e-9, abs_tol=1e-12))
+    ):
+        own_usd = retained_own
+        own_unknown = True
     received = SubagentCost.from_metadata(response.metadata)
     costs = (child.subagents_cost_usd, received.usd)
     child.subagents_cost_usd = max((usd for usd in costs if usd is not None), default=None)

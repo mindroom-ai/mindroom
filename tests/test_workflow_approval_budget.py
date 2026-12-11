@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -13,9 +14,8 @@ from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.delegation import recovery
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.lifecycle import NodeAdmission, NodeAdmissionRefusal
-from mindroom.delegation.state import (
-    child_execution_identity,
-)
+from mindroom.delegation.sessions import load_retained_subagent_turn, update_subagent_turn
+from mindroom.delegation.state import child_execution_identity
 from mindroom.delegation.storage import open_child_storage
 from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.llm.runs import RunStatus
@@ -25,6 +25,7 @@ from mindroom.workflow_runs.limits import node_generation_spend_usd, run_usage
 from mindroom.workflow_runs.models import WorkflowNode, WorkflowNodeState
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
 from tests.providers.golden_support import pipeline_provider
+from tests.support.sessions import delete_runs
 from tests.workflow_approval_helpers import (
     WorkflowApprovalCards,
     paused_run,
@@ -114,6 +115,49 @@ async def test_restarted_approval_prices_own_and_received_spend(  # noqa: PLR091
             gated.child_script(answer("healthy sibling"))
             assert await gated.result("@1", "agent", _PROMPT) == "healthy sibling"
     assert run_usage(gated.store, gated.run_id)["cost_usd"] == pytest.approx(0.65 if case == "within-budget" else 1.05)
+
+
+@pytest.mark.asyncio
+async def test_approval_refusal_preserves_retained_own_spend_on_rebuild(gated: WorkflowStack) -> None:
+    """Refusing a paused turn must not replace its retained spend with only the readable portion."""
+    run = gated.store.get_run(gated.run_id)
+    gated.store.update_run(run.run_id, run.epoch, max_cost_usd=1.0)
+    cards: WorkflowApprovalCards = gated.cards  # type: ignore[attr-defined]
+    model = gated.child_script(calls(tool_call("append", "held", line="never written"), metrics=usage(250_000, 0)))
+    await gated.submit("@0", "agent", _PROMPT)
+    await gated.until(lambda: cards.asked == ["held"] and workflow_node(gated).state is WorkflowNodeState.WAITING)
+    await gated.kill()
+    paths = gated.context.runtime_paths
+    turn = await load_retained_subagent_turn(delegation_child(gated.node_job("@0")), paths)
+    assert turn is not None
+    assert turn.own_cost_usd == pytest.approx(0.25)
+    # A newer retained price includes earlier charges that the run no longer exposes.
+    await update_subagent_turn(replace(turn, cost_usd=1.05), paths)
+
+    await gated.continue_agents()
+    assert await cards.decision("held") == "denied"
+    job = gated.node_job("@0")
+    assert job.status == "cancelled"
+    stopped = delegation_child(job)
+    assert_budget_facts(stopped.budget_status, 1.05, 1.0)
+    assert stopped.own_cost_usd == pytest.approx(1.05)
+    assert stopped.own_cost_unknown
+    run = gated.store.get_run(gated.run_id)
+    node = workflow_node(gated)
+    await settle_agent(gated.engine, run, node, run.epoch, block=False)
+    assert workflow_node(gated).state is WorkflowNodeState.CANCELLED
+    assert gated.counting_tool.lines == []
+    assert len(model.requests) == 1
+    assert run_usage(gated.store, run.run_id)["cost_usd"] == pytest.approx(1.05)
+    gated.engine.unbind_run_budget(run.run_id)
+
+    fresh = replace(node, key="@1", idx=1, handle=None)
+    refused = await gated.engine.admit_node_turn(run.run_id, fresh.key, fresh.generation, new_node=fresh)
+    assert isinstance(refused, NodeAdmissionRefusal)
+    assert refused.limit is not None
+    assert refused.limit.remaining_usd == 0
+    assert (rebuilt := lookup_workflow_budget_binding(run.run_id)) is not None
+    assert rebuilt.budget.total_spend_usd == pytest.approx(1.05)
 
 
 @pytest.mark.asyncio
@@ -288,6 +332,52 @@ def _enable_model_switch(stack: WorkflowStack) -> None:
     config.agents["watcher"].tools = [*config.agents["watcher"].tools, "thread_model"]
     config.agents["watcher"].allowed_subagent_models = ["default", "alternate"]
     config.models["alternate"] = ModelConfig(provider="openai", id="alternate", pricing=ModelPricing(input=1, output=2))
+
+
+@pytest.mark.asyncio
+async def test_approval_refusal_with_a_missing_model_switch_predecessor(gated: WorkflowStack) -> None:
+    """The held call never ran, but its missing predecessor may have written before switching models."""
+    run = gated.store.get_run(gated.run_id)
+    gated.store.update_run(run.run_id, run.epoch, max_cost_usd=1.0)
+    config, paths = gated.context.config, gated.context.runtime_paths
+    _enable_model_switch(gated)
+    cards: WorkflowApprovalCards = gated.cards  # type: ignore[attr-defined]
+    model = gated.child_script(
+        calls(tool_call("append", "first", line="earlier")),
+        calls(tool_call("thread_model", "switch", action="switch", model_name="alternate", when="after-toolcall")),
+        calls(tool_call("append", "held", line="never written"), metrics=usage(1_050_000, 0)),
+    )
+    await gated.submit("@0", "agent", _PROMPT)
+    await gated.until(lambda: cards.asked == ["first"])
+    await cards.decide("first")
+    await gated.until(
+        lambda: cards.asked == ["first", "held"] and workflow_node(gated).state is WorkflowNodeState.WAITING,
+    )
+    await gated.kill()
+    child = delegation_child(gated.node_job("@0"))
+    paused = await recovery.paused_for_approval(child, config, paths)
+    assert paused is not None
+    [prior_id] = prior_usage_by_run(paused.metadata)
+    storage = open_child_storage(config, paths, child_execution_identity(child))
+    assert prior_id in delete_runs(storage, [prior_id], session_id=child.session_id)
+    assert storage.get_run(prior_id) is None
+
+    await gated.continue_agents()
+    assert await cards.decision("held") == "denied"
+    assert gated.node_job("@0").status == "cancelled"
+    stopped = await paused_run(gated)
+    assert stopped is not None
+    assert stopped.status is RunStatus.cancelled
+    assert [tool.tool_call_id for tool in stopped.tools or () if tool.never_started] == ["held"]
+    run = gated.store.get_run(gated.run_id)
+    await settle_agent(gated.engine, run, workflow_node(gated), run.epoch, block=False)
+    assert workflow_node(gated).state is WorkflowNodeState.INDETERMINATE
+    [entry] = gated.tree_usage_entries()
+    assert entry["mutation_unknown"] is True
+    assert (entry["cost_usd"], entry["input_tokens"]) == pytest.approx((1.05, 1_050_000))
+    assert entry["mutating_tool_calls"] == 0
+    assert gated.counting_tool.lines == ["earlier"]
+    assert len(model.requests) == 3
 
 
 @pytest.mark.asyncio
