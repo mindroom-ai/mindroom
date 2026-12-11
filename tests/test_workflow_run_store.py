@@ -238,7 +238,13 @@ def test_workflow_hot_path_indexes_are_available(open_store: OpenStore, tmp_path
                 "workflow_nodes",
                 {("run_id", "stale", "state"), ("run_id", "lane", "idx"), ("run_id", "kind", "session_key")},
             ),
-            ("workflow_runs", {("agent_name", "owner_user_id", "parent_run_id", "state")}),
+            (
+                "workflow_runs",
+                {
+                    ("agent_name", "owner_user_id", "parent_run_id", "state"),
+                    ("created_at", "run_id", "state", "finished_at", "job_id", "parent_run_id", "owner"),
+                },
+            ),
         ):
             indexes = {
                 tuple(
@@ -248,6 +254,31 @@ def test_workflow_hot_path_indexes_are_available(open_store: OpenStore, tmp_path
                 for (name,) in connection.execute("SELECT name FROM pragma_index_list(?)", (table,))
             }
             assert expected <= indexes
+
+
+def test_workflow_maintenance_query_plans(open_store: OpenStore, tmp_path: Path) -> None:
+    """Maintenance walks the index in order and skips table payloads for narrow reads."""
+    store = open_store(tmp_path / "w.sqlite3")
+    queries: list[str] = []
+    with store.read_connection() as connection:
+        assert isinstance(connection, sqlite3.Connection)
+        connection.set_trace_callback(queries.append)
+        try:
+            store.list_runs(include_finished=False)
+            store.prune("2026-11-05T00:00:00Z")
+            store.live_owned_runs(_RUN_A)
+        finally:
+            connection.set_trace_callback(None)
+
+        for prefix, index in (
+            ("SELECT * FROM workflow_runs", "INDEX"),
+            ("SELECT run_id, job_id, finished_at, parent_run_id FROM workflow_runs", "COVERING INDEX"),
+            ("SELECT run_id, owner, parent_run_id FROM workflow_runs", "COVERING INDEX"),
+        ):
+            query = next(query for query in queries if query.startswith(prefix))
+            plan = [row["detail"] for row in connection.execute(f"EXPLAIN QUERY PLAN {query}")]
+            assert any(f"USING {index} workflow_runs_maintenance_idx" in step for step in plan), plan
+            assert not any("TEMP B-TREE" in step for step in plan), plan
 
 
 def test_first_attempt_node_stamp_does_not_load_run_payload_or_scan_for_earlier_nodes(
@@ -1107,6 +1138,34 @@ def test_failed_spill_write_publishes_no_file_and_no_reference(
     assert store.settle_node(node.run_id, node.key, 1, 0, state=WorkflowNodeState.COMPLETED, result=big)
     assert json.loads((results / "2-1.json").read_text()) == big
     assert sorted(path.name for path in results.iterdir()) == ["1-1.json", "2-1.json"]
+
+
+def test_noop_prune_preserves_the_cached_run_without_starting_a_write(open_store: OpenStore, tmp_path: Path) -> None:
+    """A held run stays cached without a write lock; releasing it lets prune remove the run and its nodes."""
+    store = open_store(tmp_path / "w.sqlite3")
+    store.reserve_run(_run(job_id="job-a"))
+    store.put_node(_node(), 0)
+    finished = set_run(store, _RUN_A, state=WorkflowRunState.COMPLETED, finished_at="2026-11-01T00:00:00Z")
+    assert store.get_run(_RUN_A) == finished
+    assert store._run_cache
+    cached = store._run_cache.copy()
+
+    cutoff = "2026-11-05T00:00:00Z"
+    queries: list[str] = []
+    with store.read_connection() as connection:
+        assert isinstance(connection, sqlite3.Connection)
+        connection.set_trace_callback(queries.append)
+        try:
+            assert store.prune(cutoff, {"job-a"}) == 0
+        finally:
+            connection.set_trace_callback(None)
+    assert "BEGIN IMMEDIATE" not in queries
+    assert store._run_cache == cached
+
+    assert store.prune(cutoff) == 1
+    with pytest.raises(WorkflowRunNotFoundError):
+        store.get_run(_RUN_A)
+    assert store.nodes(_RUN_A) == []
 
 
 def test_prune_removes_only_old_finished_runs(open_backend_store: OpenStore, tmp_path: Path) -> None:

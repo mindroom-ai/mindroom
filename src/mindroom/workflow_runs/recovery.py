@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING
+from functools import partial
+from typing import TYPE_CHECKING, Protocol
 
 from mindroom.logging_config import get_logger
 from mindroom.workflow_runs.models import LIVE_RUN_STATES, SERVED_RUN_STATES, WorkflowRunState, nested_owner_parent
@@ -24,6 +25,14 @@ NO_ACCESS = "The requester no longer has access."
 _JOB_STOPPED = "The run's job was stopped before its next attempt started."
 
 
+class _Offload(Protocol):
+    def __call__[T](self, op: str, operation: Callable[[], T], /) -> Awaitable[T]: ...
+
+
+async def _to_thread[T](_op: str, operation: Callable[[], T], /) -> T:
+    return await asyncio.to_thread(operation)
+
+
 def _owners_first(runs: list[WorkflowRun]) -> list[WorkflowRun]:
     """Visit each run's owners before it, without following cycles indefinitely."""
     pending = {run.run_id: run for run in runs}
@@ -39,9 +48,9 @@ def _owners_first(runs: list[WorkflowRun]) -> list[WorkflowRun]:
     return ordered
 
 
-async def _owner_chain(engine: WorkflowEngine, run: WorkflowRun) -> list[WorkflowRun] | None:
+async def _owner_chain(engine: WorkflowEngine, run: WorkflowRun, offload: _Offload) -> list[WorkflowRun] | None:
     """Find nested owners from parent to root, ignoring ancestry left by independent resumes."""
-    owners = await asyncio.to_thread(engine.store.owner_chain, run) if run.owner else []
+    owners = await offload("owner_chain", partial(engine.store.owner_chain, run)) if run.owner else []
     if owners is None:
         return None
     root = owners[-1] if owners else run
@@ -57,6 +66,7 @@ async def recover_runs(  # noqa: C901, PLR0912
     admission: Callable[[str], asyncio.Lock],
     *,
     reply_open: Callable[[str, str, str], Awaitable[bool]] | None = None,
+    offload: _Offload = _to_thread,
 ) -> list[str]:
     """Settle ended attempts; return the runs this pass launched under their saved owner.
 
@@ -65,10 +75,10 @@ async def recover_runs(  # noqa: C901, PLR0912
     """
     resumed, ending = [], []
     stopping_owners: set[str] = set()
-    for listed in _owners_first(await asyncio.to_thread(engine.store.list_runs, include_finished=False)):
+    for listed in _owners_first(await offload("list_runs", partial(engine.store.list_runs, include_finished=False))):
         try:
-            run = await asyncio.to_thread(engine.store.get_run, listed.run_id)
-            if run.state not in LIVE_RUN_STATES or (owners := await _owner_chain(engine, run)) is None:
+            run = await offload("get_run", partial(engine.store.get_run, listed.run_id))
+            if run.state not in LIVE_RUN_STATES or (owners := await _owner_chain(engine, run, offload)) is None:
                 continue
             # The closest blocker decides whether an owner's recursive stop can reach this run.
             blocker = next(
@@ -124,7 +134,10 @@ async def recover_runs(  # noqa: C901, PLR0912
                 # The lock check must not yield after reading the job's standing.
                 if not (lock := admission(str(run.job_id))).locked():
                     async with lock:
-                        await asyncio.to_thread(engine.store.delete_intent, run.run_id, run.owner, run.epoch)
+                        await offload(
+                            "delete_intent",
+                            partial(engine.store.delete_intent, run.run_id, run.owner, run.epoch),
+                        )
             else:
                 settled = await engine.settle(run, replay=True)
                 if not await engine.ensure_run_budget(settled, defer_pending=True):
