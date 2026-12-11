@@ -1,6 +1,6 @@
 # Reactive Triggers: Unified Event-Driven Rules
 
-Date: 2026-11-22. Status: approved by Bas, vetted by Fable (Claude Fable 5.2) and OpenAI Astra (GPT-6.2), ready to implement.
+Date: 2026-11-22. Status: approved by Bas, vetted by Fable (Claude Fable 5.2) and Astra (GPT-6.2 Astra), ready to implement.
 
 ## Intent
 

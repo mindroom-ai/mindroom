@@ -2,7 +2,7 @@
 
 **Issue:** `mindroom-ai/mindroom#4410`
 **Date:** 2026-11-26
-**Status:** Design approved via cross-model consultation with Gemini 4 Neon (`xhigh`) and OpenAI Astra (GPT-6.2).
+**Status:** Design approved via cross-model consultation (Gemini 4 Neon `xhigh` + GPT-6.2 Astra)
 
 ## Problem & Intent
 

@@ -1,6 +1,6 @@
 # Durable Zero-LLM Scheduled `script_check` Triggers
 
-Date: 2026-11-26. Status: designed and vetted with Gemini 4 Neon (`gemini4_neon@xhigh`) and OpenAI Astra (GPT-6.2, `astra`); security-policy defaults confirmed by Bas (`workflow_placement` + live `tool_approval` fail-closed + optional `script_check_allowed_tools`).
+Date: 2026-11-26. Status: designed and vetted with Gemini 4 Neon (`gemini4_neon@xhigh`) and GPT-6.2 Astra (`astra`); security-policy defaults confirmed by Bas (`workflow_placement` + live `tool_approval` fail-closed + optional `script_check_allowed_tools`).
 
 Tracking issue: https://github.com/mindroom-ai/mindroom/issues/4422
 
