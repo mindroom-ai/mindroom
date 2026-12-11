@@ -330,15 +330,16 @@ def test_xvfb_teardown_tries_sigterm_first(tmp_path: Path, ignore_sigterm: bool)
     script = f"""
 import signal, sys
 
-def on_term(signum, frame):
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
+# Block before reporting readiness so sigwait can consume a SIGTERM that
+# arrives immediately afterward, instead of losing the wakeup in signal.pause().
+signal.pthread_sigmask(signal.SIG_BLOCK, {{signal.SIGTERM}})
+print(123, flush=True)
+while True:
+    signal.sigwait({{signal.SIGTERM}})
     print('received SIGTERM', file=sys.stderr, flush=True)
     if not {ignore_sigterm!r}:
         sys.exit(0)
-
-signal.signal(signal.SIGTERM, on_term)
-print(123, flush=True)
-while True:
-    signal.pause()
 """
     stderr_path = tmp_path / "xvfb.stderr"
     with _run_xvfb([sys.executable, "-c", script], stderr_path, stop_timeout=2.0) as (server, display):
