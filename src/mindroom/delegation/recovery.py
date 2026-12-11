@@ -132,22 +132,23 @@ def _job_still_runs(child: DelegationChild, runtime_paths: RuntimePaths) -> bool
     )
 
 
-def _with_child_evidence(
+def _with_predecessors(
     storage: ConversationStore,
     run: RunRecord,
     session_id: str,
-    tools: ChildToolEvidence,
+    tools: ChildToolEvidence | None,
 ) -> RunRecord:
-    """Keep predecessor tools in their own run, even when providers repeat a call ID."""
-    tools[run.run_id] = run.tools or []
+    """Read billed attempts and, when requested, keep tool evidence by originating run."""
     prior = tuple(predecessor_run_ids(run.metadata))
-    for run_id in prior:
-        if (
-            run_id not in tools
-            and (earlier := storage.get_run(run_id)) is not None
-            and earlier.session_id == session_id
-        ):
-            tools[run_id] = earlier.tools or []
+    if tools is not None:
+        tools[run.run_id] = run.tools or []
+        for run_id in prior:
+            if (
+                run_id not in tools
+                and (earlier := storage.get_run(run_id)) is not None
+                and earlier.session_id == session_id
+            ):
+                tools[run_id] = earlier.tools or []
     calls = storage.run_provider_calls(session_id, prior, include_members=False) if prior else ()
     return replace(run, provider_calls=[*calls, *run.provider_calls]) if calls else run
 
@@ -157,13 +158,24 @@ def retry_checkpoint_read() -> Iterator[None]:
     """Defer startup recovery when a retained checkpoint is temporarily busy."""
     try:
         yield
-    except (BlockingIOError, TimeoutError, sqlite3.OperationalError) as exc:
-        if isinstance(exc, sqlite3.OperationalError):
-            code = getattr(exc, "sqlite_errorcode", sqlite3.SQLITE_BUSY)
-            if code & 0xFF not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
-                raise
+    except Exception as exc:
+        if not _retryable_checkpoint_error(exc):
+            raise
         msg = "A delegated run's checkpoint is temporarily unavailable."
         raise DelegationPendingError(msg) from exc
+
+
+def _retryable_checkpoint_error(exc: Exception) -> bool:
+    if isinstance(exc, sqlite3.OperationalError):
+        code = getattr(exc, "sqlite_errorcode", sqlite3.SQLITE_BUSY)
+        return code & 0xFF in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+    if isinstance(exc, BlockingIOError | TimeoutError):
+        return True
+    try:
+        from psycopg_pool import PoolTimeout  # noqa: PLC0415 - optional postgres extra
+    except ImportError:
+        return False
+    return isinstance(exc, PoolTimeout)
 
 
 async def read_child_run(
@@ -172,8 +184,9 @@ async def read_child_run(
     paths: RuntimePaths,
     *,
     tool_evidence: ChildToolEvidence | None = None,
+    include_predecessor_calls: bool = False,
 ) -> RunRecord | None:
-    """Read one exact child run, optionally collecting tool evidence by originating run id."""
+    """Read one exact child run, optionally with billed predecessor calls and tool evidence."""
     if isinstance(child, DelegationChild):
         identity, bindings, run_id = child_execution_identity(child), child.storage_bindings, child.run_id
     else:
@@ -195,7 +208,9 @@ async def read_child_run(
         if not response.run_id or response.session_id != session_id or response.user_id != identity.requester_id:
             msg = "Delegation session contains an outcome outside its requester identity"
             raise ValueError(msg)
-        return response if tool_evidence is None else _with_child_evidence(storage, response, session_id, tool_evidence)
+        if include_predecessor_calls or tool_evidence is not None:
+            return _with_predecessors(storage, response, session_id, tool_evidence)
+        return response
 
     try:
         return await run_session_storage_operation(lambda: store, read, session_id=session_id)

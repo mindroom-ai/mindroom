@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from dataclasses import replace
 from typing import TYPE_CHECKING
 from unittest.mock import Mock
@@ -11,11 +12,13 @@ import pytest
 from mindroom.budgets.run_budget import lookup_workflow_budget_binding
 from mindroom.constants import CONTINUED_RUNS_METADATA_KEY
 from mindroom.delegation.background import DELEGATION_VETOED_KEY, child_snapshot
+from mindroom.delegation.lifecycle import DelegationPendingError
 from mindroom.delegation.state import SPENT_RUNS_KEY, SPENT_WORKFLOW_TURNS_KEY, child_scope
 from mindroom.delegation.storage import open_child_storage
 from mindroom.history.storage import new_scope_session
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import ProviderCall
+from mindroom.session_storage.store import ConversationStore
 from mindroom.tool_jobs.runtime import BackgroundJob, ToolJobRuntime
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.workflow_runs import agent_nodes
@@ -26,7 +29,7 @@ from tests.tool_job_helpers import job_child, job_owner
 from tests.workflow_helpers import workflow_stack
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Sequence
     from pathlib import Path
 
     from tests.workflow_helpers import WorkflowStack
@@ -40,8 +43,12 @@ def stack(tmp_path: Path) -> Iterator[WorkflowStack]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("veto", [True, False], ids=["billed-predecessor", "missing-final-run"])
-async def test_retained_spend_survives_settlement_and_rebuild(stack: WorkflowStack, *, veto: bool) -> None:
+@pytest.mark.parametrize("scenario", ["billed-predecessor", "locked-predecessor", "missing-final-run"])
+async def test_retained_spend_survives_settlement_and_rebuild(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+) -> None:
     """Checkpoint recovery and settlement agree, and rebuilding after posting does not add the spend twice."""
     context = stack.context
     run = stack.reserve(max_cost_usd=1.0)
@@ -50,6 +57,7 @@ async def test_retained_spend_survives_settlement_and_rebuild(stack: WorkflowSta
     identity = replace(owner, agent_name=child.child_agent_name, session_id=child.session_id)
     child.execution_identity = serialize_tool_execution_identity(identity)
     child.workflow_run_id, child.workflow_node_key, child.workflow_generation = run.run_id, "@0", 1
+    veto = scenario != "missing-final-run"
     if not veto:
         child.cost_usd = 0.4
 
@@ -116,12 +124,31 @@ async def test_retained_spend_survives_settlement_and_rebuild(stack: WorkflowSta
         context.runtime_paths,
     )
     stack.engine.agents = lambda: runtime
+    if scenario == "locked-predecessor":
+        read_calls = ConversationStore.run_provider_calls
+
+        def busy(
+            store: ConversationStore,
+            session_id: str,
+            run_ids: Sequence[str],
+            *,
+            include_members: bool,
+        ) -> tuple[ProviderCall, ...]:
+            if session_id == child.session_id and "billed" in run_ids:
+                msg = "database is locked"
+                raise sqlite3.OperationalError(msg)
+            return read_calls(store, session_id, run_ids, include_members=include_members)
+
+        with monkeypatch.context() as lock:
+            lock.setattr(ConversationStore, "run_provider_calls", busy)
+            with pytest.raises(DelegationPendingError):
+                await stack.engine.ensure_run_budget(run)
+            assert lookup_workflow_budget_binding(run.run_id) is None
     await stack.engine.ensure_run_budget(run)
     binding = lookup_workflow_budget_binding(run.run_id)
     assert binding is not None
-    meter = binding.budget.meter_snapshot()
-    assert meter.spent_usd == pytest.approx(0.4)
-    assert meter.partial
+    assert binding.budget.total_spend_usd == pytest.approx(0.4)
+    assert binding.budget.meter_snapshot().partial
 
     _, usage = await agent_nodes._job_outcome(job, runtime, run, node)
     await agent_nodes.write_turn_usage(stack.store, node, run.epoch, usage)

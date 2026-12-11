@@ -31,12 +31,12 @@ from mindroom.delegation.lifecycle import (
     DelegationPendingError,
     NodeAdmissionRefusal,
     authorize_delegation,
+    child_own_usage,
     child_terminal_answer,
     delegation_cost_limit,
     prepare_child_turn,
     reload_stopped_child_result,
     reported_context_peak,
-    retained_child_own_usage,
 )
 from mindroom.delegation.recovery import read_child_run, retained_child_attempt, retry_checkpoint_read
 from mindroom.delegation.state import (
@@ -299,16 +299,17 @@ class AgentRuntime:
             final = saved_turn is turns[-1]
             if final and vetoed:
                 continue
-            if final and retained is not None:
-                turn, record = retained
-                unknown = False
-            else:
-                turn, record, unknown = await self._checkpoint_record(node, saved_turn, latest=final)
+            turn, record, unknown = await self._checkpoint_record(
+                node,
+                saved_turn,
+                latest=final,
+                retained=retained if final else None,
+            )
             own, sub = _usage_turn_keys(node, turn, final=final)
             # Even a turn without a checkpoint can still own nested work.
             cost, receipts = None, SubagentCost()
             if record is not None:
-                _, cost, unknown = await retained_child_own_usage(turn, record, self.config, self.paths)
+                _, cost, unknown = child_own_usage(record, self.config)
                 receipts = SubagentCost.from_metadata(record.metadata)
             elif final:
                 cost, unknown = turn.cost_usd, True
@@ -327,12 +328,18 @@ class AgentRuntime:
         turn: DelegationChild,
         *,
         latest: bool,
+        retained: tuple[DelegationChild, RunRecord | None] | None,
     ) -> tuple[DelegationChild, RunRecord | None, bool]:
         try:
             with retry_checkpoint_read():
-                if latest:
+                if retained is not None:
+                    turn, record = retained
+                    if record is None or not predecessor_run_ids(record.metadata):
+                        return turn, record, False
+                elif latest:
                     turn = await retained_child_attempt(turn, self.paths)
-                return turn, await read_child_run(turn, self.config, self.paths), False
+                record = await read_child_run(turn, self.config, self.paths, include_predecessor_calls=True)
+                return turn, record, False
         except (OSError, sqlite3.DatabaseError, ValueError, KeyError):
             # The affected node's outcome reader handles permanent loss; keep other continuations recoverable.
             logger.exception("workflow_agent_checkpoint_unreadable", run_id=node.run_id, key=node.key)

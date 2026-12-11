@@ -168,7 +168,6 @@ __all__ = [
     "report_child_approval_wait",
     "reported_context_peak",
     "reserve_child_turn",
-    "retained_child_own_usage",
     "running_child_id",
     "running_child_run",
     "saved_child_budget_limit",
@@ -650,7 +649,8 @@ async def price_child(
     paths: RuntimePaths,
 ) -> tuple[tuple[int, int] | None, float | None]:
     """Set the turn's cost from its attempts and received subagents, returning its own usage for the activity feed."""
-    tokens, own_usd, own_unknown = await retained_child_own_usage(child, response, config, paths)
+    earlier_calls = await _retained_predecessor_calls(child, response, config, paths)
+    tokens, own_usd, own_unknown = child_own_usage(response, config, earlier_calls=earlier_calls)
     # Keep the larger receipt subtotal: a crash can leave either the snapshot or the run row behind.
     received = SubagentCost.from_metadata(response.metadata)
     costs = (child.subagents_cost_usd, received.usd)
@@ -663,17 +663,6 @@ async def price_child(
     if budget is not None and observation is not None and observation.child is child:
         budget.record_spend(child.delegation_id, own_usd, is_child=True, unknown=own_unknown)
     return tokens, own_usd
-
-
-async def retained_child_own_usage(
-    child: DelegationChild,
-    record: RunRecord,
-    config: Config,
-    paths: RuntimePaths,
-) -> tuple[tuple[int, int] | None, float | None, bool]:
-    """Price a retained turn with its predecessors' billed attempts, which can exceed the carried metrics."""
-    earlier_calls = await _retained_predecessor_calls(child, record, config, paths)
-    return child_own_usage(record, config, earlier_calls=earlier_calls)
 
 
 async def _retained_predecessor_calls(
