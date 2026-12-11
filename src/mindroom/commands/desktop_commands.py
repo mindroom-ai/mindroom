@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.desktop.identity import DesktopControllerIdentity
+    from mindroom.desktop.protocol import DesktopComputerSummary
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,26 +86,19 @@ def _parse_desktop_args(args_text: str) -> _ParsedDesktopCommand | None:
     except ValueError:
         return None
     op = parts[0].lower() if parts else "status"
+    if op == "confirm":
+        return _parse_desktop_confirmation(parts[1:])
     arguments = _split_desktop_options(parts[1:])
     if arguments is None:
         return None
     rest, options = arguments
     allowed = {
-        "confirm": {"--label"},
         "rotate": {"--computer"},
         "disconnect": {"--computer"},
         "rename": {"--computer", "--label"},
     }
     if options.keys() - allowed.get(op, set()) or (op == "rename" and "--label" not in options):
         return None
-    if op == "confirm" and len(rest) in {2, 3}:
-        return _ParsedDesktopCommand(
-            op,
-            rest[0] if len(rest) == 3 else None,
-            token=rest[-2],
-            verification=rest[-1],
-            label=options.get("--label"),
-        )
     confirmed = op == "disconnect" and bool(rest) and rest[-1].lower() == "confirm"
     if confirmed:
         rest.pop()
@@ -117,6 +111,19 @@ def _parse_desktop_args(args_text: str) -> _ParsedDesktopCommand | None:
         computer=options.get("--computer"),
         label=options.get("--label"),
     )
+
+
+def _parse_desktop_confirmation(parts: list[str]) -> _ParsedDesktopCommand | None:
+    # The URL-safe pairing code can start with "--". Only scan for the trailing label option.
+    label = None
+    if len(parts) >= 4 and parts[-2] == "--label":
+        parts, label = parts[:-2], parts[-1]
+    if len(parts) not in {2, 3} or parts[-1].startswith("--"):
+        return None
+    target_agent = parts[0] if len(parts) == 3 else None
+    if target_agent is not None and target_agent.startswith("--"):
+        return None
+    return _ParsedDesktopCommand("confirm", target_agent, token=parts[-2], verification=parts[-1], label=label)
 
 
 def _split_desktop_options(parts: list[str]) -> tuple[list[str], dict[str, str]] | None:
@@ -233,7 +240,7 @@ def _setup_response(
     scope: DesktopCommandScope,
     *,
     explicit_agent: bool = False,
-    rotate_pairing_ref: str | None = None,
+    rotation: DesktopComputerSummary | None = None,
 ) -> str:
     _validate_desktop_scope(scope)
     controller = scope.controller_identity(scope.agent_name)
@@ -241,7 +248,7 @@ def _setup_response(
         scope.runtime_paths,
         requester_id=scope.requester_id,
         agent_name=scope.agent_name,
-        rotate_pairing_ref=rotate_pairing_ref,
+        rotate_pairing_ref=rotation.pairing_ref if rotation is not None else None,
     )
     homeserver = scope.runtime_paths.env_value("MINDROOM_DESKTOP_MATRIX_HOMESERVER") or runtime_matrix_homeserver(
         scope.runtime_paths,
@@ -276,12 +283,21 @@ def _setup_response(
         agent_name=scope.agent_name,
         cloudflare_access=cloudflare_access,
     )
+    if rotation is None:
+        intro = (
+            "🔐 **Desktop pairing started**\n\n"
+            "To pair in MindRoom Chat for macOS, choose **Give Mac Access** in the agent's room "
+            "and follow the prompts instead.\n\n"
+            "For terminal setup, run this command on your computer. "
+        )
+    else:
+        name = _display_text(rotation.label or rotation.hostname or rotation.device_id)
+        intro = (
+            f"🔐 **Desktop rotation started** for {name} (`{rotation.selector}`).\n\n"
+            "Run this command on the replacement computer to claim this rotation code. "
+        )
     return (
-        "🔐 **Desktop pairing started**\n\n"
-        "To pair in MindRoom Chat for macOS, choose **Give Mac Access** in the agent's room "
-        "and follow the prompts instead.\n\n"
-        "For terminal setup, run this command on your computer. "
-        "It logs in if needed, claims the pairing, and saves the terminal setup:\n\n"
+        f"{intro}It logs in if needed, claims the pairing, and saves the terminal setup:\n\n"
         f"```bash\n{setup_command}\n```\n\n"
         + (
             f"Then return here and run `/desktop confirm {scope.agent_name} <code> <verification>` "
@@ -346,8 +362,6 @@ def _confirm_response(scope: DesktopCommandScope, token: str, verification: str,
     )
     return (
         f"✅ Desktop paired for you and agent `{scope.agent_name}`: `{computer.summary.selector}`.\n\n"
-        "To pair in MindRoom Chat for macOS instead, stop any running Desktop bridge "
-        "and choose **Give Mac Access** in the agent's room.\n\n"
         "For a first terminal run with no saved access, use this command to allow an app for this run:\n\n"
         f"```bash\n{run_command}\n```\n\n"
         "Replace `APPLICATION_ID` with one exact local application ID and repeat `--allow-app` as needed. "
@@ -367,7 +381,7 @@ def _targeted_response(scope: DesktopCommandScope, parsed: _ParsedDesktopCommand
     selector = row.summary.selector
     explicit_agent = parsed.target_agent is not None
     if parsed.operation == "rotate":
-        return _setup_response(scope, explicit_agent=explicit_agent, rotate_pairing_ref=row.summary.pairing_ref)
+        return _setup_response(scope, explicit_agent=explicit_agent, rotation=row.summary)
     rename = parsed.operation == "rename"
     if not rename and not parsed.confirmed:
         agent = f" {scope.agent_name}" if explicit_agent else ""

@@ -962,6 +962,9 @@ async def test_unconfirmed_timeout_kill_does_not_report_stopped(
     assert "could not be confirmed" in res
     assert "may still be running" in res
     assert "partial" in res
+    hint = f'desktop_read(action="status", computer="{_SELECTOR}")'
+    assert hint in res
+    assert "request_status" not in res
 
     # Also verify mindroom_output_path refuses to save and keeps existing file intact.
     workspace = tmp_path / "workspace"
@@ -982,6 +985,8 @@ async def test_unconfirmed_timeout_kill_does_not_report_stopped(
     assert receipt["status"] == "error"
     assert "Stopped after" not in receipt["error"]
     assert "could not be confirmed" in receipt["error"]
+    assert hint in receipt["error"]
+    assert "request_status" not in receipt["error"]
     assert "No output file was saved." in receipt["error"]
     assert existing.read_text() == "keep"
 
@@ -1386,6 +1391,7 @@ async def test_unrecoverable_poll_error_reports_when_stop_cannot_be_confirmed(
     assert result.startswith("Error:")
     assert "malformed check payload" in result
     assert "Stopping the remote command could not be confirmed; it may still be running on the desktop." in result
+    assert f'desktop_read(action="status", computer="{_SELECTOR}")' in result
     assert [cmd.parameters for cmd, _ in recorded if cmd.action == "kill_shell"] == [
         {"handle": "shell:err2"},
         {"handle": "shell:err2", "force": True},

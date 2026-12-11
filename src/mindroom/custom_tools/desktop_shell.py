@@ -402,6 +402,12 @@ class _DesktopShellRunner:
         self.capture.interruption = message
         return ToolOutputFileHandled(json.dumps(self.capture.publish(exit_code)))
 
+    def _live_shell_status_hint(self) -> str:
+        return (
+            "Inspect live shell handles with "
+            f'desktop_read(action="status", computer="{self.computer.summary.selector}") before taking further action.'
+        )
+
     def _format_timeout_result(self, *, tail: int, timeout_seconds: float, confirmed: bool) -> _Result:
         finished = self.state != "running"
         exit_code = self.exit_code if finished else None
@@ -413,12 +419,8 @@ class _DesktopShellRunner:
         if not confirmed:
             unconfirmed = (
                 f"Timed out after {timeout_seconds:g}s, but stopping the remote command could not be confirmed; "
-                "it may still be running on the desktop."
+                f"it may still be running on the desktop. {self._live_shell_status_hint()}"
             )
-            if self.start_request_id is not None:
-                unconfirmed += (
-                    f" Inspect {self.computer.recovery_call(self.start_request_id)} before taking further action."
-                )
             message = unconfirmed + message.removeprefix(f"Stopped after {timeout_seconds:g}s.")
         notice = _with_truncation_notice(
             f"[{self.computer.summary.selector}] {message}",
@@ -561,7 +563,10 @@ async def run_desktop_shell_command(
             note = (
                 "The remote command was stopped."
                 if stopped
-                else "Stopping the remote command could not be confirmed; it may still be running on the desktop."
+                else (
+                    "Stopping the remote command could not be confirmed; "
+                    f"it may still be running on the desktop. {runner._live_shell_status_hint()}"
+                )
             )
             suffix = "" if not detail or detail.endswith((".", "!", "?")) else "."
             detail = f"{detail}{suffix} {note}" if detail else note

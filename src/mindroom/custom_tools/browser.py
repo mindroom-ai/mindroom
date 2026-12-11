@@ -54,9 +54,7 @@ from mindroom.desktop.browser_contract import (
 from mindroom.desktop.client import DesktopRequestError, desktop_response_router
 from mindroom.desktop.configuration import (
     COMPUTER_SELECTOR_DESCRIPTION,
-    DesktopComputer,
     DesktopComputerError,
-    DesktopConfigurationState,
     DesktopConfigurationStatus,
     resolve_desktop_computer,
 )
@@ -89,6 +87,7 @@ if TYPE_CHECKING:
     from mindroom.config.models import FileAccess
     from mindroom.constants import RuntimePaths
     from mindroom.desktop.client import DesktopResponseRouter
+    from mindroom.desktop.configuration import DesktopComputer
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolFunction
 
@@ -1439,13 +1438,11 @@ class BrowserTools(Toolkit):
         credential_scope: tuple[str, str] | None,
         computer: str | None,
     ) -> DesktopComputer:
-        if self._desktop_target is not None and (self._credentials_manager is None or credential_scope is None):
-            state = DesktopConfigurationState(
-                DesktopConfigurationStatus.READY,
-                (DesktopComputer.from_legacy_pin(self._desktop_target),),
-            )
-        else:
-            state = desktop_configuration_for_scope(self._credentials_manager, credential_scope)
+        state = desktop_configuration_for_scope(
+            self._credentials_manager,
+            credential_scope,
+            fallback_pin=self._desktop_target,
+        )
         return resolve_desktop_computer(state, computer)
 
     async def _route_desktop_browser(

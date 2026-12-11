@@ -1314,8 +1314,6 @@ async def test_slash_desktop_setup_named_agent_in_multi_agent_room_and_rejects_o
     verification = desktop_pairing_verification(token, "alice-key")
     confirm_reply = await run_cmd(f"confirm dev {token} {verification}")
     assert "Desktop paired" in confirm_reply
-    assert "MindRoom Chat for macOS" in confirm_reply
-    assert "**Give Mac Access**" in confirm_reply
     assert "Desktop is configured" in await run_cmd("status dev")
 
     _record_created_desktop_owner(config, runtime_paths, "dev", "@bob:localhost")
@@ -1464,8 +1462,13 @@ async def test_setup_request_reports_ineligible_when_policy_disabled_or_explicit
 
 
 @pytest.mark.asyncio
-async def test_confirm_accepts_named_and_unnamed_forms_in_single_agent_room(tmp_path: Path) -> None:
-    """In a 1-agent room, both `/desktop confirm <code> <ver>` and `/desktop confirm <agent> <code> <ver>` succeed."""
+@pytest.mark.parametrize("explicit_agent", [False, True], ids=["unnamed", "named_with_label"])
+async def test_confirm_accepts_dash_prefixed_codes_in_named_and_unnamed_forms(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    explicit_agent: bool,
+) -> None:
+    """A generated-format pairing code starting with `--` is positional, not an option."""
     runtime_paths = test_runtime_paths(tmp_path)
     config = _desktop_config(runtime_paths)
     persist_entity_accounts(config, runtime_paths, usernames={"computer": "mindroom_computer"})
@@ -1486,34 +1489,44 @@ async def test_confirm_accepts_named_and_unnamed_forms_in_single_agent_room(tmp_
     )
     assert await ensure_room_membership_synced(client, room, sender_id="@alice:localhost")
 
-    for use_named in (False, True):
+    with monkeypatch.context() as patch:
+        patch.setattr("mindroom.desktop.pairing.secrets.token_urlsafe", lambda _: "--" + "a" * 30)
         pairing = create_desktop_pairing(runtime_paths, requester_id="@alice:localhost", agent_name="computer")
-        claim_desktop_pairing(
-            runtime_paths,
-            token=pairing.token,
+    claim_desktop_pairing(
+        runtime_paths,
+        token=pairing.token,
+        agent_name="computer",
+        device_user_id="@alice:localhost",
+        device_id="DEV1",
+        device_ed25519="dev1-key",
+    )
+    ver = desktop_pairing_verification(pairing.token, "dev1-key")
+    agent_arg = "computer " if explicit_agent else ""
+    label_arg = ' --label "Office Mac"' if explicit_agent else ""
+    args_text = f"confirm {agent_arg}{pairing.token} {ver}{label_arg}"
+    assert desktop_room_agent(config, runtime_paths, room, "@alice:localhost", args_text=args_text) == "computer"
+    reply = handle_desktop_command(
+        args_text,
+        scope=DesktopCommandScope(
+            config=config,
+            runtime_paths=runtime_paths,
             agent_name="computer",
-            device_user_id="@alice:localhost",
-            device_id="DEV1",
-            device_ed25519="dev1-key",
-        )
-        ver = desktop_pairing_verification(pairing.token, "dev1-key")
-        args_text = f"confirm computer {pairing.token} {ver}" if use_named else f"confirm {pairing.token} {ver}"
-        assert desktop_room_agent(config, runtime_paths, room, "@alice:localhost", args_text=args_text) == "computer"
-        reply = handle_desktop_command(
-            args_text,
-            scope=DesktopCommandScope(
-                config=config,
-                runtime_paths=runtime_paths,
-                agent_name="computer",
-                requester_id="@alice:localhost",
-                controller_identity=lambda _name: SimpleNamespace(
-                    user_id="@mindroom_computer:localhost",
-                    device_id="CLOUD",
-                    ed25519="cloud-key",
-                ),
+            requester_id="@alice:localhost",
+            controller_identity=lambda _name: SimpleNamespace(
+                user_id="@mindroom_computer:localhost",
+                device_id="CLOUD",
+                ed25519="cloud-key",
             ),
-        )
-        assert "Desktop paired" in reply
+        ),
+    )
+    assert "Desktop paired" in reply
+    saved = load_desktop_credentials(
+        get_runtime_credentials_manager(runtime_paths),
+        requester_id="@alice:localhost",
+        agent_name="computer",
+    )
+    (computer,) = desktop_configuration_state(saved).devices
+    assert computer.summary.label == ("Office Mac" if explicit_agent else None)
 
 
 @pytest.mark.asyncio
@@ -2463,7 +2476,15 @@ def test_desktop_commands_select_one_computer_for_rotate_rename_and_disconnect(t
     assert ref_match is not None
     stale_selector = ref_match.group(1)
     assert "Desktop renamed" in command('rename --computer TWO --label "Travel Mac"')
-    assert "Desktop paired" in confirm(command(f"rotate --computer {stale_selector}"), "NEW")
+    before_rotation = command("list")
+    rotation = command(f"rotate --computer {stale_selector}")
+    assert "Office Mac" in rotation
+    assert stale_selector in rotation
+    assert "Give Mac Access" not in rotation
+    assert command("list") == before_rotation
+    confirmation = confirm(rotation, "NEW")
+    assert "Desktop paired" in confirmation
+    assert "Give Mac Access" not in confirmation
     assert "computer_not_found" in command(f"disconnect --computer {stale_selector} confirm")
     assert "Desktop disconnected" in command('disconnect --computer "Travel Mac" confirm')
     assert "Office Mac" in command("status")

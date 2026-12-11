@@ -5194,6 +5194,21 @@ async def test_desktop_target_resolves_paired_credentials_with_precedence_and_wo
     assert isinstance(error, ToolOutcome)
     assert json.loads(error.content)["code"] == "setup_required"
 
+    with_static = BrowserTools(
+        paths,
+        default_target="desktop",
+        device_user_id="@static:example.org",
+        device_id="STATICDEV",
+        device_ed25519="static-key",
+        credentials_manager=credentials_manager,
+        worker_target=worker_target,
+    )
+    # Without a scoped document, the standalone pin still works in a normal runtime turn.
+    result = await with_static.browser_read(action="tabs")
+    assert isinstance(result, str)
+    assert json.loads(result)["computer"]["device_id"] == "STATICDEV"
+    assert request.await_args.args[0] == PinnedMatrixDevice("@static:example.org", "STATICDEV", "static-key")
+
     # 2. Paired READY beats stale static YAML pin and preserves BrowserTools's own 90s timeout + routing_agent_name.
     seed_desktop_document(
         credentials_manager,
@@ -5205,15 +5220,6 @@ async def test_desktop_target_resolves_paired_credentials_with_precedence_and_wo
         },
         requester_id="@alice:example.org",
         agent_name="routed_agent",
-    )
-    with_static = BrowserTools(
-        paths,
-        default_target="desktop",
-        device_user_id="@static:example.org",
-        device_id="STATICDEV",
-        device_ed25519="static-key",
-        credentials_manager=credentials_manager,
-        worker_target=worker_target,
     )
     await with_static.browser_read(action="tabs")
     sent_target, sent_command = request.await_args.args

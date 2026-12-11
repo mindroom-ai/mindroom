@@ -41,7 +41,8 @@ resolver: exact `pair:<ref>`, then exact case-sensitive device ID, then
 case-insensitive whole label or whole hostname (including its short name).
 Ambiguous and explicit missing or blank selectors never fall back. Listing is
 local and never contacts a helper; `status` in `desktop_read` is a live request.
-Desktop Browser does not fall back to YAML pins when scoped selection fails.
+Desktop Browser can still use a configured standalone YAML pin when no scoped document exists.
+An empty tombstone, unreadable or invalid document, or failed scoped selection never falls back to that pin.
 Desktop and desktop-Browser replies identify the chosen computer with the
 canonical selector, and recovery calls use that same selector. Shell reports it
 in metadata and errors, not in the stdout/stderr streams or saved output bytes.

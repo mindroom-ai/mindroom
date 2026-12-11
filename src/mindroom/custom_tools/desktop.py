@@ -21,6 +21,7 @@ from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.desktop.client import DesktopRequestError, desktop_response_router
 from mindroom.desktop.configuration import (
     COMPUTER_SELECTOR_DESCRIPTION,
+    DesktopComputer,
     DesktopComputerError,
     DesktopConfigurationState,
     DesktopConfigurationStatus,
@@ -70,7 +71,6 @@ if TYPE_CHECKING:
     import nio
 
     from mindroom.desktop.client import DeviceCapabilities
-    from mindroom.desktop.configuration import DesktopComputer
     from mindroom.desktop.protocol import DesktopAction
     from mindroom.matrix.device_identity import PinnedMatrixDevice
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
@@ -745,21 +745,28 @@ def desktop_credential_scope(
 def desktop_configuration_for_scope(
     credentials_manager: CredentialsManager | None,
     credential_scope: tuple[str, str] | None,
+    *,
+    fallback_pin: PinnedMatrixDevice | None = None,
 ) -> DesktopConfigurationState:
-    """Load and validate one requester-agent paired Desktop configuration."""
-    if credentials_manager is None or credential_scope is None:
-        return desktop_configuration_state(None)
-    requester_id, agent_name = credential_scope
-    try:
-        credentials = load_desktop_credentials(
-            credentials_manager,
-            requester_id=requester_id,
-            agent_name=agent_name,
-        )
-    except CredentialsUnreadableError:
+    """Load a scoped roster, using an optional standalone pin only if no document was saved."""
+    credentials = None
+    if credentials_manager is not None and credential_scope is not None:
+        requester_id, agent_name = credential_scope
+        try:
+            credentials = load_desktop_credentials(
+                credentials_manager,
+                requester_id=requester_id,
+                agent_name=agent_name,
+            )
+        except CredentialsUnreadableError:
+            return DesktopConfigurationState(
+                status=DesktopConfigurationStatus.INVALID,
+                error="Stored Desktop credentials could not be read.",
+            )
+    if credentials is None and fallback_pin is not None:
         return DesktopConfigurationState(
-            status=DesktopConfigurationStatus.INVALID,
-            error="Stored Desktop credentials could not be read.",
+            DesktopConfigurationStatus.READY,
+            (DesktopComputer.from_legacy_pin(fallback_pin),),
         )
     return desktop_configuration_state(credentials)
 
