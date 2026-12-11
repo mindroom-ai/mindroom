@@ -1213,10 +1213,12 @@ async def _spent(
     for metrics in merge_usage(*prior_views).values():
         tokens += metrics.tokens
     tools = [tool for tools in tool_evidence.values() for tool in tools]
+    child_evidence = tuple(map(carry_provider_calls, children))
     child_calls, children_unknown = price_provider_calls(
-        (call for child in children for call in carry_provider_calls(child)),
+        (call for decoded in child_evidence for call in decoded.value),
         model_prices(runtime.config),
     )
+    children_unknown |= any(not decoded.complete for decoded in child_evidence)
     cost = own.ledger_cost_usd
     unknown = (cost is None, cost_unknown, own.cost_unknown, children_unknown)
     return {

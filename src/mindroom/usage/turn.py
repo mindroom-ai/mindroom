@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from mindroom.budgets.pricing import model_prices
 from mindroom.delegation.cost import merge_by_key, stored_by_id
 from mindroom.llm.runs import PROVIDER_CALLS_INCOMPLETE, TeamRunRecord
-from mindroom.llm.usage import RunMetrics, team_run_usage
+from mindroom.llm.usage import Decoded, RunMetrics, team_run_usage
 from mindroom.providers.identity import model_identity
 from mindroom.run_metadata_keys import (
     CONTINUED_RUNS_METADATA_KEY,
@@ -20,10 +20,10 @@ from mindroom.run_metadata_keys import (
 from mindroom.usage.settlement import price_run_usage
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Mapping, Sequence
 
     from mindroom.config.main import Config
-    from mindroom.llm.runs import AnyRunRecord, RunRecord
+    from mindroom.llm.runs import AnyRunRecord, ProviderCalls, RunRecord
     from mindroom.llm.usage import ProviderCall
 
 __all__ = [
@@ -109,13 +109,21 @@ def carry_usage(record: AnyRunRecord) -> dict[str, RunMetrics]:
     return legs
 
 
-def carry_provider_calls(record: AnyRunRecord) -> tuple[ProviderCall, ...]:
+def carry_provider_calls(record: AnyRunRecord) -> Decoded[ProviderCalls]:
     """Carry predecessor and current-leg snapshots into a replacement run, without changing their stored ownership."""
-    return tuple(_calls(record, (record, *turn_members(record))))
+    return _turn_calls(record, (record, *turn_members(record)))
 
 
-def _calls(record: AnyRunRecord, runs: Sequence[AnyRunRecord]) -> Iterable[ProviderCall]:
-    return chain(record.prior_provider_calls, *(run.provider_calls for run in runs))
+def _own_calls_complete(run: AnyRunRecord) -> bool:
+    return (run.metadata or {}).get(PROVIDER_CALLS_INCOMPLETE) is not True
+
+
+def _turn_calls(record: AnyRunRecord, runs: Sequence[AnyRunRecord]) -> Decoded[ProviderCalls]:
+    prior = record.prior_provider_calls
+    return Decoded(
+        tuple(chain(prior.value, *(run.provider_calls for run in runs))),
+        prior.complete and all(map(_own_calls_complete, runs)),
+    )
 
 
 def project_turn_usage(
@@ -138,13 +146,18 @@ def project_turn_usage(
     name = record.model_name or model_name
     configured = config.models.get(name) if name is not None else None
     identity = model_identity(configured) if configured is not None else None
+    evidence = (
+        _turn_calls(record, runs)
+        if scope == "turn"
+        else Decoded(tuple(record.provider_calls), _own_calls_complete(record))
+    )
     cost, unknown, calls = price_run_usage(
         metrics,
-        _calls(record, runs) if scope == "turn" else record.provider_calls,
+        evidence.value,
         model_provider=record.model_provider or (identity.provider if identity else None),
         model_id=record.model or (identity.id if identity else None),
         prices=model_prices(config),
-        attempts_complete=not any((run.metadata or {}).get(PROVIDER_CALLS_INCOMPLETE) is True for run in runs),
+        attempts_complete=evidence.complete,
     )
     elapsed = live_elapsed_seconds if live_elapsed_seconds is not None else (metrics.duration if metrics else None)
     return TurnUsage(metrics, elapsed, cost, unknown, tuple(sorted(calls, key=dispatch_order)))

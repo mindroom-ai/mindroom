@@ -30,6 +30,7 @@ CHILD_CONTEXT_PEAK = "mindroom_child_context_peak"
 PROVIDER_CALLS_INCOMPLETE = "mindroom_provider_calls_incomplete"
 
 type ProviderCalls = tuple[ProviderCall, ...]
+EMPTY_PROVIDER_CALLS: Decoded[ProviderCalls] = Decoded(())
 RUN_LOOP_STOP_REASON = "mindroom_loop_stop_reason"
 RUN_LOOP_STOP_DETAIL = "mindroom_loop_stop_detail"
 _PARTIAL_HANDOFF_SEPARATOR = "\n\nPartial text (not a final answer):\n"
@@ -343,8 +344,8 @@ class _RunRecordCommon:
     # The content a resumed run carried from its pause, set by the resume (``resumed_record``); the loop joins what the
     # model writes since to it. Never stored, so a loaded record has none.
     carried_content: str | None = field(default=None, compare=False, repr=False)
-    # Provider calls from earlier attempts of this turn; transient (never stored, so a loaded record has none).
-    prior_provider_calls: tuple[ProviderCall, ...] = field(default=(), compare=False, repr=False)
+    # Transient evidence from earlier attempts of this turn, separate from the current run's stored integrity.
+    prior_provider_calls: Decoded[ProviderCalls] = field(default=EMPTY_PROVIDER_CALLS, compare=False, repr=False)
 
     @property
     def model_calls_before_resume(self) -> int:
@@ -686,6 +687,7 @@ def run_tool_executions(record: AnyRunRecord) -> list[ToolExecution]:
 __all__ = [
     "CHILD_BUDGET_STOP",
     "CHILD_CONTEXT_PEAK",
+    "EMPTY_PROVIDER_CALLS",
     "PROVIDER_CALLS_INCOMPLETE",
     "RUN_LOOP_STOP_DETAIL",
     "RUN_LOOP_STOP_REASON",

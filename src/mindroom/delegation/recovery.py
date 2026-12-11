@@ -197,7 +197,7 @@ async def read_child_evidence(
                 if earlier is not None and earlier.session_id == session_id:
                     tool_evidence[prior] = earlier.tools or []
         calls = read_child_predecessor_calls(storage, run, retry_as=retry_as)
-        run.prior_provider_calls = calls.value
+        run.prior_provider_calls = calls
         return Decoded(run, current.complete and calls.complete)
 
     try:

@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from mindroom.agent_loop.spec import RunContext
 from mindroom.approval.resume import resume_inputs
 from mindroom.history.native import rebase_resumed_native_history
+from mindroom.llm.runs import EMPTY_PROVIDER_CALLS
 from mindroom.run_storage import persist_into
 from mindroom.teams.runtime import continue_team, run_team
 from mindroom.tool_jobs.consumption import acknowledge_saved_run
@@ -26,8 +27,8 @@ if TYPE_CHECKING:
     from mindroom.history.types import HistoryScope, MidTurnCompactionRequest, PreparedHistoryState, ResolvedReplayPlan
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelRequest
-    from mindroom.llm.runs import TeamRunRecord
-    from mindroom.llm.usage import ProviderCall
+    from mindroom.llm.runs import ProviderCalls, TeamRunRecord
+    from mindroom.llm.usage import Decoded
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
     from mindroom.run_storage import RunStorage, TerminalRecord
     from mindroom.teams.members import BuiltTeam
@@ -62,7 +63,7 @@ class LeaderRun:
         user_id: str | None,
         metadata: dict[str, Any] | None,
         records: TerminalRecord[TeamRunRecord] | None,
-        prior_provider_calls: tuple[ProviderCall, ...] = (),
+        prior_provider_calls: Decoded[ProviderCalls] = EMPTY_PROVIDER_CALLS,
     ) -> AsyncIterator[TeamRunEvent]:
         """Start the leader's run over ``run_input``."""
         return run_team(

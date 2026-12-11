@@ -124,8 +124,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.llm.events import RunEvent
     from mindroom.llm.provider import TurnCompleted
-    from mindroom.llm.runs import AnyRunRecord
-    from mindroom.llm.usage import ProviderCall
+    from mindroom.llm.runs import AnyRunRecord, ProviderCalls
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_jobs.control import JobControl
     from mindroom.tool_system.output_files import ToolOutputFileRequest
@@ -208,7 +207,7 @@ class ChildRunObservation:
     # read here. Another run's loop in this context, such as a turn one of the child's tools runs, never replaces it.
     running: RunRecord | None = None
     # Keep the billed predecessor calls priced at approval admission in subsequent cumulative readings.
-    earlier_calls: tuple[ProviderCall, ...] = ()
+    earlier_calls: Decoded[ProviderCalls] | None = None
     # Keep the original chunks for redaction at the listener: a credential can span multiple text deltas.
     activity: str | None = ""
     # The ID the child's turn carries in its hooks and tool calls, also across a continuation that starts a new run.
@@ -687,8 +686,9 @@ async def _read_child_billing(
             return Decoded(response, False)
         retry_as = DelegationPendingError if verify_paused else None
         earlier = read_child_predecessor_calls(store, current.value, retry_as=retry_as)
-        priced = replace(current.value, prior_provider_calls=(*earlier.value, *current.value.prior_provider_calls))
-        return Decoded(priced, current.complete and earlier.complete)
+        prior = current.value.prior_provider_calls
+        merged = Decoded((*earlier.value, *prior.value), earlier.complete and prior.complete)
+        return Decoded(replace(current.value, prior_provider_calls=merged), current.complete and merged.complete)
 
     try:
         with retry_checkpoint_read(DelegationPendingError) if verify_paused else nullcontext():

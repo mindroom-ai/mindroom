@@ -33,7 +33,7 @@ from mindroom.history.request_messages import build_resume_request
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.messages import Message
-from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
+from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RunRecord, RunStatus, TeamRunRecord
 from mindroom.logging_config import get_logger
 from mindroom.teams.delegate_tools import DELEGATION_TOOLS, answer_delegation, delegate_functions
 from mindroom.tool_system.context_bound_streams import callback_event_stream, closing_async_stream
@@ -47,8 +47,8 @@ if TYPE_CHECKING:
     from mindroom.history.tool_output_lookup import ToolOutputReader
     from mindroom.llm.events import RunEvent
     from mindroom.llm.provider import ModelRequest, ReasoningDelta, TextDelta, ToolSpec
-    from mindroom.llm.runs import AnyRunRecord, RunRequirement
-    from mindroom.llm.usage import ProviderCall
+    from mindroom.llm.runs import AnyRunRecord, ProviderCalls, RunRequirement
+    from mindroom.llm.usage import Decoded
     from mindroom.teams.delegate_tools import MemberRunner
     from mindroom.teams.spec import MemberBuild, TeamMember, TeamSpec
 
@@ -83,7 +83,7 @@ def run_team(
     request_template: ModelRequest,
     on_usage_updated: TeamUsageHook | None = None,
     member_tool_output_readers: dict[str, ToolOutputReader] | None = None,
-    prior_provider_calls: tuple[ProviderCall, ...] = (),
+    prior_provider_calls: Decoded[ProviderCalls] = EMPTY_PROVIDER_CALLS,
 ) -> AsyncIterator[TeamRunEvent]:
     """Run one team turn: the leader's system messages, then ``run_input`` as the history subsystem built it.
 

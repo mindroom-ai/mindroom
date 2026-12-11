@@ -107,15 +107,23 @@ class BillableEvidence:
         if not self.attempts_complete:
             return (), False
         pieces = tuple(self.pieces())
-        by_model = _totals_by_model(pieces)
-        if not pieces or by_model != dict(self.models) or sum(by_model.values(), _ZERO) != self.totals:
+        if not self._reconciles(pieces):
+            # The dated view can still reconcile independently using the retained request snapshots.
+            if self._reconciles(self.dated_totals):
+                return tuple(filter(_exportable_request, self.dated_totals)), False
             return (), False
         complete_attempts = tuple(attempt for attempt in self.attempts if not attempt.partial)
         eligible = chain(chain.from_iterable(attempt.pieces for attempt in complete_attempts), self.residual)
-        requests = tuple(
-            p for p in eligible if p.boundary == "request" and p.created_at is not None and "unknown" not in p.model
-        )
+        requests = tuple(filter(_exportable_request, eligible))
         return requests, len(requests) == len(pieces) and len(complete_attempts) == len(self.attempts)
+
+    def _reconciles(self, pieces: Sequence[BillablePiece]) -> bool:
+        by_model = _totals_by_model(pieces)
+        return bool(pieces) and by_model == dict(self.models) and sum(by_model.values(), _ZERO) == self.totals
+
+
+def _exportable_request(piece: BillablePiece) -> bool:
+    return piece.boundary == "request" and piece.created_at is not None and "unknown" not in piece.model
 
 
 def usage_model_key(provider: str | None, model: str | None) -> ModelKey:

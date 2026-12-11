@@ -968,6 +968,43 @@ def test_live_and_scans_keep_attempts_alongside_logical_usage(
     assert report.request_coverage.unavailable_sources == 1
 
 
+def test_reconciled_retained_request_exports_beside_extra_interrupted_spend(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _config()
+    config.models["astra"].pricing = ModelPricing(input=1, output=2)
+    paths = _paths(tmp_path)
+    key = (_provider(config, tmp_path, "astra"), "gpt-6-astra")
+    run = _requested_run("mixed", (NOW, key, 100))
+    completed = ProviderCall(
+        provider_attempt_id="first",
+        provider=key[0],
+        model_id=key[1],
+        outcome="completed",
+        started_at=NOW.timestamp() - 2,
+        duration_ms=2_000,
+        tokens=TokenCounts(**_counters(100)),
+    )
+    interrupted = replace(
+        completed,
+        provider_attempt_id="second",
+        outcome="interrupted",
+        started_at=NOW.timestamp() + 1,
+        tokens=TokenCounts(**_counters(50)),
+    )
+    _wire(monkeypatch, {_source(): (replace(run, provider_calls=(completed, interrupted)),)})
+
+    assert collect_monthly_spend(config, paths, NOW, model_prices(config)).spend_usd == {
+        ALICE: pytest.approx(0.000224),
+    }
+    report = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True)
+    (request,) = report.request_breakdown
+    assert (request.created_at, request.totals) == (NOW.timestamp(), completed.tokens)
+    assert report.request_coverage is not None
+    assert report.request_coverage.unavailable_sources == 1
+
+
 def test_equal_sized_dispatches_keep_their_own_completion_dates(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

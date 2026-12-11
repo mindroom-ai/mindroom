@@ -71,7 +71,7 @@ from mindroom.llm.messages import Message, is_parent_steering_message, wake_prom
 from mindroom.llm.prompt_cache import PromptCachePolicy
 from mindroom.llm.provider import ReasoningDelta, TextDelta
 from mindroom.llm.request_context import RequestAttribution, bind_llm_request_log_context
-from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RunRecord, RunStatus
 from mindroom.logging_config import get_logger
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks, offered_tool_output_version
 from mindroom.memory.entrypoint_snapshots import ConversationRef, entrypoint_snapshot_path
@@ -158,8 +158,8 @@ if TYPE_CHECKING:
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.llm.events import RunEvent
     from mindroom.llm.provider import ModelProvider, ModelRequest, ModelSelected
-    from mindroom.llm.runs import AnyRunRecord, ToolExecution
-    from mindroom.llm.usage import ProviderCall
+    from mindroom.llm.runs import AnyRunRecord, ProviderCalls, ToolExecution
+    from mindroom.llm.usage import Decoded
     from mindroom.media_inputs import MediaInputs
     from mindroom.owner_run_options import OwnerRunEffects
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
@@ -272,7 +272,7 @@ class _AgentAttempt:
     stream_state: _StreamingAttemptState
     # The metadata its run's record stores, including prior attempts' usage and workflow attribution when present.
     metadata: dict[str, Any] | None
-    prior_provider_calls: tuple[ProviderCall, ...] = ()
+    prior_provider_calls: Decoded[ProviderCalls] = EMPTY_PROVIDER_CALLS
 
     def preflight_record(self) -> RunRecord:
         """Expose carried usage without claiming this attempt sent a request."""

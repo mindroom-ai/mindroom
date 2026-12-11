@@ -418,7 +418,7 @@ async def test_approval_refuses_malformed_checkpoint_provider_calls(
     assert evidence.value is not None
     assert not evidence.complete
     if request_tokens is not None:
-        owned_calls = evidence.value.prior_provider_calls if predecessor else evidence.value.provider_calls
+        owned_calls = evidence.value.prior_provider_calls.value if predecessor else evidence.value.provider_calls
         [call] = [call for call in owned_calls if call.request_tokens == ()]
         assert call.tokens == usage(50_000, 0).tokens
 

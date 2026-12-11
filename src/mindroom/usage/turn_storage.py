@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from mindroom.llm.runs import TeamRunRecord
+from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, TeamRunRecord
+from mindroom.llm.usage import Decoded
 from mindroom.logging_config import get_logger
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.usage.turn import predecessor_run_ids
@@ -12,8 +13,7 @@ from mindroom.usage.turn import predecessor_run_ids
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
-    from mindroom.llm.runs import AnyRunRecord
-    from mindroom.llm.usage import ProviderCall
+    from mindroom.llm.runs import AnyRunRecord, ProviderCalls
     from mindroom.session_storage.store import ConversationStore
 
 __all__ = ["prior_approval_provider_calls", "prior_provider_calls"]
@@ -21,10 +21,10 @@ __all__ = ["prior_approval_provider_calls", "prior_provider_calls"]
 logger = get_logger(__name__)
 
 
-async def prior_approval_provider_calls(record: AnyRunRecord, store: ConversationStore) -> tuple[ProviderCall, ...]:
+async def prior_approval_provider_calls(record: AnyRunRecord, store: ConversationStore) -> Decoded[ProviderCalls]:
     """Recover a paused turn's spent attempts, not other turns' sends in the session."""
     if record.parent_run_id is not None or (session_id := record.session_id) is None:
-        return ()
+        return EMPTY_PROVIDER_CALLS
     return await prior_provider_calls(
         lambda: store,
         session_id,
@@ -39,12 +39,12 @@ async def prior_provider_calls(
     metadata: Mapping[str, Any] | None,
     *,
     include_members: bool,
-) -> tuple[ProviderCall, ...]:
+) -> Decoded[ProviderCalls]:
     """Read usable attempts from a turn's named predecessors in dispatch order."""
     try:
         if not (spent := predecessor_run_ids(metadata)):
-            return ()
-        calls = await run_session_storage_operation(
+            return EMPTY_PROVIDER_CALLS
+        return await run_session_storage_operation(
             store,
             lambda opened: opened.run_provider_calls(
                 session_id,
@@ -55,6 +55,4 @@ async def prior_provider_calls(
         )
     except Exception:
         logger.exception("prior_provider_calls_unavailable", session_id=session_id)
-        return ()
-    else:
-        return calls.value
+        return Decoded((), False)

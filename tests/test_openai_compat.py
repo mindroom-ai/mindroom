@@ -97,7 +97,7 @@ from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelIdentity, ModelRequest, StreamEvent, TextDelta, TurnCompleted
 from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
-from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics, TokenCounts
+from mindroom.llm.usage import Decoded, MessageMetrics, ProviderCall, RunMetrics, TokenCounts
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.memory.functions import MemoryPromptParts
 from mindroom.prompt_message_tags import render_msg_tag
@@ -2918,7 +2918,7 @@ async def test_detached_team_finishes_budget_with_only_a_complete_quote(partial:
         status=RunStatus.completed,
         content="Done.",
         metadata=with_prior_usage(None, {"prior-run": spent}),
-        prior_provider_calls=(prior,),
+        prior_provider_calls=Decoded((prior,)),
         provider_calls=[
             replace(prior, provider_attempt_id="uncertain", outcome="interrupted", cost_usd=None, tokens=None),
         ]

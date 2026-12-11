@@ -51,7 +51,15 @@ from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.messages import Message, is_context_gauge_message, is_continuation_notice, system_text
 from mindroom.llm.provider import TextDelta, ToolCallReady
-from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, ToolExecution, provider_calls_from_dicts
+from mindroom.llm.runs import (
+    PROVIDER_CALLS_INCOMPLETE,
+    RunRecord,
+    RunRequirement,
+    RunStatus,
+    ToolExecution,
+    decode_provider_calls,
+    provider_calls_from_dicts,
+)
 from mindroom.llm.usage import MessageMetrics, RunMetrics, TokenCounts
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnMode
@@ -1831,7 +1839,7 @@ async def test_a_resume_leaves_its_conversation_s_memory_copy_s_idle_time_alone(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("before", ["empty_retry", "model_switch"])
-@pytest.mark.parametrize("after", ["answered", "continued"])
+@pytest.mark.parametrize("after", ["answered", "continued", "continued-with-incomplete-pause"])
 async def test_an_approved_reply_publishes_the_usage_of_the_attempt_its_turn_spent_before_the_pause(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1852,7 +1860,7 @@ async def test_an_approved_reply_publishes_the_usage_of_the_attempt_its_turn_spe
         else _continue_call("spent", usage(100, 5), model_name="alternate")
     )
     resumed = [answer("Done.", usage(30, 3))]
-    if after == "continued":
+    if after != "answered":
         resumed = [_continue_call("continue", usage(20, 2)), *resumed]
     model = pipeline_provider(_CheckedModel([spent, _add("approved", 10, 1), *resumed]))
     install_model_providers(monkeypatch, {"default": model, "alternate": model})
@@ -1860,6 +1868,8 @@ async def test_an_approved_reply_publishes_the_usage_of_the_attempt_its_turn_spe
     with tool_runtime_context(turn_tool_context(config, paths, identity)):
         paused = await _paused_turn(config, paths, identity, "Add them.", show_tool_calls=False)
     storage = create_session_storage("general", config, paths, execution_identity=identity)
+    if after == "continued-with-incomplete-pause":
+        assert storage.patch_run_metadata(paused.session_id, paused.run_id, {PROVIDER_CALLS_INCOMPLETE: True})
     persisted = storage.get_run(paused.run_id)
     assert isinstance(persisted, RunRecord)
     [pre_pause] = persisted.provider_calls
@@ -1912,6 +1922,9 @@ async def test_an_approved_reply_publishes_the_usage_of_the_attempt_its_turn_spe
     assert len(attempt_ids) == len(set(attempt_ids)) == len(predecessors) + 1 + len(resumed)
     for record in storage.list_runs(identity.session_id):
         assert all(call.run_id == record.run_id for call in record.provider_calls)
+    if after == "continued-with-incomplete-pause":
+        [replacement] = usage_rows(storage, telemetry.run.run_id)
+        assert decode_provider_calls(replacement).complete
 
 
 @pytest.mark.asyncio

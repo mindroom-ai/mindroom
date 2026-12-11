@@ -62,7 +62,7 @@ from mindroom.llm.messages import (
     is_queued_notice_message,
     is_standing_turn_context,
 )
-from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
+from mindroom.llm.runs import PROVIDER_CALLS_INCOMPLETE, RunRecord, RunStatus, TeamRunRecord
 from mindroom.logging_config import get_logger
 from mindroom.run_metadata_keys import (
     AI_RUN_METADATA_KEY,
@@ -111,7 +111,7 @@ logger = get_logger(__name__)
 
 # Run metadata keys holding usage that belongs to the run whose record holds them, which a run seeded from it drops.
 _PRIOR_USAGE_KEYS = (PRIOR_USAGE_RUN_METADATA_KEY, PRIOR_USAGE_BY_RUN_METADATA_KEY)
-_RUN_USAGE_METADATA_KEYS = frozenset({COMPACTED_REQUESTS_METADATA_KEY, *_PRIOR_USAGE_KEYS})
+_RUN_USAGE_METADATA_KEYS = frozenset({COMPACTED_REQUESTS_METADATA_KEY, PROVIDER_CALLS_INCOMPLETE, *_PRIOR_USAGE_KEYS})
 
 
 @dataclass
@@ -379,7 +379,7 @@ def without_run_usage(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
     """Return a run's metadata for seeding a new run, without the usage and prepared context that belong to that run.
 
     That is the usage of the requests its mid-turn folds carried out of its messages, the usage its turn spent before
-    it (``with_prior_usage``), and the prepared context it published, which the new run publishes for its own request.
+    it (``with_prior_usage``), its provider-call integrity marker, and the prepared context it published.
     """
     if metadata is None:
         return None

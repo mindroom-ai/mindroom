@@ -46,7 +46,7 @@ from mindroom.llm.errors import QUOTA_EXHAUSTED, ModelOutputLimitError, Provider
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.messages import wake_prompt_event
 from mindroom.llm.request_context import bind_llm_request_log_context
-from mindroom.llm.runs import RunRequirement, RunStatus, ToolExecution
+from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RunRequirement, RunStatus, ToolExecution
 from mindroom.logging_config import get_logger
 from mindroom.owner_run_options import owner_run_metadata
 from mindroom.run_metadata_keys import (
@@ -91,8 +91,8 @@ if TYPE_CHECKING:
     from mindroom.llm.events import ReportedCall
     from mindroom.llm.messages import Message
     from mindroom.llm.request_context import RequestAttribution
-    from mindroom.llm.runs import AnyRunRecord
-    from mindroom.llm.usage import ProviderCall, RunMetrics
+    from mindroom.llm.runs import AnyRunRecord, ProviderCalls
+    from mindroom.llm.usage import Decoded, RunMetrics
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.media_inputs import MediaInputs
     from mindroom.owner_run_options import OwnerRun
@@ -525,7 +525,7 @@ class TurnSinks:
     subagent_cost: SubagentCost | None = None
     # Receives live provisional io.mindroom.ai_run updates for the reply owning this top-level turn.
     live_ai_run: ReplyAiRunProgress | None = None
-    prior_provider_calls: tuple[ProviderCall, ...] = ()
+    prior_provider_calls: Decoded[ProviderCalls] = EMPTY_PROVIDER_CALLS
     model_call_budget: ModelCallBudget | None = None
     loop_control: TurnLoopControl | None = None
     inline_tool_approval: InlineToolApproval | None = None
@@ -595,7 +595,7 @@ class TurnRunState:
     # another; a replay's holds the attempts a restart cut short too.
     prior_completed_tools: tuple[ToolTraceEntry, ...] = ()
     prior_usage: dict[str, RunMetrics] = field(default_factory=dict)
-    prior_provider_calls: tuple[ProviderCall, ...] = ()
+    prior_provider_calls: Decoded[ProviderCalls] = EMPTY_PROVIDER_CALLS
     model_call_budget: ModelCallBudget | None = None
     continuation_count: int = 0
     empty_response_retried: bool = False

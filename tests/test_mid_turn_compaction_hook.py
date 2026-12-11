@@ -38,7 +38,7 @@ from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.messages import CONTEXT_GAUGE_KEY, Message, is_compaction_status_message, is_context_gauge_message
 from mindroom.llm.provider import DeferredTools, ModelIdentity, ModelRequest, NativeCompactionReplay, TurnCompleted
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
-from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics, TokenCounts
+from mindroom.llm.usage import Decoded, MessageMetrics, ProviderCall, RunMetrics, TokenCounts
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.identity import model_identity
@@ -971,7 +971,7 @@ async def test_own_turn_quote_agrees_after_retry_switch_resume_and_fold(
             },
         ),
         # A newer checkpoint repeats the same dispatch, not a second billed request.
-        prior_provider_calls=(replace(empty, cost_usd=0.01), switched, empty),
+        prior_provider_calls=Decoded((replace(empty, cost_usd=0.01), switched, empty)),
     )
     record = resumed_record(paused)
     record.metrics = metrics(paused_call, resumed_call, duration=7.0)
