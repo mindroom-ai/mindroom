@@ -83,7 +83,7 @@ Set `defaults.compaction: null` or `enabled: false` to turn compaction off every
 
 `model` and `fallback_model` must name entries under `models:` that define `context_window`; otherwise config validation fails with `Compaction model references unknown models: ...` or `Explicit compaction model references require a model with context_window: ...`.
 If no explicit fallback succeeds, compaction tries the active model if it has enough context for summary input.
-Compaction skips duplicate provider/model targets, and a successful fallback handles the remaining chunks.
+Compaction skips duplicate provider/model targets, and a successful compaction fallback handles the remaining chunks.
 
 Text compaction needs more than 2,000 tokens of summary input after `reserve_tokens` and prompt overhead are subtracted from the summary model's `context_window`.
 With the default `reserve_tokens`, a summary model with a context window of roughly 10,000 tokens or less cannot compact; lower `reserve_tokens` to make it work.
