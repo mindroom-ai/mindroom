@@ -92,6 +92,14 @@ def _validated_service(service: str) -> str:
     return validated
 
 
+def _editable_service(service: str) -> str:
+    service = _validated_service(service)
+    if service.casefold() == "desktop":
+        msg = "Desktop credentials are managed by Desktop pairing. Use /desktop in the agent chat."
+        raise HTTPException(status_code=400, detail=msg)
+    return service
+
+
 def _save_service(access: _DashboardCredentialAccess, service: str) -> str:
     """Return the service to write, storing new env-var-named provider keys under the canonical provider.
 
@@ -307,7 +315,7 @@ async def set_credentials(
     agent_name: str | None = None,
 ) -> dict[str, str]:
     """Set multiple credentials for a service."""
-    service = _validated_service(service)
+    service = _editable_service(service)
     reject_oauth_credentials_document(payload.credentials)
     access = _DashboardCredentialAccess.resolve(
         http_request,
@@ -358,6 +366,7 @@ def save_dashboard_api_key(
     agent_name: str | None = None,
 ) -> str:
     """Save one UI-sourced API key through the dashboard credential access rules and return the stored service."""
+    service = _editable_service(service)
     access = _DashboardCredentialAccess.resolve(
         http_request,
         agent_name=agent_name,
@@ -480,7 +489,7 @@ async def delete_credentials(
     agent_name: str | None = None,
 ) -> dict[str, str]:
     """Delete all credentials for a service."""
-    service = _validated_service(service)
+    service = _editable_service(service)
     access = _DashboardCredentialAccess.resolve(
         request,
         agent_name=agent_name,
@@ -515,7 +524,7 @@ async def copy_credentials(
     agent_name: str | None = None,
 ) -> dict[str, str]:
     """Copy credentials from one service to another."""
-    service = _validated_service(service)
+    service = _editable_service(service)
     source_service = _validated_service(source_service)
     access = _DashboardCredentialAccess.resolve(
         request,

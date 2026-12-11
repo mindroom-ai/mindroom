@@ -7875,6 +7875,7 @@ depends_on = []
 visibility = [
     "mindroom.matrix.http_receiver",
     "mindroom.desktop.configuration",
+    "mindroom.desktop.credentials",
     "mindroom.desktop.native_config",
     "mindroom.cli.desktop",
     "mindroom.custom_tools.browser",
@@ -7950,6 +7951,10 @@ depends_on = [
 [[modules]]
 path = "mindroom.desktop.credentials"
 depends_on = [
+    "mindroom.desktop.pairing",
+    "mindroom.desktop.protocol",
+    "mindroom.file_locks",
+    "mindroom.matrix.device_identity",
     "mindroom.credentials.manager",
     "mindroom.desktop.configuration",
     "mindroom.tool_system.worker_routing",
@@ -8045,6 +8050,7 @@ visibility = ["mindroom.orchestration.bot_receivers"]
 [[modules]]
 path = "mindroom.desktop.pairing_client"
 depends_on = [
+    "mindroom.desktop.native_protocol",
     "mindroom.desktop.transport",
     "mindroom.desktop.protocol",
     "mindroom.desktop.session",
@@ -13202,9 +13208,9 @@ from = ["mindroom.mcp.toolkit"]
 
 [[interfaces]]
 expose = [
-    "delete_desktop_credentials",
     "load_desktop_credentials",
-    "save_desktop_credentials",
+    "mutate_desktop_computer",
+    "pair_desktop_computer",
 ]
 from = ["mindroom.desktop.credentials"]
 visibility = [

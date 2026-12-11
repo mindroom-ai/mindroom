@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 
@@ -18,6 +18,7 @@ from mindroom.credentials.manager import CredentialsManager
 from mindroom.custom_tools import desktop_shell as desktop_shell_mod
 from mindroom.custom_tools.desktop import DesktopTools
 from mindroom.desktop.client import DesktopRequestError
+from mindroom.desktop.configuration import DesktopComputer
 from mindroom.desktop.media import DesktopMediaError
 from mindroom.desktop.protocol import (
     DESKTOP_SHELL_PROTOCOL_VERSION,
@@ -29,6 +30,7 @@ from mindroom.desktop.protocol import (
 from mindroom.desktop.shell import DesktopShell
 from mindroom.desktop.shell_actions import execute_shell
 from mindroom.llm.provider import ToolSpec
+from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.matrix.olm_to_device import OlmToDeviceError
 from mindroom.shell.background_scope import shell_background_scope
 from mindroom.shell.policy import shell_call_timeout, shell_job_wait_seconds
@@ -45,6 +47,12 @@ from tests.desktop_helpers import ALICE
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
     from pathlib import Path
+
+
+_COMPUTER = DesktopComputer.from_legacy_pin(
+    PinnedMatrixDevice("@desktop:example.org", "DESKTOP", "fingerprint"),
+).receipt()
+_SELECTOR = _COMPUTER["selector"]
 
 
 def _target() -> ResolvedWorkerTarget:
@@ -232,7 +240,7 @@ async def test_pre_start_validation_refuses_with_not_started_metadata(
     assert isinstance(result, str)
     assert result.startswith("Error:")
     assert expected_error in result
-    assert metadata == {"not_started": True}
+    assert metadata == {"not_started": True, "computer": _COMPUTER}
     assert recorded == []
 
 
@@ -283,7 +291,7 @@ async def test_fast_completion_argv_normalization_cwd_split_stderr_and_tail(monk
         "[Showing the last 2 of 3 stderr lines. Pass a larger tail, or narrow the command.]\n"
         "c\nd\nStderr:\nw2\nw3"
     )
-    assert meta1 == {"exit_code": 0}
+    assert meta1 == {"exit_code": 0, "computer": _COMPUTER}
     assert recorded[0][0].action == "run_shell"
     assert recorded[0][0].parameters == {
         "command": "git commit -m 'hello world'",
@@ -297,8 +305,8 @@ async def test_fast_completion_argv_normalization_cwd_split_stderr_and_tail(monk
     # Non-zero exit includes exit code first and preserves ALL stderr regardless of tail.
     with structured_tool_result() as meta2:
         res2 = await tool.run_desktop_shell("make test", tail=1, kill_after=1)
-    assert res2 == "Exit code 2\nOutput:\npartial\nStderr:\nboom\ndetail"
-    assert meta2 == {"exit_code": 2}
+    assert res2 == f"[{_SELECTOR}] Exit code 2\nOutput:\npartial\nStderr:\nboom\ndetail"
+    assert meta2 == {"exit_code": 2, "computer": _COMPUTER}
     assert recorded[1][0].parameters == {
         "command": "make test",
         "timeout_seconds": 1,
@@ -433,7 +441,7 @@ async def test_outdated_helper_parameter_rejection_returns_clear_update_error(
     assert result.startswith("Error:")
     assert "outdated" in result
     assert "update the desktop helper" in result
-    assert meta == {"not_started": True}
+    assert meta == {"not_started": True, "computer": _COMPUTER}
     assert len(recorded) == 1
     assert recorded[0][0].action == "run_shell"
     assert recorded[0][0].parameters == {
@@ -613,9 +621,9 @@ async def test_timeout_escalates_from_sigterm_to_sigkill_and_drains_final_output
         result = await tool.run_desktop_shell("trap '' TERM; sleep 60", kill_after=0.05)
 
     assert isinstance(result, str)
-    assert result.startswith("Stopped after 0.05s.")
+    assert result.startswith(f"[{_SELECTOR}] Stopped after 0.05s.")
     assert "started\nfinal" in result
-    assert meta == {"exit_code": -9}
+    assert meta == {"exit_code": -9, "computer": _COMPUTER}
     kills = [cmd.parameters for cmd, _ in recorded if cmd.action == "kill_shell"]
     assert kills == [{"handle": "shell:stubborn"}, {"handle": "shell:stubborn", "force": True}]
 
@@ -859,7 +867,7 @@ async def test_end_to_end_run_desktop_shell_through_real_desktop_shell_actions(
             "printf 'before\\n'; printf 'err-detail\\n' >&2; exit 5",
             cwd=str(tmp_path),
         )
-        assert fail == "Exit code 5\nOutput:\nbefore\nStderr:\nerr-detail"
+        assert fail == f"[{_SELECTOR}] Exit code 5\nOutput:\nbefore\nStderr:\nerr-detail"
     finally:
         await shell.close()
 
@@ -1005,10 +1013,10 @@ async def test_failed_attachment_download_preserves_request_id_and_exit_code(
     assert isinstance(res, str)
     assert res.startswith("Error:")
     assert req_id in res
-    assert f'desktop_read(action="request_status", request_id={req_id!r})' in res
+    assert f'desktop_read(action="request_status", request_id={req_id!r}, computer="{_SELECTOR}")' in res
     assert "without re-running" in res
     assert "exit code 3" in res
-    assert meta == {"exit_code": 3}
+    assert meta == {"exit_code": 3, "computer": _COMPUTER}
 
     # Same recovery hint is preserved in error receipt when mindroom_output_path is set.
     workspace = tmp_path / "ws"
@@ -1030,7 +1038,7 @@ async def test_failed_attachment_download_preserves_request_id_and_exit_code(
     )["mindroom_tool_output"]
     req_id2 = recorded2[0][0].request_id
     assert receipt["status"] == "error"
-    assert f'desktop_read(action="request_status", request_id={req_id2!r})' in receipt["error"]
+    assert f'desktop_read(action="request_status", request_id={req_id2!r}, computer="{_SELECTOR}")' in receipt["error"]
     assert not (workspace / "out.txt").exists()
 
 
@@ -1056,7 +1064,7 @@ async def test_bridge_truncation_notice_on_inline_exit_zero_nonzero_and_timeout(
     res_fail = await tool.run_desktop_shell("noisy-fail")
     assert isinstance(res_fail, str)
     assert res_fail.startswith(
-        "[Desktop shell output exceeded the 10 MiB capture limit; later output was dropped.]\nExit code 2\n",
+        f"[Desktop shell output exceeded the 10 MiB capture limit; later output was dropped.]\n[{_SELECTOR}] Exit code 2\n",
     )
     assert "prefix-fail" in res_fail
     assert "Stderr:\nerr" in res_fail
@@ -1101,7 +1109,7 @@ async def test_bridge_truncation_notice_on_inline_exit_zero_nonzero_and_timeout(
     res_to = await tool_to.run_desktop_shell("noisy-timeout", kill_after=0.05)
     assert isinstance(res_to, str)
     assert res_to.startswith(
-        "[Desktop shell output exceeded the 10 MiB capture limit; later output was dropped.]\nStopped after 0.05s.",
+        f"[Desktop shell output exceeded the 10 MiB capture limit; later output was dropped.]\n[{_SELECTOR}] Stopped after 0.05s.",
     )
 
 
@@ -1119,7 +1127,7 @@ async def test_router_conflict_on_run_shell_reports_not_started(monkeypatch: pyt
         res1 = await tool1.run_desktop_shell("echo hi")
     assert isinstance(res1, str)
     assert res1.startswith("Error:")
-    assert meta1 == {"not_started": True}
+    assert meta1 == {"not_started": True, "computer": _COMPUTER}
 
     def not_started_start(_t: object, _c: DesktopCommand, _to: float) -> DesktopResponse:
         err = DesktopRequestError("router conflict")
@@ -1131,7 +1139,7 @@ async def test_router_conflict_on_run_shell_reports_not_started(monkeypatch: pyt
         res2 = await tool2.run_desktop_shell("echo hi")
     assert isinstance(res2, str)
     assert res2.startswith("Error:")
-    assert meta2 == {"not_started": True}
+    assert meta2 == {"not_started": True, "computer": _COMPUTER}
 
     def conflict_check(_t: object, cmd: DesktopCommand, _to: float) -> DesktopResponse:
         if cmd.action == "run_shell":
@@ -1187,7 +1195,7 @@ async def test_pre_start_errors_do_not_overwrite_mindroom_output_path(
     assert res_invalid.startswith("Error:")
     assert "tail must be a non-negative integer" in res_invalid
     assert "saved_to_file" not in res_invalid
-    assert meta_invalid == {"not_started": True}
+    assert meta_invalid == {"not_started": True, "computer": _COMPUTER}
     assert recorded == []
     assert existing.read_text() == "original-contents"
 
@@ -1198,7 +1206,7 @@ async def test_pre_start_errors_do_not_overwrite_mindroom_output_path(
     assert isinstance(res_no_ctx, str)
     assert res_no_ctx.startswith("Error:")
     assert "saved_to_file" not in res_no_ctx
-    assert meta_no_ctx == {"not_started": True}
+    assert meta_no_ctx == {"not_started": True, "computer": _COMPUTER}
     assert existing.read_text() == "original-contents"
 
 
@@ -1265,8 +1273,8 @@ async def test_helper_enforced_timeout_formats_like_native_and_saves_no_output_f
     tool, recorded = _setup_tool(monkeypatch, helper_timeout_handler)
     with structured_tool_result() as meta:
         res = await tool.run_desktop_shell("sleep 30", kill_after=5)
-    assert res == "Stopped after 5s.\nOutput:\nline1\nline2\nline3\nStderr:\nerr1"
-    assert meta == {"exit_code": -15}
+    assert res == f"[{_SELECTOR}] Stopped after 5s.\nOutput:\nline1\nline2\nline3\nStderr:\nerr1"
+    assert meta == {"exit_code": -15, "computer": _COMPUTER}
     assert recorded[0][0].parameters["max_runtime_seconds"] == 5.0
     assert not any(cmd.action == "kill_shell" for cmd, _ in recorded)
 
@@ -1298,7 +1306,7 @@ async def test_helper_enforced_timeout_formats_like_native_and_saves_no_output_f
         await with_output_files(fn, policy).entrypoint(args="sleep 30", kill_after=5, mindroom_output_path="out.txt"),
     )["mindroom_tool_output"]
     assert receipt["status"] == "error"
-    assert receipt["error"] == "Stopped after 5s. No output file was saved.\nOutput:\npart"
+    assert receipt["error"] == f"[{_SELECTOR}] Stopped after 5s. No output file was saved.\nOutput:\npart"
     assert existing.read_text() == "keep-me"
 
 
@@ -1453,7 +1461,7 @@ async def test_untimed_desktop_shell_in_subagent_gets_default_timeout_while_top_
             result = await tool_sub.run_desktop_shell("sleep 30")
 
     assert isinstance(result, str)
-    assert result.startswith("Stopped after 0.05s.")
+    assert result.startswith(f"[{_SELECTOR}] Stopped after 0.05s.")
     assert "working" in result
     assert recorded_sub[0][0].parameters["max_runtime_seconds"] == 0.05
     assert any(cmd.action == "kill_shell" and cmd.parameters["handle"] == "shell:sub" for cmd, _ in recorded_sub)
@@ -1487,8 +1495,8 @@ async def test_untimed_managed_job_against_outdated_helper_fails_before_executio
 
     assert not executed
     assert isinstance(result, str)
-    assert result == f"Error: {desktop_shell_mod._OUTDATED_HELPER_ERROR}"
-    assert meta == {"not_started": True}
+    assert result == f"Error: [{_SELECTOR}] {desktop_shell_mod._OUTDATED_HELPER_ERROR}"
+    assert meta == {"not_started": True, "computer": _COMPUTER}
     assert len(recorded) == 1
     assert recorded[0][0].parameters == {
         "command": "long-job",
@@ -1508,7 +1516,43 @@ async def test_untimed_managed_job_against_outdated_helper_fails_before_executio
             await with_output_files(fn, policy).entrypoint(args="long-job", mindroom_output_path="untouched.txt"),
         )["mindroom_tool_output"]
     assert not executed
-    assert meta_file == {"not_started": True}
+    assert meta_file == {"not_started": True, "computer": _COMPUTER}
     assert receipt["status"] == "error"
-    assert receipt["error"] == desktop_shell_mod._OUTDATED_HELPER_ERROR
+    assert receipt["error"] == f"[{_SELECTOR}] {desktop_shell_mod._OUTDATED_HELPER_ERROR}"
     assert existing.read_text() == "keep"
+
+
+@pytest.mark.asyncio
+async def test_shell_uses_selected_pin_and_reports_it_without_changing_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ambiguity blocks shell starts; a targeted call keeps its stream bytes and reports the selected device."""
+    reply = _shell_reply(output="stdout\n", stderr="stderr\n", exit_code=0)
+    send = Mock(return_value=reply)
+    tool, recorded = _setup_tool(monkeypatch, send)
+    doc = {
+        "v": 2,
+        "legacy_untargeted_ok": False,
+        "devices": [
+            {
+                "device_user_id": ALICE,
+                "device_id": device,
+                "device_ed25519": "pin",
+                "pairing_ref": ref,
+                "paired_at_ms": 1,
+                "updated_at_ms": 1,
+                "label": name,
+            }
+            for device, ref, name in [("ONE", "first", "Desk"), ("TWO", "second", "Travel")]
+        ],
+    }
+    monkeypatch.setattr("mindroom.custom_tools.desktop.load_desktop_credentials", lambda *_a, **_kw: doc)
+    with structured_tool_result() as blocked:
+        failure = await tool.run_desktop_shell("pwd")
+    assert isinstance(failure, str)
+    assert "computer_required" in failure
+    assert blocked["not_started"] is True
+    assert not recorded
+    with structured_tool_result() as metadata:
+        result = await tool.run_desktop_shell("pwd", computer="travel")
+    assert result == "stdout\nStderr:\nstderr"
+    assert send.call_args.args[0].device_id == "TWO"
+    assert metadata["computer"] == {"selector": "pair:second", "label": "Travel", "hostname": None, "device_id": "TWO"}

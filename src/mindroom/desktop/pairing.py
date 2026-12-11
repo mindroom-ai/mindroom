@@ -7,10 +7,10 @@ import secrets
 import sqlite3
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
-from mindroom.desktop.protocol import desktop_pairing_verification
+from mindroom.desktop.protocol import DesktopPairingMetadata, desktop_pairing_verification
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -48,6 +48,9 @@ class PendingDesktopPairing:
     initiator_device_id: str | None = None
     initiator_ed25519: str | None = None
 
+    metadata: DesktopPairingMetadata = field(default_factory=DesktopPairingMetadata)
+    rotate_pairing_ref: str | None = None
+
     @property
     def claimed(self) -> bool:
         """Return whether an authenticated local device has presented the token."""
@@ -70,6 +73,8 @@ def _pairing_connection(runtime_paths: RuntimePaths) -> Iterator[sqlite3.Connect
     connection = sqlite3.connect(path)
     try:
         path.chmod(0o600)
+        # Serialize additive migrations as well as token claims and consumption.
+        connection.execute("BEGIN IMMEDIATE")
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS desktop_pairings (
@@ -81,12 +86,23 @@ def _pairing_connection(runtime_paths: RuntimePaths) -> Iterator[sqlite3.Connect
                 device_id TEXT,
                 device_ed25519 TEXT,
                 initiator_device_id TEXT,
-                initiator_ed25519 TEXT
+                initiator_ed25519 TEXT,
+                hostname TEXT,
+                platform TEXT,
+                label TEXT,
+                rotate_pairing_ref TEXT
             )
             """,
         )
         existing_columns = {row[1] for row in connection.execute("PRAGMA table_info(desktop_pairings)").fetchall()}
-        for column_name in ("initiator_device_id", "initiator_ed25519"):
+        for column_name in (
+            "initiator_device_id",
+            "initiator_ed25519",
+            "hostname",
+            "platform",
+            "label",
+            "rotate_pairing_ref",
+        ):
             if column_name not in existing_columns:
                 connection.execute(f"ALTER TABLE desktop_pairings ADD COLUMN {column_name} TEXT")
         with connection:
@@ -106,6 +122,7 @@ def create_desktop_pairing(
     agent_name: str,
     initiator_device_id: str | None = None,
     initiator_ed25519: str | None = None,
+    rotate_pairing_ref: str | None = None,
     now: int | None = None,
 ) -> DesktopPairingStart:
     """Create one single-use pairing token bound to requester plus agent."""
@@ -121,16 +138,37 @@ def create_desktop_pairing(
             """
             INSERT INTO desktop_pairings (
                 token_hash, requester_id, agent_name, expires_at,
-                initiator_device_id, initiator_ed25519
-            ) VALUES (?, ?, ?, ?, ?, ?)
+                initiator_device_id, initiator_ed25519, rotate_pairing_ref
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (_token_hash(token), requester_id, agent_name, expires_at, initiator_device_id, initiator_ed25519),
+            (
+                _token_hash(token),
+                requester_id,
+                agent_name,
+                expires_at,
+                initiator_device_id,
+                initiator_ed25519,
+                rotate_pairing_ref,
+            ),
         )
     return DesktopPairingStart(token=token, expires_at=expires_at)
 
 
 def _pending_pairing(
-    row: tuple[str, str, int, str | None, str | None, str | None, str | None, str | None],
+    row: tuple[
+        str,
+        str,
+        int,
+        str | None,
+        str | None,
+        str | None,
+        str | None,
+        str | None,
+        str | None,
+        str | None,
+        str | None,
+        str | None,
+    ],
 ) -> PendingDesktopPairing:
     (
         requester_id,
@@ -141,6 +179,10 @@ def _pending_pairing(
         device_ed25519,
         initiator_device_id,
         initiator_ed25519,
+        hostname,
+        platform,
+        label,
+        rotate_pairing_ref,
     ) = row
     return PendingDesktopPairing(
         requester_id=requester_id,
@@ -151,6 +193,8 @@ def _pending_pairing(
         device_ed25519=device_ed25519,
         initiator_device_id=initiator_device_id,
         initiator_ed25519=initiator_ed25519,
+        metadata=DesktopPairingMetadata(label=label, hostname=hostname, platform=platform),
+        rotate_pairing_ref=rotate_pairing_ref,
     )
 
 
@@ -165,7 +209,7 @@ def _load_pairing(
         """
         SELECT requester_id, agent_name, expires_at,
                device_user_id, device_id, device_ed25519,
-               initiator_device_id, initiator_ed25519
+               initiator_device_id, initiator_ed25519, hostname, platform, label, rotate_pairing_ref
         FROM desktop_pairings WHERE token_hash = ?
         """,
         (_token_hash(token),),
@@ -185,10 +229,12 @@ def claim_desktop_pairing(
     device_id: str,
     device_ed25519: str,
     allowed_requester_ids: tuple[str, ...] | None = None,
+    metadata: DesktopPairingMetadata | None = None,
     now: int | None = None,
 ) -> PendingDesktopPairing:
     """Attach an authenticated device if the pending requester's pairing is still authorized."""
     current_time = int(time.time()) if now is None else now
+    metadata = DesktopPairingMetadata.from_content(metadata.to_content()) if metadata else DesktopPairingMetadata()
     with _pairing_connection(runtime_paths) as connection:
         pending = _load_pairing(connection, token, now=current_time)
         if pending.agent_name != agent_name:
@@ -208,23 +254,21 @@ def claim_desktop_pairing(
         connection.execute(
             """
             UPDATE desktop_pairings
-            SET device_user_id = ?, device_id = ?, device_ed25519 = ?
+            SET device_user_id = ?, device_id = ?, device_ed25519 = ?, hostname = ?, platform = ?, label = ?
             WHERE token_hash = ?
             """,
-            (*new_identity, _token_hash(token)),
+            (*new_identity, metadata.hostname, metadata.platform, metadata.label, _token_hash(token)),
         )
-        return PendingDesktopPairing(
-            requester_id=pending.requester_id,
-            agent_name=pending.agent_name,
-            expires_at=pending.expires_at,
+        return replace(
+            pending,
             device_user_id=device_user_id,
             device_id=device_id,
             device_ed25519=device_ed25519,
-            initiator_device_id=pending.initiator_device_id,
-            initiator_ed25519=pending.initiator_ed25519,
+            metadata=metadata,
         )
 
 
+@contextmanager
 def confirm_desktop_pairing(
     runtime_paths: RuntimePaths,
     *,
@@ -237,39 +281,34 @@ def confirm_desktop_pairing(
     expected_device_id: str | None = None,
     expected_device_ed25519: str | None = None,
     now: int | None = None,
-) -> PendingDesktopPairing:
-    """Return one claimed pairing only in its original requester-agent conversation."""
+) -> Iterator[PendingDesktopPairing]:
+    """Validate a claim and consume its token on successful exit, before roster publication."""
     current_time = int(time.time()) if now is None else now
     with _pairing_connection(runtime_paths) as connection:
         pending = _load_pairing(connection, token, now=current_time)
-    if pending.requester_id != requester_id or pending.agent_name != agent_name:
-        msg = "Desktop pairing code does not belong to this requester and agent."
-        raise DesktopPairingError(msg)
-    initiator = (pending.initiator_device_id, pending.initiator_ed25519)
-    caller = (initiator_device_id, initiator_ed25519)
-    if (any(initiator) or any(caller)) and (None in initiator or caller != initiator):
-        msg = "Desktop pairing must be confirmed from the initiating device."
-        raise DesktopPairingError(msg)
-    if not pending.claimed:
-        msg = "Desktop device has not claimed this pairing code yet."
-        raise DesktopPairingError(msg)
-    if expected_device_id is not None and pending.device_id != expected_device_id:
-        msg = "Desktop pairing device ID does not match the claimed local device."
-        raise DesktopPairingError(msg)
-    if expected_device_ed25519 is not None and pending.device_ed25519 != expected_device_ed25519:
-        msg = "Desktop pairing device key does not match the claimed local device."
-        raise DesktopPairingError(msg)
-    assert pending.device_ed25519 is not None
-    expected_verification = desktop_pairing_verification(token, pending.device_ed25519)
-    if not secrets.compare_digest(verification.upper().encode(), expected_verification.encode()):
-        msg = "Desktop pairing verification does not match the claimed local device."
-        raise DesktopPairingError(msg)
-    return pending
-
-
-def complete_desktop_pairing(runtime_paths: RuntimePaths, *, token: str) -> None:
-    """Consume a token after its scoped Desktop configuration was saved."""
-    with _pairing_connection(runtime_paths) as connection:
+        if pending.requester_id != requester_id or pending.agent_name != agent_name:
+            msg = "Desktop pairing code does not belong to this requester and agent."
+            raise DesktopPairingError(msg)
+        initiator = (pending.initiator_device_id, pending.initiator_ed25519)
+        caller = (initiator_device_id, initiator_ed25519)
+        if (any(initiator) or any(caller)) and (None in initiator or caller != initiator):
+            msg = "Desktop pairing must be confirmed from the initiating device."
+            raise DesktopPairingError(msg)
+        if not pending.claimed:
+            msg = "Desktop device has not claimed this pairing code yet."
+            raise DesktopPairingError(msg)
+        if expected_device_id is not None and pending.device_id != expected_device_id:
+            msg = "Desktop pairing device ID does not match the claimed local device."
+            raise DesktopPairingError(msg)
+        if expected_device_ed25519 is not None and pending.device_ed25519 != expected_device_ed25519:
+            msg = "Desktop pairing device key does not match the claimed local device."
+            raise DesktopPairingError(msg)
+        assert pending.device_ed25519 is not None
+        expected_verification = desktop_pairing_verification(token, pending.device_ed25519)
+        if not secrets.compare_digest(verification.upper().encode(), expected_verification.encode()):
+            msg = "Desktop pairing verification does not match the claimed local device."
+            raise DesktopPairingError(msg)
+        yield pending
         connection.execute("DELETE FROM desktop_pairings WHERE token_hash = ?", (_token_hash(token),))
 
 
@@ -278,7 +317,6 @@ __all__ = [
     "DesktopPairingStart",
     "PendingDesktopPairing",
     "claim_desktop_pairing",
-    "complete_desktop_pairing",
     "confirm_desktop_pairing",
     "create_desktop_pairing",
 ]

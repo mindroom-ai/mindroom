@@ -374,11 +374,12 @@ def test_desktop_setup_logs_in_only_when_needed(
     monkeypatch.setattr(desktop_cli, "desktop_login", login)
     monkeypatch.setattr(desktop_cli, "_claim_pairing", pair)
 
-    result = runner.invoke(desktop_app, _SETUP_ARGS)
+    result = runner.invoke(desktop_app, [*_SETUP_ARGS, "--label", "Travel Mac"])
 
     assert result.exit_code == 0, result.output
     assert login.called is not session_exists
     assert pair.call_args.kwargs["code"] == "short-code"
+    assert pair.call_args.kwargs["label"] == "Travel Mac"
     assert "!desktop confirm short-code VERIFY123" in result.output
 
 

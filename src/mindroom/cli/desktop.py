@@ -391,6 +391,7 @@ def _claim_pairing(
     *,
     runtime_paths: RuntimePaths,
     code: str,
+    label: str | None = None,
     controller_user_id: str,
     controller_device_id: str,
     controller_ed25519: str,
@@ -418,6 +419,7 @@ def _claim_pairing(
                 runtime_paths=runtime_paths,
                 session=session,
                 code=code,
+                label=label,
                 controller_user_id=controller_user_id,
                 controller_device_id=controller_device_id,
                 controller_ed25519=controller_ed25519,
@@ -463,6 +465,7 @@ def desktop_pair(
 @desktop_app.command("setup", rich_help_panel="Set up and run")
 def desktop_setup(
     code: str = _CODE_OPTION,
+    label: str | None = typer.Option(None, "--label", help="Display name for this computer in the agent chat."),
     controller_user_id: str = _CONTROLLER_USER_ID_OPTION,
     controller_device_id: str = _CONTROLLER_DEVICE_ID_OPTION,
     controller_ed25519: str = _CONTROLLER_ED25519_OPTION,
@@ -550,6 +553,7 @@ def desktop_setup(
         verification = _claim_pairing(
             runtime_paths=runtime_paths,
             code=code,
+            label=label,
             controller_user_id=controller_user_id,
             controller_device_id=controller_device_id,
             controller_ed25519=controller_ed25519,
@@ -677,6 +681,7 @@ async def _pair_desktop(
     runtime_paths: RuntimePaths,
     session: DesktopMatrixSession,
     code: str,
+    label: str | None = None,
     controller_user_id: str,
     controller_device_id: str,
     controller_ed25519: str,
@@ -697,6 +702,7 @@ async def _pair_desktop(
             owner,
             controller,
             code=code,
+            label=label,
         )
     finally:
         await owner.close()

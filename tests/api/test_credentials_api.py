@@ -2407,3 +2407,25 @@ def test_credential_edits_compare_the_embedder_of_the_last_config_that_loaded(cl
 
     assert embedder is not None
     assert embedder.config is running
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body"),
+    [
+        ("POST", "/Desktop", {"credentials": {"device_id": "example"}}),
+        ("POST", "/desktop/api-key", {"service": "desktop", "api_key": "fixture"}),
+        ("DELETE", "/desktop", None),
+        ("POST", "/desktop/copy-from/email", None),
+    ],
+)
+def test_dashboard_cannot_modify_managed_desktop_roster(
+    client: TestClient,
+    method: str,
+    path: str,
+    body: dict[str, object] | None,
+) -> None:
+    """Generic writes, API keys, deletions, and copy destinations cannot manage Desktop pairing."""
+    response = client.request(method, f"/api/credentials{path}", json=body)
+    assert response.status_code == 400
+    assert "managed by Desktop pairing" in response.json()["detail"]
+    assert client.get("/api/credentials/list").status_code == 200

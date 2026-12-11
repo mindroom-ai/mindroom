@@ -14,31 +14,36 @@ from mindroom.access_policy import resolve_responder_access
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.authorization import is_sender_allowed_for_responder
 from mindroom.constants import runtime_matrix_homeserver
-from mindroom.credentials.manager import get_runtime_credentials_manager
+from mindroom.credentials.manager import CredentialsUnreadableError, get_runtime_credentials_manager
 from mindroom.desktop.configuration import (
-    DesktopConfigurationStatus,
+    DesktopComputerError,
     desktop_configuration_state,
     desktop_disconnect_error,
     desktop_pairing_error,
     desktop_pairing_owners,
 )
-from mindroom.desktop.credentials import delete_desktop_credentials, save_desktop_credentials
+from mindroom.desktop.credentials import load_desktop_credentials, mutate_desktop_computer, pair_desktop_computer
 from mindroom.desktop.pairing import (
     DesktopPairingError,
     claim_desktop_pairing,
-    complete_desktop_pairing,
-    confirm_desktop_pairing,
     create_desktop_pairing,
 )
 from mindroom.desktop.protocol import (
+    DESKTOP_COMPUTERS_REQUEST_EVENT_TYPE,
+    DESKTOP_COMPUTERS_RESULT_EVENT_TYPE,
+    DESKTOP_DEVICE_UPDATE_CONFIRMED_EVENT_TYPE,
+    DESKTOP_DEVICE_UPDATE_REQUEST_EVENT_TYPE,
     DESKTOP_DISCONNECT_CONFIRMED_EVENT_TYPE,
+    DESKTOP_DISCONNECT_CONFIRMED_V2_EVENT_TYPE,
     DESKTOP_DISCONNECT_REQUEST_EVENT_TYPE,
+    DESKTOP_DISCONNECT_REQUEST_V2_EVENT_TYPE,
     DESKTOP_PAIRING_ACCEPTED_EVENT_TYPE,
     DESKTOP_PAIRING_CLAIM_EVENT_TYPE,
     DESKTOP_PAIRING_CONFIRM_EVENT_TYPE,
     DESKTOP_PAIRING_CONFIRMED_EVENT_TYPE,
     DESKTOP_SETUP_OFFER_EVENT_TYPE,
     DESKTOP_SETUP_REQUEST_EVENT_TYPE,
+    DesktopComputersRequest,
     DesktopDisconnectConfirmed,
     DesktopDisconnectRequest,
     DesktopPairingAccepted,
@@ -46,8 +51,10 @@ from mindroom.desktop.protocol import (
     DesktopPairingConfirm,
     DesktopPairingConfirmed,
     DesktopProtocolError,
+    DesktopRosterResult,
     DesktopSetupOffer,
     DesktopSetupRequest,
+    DesktopTargetedDeviceRequest,
     desktop_pairing_verification,
     event_content,
 )
@@ -67,12 +74,19 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 _UNAVAILABLE_ERROR = "Desktop pairing is temporarily unavailable. Please try again."
+_ROSTER_REPLIES = {
+    DESKTOP_COMPUTERS_REQUEST_EVENT_TYPE: DESKTOP_COMPUTERS_RESULT_EVENT_TYPE,
+    DESKTOP_DISCONNECT_REQUEST_V2_EVENT_TYPE: DESKTOP_DISCONNECT_CONFIRMED_V2_EVENT_TYPE,
+    DESKTOP_DEVICE_UPDATE_REQUEST_EVENT_TYPE: DESKTOP_DEVICE_UPDATE_CONFIRMED_EVENT_TYPE,
+}
+_DISCONNECT_REQUESTS = {DESKTOP_DISCONNECT_REQUEST_EVENT_TYPE, DESKTOP_DISCONNECT_REQUEST_V2_EVENT_TYPE}
 _HANDLED_EVENT_TYPES = frozenset(
     {
         DESKTOP_PAIRING_CLAIM_EVENT_TYPE,
         DESKTOP_SETUP_REQUEST_EVENT_TYPE,
         DESKTOP_PAIRING_CONFIRM_EVENT_TYPE,
         DESKTOP_DISCONNECT_REQUEST_EVENT_TYPE,
+        *_ROSTER_REPLIES,
     },
 )
 
@@ -103,7 +117,7 @@ class _DesktopPairingReceiver:
             return False
         if config.generated_agent_owners(self.agent_name) is None:
             return self._is_shared_sender_authorized(sender_id, config)
-        if event_type == DESKTOP_DISCONNECT_REQUEST_EVENT_TYPE:
+        if event_type in _DISCONNECT_REQUESTS:
             return True  # Former owners can still revoke their own credentials.
         owners = await asyncio.to_thread(desktop_pairing_owners, config, self.agent_name, self.runtime_paths)
         return sender_id in (owners or ())
@@ -168,7 +182,13 @@ class _DesktopPairingReceiver:
         return True
 
     async def _reply_setup_error(self, target: PinnedMatrixDevice, nonce: str, error: str) -> bool:
-        offer = DesktopSetupOffer(nonce=nonce, agent_name=self.agent_name, eligible=False, error=error)
+        offer = DesktopSetupOffer(
+            nonce=nonce,
+            agent_name=self.agent_name,
+            eligible=False,
+            error=error,
+            multi_computer=True,
+        )
         return await self._send_reply(
             target,
             event_type=DESKTOP_SETUP_OFFER_EVENT_TYPE,
@@ -242,6 +262,8 @@ class _DesktopPairingReceiver:
             await self._handle_pairing_confirm(event, target)
         elif event.type == DESKTOP_DISCONNECT_REQUEST_EVENT_TYPE:
             await self._handle_disconnect_request(event, target)
+        else:
+            await self._handle_roster_request(event, target)
 
     async def _handle_pairing_claim(self, event: AuthenticatedToDeviceEvent, target: PinnedMatrixDevice) -> None:
         try:
@@ -264,6 +286,7 @@ class _DesktopPairingReceiver:
                 device_id=target.device_id,
                 device_ed25519=target.ed25519,
                 allowed_requester_ids=owners,
+                metadata=claim.metadata,
             )
 
         try:
@@ -324,6 +347,7 @@ class _DesktopPairingReceiver:
             nonce=request.nonce,
             agent_name=self.agent_name,
             eligible=True,
+            multi_computer=True,
             homeserver=homeserver,
             user_id=target.user_id,
             code=pairing.token,
@@ -347,57 +371,22 @@ class _DesktopPairingReceiver:
             await self._reply_pairing_confirmed(target, confirm.nonce, ok=False, error=error)
             return
         try:
-            pending = await asyncio.to_thread(
-                confirm_desktop_pairing,
+            await asyncio.to_thread(
+                pair_desktop_computer,
                 self.runtime_paths,
                 token=confirm.token,
                 requester_id=target.user_id,
                 agent_name=self.agent_name,
                 verification=confirm.verification,
-                initiator_device_id=target.device_id,
-                initiator_ed25519=target.ed25519,
-                expected_device_id=confirm.device_id,
-                expected_device_ed25519=confirm.device_ed25519,
+                initiator=target,
+                expected=(confirm.device_id, confirm.device_ed25519),
+                metadata=confirm.metadata,
             )
-        except DesktopPairingError as exc:
+        except ValueError as exc:
             logger.warning("desktop_pairing_confirm_rejected", agent=self.agent_name, reason=str(exc))
             await self._reply_pairing_confirmed(target, confirm.nonce, ok=False, error=str(exc))
             return
-        except sqlite3.Error:
-            logger.exception("desktop_pairing_confirm_db_error", agent=self.agent_name)
-            await self._reply_pairing_confirmed(target, confirm.nonce, ok=False, error=_UNAVAILABLE_ERROR)
-            return
-
-        assert pending.device_user_id is not None
-        assert pending.device_id is not None
-        assert pending.device_ed25519 is not None
-        credentials: dict[str, object] = {
-            "device_user_id": pending.device_user_id,
-            "device_id": pending.device_id,
-            "device_ed25519": pending.device_ed25519,
-        }
-        state = desktop_configuration_state(credentials)
-        if state.status is not DesktopConfigurationStatus.READY:
-            await self._reply_pairing_confirmed(
-                target,
-                confirm.nonce,
-                ok=False,
-                error=state.error or "Claimed Desktop device identity is invalid.",
-            )
-            return
-
-        def _save_and_complete() -> None:
-            save_desktop_credentials(
-                get_runtime_credentials_manager(self.runtime_paths),
-                credentials,
-                requester_id=target.user_id,
-                agent_name=self.agent_name,
-            )
-            complete_desktop_pairing(self.runtime_paths, token=confirm.token)
-
-        try:
-            await asyncio.to_thread(_save_and_complete)
-        except (OSError, ValueError, sqlite3.Error):
+        except (CredentialsUnreadableError, OSError, sqlite3.Error):
             logger.exception("desktop_pairing_confirm_save_error", agent=self.agent_name)
             await self._reply_pairing_confirmed(target, confirm.nonce, ok=False, error=_UNAVAILABLE_ERROR)
             return
@@ -423,17 +412,86 @@ class _DesktopPairingReceiver:
             return
         try:
             await asyncio.to_thread(
-                delete_desktop_credentials,
+                mutate_desktop_computer,
                 get_runtime_credentials_manager(self.runtime_paths),
                 requester_id=target.user_id,
                 agent_name=self.agent_name,
+                target=None,
             )
-        except (OSError, ValueError) as exc:
+        except ValueError as exc:
             logger.exception("desktop_disconnect_error", agent=self.agent_name)
             await self._reply_disconnect_confirmed(target, request.nonce, ok=False, error=str(exc))
             return
+        except (CredentialsUnreadableError, OSError):
+            logger.exception("desktop_disconnect_error", agent=self.agent_name)
+            await self._reply_disconnect_confirmed(target, request.nonce, ok=False, error=_UNAVAILABLE_ERROR)
+            return
         if await self._reply_disconnect_confirmed(target, request.nonce, ok=True):
             logger.info("desktop_disconnected", agent=self.agent_name)
+
+    async def _handle_roster_request(self, event: AuthenticatedToDeviceEvent, target: PinnedMatrixDevice) -> None:
+        read = event.type == DESKTOP_COMPUTERS_REQUEST_EVENT_TYPE
+        rename = event.type == DESKTOP_DEVICE_UPDATE_REQUEST_EVENT_TYPE
+        try:
+            content = event_content(event.source)
+            request = (
+                DesktopComputersRequest.from_content(content)
+                if read
+                else DesktopTargetedDeviceRequest.from_content(content, update_label=rename)
+            )
+        except DesktopProtocolError as exc:
+            logger.warning("desktop_roster_request_malformed", agent=self.agent_name, reason=str(exc))
+            return
+        error = self._check_disconnect_eligibility()
+        if request.agent_name != self.agent_name:
+            error = "Desktop roster request targets a different agent."
+        reply = DesktopRosterResult(request.nonce, self.agent_name, ok=False, error=error, code="not_eligible")
+        if error is None:
+            try:
+                reply = await asyncio.to_thread(self._roster_result, request, target.user_id, rename=rename)
+            except DesktopComputerError as exc:
+                reply = DesktopRosterResult(request.nonce, self.agent_name, ok=False, error=str(exc), code=exc.code)
+            except (CredentialsUnreadableError, OSError, ValueError):
+                logger.exception("desktop_roster_request_failed", agent=self.agent_name)
+                reply = DesktopRosterResult(
+                    request.nonce,
+                    self.agent_name,
+                    ok=False,
+                    error=_UNAVAILABLE_ERROR,
+                    code="unavailable",
+                )
+        await self._send_reply(
+            target,
+            event_type=_ROSTER_REPLIES[event.type],
+            content=reply.to_content(version=2 if event.type == DESKTOP_DISCONNECT_REQUEST_V2_EVENT_TYPE else 1),
+            failure_event="desktop_roster_reply_delivery_failed",
+        )
+
+    def _roster_result(
+        self,
+        request: DesktopComputersRequest | DesktopTargetedDeviceRequest,
+        requester_id: str,
+        *,
+        rename: bool,
+    ) -> DesktopRosterResult:
+        manager = get_runtime_credentials_manager(self.runtime_paths)
+        computers = None
+        if isinstance(request, DesktopTargetedDeviceRequest):
+            mutate_desktop_computer(
+                manager,
+                requester_id=requester_id,
+                agent_name=self.agent_name,
+                target=(request.device_id, request.pairing_ref),
+                update_label=rename,
+                label=request.label,
+            )
+        else:
+            state = desktop_configuration_state(
+                load_desktop_credentials(manager, requester_id=requester_id, agent_name=self.agent_name),
+            )
+            state.require_valid()
+            computers = tuple(row.summary for row in state.devices)
+        return DesktopRosterResult(request.nonce, self.agent_name, ok=True, computers=computers)
 
 
 def register_desktop_pairing_receiver(

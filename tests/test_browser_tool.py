@@ -51,7 +51,6 @@ from mindroom.custom_tools.browser import (
 )
 from mindroom.desktop import DESKTOP_REQUESTER_REPAIR_GUIDANCE
 from mindroom.desktop.client import desktop_response_router
-from mindroom.desktop.credentials import delete_desktop_credentials, save_desktop_credentials
 from mindroom.desktop.protocol import (
     DesktopCommand,
     DesktopResponse,
@@ -69,7 +68,7 @@ from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from mindroom.tool_system.settings import ToolConfigOverrideError
-from mindroom.tool_system.tool_function import ToolValue
+from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
 from mindroom.tool_system.tool_schema import closed_parameters
 from mindroom.tool_system.toolkit_builder import build_agent_toolkit
 from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
@@ -87,6 +86,7 @@ from tests.browser_egress_helpers import (
     socks5_connect,
 )
 from tests.browser_lifecycle_helpers import UNCOMPARED_LAUNCH_SETTINGS, LifecycleBrowser, LifecyclePage
+from tests.desktop_roster_helpers import seed_desktop_document
 from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup, test_runtime_paths
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.playwright_browser import (  # noqa: F401 - pytest fixtures
@@ -631,11 +631,11 @@ def test_browser_offered_schema_follows_desktop_pairing_and_worker_binding(tmp_p
 
     # Scoped requester without paired Desktop gets the leaner host-only schemas.
     scoped = BrowserTools(paths, credentials_manager=credentials_manager, worker_target=worker_target)
-    assert "target" not in toolkit_offers(scoped, "browser_read").parameters["properties"]
-    assert "target" not in toolkit_offers(scoped, "browser_control").parameters["properties"]
+    assert {"target", "computer"}.isdisjoint(toolkit_offers(scoped, "browser_read").parameters["properties"])
+    assert {"target", "computer"}.isdisjoint(toolkit_offers(scoped, "browser_control").parameters["properties"])
 
     # Pairing Desktop for that requester exposes desktop target fields immediately.
-    save_desktop_credentials(
+    seed_desktop_document(
         credentials_manager,
         {
             "device_user_id": "@desktop:example.org",
@@ -645,8 +645,8 @@ def test_browser_offered_schema_follows_desktop_pairing_and_worker_binding(tmp_p
         requester_id="@alice:example.org",
         agent_name="code",
     )
-    assert "target" in toolkit_offers(scoped, "browser_read").parameters["properties"]
-    assert "target" in toolkit_offers(scoped, "browser_control").parameters["properties"]
+    assert {"target", "computer"} <= toolkit_offers(scoped, "browser_read").parameters["properties"].keys()
+    assert {"target", "computer"} <= toolkit_offers(scoped, "browser_control").parameters["properties"].keys()
 
     # Worker-bound browser instances never offer desktop routing, even with static desktop config or default_target.
     worker_cases = [
@@ -733,10 +733,14 @@ async def test_browser_offered_entrypoint_keeps_hidden_legacy_kwargs_working(
         await read_entrypoint(action="status", node="legacy")
     with pytest.raises(ValueError, match="node parameter is not supported"):
         await control_entrypoint(action="start", node="legacy")
-    with pytest.raises(ValueError, match="/desktop setup"):
-        await read_entrypoint(action="tabs", target="desktop")
-    with pytest.raises(ValueError, match="/desktop setup"):
-        await control_entrypoint(action="open", targetUrl="https://example.org", target="desktop")
+    for result in (
+        await read_entrypoint(action="tabs", target="desktop"),
+        await control_entrypoint(action="open", targetUrl="https://example.org", target="desktop"),
+    ):
+        assert isinstance(result, ToolOutcome)
+        error = json.loads(result.content)
+        assert error["code"] == "setup_required"
+        assert "/desktop setup" in error["error"]
 
 
 def test_browser_scheduled_call_validation_accepts_hidden_compat_kwargs() -> None:
@@ -1092,8 +1096,9 @@ async def test_browser_rejects_unsupported_or_unconfigured_targets() -> None:
     """Desktop browser routing requires a pinned device and still rejects the node parameter."""
     tool = BrowserTools(TEST_RUNTIME_PATHS)
 
-    with pytest.raises(ValueError, match="configured Matrix desktop device identity"):
-        await tool.browser_read(action="status", target="desktop")
+    unpaired = await tool.browser_read(action="status", target="desktop")
+    assert isinstance(unpaired, ToolOutcome)
+    assert json.loads(unpaired.content)["code"] == "setup_required"
 
     with pytest.raises(ValueError, match="node parameter is not supported in MindRoom"):
         await tool.browser_read(action="status", target="host", node="node-1")
@@ -1104,8 +1109,10 @@ async def test_browser_rejects_unsupported_or_unconfigured_targets() -> None:
         device_id="DESKTOP",
         device_ed25519="fingerprint",
     )
-    with pytest.raises(ValueError, match="requires a live Matrix runtime context"):
-        await configured_tool.browser_read(action="status", target="desktop")
+    offline = await configured_tool.browser_read(action="status", target="desktop")
+    assert isinstance(offline, ToolOutcome)
+    assert "requires a live Matrix runtime context" in json.loads(offline.content)["error"]
+    assert json.loads(offline.content)["computer"]["device_id"] == "DESKTOP"
 
 
 def _mock_desktop_browser_request(monkeypatch: pytest.MonkeyPatch, request: AsyncMock) -> None:
@@ -1789,7 +1796,9 @@ async def test_desktop_snapshot_forwards_only_what_the_extension_honors(
 
     result = await tool.browser_read(action="snapshot", **arguments)
 
-    assert json.loads(result) == {"action": "snapshot", "provider": "playwright_mcp_extension"}
+    payload = json.loads(result)
+    assert payload.pop("computer")["device_id"] == "DESKTOP"
+    assert payload == {"action": "snapshot", "provider": "playwright_mcp_extension"}
     command = request.await_args.args[1]
     assert command.action == "browser_observe"
     assert command.parameters == {"browser_action": "snapshot", "browser_parameters": expected}
@@ -1865,8 +1874,8 @@ async def test_desktop_first_snapshot_interactive_false_probes_and_respects_capa
 
     ext_first = json.loads(await ext_tool.browser_read(action="snapshot", target="desktop", interactive=False))
     ext_second = json.loads(await ext_tool.browser_read(action="snapshot", target="desktop", interactive=False))
-    assert ext_first == {"action": "snapshot", "provider": "playwright_mcp_extension"}
-    assert ext_second == {"action": "snapshot", "provider": "playwright_mcp_extension"}
+    assert ext_first.pop("computer") == ext_second.pop("computer")
+    assert ext_first == ext_second == {"action": "snapshot", "provider": "playwright_mcp_extension"}
     ext_commands = [call.args[1] for call in ext_request.await_args_list]
     assert [
         (cmd.action, cmd.parameters["browser_action"], cmd.parameters["browser_parameters"]) for cmd in ext_commands
@@ -5181,11 +5190,12 @@ async def test_desktop_target_resolves_paired_credentials_with_precedence_and_wo
         worker_target=worker_target,
     )
     # 1. No paired credentials and no static pin -> clear setup error.
-    with pytest.raises(ValueError, match="/desktop setup"):
-        await paired_only.browser_read(action="tabs")
+    error = await paired_only.browser_read(action="tabs")
+    assert isinstance(error, ToolOutcome)
+    assert json.loads(error.content)["code"] == "setup_required"
 
     # 2. Paired READY beats stale static YAML pin and preserves BrowserTools's own 90s timeout + routing_agent_name.
-    save_desktop_credentials(
+    seed_desktop_document(
         credentials_manager,
         {
             "device_user_id": "@paired:example.org",
@@ -5212,7 +5222,7 @@ async def test_desktop_target_resolves_paired_credentials_with_precedence_and_wo
     assert request.await_args.kwargs["timeout_seconds"] == 90.0
 
     # 3. Paired INVALID fails closed and does NOT fall back to static config.
-    save_desktop_credentials(
+    seed_desktop_document(
         credentials_manager,
         {
             "device_user_id": "@paired:example.org",
@@ -5223,20 +5233,23 @@ async def test_desktop_target_resolves_paired_credentials_with_precedence_and_wo
         requester_id="@alice:example.org",
         agent_name="routed_agent",
     )
-    with pytest.raises(ValueError, match="timeout_seconds must be a number") as exc_info:
-        await with_static.browser_read(action="tabs")
-    assert DESKTOP_REQUESTER_REPAIR_GUIDANCE in str(exc_info.value)
+    error = await with_static.browser_read(action="tabs")
+    assert isinstance(error, ToolOutcome)
+    assert "timeout_seconds must be a number" in json.loads(error.content)["error"]
+    assert DESKTOP_REQUESTER_REPAIR_GUIDANCE in json.loads(error.content)["error"]
 
-    # 4. Paired SETUP_REQUIRED falls back to static config when configured.
-    delete_desktop_credentials(
+    # 4. Revocation leaves a tombstone; a stale static pin must not silently restore access.
+    seed_desktop_document(
         credentials_manager,
+        {"v": 2, "legacy_untargeted_ok": False, "devices": []},
         requester_id="@alice:example.org",
         agent_name="routed_agent",
     )
     request.reset_mock()
-    await with_static.browser_read(action="tabs")
-    fallback_target, _ = request.await_args.args
-    assert fallback_target == PinnedMatrixDevice("@static:example.org", "STATICDEV", "static-key")
+    error = await with_static.browser_read(action="tabs")
+    assert isinstance(error, ToolOutcome)
+    assert json.loads(error.content)["code"] == "setup_required"
+    request.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -5290,9 +5303,10 @@ async def test_desktop_target_corrupt_paired_credentials_fails_closed_without_st
         worker_target=worker_target,
     )
 
-    with pytest.raises(ValueError, match="could not be read") as exc_info:
-        await browser.browser_read(action="tabs")
-    assert DESKTOP_REQUESTER_REPAIR_GUIDANCE in str(exc_info.value)
+    error = await browser.browser_read(action="tabs")
+    assert isinstance(error, ToolOutcome)
+    assert "could not be read" in json.loads(error.content)["error"]
+    assert DESKTOP_REQUESTER_REPAIR_GUIDANCE in json.loads(error.content)["error"]
 
     request.assert_not_awaited()
 
@@ -5760,7 +5774,9 @@ async def test_browser_control_observation_and_batch_forwarding(monkeypatch: pyt
         observation="snapshot",
         request=batch_req,
     )
-    assert json.loads(desktop_batch) == completed_batch
+    batch_payload = json.loads(desktop_batch)
+    assert batch_payload.pop("computer")["selector"].startswith("pair:")
+    assert batch_payload == completed_batch
     cmds = [call.args[1] for call in desktop_request.await_args_list]
     assert cmds[0].parameters["browser_action"] == "status"
     assert cmds[1].parameters["browser_parameters"] == {

@@ -42,11 +42,13 @@ from mindroom.desktop.protocol import (
     DesktopPairingClaim,
     DesktopPairingConfirm,
     DesktopPairingConfirmed,
+    DesktopPairingMetadata,
     DesktopProtocolError,
     DesktopResponse,
     DesktopSetupDescriptor,
     DesktopSetupOffer,
     DesktopSetupRequest,
+    DesktopTargetedDeviceRequest,
     EncryptedDesktopMedia,
     desktop_app_state_options,
     desktop_full_state,
@@ -855,3 +857,30 @@ async def test_gui_control_action_contract_matches_across_standalone_batch_and_h
         with pytest.raises(DesktopProtocolError):
             await runner(provider, cmd, destination=InputDestination(APP_ID, "s1"))
         assert provider.calls == []
+
+
+def test_pairing_metadata_is_additive_and_sanitized() -> None:
+    """Old payloads still parse; new optional display strings are bounded and cannot carry control characters."""
+    old = DesktopPairingClaim("code").to_content()
+    claim = DesktopPairingClaim.from_content({**old, "hostname": " mac.local ", "platform": "darwin", "label": "Desk"})
+    assert claim.metadata == DesktopPairingMetadata(label="Desk", hostname="mac.local", platform="darwin")
+    for invalid in ("a\nb", "a" * 256, 1, "  "):
+        with pytest.raises(DesktopProtocolError, match="hostname"):
+            DesktopPairingClaim.from_content({**old, "hostname": invalid})
+
+
+def test_targeted_disconnect_has_a_distinct_version_and_rename_requires_label_field() -> None:
+    """Old disconnect parsers must never accept a targeted payload, and null explicitly clears a label."""
+    request = DesktopTargetedDeviceRequest("nonce-test-0123456", "code", "DEVICE", "Ref_1")
+    content = request.to_content()
+    assert DesktopTargetedDeviceRequest.from_content(content) == request
+    with pytest.raises(DesktopProtocolError, match="version"):
+        DesktopDisconnectRequest.from_content(content)
+    for fields in ({"device_id": " "}, {"pairing_ref": "invalid.ref"}, {"pairing_ref": None}):
+        with pytest.raises(DesktopProtocolError):
+            DesktopTargetedDeviceRequest.from_content({**content, **fields})
+    rename = request.to_content(update_label=True)
+    assert DesktopTargetedDeviceRequest.from_content(rename, update_label=True) == request
+    del rename["label"]
+    with pytest.raises(DesktopProtocolError, match="missing label"):
+        DesktopTargetedDeviceRequest.from_content(rename, update_label=True)

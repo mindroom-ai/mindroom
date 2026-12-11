@@ -1,24 +1,31 @@
-"""Validation helpers for one cloud-side Desktop target configuration."""
+"""Validation helpers for requester-scoped Desktop computer rosters."""
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass
 from enum import Enum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from mindroom.config.personal_agents import PersonalAgentRoster, read_personal_agent_roster_file
-from mindroom.desktop.protocol import MAX_COMMAND_TTL_MS
+from mindroom.desktop.protocol import MAX_COMMAND_TTL_MS, DesktopComputerSummary
 from mindroom.matrix.device_identity import PinnedMatrixDevice
 
 if TYPE_CHECKING:
     from mindroom.config.main import Config
+    from mindroom.config.personal_agents import CreatedAgentEntry, PersonalAgentRosterEntry
     from mindroom.constants import RuntimePaths
 
-_DESKTOP_IDENTITY_FIELDS = frozenset({"device_user_id", "device_id", "device_ed25519"})
+_IDENTITY_FIELDS = frozenset({"device_user_id", "device_id", "device_ed25519"})
+COMPUTER_SELECTOR_DESCRIPTION = (
+    "Computer from desktop_read(action='list_computers'): pair:<ref>, exact device ID, label, or hostname. "
+    "Required when multiple computers are paired. Use the canonical selector from receipts for follow-ups."
+)
 
 
 class DesktopConfigurationStatus(str, Enum):
-    """Runtime readiness for one scoped Desktop configuration document."""
+    """Readiness for one scoped Desktop roster."""
 
     READY = "ready"
     SETUP_REQUIRED = "setup_required"
@@ -26,64 +33,180 @@ class DesktopConfigurationStatus(str, Enum):
 
 
 @dataclass(frozen=True, slots=True)
+class DesktopComputer:
+    """One exact Matrix pin with public pairing metadata and an optional timeout override."""
+
+    pin: PinnedMatrixDevice
+    summary: DesktopComputerSummary
+    timeout_seconds: float | None = None
+
+    @property
+    def identity(self) -> tuple[str, str]:
+        """Return the case-sensitive roster key, independent of the fingerprint."""
+        return self.pin.user_id, self.pin.device_id
+
+    def to_document(self) -> dict[str, object]:
+        """Serialize a validated private roster row."""
+        return {
+            **self.summary.to_content(),
+            "device_ed25519": self.pin.ed25519,
+            "timeout_seconds": self.timeout_seconds,
+        }
+
+    def receipt(self) -> dict[str, object]:
+        """Identify the selected computer in tool results without exposing its key."""
+        return {
+            "selector": self.summary.selector,
+            "label": self.summary.label,
+            "hostname": self.summary.hostname,
+            "device_id": self.pin.device_id,
+        }
+
+    def recovery_call(self, request_id: object) -> str:
+        """Pin a recovery poll to the original pairing generation."""
+        return f'desktop_read(action="request_status", request_id={request_id!r}, computer="{self.summary.selector}")'
+
+    @classmethod
+    def from_legacy_pin(cls, pin: PinnedMatrixDevice, timeout: float | None = None) -> DesktopComputer:
+        """Give a flat or statically configured pin a stable selector, independent of its fingerprint."""
+        identity = json.dumps([pin.user_id, pin.device_id], separators=(",", ":"))
+        ref = hashlib.sha256(identity.encode()).hexdigest()[:24]
+        return cls(pin, DesktopComputerSummary(ref, pin.user_id, pin.device_id, 0, 0), timeout)
+
+
+@dataclass(frozen=True, slots=True)
 class DesktopConfigurationState:
-    """Validated Desktop target state without exposing stored values in errors."""
+    """Validated Desktop roster without exposing stored values in errors."""
 
     status: DesktopConfigurationStatus
-    missing_fields: tuple[str, ...] = ()
+    devices: tuple[DesktopComputer, ...] = ()
+    legacy_untargeted_ok: bool = False
     error: str | None = None
-    target: PinnedMatrixDevice | None = None
-    timeout_seconds: float = 30.0
+
+    def require_valid(self) -> None:
+        """Reject invalid data before resolving, listing, or modifying any device."""
+        if self.status is DesktopConfigurationStatus.INVALID:
+            message = self.error or "Desktop configuration is invalid."
+            code = "invalid_configuration"
+            raise DesktopComputerError(code, message)
 
 
-def desktop_configuration_state(credentials: dict[str, Any] | None) -> DesktopConfigurationState:
-    """Return a fail-closed readiness state for one stored Desktop document."""
-    values = credentials or {}
-    timeout_value = values.get("timeout_seconds", 30.0)
-    if isinstance(timeout_value, bool) or not isinstance(timeout_value, int | float):
+class DesktopComputerError(ValueError):
+    """Fail-closed selection or exact-target failure with public choices for callers."""
+
+    def __init__(self, code: str, message: str, choices: tuple[DesktopComputer, ...] = ()) -> None:
+        self.code = code
+        self.choices = [choice.receipt() for choice in choices]
+        super().__init__(message)
+
+
+def desktop_timeout_seconds(value: object) -> float | None:
+    """Validate an optional per-computer timeout."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        msg = "Desktop timeout_seconds must be a number."
+        raise ValueError(msg)  # noqa: TRY004 - invalid stored value
+    if not 1 <= value <= MAX_COMMAND_TTL_MS / 1000:
+        msg = f"Desktop timeout_seconds must be between 1 and {MAX_COMMAND_TTL_MS // 1000}."
+        raise ValueError(msg)
+    return float(value)
+
+
+def _parse_computer(row: object, *, legacy: bool = False) -> DesktopComputer:
+    if not isinstance(row, dict):
+        msg = "Desktop device rows must be objects."
+        raise ValueError(msg)  # noqa: TRY004 - invalid stored value
+    user_id, device_id, key = (row.get(field) for field in ("device_user_id", "device_id", "device_ed25519"))
+    if not isinstance(user_id, str) or not isinstance(device_id, str) or not isinstance(key, str):
+        msg = "Desktop device identity fields must be strings."
+        raise ValueError(msg)  # noqa: TRY004 - invalid stored value
+    pin = PinnedMatrixDevice(user_id, device_id, key)
+    timeout = desktop_timeout_seconds(row.get("timeout_seconds"))
+    if legacy:
+        return DesktopComputer.from_legacy_pin(pin, timeout)
+    return DesktopComputer(pin, DesktopComputerSummary.from_content(row), timeout)
+
+
+def desktop_configuration_state(credentials: object) -> DesktopConfigurationState:
+    """Parse legacy flat pins and v2 documents, rejecting malformed or conflicting rows."""
+    if credentials is None:
+        return DesktopConfigurationState(DesktopConfigurationStatus.SETUP_REQUIRED)
+    if not isinstance(credentials, dict):
         return DesktopConfigurationState(
-            status=DesktopConfigurationStatus.INVALID,
-            error="Desktop timeout_seconds must be a number.",
+            DesktopConfigurationStatus.INVALID,
+            error="Desktop credentials must be an object.",
         )
-    if not 1 <= timeout_value <= MAX_COMMAND_TTL_MS / 1000:
-        return DesktopConfigurationState(
-            status=DesktopConfigurationStatus.INVALID,
-            error=f"Desktop timeout_seconds must be between 1 and {MAX_COMMAND_TTL_MS // 1000}.",
-        )
-    timeout_seconds = float(timeout_value)
-
-    missing_fields = tuple(sorted(field for field in _DESKTOP_IDENTITY_FIELDS if not values.get(field)))
-    if missing_fields:
-        return DesktopConfigurationState(
-            status=DesktopConfigurationStatus.SETUP_REQUIRED,
-            missing_fields=missing_fields,
-            timeout_seconds=timeout_seconds,
-        )
-
-    identity_values = {field: values[field] for field in _DESKTOP_IDENTITY_FIELDS}
-    if any(not isinstance(value, str) for value in identity_values.values()):
-        return DesktopConfigurationState(
-            status=DesktopConfigurationStatus.INVALID,
-            error="Desktop device identity fields must be strings.",
-            timeout_seconds=timeout_seconds,
-        )
-
     try:
-        target = PinnedMatrixDevice(
-            user_id=identity_values["device_user_id"],
-            device_id=identity_values["device_id"],
-            ed25519=identity_values["device_ed25519"],
-        )
+        return _parse_roster(credentials)
     except ValueError as exc:
+        return DesktopConfigurationState(DesktopConfigurationStatus.INVALID, error=str(exc))
+
+
+def _parse_roster(credentials: dict[str, object]) -> DesktopConfigurationState:
+    if not {"v", "devices", "legacy_untargeted_ok"} & credentials.keys():
         return DesktopConfigurationState(
-            status=DesktopConfigurationStatus.INVALID,
-            error=str(exc),
+            DesktopConfigurationStatus.READY,
+            (_parse_computer(credentials, legacy=True),),
+            legacy_untargeted_ok=True,
         )
-    return DesktopConfigurationState(
-        status=DesktopConfigurationStatus.READY,
-        target=target,
-        timeout_seconds=timeout_seconds,
-    )
+    version, rows, legacy = (credentials.get(field) for field in ("v", "devices", "legacy_untargeted_ok"))
+    if (
+        type(version) is not int
+        or version != 2
+        or not isinstance(rows, list)
+        or not isinstance(legacy, bool)
+        or (_IDENTITY_FIELDS | {"timeout_seconds"}) & credentials.keys()
+        or (legacy and len(rows) != 1)
+    ):
+        msg = "Malformed or unsupported Desktop roster document."
+        raise ValueError(msg)
+    devices = tuple(_parse_computer(row) for row in rows)
+    if len({computer.identity for computer in devices}) != len(devices) or len(
+        {computer.summary.pairing_ref for computer in devices},
+    ) != len(devices):
+        msg = "Desktop roster contains duplicate devices or pairing references."
+        raise ValueError(msg)
+    status = DesktopConfigurationStatus.READY if devices else DesktopConfigurationStatus.SETUP_REQUIRED
+    return DesktopConfigurationState(status, devices, legacy)
+
+
+def resolve_desktop_computer(state: DesktopConfigurationState, computer: str | None) -> DesktopComputer:
+    """Resolve exactly one computer, never falling back on explicit misses or ambiguity."""
+    state.require_valid()
+    devices = state.devices
+    if not devices:
+        msg = "Desktop setup is required for this requester and agent."
+        raise DesktopComputerError(DesktopConfigurationStatus.SETUP_REQUIRED.value, msg)
+    if computer is None and len(devices) == 1:
+        return devices[0]
+    selector = computer.strip() if isinstance(computer, str) else ""
+    matches: tuple[DesktopComputer, ...] = ()
+    if selector.startswith("pair:"):
+        matches = tuple(row for row in devices if row.summary.selector == selector)
+    elif selector:
+        matches = tuple(row for row in devices if row.pin.device_id == selector)
+        if not matches:
+            folded = selector.casefold()
+            matches = tuple(
+                row
+                for row in devices
+                if folded
+                in {
+                    (row.summary.label or "").casefold(),
+                    (row.summary.hostname or "").casefold(),
+                    (row.summary.hostname or "").partition(".")[0].casefold(),
+                }
+            )
+    if len(matches) == 1:
+        return matches[0]
+    if computer is None:
+        code, message = "computer_required", "Multiple computers are paired; specify computer."
+    elif matches:
+        code, message = "computer_ambiguous", "Computer selector is ambiguous; use an exact pair:<ref> selector."
+    else:
+        code, message = "computer_not_found", "No paired computer matches; use an exact computer selector."
+    raise DesktopComputerError(code, message, matches or devices)
 
 
 def desktop_disconnect_error(config: Config, agent_name: str) -> str | None:
@@ -126,7 +249,8 @@ def desktop_pairing_owners(
         return None
     if roster is None:
         roster = read_desktop_pairing_roster(runtime_paths)
-    for entry in (*roster.entries, *roster.created):
+    entries: tuple[PersonalAgentRosterEntry | CreatedAgentEntry, ...] = (*roster.entries, *roster.created)
+    for entry in entries:
         if entry.agent_name == agent_name:
             live = entry.owners if not entry.pending else []
             return tuple(owner for owner in applied if owner in live)
@@ -134,11 +258,16 @@ def desktop_pairing_owners(
 
 
 __all__ = [
+    "COMPUTER_SELECTOR_DESCRIPTION",
+    "DesktopComputer",
+    "DesktopComputerError",
     "DesktopConfigurationState",
     "DesktopConfigurationStatus",
     "desktop_configuration_state",
     "desktop_disconnect_error",
     "desktop_pairing_error",
     "desktop_pairing_owners",
+    "desktop_timeout_seconds",
     "read_desktop_pairing_roster",
+    "resolve_desktop_computer",
 ]

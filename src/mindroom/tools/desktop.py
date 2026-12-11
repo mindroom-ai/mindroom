@@ -42,6 +42,11 @@ def _judge_desktop_shell_approval(arguments: Mapping[str, object]) -> list[dict[
     judged: dict[str, object] = {"action": "run_shell", "command": command}
     if isinstance(cwd, str):
         judged["cwd"] = cwd
+    computer = arguments.get("computer")
+    if computer is not None:
+        if not isinstance(computer, str) or not computer.strip():
+            return None
+        judged["computer"] = computer.strip()
     if "mindroom_output_path" in arguments:
         output_path = arguments["mindroom_output_path"]
         if output_path is not None and not isinstance(output_path, str):
