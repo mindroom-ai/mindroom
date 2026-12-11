@@ -94,7 +94,7 @@ class BudgetRecovery:
     def _stopped(self, run: WorkflowRun) -> bool:
         return self.engine.closed or self.engine.is_stopping(run.run_id) or run.state in TERMINAL_RUN_STATES
 
-    async def ensure(self, run: WorkflowRun, *, standalone: bool = False) -> None:
+    async def ensure(self, run: WorkflowRun) -> None:
         """On the first admission, restore the outermost missing scope and its live descendants."""
         async with self._lock:
             if run.run_id in self.bindings:
@@ -113,7 +113,7 @@ class BudgetRecovery:
                     or (outer and outer in self.bindings)
                     or (target is current and caller)
                 ):
-                    await self._rebuild(target, caller if target is current else None, standalone and target is current)
+                    await self._rebuild(target, caller if target is current else None)
                     return
 
     def _tree(self, root: WorkflowRun) -> list[WorkflowRun]:
@@ -138,9 +138,9 @@ class BudgetRecovery:
         self,
         root: WorkflowRun,
         caller: RunCostBudget | None,
-        standalone: bool,
     ) -> None:
         """Read all checkpoints before exposing any recovered binding to another agent."""
+        # The managed agent runtime is published only after it loads its retained jobs.
         runtime = self.engine.agents()
         recovered: list[tuple[WorkflowRun, float, bool, list[BudgetCheckpoint]]] = []
         for run in await asyncio.to_thread(self._tree, root):
@@ -154,7 +154,11 @@ class BudgetRecovery:
                 if runtime is None:
                     msg = "The agent runtime is not ready to recover workflow spend."
                     raise DelegationPendingError(msg)
-                checkpoints.extend(await runtime.budget_checkpoints(node, summary))
+                retained = await runtime.budget_checkpoints(node, summary)
+                if retained is None:
+                    unknown = True
+                else:
+                    checkpoints.extend(retained)
             recovered.append((run, spend, unknown, checkpoints))
         # No partial publication on a busy read or a superseded owner. Bind all scopes before restoring receipts.
         latest = await asyncio.to_thread(lambda: [self.store.get_run(run.run_id) for run, *_ in recovered])
@@ -165,13 +169,7 @@ class BudgetRecovery:
             msg = "A workflow moved while recovering its budget."
             raise DelegationPendingError(msg)
         for run, spend, unknown, _ in recovered:
-            self.bind(
-                run,
-                caller,
-                prior_spend_usd=spend,
-                prior_cost_unknown=unknown,
-                standalone=standalone and run is root,
-            )
+            self.bind(run, caller, prior_spend_usd=spend, prior_cost_unknown=unknown)
         for run, _, _, checkpoints in recovered:
             if (binding := lookup_workflow_budget_binding(run.run_id)) is not None:
                 for checkpoint in checkpoints:
@@ -258,7 +256,7 @@ class BudgetRecovery:
             runtime = self.engine.agents()
             assert runtime is not None
             summary = await asyncio.to_thread(self.store.usage_summary, run.run_id)
-            for checkpoint in await runtime.budget_checkpoints(node, summary):
+            for checkpoint in await runtime.budget_checkpoints(node, summary) or []:
                 if checkpoint.key == child.delegation_id:
                     checkpoint.restore(budget, None, None)
         if budget is not None and (limit := budget.child_admission_limit(child.delegation_id)).remaining_usd <= 0:

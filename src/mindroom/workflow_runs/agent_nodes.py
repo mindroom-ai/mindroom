@@ -245,18 +245,17 @@ class AgentRuntime:
         job = self.jobs.retained_job(run.job_id) if run.job_id is not None else None
         return job is not None and job.status in _STOPPED_JOB_STATUSES
 
-    async def budget_checkpoints(self, node: WorkflowNode, summary: UsageSummary) -> list[BudgetCheckpoint]:
-        """Read the retained job even if it ended, until its node's usage has been posted."""
+    async def budget_checkpoints(self, node: WorkflowNode, summary: UsageSummary) -> list[BudgetCheckpoint] | None:
+        """Read unposted spend from a retained job; None means unposted spend whose job is gone."""
         handle = node.handle
         if handle is None or handle.kind != "job":
             return []
+        posted = summary.turn_keys.get((node.key, node.generation), set())
         job = self.jobs.retained_job(handle.ref)
         if job is None:
-            if handle.dispatched:
-                msg = "Waiting for the workflow agent's retained job."
-                raise DelegationPendingError(msg)
-            return []  # The node saved its dispatch intent but never submitted a job.
-        posted = summary.turn_keys.get((node.key, node.generation), set())
+            if handle.dispatched and str(int(node.links.get("turn", 1))) not in posted:
+                return None  # Like await_child, treat a lost dispatched turn as unknown.
+            return []
         turns = _job_turns(job)
         checkpoints = []
         for saved in turns:

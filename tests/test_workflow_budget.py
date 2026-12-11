@@ -7,7 +7,9 @@ import json
 import sqlite3
 from contextlib import AsyncExitStack, suppress
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -586,6 +588,103 @@ async def test_continued_node_binds_budget_before_managed_workflow_replay(stack:
     assert report["report"] == "Recovered report"
     assert report["budget_stopped"]["binding_spend_usd"] == pytest.approx(0.982)
     assert report["budget_stopped"]["binding_cap_usd"] == pytest.approx(1.00)
+
+
+@pytest.mark.asyncio
+async def test_reply_start_replay_outlasts_a_busy_budget_checkpoint(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A busy read delays the attempt without losing the reply that owns it."""
+    stack.continues = lambda job: job.kind == "delegation"
+    owner = "turn:reply:delivery"
+    limits = WorkflowLimits()
+    arguments = {"source": "def main(args): return 1", "max_cost_usd": 1.0}
+
+    async def reserve() -> WorkflowRun:
+        return await reserve_workflow(limits, stack.engine, stack.context, owner, arguments)
+
+    run = await reserve()
+    stack.run_id = run.run_id
+    await stack.engine.launch(run.run_id, stack.context, limits, owner=owner)
+    model = stack.child_script(
+        calls(tool_call("text", "checkpoint", size=1), metrics=_usd(0.6)),
+        [Await(asyncio.Event().wait), *answer("Never")],
+    )
+    request = {"prompt": "Continue under the reply's budget"}
+    await stack.submit("@0", "agent", request)
+    await stack.until(lambda: len(model.requests) == 2)
+    await stack.restart()
+    assert await stack.maintain(reply_open=AsyncMock(return_value=True)) == []
+    assert stack.store.get_run(run.run_id).state is WorkflowRunState.STARTING
+
+    busy = True
+
+    def probe(config: Config, paths: RuntimePaths, identity: ToolExecutionIdentity) -> ConversationStore | None:
+        nonlocal busy
+        assert stack.engine.attended(owner)
+        if busy:
+            busy = False
+            msg = "database is locked"
+            raise sqlite3.OperationalError(msg)
+        return probe_child_storage(config, paths, identity)
+
+    monkeypatch.setattr(child_recovery, "probe_child_storage", probe)
+    stack.child_script(answer("continued", _usd(0.1)))
+    reply = asyncio.create_task(stack.engine.attend(owner, reserve, stack.context, limits))
+    try:
+        await stack.until(lambda: reply.done() or stack.store.get_run(run.run_id).attempt == 2)
+        assert not busy
+        assert not reply.done()
+        assert stack.engine.attended(owner)
+        binding = lookup_workflow_budget_binding(run.run_id)
+        assert binding is not None
+        assert binding.budget.total_spend_usd == pytest.approx(0.6)
+        await stack.continue_agents()
+        assert await stack.result("@0", "agent", request) == "continued"
+        await stack.finish_attempt("Recovered report")
+        assert (await reply).result == "Recovered report"
+    finally:
+        if not reply.done():
+            reply.cancel()
+        with suppress(asyncio.CancelledError):
+            await reply
+
+
+@pytest.mark.asyncio
+async def test_recovery_replays_capped_workflow_when_dispatched_job_is_gone(stack: WorkflowStack) -> None:
+    """Only an unready runtime delays the rebuild; missing dispatched work stays indeterminate."""
+    run = await stack.start(max_cost_usd=1.0)
+    stack.child_script(
+        calls(tool_call("append", "write", line="once"), metrics=_usd(0.6)),
+        [Await(asyncio.Event().wait), *answer("Never")],
+    )
+    request = {"prompt": "Write once"}
+    await stack.submit("@0", "agent", request)
+    await stack.until(lambda: stack.counting_tool.lines == ["once"])
+    job_id = stack.node_job("@0").job_id
+    await stack.kill()
+    expired = await stack.jobs.expire_ended(
+        now=datetime.now(UTC) + timedelta(days=31),
+        source_finished=AsyncMock(return_value=True),
+    )
+    assert [job.job_id for job in expired] == [job_id]
+
+    runtime = stack.engine.agents
+    stack.engine.agents = lambda: None
+    assert await stack.recover() == []
+    assert lookup_workflow_budget_binding(run.run_id) is None
+
+    stack.engine.agents = runtime
+    assert await stack.maintain() == [run.run_id]
+    binding = lookup_workflow_budget_binding(run.run_id)
+    assert binding is not None
+    assert binding.budget.meter_snapshot().partial
+    with pytest.raises(NodeFailed, match="job record is no longer retained") as stopped:
+        await stack.result("@0", "agent", request)
+    assert stopped.value.kind == "indeterminate"
+    assert stack.counting_tool.lines == ["once"]
+    assert stack.tree_usage_entries() == [{"cost_usd": None, "cost_unknown": True}]
 
 
 @pytest.mark.asyncio

@@ -238,9 +238,9 @@ class WorkflowEngine:
         """Bind a newly reserved workflow in its caller's context."""
         self._budgets.bind(run, budget, standalone=standalone)
 
-    async def ensure_run_budget(self, run: WorkflowRun, *, standalone: bool = False) -> None:
+    async def ensure_run_budget(self, run: WorkflowRun) -> None:
         """Restore missing workflow scopes before launching an attempt."""
-        await self._budgets.ensure(run, standalone=standalone)
+        await self._budgets.ensure(run)
 
     async def admit_node_turn(
         self,
