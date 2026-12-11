@@ -401,6 +401,98 @@ def test_spend_charges_a_resumed_run_for_its_requests_this_month(
     assert snapshot.spend_usd == {ALICE: pytest.approx(5.0)}
 
 
+@pytest.mark.parametrize("follow_up", [False, True])
+def test_spend_reconciles_a_legacy_pause_and_a_billed_retry_across_months(
+    tmp_path: Path,
+    *,
+    follow_up: bool,
+) -> None:
+    """The old message and new attempts together account for the run, without double-counting the follow-up."""
+    config = _config()
+    claude = ModelConfig(
+        provider="anthropic",
+        id="claude-sonnet-5-5",
+        pricing=ModelPricing(
+            input=1,
+            output=0,
+            tiers=[ModelPricingTier(above_input_tokens=100_000, input=5, output=0)],
+        ),
+    )
+    config.models["claude"] = claude
+    model = model_identity(claude)
+    started = int(datetime(2026, 9, 30, 23, tzinfo=UTC).timestamp())
+    resumed = int(datetime(2026, 10, 1, tzinfo=UTC).timestamp())
+
+    def tokens(count: int) -> TokenCounts:
+        return TokenCounts(input_tokens=count).with_totals()
+
+    def request(created_at: int, count: int, *, aggregate: bool = False) -> Message:
+        return Message(
+            role="assistant",
+            created_at=created_at,
+            meta=MessageMeta(model=ModelProvenance(model.id, model.provider), aggregate_usage=aggregate),
+            metrics=MessageMetrics(tokens=tokens(count)),
+        )
+
+    def metrics(count: int) -> RunMetrics:
+        billed = tokens(count)
+        return RunMetrics(
+            tokens=billed,
+            details={"model": [ModelMetrics(tokens=billed, id=model.id, provider=model.provider)]},
+        )
+
+    paths = _paths(tmp_path)
+    storage = create_session_storage("code", config, paths, None)
+    run = RunRecord(
+        run_id="run-1",
+        user_id=ALICE,
+        model_provider=model.provider,
+        model=model.id,
+        created_at=started,
+        status=RunStatus.paused,
+        messages=[request(started, 10_000)],
+        metrics=metrics(10_000),
+    )
+    session = persist_session(
+        storage,
+        ConversationSession(kind="agent", session_id="session-1", owner_id="code", runs=[run]),
+    )
+    run.status = RunStatus.completed
+    run.messages.append(request(resumed + 2, 140_000, aggregate=True))
+    inputs = [110_000, 30_000]
+    if follow_up:
+        run.messages.append(request(resumed + 3, 30_000))
+        inputs.append(30_000)
+    run.metrics = metrics(10_000 + sum(inputs))
+    run.provider_calls = [
+        ProviderCall(
+            provider_attempt_id=f"attempt-{index}",
+            provider=model.provider,
+            model_id=model.id,
+            outcome="failed" if index == 0 else "completed",
+            started_at=resumed + index,
+            duration_ms=1_000,
+            tokens=tokens(count),
+            request_tokens=(tokens(count),),
+        )
+        for index, count in enumerate(inputs)
+    ]
+    persist_runs(storage, session, run)
+
+    assert collect_monthly_spend(config, paths, NOW, model_prices(config)).spend_usd == {
+        ALICE: pytest.approx(0.61 if follow_up else 0.58),
+    }
+    report = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True, include_daily=True)
+    assert [(day.date, day.totals.input_tokens, day.run_count) for day in report.daily_breakdown] == [
+        ("2026-09-30", 10_000, 1),
+        ("2026-10-01", sum(inputs), 0),
+    ]
+    assert [row.totals.input_tokens for row in report.request_breakdown] == [10_000, *inputs]
+    assert [row.unsplit for row in report.request_breakdown] == [True, *([False] * len(inputs))]
+    if follow_up:
+        assert report.request_breakdown[-1].created_at == resumed + 3
+
+
 @pytest.mark.asyncio
 async def test_realtime_call_tokens_are_charged_at_the_openai_entry_of_the_speech_model(tmp_path: Path) -> None:
     """A realtime call records its speech model's tokens under the ``openai`` route's name, so that entry prices them."""
@@ -610,9 +702,10 @@ def test_resumed_dispatch_enriches_only_a_matched_retained_request(
     (day,), _ = collect_admin_daily_usage_with_entities(config=config, runtime_paths=paths)
     assert day.model_breakdown[0].cost_usd == pytest.approx(cost)
     report = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True)
-    assert [(row.created_at, row.totals) for row in report.request_breakdown] == (
+    assert [(row.created_at, row.totals) for row in report.request_breakdown if not row.unsplit] == (
         [(NOW.timestamp(), tokens)] if exported else []
     )
+    assert sum(row.unsplit for row in report.request_breakdown) == (1 if exported else 2)
     assert report.request_coverage is not None
     assert report.request_coverage.unavailable_sources == 1
 
@@ -683,7 +776,9 @@ def test_retained_dispatch_keeps_billable_request_boundaries(
     assert model.cost_usd == pytest.approx(cost)
     assert collect_monthly_spend(config, paths, NOW, model_prices(config)).spend_usd == {ALICE: pytest.approx(cost)}
     report = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True)
-    assert tuple(request.totals.input_tokens for request in report.request_breakdown) == (known_inputs or ())
+    assert [(row.totals.input_tokens, row.unsplit) for row in report.request_breakdown] == (
+        [(total_input, True)] if known_inputs is None else [(count, False) for count in known_inputs]
+    )
     assert report.request_coverage is not None
     assert report.request_coverage.unavailable_sources == int(partial)
 

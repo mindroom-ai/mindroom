@@ -101,10 +101,11 @@ _PRIVATE_COVERAGE_NOTE = (
     "Usage survives run cleanup; detail lost before migration cannot be reconstructed."
 )
 _REQUEST_COVERAGE_NOTE = (
-    "Request breakdown contains stored provider requests with usable timestamps and token counters. "
+    "Request breakdown contains stored provider usage with usable timestamps and token counters. "
     "Request counters must reconcile with both run totals and recorded per-model totals. "
     "Requests without stored model attribution may inherit it from a single known run model. "
-    "Missing, unreadable, ambiguous, or mismatched details are excluded without changing aggregate totals. "
+    "Legacy dispatch totals with unknown request boundaries are marked unsplit and make coverage incomplete. "
+    "Other missing, unreadable, ambiguous, or mismatched details are excluded without changing aggregate totals. "
     "Stored team-member requests are included without adding top-level runs. "
     "Usage lost before request capture and deleted sessions cannot be reconstructed. "
     "Unavailable sources include retained session usage without matching request detail."
@@ -273,7 +274,7 @@ class UsagePrivateAgentBreakdownRow:
 
 @dataclass(frozen=True, slots=True)
 class UsageRequestBreakdownRow:
-    """One reconciled provider request, without conversation identifiers or content."""
+    """A reconciled provider request or unsplit legacy dispatch, without conversation content or identifiers."""
 
     entity: str
     user_id: str | None
@@ -282,6 +283,7 @@ class UsageRequestBreakdownRow:
     kind: UsageKind
     created_at: int | float
     totals: TokenCounts
+    unsplit: bool = False
 
     def to_dict(self) -> dict[str, object]:
         """Return the administrator-only request facts for external pricing."""
@@ -293,6 +295,7 @@ class UsageRequestBreakdownRow:
             "kind": self.kind,
             "created_at": self.created_at,
             "totals": self.totals.to_dict(),
+            **({"unsplit": True} if self.unsplit else {}),
         }
 
 
@@ -570,7 +573,9 @@ class _RequestUsageAccumulator:
                 for tokens, per_request in request.groups():
                     if not per_request:
                         self.unavailable_sources.add(row.source.path_label)
-                        continue
+                        if request.request_tokens is not None:
+                            # An unattributed remainder is not a dated legacy dispatch.
+                            continue
                     self.requests.append(
                         UsageRequestBreakdownRow(
                             entity=entity,
@@ -580,6 +585,7 @@ class _RequestUsageAccumulator:
                             kind=run.kind,
                             created_at=request.created_at,
                             totals=tokens,
+                            unsplit=not per_request,
                         ),
                     )
 
@@ -625,10 +631,22 @@ def _reconciled_requests(
     attempts = _provider_requests(run)
     if attempts and _requests_reconcile([request for _, request in attempts], totals, models):
         requests = _date_attempts(attempts, retained)
-    elif retained and _requests_reconcile(retained, totals, models):
-        requests = _enrich_retained_requests(retained, attempts)
-    else:
+    elif not retained:
         return None
+    else:
+        matches, ambiguous = _match_retained_requests(retained, attempts)
+        requests = [
+            replace(row, request_tokens=attempts[matches[index]][1].request_tokens) if index in matches else row
+            for index, row in enumerate(retained)
+        ]
+        if not _requests_reconcile(requests, totals, models):
+            if ambiguous:
+                return None
+            # Neither source is complete. Keep each matched row once, then add attempts with no retained counterpart.
+            used_attempts = set(matches.values())
+            requests.extend(request for index, (_, request) in enumerate(attempts) if index not in used_attempts)
+            if not _requests_reconcile(requests, totals, models):
+                return None
     return sorted(requests, key=lambda request: request.created_at)
 
 
@@ -667,27 +685,27 @@ def _date_attempts(attempts: list[_DatedAttempt], retained: list[_DatedRequest])
     return dated
 
 
-def _enrich_retained_requests(retained: list[_DatedRequest], attempts: list[_DatedAttempt]) -> list[_DatedRequest]:
-    """Use a partial attempt ledger only where a completed dispatch matches one retained request, and vice versa."""
-    if not any(request.request_tokens for _, request in attempts):
-        return retained
-    by_usage: defaultdict[tuple[tuple[str, str], TokenCounts], list[_DatedRequest]] = defaultdict(list)
-    for request in retained:
-        by_usage[request.model_key, request.totals].append(request)
-    claims: Counter[_DatedRequest] = Counter()
-    breakdowns: dict[_DatedRequest, tuple[TokenCounts, ...]] = {}
-    for call, attempt in attempts:
+def _match_retained_requests(
+    retained: list[_DatedRequest],
+    attempts: list[_DatedAttempt],
+) -> tuple[dict[int, int], bool]:
+    """Map retained row indices to unique completed attempts and flag any ambiguous overlaps."""
+    by_usage: defaultdict[tuple[tuple[str, str], TokenCounts], list[int]] = defaultdict(list)
+    for index, request in enumerate(retained):
+        by_usage[request.model_key, request.totals].append(index)
+    claims: Counter[int] = Counter()
+    candidates: dict[int, int] = {}
+    for index, (call, attempt) in enumerate(attempts):
         if call.outcome != "completed":
             continue
         start, end = _attempt_window(call)
-        matches = [row for row in by_usage[attempt.model_key, attempt.totals] if start <= row.created_at <= end]
+        same_usage = by_usage[attempt.model_key, attempt.totals]
+        matches = [row for row in same_usage if start <= retained[row].created_at <= end]
         claims.update(matches)
-        if len(matches) == 1 and attempt.request_tokens:
-            breakdowns[matches[0]] = attempt.request_tokens
-    return [
-        replace(row, request_tokens=breakdowns[row]) if row in breakdowns and claims[row] == 1 else row
-        for row in retained
-    ]
+        if len(matches) == 1:
+            candidates[matches[0]] = index
+    unique = {row: attempt for row, attempt in candidates.items() if claims[row] == 1}
+    return unique, claims.total() != len(unique)
 
 
 def _attempt_window(call: ProviderCall) -> tuple[int, float]:
