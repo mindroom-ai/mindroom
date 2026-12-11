@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from decimal import Decimal
 from math import isfinite
 from typing import TYPE_CHECKING
 
@@ -193,12 +194,14 @@ def _priced_counts(counts: TokenCounts) -> TokenCounts:
 
 
 def _price_dispatch(call: ProviderCall, tokens: TokenCounts, priced: PricedModel) -> tuple[float, bool]:
-    amount, exact = 0.0, True
+    amount, exact = Decimal(0), True
     for counts, per_request in request_token_groups(tokens, call.request_tokens, provider=call.provider):
         cost, known = (cost_usd(counts, priced), True) if per_request else aggregate_cost_usd(counts, priced)
-        amount += cost
+        if not isfinite(cost):
+            return cost, False
+        amount += Decimal(str(cost))
         exact &= known
-    return amount, exact
+    return float(amount), exact
 
 
 def price_provider_calls(
@@ -269,24 +272,31 @@ def price_run_usage(
         if previous is None:
             unique[call.provider_attempt_id] = call
             continue
+        effective_tokens = previous.tokens if call.tokens is None else call.tokens
+        effective_request_tokens = (
+            previous.request_tokens
+            if call.tokens is None or (call.tokens == previous.tokens and call.request_tokens is None)
+            else call.request_tokens
+        )
         reuse_cost = (
             call.cost_usd is None
             and previous.cost_usd is not None
-            and (call.tokens is None or call.tokens == previous.tokens)
+            and effective_tokens == previous.tokens
+            and effective_request_tokens == previous.request_tokens
         )
         unique[call.provider_attempt_id] = replace(
             call,
             cost_usd=previous.cost_usd if reuse_cost else call.cost_usd,
             cost_unknown=(previous.cost_unknown or call.cost_unknown) if reuse_cost else call.cost_unknown,
-            tokens=previous.tokens if call.tokens is None else call.tokens,
-            request_tokens=previous.request_tokens if call.tokens is None else call.request_tokens,
+            tokens=effective_tokens,
+            request_tokens=effective_request_tokens,
         )
     priced, calls_unknown = price_provider_calls(unique.values(), prices)
-    cost: float | None = None
+    amounts: list[float] = []
     calls_by_model: dict[tuple[str, str | None], TokenCounts] = {}
     for call in priced:
         if call.cost_usd is not None:
-            cost = (cost or 0.0) + call.cost_usd
+            amounts.append(call.cost_usd)
         if call.tokens is not None:
             key = (current_provider_name(call.provider), call.model_id)
             calls_by_model[key] = calls_by_model.get(key, TokenCounts()) + _priced_counts(call.tokens)
@@ -306,11 +316,15 @@ def price_run_usage(
             continue
         positive = TokenCounts(**{name: max(0, count) for name, count in counters.items()})
         amount, exact = aggregate_cost_usd(positive, rates)
-        cost = (cost or 0.0) + amount
+        amounts.append(amount)
         unknown |= not exact
-    if cost is None and zero_when_known_empty and priced and not unknown:
-        cost = 0.0
-    return cost, unknown, priced
+    finite_amounts = [Decimal(str(amount)) for amount in amounts if isfinite(amount)]
+    unknown |= len(finite_amounts) != len(amounts)
+    if not finite_amounts:
+        empty_cost = 0.0 if zero_when_known_empty and priced and not unknown else None
+        return empty_cost, unknown, priced
+    cost = float(sum(finite_amounts, Decimal(0)))
+    return (cost, unknown, priced) if isfinite(cost) else (None, True, priced)
 
 
 def format_cost_usd(value: float) -> str:

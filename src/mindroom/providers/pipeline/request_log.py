@@ -326,8 +326,15 @@ class _RequestAttempt:
             self.request_tokens = event.request_tokens
             self.unmetered_work = False
             if not self.reported.sums_attempts:
-                # Price the counters in this live-only report without assuming a transport interruption.
-                call = self._snapshot(sink, identity, model_name, self.reported.received, outcome="completed")
+                # Price this live-only report without treating it as an interrupted or timed attempt.
+                call = self._snapshot(
+                    sink,
+                    identity,
+                    model_name,
+                    self.reported.received,
+                    outcome="completed",
+                    duration_ms=0.0,
+                )
                 return replace(event, in_flight_call=call)
         elif isinstance(event, TurnCompleted):
             self.outcome = "completed"
@@ -362,6 +369,7 @@ class _RequestAttempt:
         *,
         outcome: ProviderCallOutcome,
         cost_unknown: bool = False,
+        duration_ms: float | None = None,
     ) -> ProviderCall | None:
         if sink is None or self.provider_attempt_id is None:
             return None
@@ -374,7 +382,7 @@ class _RequestAttempt:
             parent_run_id=sink.parent_run_id,
             workflow_run_id=sink.workflow_run_id,
             started_at=self.started_at,
-            duration_ms=(monotonic() - self.started_monotonic) * 1000,
+            duration_ms=(monotonic() - self.started_monotonic) * 1000 if duration_ms is None else duration_ms,
             time_to_first_token_ms=self.time_to_first_token_ms,
             outcome=outcome,
             tokens=usage.tokens if usage is not None else None,

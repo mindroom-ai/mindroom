@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from decimal import Decimal
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal
 from unittest.mock import MagicMock, patch
@@ -488,7 +489,38 @@ def test_run_reconciles_calls_by_billable_tokens_not_dollars(remainder: int, exp
     assert (replay, unknown) == (1.2, False)
 
 
-@pytest.mark.parametrize(("updated_input", "expected"), [(None, 1.2), (80_000, 0.16)])
+@pytest.mark.parametrize("split_dispatch", [False, True], ids=["multiple-calls", "multiple-requests"])
+def test_summing_request_costs_does_not_add_float_residue(*, split_dispatch: bool) -> None:
+    first, second = TokenCounts(input_tokens=8), TokenCounts(input_tokens=5)
+    total = first + second
+    call = ProviderCall(
+        provider_attempt_id="first",
+        provider="OpenAI",
+        model_id="gpt-x",
+        outcome="completed",
+        started_at=0,
+        duration_ms=1,
+        tokens=first,
+    )
+    calls = (
+        (replace(call, tokens=total, request_tokens=(first, second)),)
+        if split_dispatch
+        else (call, replace(call, provider_attempt_id="second", tokens=second))
+    )
+    cost, unknown, _ = price_run_usage(
+        RunMetrics(tokens=total),
+        calls,
+        model_provider=call.provider,
+        model_id=call.model_id,
+        prices={("OpenAI", "gpt-x"): PricedModel(ModelPricing(input=1, output=0), True)},
+    )
+
+    assert cost is not None
+    assert Decimal(str(cost)) == Decimal("0.000013")
+    assert unknown is False
+
+
+@pytest.mark.parametrize(("updated_input", "expected"), [(None, 1.2), (120_000, 1.2), (80_000, 0.16)])
 def test_duplicate_attempt_reuses_cost_when_tokens_are_unchanged(updated_input: int | None, expected: float) -> None:
     tokens = TokenCounts(input_tokens=120_000)
     settled = ProviderCall(
@@ -500,19 +532,22 @@ def test_duplicate_attempt_reuses_cost_when_tokens_are_unchanged(updated_input: 
         duration_ms=1,
         cost_usd=1.2,
         tokens=tokens,
+        request_tokens=(tokens,),
     )
     updated = TokenCounts(input_tokens=updated_input) if updated_input is not None else None
-    later = replace(settled, tokens=updated, cost_usd=None)
+    later = replace(settled, tokens=updated, request_tokens=None, cost_usd=None)
+    unchanged = (updated or tokens) == tokens
 
     cost, unknown, calls = price_run_usage(
         RunMetrics(tokens=updated or tokens),
         (settled, later),
         model_provider="openai",
         model_id="long",
-        prices={("openai", "long"): PricedModel(LONG_CONTEXT, True)},
+        prices={} if unchanged else {("openai", "long"): PricedModel(LONG_CONTEXT, True)},
     )
 
-    assert (cost, unknown, calls) == (expected, False, (replace(settled, cost_usd=expected, tokens=updated or tokens),))
+    expected_call = settled if unchanged else replace(settled, cost_usd=expected, tokens=updated, request_tokens=None)
+    assert (cost, unknown, calls) == (expected, False, (expected_call,))
 
 
 def test_duplicate_attempt_preserves_the_partial_cost_it_reuses() -> None:
@@ -537,6 +572,33 @@ def test_duplicate_attempt_preserves_the_partial_cost_it_reuses() -> None:
         model_id=settled.model_id,
         prices={},
     ) == (0.24, True, (settled,))
+
+
+def test_duplicate_attempt_reprices_when_request_tokens_become_known() -> None:
+    requests = (TokenCounts(input_tokens=110_000), TokenCounts(input_tokens=10_000))
+    tokens = sum(requests, TokenCounts())
+    settled = ProviderCall(
+        provider_attempt_id="dispatch",
+        provider="GitHub Copilot",
+        model_id="long",
+        outcome="completed",
+        started_at=0,
+        duration_ms=1,
+        tokens=tokens,
+        cost_usd=0.24,
+        cost_unknown=True,
+    )
+    later = replace(settled, request_tokens=requests, cost_usd=None, cost_unknown=False)
+
+    cost, unknown, calls = price_run_usage(
+        RunMetrics(tokens=tokens),
+        (settled, later),
+        model_provider=settled.provider,
+        model_id=settled.model_id,
+        prices={("GitHub Copilot", "long"): PricedModel(LONG_CONTEXT, True)},
+    )
+
+    assert (cost, unknown, calls) == (1.12, False, (replace(later, cost_usd=1.12),))
 
 
 def test_a_tiered_alias_is_not_lost_to_an_equally_weighted_flat_alias() -> None:

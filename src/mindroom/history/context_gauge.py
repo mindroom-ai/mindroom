@@ -263,7 +263,7 @@ def _pricing_parts(
 ) -> tuple[tuple[str, ...], int | None]:
     if pricing is None or seen is None:
         return (), None
-    active = next((tier for tier in reversed(pricing.tiers) if tokens > tier.above_input_tokens), None)
+    active = pricing.active_tier_for_input_tokens(tokens)
     upcoming = _next_pricing_tier(tokens, pricing)
     parts = []
     if active is not None and (marker := f"tier {_price_label(pricing, active)}") not in seen:

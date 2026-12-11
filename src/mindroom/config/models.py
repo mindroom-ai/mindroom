@@ -1093,9 +1093,13 @@ class ModelPricing(_TokenRates):
         self.tiers = sorted(self.tiers, key=lambda tier: tier.above_input_tokens)
         return self
 
+    def active_tier_for_input_tokens(self, total_input_tokens: int) -> ModelPricingTier | None:
+        """Return the tier with the highest threshold strictly exceeded, if any."""
+        return next((tier for tier in reversed(self.tiers) if total_input_tokens > tier.above_input_tokens), None)
+
     def rates_for_input_tokens(self, total_input_tokens: int) -> _TokenRates:
-        """Return rates for the entire request, using the highest threshold strictly exceeded."""
-        return next((tier for tier in reversed(self.tiers) if total_input_tokens > tier.above_input_tokens), self)
+        """Return rates for the entire request, using base rates when no tier applies."""
+        return self.active_tier_for_input_tokens(total_input_tokens) or self
 
     @property
     def first_tier_tokens(self) -> int | None:
