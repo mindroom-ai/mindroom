@@ -249,9 +249,11 @@ async def test_a_refused_summary_still_records_its_usage(route: str, tmp_path: P
 
 @pytest.mark.parametrize("route", sorted(_ROUTES))
 @pytest.mark.parametrize("stop_reason", ["end_turn", "max_tokens"])
+@pytest.mark.parametrize("thinking", ["Thinking about the task.", ""], ids=["thinking", "omitted-thinking"])
 async def test_reasoning_only_summary_distinguishes_refusal_from_output_limit(
     route: str,
     stop_reason: str,
+    thinking: str,
     tmp_path: Path,
 ) -> None:
     """Claude completed without visible text, unless an explicit cap cut off the response."""
@@ -262,7 +264,7 @@ async def test_reasoning_only_summary_distinguishes_refusal_from_output_limit(
 
     def respond(_request: httpx.Request) -> httpx.Response:
         return sse_reply(
-            [{"type": "thinking", "thinking": "Thinking about the task.", "signature": "signed"}],
+            [{"type": "thinking", "thinking": thinking, "signature": "signed"}],
             stop_reason=stop_reason,
             usage={"input_tokens": 3000, "output_tokens": 27},
         )

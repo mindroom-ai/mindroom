@@ -401,7 +401,8 @@ async def request_compaction_summary(
     normalized_text = _normalize_compaction_summary_text(content)
     if not normalized_text:
         message = turn.message
-        has_reasoning = bool(message.reasoning_content or message.redacted_reasoning_content)
+        # An empty string can be a signed Claude thinking block with its text omitted.
+        has_reasoning = message.reasoning_content is not None or message.redacted_reasoning_content is not None
         if turn.stop_reason == "end" and has_reasoning and not content.strip() and not turn.tool_calls:
             identity = answering_identity(message, turn.identity or model.identity)
             route, _ = serving_model_key(identity.provider, identity.id)
