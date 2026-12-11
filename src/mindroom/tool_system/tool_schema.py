@@ -38,6 +38,7 @@ _UNNAMED_PARAMETERS = (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_K
 # frame and every frame below it alive for as long as the wrapper, and so the tool, lives. A tool's annotations resolve
 # in its own module either way. Types pydantic has no schema for, such as a client object, are checked with isinstance.
 _validate_call = validate_call(config=ConfigDict(arbitrary_types_allowed=True))
+_REJECTED_ENTRYPOINT = "_mindroom_rejected_entrypoint"
 
 
 def tool_description(entrypoint: Callable[..., Any]) -> str:
@@ -110,13 +111,9 @@ def closed_parameters(entrypoint: Callable[..., Any], parameters: Mapping[str, A
     return {**parameters, "required": required, "additionalProperties": False}
 
 
-class ToolSignatureError(ValueError):
-    """Pydantic rejected the tool's arguments before its body ran."""
-
-    def __init__(self, validation_error: ValidationError, entrypoint: Callable[..., Any]) -> None:
-        super().__init__(str(validation_error))
-        self.validation_error = validation_error
-        self.entrypoint = inspect.unwrap(entrypoint)
+def is_tool_signature_error(error: Exception, entrypoint: Callable[..., Any]) -> bool:
+    """Tell whether validation rejected this entrypoint, not a helper called from its body."""
+    return isinstance(error, ValidationError) and vars(error).get(_REJECTED_ENTRYPOINT) is inspect.unwrap(entrypoint)
 
 
 def validated_entrypoint[F: Callable[..., Any]](entrypoint: F) -> F:
@@ -137,7 +134,9 @@ def validated_entrypoint[F: Callable[..., Any]](entrypoint: F) -> F:
         try:
             args, kwargs = validated(*args, **kwargs)
         except ValidationError as exc:
-            raise ToolSignatureError(exc, entrypoint) from exc
+            # Direct callers use ValidationError.errors() to report diagnostics without echoing input values.
+            vars(exc)[_REJECTED_ENTRYPOINT] = inspect.unwrap(entrypoint)
+            raise
         return entrypoint(*args, **kwargs)
 
     if inspect.iscoroutinefunction(entrypoint):
@@ -281,6 +280,7 @@ def _inlined(node: Any, definitions: dict[str, Any], active: frozenset[str]) -> 
 
 __all__ = [
     "closed_parameters",
+    "is_tool_signature_error",
     "nullable_optional_parameters",
     "tool_description",
     "tool_parameters",

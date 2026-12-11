@@ -21,7 +21,7 @@ from typing import (  # noqa: UP035 - The bare typing aliases are annotation-kin
 )
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from mindroom.custom_tools.matrix_api import MatrixApiTools
 from mindroom.custom_tools.thread_tags import ThreadTagsTools
@@ -604,6 +604,15 @@ async def test_a_validated_stream_closes_the_stream_it_wraps() -> None:
 
 def _takes_a_count(count: int) -> str:
     return str(count)
+
+
+def test_direct_validated_entrypoint_preserves_pydantic_validation_error() -> None:
+    """Direct callers can use Pydantic's structured diagnostics without including the supplied input."""
+    with pytest.raises(ValidationError) as rejected:
+        validated_entrypoint(_takes_a_count)("not an integer")
+    (detail,) = rejected.value.errors(include_input=False)
+    assert detail["type"] == "int_parsing"
+    assert "input" not in detail
 
 
 class _CallerState:

@@ -43,7 +43,7 @@ from mindroom.tool_system.tool_function import (
     tool_outcome,
 )
 from mindroom.tool_system.tool_hooks import run_sync_tool_entrypoint
-from mindroom.tool_system.tool_schema import ToolSignatureError
+from mindroom.tool_system.tool_schema import is_tool_signature_error
 from mindroom.tool_system.toolkits import StreamCollector, model_arguments
 
 if TYPE_CHECKING:
@@ -338,15 +338,8 @@ async def run_tool_call(
         read_service(function, call.arguments, allow=has_job_admission)
         with bind_current_tool_call(call), tool_runtime_model_context(context.model_name):
             value = await _run_chain(call, middleware)
-    except ToolSignatureError as error:
-        # A tool can invoke another validated function from inside its body.
-        return CallResult(
-            "failed",
-            error=error.validation_error,
-            invalid_arguments=error.entrypoint is inspect.unwrap(function.entrypoint),
-        )
     except Exception as error:
-        return CallResult("failed", error=error)
+        return CallResult("failed", error=error, invalid_arguments=is_tool_signature_error(error, function.entrypoint))
     return _call_result(value)
 
 
