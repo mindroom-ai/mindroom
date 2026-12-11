@@ -290,12 +290,16 @@ class MatrixHttpReceiver:
             else:
                 await self._request(event, pin, target, key, received)
 
+        def on_error(exc: Exception, received_at: float) -> None:
+            logger.debug("matrix_http_delivery_failed", error_type=type(exc).__name__)
+            target._record_failure(kind, "delivery", "delivery_failed", received_at)
+
         task = self.start_task(
             admission.run_admitted(
                 key,
                 respond,
                 on_drop=lambda reason, received: target._record_failure(kind, "drop", reason, received),
-                on_error=lambda _exc, received: target._record_failure(kind, "delivery", "delivery_failed", received),
+                on_error=on_error,
             ),
         )
         target._tasks.add(task)
@@ -391,7 +395,8 @@ class MatrixHttpReceiver:
             response = _error(target, key, exc.code, retry_after_ms=retry_after_ms)
         except ToDeviceDroppedError:
             raise
-        except Exception:
+        except Exception as exc:
+            logger.debug("matrix_http_dispatch_failed", error_type=type(exc).__name__)
             response = _error(target, key, "internal_error")
         if response.error is not None:
             target._record_failure("request", "dispatch", response.error.code, monotonic_received)

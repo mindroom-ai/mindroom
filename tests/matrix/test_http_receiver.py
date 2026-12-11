@@ -103,14 +103,17 @@ async def test_drain_batches_dispatch_refusal_and_failed_deliveries(paths: Runti
         assert held is not None
         assert bot.schedule(GET_REQUEST) is None
         await held
-        assert logs == []
+        assert len(logs) == 1
+        assert logs[0]["event"] == "matrix_http_delivery_failed"
+        assert logs[0]["log_level"] == "debug"
+        assert logs[0]["error_type"] == "OlmToDeviceError"
         timer = target._summary_timer
         assert timer is not None
         await target.drain()
         assert timer.cancelled()
         await target.drain()
 
-    assert logs == [
+    assert logs[1:] == [
         _failure_summary(
             "warning",
             ("request", "delivery", "delivery_failed", {"<1s": 1}),
@@ -122,7 +125,7 @@ async def test_drain_batches_dispatch_refusal_and_failed_deliveries(paths: Runti
 
 
 @pytest.mark.parametrize(("error_type", "code"), [(TimeoutError, "timeout"), (RuntimeError, "internal_error")])
-async def test_dispatch_failure_buckets_use_elapsed_time_without_logging_exception_details(
+async def test_dispatch_failure_buckets_use_elapsed_time_without_exception_details_in_summary(
     paths: RuntimePaths,
     monkeypatch: pytest.MonkeyPatch,
     error_type: type[Exception],
@@ -146,7 +149,12 @@ async def test_dispatch_failure_buckets_use_elapsed_time_without_logging_excepti
             assert bot.reply()["error"]["code"] == code
         await target.drain()
 
-    assert logs == [_failure_summary("warning", ("request", "dispatch", code, {"<1s": 1, ">=15s": 1}))]
+    debug_logs = (
+        [{"event": "matrix_http_dispatch_failed", "log_level": "debug", "error_type": "RuntimeError"}] * 2
+        if code == "internal_error"
+        else []
+    )
+    assert logs == [*debug_logs, _failure_summary("warning", ("request", "dispatch", code, {"<1s": 1, ">=15s": 1}))]
 
 
 async def test_p2_p3_only_room_steward_or_addressed_joined_agent_answers_hello(paths: RuntimePaths) -> None:
