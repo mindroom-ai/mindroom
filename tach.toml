@@ -3668,6 +3668,7 @@ depends_on = [
     "mindroom.room_agent_access",
     "mindroom.runtime_resolution",
     "mindroom.workspace_files.operations",
+    "mindroom.workspace_files.raw",
     "mindroom.workspace_files.watch",
 ]
 
@@ -3687,6 +3688,10 @@ depends_on = [
 [[modules]]
 path = "mindroom.workspace_files.operations"
 depends_on = ["mindroom.path_confinement", "mindroom.atomic_file", "mindroom.path_safety"]
+
+[[modules]]
+path = "mindroom.workspace_files.raw"
+depends_on = []
 
 [[modules]]
 path = "mindroom.workspace_files.watch"

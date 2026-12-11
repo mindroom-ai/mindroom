@@ -1,6 +1,6 @@
 """Chat clients' routes to the workspaces of a room's agents: list them, read and change their files, follow changes.
 
-Every route signs its caller in with a client session and checks them through ``RoomReader`` on each request, so a
+Routes authenticate with a client session or a raw file ticket and check ``RoomReader`` on each request, so a
 workspace opens only while the room and the agent's access rules let the caller use that agent there. The agent's user
 ID names the workspace; its folder is the one a turn of that agent for this caller in this room uses, never a path
 from the request, and file paths are relative to it (see ``mindroom.workspace_files.operations``). The change stream
@@ -11,27 +11,38 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import os
+import secrets
+import threading
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Literal, Self
+from weakref import WeakKeyDictionary
 
+from anyio import CancelScope
 from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, model_validator
 
 from mindroom.api import agent_streams
 from mindroom.api.config_lifecycle import bind_current_request_snapshot
-from mindroom.plugin_http import RoomReader, client_stream, require_room_reader, stream_room_reader
+from mindroom.plugin_http import ClientUser, RoomReader, client_stream, require_room_reader, stream_room_reader
 from mindroom.room_agent_access import AgentWorkspace, room_execution_identity
 from mindroom.runtime_resolution import resolve_agent_runtime
-from mindroom.workspace_files import operations
+from mindroom.workspace_files import operations, raw
 from mindroom.workspace_files.watch import workspace_changes
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
     from pathlib import Path
 
+    from starlette.types import Receive, Scope, Send
+
 __all__ = [
+    "DIRECT_HTTP_ONLY_ENDPOINTS",
     "OpenWorkspace",
+    "RawTicket",
+    "create_raw_ticket",
     "delete",
     "follow_changes",
     "list_folder",
@@ -39,6 +50,7 @@ __all__ = [
     "make_folder",
     "move",
     "read_file",
+    "read_raw_file",
     "router",
     "save_file",
 ]
@@ -46,6 +58,15 @@ __all__ = [
 router = APIRouter(prefix="/api/rooms/{room_id}", tags=["workspace-files"])
 
 _Room = Annotated[RoomReader, Depends(require_room_reader)]
+_SIGNING_KEYS: WeakKeyDictionary[object, bytes] = WeakKeyDictionary()
+_SIGNING_LOCK = threading.Lock()
+
+
+def _signing_key(request: Request) -> bytes:
+    with _SIGNING_LOCK:
+        if (key := _SIGNING_KEYS.get(request.app)) is None:
+            key = _SIGNING_KEYS[request.app] = secrets.token_bytes(32)
+        return key
 
 
 @dataclass(frozen=True)
@@ -59,6 +80,14 @@ class OpenWorkspace:
     files: Literal["read", "write"]
     terminal: Literal["none", "watch", "type"]
     """What the caller may do in the agent's terminals, as the terminal routes allow it."""
+
+
+@dataclass(frozen=True)
+class RawTicket:
+    """A temporary credential for requests for one workspace file."""
+
+    ticket: str
+    expires_at: int
 
 
 class _Save(BaseModel):
@@ -147,6 +176,123 @@ async def read_file(room: _Room, agent_user_id: str, path: str) -> operations.Fi
     """Return a file's content with its etag, answering 413 for one over 5 MiB."""
     workspace = await _opened(room, agent_user_id)
     return await asyncio.to_thread(operations.read_file, workspace.root, path)
+
+
+async def _file_io[T](call: Callable[..., T], *args: object, discard: Callable[[T], None] | None = None) -> T:
+    # A cancelled await cannot stop the thread. Wait for it before closing an fd it uses, or discard the fd it opened.
+    task = asyncio.create_task(asyncio.to_thread(call, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        with CancelScope(shield=True):
+            while not task.done():
+                with suppress(asyncio.CancelledError):
+                    await asyncio.wait({task})
+        if not task.cancelled() and task.exception() is None and discard is not None:
+            discard(task.result())
+        raise
+
+
+async def _open_raw(root: Path, path: str) -> operations.OpenedRawFile:
+    return await _file_io(operations.open_raw_file, root, path, discard=lambda opened: os.close(opened.fd))
+
+
+@router.post("/agents/{agent_user_id}/workspace/raw-ticket")
+async def create_raw_ticket(
+    request: Request,
+    response: Response,
+    room: _Room,
+    room_id: str,
+    agent_user_id: str,
+    body: _Path,
+) -> RawTicket:
+    """Authorize short-lived playback of a file this client session may read."""
+    workspace = await _opened(room, agent_user_id)
+    opened = await _open_raw(workspace.root, body.path)
+    try:
+        ticket, expires_at = raw.sign_raw_ticket(
+            _signing_key(request),
+            user_id=room.user.user_id,
+            room_id=room_id,
+            agent_user_id=agent_user_id,
+            path=opened.path,
+            ttl_seconds=raw.DEFAULT_TICKET_TTL_SECONDS,
+        )
+    finally:
+        os.close(opened.fd)
+    response.headers["Cache-Control"] = "no-store"
+    return RawTicket(ticket, expires_at)
+
+
+async def _raw_chunks(fd: int, offset: int, length: int) -> AsyncIterator[bytes]:
+    while length and (chunk := await _file_io(os.pread, fd, min(length, 65536), offset)):
+        yield chunk
+        offset += len(chunk)
+        length -= len(chunk)
+
+
+class _RawResponse(StreamingResponse):
+    """Own the descriptor even if sending stops before the body iterator starts."""
+
+    def __init__(self, fd: int, start: int, length: int, status_code: int, headers: dict[str, str]) -> None:
+        super().__init__(_raw_chunks(fd, start, length), status_code=status_code, headers=headers)
+        self._fd = fd
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            os.close(self._fd)
+
+
+@router.api_route("/agents/{agent_user_id}/workspace/raw", methods=["GET", "HEAD"])
+async def read_raw_file(request: Request, room_id: str, agent_user_id: str, ticket: str | None = None) -> Response:
+    """Stream a confined file (or a byte range) if the ticket's user can still read it."""
+    if not ticket:
+        raise HTTPException(401, "A raw file ticket is required.")
+    try:
+        claims = raw.verify_raw_ticket(_signing_key(request), ticket)
+    except raw.InvalidRawTicketError:
+        raise HTTPException(401, "The raw file ticket is invalid or expired.") from None
+    if (claims.room_id, claims.agent_user_id) != (room_id, agent_user_id):
+        raise HTTPException(403, "The raw file ticket is for another workspace.")
+    room = await stream_room_reader(request, ClientUser(claims.user_id), room_id)
+    workspace = await _opened(room, agent_user_id)
+    opened = await _open_raw(workspace.root, claims.path)
+    streaming = False
+    try:
+        headers = {
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+            "Accept-Ranges": "bytes",
+        }
+        head = await _file_io(os.pread, opened.fd, 4096, 0)
+        try:
+            byte_range = raw.parse_byte_range(request.headers.get("range"), opened.size)
+        except raw.UnsatisfiableRangeError:
+            headers.update({"Content-Range": f"bytes */{opened.size}", "Content-Length": "0"})
+            return Response(status_code=416, headers=headers)
+        start, end, status = 0, opened.size - 1, 200
+        if byte_range is not None:
+            start, end, status = byte_range.start, byte_range.end, 206
+            headers["Content-Range"] = f"bytes {start}-{end}/{opened.size}"
+        length = end - start + 1
+        media_type, disposition = raw.sniff_safe_media(opened.name, head)
+        headers["Content-Type"] = media_type
+        headers["Content-Disposition"] = raw.content_disposition(disposition, opened.name)
+        headers["Content-Length"] = str(length)
+        if request.method == "HEAD" or length == 0:
+            return Response(status_code=status, headers=headers)
+        response = _RawResponse(opened.fd, start, length, status, headers)
+        streaming = True
+        return response
+    finally:
+        if not streaming:
+            os.close(opened.fd)
+
+
+DIRECT_HTTP_ONLY_ENDPOINTS: frozenset[object] = frozenset({create_raw_ticket, read_raw_file})
 
 
 @router.put("/agents/{agent_user_id}/workspace/file", response_model=operations.Saved)

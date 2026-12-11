@@ -39,6 +39,7 @@ __all__ = [
     "ENTRY_KINDS",
     "FileContent",
     "Folder",
+    "OpenedRawFile",
     "Saved",
     "StaleEtagError",
     "create_file",
@@ -47,6 +48,7 @@ __all__ = [
     "list_folder",
     "make_folder",
     "move",
+    "open_raw_file",
     "read_file",
     "save_file",
 ]
@@ -142,6 +144,16 @@ class FileContent:
     mtime: int
     etag: str
     """The SHA-256 of the content, in hex."""
+
+
+@dataclass(frozen=True)
+class OpenedRawFile:
+    """A confined regular file; the caller owns its descriptor."""
+
+    fd: int
+    size: int
+    path: str
+    name: str
 
 
 @dataclass(frozen=True)
@@ -253,7 +265,7 @@ def _refuse_credential_place(*paths: PurePath) -> None:
 
 
 @contextmanager
-def _refusals() -> Iterator[None]:
+def _refusals(*, non_regular_status: int = 400) -> Iterator[None]:
     """Answer a filesystem error, or a link swapped in meanwhile, with its HTTP status."""
     try:
         yield
@@ -264,7 +276,7 @@ def _refusals() -> Iterator[None]:
     except FileExistsError:
         raise HTTPException(409, "Something is already there.") from None
     except ValueError:
-        raise HTTPException(400, _NOT_A_FILE) from None
+        raise HTTPException(non_regular_status, _NOT_A_FILE) from None
     except OSError as error:
         raise HTTPException(403, f"That can't be done here: {error.strerror}.") from None
 
@@ -334,14 +346,40 @@ def list_folder(root: Path, raw_path: str) -> Folder:
     return Folder(shown, entries, truncated)
 
 
-def _read(found: _Found) -> tuple[bytes, os.stat_result]:
-    """Read a regular file, refusing anything else before opening it, and one over ``_MAX_FILE_BYTES`` with 413."""
+def _open_regular(found: _Found) -> int:
+    """Open the canonical target through its directory descriptor; the caller owns the returned file descriptor."""
     if not found.relative.parts:
         raise HTTPException(400, _NOT_A_FILE)
-    with _refusals(), open_directory_within_root(found.base, found.relative.parent) as directory:
-        if not stat.S_ISREG(os.stat(found.relative.name, dir_fd=directory, follow_symlinks=False).st_mode):
-            raise HTTPException(400, _NOT_A_FILE)
-        descriptor = open_regular_file_at(directory, found.relative.name)
+    descriptor = None
+    try:
+        with open_directory_within_root(found.base, found.relative.parent) as directory:
+            if stat.S_ISREG(os.stat(found.relative.name, dir_fd=directory, follow_symlinks=False).st_mode):
+                descriptor = open_regular_file_at(directory, found.relative.name)
+    except BaseException:
+        if descriptor is not None:
+            os.close(descriptor)
+        raise
+    if descriptor is None:
+        raise ValueError(_NOT_A_FILE)
+    return descriptor
+
+
+def open_raw_file(root: Path, raw_path: str) -> OpenedRawFile:
+    """Open a workspace file for streaming without the JSON read's size cap."""
+    found = _find(root, _relative(raw_path))
+    with _refusals(non_regular_status=403):
+        fd = _open_regular(found)
+        try:
+            return OpenedRawFile(fd, os.fstat(fd).st_size, found.relative.as_posix(), found.relative.name)
+        except BaseException:
+            os.close(fd)
+            raise
+
+
+def _read(found: _Found) -> tuple[bytes, os.stat_result]:
+    """Read a regular file, refusing one over ``_MAX_FILE_BYTES`` with 413."""
+    with _refusals():
+        descriptor = _open_regular(found)
     with os.fdopen(descriptor, "rb") as file:
         status = os.fstat(file.fileno())
         payload = b"" if status.st_size > _MAX_FILE_BYTES else file.read(_MAX_FILE_BYTES + 1)
@@ -354,6 +392,7 @@ def read_file(root: Path, raw_path: str) -> FileContent:
     """Return a file's content, size, time and etag."""
     path = _relative(raw_path)
     payload, status = _read(_find(root, path))
+    encoding: Literal["utf-8", "base64"]
     try:
         encoding, content = "utf-8", payload.decode("utf-8")
     except UnicodeDecodeError:
