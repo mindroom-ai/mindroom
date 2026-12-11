@@ -27,6 +27,7 @@ from mindroom.matrix_content_keys import (
     TOOL_TRACE_CONTENT_KEY,
 )
 from mindroom.redaction import REDACTION_FAILED, redact_sensitive_data, redact_sensitive_text
+from mindroom.tool_jobs.wait_note import strip_work_job_wait_note
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -871,22 +872,11 @@ def _fit_work_job_handle(text: str, limit: int) -> str | None:
         return None
     if handle is None:
         return None
-    job_id = handle.get("job_id")
-    note = handle.get("note")
-    if (
-        handle.get("status") != "running"
-        or not isinstance(job_id, str)
-        or not isinstance(handle.get("tool"), str)
-        or not isinstance(note, str)
-        or not note.startswith("Running in the background. If you need the result before answering, ")
-        or f'job(action="wait", job_id="{job_id}")' not in note
-        or not {"access", "lifetime", "service", "wake_reason"}.isdisjoint(handle)
-    ):
-        return None
-    del handle["note"]
-    preview = json.dumps(handle)
+    preview = strip_work_job_wait_note(handle)
     # Serialization redacts again; only use this projection if it will stay within budget and remain valid JSON.
-    return preview if len(preview) <= limit and redact_sensitive_text(preview) == preview else None
+    return (
+        preview if preview is not None and len(preview) <= limit and redact_sensitive_text(preview) == preview else None
+    )
 
 
 def _format_tool_result_preview(

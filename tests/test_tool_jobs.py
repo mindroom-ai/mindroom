@@ -19,6 +19,7 @@ from structlog.testing import capture_logs
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig
+from mindroom.constants import ToolTracePreviewLimits
 from mindroom.custom_tools.job import JobTools
 from mindroom.delegation.background import _job_acknowledgers, carried_job_cost
 from mindroom.delegation.cost import receipts_metadata
@@ -26,6 +27,7 @@ from mindroom.event_journal import tool_jobs as event_journal_tool_jobs
 from mindroom.event_journal.schema import SQLITE_DIALECT, schema_statements
 from mindroom.event_journal.store import ToolJobStore
 from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
+from mindroom.llm.events import ReportedCall
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.mid_turn import MidTurnGate, MidTurnMode
 from mindroom.response_lifecycle import _Conversation
@@ -51,6 +53,7 @@ from mindroom.tool_jobs.runtime import (
     legacy_call_job_id,
     register_background_runtime,
 )
+from mindroom.tool_system.events import format_tool_completed_event, serialize_tool_trace_entry
 from mindroom.tool_system.progress import report_tool_progress
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.workflow_constants import JOB_ACKNOWLEDGED_BY_KEY
@@ -110,6 +113,21 @@ def test_access_pending_handle_only_promises_reports_for_work(service: bool) -> 
     assert handle["access"] == "pending"
     assert 'you can retrieve a saved result with job(action="wait")' in handle["note"]
     assert ("uncollected results are reported here or " in handle["note"]) is not service
+
+
+def test_saved_tool_trace_does_not_strip_a_tool_authored_wait_note() -> None:
+    """A note that quotes the exact generated advice but adds tool detail gets ordinary truncation."""
+    job = BackgroundJob("0123456789abcdef", job_owner(), "build", depth=0)
+    handle = json.loads(format_job_handle(job, wait_guidance=True))
+    handle["note"] += " The build is verifying checksums before it returns."
+    result = json.dumps(handle)
+    limit = len(result) - 10
+    call = ReportedCall("call", job.tool_name, {}, result=result)
+    trace = format_tool_completed_event(call, preview_limits=ToolTracePreviewLimits(max_result_chars=limit))
+
+    saved = serialize_tool_trace_entry(trace)
+    assert saved["result_preview"] == f"{result[: limit - 1]}…"
+    assert saved["truncated"] is True
 
 
 @pytest.mark.asyncio

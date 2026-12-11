@@ -10,6 +10,7 @@ from functools import lru_cache
 
 from mindroom.matrix.utf16 import utf16_length
 from mindroom.redaction import REDACTION_FAILED, redact_sensitive_data
+from mindroom.tool_jobs.wait_note import strip_work_job_wait_note
 
 __all__ = [
     "FRAME_VERSION",
@@ -155,7 +156,8 @@ def _fitted_entry(entry: dict[str, object], *, bare: bool) -> dict[str, object]:
     return {**others, **kept, "clipped": True}
 
 
-def _extract_job_handle(text: str) -> dict[str, str | bool] | None:
+def _decode_job_handle(text: str) -> tuple[dict[str, object], dict[str, str | bool]] | None:
+    """Decode a job handle and extract the minimal fields clients use for status."""
     if not text.lstrip().startswith("{"):
         return None
     # A JSON key can also be spelled with Unicode escapes.
@@ -170,14 +172,26 @@ def _extract_job_handle(text: str) -> dict[str, str | bool] | None:
     handle: dict[str, str | bool] = {key: value[key] for key in _JOB_HANDLE_TEXT_KEYS}
     if value.get("service") is True:
         handle["service"] = True
-    return handle
+    return value, handle
+
+
+def _extract_job_handle(text: str) -> dict[str, str | bool] | None:
+    decoded = _decode_job_handle(text)
+    return decoded[1] if decoded is not None else None
 
 
 @lru_cache(maxsize=2048)
-def _parse_job_handle(text: str) -> str | None:
-    """Cache handle projections only for the frame fitter's already-redacted previews."""
-    handle = _extract_job_handle(text)
-    return json.dumps(handle) if handle is not None else None
+def _parse_job_handle(text: str) -> tuple[str, str] | None:
+    """Cache the cut and bare handles only for the frame fitter's already-redacted previews."""
+    if (decoded := _decode_job_handle(text)) is None:
+        return None
+    handle, fields = decoded
+    minimal = json.dumps(fields)
+    if len(text) <= _FRAME_PREVIEW_CHARACTERS:
+        return text, minimal
+    without_note = strip_work_job_wait_note(handle)
+    cut = without_note if without_note is not None and len(without_note) <= _FRAME_PREVIEW_CHARACTERS else minimal
+    return cut, minimal
 
 
 def recover_job_handle(saved: str | None, result: str | None) -> str | None:
@@ -202,13 +216,11 @@ def recover_job_handle(saved: str | None, result: str | None) -> str | None:
 
 
 def _job_handle(text: str | None, *, whole: bool) -> str | None:
-    """Return a job handle, or None for any other result.
-
-    With ``whole``, a result within the preview cap stays as it is. Otherwise keep the identity, status, and service flag.
-    """
-    if text is None or len(text) > _MAX_JOB_RESULT_CHARACTERS or (minimal := _parse_job_handle(text)) is None:
+    """Return the fullest handle that fits when ``whole`` is requested, or only the minimal handle otherwise."""
+    if text is None or len(text) > _MAX_JOB_RESULT_CHARACTERS or (parsed := _parse_job_handle(text)) is None:
         return None
-    return text if whole and len(text) <= _FRAME_PREVIEW_CHARACTERS else minimal
+    cut, minimal = parsed
+    return cut if whole else minimal
 
 
 def _clipped(text: str) -> str:

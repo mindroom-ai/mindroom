@@ -59,6 +59,7 @@ from mindroom.tool_jobs.control import (
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.instances import get_background_runtime, tool_job_instance
 from mindroom.tool_jobs.resources import execution_resources
+from mindroom.tool_jobs.wait_note import work_job_wait_note
 from mindroom.tool_system.call_record import recording_tool_calls
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.progress import LatestProgress, shown_progress, tool_progress_reporter
@@ -641,11 +642,7 @@ def _work_job_wait_note(job: BackgroundJob) -> str | None:
     """Give timed-out running work jobs guidance without promising follow-up for turn-bounded jobs."""
     if job.status != "running" or job.is_service or DETACHED_WORKFLOW_ADMISSION in job.adapter:
         return None
-    return (
-        "Running in the background. If you need the result before answering, "
-        f'call job(action="wait", job_id="{job.job_id}") (omit wait_timeout to wait until completion) '
-        "instead of polling. If you finish your reply now, MindRoom will follow up here when it ends."
-    )
+    return work_job_wait_note(job.job_id)
 
 
 def format_job_handle(
