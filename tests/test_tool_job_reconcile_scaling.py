@@ -108,7 +108,7 @@ def _coord(
     paths = test_runtime_paths(storage)
     journal_fn = lambda: tool_job_journal(paths.storage_root)  # noqa: E731
     coord = ToolJobRuntimeCoordinator(paths, cfg, bots, MagicMock(), journal_fn)
-    coord._runtime = rt
+    coord._runtime, coord._recovered = rt, True
     return coord
 
 
@@ -317,7 +317,7 @@ async def test_revocation_cancels_removed_agent_job_when_matrix_state_is_unreada
         stable_config_snapshots=True,
     )
     rt = await tool_job_runtime(tmp_path, grant=coord._grant)
-    coord._runtime = rt
+    coord._runtime, coord._recovered = rt, True
 
     async def blocked() -> BackgroundOutcome:
         await asyncio.Event().wait()

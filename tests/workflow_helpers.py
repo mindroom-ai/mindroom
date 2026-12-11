@@ -1131,6 +1131,14 @@ class WorkflowStack:
         An orderly one stops its engine and interrupts its attempts first. The job runtime keeps the jobs of a kind
         it continues as they are saved, in both cases.
         """
+        await self._stop_runtimes(kill=kill)
+        await asyncio.to_thread(self.store.close)
+        self._open()
+        if self.has_jobs:
+            await (await self.open_jobs()).recover()
+        return self
+
+    async def _stop_runtimes(self, *, kill: bool) -> None:
         if kill:
             # A dead process starts nothing more, whatever its stopping tasks would make room for.
             self.engine.closed = True
@@ -1151,36 +1159,23 @@ class WorkflowStack:
                 await self.jobs.quiesce()
             await self.jobs.close_journal()
             release_background_tool_jobs(self.context.runtime_paths, self._instance)
-        await asyncio.to_thread(self.store.close)
-        self._open()
-        if self.has_jobs:
-            await (await self.open_jobs()).recover()
-        return self
+        if kill:
+            # Process-local registrations don't survive SIGKILL (which this harness simulates in one process).
+            for run_id in tuple(self.engine._budgets.bindings):
+                self.engine.unbind_run_budget(run_id)
 
-    async def kill(self) -> WorkflowStack:
+    async def kill(self, *, recover_jobs: bool = True) -> WorkflowStack:
         """Stop the primary as `SIGKILL` does and start the next one: only what was saved by now survives.
 
         The harness cannot stop a task without its cleanup, so it keeps a copy of everything durable as it is now,
         lets the runtimes stop, and puts the copy back before the next primary opens it.
+        Leave job recovery to the caller when testing a failure on the next primary's first pass.
         """
         durable = [self.tmp_path / name for name in ("storage", "control")]
         saved = self.tmp_path / "killed"
         for path in durable:
             _copy_saved(path, saved / path.name)
-        self.engine.closed = True
-        tasks = [
-            *self.broker._tasks.values(),
-            *self.engine._admissions,
-            *(task for st in self.engine._runs.values() for task in st.tasks),
-        ]
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        if self.has_jobs:
-            with suppress(ExceptionGroup):
-                await self.jobs.quiesce()
-            await self.jobs.close_journal()
-            release_background_tool_jobs(self.context.runtime_paths, self._instance)
+        await self._stop_runtimes(kill=True)
         for path in durable:
             shutil.rmtree(path)
             (saved / path.name).rename(path)
@@ -1189,7 +1184,9 @@ class WorkflowStack:
         session_store._WRITTEN.clear()
         self._open()
         if self.has_jobs:
-            await (await self.open_jobs()).recover()
+            jobs = await self.open_jobs()
+            if recover_jobs:
+                await jobs.recover()
         return self
 
     async def _retire_attempts(self, reason: str) -> None:

@@ -150,6 +150,29 @@ class UsageSummary:
     by_node: dict[str, UsageTotals]
     by_generation: dict[tuple[str, int], UsageTotals]
     turn_costs: list[float]
+    turn_keys: dict[tuple[str, int], set[str]]
+    inclusive_turn_keys: set[tuple[str, int, str]]
+    has_unreadable_usage: bool = False
+
+
+# LEGACY_COMPAT: Unreadable agent-turn fallbacks; last legacy release v2026.12.374.
+# Legacy format: Numbered cost_usd/cost_unknown rows held either a null cost or spend including receipts;
+# earlier turns added mutation_unknown.
+# Handling: Preserve unreadability (now explicit in cost_unreadable); do not rebill inclusive receipts.
+# Coverage: tests/test_workflow_budget.py::test_recovery_does_not_rebill_receipts_in_posted_snapshot
+# and tests/test_workflow_approval_budget.py::test_restarted_approval_preserves_legacy_unreadable_spend.
+def _inclusive_turn_usage(usage: dict[str, object]) -> bool:
+    return (
+        usage.keys() == {"cost_usd", "cost_unknown"} and usage["cost_unknown"] is True and usage["cost_usd"] is not None
+    )
+
+
+def _legacy_unreadable_turn_usage(turn: str, usage: dict[str, object]) -> bool:
+    if usage.get("cost_unknown") is not True:
+        return False
+    if turn.isdecimal():
+        return usage.keys() == {"cost_usd", "cost_unknown"}
+    return usage.keys() == {"cost_usd", "cost_unknown", "mutation_unknown"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -503,6 +526,18 @@ class WorkflowRunStore:
         """Return the runs that nodes of *run_id* started."""
         return self._select_runs("parent_run_id = ?", [run_id])
 
+    def owner_chain(self, run: WorkflowRun) -> list[WorkflowRun] | None:
+        """Return the current nested owners from nearest to root, or None for a cycle."""
+        owners = []
+        seen = {run.run_id}
+        while (parent := nested_owner_parent(run.owner, run.parent_run_id)) is not None:
+            if parent in seen:
+                return None
+            seen.add(parent)
+            run = self.get_run(parent)
+            owners.append(run)
+        return owners
+
     def live_owned_runs(self, run_id: str) -> list[tuple[str, str]]:
         """Return IDs and current owners of live runs started or resumed inline by *run_id*."""
         prefix = f"{NESTED_CALLER_OWNER_PREFIX}{run_id}:"
@@ -853,16 +888,26 @@ class WorkflowRunStore:
         usage: dict[str, object],
         *,
         epoch: int | None = None,
+        receipt_for: int | None = None,
     ) -> bool:
         """Append one model turn's usage; a repeat of the same turn changes nothing and returns false.
 
         *turn* is a number for a turn of the node's own agent, and `sub:<delegation id>` for what the subagents of
         that agent's turn cost. With *epoch*, a write from a superseded attempt is refused.
+        With *receipt_for*, skip a receipt already covered by that numbered turn's inclusive fallback row.
         """
 
         def add(connection: WorkflowConnection) -> bool:
             if epoch is not None:
                 _fenced(connection, run_id, epoch)
+            if receipt_for is not None:
+                # This lookup is only for legacy inclusive fallback rows.
+                own = connection.execute(
+                    "SELECT usage_json FROM workflow_usage WHERE run_id = ? AND key = ? AND generation = ? AND turn = ?",
+                    (run_id, key, generation, str(receipt_for)),
+                ).fetchone()
+                if own is not None and _inclusive_turn_usage(json.loads(own["usage_json"])):
+                    return False
             inserted = connection.execute(
                 "INSERT INTO workflow_usage (run_id, key, generation, turn, attempt, usage_json) "
                 "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
@@ -958,6 +1003,9 @@ class WorkflowRunStore:
         by_key: dict[str, list[dict[str, Any]]] = {}
         by_generation: dict[tuple[str, int], list[dict[str, Any]]] = {}
         turn_costs: list[float] = []
+        turn_keys: dict[tuple[str, int], set[str]] = defaultdict(set)
+        inclusive_turn_keys = set()
+        has_unreadable_usage = False
         for row in rows:
             used = json.loads(row["usage_json"])
             all_entries.append(used)
@@ -966,7 +1014,12 @@ class WorkflowRunStore:
             if current_generations is None or current_generations.get(row["key"]) == row["generation"]:
                 by_key.setdefault(row["key"], []).append(used)
             by_generation.setdefault((row["key"], row["generation"]), []).append(used)
-            if "sub:" not in str(row["turn"]) and (cost := used.get("cost_usd")) is not None:
+            turn = str(row["turn"])
+            has_unreadable_usage |= used.get("cost_unreadable") is True or _legacy_unreadable_turn_usage(turn, used)
+            turn_keys[row["key"], row["generation"]].add(turn)
+            if turn.isdecimal() and _inclusive_turn_usage(used):
+                inclusive_turn_keys.add((row["key"], row["generation"], turn))
+            if "sub:" not in turn and (cost := used.get("cost_usd")) is not None:
                 turn_costs.append(cost)
         totals = sum_usage(all_entries)
         attempt_cost = float(totals["cost_usd"]) if attempt is None else float(sum_usage(attempt_entries)["cost_usd"])
@@ -976,6 +1029,9 @@ class WorkflowRunStore:
             by_node={key: sum_usage(entries) for key, entries in by_key.items()},
             by_generation={key: sum_usage(entries) for key, entries in by_generation.items()},
             turn_costs=turn_costs,
+            turn_keys=dict(turn_keys),
+            inclusive_turn_keys=inclusive_turn_keys,
+            has_unreadable_usage=has_unreadable_usage,
         )
 
     def node_previews(self, run_id: str, *, max_chars: int = _PREVIEW_CHARS) -> dict[str, str]:

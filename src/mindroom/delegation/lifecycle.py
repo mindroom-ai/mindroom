@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import time
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -23,6 +24,7 @@ from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.budgets.limits import validate_max_cost_usd
 from mindroom.budgets.pricing import model_prices, price_run_usage
 from mindroom.budgets.run_budget import (
+    BudgetLimit,
     RunCostBudget,
     binding_budget_facts,
     caller_budget_headroom,
@@ -127,12 +129,16 @@ if TYPE_CHECKING:
 __all__ = [
     "ChildRunObservation",
     "DelegationPendingError",
+    "NodeAdmission",
+    "NodeAdmissionRefusal",
     "active_delegation_edges",
     "authorize_delegation",
     "bind_child_run",
     "bot_in_room",
     "budget_for_child_admission",
     "caller_grants_child",
+    "checkpoint_read_errors",
+    "child_own_usage",
     "child_run_context",
     "child_steering_before_request_hook",
     "child_steering_continue_hook",
@@ -152,16 +158,19 @@ __all__ = [
     "price_child",
     "reauthorize_child",
     "receiving_budget_status",
+    "record_child_budget_stop",
     "reload_stopped_child_result",
     "report_child_approval_wait",
     "reported_context_peak",
     "reserve_child_turn",
     "retained_child_own_usage",
+    "retry_checkpoint_read",
     "running_child_id",
     "running_child_run",
     "settle_child_response",
     "start_child_turn",
     "workflow_call_prompt",
+    "workflow_node_admission",
     "workflow_runs_agent",
     "workflow_work_left",
 ]
@@ -193,6 +202,8 @@ class ChildRunObservation:
     # ends, a cut-off one too; what an attempt that hands over no terminal record, such as a cancelled one, used is
     # read here. Another run's loop in this context, such as a turn one of the child's tools runs, never replaces it.
     running: RunRecord | None = None
+    # Keep the billed predecessor calls priced at approval admission in subsequent cumulative readings.
+    earlier_calls: tuple[ProviderCall, ...] = ()
     # Keep the original chunks for redaction at the listener: a credential can span multiple text deltas.
     activity: str | None = ""
     # The ID the child's turn carries in its hooks and tool calls, also across a continuation that starts a new run.
@@ -234,6 +245,32 @@ class ChildRunObservation:
             if (current_usd := usd - carried.get(key, 0.0)) > 0
         }
         budget.restore_child_receipts(parent, receipts, unknown=self.subagent_cost.unknown)
+
+    async def approval_budget_stop(
+        self,
+        response: RunRecord,
+        config: Config,
+        paths: RuntimePaths,
+    ) -> tuple[BudgetLimit | None, bool] | None:
+        """Meter a paused workflow turn after restoring its receipts, without consuming a wrap-up."""
+        if self.child.workflow_run_id is None or current_run_cost_budget() is None:
+            return None
+        # This prices all provider legs, including predecessors whose usage was not on the paused row.
+        _, _, unreadable = await _price_child(self.child, response, config, paths, strict_predecessors=True)
+        return self.live_approval_budget_stop(unreadable=unreadable)
+
+    def live_approval_budget_stop(self, *, unreadable: bool = False) -> tuple[BudgetLimit | None, bool] | None:
+        """Check the current workflow ledger without reading storage or consuming a wrap-up."""
+        if self.child.workflow_run_id is None or (budget := current_run_cost_budget()) is None:
+            return None
+        if self.caller_budget is not None:
+            shared = budget.child_admission_limit(self.caller_budget_key)
+            if shared.remaining_usd <= 0:
+                return shared, True
+        limit = budget.child_admission_limit(self.child.delegation_id)
+        if limit.remaining_usd <= 0:
+            return limit, False
+        return (None, False) if unreadable or budget.has_unreadable_spend() else None
 
     def owns(self, record: AnyRunRecord | None) -> TypeGuard[RunRecord]:
         """Return whether a record is of the child's current run and session, the run this context streams."""
@@ -445,7 +482,7 @@ async def settle_child_response(
     stopped = "Child stopped at its cost limit." if decision == "stop" else reloaded
     reason = "cost_limit" if child.budget_stopped else "config_reload" if reloaded else response.loop_stop_reason
     child.runtime_facts = _response_facts(response, reason)
-    if stopped:
+    if stopped and response.status != RunStatus.cancelled:
         child.status, child.result = "failed", response.unfinished_handoff(stopped)
     elif response.status == RunStatus.completed:
         child.status = "completed" if content is not None else "failed"
@@ -498,6 +535,24 @@ def _restore_budget_outcome(child: DelegationChild, response: RunRecord) -> Lite
     if decision is not None and child.budget_status is None:
         child.budget_status = (_saved_budget_facts(response) or {}) | caller_budget_headroom(None)
     return decision
+
+
+def record_child_budget_stop(
+    response: RunRecord,
+    decision: Literal["wrap_up", "stop"],
+    limit: BudgetLimit,
+    *,
+    workflow_scope: bool = False,
+) -> None:
+    """Attach the binding decision to the run before it is saved."""
+    response.metadata = {
+        **(response.metadata or {}),
+        CHILD_BUDGET_STOP: {
+            "decision": decision,
+            "facts": limit.facts(),
+            **({"workflow_scope": True} if workflow_scope else {}),
+        },
+    }
 
 
 def _saved_budget_facts(response: RunRecord) -> BudgetStatus | None:
@@ -583,13 +638,37 @@ async def finish_child_turn(
     return await finish_child_record(child, config=config, runtime_paths=runtime_paths)
 
 
+async def price_child(
+    child: DelegationChild,
+    response: RunRecord,
+    config: Config,
+    paths: RuntimePaths,
+) -> tuple[tuple[int, int] | None, float | None]:
+    """Set the turn's cost from its attempts and received subagents, returning its own usage for the activity feed."""
+    tokens, own_usd, _ = await _price_child(child, response, config, paths, strict_predecessors=False)
+    return tokens, own_usd
+
+
 async def retained_child_own_usage(
     child: DelegationChild,
     response: RunRecord,
     config: Config,
     paths: RuntimePaths,
 ) -> tuple[tuple[int, int] | None, float | None, bool]:
-    """Price a retained child turn with the calls of the named predecessor runs in its session."""
+    """Price a retained child turn without updating its receipts or the active budget."""
+    tokens, own_usd, unknown, _ = await _read_child_own_usage(child, response, config, paths)
+    return tokens, own_usd, unknown
+
+
+async def _read_child_own_usage(
+    child: DelegationChild,
+    response: RunRecord,
+    config: Config,
+    paths: RuntimePaths,
+    *,
+    strict_predecessors: bool = False,
+) -> tuple[tuple[int, int] | None, float | None, bool, tuple[ProviderCall, ...] | None]:
+    """Return own usage and predecessor calls, or None for calls if their checkpoint is unreadable."""
 
     def storage() -> ConversationStore:
         return open_child_storage(
@@ -598,20 +677,47 @@ async def retained_child_own_usage(
             child_execution_identity(child),
         )
 
-    if response.prior_provider_calls:
-        return _child_own_usage(response, config)
-    earlier_calls = await prior_provider_calls(storage, child.session_id, response.metadata, include_members=False)
-    return _child_own_usage(response, config, earlier_calls=earlier_calls)
+    try:
+        with retry_checkpoint_read() if strict_predecessors else nullcontext():
+            earlier_calls = await prior_provider_calls(
+                storage,
+                child.session_id,
+                response.metadata,
+                include_members=False,
+                raise_on_error=True,
+                require_all=True,
+            )
+    except checkpoint_read_errors():
+        logger.exception("prior_provider_calls_unavailable", session_id=child.session_id)
+        earlier_calls = None
+    tokens, own_usd, own_unknown = child_own_usage(response, config, earlier_calls=earlier_calls or ())
+    if earlier_calls is None:
+        # Without a complete read, the paused snapshot is a floor, not a replacement for recovered spend.
+        if child.cost_usd is not None:
+            retained_own = max(0.0, child.cost_usd - (child.subagents_cost_usd or 0.0))
+            own_usd = max(own_usd or 0.0, retained_own)
+        own_unknown = True
+    return tokens, own_usd, own_unknown, earlier_calls
 
 
-async def price_child(
+async def _price_child(
     child: DelegationChild,
     response: RunRecord,
     config: Config,
     paths: RuntimePaths,
-) -> tuple[tuple[int, int] | None, float | None]:
-    """Set the turn's cost from its attempts and received subagents, returning its own usage for the activity feed."""
-    tokens, own_usd, own_unknown = await retained_child_own_usage(child, response, config, paths)
+    *,
+    strict_predecessors: bool,
+) -> tuple[tuple[int, int] | None, float | None, bool]:
+    tokens, own_usd, own_unknown, earlier_calls = await _read_child_own_usage(
+        child,
+        response,
+        config,
+        paths,
+        strict_predecessors=strict_predecessors,
+    )
+    budget = current_run_cost_budget()
+    if budget is not None:
+        budget.set_unreadable(child.delegation_id, earlier_calls is None)
     # Keep the larger receipt subtotal: a crash can leave either the snapshot or the run row behind.
     received = SubagentCost.from_metadata(response.metadata)
     costs = (child.subagents_cost_usd, received.usd)
@@ -620,13 +726,14 @@ async def price_child(
     child.cost_usd = sum(known) if known else None
     child.own_cost_unknown = own_unknown
     child.subagents_cost_unknown |= received.unknown
-    observation, budget = running_child_run(), current_run_cost_budget()
-    if budget is not None and observation is not None and observation.child is child:
-        budget.record_spend(child.delegation_id, own_usd, is_child=True, unknown=own_unknown)
-    return tokens, own_usd
+    if (observation := running_child_run()) is not None and observation.child is child:
+        observation.earlier_calls = earlier_calls or ()
+        if budget is not None:
+            budget.record_spend(child.delegation_id, own_usd, is_child=True, unknown=own_unknown)
+    return tokens, own_usd, earlier_calls is None
 
 
-def _child_own_usage(
+def child_own_usage(
     record: RunRecord,
     config: Config,
     *,
@@ -642,7 +749,7 @@ def _child_own_usage(
     provider, model_id = record.model_provider, record.model
     cost, unknown, _ = price_run_usage(
         usage,
-        (*record.prior_provider_calls, *earlier_calls, *record.provider_calls),
+        (*earlier_calls, *record.prior_provider_calls, *record.provider_calls),
         model_provider=provider,
         model_id=model_id,
         prices=model_prices(config),
@@ -659,7 +766,7 @@ def _record_child_spend(
     record: RunRecord,
     config: Config,
 ) -> None:
-    _, cost, unknown = _child_own_usage(record, config)
+    _, cost, unknown = child_own_usage(record, config, earlier_calls=observation.earlier_calls)
     budget.record_spend(observation.child.delegation_id, cost, is_child=True, unknown=unknown)
 
 
@@ -728,15 +835,9 @@ def child_usage_hook(config: Config) -> BeforeRequestHook:
             return SendRequest()
         _record_child_spend(budget, observation, record, config)
         decision, stop = budget.child_limit_decision(child.delegation_id, request_index=state.request_index)
-        if stop is None:
+        if decision == "allow" or stop is None:
             return SendRequest()
-        record.metadata = {
-            **(record.metadata or {}),
-            CHILD_BUDGET_STOP: {
-                "decision": decision,
-                "facts": stop.facts(),
-            },
-        }
+        record_child_budget_stop(record, decision, stop)
         if decision == "stop":
             return EndRun("interrupted")
         state.no_tools = True
@@ -835,7 +936,7 @@ def _publish_usage(observation: ChildRunObservation, config: Config) -> None:
     if observation.owns(record):
         _publish(
             observation.child.delegation_id,
-            lambda feed: feed.usage(*_child_own_usage(record, config)[:2]),
+            lambda feed: feed.usage(*child_own_usage(record, config, earlier_calls=observation.earlier_calls)[:2]),
         )
 
 
@@ -1194,6 +1295,44 @@ class DelegationPendingError(Exception):
     """Whether a workflow run may run an agent cannot be told yet: the question is to be asked again."""
 
 
+@contextmanager
+def retry_checkpoint_read(error_cls: type[Exception] = DelegationPendingError) -> Iterator[None]:
+    """Treat contention as a reason to retry rather than as missing spend."""
+    try:
+        yield
+    except Exception as exc:
+        busy = isinstance(exc, BlockingIOError | TimeoutError)
+        if isinstance(exc, sqlite3.OperationalError):
+            code = vars(exc).get("sqlite_errorcode", 0)
+            busy = code & 0xFF in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED} or str(exc) == "database is locked"
+        if not busy:
+            try:
+                from psycopg.errors import LockNotAvailable  # noqa: PLC0415 - optional PostgreSQL extra
+                from psycopg_pool import PoolTimeout  # noqa: PLC0415 - optional PostgreSQL extra
+            except ImportError:
+                pass
+            else:
+                busy = isinstance(exc, LockNotAvailable | PoolTimeout)
+        if not busy:
+            raise
+        msg = "A delegated run's checkpoint is temporarily unavailable."
+        raise error_cls(msg) from exc
+
+
+def checkpoint_read_errors() -> tuple[type[Exception], ...]:
+    """Return the storage failures for which retained checkpoint data is a fallback."""
+    errors = (OSError, sqlite3.DatabaseError, ValueError, KeyError)
+    try:
+        from psycopg import Error as PostgresError  # noqa: PLC0415 - optional PostgreSQL extra
+    except ImportError:
+        return errors
+    try:
+        from psycopg_pool import PoolTimeout  # noqa: PLC0415 - optional PostgreSQL extra
+    except ImportError:
+        return (*errors, PostgresError)
+    return (*errors, PostgresError, PoolTimeout)
+
+
 def bot_in_room(bot: AgentBot | None, room_id: str | None) -> bool | None:
     """Return whether *bot* is in the room, None while it does not know its rooms.
 
@@ -1476,6 +1615,35 @@ async def workflow_call_prompt(child: DelegationChild) -> str | None:
         child.workflow_node_key,
         child.workflow_generation,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class NodeAdmission:
+    """The ledger and cap ancestry available for a workflow agent turn."""
+
+    budget: RunCostBudget | None
+    parent: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class NodeAdmissionRefusal:
+    """Why a workflow turn cannot start, with binding facts for budget decisions."""
+
+    reason: str
+    limit: BudgetLimit | None = None
+    workflow_scope: bool = False
+    status: Literal["cancelled", "failed"] = "cancelled"
+
+
+async def workflow_node_admission(child: DelegationChild, job_id: str) -> NodeAdmission | NodeAdmissionRefusal:
+    """Ask the workflow engine before continuing any retained workflow agent job."""
+    context = get_tool_runtime_context()
+    if context is None or context.orchestrator is None:
+        msg = "The workflow engine is not ready to continue its agent."
+        raise DelegationPendingError(msg)
+    if (branch := child.workflow_branch) is None:
+        return NodeAdmissionRefusal("Its workflow call has no saved node identity.")
+    return await context.orchestrator.workflow_engine.admit_node_turn(*branch, job_id=job_id, child=child)
 
 
 async def workflow_work_left(child: DelegationChild, job_id: str) -> float | None:

@@ -128,7 +128,7 @@ def test_live_usage_is_lazy_and_does_not_escape_a_feed_failure(
     monkeypatch.setattr(activity.ActivityFeed, "find", lambda _id: feed)
     price = Mock(side_effect=ValueError("malformed usage"))
     failure_log = Mock()
-    monkeypatch.setattr(lifecycle, "_child_own_usage", price)
+    monkeypatch.setattr(lifecycle, "child_own_usage", price)
     monkeypatch.setattr(lifecycle, "logger", SimpleNamespace(exception=failure_log))
 
     lifecycle._publish_usage(observation, Config())

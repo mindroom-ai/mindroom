@@ -24,11 +24,13 @@ import structlog
 from mindroom import authorization
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.authorization import accessed_entities
+from mindroom.budgets.run_budget import BudgetLimit, lookup_workflow_budget_binding
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.database import ResolvedStoreDatabase, StoreDatabaseConfig
 from mindroom.config.main import Config
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
+from mindroom.delegation.lifecycle import DelegationPendingError
 from mindroom.orchestration import tool_job_runtime as coordinator_module
 from mindroom.orchestration import workflow_runtime
 from mindroom.orchestration.script_runtime import _LiveScriptRuntimeResolver
@@ -58,7 +60,7 @@ from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrict
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
 from mindroom.workflow_runs import store as store_module
-from mindroom.workflow_runs.models import NodeRequest, WorkflowNode, WorkflowNodeState, WorkflowRunState
+from mindroom.workflow_runs.models import DispatchHandle, NodeRequest, WorkflowNode, WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.start import workflow_limits
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunNotFoundError, WorkflowRunStoreError
 from tests.access_schema_support import with_responder_access
@@ -831,6 +833,94 @@ async def test_refused_launch_of_an_automatic_resume_is_tried_again(stack: Workf
     assert stack.store.get_run(stack.run_id).attempt == 2
     # Said once for the attempt the run waits for, not with every try.
     assert [log["event"] for log in logs].count("workflow_launch_refused") == 1
+
+
+@pytest.mark.asyncio
+async def test_recovery_quietly_defers_until_agent_runtime_is_ready(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Maintenance can see an unfinished agent turn before the job runtime is published."""
+    run = stack.reserve(SCRIPT, max_cost_usd=1.0)
+    stack.store.put_node(
+        WorkflowNode(
+            run_id=run.run_id,
+            key="@0",
+            kind="agent",
+            lane="",
+            idx=0,
+            digest="first",
+            attempt=run.attempt,
+            request={},
+            state=WorkflowNodeState.WAITING,
+            handle=DispatchHandle("job", "retained-job", dispatched=True),
+        ),
+        run.epoch,
+    )
+    with monkeypatch.context() as startup:
+        startup.setattr(stack.engine, "agents", lambda: None)
+        with pytest.raises(DelegationPendingError, match="agent runtime is not ready"):
+            await stack.engine.ensure_run_budget(run)
+        with structlog.testing.capture_logs() as logs:
+            assert await stack.maintain() == []
+        assert not any(log["event"] == "workflow_run_recovery_failed" for log in logs)
+
+    assert await stack.maintain() == [run.run_id]
+    assert lookup_workflow_budget_binding(run.run_id) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("snapshot", [False, True], ids=["restart-kill", "kill"])
+async def test_missing_nested_job_makes_recovered_parent_cap_partial(stack: WorkflowStack, *, snapshot: bool) -> None:
+    """Crash recovery forgets its old ledger; an unknown nested charge makes the parent's cap partial."""
+    parent = await stack.start(SCRIPT, max_cost_usd=1.0)
+    child = stack.reserve(SCRIPT, parent_run_id=parent.run_id, owner="nested:child")
+    stack.store.put_node(
+        WorkflowNode(
+            run_id=child.run_id,
+            key="@0",
+            kind="agent",
+            lane="",
+            idx=0,
+            digest="first",
+            attempt=child.attempt,
+            request={},
+            state=WorkflowNodeState.RUNNING,
+            handle=DispatchHandle("job", "missing-job", dispatched=True),
+        ),
+        child.epoch,
+    )
+    assert lookup_workflow_budget_binding(parent.run_id) is not None
+    await (stack.kill() if snapshot else stack.restart(kill=True))
+    assert lookup_workflow_budget_binding(parent.run_id) is None
+
+    await stack.engine.ensure_run_budget(child)
+    outer = lookup_workflow_budget_binding(parent.run_id)
+    assert outer is not None
+    assert outer.budget.child_cap_meter(parent.budget_scope_key) == (BudgetLimit("explicit_cap", 0, 1), True)
+
+
+@pytest.mark.asyncio
+async def test_launch_retry_preserves_rebuilt_tree_budget(stack: WorkflowStack) -> None:
+    """A launch retry must not strand continuing nodes on different ledgers within one tree."""
+    parent = stack.reserve(SCRIPT, max_cost_usd=1.5)
+    child = stack.reserve(SCRIPT, parent_run_id=parent.run_id, owner="nested:child", max_cost_usd=1.0)
+    stack.store.add_usage(parent.run_id, "@0", 1, 1, parent.attempt, {"cost_usd": 0.30})
+    stack.store.add_usage(child.run_id, "@0", 1, 1, child.attempt, {"cost_usd": 0.40})
+    stack.scripts.refuse_launch = ScriptRuntimeNotReadyError("Still starting")
+    assert (await stack.engine.launch(parent.run_id, stack.context, recovering=True)).state is WorkflowRunState.STARTING
+    outer = lookup_workflow_budget_binding(parent.run_id)
+    inner = lookup_workflow_budget_binding(child.run_id)
+    assert outer is not None
+    assert inner is not None
+    assert outer.budget is inner.budget
+    assert outer.budget.total_spend_usd == pytest.approx(0.70)
+    assert outer.budget.child_admission_limit(inner.scope_key).spent_usd == pytest.approx(0.40)
+
+    stack.scripts.refuse_launch = None
+    assert (await stack.engine.launch(parent.run_id, stack.context)).state is WorkflowRunState.RUNNING
+    assert lookup_workflow_budget_binding(parent.run_id) is outer
+    assert lookup_workflow_budget_binding(child.run_id) is inner
 
 
 @pytest.mark.asyncio

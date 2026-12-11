@@ -500,8 +500,7 @@ class WorkflowBudgetCutoff:
 
 def budget_exceeded(store: WorkflowRunStore, run: WorkflowRun) -> WorkflowBudgetCutoff | None:
     """Return the reached cap of the run, an ancestor, or a bound ledger."""
-    current: WorkflowRun | None = run
-    while current is not None:
+    for current in (run, *(store.owner_chain(run) or ())):
         if current.max_cost_usd is not None:
             spent = run_usage(store, current.run_id)["cost_usd"]
             if limit_reached(spent, current.max_cost_usd):
@@ -513,7 +512,6 @@ def budget_exceeded(store: WorkflowRunStore, run: WorkflowRun) -> WorkflowBudget
             and (stop := binding.budget.exhausted_run_limit()) is not None
         ):
             return WorkflowBudgetCutoff(stop)
-        current = store.get_run(current.parent_run_id) if current.parent_run_id is not None else None
     return None
 
 

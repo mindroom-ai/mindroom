@@ -1337,7 +1337,7 @@ async def test_two_resume_calls_at_once_give_the_run_to_one_job(
             await loser_ready.wait()
         return await reopen(*args, **options)
 
-    async def held_resumable(*args: Any, **options: Any) -> tuple[frozenset[str], float]:  # noqa: ANN401
+    async def held_resumable(*args: Any, **options: Any) -> frozenset[str]:  # noqa: ANN401
         # Leave preflight alone. In the losing job, pause before its epoch check or before the atomic takeover.
         losing_job = admitted.is_set() and bool(args[2])
         if losing_job and loser_stage == "resumable":
@@ -1393,7 +1393,7 @@ async def test_resume_preflight_names_a_takeover_since_its_first_read(
     checking, taken = asyncio.Event(), asyncio.Event()
     resumable = stack.engine.resumable
 
-    async def hold_preflight(*args: Any, **options: Any) -> tuple[frozenset[str], float]:  # noqa: ANN401
+    async def hold_preflight(*args: Any, **options: Any) -> frozenset[str]:  # noqa: ANN401
         if args[2]:
             checking.set()
             await taken.wait()
@@ -1424,7 +1424,7 @@ async def test_resume_preflight_reports_a_run_that_finishes_starting_as_still_ru
     assert starting.state is WorkflowRunState.STARTING
     resumable = stack.engine.resumable
 
-    async def finish_launch(*args: Any, **options: Any) -> tuple[frozenset[str], float]:  # noqa: ANN401
+    async def finish_launch(*args: Any, **options: Any) -> frozenset[str]:  # noqa: ANN401
         launching.set()
         await stack.until(lambda: stack.store.get_run(run_id).state is WorkflowRunState.RUNNING)
         assert stack.store.get_run(run_id).epoch > starting.epoch

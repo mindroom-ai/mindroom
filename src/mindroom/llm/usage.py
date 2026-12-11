@@ -364,8 +364,8 @@ class ProviderCall:
         }
 
     @classmethod
-    def from_dict(cls, data: object) -> Self | None:
-        """Read a stored attempt, ignoring unknown fields and skipping malformed attempts."""
+    def from_dict(cls, data: object, *, strict_request_tokens: bool = False) -> Self | None:
+        """Read a stored attempt; strict checkpoint reads also reject a corrupt request breakdown."""
         if not isinstance(data, dict):
             return None
         values = _known_fields(cls, data)
@@ -396,8 +396,11 @@ class ProviderCall:
             values["tokens"] = counts
         if (requests := values.get("request_tokens")) is not None:
             decoded = tuple(map(_read_call_counts, requests)) if isinstance(requests, list | tuple) else (None,)
-            # An invalid breakdown does not make the attempt's aggregate usage disappear.
-            values["request_tokens"] = () if None in decoded else decoded
+            invalid = None in decoded
+            if invalid and strict_request_tokens:
+                return None
+            # Best-effort readers still keep the attempt's aggregate usage.
+            values["request_tokens"] = () if invalid else decoded
         return cls(**values)
 
 

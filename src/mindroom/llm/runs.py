@@ -101,6 +101,8 @@ class ToolExecution:
     tool_args: dict[str, Any] | None = None
     # Only a finished call observed without output writes earns durable replay proof.
     read_only: bool = False
+    # Positive evidence that the call was cancelled before dispatch.
+    never_started: bool = False
     is_error: bool | None = None
     result: str | None = None
     child_run_id: str | None = None
@@ -184,6 +186,8 @@ class ToolExecution:
         # Coverage: tests/test_tool_read_only.py::test_tool_execution_persists_only_positive_read_only_proof
         if values.get("read_only") is not True:
             values.pop("read_only", None)
+        if values.get("never_started") is not True:
+            values.pop("never_started", None)
         return cls(**values)
 
 
@@ -477,11 +481,18 @@ def _common_from_dict(data: Mapping[str, Any]) -> dict[str, Any]:
     return values
 
 
-def provider_calls_from_dicts(value: object) -> tuple[ProviderCall, ...] | None:
+def provider_calls_from_dicts(value: object, *, strict_request_tokens: bool = False) -> tuple[ProviderCall, ...] | None:
     """Keep usable attempts without letting malformed detail affect the rest of a run."""
     if not isinstance(value, list):
         return None
-    return tuple(call for item in value if (call := ProviderCall.from_dict(item)) is not None) or None
+    return (
+        tuple(
+            call
+            for item in value
+            if (call := ProviderCall.from_dict(item, strict_request_tokens=strict_request_tokens)) is not None
+        )
+        or None
+    )
 
 
 @dataclass(kw_only=True)
@@ -499,6 +510,12 @@ class RunRecord(_RunRecordCommon):
         if decision == "wrap_up":
             return "wrap_up"
         return "stop" if decision == "stop" else None
+
+    @property
+    def child_workflow_budget_stop(self) -> bool:
+        """Whether this stop exhausted shared workflow headroom, not just the node cap."""
+        stop = (self.metadata or {}).get(CHILD_BUDGET_STOP)
+        return isinstance(stop, dict) and stop.get("workflow_scope") is True
 
     @property
     def loop_stop_reason(self) -> str | None:
