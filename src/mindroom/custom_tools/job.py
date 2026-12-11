@@ -250,7 +250,9 @@ class JobTools(Toolkit):
                 if detached
                 else "Tools with `background_after` accept an optional wait time in seconds before continuing as background "
                 "jobs without cancelling: omit/null waits until completion or a newer message you answer (or the "
-                "tool's default cap), 0 backgrounds immediately and returns a job handle. Manage jobs with `job`."
+                "tool's default cap), 0 backgrounds immediately and returns a job handle. Manage jobs with `job`. "
+                'If you need a result before answering, call `job(action="wait", job_id=...)` without `wait_timeout` '
+                "instead of polling."
             ),
         )
 
@@ -299,7 +301,8 @@ class JobTools(Toolkit):
             limit: Maximum number of jobs to list, from 1 to 100; active jobs first.
             offset: Number of accessible jobs to skip, at least zero.
             wait_timeout: Seconds to wait; omit `wait_timeout` (null) to wait until completion instead of polling.
-                MindRoom wakes you on a newer user message or a new blocker from that job. Use 0 to check immediately.
+                A newer user message or an unread blocker from that job (even one sent before the wait) wakes you.
+                Use 0 to check immediately.
             after_revision: Workflow wait only. Wake when a node settles after this nonnegative progress revision,
                 or return the result if the job ends. Use the last progress_revision from a job handle or list.
 

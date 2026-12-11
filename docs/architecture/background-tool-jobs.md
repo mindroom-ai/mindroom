@@ -39,6 +39,7 @@ What the feature does and how to configure it is on [Agent Orchestration](../too
   A model cannot always tell how long a command runs, and a command that prints nothing until it ends gives a waiting reply nothing to show, so without that limit one misjudged command held its conversation until a person wrote again.
   Time its job spends awaiting approval does not count, so `approval_wait_timeout` still decides how long a reply waits for a decision.
   Other tools keep waiting until completion, because their callers usually need the result to answer.
+- The default handle returned when a claimed wait times out on a running Matrix work job includes a `note` suggesting `job(action="wait", job_id=...)` without `wait_timeout` if the result is needed before answering; services, pending access, early releases (including unread blockers), waits with a `wake_reason`, and turn-bounded headless workflow jobs do not get this guidance.
 - A top-level managed shell call with `service=True` instead defaults to a zero initial wait. The handle signals acceptance, not readiness.
   Its adapter persists service intent without changing the snapshot schema. The job remains listed and cancellable, but neither live nor ended services count as Working, suppress final push, or enter the follow-up/collection queue. Approval waits still take precedence.
   The room state keeps the total of all live jobs and adds `passive_total` for non-approval services, both counted before truncating the listing.

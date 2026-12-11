@@ -97,7 +97,6 @@ if TYPE_CHECKING:
     from tests.tool_job_helpers import ProcessRuntime
 
 _IDENTITY = ToolExecutionIdentity("matrix", "leader", DELEGATING_REQUESTER, "!room:example.org", None, None, "parent")
-_HANDLE_KEYS = {"job_id", "subagent_id", "status", "tool", "summary", "summary_truncated"}
 
 
 def _config() -> Config:
@@ -283,7 +282,8 @@ async def test_a_released_wait_answers_with_a_handle_that_names_the_subagent(
         record = await conversation.reply(_delegate("first", background_after=0), answer("Parent free"))
         assert record.status is RunStatus.completed
         handle = json.loads(str(answer_of(record, "first").content))
-        assert set(handle) == _HANDLE_KEYS
+        assert set(handle) == {"job_id", "subagent_id", "status", "tool", "summary", "summary_truncated", "note"}
+        assert f'job(action="wait", job_id="{handle["job_id"]}")' in handle["note"]
         assert (handle["tool"], handle["status"]) == ("code", "running")
         job = await conversation.job(handle["job_id"])
         assert job.kind == "delegation"

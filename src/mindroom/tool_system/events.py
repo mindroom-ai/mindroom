@@ -10,7 +10,12 @@ from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from mindroom.constants import DEFAULT_TOOL_TRACE_PREVIEW_LIMITS, MAX_TOOL_TRACE_PREVIEW_CHARS, ToolTracePreviewLimits
+from mindroom.constants import (
+    DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
+    MAX_TOOL_TRACE_PREVIEW_CHARS,
+    REDACTION_MAX_TEXT_INPUT_CHARS,
+    ToolTracePreviewLimits,
+)
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.provider import ReasoningDelta, TextDelta
 from mindroom.logging_config import get_logger
@@ -22,6 +27,7 @@ from mindroom.matrix_content_keys import (
     TOOL_TRACE_CONTENT_KEY,
 )
 from mindroom.redaction import REDACTION_FAILED, redact_sensitive_data, redact_sensitive_text
+from mindroom.tool_jobs.wait_note import strip_work_job_wait_note
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -856,6 +862,23 @@ def _format_structured_result_preview(  # noqa: C901, PLR0912
     return None
 
 
+def _fit_work_job_handle(text: str, limit: int) -> str | None:
+    """Omit the wait note if it would crowd out an otherwise fitting work-job handle."""
+    if len(text) > REDACTION_MAX_TEXT_INPUT_CHARS or not text.startswith("{") or '"job_id"' not in text:
+        return None
+    try:
+        handle = _as_structured_result_dict(json.loads(text))
+    except (ValueError, RecursionError):
+        return None
+    if handle is None:
+        return None
+    preview = strip_work_job_wait_note(handle)
+    # Serialization redacts again; only use this projection if it will stay within budget and remain valid JSON.
+    return (
+        preview if preview is not None and len(preview) <= limit and redact_sensitive_text(preview) == preview else None
+    )
+
+
 def _format_tool_result_preview(
     result: object,
     *,
@@ -867,6 +890,8 @@ def _format_tool_result_preview(
         return structured
     text = _to_compact_text(safe_result)
     if isinstance(result, str):
+        if len(text) > limit and (handle := _fit_work_job_handle(text, limit)) is not None:
+            return handle, True
         return _truncate_preview(text, limit)
     text, cut = _bounded_rendered_preview(text, limit)
     return _truncate_preview(text, limit, cut=cut)

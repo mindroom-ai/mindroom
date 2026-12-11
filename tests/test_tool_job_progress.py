@@ -12,12 +12,17 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from mindroom.constants import REDACTION_MAX_TEXT_INPUT_CHARS
+from mindroom.constants import REDACTION_MAX_TEXT_INPUT_CHARS, ToolTracePreviewLimits
 from mindroom.egress_broker.tokens import TokenSigner, WorkerClaims
+from mindroom.llm.events import ReportedCall
 from mindroom.redaction import REDACTED, REDACTION_FAILED, redact_sensitive_text
-from mindroom.tool_jobs.runtime import BackgroundOutcome, format_job_handle, job_summary
+from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, format_job_handle, job_summary
 from mindroom.tool_system import progress as progress_module
-from mindroom.tool_system.events import _format_tool_result_preview
+from mindroom.tool_system.events import (
+    _format_tool_result_preview,
+    format_tool_completed_event,
+    serialize_tool_trace_entry,
+)
 from mindroom.tool_system.progress import report_tool_progress, tool_progress_reporter
 from tests.tool_job_helpers import job_owner, tool_job_runtime, wait_for_status
 
@@ -240,6 +245,56 @@ async def test_running_job_masks_a_broker_proxy_url_before_capping_progress(tmp_
     finally:
         finish.set()
         await runtime.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("progress_size", "preview_limits", "note_fits"),
+    [
+        (1800, ToolTracePreviewLimits(), False),
+        (0, ToolTracePreviewLimits(max_result_chars=200), False),
+        (0, ToolTracePreviewLimits(), True),
+    ],
+    ids=["long-progress", "small-cap", "full-handle-fits"],
+)
+def test_saved_trace_keeps_a_parseable_wait_handle(
+    progress_size: int,
+    preview_limits: ToolTracePreviewLimits,
+    note_fits: bool,
+) -> None:
+    """Drop the wait note from the trace only when it would crowd out an otherwise fitting handle."""
+    job = BackgroundJob(
+        "0123456789abcdef",
+        job_owner(),
+        "shell",
+        depth=0,
+        progress="x" * progress_size if progress_size else None,
+    )
+    handle = format_job_handle(job, wait_guidance=True)
+    assert f'job(action="wait", job_id="{job.job_id}")' in json.loads(handle)["note"]
+    call = ReportedCall("call", "shell", {}, result=handle)
+    trace = format_tool_completed_event(call, preview_limits=preview_limits)
+    saved = serialize_tool_trace_entry(trace)
+
+    preview = saved["result_preview"]
+    assert isinstance(preview, str)
+    assert len(preview) <= preview_limits.max_result_chars
+    assert json.loads(preview) == json.loads(format_job_handle(job, wait_guidance=note_fits))
+    assert saved.get("truncated", False) is not note_fits
+
+
+def test_oversized_result_with_an_unrelated_note_uses_ordinary_preview_truncation() -> None:
+    """Only the wait guidance can be dropped to fit an oversized result."""
+    result = json.dumps(
+        {
+            "job_id": "0123456789abcdef",
+            "tool": "build",
+            "status": "running",
+            "note": "The build is running tests. " * 12,
+        },
+    )
+    limits = ToolTracePreviewLimits(max_result_chars=200)
+    expected = f"{result[: limits.max_result_chars - 1]}…"
+    assert _format_tool_result_preview(result, preview_limits=limits) == (expected, True)
 
 
 def test_progress_outside_a_job_is_ignored() -> None:

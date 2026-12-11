@@ -10447,6 +10447,7 @@ depends_on = [
     "mindroom.redaction",
     "mindroom.llm",
     "mindroom.logging_config",
+    "mindroom.tool_jobs.wait_note",
 ]
 
 [[modules]]
@@ -13867,7 +13868,7 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.live_frames.frames"
-depends_on = ["mindroom.matrix.utf16", "mindroom.redaction"]
+depends_on = ["mindroom.matrix.utf16", "mindroom.redaction", "mindroom.tool_jobs.wait_note"]
 
 [[modules]]
 path = "mindroom.live_frames.publisher"
@@ -15402,6 +15403,7 @@ depends_on = [
     "mindroom.tool_system.worker_routing",
     "mindroom.tool_jobs.instances",
     "mindroom.tool_jobs.resources",
+    "mindroom.tool_jobs.wait_note",
     "mindroom.tool_system.call_record",
     "mindroom.failure_text",
     "mindroom.tool_system.progress",
@@ -15435,6 +15437,11 @@ visibility = [
     "mindroom._headless_workflow",
     "mindroom.tool_jobs.detached",
 ]
+
+[[modules]]
+path = "mindroom.tool_jobs.wait_note"
+depends_on = []
+visibility = ["mindroom.tool_jobs.runtime", "mindroom.tool_system.events", "mindroom.live_frames.frames"]
 
 [[modules]]
 path = "mindroom.tool_jobs.instances"
