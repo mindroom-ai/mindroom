@@ -24,6 +24,7 @@ from mindroom.reactive_triggers.monty_check import (
 from mindroom.reactive_triggers.script_check import (
     SCRIPT_CHECK_BOOTSTRAP_SOURCE,
     check_script_check_access,
+    classify_script_check_error_code,
     read_owner_joined,
     sanitize_script_check_output_excerpt,
 )
@@ -178,7 +179,7 @@ def _evaluate_outcome(
         if timed_out or (final is not None and final.cancellation_reason == MAX_RUNTIME_EXCEEDED)
         else "process_exited_without_result"
         if not slot.submitted
-        else ("tool_call_invalid" if slot.call_rejected else "script_error")
+        else classify_script_check_error_code(slot.error, call_rejected=slot.call_rejected)
         if slot.error is not None
         else None
         if _is_clean_exit(final)

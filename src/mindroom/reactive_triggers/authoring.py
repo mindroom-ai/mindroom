@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+__all__ = ["has_script_source", "is_script_check_write"]
+
 
 def has_script_source(arguments: Mapping[str, object]) -> bool:
     """Return whether a source or path was supplied, even if it is invalid."""

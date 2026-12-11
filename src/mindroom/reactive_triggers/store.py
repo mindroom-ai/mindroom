@@ -604,7 +604,8 @@ class ReactiveTriggerStore:
                     refreshed_tag_present=refreshed_tag_present,
                 )
             if reenabling and source_type == "script_check":
-                _reset_script_check_checkpoint_on_reenable(conn, trigger_id=trigger_id, now=now)
+                _reset_script_check_checkpoint(conn, trigger_id=trigger_id, now=now)
+                _clear_trigger_health(conn, trigger_id, reset_github_pr=False)
             elif live.enabled != enabled or (not enabled and reason == "manual"):
                 _clear_trigger_health(
                     conn,
@@ -2486,13 +2487,12 @@ def _merge_updated_source(old: TriggerSourceSpec, new: TriggerSourceSpec, *, rep
     return new
 
 
-def _reset_script_check_checkpoint_on_reenable(
+def _reset_script_check_checkpoint(
     conn: sqlite3.Connection,
     *,
     trigger_id: str,
     now: float,
     source_utf8: str | None = None,
-    rule_uid: str | None = None,
 ) -> None:
     cp_row = conn.execute("SELECT * FROM script_check_checkpoints WHERE trigger_id = ?", (trigger_id,)).fetchone()
     if cp_row is None:
@@ -2512,13 +2512,6 @@ def _reset_script_check_checkpoint_on_reenable(
         },
     )
     _upsert_script_check_checkpoint(conn, trigger_id, updated_cp)
-    if source_utf8 is None:
-        conn.execute("DELETE FROM trigger_health_notices WHERE trigger_id = ?", (trigger_id,))
-    else:
-        conn.execute(
-            "DELETE FROM trigger_health_notices WHERE trigger_id=? AND rule_uid=? AND recovered_at IS NULL",
-            (trigger_id, rule_uid),
-        )
 
 
 def _sync_script_check_checkpoint_on_update(
@@ -2533,13 +2526,14 @@ def _sync_script_check_checkpoint_on_update(
     source_utf8: str | None,
 ) -> None:
     if reenabling or source_utf8 is not None:
-        _reset_script_check_checkpoint_on_reenable(
-            conn,
-            trigger_id=trigger_id,
-            now=now,
-            source_utf8=source_utf8,
-            rule_uid=rule_uid,
-        )
+        _reset_script_check_checkpoint(conn, trigger_id=trigger_id, now=now, source_utf8=source_utf8)
+        if reenabling:
+            _clear_trigger_health(conn, trigger_id, reset_github_pr=False)
+        else:
+            conn.execute(
+                "DELETE FROM trigger_health_notices WHERE trigger_id=? AND rule_uid=? AND recovered_at IS NULL",
+                (trigger_id, rule_uid),
+            )
         return
     if new_poll_interval_seconds == old_poll_interval_seconds:
         return

@@ -14,7 +14,7 @@ from types import NoneType, SimpleNamespace, UnionType
 from typing import TYPE_CHECKING, Any, Literal, Union, cast, get_args, get_origin, get_type_hints
 
 from docstring_parser import parse
-from pydantic import BaseModel, ConfigDict, ValidationError, validate_call
+from pydantic import BaseModel, ConfigDict, validate_call
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Collection, Mapping
@@ -38,7 +38,6 @@ _UNNAMED_PARAMETERS = (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_K
 # frame and every frame below it alive for as long as the wrapper, and so the tool, lives. A tool's annotations resolve
 # in its own module either way. Types pydantic has no schema for, such as a client object, are checked with isinstance.
 _validate_call = validate_call(config=ConfigDict(arbitrary_types_allowed=True))
-_REJECTED_ENTRYPOINT = "_mindroom_rejected_entrypoint"
 
 
 def tool_description(entrypoint: Callable[..., Any]) -> str:
@@ -111,51 +110,19 @@ def closed_parameters(entrypoint: Callable[..., Any], parameters: Mapping[str, A
     return {**parameters, "required": required, "additionalProperties": False}
 
 
-class WorkerToolArgumentsError(RuntimeError):
-    """The tool worker's argument boundary rejected the call before entering the tool body."""
-
-
-def is_tool_signature_error(error: Exception, entrypoint: Callable[..., Any]) -> bool:
-    """Tell whether validation rejected this entrypoint, not a helper called from its body."""
-    return isinstance(error, ValidationError) and vars(error).get(_REJECTED_ENTRYPOINT) is inspect.unwrap(entrypoint)
-
-
 def validated_entrypoint[F: Callable[..., Any]](entrypoint: F) -> F:
     """Return ``entrypoint`` validating each call's arguments against its annotations, coercing what pydantic can.
 
-    Bind with the original signature, but invoke the body outside validation so a ValidationError raised by the
-    tool itself is not mistaken for an invalid call. Preserve coroutine and async generator entrypoints.
+    An argument that does not validate raises pydantic's ``ValidationError``, whose text the model reads. A streaming
+    tool stays an async generator function, so callers still recognize it as one.
     """
-
-    @functools.wraps(entrypoint)
-    def bind(*args: object, **kwargs: object) -> tuple[tuple[object, ...], dict[str, object]]:
-        return args, kwargs
-
-    validated = _validate_call(bind)
-
-    @functools.wraps(entrypoint)
-    def invoke(*args: object, **kwargs: object) -> Any:  # noqa: ANN401 - the entrypoint's return value is unconstrained
-        try:
-            args, kwargs = validated(*args, **kwargs)
-        except ValidationError as exc:
-            # Direct callers use ValidationError.errors() to report diagnostics without echoing input values.
-            vars(exc)[_REJECTED_ENTRYPOINT] = inspect.unwrap(entrypoint)
-            raise
-        return entrypoint(*args, **kwargs)
-
-    if inspect.iscoroutinefunction(entrypoint):
-
-        @functools.wraps(entrypoint)
-        async def invoke_async(*args: object, **kwargs: object) -> object:
-            return await invoke(*args, **kwargs)
-
-        return cast("F", invoke_async)
+    validated = _validate_call(entrypoint)
     if not inspect.isasyncgenfunction(entrypoint):
-        return cast("F", invoke)
+        return validated
 
     @functools.wraps(entrypoint)
     async def stream(*args: object, **kwargs: object) -> AsyncIterator[object]:
-        inner = invoke(*args, **kwargs)
+        inner = validated(*args, **kwargs)
         try:
             async for item in inner:
                 yield item
@@ -283,9 +250,7 @@ def _inlined(node: Any, definitions: dict[str, Any], active: frozenset[str]) -> 
 
 
 __all__ = [
-    "WorkerToolArgumentsError",
     "closed_parameters",
-    "is_tool_signature_error",
     "nullable_optional_parameters",
     "tool_description",
     "tool_parameters",

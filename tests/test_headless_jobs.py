@@ -876,7 +876,6 @@ async def test_managed_start_validates_argument_types_before_reserving_a_run(
     result = _result(lead.requests[-1], "start")
     assert "Invalid workflow_write arguments" in result
     assert "args: Input should be a valid dictionary" in result
-    assert "[1]" not in result
     assert not (tmp_path / "control_state/workflow_runs/workflow_runs.sqlite3").exists()
 
 

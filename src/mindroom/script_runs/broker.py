@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import inspect
 import json
+from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -60,7 +62,7 @@ from mindroom.tool_system.invocation import (
 )
 from mindroom.tool_system.progress import structured_tool_result
 from mindroom.tool_system.runtime_context import DetachedToolRuntime, tool_execution_scope
-from mindroom.tool_system.tool_access import InvalidToolArgumentsError
+from mindroom.tool_system.tool_access import InvalidToolArgumentsError, validate_tool_arguments
 from mindroom.tool_system.tool_calls import sanitize_failure_text
 from mindroom.tool_system.tool_function import (
     ToolGate,
@@ -70,7 +72,6 @@ from mindroom.tool_system.tool_function import (
     turn_restrictions_refusal,
 )
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
-from mindroom.tool_system.tool_schema import WorkerToolArgumentsError
 from mindroom.tool_system.toolkit_connections import (
     RetainedToolkitCleanups,
     run_toolkit_lifecycle,
@@ -842,18 +843,18 @@ class ScriptToolBroker:
         arguments: dict[str, object],
         metadata: dict[str, object] | None,
     ) -> dict[str, object]:
-        if run.run_kind == "script_check" and result.invalid_arguments:
-            assert result.error is not None
+        if run.run_kind == "script_check" and result.error is not None:
             detail = (
                 result.error
-                if isinstance(result.error, WorkerToolArgumentsError)
+                if isinstance(result.error, InvalidToolArgumentsError)
                 else InvalidToolArgumentsError.from_unexpected_keyword(function.parameters, arguments, result.error)
             )
-            return {
-                "kind": INVALID_TOOL_ARGUMENTS_KIND,
-                "message": sanitize_failure_text(f"{function.name}: {detail or InvalidToolArgumentsError()}"),
-                "retryable": False,
-            }
+            if detail is not None:
+                return {
+                    "kind": INVALID_TOOL_ARGUMENTS_KIND,
+                    "message": sanitize_failure_text(f"{function.name}: {detail}"),
+                    "retryable": False,
+                }
         tool_refused = (
             result.status in {"denied", "declined"}
             or isinstance(result.error, ToolApprovalScriptError)
@@ -896,6 +897,11 @@ class ScriptToolBroker:
             )
             if denial is not None:
                 return CallResult("denied", turn_restrictions_refusal(function, denial))
+            if run.run_kind == "script_check":
+                try:
+                    _validate_script_check_tool_arguments(prepared, arguments)
+                except InvalidToolArgumentsError as exc:
+                    return CallResult("failed", error=exc)
             authored_decision = await _request_authored_confirmation(
                 runtime_resolver=self.runtime_resolver,
                 origin=origin,
@@ -1291,6 +1297,22 @@ def _launch_function_owners(run: ScriptRunRecord) -> dict[str, frozenset[str]]:
 
 
 _SHELL_COMMAND = ScriptToolGrant("shell", "run_shell_command")
+
+
+def _validate_script_check_tool_arguments(prepared: _PreparedExecution, arguments: dict[str, object]) -> None:
+    function = prepared.function
+    schema = function.parameters
+    entrypoint = prepared.toolkit.functions.get(function.name)
+    # Inspect the original signature: a worker stand-in can take **kwargs even when the tool cannot.
+    if (
+        "additionalProperties" not in schema
+        and isinstance(properties := schema.get("properties"), Mapping)
+        and entrypoint is not None
+        and not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in inspect.signature(entrypoint).parameters.values())
+    ):
+        compat = (arguments.keys() - properties.keys()) & function.compat_parameters
+        schema = {**schema, "additionalProperties": False, "properties": {**properties, **dict.fromkeys(compat, True)}}
+    validate_tool_arguments(schema, arguments, nullable_optional_parameters=function.nullable_optional_parameters)
 
 
 def _shell_exit_completes(

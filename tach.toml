@@ -3865,8 +3865,6 @@ visibility = ["mindroom.api.sandbox_runner"]
 [[modules]]
 path = "mindroom.api.sandbox_runner"
 depends_on = [
-    "mindroom.tool_system.tool_access",
-    "mindroom.tool_system.tool_schema",
     "mindroom.file_access",
     "mindroom.media_delivery",
     "mindroom.tool_system.placement",
@@ -10609,7 +10607,6 @@ depends_on = []
 [[modules]]
 path = "mindroom.tool_system.invocation"
 depends_on = [
-    "mindroom.tool_system.tool_schema",
     "mindroom.tool_system.context_scope",
     "mindroom.tool_system.toolkits",
     "mindroom.tool_system.output_files",
@@ -10687,7 +10684,6 @@ depends_on = [
 [[modules]]
 path = "mindroom.tool_system.worker_proxy_client"
 depends_on = [
-    "mindroom.tool_system.tool_schema",
     "mindroom.credentials.manager",
     "mindroom.credentials.policy",
     "mindroom.tool_jobs.control",
@@ -21302,7 +21298,6 @@ depends_on = []
 [[modules]]
 path = "mindroom.script_runs.broker"
 depends_on = [
-    "mindroom.tool_system.tool_schema",
     "mindroom.ai_policy",
     "mindroom.approval.tool_approval",
     "mindroom.background_tasks",

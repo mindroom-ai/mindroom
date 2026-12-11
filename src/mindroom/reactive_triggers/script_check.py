@@ -50,6 +50,7 @@ __all__ = [
     "build_script_check_dry_run_event",
     "check_script_check_access",
     "clamp_script_check_poll_interval",
+    "classify_script_check_error_code",
     "is_deterministic_script_check_failure",
     "is_owner_joined_in_state",
     "normalize_script_check_event",
@@ -251,6 +252,7 @@ def _validate_defined_names(source_text: str, tree: ast.Module) -> None:
         set(dir(builtins))
         | SCRIPT_CHECK_RUNTIME_GLOBALS
         | {
+            "__builtins__",
             "__doc__",
             "__package__",
             "__loader__",
@@ -607,12 +609,30 @@ _DETERMINISTIC_RUNTIME_ERRORS = frozenset(
 
 
 def script_check_exception_type(error_message: str | None) -> str | None:
-    """Return only an allowlisted leading exception type, never diagnostic text."""
+    """Return only an allowlisted exception type, never diagnostic text."""
     message = error_message or ""
     if message in _DETERMINISTIC_RUNTIME_ERRORS:
         return "RuntimeError"
     head = message.partition("\n")[0].partition(":")[0]
-    return head if head in _DETERMINISTIC_EXCEPTIONS else None
+    if head in _DETERMINISTIC_EXCEPTIONS:
+        return head
+    # CPython's exception-only syntax diagnostics put the location and caret before the exception type.
+    if message.lstrip().startswith('File "'):
+        tail = message.rstrip().rsplit("\n", 1)[-1].partition(":")[0]
+        if tail in {"SyntaxError", "IndentationError", "TabError"}:
+            return tail
+    return None
+
+
+def classify_script_check_error_code(error_message: str, *, call_rejected: bool = False) -> str:
+    """Classify known check contract failures consistently across both runtimes."""
+    if call_rejected:
+        return "tool_call_invalid"
+    if error_message.startswith("ValueError: script_check result "):
+        return "invalid_result"
+    if error_message.startswith("ValueError: script_check state "):
+        return "invalid_state"
+    return "script_error"
 
 
 def is_deterministic_script_check_failure(error_code: str, error_message: str | None) -> bool:
@@ -654,7 +674,10 @@ def _check_str_keys(value, label):
 
 def _encode_json(value, label, max_bytes):
     _check_str_keys(value, label)
-    raw = _check_json.dumps(value, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    try:
+        raw = _check_json.dumps(value, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    except ValueError as exc:
+        raise ValueError(f"script_check {label} is not strict JSON: {exc}")
     if len(raw) > max_bytes: raise ValueError(f"script_check {label} exceeds maximum size of {max_bytes} bytes")
     return raw
 
@@ -699,7 +722,7 @@ class _CheckState:
 
     def set(self, key, value):
         self._require_active()
-        if not isinstance(key, str): raise ValueError("state keys must be strings")
+        if not isinstance(key, str): raise ValueError("script_check state keys must be strings")
         _encode_json({**self._data, key: value}, "state", _MAX_STATE_BYTES)
         self._data[key] = value
         self.changed = True
@@ -714,7 +737,7 @@ class _CheckState:
         if kwargs: updates.update(kwargs)
         if not updates: return
         for key in updates:
-            if not isinstance(key, str): raise ValueError("state keys must be strings")
+            if not isinstance(key, str): raise ValueError("script_check state keys must be strings")
         _encode_json({**self._data, **updates}, "state", _MAX_STATE_BYTES)
         self._data.update(updates)
         self.changed = True

@@ -250,6 +250,7 @@ class ReactiveTriggerService:
         self._pr_poll_requested = False
         self._script_check_poll_requested = False
         self._script_checks_stopped = False
+        self._process_shutting_down = False
         self._github_pr_poller = (
             None
             if self._store is None
@@ -307,6 +308,8 @@ class ReactiveTriggerService:
 
     async def sync(self, config: Config) -> None:
         """Start or stop the background loop to match the active reactive trigger policy."""
+        if self._process_shutting_down:
+            return
         if self._store is not None and config.triggers.is_reactive_active:
             self.start()
             self._schedule_thread_tag_reconcile()
@@ -318,22 +321,26 @@ class ReactiveTriggerService:
         """Bind or clear the script_check tick runner callable."""
         if self._script_check_poller is not None:
             self._script_check_poller.set_tick_runner(runner)
-        if runner is not None:
+        if runner is not None and not self._process_shutting_down:
             self._script_checks_stopped = False
             if self._script_check_poller is not None:
                 self._script_check_poller.resume()
 
     def start(self) -> None:
         """Start the supervised background loop unless it is already running."""
-        if self._store is None:
+        if self._process_shutting_down or self._store is None:
             return
         self._script_checks_stopped = False
         if self._script_check_poller is not None:
             self._script_check_poller.resume()
         self._loop.start()
 
-    def close_script_check_admission(self) -> None:
-        """Stop admitting new ticks and diagnostic wakes before shutdown awaits."""
+    def begin_shutdown(self) -> None:
+        """Permanently close tick and diagnostic wake admission for process shutdown."""
+        self._process_shutting_down = True
+        self._close_script_check_admission()
+
+    def _close_script_check_admission(self) -> None:
         self._script_checks_stopped = True
         self._script_check_poll_requested = False
         if self._script_check_poller is not None:
@@ -341,13 +348,13 @@ class ReactiveTriggerService:
 
     async def stop_script_checks(self) -> None:
         """Stop scheduling new script_check ticks, cancel active poller tasks, and drain runner cleanup."""
-        self.close_script_check_admission()
+        self._close_script_check_admission()
         if self._script_check_poller is not None:
             await self._script_check_poller.stop()
 
     async def stop(self) -> None:
         """Stop the background loop, cancel reconcile/restore/poll tasks, and reset transient wait/restore caches."""
-        self.close_script_check_admission()
+        self._close_script_check_admission()
         reconcile_task = self._reconcile_task
         self._reconcile_task = None
         if reconcile_task is not None:
@@ -1431,6 +1438,7 @@ class ReactiveTriggerService:
                 runtime_paths=self.runtime_paths,
                 memberships=self.memberships,
                 before_auto_wake=partial(self._recheck_health_wake, store, rule, notice.id),
+                is_wake_allowed=self._is_health_wake_allowed,
             )
             if result.status == "retry":
                 if result.reason != "stale_health_wake":
@@ -1445,6 +1453,9 @@ class ReactiveTriggerService:
                 break
         return sent
 
+    def _is_health_wake_allowed(self) -> bool:
+        return not self._process_shutting_down and not self._script_checks_stopped
+
     async def _recheck_health_wake(
         self,
         store: ReactiveTriggerStore,
@@ -1453,7 +1464,7 @@ class ReactiveTriggerService:
     ) -> bool:
         live = await asyncio.to_thread(store.get_open_health_notice_rule, notice_id, rule_uid=rule.rule_uid)
         return (
-            not self._script_checks_stopped
+            self._is_health_wake_allowed()
             and live is not None
             and (live.source, live.target, live.owner_user_id) == (rule.source, rule.target, rule.owner_user_id)
         )

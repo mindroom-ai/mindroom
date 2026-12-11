@@ -1845,7 +1845,8 @@ class TriggersTools(Toolkit):
         if has_script_source(args):
             source = validated.source
             assert isinstance(source, ScriptCheckSourceSpec)
-            if context.agent_name != source.agent or context.room_id != source.room_id:
+            current_room_id = resolve_room_id(context.room_id, context.runtime_paths)
+            if context.agent_name != source.agent or current_room_id != source.room_id:
                 msg = "Replace script_check code from a turn with the executing agent in its source room."
                 raise ValueError(msg)
             script_manager = _require_script_check_authoring(context)

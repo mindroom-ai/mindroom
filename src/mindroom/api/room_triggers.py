@@ -97,6 +97,7 @@ class ScriptCheckSummary:
     source_digest: str
     last_run_at: int | None = None
     consecutive_errors: int | None = None
+    auto_wake_count: int | None = None
     last_error_code: str | None = None
     last_error_message: str | None = None
 
@@ -516,6 +517,7 @@ def _build_trigger_row(
                     else None
                 ),
                 consecutive_errors=checkpoint.consecutive_errors if can_manage and checkpoint is not None else None,
+                auto_wake_count=checkpoint.auto_wake_count if can_manage and checkpoint is not None else None,
                 last_error_code=checkpoint.last_error_code if can_manage and checkpoint is not None else None,
                 last_error_message=checkpoint.last_error_message if can_manage and checkpoint is not None else None,
             )

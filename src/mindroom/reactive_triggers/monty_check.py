@@ -228,11 +228,12 @@ async def run_monty_script_check(
     broker: ScriptToolBroker,
 ) -> dict[str, object]:
     """Run one check and await its tools through the existing broker."""
-    # Monty carries a builtin exception type and its message, not host-side attributes or subclasses.
-    # Keep RuntimeError catchable as before, and scope the private marker to this tick.
-    rejection_marker = f"[{run.run_id}:invalid-tool-arguments] "
+    # Monty transports builtin exceptions by type and message; keep rejection metadata on the host.
+    last_rejected_message: str | None = None
 
     async def call(call_id: str, grant: ScriptToolGrant, arguments: dict[str, object]) -> object:
+        nonlocal last_rejected_message
+        last_rejected_message = None
         request = {
             "run_id": run.run_id,
             "call_id": call_id,
@@ -254,15 +255,14 @@ async def run_monty_script_check(
         detail = receipt.error.get("message") if isinstance(receipt.error, dict) else receipt.error
         message = str(detail or "Script check tool call failed.")
         if isinstance(receipt.error, dict) and receipt.error.get("kind") == INVALID_TOOL_ARGUMENTS_KIND:
-            message = rejection_marker + message
+            last_rejected_message = message
         raise RuntimeError(message)
 
     try:
         output = await _run_monty(source, initial_state, timeout_seconds=run.max_runtime_seconds, call=call)
     except MontyScriptCheckError as exc:
-        marker = f"RuntimeError: {rejection_marker}"
-        if (message := str(exc)).startswith(marker):
-            raise MontyScriptCheckToolCallRejectedError(message.removeprefix(marker)) from None
+        if last_rejected_message is not None and str(exc) == f"RuntimeError: {last_rejected_message}":
+            raise MontyScriptCheckToolCallRejectedError(last_rejected_message) from None
         raise
     assert isinstance(output, dict)
     return {

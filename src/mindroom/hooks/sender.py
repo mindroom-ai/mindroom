@@ -12,6 +12,8 @@ from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.turn_restrictions import TurnRestrictions, extract_derived_turn_restrictions
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import nio
 
     from mindroom.config.main import Config
@@ -31,6 +33,7 @@ async def send_matrix_message(
     provenance: OutboundProvenance,
     message_type: str = "m.room.message",
     transaction_id: str | None = None,
+    write_allowed: Callable[[], bool] | None = None,
 ) -> DeliveredMatrixEvent | None:
     """Send already-built Matrix content, late-binding to avoid an import cycle."""
     # why-lazy: client_delivery imports config through Matrix formatting helpers during facade startup.
@@ -43,6 +46,7 @@ async def send_matrix_message(
         provenance=provenance,
         message_type=message_type,
         transaction_id=transaction_id,
+        write_allowed=write_allowed,
     )
 
 

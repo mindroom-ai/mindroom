@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import re
 import sqlite3
+import traceback
 from contextlib import closing
 from threading import Event
 from typing import TYPE_CHECKING, Any
@@ -41,6 +42,7 @@ from mindroom.reactive_triggers.script_check import (
     is_deterministic_script_check_failure,
     is_owner_joined_in_state,
     normalize_script_check_event,
+    script_check_exception_type,
     script_check_health_summary,
     validate_script_check_source,
     validate_script_check_state,
@@ -399,6 +401,19 @@ def test_validate_defined_names_reports_undefined_globals_in_nested_scopes(sourc
 def test_script_check_failure_classifier_is_allowlisted(code: str, message: str | None, expected: bool) -> None:
     """Do not wake on errors that merely contain deterministic exception names."""
     assert is_deterministic_script_check_failure(code, message) is expected
+
+
+@pytest.mark.parametrize(
+    ("source", "error_type"),
+    [("def check(:\n    pass", SyntaxError), ("def check():\npass", IndentationError)],
+)
+def test_multiline_syntax_diagnostics_are_deterministic(source: str, error_type: type[SyntaxError]) -> None:
+    """Recognize CPython's exception-only layout, not an exception name in a user message."""
+    with pytest.raises(error_type) as raised:
+        compile(source, "<script_check>", "exec")
+    diagnostic = "".join(traceback.format_exception_only(raised.value))
+    assert script_check_exception_type(diagnostic) == error_type.__name__
+    assert script_check_exception_type("RuntimeError: upstream failed\nTypeError: fake") is None
 
 
 def test_validate_source_with_deep_expression() -> None:
@@ -887,6 +902,45 @@ def test_script_health_streak_resets_when_a_watch_reactivates(tmp_path: Path, re
     assert reset.active_error_streak_id is reset.last_error_code is reset.last_error_message is None
 
 
+@pytest.mark.parametrize("renew", [False, True], ids=["replace-active", "replace-and-reactivate"])
+def test_replacing_script_code_only_clears_recovered_notices_on_reactivation(tmp_path: Path, renew: bool) -> None:
+    """Replacing runnable code retires its current error, while reactivation also clears older notices."""
+    store = ReactiveTriggerStore(_paths(tmp_path))
+    rule = _sc_rule().model_copy(update={"expires_at": 1010.0 if renew else None})
+    tid = rule.trigger_id
+    cp = _sc_cp(errors=2, code="timeout", state={"cursor": 5})
+    store.create_trigger(rule, initial_script_check_checkpoint=cp)
+
+    def record_failure(checkpoint: ScriptCheckCheckpoint) -> None:
+        assert store.record_script_check_error(
+            tid,
+            checkpoint,
+            error_code="timeout",
+            error_message=None,
+            expected_rule_uid=rule.rule_uid,
+            expected_revision=checkpoint.revision,
+        )
+
+    record_failure(cp)
+    store.update_script_check_checkpoint_and_enqueue(
+        tid,
+        cp.model_copy(update={"consecutive_errors": 0, "last_error_code": None}),
+        expected_rule_uid=rule.rule_uid,
+        expected_revision=cp.revision,
+    )
+    record_failure(_req_cp(store, tid).model_copy(update={"consecutive_errors": 2, "updated_at": 1001.0}))
+    (recovered,) = store.list_due_health_notices()
+    assert recovered.recovered_at is not None
+
+    replacement = "def check(): return None\n"
+    updated_source = rule.source.model_copy(update={"source_digest": hashlib.sha256(replacement.encode()).hexdigest()})
+    updated = rule.model_copy(update={"updated_at": 1020.0, "expires_at": 2000.0, "source": updated_source})
+    assert store.update_trigger(updated, script_check_source_utf8=replacement) is not None
+    assert store.list_due_health_notices() == ([] if renew else [recovered])
+    reset = _req_cp(store, tid)
+    assert (reset.source_utf8, reset.state, reset.consecutive_errors) == (replacement, cp.state, 0)
+
+
 @pytest.mark.asyncio
 async def test_auto_wake_cap_survives_restart_and_edits_until_success(tmp_path: Path) -> None:
     """Reserve one wake per streak, preserve the budget across resets, and replenish only on a healthy tick."""
@@ -1183,7 +1237,7 @@ async def test_script_check_shutdown_fences_pending_scan(tmp_path: Path, monkeyp
             poll = tasks.create_task(service._poll_script_checks_once())
             try:
                 await asyncio.wait_for(scan_started.wait(), timeout=3.0)
-                service.close_script_check_admission()
+                service.begin_shutdown()
             finally:
                 release_scan.set()
         assert poll.result() == 0

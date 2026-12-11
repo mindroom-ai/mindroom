@@ -40,6 +40,7 @@ from mindroom.hooks.context import HookBindings, MessageEnvelope
 from mindroom.hooks.registry import HookRegistry
 from mindroom.ingress_validation import IngressValidator
 from mindroom.journal_dispatch import _route_as_message
+from mindroom.matrix.state import update_matrix_state
 from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE
 from mindroom.matrix_rtc.call_tools import _TEXT_CHAT_REQUIRED_MESSAGE, _refuse_text_chat_functions
 from mindroom.message_target import MessageTarget
@@ -98,6 +99,7 @@ from tests.test_plugin_routes import _api_state, _signed_in
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from fastapi import FastAPI
     from httpx import Response
 
     from mindroom.agent_loop.build import AgentBuild
@@ -549,6 +551,9 @@ async def test_update_script_source_in_place(tmp_path: Path, use_path: bool) -> 
 
     replacement = 'parsed = json.loads("42")\ndef check(): return {"value": parsed}\n'
     ctx, notify = _make_ctx(tmp_path, script_check_runtime="monty")
+    if use_path:
+        update_matrix_state(ctx.runtime_paths, lambda state: state.add_room("dev", _ROOM, "#dev:example.org", "Dev"))
+        ctx = replace(ctx, target=replace(ctx.target, room_id="dev"))
     (ctx.agent_workspace_root(create=True) / "check.py").write_text(replacement, encoding="utf-8")
     args = {"path": "check.py"} if use_path else {"source": replacement}
     result = await _call(tool, ctx, action="update", trigger_id=tid, **args)
@@ -587,7 +592,7 @@ async def test_update_script_source_in_place(tmp_path: Path, use_path: bool) -> 
 
 @pytest.mark.asyncio
 async def test_metadata_only_update_list_redaction_history_and_test(tmp_path: Path) -> None:
-    """Update is metadata-only (rejects source/path, bumps revision on interval edit); list/history redact cleanly."""
+    """An interval edit bumps the revision; list/history redact private state and health."""
     tool = TriggersTools()
     ctx, _ = _make_ctx(tmp_path)
     created = await _call(
@@ -1128,10 +1133,12 @@ async def test_private_per_user_worker_scope_rejected_at_create_and_reenable(tmp
     assert ok_local["status"] == "ok"
 
 
-def _patch_room_trigger(ctx: ToolRuntimeContext, trigger_id: str, *, enabled: bool) -> Response:
+def _room_triggers_app(ctx: ToolRuntimeContext) -> FastAPI:
     client = _client(joined_rooms=(_ROOM,))
     client.joined_members.side_effect = lambda rid: (
-        joined_members_response(rid, client.user_id, _OWNER) if rid == _ROOM else nio.JoinedMembersError("not joined")
+        joined_members_response(rid, client.user_id, _OWNER, _OTHER)
+        if rid == _ROOM
+        else nio.JoinedMembersError("not joined")
     )
     app = _bound(client)
     app.include_router(room_triggers.router)
@@ -1142,12 +1149,38 @@ def _patch_room_trigger(ctx: ToolRuntimeContext, trigger_id: str, *, enabled: bo
         config_generation=1,
         on_reactive_event=MagicMock(),
     )
-    http = TestClient(app)
-    return http.patch(
+    return app
+
+
+def _patch_room_trigger(ctx: ToolRuntimeContext, trigger_id: str, *, enabled: bool) -> Response:
+    app = _room_triggers_app(ctx)
+    return TestClient(app).patch(
         f"/api/rooms/{_ROOM}/triggers/{trigger_id}",
         headers=_signed_in(app, _OWNER),
         json={"enabled": enabled},
     )
+
+
+@pytest.mark.asyncio
+async def test_room_trigger_health_shows_wake_budget_only_to_owner(tmp_path: Path) -> None:
+    """Room members, even trigger admins, do not see an owner's check health."""
+    ctx, _ = _make_ctx(tmp_path)
+    created = await _call(TriggersTools(), ctx, action="watch_script", prompt="Alert", source=_SRC)
+    assert created["status"] == "ok", created
+    tid = created["trigger"]["trigger_id"]
+    store = ReactiveTriggerStore(ctx.runtime_paths)
+    cp = store.get_script_check_checkpoint(tid)
+    assert cp is not None
+    assert store.upsert_script_check_checkpoint(tid, cp.model_copy(update={"auto_wake_count": 2}))
+
+    app = _room_triggers_app(ctx)
+    with TestClient(app) as client:
+        for user, count in ((_OWNER, 2), (_OTHER, None)):
+            response = client.get(f"/api/rooms/{_ROOM}/triggers", headers=_signed_in(app, user))
+            assert response.status_code == 200, response.text
+            (row,) = response.json()["triggers"]
+            assert row["trigger_id"] == tid
+            assert row["script_check"]["auto_wake_count"] == count
 
 
 @pytest.mark.asyncio
@@ -1276,7 +1309,8 @@ async def test_unsupported_worker_backend_rejected_at_create_and_reenable(tmp_pa
         ("auto", True, False, _SRC, "worker"),
         ("monty", True, False, _SRC, "monty"),
         ("worker", False, False, _SRC, "Route this agent to a worker"),
-        ("worker", True, False, _SRC, "worker"),
+        ("worker", True, False, "builtins_ref = __builtins__\n" + _SRC, "worker"),
+        ("monty", False, True, "builtins_ref = __builtins__\n" + _SRC, "__builtins__"),
         ("auto", False, True, "import socket\n" + _SRC, "worker"),
         ("auto", False, False, "import socket\n" + _SRC, "No module named 'socket'"),
         ("monty", False, True, "def check():\n    seen = {}\n    del seen['a']\n", "'del' statement"),

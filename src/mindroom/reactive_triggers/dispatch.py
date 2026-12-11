@@ -618,6 +618,7 @@ async def dispatch_reactive_trigger_health_notice(
     runtime_paths: RuntimePaths,
     memberships: AgentReplyMembershipIndex,
     before_auto_wake: Callable[[], Awaitable[bool]],
+    is_wake_allowed: Callable[[], bool] | None = None,
 ) -> DispatchResult:
     """Post a health notice or restricted diagnostic wake after rechecking owner access to the target and source."""
     room_states: dict[str, RoomOwnerAccess] = {}
@@ -678,17 +679,25 @@ async def dispatch_reactive_trigger_health_notice(
         config=config,
         runtime_paths=runtime_paths,
     )
-    if auto_wake:
-        fresh = await before_auto_wake()
-        if not (fresh and target_bot.accepting_work and target_bot.client is not None):
-            return DispatchResult(status="retry", reason="target_unavailable" if fresh else "stale_health_wake")
+
+    def wake_allowed() -> bool:
+        return (
+            target_bot.accepting_work
+            and target_bot.client is not None
+            and (is_wake_allowed is None or is_wake_allowed())
+        )
+
+    fresh = not auto_wake or await before_auto_wake()
+    if not fresh or (client := target_bot.client) is None or (auto_wake and not wake_allowed()):
+        return DispatchResult(status="retry", reason="target_unavailable" if fresh else "stale_health_wake")
     delivered = await send_matrix_message(
-        target_bot.client,
+        client,
         rule.target.room_id,
         content,
         # Error details may come from external responses; retain poll denials on passive notices too.
         provenance=TurnSource(_POLL_OUTPUT_RESTRICTIONS),
         transaction_id=_build_reactive_trigger_health_notice_transaction_id(rule.rule_uid, notice.streak_id, kind),
+        write_allowed=wake_allowed if auto_wake else None,
     )
     return (
         DispatchResult(status="retry", reason="matrix_send_failed")

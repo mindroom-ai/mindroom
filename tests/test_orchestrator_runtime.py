@@ -5164,6 +5164,7 @@ class TestMultiAgentOrchestrator:
         )
 
         async def record_first_shutdown_step() -> None:
+            assert orchestrator.reactive_triggers._process_shutting_down
             assert orchestrator.reactive_triggers._script_checks_stopped
 
         active_during_script_shutdown: list[bool] = []

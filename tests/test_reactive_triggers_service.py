@@ -1562,6 +1562,60 @@ async def test_script_health_wake_waits_for_a_target_that_accepts_work(tmp_path:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["open", "process-shutdown", "target-quiescing"])
+async def test_script_health_wake_rechecks_admission_at_matrix_write(tmp_path: Path, mode: str) -> None:
+    """A wake already past the durable freshness check cannot write after admission closes."""
+    service, bot, rule = _seed_script_health_notice(tmp_path, same_room=True, error_code="tool_call_invalid")
+    store = service.store
+    assert store is not None
+    cp = store.get_script_check_checkpoint(rule.trigger_id)
+    assert cp is not None
+    assert store.upsert_script_check_checkpoint(rule.trigger_id, cp.model_copy(update={"next_poll_at": 0.0}))
+    bot.client.user_id = bot.matrix_id.full_id
+    bot.client.room_send = AsyncMock(return_value=nio.RoomSendResponse("$diagnostic", _ROOM_A))
+    preparing, release = asyncio.Event(), asyncio.Event()
+    runner = AsyncMock()
+
+    async def prepare_encryption(*_args: object, **_kwargs: object) -> bool:
+        preparing.set()
+        await release.wait()
+        return False
+
+    async def rebind() -> None:
+        service.set_script_check_runner(runner)
+        service.start()
+
+    try:
+        with patch("mindroom.matrix.client_delivery.resolve_room_encryption_outcome", side_effect=prepare_encryption):
+            async with asyncio.TaskGroup() as tasks:
+                drain = tasks.create_task(service._drain_due_health_notices_once())
+                await asyncio.wait_for(preparing.wait(), timeout=2.0)
+                if mode == "process-shutdown":
+                    service.begin_shutdown()
+                    await asyncio.gather(service.sync(service.config_provider()), rebind())
+                    assert not service._loop.running
+                    assert service._reconcile_task is None
+                    assert not service._wake_event.is_set()
+                    assert await service._poll_script_checks_once() == 0
+                    runner.assert_not_awaited()
+                elif mode == "target-quiescing":
+                    bot.accepting_work = False
+                release.set()
+        if mode == "open":
+            assert drain.result() == 1
+            bot.client.room_send.assert_awaited_once()
+            assert store.list_due_health_notices() == []
+            return
+        assert drain.result() == 0
+        bot.client.room_send.assert_not_awaited()
+        (pending,) = store.list_due_health_notices(now=time.time() + 3600)
+        assert pending.failure_sent_at is None
+        assert pending.next_retry_at is not None
+    finally:
+        await service.stop()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "mode",
     [
@@ -1599,7 +1653,7 @@ async def test_script_health_wake_is_scoped_and_rechecked(tmp_path: Path, mode: 
         if mode == "recovered":
             _record_script_health_recovery(store, rule)
         elif mode == "stopped":
-            service.close_script_check_admission()
+            service.begin_shutdown()
         elif mode == "disabled":
             assert store.set_enabled(rule.trigger_id, False)
         return "$tip"
