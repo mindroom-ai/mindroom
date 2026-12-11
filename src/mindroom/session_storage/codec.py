@@ -12,7 +12,8 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
-from mindroom.llm.runs import RunRecord, TeamRunRecord
+from mindroom.llm.runs import PROVIDER_CALLS_INCOMPLETE, RunRecord, TeamRunRecord, decode_provider_calls
+from mindroom.llm.usage import Decoded
 from mindroom.run_metadata_keys import (
     MATRIX_EVENT_ID_METADATA_KEY,
     MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
@@ -126,12 +127,13 @@ def run_record(
     columns: RunColumns,
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]],
-) -> AnyRunRecord:
+) -> Decoded[AnyRunRecord]:
     """Decode a run row, its messages' stored dicts in replay order, and its tool executions' in order, into its record.
 
     The row's ids win over any the record JSON holds. A team run decodes without ``member_responses``; the store
     fills them from the member rows.
     """
+    metadata = _decoded(columns.metadata)
     data = {
         **json.loads(columns.record),
         "run_id": run_id,
@@ -140,9 +142,14 @@ def run_record(
         "status": columns.status,
         "messages": messages,
         "tools": tools if columns.has_tools else None,
-        "metadata": _decoded(columns.metadata),
+        "metadata": metadata,
     }
-    return TeamRunRecord.from_dict(data) if columns.kind == "team" else RunRecord.from_dict(data)
+    calls = decode_provider_calls(data)
+    if not calls.complete:
+        # A later resume or interruption can rewrite the sanitized record; it cannot restore lost evidence.
+        data["metadata"] = {**(metadata if isinstance(metadata, dict) else {}), PROVIDER_CALLS_INCOMPLETE: True}
+    cls = TeamRunRecord if columns.kind == "team" else RunRecord
+    return Decoded(cls.from_dict(data, calls=calls.value), calls.complete)
 
 
 def _encoded(value: object) -> str | None:

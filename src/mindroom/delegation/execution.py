@@ -80,6 +80,7 @@ from mindroom.run_storage import RunStorage, TerminalRecord
 from mindroom.run_telemetry import prior_approval_provider_calls
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.session_storage.checkpoint import retry_checkpoint_read
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.tool_jobs.background_after import BACKGROUND_AFTER, application_arguments, read_background_after
 from mindroom.tool_jobs.control import job_owns_execution, job_stopped_by_shutdown
@@ -374,7 +375,7 @@ async def _execute_child(  # noqa: C901, PLR0911 - fresh and retained turns shar
             refresh_scheduler=refresh_scheduler,
         )
     assert context is not None
-    persisted = await read_child_run(child, config, runtime_paths)
+    persisted = await _await_checkpoint(partial(read_child_run, child, config, runtime_paths))
     if persisted is None:
         msg = "Delegated run was interrupted before retaining an outcome"
         raise RuntimeError(msg)
@@ -526,6 +527,17 @@ async def _execute_child(  # noqa: C901, PLR0911 - fresh and retained turns shar
     return _ChildOutcome(response, toolkit_owners)
 
 
+async def _await_checkpoint[T](read: Callable[[], Awaitable[T]]) -> T:
+    """Wait for a contended approval read without authorizing or refusing the work."""
+    while not job_stopped_by_shutdown():
+        try:
+            with retry_checkpoint_read(DelegationPendingError):
+                return await read()
+        except DelegationPendingError:
+            await asyncio.sleep(0.08)
+    raise asyncio.CancelledError
+
+
 async def _stop_before_approved_tools(
     observation: ChildRunObservation,
     persisted: RunRecord,
@@ -535,25 +547,14 @@ async def _stop_before_approved_tools(
     live_only: bool = False,
 ) -> RunRecord | None:
     """Retry transient spend reads early; settle without dispatch if the cap binds or spend cannot be verified."""
-    for retry in range(1 if live_only else 5):
-        if retry:
-            await asyncio.sleep(0.02 * retry)
-        if job_stopped_by_shutdown():
-            raise asyncio.CancelledError
-        try:
-            stop = (
-                observation.live_approval_budget_stop()
-                if live_only
-                else await observation.approval_budget_stop(persisted, config, runtime_paths)
-            )
-            if stop is None:
-                return None
-        except DelegationPendingError:
-            continue
-        limit, shared = stop
-        break
-    else:
-        limit, shared = None, False
+    stop = (
+        observation.live_approval_budget_stop()
+        if live_only
+        else await _await_checkpoint(partial(observation.approval_budget_stop, persisted, config, runtime_paths))
+    )
+    if stop is None:
+        return None
+    limit, shared = stop
     if limit is None:
         reason, status = "Could not verify child spend before executing approved tools.", "failed"
     else:

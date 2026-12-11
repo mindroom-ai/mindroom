@@ -21,7 +21,7 @@ from mindroom.budgets.spend import collect_monthly_spend
 from mindroom.config.models import ModelPricing
 from mindroom.constants import primary_records_dir
 from mindroom.delegation.background import child_snapshot, delegation_child
-from mindroom.delegation.recovery import read_child_run
+from mindroom.delegation.recovery import read_child_evidence, read_child_run
 from mindroom.delegation.state import DELEGATION_STATE_KEY, SPENT_RUNS_KEY, DelegationChild, DelegationState
 from mindroom.delegation.storage import delegation_storage_config
 from mindroom.hooks.decorators import hook
@@ -35,7 +35,7 @@ from mindroom.hooks.types import (
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.provider import UsageReported
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
-from mindroom.llm.usage import ProviderCall, RunMetrics, TokenCounts
+from mindroom.llm.usage import Decoded, ProviderCall, RunMetrics, TokenCounts
 from mindroom.private_storage.private_instance_identity_store import ensure_private_instance_identity
 from mindroom.run_metadata_keys import DIRECT_CHILD_RUNS_KEY, RECEIVED_DELEGATIONS_KEY
 from mindroom.run_telemetry import workflow_reply_summary
@@ -322,14 +322,13 @@ async def test_unpriced_received_grandchild_attempt_is_reported_without_granting
         paths: RuntimePaths,
         *,
         tool_evidence: ChildToolEvidence | None = None,
-        unreadable_runs: set[str] | None = None,
-    ) -> RunRecord | None:
+    ) -> Decoded[RunRecord | None]:
         if unreadable and isinstance(child, DelegationChild) and child.child_agent_name == "writer":
             msg = "Child evidence could not be read"
             raise OSError(msg)
-        return await read_child_run(child, config, paths, tool_evidence=tool_evidence, unreadable_runs=unreadable_runs)
+        return await read_child_evidence(child, config, paths, tool_evidence=tool_evidence)
 
-    monkeypatch.setattr(agent_nodes, "read_child_run", read)
+    monkeypatch.setattr(agent_nodes, "read_child_evidence", read)
     task = await _start(turn, stack)
     assert await stack.result("@0", "agent", {"prompt": "Use a collaborator."}) == "Finished."
     record = await _stored_child_run(turn, stack.node_job("@0"))

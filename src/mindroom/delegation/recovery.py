@@ -3,21 +3,18 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
-from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Literal
 
-from mindroom.ai_run_metadata import prior_usage_by_run
+from mindroom.ai_run_metadata import predecessor_run_ids
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.hooks import after_delegation
 from mindroom.delegation.lifecycle import (
-    checkpoint_read_errors,
+    DelegationPendingError,
     finish_child_turn,
     price_child,
     record_child_budget_stop,
-    retry_checkpoint_read,
     settle_child_response,
 )
 from mindroom.delegation.sessions import (
@@ -37,14 +34,21 @@ from mindroom.delegation.state import (
     child_scope,
     interrupted_by_restart,
 )
-from mindroom.delegation.storage import delegation_storage_config, open_child_storage, probe_child_storage
+from mindroom.delegation.storage import (
+    delegation_storage_config,
+    open_child_storage,
+    probe_child_storage,
+    read_child_predecessor_calls,
+    read_child_record,
+)
 from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.history.run_checkpoint import checkpoint_has_settled_usage, is_recovered_run, recover_interrupted_run
 from mindroom.history.session_context import create_scope_session_storage
 from mindroom.history.storage import new_scope_session
 from mindroom.history.types import HistoryScope
 from mindroom.llm.runs import RunRecord, RunStatus
-from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY, LEGACY_COST_ID
+from mindroom.llm.usage import Decoded
+from mindroom.session_storage.checkpoint import checkpoint_read_errors, retry_checkpoint_read
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.tool_jobs.control import job_stopped_by_shutdown
 from mindroom.tool_jobs.instances import get_background_runtime
@@ -68,8 +72,8 @@ __all__ = [
     "interrupt_stopped_child",
     "load_settled_subagent",
     "paused_for_approval",
-    "predecessor_run_ids",
     "read_child_checkpoint",
+    "read_child_evidence",
     "read_child_run",
     "settled_subagent",
 ]
@@ -132,72 +136,41 @@ def _job_still_runs(child: DelegationChild, runtime_paths: RuntimePaths) -> bool
     )
 
 
-def predecessor_run_ids(run: RunRecord) -> set[str]:
-    """Identify all previous attempts, including billed legs that returned no token metrics."""
-    prior = prior_usage_by_run(run.metadata).keys() - {LEGACY_COST_ID}
-    continued = (run.metadata or {}).get(CONTINUED_RUNS_METADATA_KEY)
-    if isinstance(continued, list):
-        prior.update(key for key in continued if isinstance(key, str) and key != LEGACY_COST_ID)
-    return prior
-
-
-def _with_child_evidence(
-    storage: ConversationStore,
-    run: RunRecord,
-    session_id: str,
-    tools: ChildToolEvidence | None,
-    unreadable_runs: set[str] | None = None,
-) -> RunRecord:
-    """Price predecessor calls, and optionally retain tool evidence by originating run."""
-    prior = predecessor_run_ids(run)
-    if tools is not None:
-        tools[run.run_id] = run.tools or []
-        for run_id in prior - tools.keys():
-            earlier = storage.get_run(run_id)
-            if earlier is not None and earlier.session_id == session_id:
-                tools[run_id] = earlier.tools or []
-    if not prior:
-        return run
-    read_calls = partial(storage.run_provider_calls, session_id, tuple(prior), include_members=False)
-    try:
-        calls = read_calls(require_all=tools is None or unreadable_runs is not None)
-    except checkpoint_read_errors() as exc:
-        if tools is None or unreadable_runs is None:
-            raise
-        unreadable_runs.add(run.run_id)
-        calls = ()
-        if isinstance(exc, (KeyError, ValueError)):
-            with suppress(*checkpoint_read_errors()):
-                calls = read_calls()
-    return replace(run, provider_calls=[*calls, *run.provider_calls]) if calls else run
-
-
 async def read_child_checkpoint(
     child: DelegationChild,
     config: Config,
     paths: RuntimePaths,
     *,
     latest: bool,
-) -> tuple[DelegationChild, RunRecord | None, bool]:
-    """Read the billable record, distinguishing a missing run from a failed checkpoint read."""
+) -> tuple[DelegationChild, Decoded[RunRecord | None]]:
+    """Read the billable record, deferring recovery on contention."""
     try:
-        with retry_checkpoint_read():
+        with retry_checkpoint_read(DelegationPendingError):
             if latest:
                 child = await load_retained_subagent_turn(child, paths) or child
-            return child, await read_child_run(child, config, paths, include_predecessor_calls=True), False
+            return child, await read_child_evidence(child, config, paths, retry_as=DelegationPendingError)
     except checkpoint_read_errors():
-        return child, None, True
+        return child, Decoded(None, False)
 
 
 async def read_child_run(
     child: DelegationChild | DirectChildRun,
     config: Config,
     paths: RuntimePaths,
+) -> RunRecord | None:
+    """Read the exact child replay record without its predecessor evidence."""
+    return (await read_child_evidence(child, config, paths, include_predecessor_calls=False)).value
+
+
+async def read_child_evidence(
+    child: DelegationChild | DirectChildRun,
+    config: Config,
+    paths: RuntimePaths,
     *,
     tool_evidence: ChildToolEvidence | None = None,
-    unreadable_runs: set[str] | None = None,
-    include_predecessor_calls: bool = False,
-) -> RunRecord | None:
+    include_predecessor_calls: bool = True,
+    retry_as: type[Exception] | None = None,
+) -> Decoded[RunRecord | None]:
     """Read one exact child run, optionally collecting tool evidence by originating run id."""
     if isinstance(child, DelegationChild):
         identity, bindings, run_id = child_execution_identity(child), child.storage_bindings, child.run_id
@@ -210,25 +183,28 @@ async def read_child_run(
         raise RuntimeError(msg)
     store = await asyncio.to_thread(probe_child_storage, delegation_storage_config(config, bindings), paths, identity)
     if store is None:
-        return None
+        return Decoded(None)
 
-    def read(storage: ConversationStore) -> RunRecord | None:
-        # Each turn owns its exact run even after later follow-ups reuse the session.
-        response = storage.get_run(run_id)
-        if not isinstance(response, RunRecord):
-            return None
-        if not response.run_id or response.session_id != session_id or response.user_id != identity.requester_id:
-            msg = "Delegation session contains an outcome outside its requester identity"
-            raise RuntimeError(msg)
-        if tool_evidence is not None or include_predecessor_calls:
-            return _with_child_evidence(storage, response, session_id, tool_evidence, unreadable_runs)
-        return response
+    def read(storage: ConversationStore) -> Decoded[RunRecord | None]:
+        current = read_child_record(storage, run_id, identity)
+        run = current.value
+        if run is None or not include_predecessor_calls:
+            return current
+        if tool_evidence is not None:
+            tool_evidence[run_id] = run.tools or []
+            for prior in predecessor_run_ids(run.metadata) - tool_evidence.keys():
+                earlier = storage.get_run(prior)
+                if earlier is not None and earlier.session_id == session_id:
+                    tool_evidence[prior] = earlier.tools or []
+        calls = read_child_predecessor_calls(storage, run, retry_as=retry_as)
+        run.provider_calls[:0] = calls.value
+        return Decoded(run, current.complete and calls.complete)
 
     try:
         return await run_session_storage_operation(lambda: store, read, session_id=session_id)
     except FileNotFoundError:
         # SQLite may disappear after the probe, including while this read waits for its lane.
-        return None
+        return Decoded(None)
 
 
 async def paused_for_approval(child: DelegationChild, config: Config, paths: RuntimePaths) -> RunRecord | None:

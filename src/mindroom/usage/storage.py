@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Literal, cast, get_args
 
 from mindroom.history.types import HistoryScope
 from mindroom.llm.message_meta import InvalidStamp, ModelProvenance
-from mindroom.llm.runs import RunRecord, TeamRunRecord
+from mindroom.llm.runs import PROVIDER_CALLS_INCOMPLETE, RunRecord, TeamRunRecord
 from mindroom.llm.usage import TOKEN_FIELDS, RequestUsage, TokenCounts
 
 if TYPE_CHECKING:
@@ -108,8 +108,11 @@ def run_usage_snapshot(record: AnyRunRecord, *, kind: IndependentUsageKind | Non
         snapshot["parent_run_id"] = False
     metadata = record.metadata if isinstance(record.metadata, dict) else {}
     requester = metadata.get("requester_id")
-    if isinstance(requester, str):
-        snapshot["metadata"] = {"requester_id": requester}
+    usage_metadata: dict[str, object] = {"requester_id": requester} if isinstance(requester, str) else {}
+    if metadata.get(PROVIDER_CALLS_INCOMPLETE) is True:
+        usage_metadata[PROVIDER_CALLS_INCOMPLETE] = True
+    if usage_metadata:
+        snapshot["metadata"] = usage_metadata
     snapshot["metrics"] = {} if record.metrics is None else _project_run_metrics(record.metrics)
     snapshot["requests"] = _run_request_snapshots(record)
     if record.provider_calls:

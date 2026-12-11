@@ -21,6 +21,8 @@ from mindroom.providers.names import provider_route
 from mindroom.run_metadata_keys import (
     AI_RUN_METADATA_KEY,
     AI_RUN_METADATA_VERSION,
+    CONTINUED_RUNS_METADATA_KEY,
+    LEGACY_COST_ID,
     PRIOR_USAGE_BY_RUN_METADATA_KEY,
     PRIOR_USAGE_RUN_METADATA_KEY,
 )
@@ -48,6 +50,7 @@ __all__ = [
     "build_terminal_note_ai_run_metadata_content",
     "merge_usage",
     "model_payload",
+    "predecessor_run_ids",
     "prepared_context_tokens_from_metadata",
     "prior_usage_by_run",
     "prompt_input_tokens",
@@ -370,6 +373,15 @@ def prior_usage_by_run(metadata: Mapping[str, Any] | None) -> dict[str, RunMetri
     # Coverage: tests/test_approval_turn_continuation.py::test_a_pause_stored_without_its_turn_s_earlier_usage_resumes_publishing_the_paused_run_s.
     stored = stored_by_id(metadata, PRIOR_USAGE_BY_RUN_METADATA_KEY, PRIOR_USAGE_RUN_METADATA_KEY)
     return {run_id: RunMetrics.from_dict(usage) for run_id, usage in stored.items() if isinstance(usage, dict)}
+
+
+def predecessor_run_ids(metadata: Mapping[str, Any] | None) -> set[str]:
+    """Identify spent attempts by id, including billed legs that returned no token metrics."""
+    prior = prior_usage_by_run(metadata).keys() - {LEGACY_COST_ID}
+    continued = (metadata or {}).get(CONTINUED_RUNS_METADATA_KEY)
+    if isinstance(continued, list):
+        prior.update(key for key in continued if isinstance(key, str) and key != LEGACY_COST_ID)
+    return prior
 
 
 def merge_usage(*views: Mapping[str, RunMetrics]) -> dict[str, RunMetrics]:

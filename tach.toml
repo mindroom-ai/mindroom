@@ -1090,6 +1090,7 @@ expose = [
     "build_terminal_note_ai_run_metadata_content",
     "merge_usage",
     "model_payload",
+    "predecessor_run_ids",
     "prior_usage_by_run",
     "prompt_input_tokens",
     "reply_cost_usd",
@@ -1352,6 +1353,10 @@ depends_on = []
 [[modules]]
 path = "mindroom.session_storage.schema"
 depends_on = ["mindroom.history.run_visibility"]
+
+[[modules]]
+path = "mindroom.session_storage.checkpoint"
+depends_on = []
 
 [[modules]]
 path = "mindroom.session_storage.codec"
@@ -4298,6 +4303,7 @@ depends_on = [
     "mindroom.event_journal",
     "mindroom.tool_system.tool_function",
     "mindroom.budgets.run_budget",
+    "mindroom.session_storage.checkpoint",
 ]
 
 [[interfaces]]
@@ -13879,6 +13885,7 @@ depends_on = [
     "mindroom.redaction",
     "mindroom.workers.placements",
     "mindroom.tool_system.context_scope",
+    "mindroom.session_storage.checkpoint",
 ]
 
 [[modules]]
@@ -14049,6 +14056,9 @@ depends_on = [
     "mindroom.history.session_context",
     "mindroom.history.types",
     "mindroom.session_storage.agent_storage",
+    "mindroom.ai_run_metadata",
+    "mindroom.llm",
+    "mindroom.session_storage.checkpoint",
 ]
 visibility = [
     "mindroom.custom_tools.delegate",
@@ -14506,7 +14516,6 @@ depends_on = ["mindroom.run_metadata_keys", "mindroom.workflow_constants"]
 path = "mindroom.delegation.lifecycle"
 depends_on = [
     "mindroom.ai_policy",
-    "mindroom.run_telemetry",
     "mindroom.delegation.steering",
     "mindroom.delegation.parent_updates",
     "mindroom.agent_cli.session",
@@ -14548,6 +14557,8 @@ depends_on = [
     "mindroom.tool_system.context_scope",
     "mindroom.budgets.run_budget",
     "mindroom.budgets.limits",
+    "mindroom.session_storage.checkpoint",
+    "mindroom.session_storage.lanes",
 ]
 visibility = [
     "mindroom.delegation.background",
@@ -14583,7 +14594,6 @@ visibility = [
 [[modules]]
 path = "mindroom.delegation.recovery"
 depends_on = [
-    "mindroom.run_metadata_keys",
     "mindroom.delegation.cost",
     "mindroom.tool_jobs.control",
     "mindroom.delegation.background",
@@ -14602,6 +14612,7 @@ depends_on = [
     "mindroom.tool_system.worker_routing",
     "mindroom.event_journal",
     "mindroom.tool_jobs.instances",
+    "mindroom.session_storage.checkpoint",
 ]
 visibility = [
     "mindroom.orchestration.tool_job_runtime",
@@ -15579,6 +15590,7 @@ depends_on = [
     "mindroom.workflow_runs.models",
     "mindroom.workflow_runs.peer_delivery",
     "mindroom.workflow_runs.store",
+    "mindroom.session_storage.checkpoint",
 ]
 visibility = [
     "mindroom.orchestrator",
@@ -15607,6 +15619,7 @@ depends_on = [
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.tool_function",
     "mindroom.budgets.limits",
+    "mindroom.session_storage.checkpoint",
 ]
 visibility = ["mindroom.orchestration.tool_job_runtime"]
 

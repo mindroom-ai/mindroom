@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import sqlite3
 import time
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -18,7 +17,13 @@ from uuid import uuid4
 from mindroom.agent_cli.session import CONFIG_RELOAD_CALL
 from mindroom.agent_loop.model_loop import ContinueText, EndRun, PassText, SendRequest, StopText
 from mindroom.ai_policy import team_ai_policy_scope
-from mindroom.ai_run_metadata import model_payload, prior_usage_by_run, prompt_input_tokens, turn_usage
+from mindroom.ai_run_metadata import (
+    model_payload,
+    predecessor_run_ids,
+    prior_usage_by_run,
+    prompt_input_tokens,
+    turn_usage,
+)
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.budgets.limits import validate_max_cost_usd
@@ -64,7 +69,13 @@ from mindroom.delegation.state import (
     child_execution_identity,
 )
 from mindroom.delegation.steering import format_steering_message
-from mindroom.delegation.storage import delegation_storage_config, freeze_delegation_storage, open_child_storage
+from mindroom.delegation.storage import (
+    delegation_storage_config,
+    freeze_delegation_storage,
+    open_child_storage,
+    read_child_predecessor_calls,
+    read_child_record,
+)
 from mindroom.delegation.workers import child_placement
 from mindroom.failure_text import failure_text
 from mindroom.live_frames import subagents as subagent_frames
@@ -72,13 +83,15 @@ from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolSt
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message, is_own_model_message
 from mindroom.llm.provider import TextDelta
-from mindroom.llm.runs import CHILD_BUDGET_STOP, CHILD_CONTEXT_PEAK, RunRecord, RunStatus
+from mindroom.llm.runs import CHILD_BUDGET_STOP, CHILD_CONTEXT_PEAK, PROVIDER_CALLS_INCOMPLETE, RunRecord, RunStatus
+from mindroom.llm.usage import Decoded
 from mindroom.logging_config import get_logger
 from mindroom.model_usage import message_context_tokens
 from mindroom.redaction import REDACTION_FAILED, redact_sensitive_text
 from mindroom.requester_identity import is_access_checked_requester_id
 from mindroom.run_metadata_keys import LEGACY_COST_ID
-from mindroom.run_telemetry import prior_provider_calls
+from mindroom.session_storage.checkpoint import checkpoint_read_errors, retry_checkpoint_read
+from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.shell.background_scope import shell_background_scope
 from mindroom.tool_jobs.control import current_job_control, job_stopped_by_shutdown
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
@@ -137,7 +150,6 @@ __all__ = [
     "bot_in_room",
     "budget_for_child_admission",
     "caller_grants_child",
-    "checkpoint_read_errors",
     "child_own_usage",
     "child_run_context",
     "child_steering_before_request_hook",
@@ -164,7 +176,6 @@ __all__ = [
     "reported_context_peak",
     "reserve_child_turn",
     "retained_child_own_usage",
-    "retry_checkpoint_read",
     "running_child_id",
     "running_child_run",
     "settle_child_response",
@@ -255,9 +266,9 @@ class ChildRunObservation:
         """Meter a paused workflow turn after restoring its receipts, without consuming a wrap-up."""
         if self.child.workflow_run_id is None or current_run_cost_budget() is None:
             return None
-        # This prices all provider legs, including predecessors whose usage was not on the paused row.
-        _, _, unreadable = await _price_child(self.child, response, config, paths, strict_predecessors=True)
-        return self.live_approval_budget_stop(unreadable=unreadable)
+        evidence = await _read_child_billing(self.child, response, config, paths, verify_paused=True)
+        _price_child(self.child, evidence, config)
+        return self.live_approval_budget_stop(unreadable=not evidence.complete)
 
     def live_approval_budget_stop(self, *, unreadable: bool = False) -> tuple[BudgetLimit | None, bool] | None:
         """Check the current workflow ledger without reading storage or consuming a wrap-up."""
@@ -645,8 +656,7 @@ async def price_child(
     paths: RuntimePaths,
 ) -> tuple[tuple[int, int] | None, float | None]:
     """Set the turn's cost from its attempts and received subagents, returning its own usage for the activity feed."""
-    tokens, own_usd, _ = await _price_child(child, response, config, paths, strict_predecessors=False)
-    return tokens, own_usd
+    return _price_child(child, await _read_child_billing(child, response, config, paths), config)
 
 
 async def retained_child_own_usage(
@@ -656,68 +666,65 @@ async def retained_child_own_usage(
     paths: RuntimePaths,
 ) -> tuple[tuple[int, int] | None, float | None, bool]:
     """Price a retained child turn without updating its receipts or the active budget."""
-    tokens, own_usd, unknown, _ = await _read_child_own_usage(child, response, config, paths)
-    return tokens, own_usd, unknown
+    evidence = await _read_child_billing(child, response, config, paths)
+    return _price_own_spend(child, evidence, config)
 
 
-async def _read_child_own_usage(
+async def _read_child_billing(
     child: DelegationChild,
     response: RunRecord,
     config: Config,
     paths: RuntimePaths,
     *,
-    strict_predecessors: bool = False,
-) -> tuple[tuple[int, int] | None, float | None, bool, tuple[ProviderCall, ...] | None]:
-    """Return own usage and predecessor calls, or None for calls if their checkpoint is unreadable."""
+    verify_paused: bool = False,
+) -> Decoded[RunRecord]:
+    """Read named predecessors, and verify the raw current row before admitting a paused turn."""
+    live = Decoded(response, (response.metadata or {}).get(PROVIDER_CALLS_INCOMPLETE) is not True)
+    if not verify_paused and not predecessor_run_ids(response.metadata):
+        return live
+    identity = child_execution_identity(child)
 
     def storage() -> ConversationStore:
-        return open_child_storage(
-            delegation_storage_config(config, child.storage_bindings),
-            paths,
-            child_execution_identity(child),
-        )
+        return open_child_storage(delegation_storage_config(config, child.storage_bindings), paths, identity)
+
+    def read(store: ConversationStore) -> Decoded[RunRecord]:
+        current = read_child_record(store, response.run_id, identity) if verify_paused else live
+        if current.value is None or (verify_paused and current.value.status is not RunStatus.paused):
+            return Decoded(response, False)
+        retry_as = DelegationPendingError if verify_paused else None
+        earlier = read_child_predecessor_calls(store, current.value, retry_as=retry_as)
+        priced = replace(current.value, prior_provider_calls=(*earlier.value, *current.value.prior_provider_calls))
+        return Decoded(priced, current.complete and earlier.complete)
 
     try:
-        with retry_checkpoint_read() if strict_predecessors else nullcontext():
-            earlier_calls = await prior_provider_calls(
-                storage,
-                child.session_id,
-                response.metadata,
-                include_members=False,
-                raise_on_error=True,
-                require_all=True,
-            )
+        with retry_checkpoint_read(DelegationPendingError) if verify_paused else nullcontext():
+            return await run_session_storage_operation(storage, read, session_id=child.session_id)
     except checkpoint_read_errors():
-        logger.exception("prior_provider_calls_unavailable", session_id=child.session_id)
-        earlier_calls = None
-    tokens, own_usd, own_unknown = child_own_usage(response, config, earlier_calls=earlier_calls or ())
-    if earlier_calls is None:
-        # Without a complete read, the paused snapshot is a floor, not a replacement for recovered spend.
-        if child.cost_usd is not None:
-            retained_own = max(0.0, child.cost_usd - (child.subagents_cost_usd or 0.0))
-            own_usd = max(own_usd or 0.0, retained_own)
-        own_unknown = True
-    return tokens, own_usd, own_unknown, earlier_calls
+        logger.exception("child_billing_checkpoint_unavailable", session_id=child.session_id)
+        return Decoded(response, False)
 
 
-async def _price_child(
+def _price_own_spend(
     child: DelegationChild,
-    response: RunRecord,
+    evidence: Decoded[RunRecord],
     config: Config,
-    paths: RuntimePaths,
-    *,
-    strict_predecessors: bool,
 ) -> tuple[tuple[int, int] | None, float | None, bool]:
-    tokens, own_usd, own_unknown, earlier_calls = await _read_child_own_usage(
-        child,
-        response,
-        config,
-        paths,
-        strict_predecessors=strict_predecessors,
-    )
+    tokens, own_usd, unknown = child_own_usage(evidence.value, config)
+    if not evidence.complete:
+        own_usd = child.retained_own_cost(own_usd)
+    return tokens, own_usd, unknown or not evidence.complete
+
+
+def _price_child(
+    child: DelegationChild,
+    evidence: Decoded[RunRecord],
+    config: Config,
+) -> tuple[tuple[int, int] | None, float | None]:
+    response = evidence.value
+    tokens, own_usd, own_unknown = _price_own_spend(child, evidence, config)
     budget = current_run_cost_budget()
     if budget is not None:
-        budget.set_unreadable(child.delegation_id, earlier_calls is None)
+        budget.set_unreadable(child.delegation_id, not evidence.complete)
     # Keep the larger receipt subtotal: a crash can leave either the snapshot or the run row behind.
     received = SubagentCost.from_metadata(response.metadata)
     costs = (child.subagents_cost_usd, received.usd)
@@ -727,10 +734,10 @@ async def _price_child(
     child.own_cost_unknown = own_unknown
     child.subagents_cost_unknown |= received.unknown
     if (observation := running_child_run()) is not None and observation.child is child:
-        observation.earlier_calls = earlier_calls or ()
+        observation.earlier_calls = response.prior_provider_calls
         if budget is not None:
             budget.record_spend(child.delegation_id, own_usd, is_child=True, unknown=own_unknown)
-    return tokens, own_usd, earlier_calls is None
+    return tokens, own_usd
 
 
 def child_own_usage(
@@ -1293,44 +1300,6 @@ def workflow_runs_agent(caller_name: str, agent_name: str, config: Config, joine
 
 class DelegationPendingError(Exception):
     """Whether a workflow run may run an agent cannot be told yet: the question is to be asked again."""
-
-
-@contextmanager
-def retry_checkpoint_read(error_cls: type[Exception] = DelegationPendingError) -> Iterator[None]:
-    """Treat contention as a reason to retry rather than as missing spend."""
-    try:
-        yield
-    except Exception as exc:
-        busy = isinstance(exc, BlockingIOError | TimeoutError)
-        if isinstance(exc, sqlite3.OperationalError):
-            code = vars(exc).get("sqlite_errorcode", 0)
-            busy = code & 0xFF in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED} or str(exc) == "database is locked"
-        if not busy:
-            try:
-                from psycopg.errors import LockNotAvailable  # noqa: PLC0415 - optional PostgreSQL extra
-                from psycopg_pool import PoolTimeout  # noqa: PLC0415 - optional PostgreSQL extra
-            except ImportError:
-                pass
-            else:
-                busy = isinstance(exc, LockNotAvailable | PoolTimeout)
-        if not busy:
-            raise
-        msg = "A delegated run's checkpoint is temporarily unavailable."
-        raise error_cls(msg) from exc
-
-
-def checkpoint_read_errors() -> tuple[type[Exception], ...]:
-    """Return the storage failures for which retained checkpoint data is a fallback."""
-    errors = (OSError, sqlite3.DatabaseError, ValueError, KeyError)
-    try:
-        from psycopg import Error as PostgresError  # noqa: PLC0415 - optional PostgreSQL extra
-    except ImportError:
-        return errors
-    try:
-        from psycopg_pool import PoolTimeout  # noqa: PLC0415 - optional PostgreSQL extra
-    except ImportError:
-        return (*errors, PostgresError)
-    return (*errors, PostgresError, PoolTimeout)
 
 
 def bot_in_room(bot: AgentBot | None, room_id: str | None) -> bool | None:

@@ -19,7 +19,6 @@ from mindroom.delegation.lifecycle import (
     original_prompt,
     prepare_child_turn,
     retained_child_own_usage,
-    retry_checkpoint_read,
     workflow_call_prompt,
     workflow_node_admission,
     workflow_work_left,
@@ -44,6 +43,7 @@ from mindroom.delegation.workers import validate_sandbox_child
 from mindroom.history.interrupted_replay import render_stopped_attempt
 from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT, is_recovered_run
 from mindroom.run_metadata_keys import RECEIVED_DELEGATIONS_KEY
+from mindroom.session_storage.checkpoint import retry_checkpoint_read
 from mindroom.tool_jobs.runtime import JobRecoveryBlockedError, waited_for_approval, waited_for_user
 from mindroom.tool_system.events import format_tool_completed_event
 from mindroom.tool_system.runtime_context import live_plugins, require_tool_runtime_context
@@ -104,7 +104,7 @@ async def continued_subagent_job(  # noqa: C901, PLR0911, PLR0912 - one restart 
     for_user = waited_for_user(job)
     if continuations >= _RESTART_CONTINUATION_LIMIT and not (for_user or waited_for_approval(job)):
         return f"restarts already cut it short {continuations + 1} times"
-    with retry_checkpoint_read():
+    with retry_checkpoint_read(DelegationPendingError):
         child = await _stopped_turn(job, config, runtime_paths)
         if isinstance(child, str):
             return child
@@ -159,7 +159,7 @@ async def continued_subagent_job(  # noqa: C901, PLR0911, PLR0912 - one restart 
         follow_up.workflow_node_key = child.workflow_node_key
         follow_up.workflow_generation = child.workflow_generation
     if child.workflow_run_id is not None:
-        with retry_checkpoint_read():
+        with retry_checkpoint_read(DelegationPendingError):
             follow_up.node_timeout_seconds = await workflow_work_left(child, job.job_id)
     if carried_cost is not None:
         follow_up.cost_usd = follow_up.subagents_cost_usd = carried_cost.usd
@@ -217,7 +217,7 @@ async def _refuse_paused(
         )
 
     try:
-        with retry_checkpoint_read():
+        with retry_checkpoint_read(DelegationPendingError):
             outcome = await reconcile_delegation(job, config=config, runtime_paths=runtime_paths, cleanup=settle)
     except JobRecoveryBlockedError as exc:
         raise DelegationPendingError(str(exc)) from exc

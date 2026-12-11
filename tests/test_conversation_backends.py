@@ -128,7 +128,7 @@ def test_full_conversation_round_trip(tmp_path: Path, conversation_database: Res
     assert [(seq, r.run_id) for seq, r in store.logged_runs("s")] == [(1, "first"), (3, "last"), (4, "paused")]
     assert [r.run_id for r in store.agent_run_with_predecessor("s", "code", "paused")] == ["paused", "last"]
     assert store.agent_run_with_predecessor("s", "another", "paused") == []
-    assert store.run_provider_calls("s", ["absent", "first"], include_members=False) == (call,)
+    assert store.run_provider_calls("s", ["absent", "first"], include_members=False).value == (call,)
     store.update_metadata(session, lambda meta: {**(meta or {}), "kept": True})
     assert store.read_session_metadata("s") == {"kept": True}
     assert store.has_session("s")
@@ -148,7 +148,7 @@ def test_full_conversation_round_trip(tmp_path: Path, conversation_database: Res
     assert loaded.runs[0].messages[0].content == "partial"
     assert store.get_run("first") == loaded.runs[0]
     assert store.log_end() == 4
-    assert store.run_provider_calls("s", ["first"], include_members=True) == (call,)
+    assert store.run_provider_calls("s", ["first"], include_members=True).value == (call,)
     store.save_independent_usage(
         session_id="s",
         usage_id="routing:one",
@@ -170,7 +170,7 @@ def test_full_conversation_round_trip(tmp_path: Path, conversation_database: Res
     )
     assert deleted == {"first"}
     assert store.get_run("first") is None
-    assert store.run_provider_calls("s", ["first"], include_members=False) == (call,)
+    assert store.run_provider_calls("s", ["first"], include_members=False).value == (call,)
     if store.is_postgres:
         assert not store.path.exists()
 

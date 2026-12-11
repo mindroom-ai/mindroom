@@ -9,6 +9,7 @@ the storage v2 conversion still reads; keys the records do not model are ignored
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, fields
 from enum import StrEnum
 from time import time
@@ -18,14 +19,17 @@ from uuid import NAMESPACE_URL, uuid5
 from mindroom.llm.events import ReportedCall
 from mindroom.llm.legacy_run_content import legacy_failure_text
 from mindroom.llm.messages import Message, is_own_model_message
-from mindroom.llm.usage import ProviderCall, RunMetrics
+from mindroom.llm.usage import Decoded, ProviderCall, RunMetrics
 from mindroom.redaction import redact_sensitive_text
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
 
 CHILD_BUDGET_STOP = "mindroom_child_budget_stop"
 CHILD_CONTEXT_PEAK = "mindroom_child_context_peak"
+PROVIDER_CALLS_INCOMPLETE = "mindroom_provider_calls_incomplete"
+
+type ProviderCalls = tuple[ProviderCall, ...]
 RUN_LOOP_STOP_REASON = "mindroom_loop_stop_reason"
 RUN_LOOP_STOP_DETAIL = "mindroom_loop_stop_detail"
 _PARTIAL_HANDOFF_SEPARATOR = "\n\nPartial text (not a final answer):\n"
@@ -449,7 +453,7 @@ def joined_texts(parts: Sequence[str]) -> str:
     return _TEXT_SEPARATOR.join(text.strip() for text in texts)
 
 
-def _common_from_dict(data: Mapping[str, Any]) -> dict[str, Any]:
+def _common_from_dict(data: Mapping[str, Any], calls: ProviderCalls | None) -> dict[str, Any]:
     tools = data.get("tools")
     metrics = data.get("metrics")
     messages = [Message.from_dict(message) for message in data.get("messages") or []]
@@ -472,7 +476,7 @@ def _common_from_dict(data: Mapping[str, Any]) -> dict[str, Any]:
             name: FailingTool.from_dict(tool) for name, tool in (data.get("failing_tools") or {}).items()
         },
         "metrics": None if metrics is None else RunMetrics.from_dict(metrics),
-        "provider_calls": list(provider_calls_from_dicts(data.get("provider_calls")) or ()),
+        "provider_calls": list(decode_provider_calls(data).value if calls is None else calls),
         "model_calls": data.get("model_calls"),
         "metadata": data.get("metadata"),
     }
@@ -481,18 +485,25 @@ def _common_from_dict(data: Mapping[str, Any]) -> dict[str, Any]:
     return values
 
 
-def provider_calls_from_dicts(value: object, *, strict_request_tokens: bool = False) -> tuple[ProviderCall, ...] | None:
-    """Keep usable attempts without letting malformed detail affect the rest of a run."""
-    if not isinstance(value, list):
-        return None
-    return (
-        tuple(
-            call
-            for item in value
-            if (call := ProviderCall.from_dict(item, strict_request_tokens=strict_request_tokens)) is not None
-        )
-        or None
-    )
+def decode_provider_calls(data: Mapping[str, Any]) -> Decoded[ProviderCalls]:
+    """Read attempts from either stored shape; an absent or null list is valid, a malformed one is not."""
+    calls = data.get("provider_calls")
+    if calls is not None and not isinstance(calls, list):
+        return Decoded((), False)
+    metadata = data.get("metadata")
+    complete = not (isinstance(metadata, Mapping) and metadata.get(PROVIDER_CALLS_INCOMPLETE) is True)
+    attempts = []
+    for raw in calls or ():
+        decoded = ProviderCall.decode(raw)
+        complete &= decoded.complete
+        if decoded.value is not None:
+            attempts.append(decoded.value)
+    return Decoded(tuple(attempts), complete)
+
+
+def provider_calls_from_dicts(value: object) -> ProviderCalls | None:
+    """Project only usable attempts for telemetry."""
+    return decode_provider_calls({"provider_calls": value}).value or None
 
 
 @dataclass(kw_only=True)
@@ -585,9 +596,13 @@ class RunRecord(_RunRecordCommon):
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> RunRecord:
+    def from_dict(cls, data: Mapping[str, Any], *, calls: ProviderCalls | None = None) -> RunRecord:
         """Rebuild from a stored dict, or an Agno-layout ``run_data`` the conversion reads, ignoring unmodeled keys."""
-        return cls(agent_id=data.get("agent_id"), agent_display_name=data.get("agent_name"), **_common_from_dict(data))
+        return cls(
+            agent_id=data.get("agent_id"),
+            agent_display_name=data.get("agent_name"),
+            **_common_from_dict(data, calls),
+        )
 
 
 @dataclass(kw_only=True)
@@ -633,7 +648,7 @@ class TeamRunRecord(_RunRecordCommon):
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> TeamRunRecord:
+    def from_dict(cls, data: Mapping[str, Any], *, calls: ProviderCalls | None = None) -> TeamRunRecord:
         """Rebuild from a stored dict, or an Agno-layout ``run_data`` the conversion reads, ignoring unmodeled keys."""
         # LEGACY_COMPAT: Team run dicts carry the ``team_name`` label of their members.
         # Legacy format: team ``run_data`` rows hold ``team_name``, ``Team-`` followed by the requested member names
@@ -646,7 +661,7 @@ class TeamRunRecord(_RunRecordCommon):
         return cls(
             team_id=data.get("team_id"),
             member_responses=[RunRecord.from_dict(member) for member in data.get("member_responses") or []],
-            **_common_from_dict(data),
+            **_common_from_dict(data, calls),
         )
 
 
