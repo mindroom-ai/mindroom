@@ -374,24 +374,21 @@ def thread_participation_messages(
 ) -> Iterator[tuple[ResolvedVisibleMessage, str | None, tuple[str, ...] | None]]:
     """Yield local conversation messages with their managed sender and, only for ad hoc replies, member names."""
     for msg in local_thread_history(history, room_id):
+        content = msg.content
+        if content.get(MEMBER_NOTIFICATION_CONTENT_KEY) is True:
+            continue
         sender = registry.current_entity_name_for_user_id(msg.sender, include_router=True)
         if sender is None:
             yield msg, None, None
             continue
         # Only a managed sender can mark a message as runtime bookkeeping or an ad hoc team reply.
-        content = msg.content
         if (
             source_kind_from_content(content) == TRUSTED_INTERNAL_RELAY_SOURCE_KIND
             or content.get(VOICE_TRANSCRIPT_KEY)
             or content.get(VISIBLE_ROUTER_VOICE_ECHO_KEY)
             or any(
                 key in content
-                for key in (
-                    THREAD_SUMMARY_CONTENT_KEY,
-                    TODO_POKE_CONTENT_KEY,
-                    MEMBER_NOTIFICATION_CONTENT_KEY,
-                    *NON_TURN_META_NOTICE_CONTENT_KEYS,
-                )
+                for key in (THREAD_SUMMARY_CONTENT_KEY, TODO_POKE_CONTENT_KEY, *NON_TURN_META_NOTICE_CONTENT_KEYS)
             )
         ):
             continue
@@ -492,6 +489,7 @@ def has_multiple_non_agent_users_in_thread(
     destination-local participation governs routing. MindRoom commands and
     bare ``/goal`` usage do not count as conversational participation, including
     commands already claimed by a responder whose spelling no longer parses.
+    Member notifications do not count, even from senders not managed here.
     Each distinct sender is classified once: long threads repeat a few
     senders, and classifying one is far costlier than reading a message.
     """
@@ -506,6 +504,8 @@ def has_multiple_non_agent_users_in_thread(
     if current_sender_id is not None and (current_human := canonical_human_id(current_sender_id)) is not None:
         non_agent_senders.add(current_human)
     for msg in local_thread_history(thread_history, room_id):
+        if msg.content.get(MEMBER_NOTIFICATION_CONTENT_KEY) is True:
+            continue
         canonical_id = canonical_human_id(msg.sender)
         if (
             canonical_id is None

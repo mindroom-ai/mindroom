@@ -593,7 +593,7 @@ class RoomMessenger:
         self,
         text: str,
         *,
-        mentions: Sequence[str],
+        mentions: Iterable[str],
         thread_id: str | None = None,
         content: Mapping[str, object] | None = None,
     ) -> str:
@@ -604,9 +604,13 @@ class RoomMessenger:
         failures are as for ``notice()``. Each person's push settings determine whether they get an alert.
         It returns the message's event ID.
         """
-        if isinstance(mentions, (str, bytes)) or any(not isinstance(mentioned, str) for mentioned in mentions):
-            raise HTTPException(400, "mentions must be a sequence of Matrix user IDs.")
-        unique_mentions = list(dict.fromkeys(mentions))
+        if isinstance(mentions, (str, bytes)):
+            raise HTTPException(400, "Pass Matrix user IDs in an iterable, not a single str or bytes value.")
+        unique_mentions: dict[str, None] = {}
+        for mentioned in mentions:
+            if not isinstance(mentioned, str):
+                raise HTTPException(400, "Each mention must be a Matrix user ID string.")
+            unique_mentions[mentioned] = None
         if not 1 <= len(unique_mentions) <= _MAX_NOTIFY_MENTIONS:
             raise HTTPException(400, f"A notification mentions between 1 and {_MAX_NOTIFY_MENTIONS} distinct people.")
         room = await self._require_sender_room()
@@ -621,7 +625,7 @@ class RoomMessenger:
             ):
                 raise HTTPException(400, f"A notification mentions only people in this room, not {mentioned}.")
         extra[MEMBER_NOTIFICATION_CONTENT_KEY] = True
-        return await self._send(poster, text, thread_id, extra, unique_mentions, wake_mentioned=False)
+        return await self._send(poster, text, thread_id, extra, list(unique_mentions), wake_mentioned=False)
 
     async def _require_sender_room(self) -> RoomReader:
         room = await require_room_reader(self._request, self._room_id)

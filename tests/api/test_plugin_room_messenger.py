@@ -345,6 +345,17 @@ async def test_notify_members_sends_exact_human_mentions_without_claiming_the_ca
 
 
 @pytest.mark.asyncio
+async def test_notify_members_accepts_a_one_shot_mention_iterable(world: _World) -> None:
+    """Validation preserves the target even when the iterable can only be read once."""
+    messenger = await world.messenger(CAROL)
+    with _transport() as transport:
+        event_id = await messenger.notify_members("Build finished", mentions=(user for user in (ALICE,)))
+
+    assert event_id == "$sent"
+    assert _sent(transport, world.client)["m.mentions"] == {"user_ids": [ALICE]}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("scenario", ["router", "single-responder", "thread-continuation"])
 async def test_notify_members_projects_but_never_dispatches(world: _World, scenario: str) -> None:
     """Send through the plugin API, then admit and drain the actual wire event on each kind of listener."""
