@@ -8198,7 +8198,8 @@ Usage of models without prices, such as local models or subscription logins, cos
 Memory extraction with `memory.llm.provider: openai` is charged at the prices of an `openai` model entry with the same model ID.
 A realtime voice call's speech tokens are charged at the prices of an `openai` model entry with the same model ID, and a live call's billed duration is not charged.
 Long-context rates apply to each request, not to the combined tokens of a reply or day.
-When retained request detail is missing or does not reconcile, budgets and 7-day usage analytics estimate spend as a lower bound using the cheapest reachable rate for each token component.
+When retained request boundaries are unavailable, budgets and 7-day usage analytics estimate spend for the unsplit usage using the cheapest reachable rate for each recorded token component.
+In 7-day analytics, a retained row with only `total_tokens` has no cost estimate (`None`).
 This uses base rates when tiers only raise prices, and lower rates for components with reachable tier discounts.
 Live cost displays can mark such spend as partial if the combined prompt tokens could have crossed a pricing threshold.
 Reasoning and thinking tokens are charged at the output price.

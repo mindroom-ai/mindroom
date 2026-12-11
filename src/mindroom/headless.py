@@ -63,7 +63,7 @@ from mindroom.background_tasks import (
     wait_for_future_until_complete,
 )
 from mindroom.budgets.monitor import is_priced_model
-from mindroom.budgets.pricing import model_prices, price_run_usage
+from mindroom.budgets.pricing import model_prices
 from mindroom.budgets.run_budget import (
     DEFAULT_CHILD_BUDGET_FRACTION,
     RunCostBudget,
@@ -123,6 +123,7 @@ from mindroom.tool_system.runtime_context import (
 )
 from mindroom.tool_system.worker_routing import is_headless_session_id
 from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
+from mindroom.usage.settlement import price_run_usage
 from mindroom.usage.storage import carry_request_usage
 from mindroom.workflow_runs.limits import run_usage, workflow_cost_limit
 from mindroom.workflow_runs.start import validate_max_concurrent

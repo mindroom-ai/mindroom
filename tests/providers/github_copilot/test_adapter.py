@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom.agent_loop.tools import media_follow_up
-from mindroom.budgets.pricing import PricedModel, price_run_usage
+from mindroom.budgets.pricing import PricedModel
 from mindroom.config.models import ModelPricing, ModelPricingTier
 from mindroom.error_handling import describe_reply_error
 from mindroom.llm.errors import (
@@ -48,6 +48,7 @@ from mindroom.providers.pipeline.media import media_fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from mindroom.usage.settlement import price_run_usage
 from tests.fakes.scripted_model import ScriptedModel, answer, tool_call
 from tests.providers.bare_adapter import completed, drain, drain_into, patch_turn_clock
 from tests.providers.github_copilot.fake_copilot import MODEL_ID, auto_metadata

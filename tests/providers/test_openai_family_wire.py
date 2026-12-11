@@ -34,7 +34,7 @@ from structlog.testing import capture_logs
 
 from mindroom.agent_loop.model_loop import LoopHooks
 from mindroom.agent_loop.output_limit import OutputLimitPolicy
-from mindroom.budgets.pricing import model_prices, price_provider_calls, price_run_usage
+from mindroom.budgets.pricing import model_prices
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.constants import resolve_runtime_paths
@@ -104,6 +104,7 @@ from mindroom.providers.prompt_cache_policy import configured_prompt_cache_polic
 from mindroom.providers.registry import check_extra_kwargs, configured_model
 from mindroom.redaction import redact_sensitive_data
 from mindroom.token_counting.counts import count
+from mindroom.usage.settlement import price_provider_calls, price_run_usage
 from tests.agent_loop.helpers import run_loop, spec
 from tests.history_helpers import stamp_request_identity
 from tests.providers.bare_adapter import completed, drain, patch_turn_clock

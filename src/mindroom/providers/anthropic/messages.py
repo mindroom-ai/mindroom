@@ -359,10 +359,11 @@ class ClaudeProvider:
                     if event.type in _USAGE_EVENT_TYPES:
                         # The SDK has already added the event's usage to its accumulated message.
                         usage = events.current_message_snapshot.usage
+                        metrics = parse_claude_usage(usage)
                         yield UsageReported(
-                            parse_claude_usage(usage),
+                            metrics,
                             final=False,
-                            request_tokens=parse_claude_iteration_tokens(usage),
+                            request_tokens=parse_claude_iteration_tokens(usage, metrics.tokens),
                         )
                     elif isinstance(event, (ParsedMessageStopEvent, ParsedBetaMessageStopEvent)):
                         for ending in self._finished_turn(event.message, request, body, timer, cache_routing=routing):
@@ -403,8 +404,8 @@ class ClaudeProvider:
         )
         # Thinking and earlier compaction iterations count toward usage, but may not have streamed.
         timer.decode_unreliable |= any(block.type in {"thinking", "redacted_thinking"} for block in response.content)
-        request_tokens = parse_claude_iteration_tokens(response.usage)
-        timer.decode_unreliable |= request_tokens is not None
+        request_tokens = parse_claude_iteration_tokens(response.usage, message.metrics.tokens)
+        timer.decode_unreliable |= len(request_tokens) > 1
         stamp_finished_turn(message, self.identity, timer)
         if cache_routing is not None:
             message.meta = replace(message.meta, cache_routing=cache_routing)

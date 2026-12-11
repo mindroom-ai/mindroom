@@ -24,8 +24,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-def test_analytics_use_precomputed_tier_costs_and_base_rates_for_aggregate_fallback() -> None:
-    """An old daily row is never priced as if all its tokens belonged to one request."""
+def test_analytics_attribute_precomputed_costs_without_repricing_report_buckets() -> None:
+    """An unvalued report row is not new evidence for tariff settlement."""
     pricing = ModelPricing(
         input=1,
         output=1,
@@ -44,9 +44,9 @@ def test_analytics_use_precomputed_tier_costs_and_base_rates_for_aggregate_fallb
     )
     result = attribute_7d_usage([], (days, {"agent": days}), config, datetime(2026, 12, 10, tzinfo=UTC))
 
-    assert result.top_models_7d[0].cost_usd_7d == pytest.approx(0.50)
-    assert result.top_agents_7d[0].cost_usd_7d == pytest.approx(0.50)
-    assert result.cache_savings_usd_7d == pytest.approx(0.30)
+    assert result.top_models_7d[0].cost_usd_7d == pytest.approx(0.39)
+    assert result.top_agents_7d[0].cost_usd_7d == pytest.approx(0.39)
+    assert result.cache_savings_usd_7d == pytest.approx(0.21)
     before = _usage_sources_signature(config)
     config.models["long"].pricing = pricing.model_copy(update={"tiers": []})
     assert _usage_sources_signature(config) != before

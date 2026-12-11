@@ -18,8 +18,8 @@ from mindroom.constants import (
     normalize_worker_dir_part,
     resolve_session_state_root,
 )
-from mindroom.llm.runs import provider_calls_from_dicts
-from mindroom.llm.usage import TOKEN_FIELDS
+from mindroom.llm.runs import decode_provider_calls
+from mindroom.llm.usage import TOKEN_FIELDS, TokenCounts
 from mindroom.private_storage.legacy_private_storage_aliases import is_verified_private_instance_alias
 from mindroom.private_storage.private_instance_identity_store import (
     PrivateInstanceIdentityError,
@@ -32,7 +32,13 @@ from mindroom.session_storage.postgres_backend import get_postgres_backend
 from mindroom.session_storage.schema import LEDGER_TOTALS_VERSION, TableNames
 from mindroom.session_storage.usage_reader import read_postgres_usage, read_stored_usage
 from mindroom.tool_system.worker_routing import build_requester_execution_identity, worker_dir_name
-from mindroom.usage.legacy_usage_storage import current_provider_name
+from mindroom.usage.evidence import (
+    interpret_evidence,
+    model_totals,
+    retained_requests,
+    stored_token_counts,
+    usage_model_key,
+)
 from mindroom.usage.storage import (
     SYSTEM_USAGE_ENTITY,
     SYSTEM_USAGE_STORAGE_NAME,
@@ -47,6 +53,7 @@ if TYPE_CHECKING:
     from mindroom.session_storage.postgres_backend import PostgresBackend, StoreKey
     from mindroom.session_storage.usage_reader import RecordedMeta, StoredSession, StoredUsageRead
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+    from mindroom.usage.evidence import BillableEvidence, ModelKey
     from mindroom.usage.storage import UsageKind
 
 __all__ = [
@@ -60,6 +67,8 @@ __all__ = [
     "discover_private_usage_sources",
     "discover_self_usage_sources",
     "iter_usage_storage_rows",
+    "retained_evidence",
+    "retained_model_totals",
 ]
 
 type _UsageStorageScope = Literal["shared_agent", "private_agent", "team", "system"]
@@ -128,8 +137,9 @@ class UsageRunNode:
     kind: UsageKind = "run"
     voice_seconds: float | None = None
     voice_finalized: bool = False
-    # None means provider-attempt detail was absent or malformed; aggregate counters and requests still read.
+    # Keep usable attempts and distinguish a damaged list from an absent one.
     provider_calls: tuple[ProviderCall, ...] | None = field(default=None, kw_only=True)
+    provider_calls_complete: bool = field(default=True, kw_only=True)
 
     @property
     def run_count(self) -> int:
@@ -727,6 +737,7 @@ def _extract_run(
         or not isinstance(voice_finalized, bool)
     ):
         raise ValueError
+    attempts = decode_provider_calls(run)
     return UsageRunNode(
         team_id=_optional_string(run.get("team_id")),
         requester_id=(
@@ -747,7 +758,8 @@ def _extract_run(
         kind=cast("UsageKind", kind),
         voice_seconds=float(voice_seconds) if isinstance(voice_seconds, (int, float)) else None,
         voice_finalized=voice_finalized is True,
-        provider_calls=provider_calls_from_dicts(run.get("provider_calls")),
+        provider_calls=attempts.value or None,
+        provider_calls_complete=attempts.complete,
     )
 
 
@@ -832,7 +844,7 @@ def _optional_string(value: object) -> str | None:
 
 def _stored_provider(value: object) -> str | None:
     provider = _optional_string(value)
-    return current_provider_name(provider) if provider is not None else None
+    return usage_model_key(provider, None)[0] if provider is not None else None
 
 
 def _bounded_string(value: str) -> str:
@@ -860,3 +872,29 @@ def _sqlite_diagnostic(source: UsageStorageSource, error: sqlite3.Error) -> Usag
     if "malformed" in message or "not a database" in message:
         return _source_diagnostic(source, "corrupt", "database corrupt")
     return _source_diagnostic(source, "partial", "database unavailable")
+
+
+def retained_model_totals(run: UsageRunNode, totals: TokenCounts) -> dict[ModelKey, TokenCounts] | None:
+    """Use detailed attribution only when it accounts for the run's token counters."""
+    if run.model_metrics is None:
+        return None
+    if not run.model_metrics:
+        return {usage_model_key(run.model_provider, run.model): totals}
+    try:
+        models = model_totals(
+            (usage_model_key(entry.model_provider, entry.model), stored_token_counts(entry.metrics))
+            for entry in run.model_metrics
+        )
+    except ValueError:
+        return None
+    return models if models and sum(models.values(), TokenCounts()) == totals else None
+
+
+def retained_evidence(run: UsageRunNode, logical: BillableEvidence) -> BillableEvidence:
+    """Reconcile the dates and billable counters of one admitted retained run."""
+    try:
+        rows = ((r.model_provider, r.model, stored_token_counts(r.metrics), r.created_at) for r in run.requests or ())
+        retained = retained_requests(rows, dict(logical.models), independent=run.kind == "memory_extraction")
+    except ValueError:
+        retained = ()
+    return interpret_evidence(logical, run.provider_calls or (), retained)

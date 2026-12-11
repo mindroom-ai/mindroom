@@ -22,7 +22,7 @@ from mindroom.api.app_state import app_state
 from mindroom.api.composer_access import authorize_composer_user
 from mindroom.api.config_lifecycle import bind_current_request_snapshot
 from mindroom.budgets.monitor import budget_model, is_priced_model
-from mindroom.budgets.pricing import cost_usd, model_prices, price_run_usage, request_token_groups
+from mindroom.budgets.pricing import model_prices
 from mindroom.config.models import fallback_references
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.helper_usage import record_system_usage
@@ -43,7 +43,8 @@ from mindroom.providers.openai.codex_auth import (
 from mindroom.providers.openai.codex_login import CODEX_LOGINS
 from mindroom.requester_identity import canonical_human_requester_id
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
-from mindroom.usage.legacy_usage_storage import current_provider_name
+from mindroom.usage.evidence import unsplit_boundary
+from mindroom.usage.settlement import price_run_usage
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -51,7 +52,6 @@ if TYPE_CHECKING:
     from mindroom.budgets.monitor import BudgetMonitor
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.llm.usage import TokenCounts
 
 __all__ = [
     "ComposerLimiter",
@@ -174,11 +174,6 @@ class ComposerLimiter:
                 del self._in_flight[user_id]
 
 
-def _is_single_request(tokens: TokenCounts, provider: str) -> bool:
-    """Whether counters with no finer breakdown describe one billable request on this route."""
-    return request_token_groups(tokens, None, provider=current_provider_name(provider))[0][1]
-
-
 @dataclass(frozen=True, slots=True)
 class _Editor:
     config: Config
@@ -243,7 +238,7 @@ class _Editor:
             if call.tokens is not None and call.model_id is not None:
                 metrics.add(MessageMetrics(tokens=call.tokens), model_id=call.model_id, provider=call.provider)
         requests = ()
-        if not calls and _is_single_request(error.usage.tokens, error.provider):
+        if not calls and unsplit_boundary(error.provider) == "request":
             requests = (RequestUsage(created_at=timestamp, metrics=error.usage),)
         await self.record_usage(
             HelperUsage(
@@ -261,26 +256,14 @@ class _Editor:
     async def record_usage(self, usage: HelperUsage, started_at: datetime) -> None:
         await record_system_usage(usage, runtime_paths=self.paths, kind="composer_edit", requester_id=self.requester_id)
         if self.monitor is not None and self.config.budgets is not None:
-            prices = model_prices(self.config)
-            if (
-                not usage.provider_calls
-                and len(usage.requests) == 1
-                and (request := usage.requests[0]).metrics.reported
-                and request.metrics.tokens == usage.metrics.tokens
-                and usage.provider is not None
-                and _is_single_request(request.metrics.tokens, usage.provider)
-                and usage.model is not None
-                and (priced := prices.get((current_provider_name(usage.provider), usage.model))) is not None
-            ):
-                cost = cost_usd(request.metrics.tokens, priced)
-            else:
-                cost, _, _ = price_run_usage(
-                    usage.metrics,
-                    usage.provider_calls,
-                    model_provider=usage.provider,
-                    model_id=usage.model,
-                    prices=prices,
-                )
+            cost, _, _ = price_run_usage(
+                usage.metrics,
+                usage.provider_calls,
+                model_provider=usage.provider,
+                model_id=usage.model,
+                prices=model_prices(self.config),
+                requests=usage.requests,
+            )
             self.monitor.response_finished(self.requester_id, cost, started_at)
 
 

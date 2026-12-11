@@ -22,7 +22,7 @@ from mindroom.budgets.monitor import (
     budget_model,
     budget_user_id,
 )
-from mindroom.budgets.pricing import model_prices, price_run_usage
+from mindroom.budgets.pricing import model_prices
 from mindroom.budgets.spend import SpendSnapshot, _UnpricedModelUsage
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
 from mindroom.config.auth import AuthorizationConfig
@@ -35,6 +35,7 @@ from mindroom.llm.usage import ModelMetrics, ProviderCall, RunMetrics, TokenCoun
 from mindroom.providers.registry import build_model_provider
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
+from mindroom.usage.settlement import price_run_usage
 from tests.budget_helpers import set_month_spend
 from tests.identity_helpers import fixture_entity_matrix_id
 from tests.matrix_state_helpers import persist_owner_account

@@ -10,12 +10,13 @@ from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 from mindroom.ai_run_metadata import ReplyUsage, predecessor_run_ids, prior_usage_by_run, turn_usage
-from mindroom.budgets.pricing import format_cost_usd, model_prices, price_provider_calls, price_run_usage
+from mindroom.budgets.pricing import format_cost_usd, model_prices
 from mindroom.delegation.cost import SubagentCost, received_subagent_cost_unknown, received_subagent_cost_usd
-from mindroom.llm.runs import TeamRunRecord, provider_calls_from_dicts, run_tool_executions
+from mindroom.llm.runs import PROVIDER_CALLS_INCOMPLETE, TeamRunRecord, provider_calls_from_dicts, run_tool_executions
 from mindroom.llm.usage import TokenCounts, team_run_usage
 from mindroom.logging_config import get_logger
 from mindroom.run_metadata_keys import AI_RUN_METADATA_VERSION
+from mindroom.usage.settlement import price_provider_calls, price_run_usage
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -141,6 +142,9 @@ def project_turn_usage(
         model_id=record.model or model_id,
         prices=model_prices(config),
         zero_when_known_empty=False,
+        attempts_complete=not any(
+            (run.metadata or {}).get(PROVIDER_CALLS_INCOMPLETE) is True for run in (*members, record)
+        ),
     )
     elapsed = metrics.duration if metrics is not None else None
     if started_monotonic is not None:

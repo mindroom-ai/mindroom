@@ -1076,6 +1076,7 @@ depends_on = [
     "mindroom.providers.identity",
     "mindroom.providers.names",
     "mindroom.budgets.pricing",
+    "mindroom.usage.settlement",
 ]
 
 [[interfaces]]
@@ -1399,7 +1400,7 @@ depends_on = [
     "mindroom.session_storage.legacy_agno2_runs",
     "mindroom.session_storage.schema",
     "mindroom.session_storage.store",
-    "mindroom.usage.storage",
+    "mindroom.usage.evidence",
 ]
 visibility = ["mindroom.session_storage.legacy_session_columns"]
 
@@ -4298,6 +4299,7 @@ depends_on = [
     "mindroom.workflow_runs.store",
     "mindroom.workflow_runs.structured",
     "mindroom.budgets.pricing",
+    "mindroom.usage.settlement",
     "mindroom.logging_config",
     "mindroom.script_runs.broker",
     "mindroom.event_journal",
@@ -6754,6 +6756,7 @@ depends_on = [
     "mindroom.delegation.cost",
     "mindroom.shell.background_scope",
     "mindroom.budgets.pricing",
+    "mindroom.usage.settlement",
     "mindroom.background_tasks",
     "mindroom.error_handling",
     "mindroom.logging_config",
@@ -10576,6 +10579,7 @@ depends_on = [
     "mindroom.goal_mode",
     "mindroom.run_telemetry",
     "mindroom.budgets.pricing",
+    "mindroom.usage.settlement",
     "mindroom.budgets.run_budget",
     "mindroom.tool_jobs.conversation",
     "mindroom.tool_system.context_scope",
@@ -14547,6 +14551,7 @@ depends_on = [
     "mindroom.tool_jobs.control",
     "mindroom.shell.background_scope",
     "mindroom.budgets.pricing",
+    "mindroom.usage.settlement",
     "mindroom.workers.placements",
     "mindroom.authorization",
     "mindroom.background_tasks",
@@ -16357,11 +16362,8 @@ depends_on = [
 [[modules]]
 path = "mindroom.budgets.pricing"
 depends_on = [
-    "mindroom.llm",
     "mindroom.model_usage",
     "mindroom.providers.identity",
-    "mindroom.providers.names",
-    "mindroom.usage.legacy_usage_storage",
     "mindroom.logging_config",
 ]
 
@@ -16386,11 +16388,20 @@ path = "mindroom.token_counting.requests"
 depends_on = ["mindroom.llm", "mindroom.native_compaction", "mindroom.token_counting.counts"]
 
 [[modules]]
+path = "mindroom.usage.evidence"
+depends_on = ["mindroom.llm", "mindroom.providers.names", "mindroom.usage.legacy_usage_storage"]
+
+[[modules]]
+path = "mindroom.usage.settlement"
+depends_on = ["mindroom.budgets.pricing", "mindroom.usage.evidence"]
+
+[[modules]]
 path = "mindroom.usage.stats"
 depends_on = [
     "mindroom.budgets.pricing",
     "mindroom.llm",
-    "mindroom.usage.legacy_usage_storage",
+    "mindroom.usage.evidence",
+    "mindroom.usage.settlement",
     "mindroom.usage.storage",
     "mindroom.requester_identity",
     "mindroom.usage.stats_storage",
@@ -16406,7 +16417,6 @@ visibility = [
     "mindroom.response_turn",
     "mindroom.session_storage.legacy_agno3_conversion",
     "mindroom.session_storage.legacy_usage_ledger",
-    "mindroom.session_storage.legacy_usage_totals",
     "mindroom.session_storage.store",
     "mindroom.helper_usage",
     "mindroom.headless",
@@ -16421,13 +16431,7 @@ visibility = [
 [[modules]]
 path = "mindroom.usage.legacy_usage_storage"
 depends_on = []
-visibility = [
-    "mindroom.usage.provider_analytics",
-    "mindroom.budgets.pricing",
-    "mindroom.usage.stats",
-    "mindroom.usage.stats_storage",
-    "mindroom.api.composer",
-]
+visibility = ["mindroom.usage.evidence"]
 
 [[modules]]
 path = "mindroom.usage.limit_store"
@@ -16466,7 +16470,6 @@ depends_on = [
     "mindroom.providers.identity",
     "mindroom.providers.openai",
     "mindroom.model_usage",
-    "mindroom.usage.legacy_usage_storage",
     "mindroom.budgets.pricing",
 ]
 visibility = ["mindroom.usage.provider_limits"]
@@ -16560,6 +16563,7 @@ path = "mindroom.judgment.evaluator"
 depends_on = [
     "mindroom.ai_policy",
     "mindroom.budgets.pricing",
+    "mindroom.usage.settlement",
     "mindroom.config.judgment",
     "mindroom.credentials.environment",
     "mindroom.credentials.sync",
@@ -17706,6 +17710,8 @@ depends_on = [
     "mindroom.api.config_lifecycle",
     "mindroom.budgets.monitor",
     "mindroom.budgets.pricing",
+    "mindroom.usage.evidence",
+    "mindroom.usage.settlement",
     "mindroom.config.models",
     "mindroom.helper_usage",
     "mindroom.llm",
@@ -17716,7 +17722,6 @@ depends_on = [
     "mindroom.providers.registry",
     "mindroom.requester_identity",
     "mindroom.tool_system.worker_routing",
-    "mindroom.usage.legacy_usage_storage",
 ]
 visibility = ["mindroom.api.client_api"]
 
@@ -21058,6 +21063,7 @@ depends_on = [
     "mindroom.background_tasks",
     "mindroom.budgets.monitor",
     "mindroom.budgets.pricing",
+    "mindroom.usage.settlement",
     "mindroom.budgets.run_budget",
     "mindroom.config.database",
     "mindroom.constants",
@@ -21656,8 +21662,8 @@ depends_on = [
     "mindroom.session_storage.schema",
     "mindroom.session_storage.usage_reader",
     "mindroom.tool_system.worker_routing",
-    "mindroom.usage.legacy_usage_storage",
     "mindroom.usage.storage",
+    "mindroom.usage.evidence",
 ]
 
 [[modules]]
@@ -21759,6 +21765,7 @@ path = "mindroom.run_telemetry"
 depends_on = [
     "mindroom.ai_run_metadata",
     "mindroom.budgets.pricing",
+    "mindroom.usage.settlement",
     "mindroom.delegation.cost",
     "mindroom.llm",
     "mindroom.logging_config",

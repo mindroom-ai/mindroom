@@ -22,7 +22,7 @@ from pydantic import BaseModel
 from structlog.testing import capture_logs
 
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks
-from mindroom.budgets.pricing import model_prices, price_provider_calls, price_run_usage
+from mindroom.budgets.pricing import model_prices
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing, ModelPricingTier
 from mindroom.constants import resolve_runtime_paths
@@ -77,6 +77,7 @@ from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.token_counting.counts import count
 from mindroom.tool_system.tool_function import ToolValue
+from mindroom.usage.settlement import price_provider_calls, price_run_usage
 from tests.agent_loop.helpers import run_loop, spec, toolkit
 from tests.providers.anthropic_family_support import (
     CLAUDE_USAGE,
@@ -244,7 +245,7 @@ async def test_stream_reports_start_usage_deltas_tool_calls_and_the_finished_mes
     assert isinstance(final_usage, UsageReported)
     assert final_usage.final is True
     for report in (events[0], delta_usage, final_usage):
-        assert report.request_tokens is None
+        assert report.request_tokens == (report.usage.tokens,)
     assert isinstance(completed, TurnCompleted)
     assert completed.stop_reason == "tool_use"
     message = completed.message
@@ -2375,7 +2376,7 @@ async def test_direct_claude_compacts_without_streaming_or_reshaping_the_cached_
     await claude_turn(provider, request)
     events = await claude_events(provider, replace(request, compact_on_demand=True, on_send=shows))
     [reported] = [event for event in events if isinstance(event, UsageReported)]
-    assert reported.request_tokens is None  # A single billed iteration needs no breakdown.
+    assert reported.request_tokens == (reported.usage.tokens,)
     compacted = events[-1]
     assert isinstance(compacted, TurnCompleted)
     normal, compact = wire.body(0), wire.body(1)

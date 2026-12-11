@@ -7,11 +7,10 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
-from mindroom.budgets.pricing import aggregate_cost_usd, cache_savings_usd, model_prices
+from mindroom.budgets.pricing import model_prices
 from mindroom.model_usage import provider_reports_cache_tokens_outside_input
 from mindroom.providers.identity import model_identity
 from mindroom.providers.openai.codex_auth import is_user_scoped_codex_model
-from mindroom.usage.legacy_usage_storage import current_provider_name
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -20,7 +19,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.llm.usage import TokenCounts
     from mindroom.usage.provider_accounts import AccountSpec
-    from mindroom.usage.stats import UsageDailyBreakdownRow, UsageModelBreakdownRow
+    from mindroom.usage.stats import UsageDailyBreakdownRow
 
 __all__ = [
     "AgentUsage7d",
@@ -213,14 +212,6 @@ class UsageAttribution:
     top_agents_7d: tuple[AgentUsage7d, ...] = ()
 
 
-def _row_cost(totals: TokenCounts, priced: PricedModel | None) -> float | None:
-    if priced is None or not any(
-        (totals.input_tokens, totals.output_tokens, totals.cache_read_tokens, totals.cache_write_tokens),
-    ):
-        return None
-    return aggregate_cost_usd(totals, priced)[0]
-
-
 def _add_opt(base: float | None, delta: float | None) -> float | None:
     return base if delta is None else (base or 0.0) + delta
 
@@ -254,25 +245,6 @@ def _token_mix_for_row(
         else totals.input_tokens
     )
     return TokenMix(uncached, totals.output_tokens, totals.cache_read_tokens, totals.cache_write_tokens)
-
-
-def _evaluate_model_row(
-    mrow: UsageModelBreakdownRow,
-    prices: Mapping[tuple[str, str], PricedModel],
-    configured_providers: Mapping[tuple[str, str], str],
-) -> tuple[tuple[str, str], float | None, TokenMix, float]:
-    """Normalize provider identity and compute ``(usage_key, cost_usd, token_mix, net_cache_savings)``."""
-    ukey = (current_provider_name(mrow.model_provider), mrow.model)
-    priced = prices.get(ukey)
-    savings = mrow.cache_savings_usd
-    if savings is None:
-        savings = cache_savings_usd(mrow.totals, priced, per_request=False) if priced is not None else 0.0
-    return (
-        ukey,
-        mrow.cost_usd if mrow.cost_usd is not None else _row_cost(mrow.totals, priced),
-        _token_mix_for_row(mrow.totals, ukey, priced, configured_providers.get(ukey)),
-        savings,
-    )
 
 
 def _single_owner(owners_by_key: Mapping[tuple[str, str], set[str]], ukey: tuple[str, str]) -> str | None:
@@ -384,11 +356,13 @@ def attribute_7d_usage(
         day_acc = days_by_date.setdefault(row.date, _DayAccumulator())
         row_entity_cost, row_entity_mix = None, TokenMix()
         for mrow in row.model_breakdown:
+            ukey = (mrow.model_provider, mrow.model)
+            row_cost = mrow.cost_usd
+            row_mix = _token_mix_for_row(mrow.totals, ukey, prices.get(ukey), configured_providers.get(ukey))
             tokens = mrow.totals.total_tokens
             day_acc.accounted_tokens += tokens
-            ukey, row_cost, row_mix, row_savings = _evaluate_model_row(mrow, prices, configured_providers)
             total_mix = total_mix.add(row_mix)
-            cache_savings += row_savings
+            cache_savings += mrow.cache_savings_usd or 0.0
             row_entity_cost = _add_opt(row_entity_cost, row_cost)
             row_entity_mix = row_entity_mix.add(row_mix)
             model_buckets[ukey].record(row.date, tokens, row_cost, mrow.run_count, row_mix)

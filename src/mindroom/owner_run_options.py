@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.agent_loop.model_loop import ContinueText, PassText
 from mindroom.approval.tool_approval import resolve_tool_approval_approver
-from mindroom.budgets.pricing import model_prices, price_run_usage
+from mindroom.budgets.pricing import model_prices
 from mindroom.budgets.run_budget import (
     current_run_cost_budget,
     current_wall_time_budget,
@@ -37,6 +37,7 @@ from mindroom.tool_system.context_scope import get_detached_requester_context, g
 from mindroom.tool_system.owner_tools import OwnerToolOffer
 from mindroom.tool_system.tool_function import AdaptedToolkit, BoundToolRun, ToolFunction, ToolOutcome
 from mindroom.tool_system.tool_schema import closed_parameters
+from mindroom.usage.settlement import price_run_usage
 
 if TYPE_CHECKING:
     from collections.abc import Mapping

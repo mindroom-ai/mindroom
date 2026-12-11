@@ -18,7 +18,7 @@ from mindroom.ai_policy import entity_ai_policy_scope
 from mindroom.ai_run_metadata import merge_usage, predecessor_run_ids, prior_usage_by_run, turn_usage
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.budgets.limits import validate_max_cost_usd
-from mindroom.budgets.pricing import model_prices, price_provider_calls, price_run_usage
+from mindroom.budgets.pricing import model_prices
 from mindroom.budgets.run_budget import BudgetLimit, lookup_workflow_budget_binding, run_cost_budget_scope
 from mindroom.delegation.background import DELEGATION_VETOED_KEY, delegation_child
 from mindroom.delegation.cost import SubagentCost, received_delegation_ids, stored_direct_runs, stored_receipts
@@ -65,6 +65,7 @@ from mindroom.tool_jobs.runtime import JobAccessError, JobUnavailableError, wait
 from mindroom.tool_system.runtime_context import DetachedToolRuntime, ToolRuntimeContext, tool_execution_scope
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT
 from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload
+from mindroom.usage.settlement import price_provider_calls, price_run_usage
 from mindroom.workflow_runs.graph import redacted_title
 from mindroom.workflow_runs.limits import budget_exceeded, run_usage
 from mindroom.workflow_runs.models import (

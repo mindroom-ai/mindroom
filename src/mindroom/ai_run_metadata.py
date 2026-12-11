@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
-from mindroom.budgets.pricing import format_cost_usd, price_run_usage
+from mindroom.budgets.pricing import format_cost_usd
 from mindroom.delegation.cost import merge_by_key, received_cost_breakdown, received_reply_cost_unknown, stored_by_id
 from mindroom.llm.messages import is_own_model_message
 from mindroom.llm.usage import RunMetrics
@@ -26,6 +26,7 @@ from mindroom.run_metadata_keys import (
     PRIOR_USAGE_BY_RUN_METADATA_KEY,
     PRIOR_USAGE_RUN_METADATA_KEY,
 )
+from mindroom.usage.settlement import price_run_usage
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

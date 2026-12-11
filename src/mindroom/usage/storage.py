@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Literal, cast, get_args
 from mindroom.history.types import HistoryScope
 from mindroom.llm.message_meta import InvalidStamp, ModelProvenance
 from mindroom.llm.runs import PROVIDER_CALLS_INCOMPLETE, RunRecord, TeamRunRecord
-from mindroom.llm.usage import TOKEN_FIELDS, RequestUsage, TokenCounts
+from mindroom.llm.usage import TOKEN_FIELDS, RequestUsage
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -29,7 +29,6 @@ __all__ = [
     "project_model_entry",
     "project_token_counters",
     "run_usage_snapshot",
-    "stored_token_counts",
 ]
 
 # Run metadata key holding projected usage for requests whose messages were folded or discarded.
@@ -272,28 +271,3 @@ def project_token_counters(metrics: Mapping[str, object]) -> dict[str, object]:
         for key in TOKEN_FIELDS
         if (value := metrics.get(key)) is not None
     }
-
-
-def stored_token_counts(values: Mapping[str, object]) -> TokenCounts | None:
-    """Return the token counters a stored usage dict holds, or None when it holds none.
-
-    A whole float or a short digit string counts, as rows older releases wrote can hold them. Raises ValueError for any
-    other counter that is not a nonnegative whole number, so a report never counts part of a damaged dict.
-    """
-    if all(values.get(name) is None for name in TOKEN_FIELDS):
-        return None
-    return TokenCounts(**{name: _stored_count(values.get(name)) for name in TOKEN_FIELDS})
-
-
-def _stored_count(value: object) -> int:
-    if value is None:
-        return 0
-    if isinstance(value, int) and not isinstance(value, bool):
-        count = value
-    elif (isinstance(value, float) and value.is_integer()) or (isinstance(value, str) and len(value) <= 32):
-        count = int(value)
-    else:
-        raise ValueError
-    if count < 0:
-        raise ValueError
-    return count
