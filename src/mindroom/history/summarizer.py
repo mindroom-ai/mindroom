@@ -97,6 +97,7 @@ class Summarizer:
     clock: Callable[[], float] = time.time
     focus_tokens: int = 0
     reserved_fallbacks: frozenset[tuple[str, str]] = frozenset()
+    allow_warm_fork: bool = True
 
     def check_request_allowed(self) -> None:
         """Let the caller stop compaction before paying for a summary attempt."""
@@ -244,6 +245,8 @@ def load_summarizer(
         focus_tokens=plan.summary_input_budget_tokens - input_budget,
         # The outer loop owns these routes' input budgets, retries, and later chunks.
         reserved_fallbacks=frozenset(_model_key(fallback.model.identity) for fallback in fallbacks),
+        # A promoted fallback can reuse a warm request only if it kept the turn's provider binding.
+        allow_warm_fork=primary_error is None or first.model is active_model,
     )
 
 
@@ -355,13 +358,17 @@ async def _try_fork_summary(
 ) -> SummaryChunk | None:
     fork, state.fork = state.fork, None
     assert fork is not None
-    fork_request, skip_reason = await asyncio.to_thread(
-        prepare_fork_request,
-        fork,
-        summary_prompt=summarizer.prompt,
-        summary_model_identity=state.current_model.model.identity,
-        fork_only=state.fork_only,
-        clock=summarizer.clock,
+    fork_request, skip_reason = (
+        await asyncio.to_thread(
+            prepare_fork_request,
+            fork,
+            summary_prompt=summarizer.prompt,
+            summary_model_identity=state.current_model.model.identity,
+            fork_only=state.fork_only,
+            clock=summarizer.clock,
+        )
+        if state.fork_only or summarizer.allow_warm_fork
+        else (None, "different_provider_binding")
     )
     fields = {"session_id": summarizer.session_id, "scope": summarizer.scope.key, "mid_turn": fork.mid_turn}
     if fork_request is None:

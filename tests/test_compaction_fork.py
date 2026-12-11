@@ -31,7 +31,14 @@ from mindroom.history.request_size import RequestFrame, RequestSize, RequestSize
 from mindroom.history.runtime import compact_scope_now, prepare_scope_history
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.storage import new_scope_session, read_scope_state, set_force_compaction
-from mindroom.history.summarizer import ChunkState, Summarizer, SummaryModel, summarize_chunk, summarize_runs
+from mindroom.history.summarizer import (
+    ChunkState,
+    Summarizer,
+    SummaryModel,
+    load_summarizer,
+    summarize_chunk,
+    summarize_runs,
+)
 from mindroom.history.summary_call import (
     CompactionForkToolCallError,
     _CompactionSummaryTimeoutError,
@@ -1669,6 +1676,56 @@ async def test_mid_turn_run_local_oversized_fork_falls_back_to_xml(
 # ---------------------------------------------------------------------------
 # Fallback matrix, usage warning & fatal error propagation tests
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alias", ["backup", "default"], ids=["distinct-alias", "bound-alias"])
+async def test_promoted_fallback_uses_its_own_provider_even_with_a_warm_fork(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    alias: str,
+) -> None:
+    config, paths, _ = _fork_config(tmp_path, model="other", reserve_tokens=500)
+    config.models["backup"] = config.models["default"].model_copy()
+    assert config.defaults.compaction is not None
+    config.defaults.compaction.fallback_model = alias
+    active = ScriptedModel([summary_steps("Active fork summary")])
+    backup = summary_model("Backup XML summary", model_id=active.identity.id, provider=active.identity.provider)
+    install_model_providers(monkeypatch, {"default": active, "backup": backup})
+    inputs = _inputs(config)
+    summarizer = load_summarizer(
+        inputs.execution_plan,
+        inputs.history_settings,
+        config=config,
+        runtime_paths=paths,
+        session_id="session-1",
+        scope=TEST_AGENT_SCOPE,
+        active_model=active,
+        on_usage=None,
+    )
+    run = _warm_run(active, ModelRequest(messages=()), 1_000)
+    fork = SummaryFork(
+        RequestSizer(active, "openai"),
+        ModelRequest(messages=(*_SYS, *run.messages)),
+        100_000,
+        4_096,
+        False,
+    )
+    assert _gate(fork, now=time.time())[1] is None
+
+    summary, served = await summarize_runs(summarizer, None, [run], fork=fork)
+
+    assert served == alias
+    if alias == "backup":
+        assert not active.requests
+        [request] = backup.requests
+        assert "<new_conversation>" in request.messages[-1].get_content_string()
+        assert summary == "Backup XML summary"
+    else:
+        assert not backup.requests
+        [request] = active.requests
+        assert is_transient_context(request.messages[-1].content)
+        assert summary == "Active fork summary"
 
 
 def _fork_case(

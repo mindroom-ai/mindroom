@@ -37,6 +37,7 @@ from mindroom.llm.provider import (
 from mindroom.llm.usage import MessageMetrics
 from mindroom.logging_config import get_logger
 from mindroom.native_compaction import checkpoint_items, native_checkpoint_id, on_demand_checkpoint_item
+from mindroom.providers.names import serving_model_key
 from mindroom.timing import timed
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.context_scope import turn_disallows_tools
@@ -307,7 +308,7 @@ async def _request_summary(
     if failure is not None:
         raise failure
     assert completed is not None
-    return ModelTurn(message=completed.message, stop_reason=completed.stop_reason)
+    return ModelTurn(message=completed.message, stop_reason=completed.stop_reason, identity=tracker.identity)
 
 
 @timed("system_prompt_assembly.history_prepare.compaction.summary_model_request")
@@ -396,13 +397,21 @@ async def request_compaction_summary(
     if reject_tool_calls and (turn.tool_calls or turn.stop_reason == "tool_use"):
         msg = "compaction fork attempted a tool call; refusing to persist summary"
         raise CompactionForkToolCallError(msg)
-    normalized_text = _normalize_compaction_summary_text(turn.content)
+    content = turn.content
+    normalized_text = _normalize_compaction_summary_text(content)
     if not normalized_text:
         message = turn.message
+        has_reasoning = bool(message.reasoning_content or message.redacted_reasoning_content)
+        if turn.stop_reason == "end" and has_reasoning and not content.strip() and not turn.tool_calls:
+            identity = answering_identity(message, turn.identity or model.identity)
+            route, _ = serving_model_key(identity.provider, identity.id)
+            if route in {"anthropic", "vertexai_claude", "bedrock_claude"}:
+                # Claude can withhold the entire answer despite reporting a normal stop. Shrinking won't fix it.
+                raise ModelSafeguardRefusal(provider=identity.provider, model_id=identity.id, usage=turn.usage)
         msg = (
             "summary generation returned no result "
             f"(output_tokens={turn.usage.tokens.output_tokens}, "
-            f"has_reasoning={bool(message.reasoning_content or message.redacted_reasoning_content)})"
+            f"has_reasoning={has_reasoning})"
         )
         raise _CompactionSummaryEmptyResultError(msg)
     # A route that reports no stop reason counts as complete.

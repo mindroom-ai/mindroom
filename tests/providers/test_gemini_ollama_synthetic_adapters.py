@@ -34,6 +34,7 @@ from mindroom.llm.errors import (
     ContextWindowExceeded,
     InvalidRequest,
     ModelOutputLimitError,
+    ModelSafeguardRefusal,
     ProviderError,
     ProviderUnavailable,
     RateLimited,
@@ -52,6 +53,7 @@ from mindroom.llm.provider import (
     ToolSpec,
     TurnCompleted,
     UsageReported,
+    complete,
 )
 from mindroom.llm.request_context import bind_request_headers
 from mindroom.llm.request_identity import is_v2_stamp, request_prefixes
@@ -2072,6 +2074,20 @@ async def test_gemini_blocked_prompt_ends_the_turn_empty_and_reports_its_prompt_
     assert completed.message.metrics.tokens.input_tokens == 9
     assert (completed.message.content, completed.message.tool_calls) == (None, None)
     assert (completed.stop_reason, completed.raw_stop_reason) == ("content_filter", "PROHIBITED_CONTENT")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish", ["MODEL_ARMOR", "ESCALATION"])
+async def test_gemini_candidate_filter_preserves_its_finish_reason(tmp_path: Path, finish: str) -> None:
+    """A candidate blocked after prompt admission reaches the refusal stage with its raw provider reason."""
+    adapter = build_adapter(GEMINI, tmp_path, lambda _request: gemini_sse(_gemini_chunk(finish=finish)))
+    provider = pipeline_provider(adapter)
+
+    with pytest.raises(ModelSafeguardRefusal) as raised:
+        await complete(provider, _request())
+
+    assert raised.value.provider_code == finish
+    assert raised.value.model_id == provider.identity.id
 
 
 @pytest.mark.asyncio

@@ -5508,6 +5508,7 @@ depends_on = [
     "mindroom.cancellation",
     "mindroom.history.types",
     "mindroom.llm",
+    "mindroom.providers.names",
     "mindroom.tool_system.context_bound_streams",
     "mindroom.tool_system.context_scope",
     "mindroom.logging_config",
