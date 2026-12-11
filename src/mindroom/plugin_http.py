@@ -316,10 +316,13 @@ class RoomPower:
         """Return whether the user's level lets them send message events, never state events, of ``event_type``.
 
         That takes the type's level in ``events``, else ``events_default``; in an encrypted room the message goes out
-        as ``m.room.encrypted``, so that type's level must allow it too.
+        as ``m.room.encrypted``, so that type's level must allow it too. Malformed thresholds deny sending.
         """
         sent_as = {event_type, "m.room.encrypted"} if self.encrypted else {event_type}
-        return all(self.level(user_id) >= send_power_level(self.power_levels, sent) for sent in sent_as)
+        return all(
+            (required := send_power_level(self.power_levels, sent)) is not None and self.level(user_id) >= required
+            for sent in sent_as
+        )
 
 
 @dataclass(frozen=True)

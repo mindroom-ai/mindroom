@@ -9,10 +9,8 @@ from __future__ import annotations
 
 import math
 import re
-from typing import TYPE_CHECKING, cast
-
-if TYPE_CHECKING:
-    from collections.abc import Mapping
+from collections.abc import Mapping
+from typing import cast
 
 __all__ = [
     "ROOM_ADMIN_POWER_LEVEL",
@@ -21,6 +19,7 @@ __all__ = [
     "invite_power_level",
     "privileged_creators",
     "send_power_level",
+    "state_power_level",
     "user_power_level",
 ]
 
@@ -69,29 +68,55 @@ def user_power_level(
     if user_id in creators:
         return math.inf
     users = power_levels_content.get("users")
-    if isinstance(users, dict) and (level := _level(cast("Mapping[str, object]", users).get(user_id))) is not None:
+    if isinstance(users, Mapping) and (level := _level(users.get(user_id))) is not None:
         return level
     users_default = _level(power_levels_content.get("users_default"))
     return users_default if users_default is not None else _DEFAULT_USER_POWER_LEVEL
-
-
-def send_power_level(power_levels_content: Mapping[str, object], event_type: str) -> int:
-    """Return the power level sending message events of ``event_type`` needs: its own entry, else ``events_default``, else 0."""
-    events = power_levels_content.get("events")
-    level = cast("Mapping[str, object]", events).get(event_type) if isinstance(events, dict) else None
-    if type(level) is int:
-        return level
-    default = power_levels_content.get("events_default")
-    return default if type(default) is int else 0
 
 
 def _level(value: object) -> int | None:
     """Return a power level: an integer, or the integer string room versions before 10 allow; else None."""
     if type(value) is int:
         return value
-    return int(value) if isinstance(value, str) and re.fullmatch(r"\s*[+-]?\d+\s*", value) else None
+    if not isinstance(value, str) or not re.fullmatch(r"[ \t]*[+-]?[0-9]+[ \t]*", value):
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        return None
+
+
+def _event_power_level(
+    power_levels_content: Mapping[str, object],
+    event_type: str,
+    *,
+    default_key: str,
+    default: int,
+) -> int | None:
+    """Read the event's level or its default; only absent keys permit fallback."""
+    if not isinstance(power_levels_content, Mapping):
+        return None
+    if "events" in power_levels_content:
+        events = power_levels_content["events"]
+        if not isinstance(events, Mapping):
+            return None
+        if event_type in events:
+            return _level(events[event_type])
+    return _level(power_levels_content[default_key]) if default_key in power_levels_content else default
+
+
+def send_power_level(power_levels_content: Mapping[str, object], event_type: str) -> int | None:
+    """Return the message event's level, else ``events_default``, else 0; None when malformed."""
+    return _event_power_level(power_levels_content, event_type, default_key="events_default", default=0)
+
+
+def state_power_level(power_levels_content: Mapping[str, object], event_type: str) -> int | None:
+    """Return the state event's level, else ``state_default``, else 50; None when malformed."""
+    return _event_power_level(power_levels_content, event_type, default_key="state_default", default=50)
 
 
 def invite_power_level(power_levels_content: Mapping[str, object]) -> int | None:
     """Return the power level inviting users needs: 0 when absent, None when the value is not a power level."""
+    if not isinstance(power_levels_content, Mapping):
+        return None
     return _level(power_levels_content["invite"]) if "invite" in power_levels_content else 0

@@ -422,6 +422,27 @@ async def test_posting_follows_the_power_levels_for_messages() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("thresholds", "expected"),
+    [
+        ({"events": {"m.room.message": "50"}}, (True, False)),
+        ({"events_default": " +50 "}, (True, False)),
+        ({"events": {"m.room.message": None}, "events_default": 0}, (None, None)),
+        ({"events_default": "50.0"}, (None, None)),
+        ({"events": "bad"}, (None, None)),
+    ],
+)
+async def test_posting_honors_legacy_levels_and_reports_malformed_levels_as_unknown(
+    thresholds: dict[str, object],
+    expected: tuple[bool | None, bool | None],
+) -> None:
+    """Distinguish a known refusal from a power level that could not be read."""
+    levels = _power_levels(users={ANN: 50}, **thresholds)
+    room = _room(FakeRouterClient(state={ROOM: [_create("9"), levels]}))
+    assert (await room.may_post(ROOM, ANN), await room.may_post(ROOM, BOB)) == expected
+
+
+@pytest.mark.asyncio
 async def test_the_router_is_held_to_the_power_levels_for_messages_too() -> None:
     """Whether the router may post its calls' messages follows the same rule; without a ready router it cannot tell."""
     levels = _power_levels(users={ROUTER: 0}, events_default=50)
@@ -460,9 +481,32 @@ async def test_posting_in_an_encrypted_room_follows_the_power_levels_for_encrypt
 @pytest.mark.asyncio
 async def test_everyone_may_post_in_a_room_without_power_levels() -> None:
     """Without power levels everyone is at level 0, which may post messages."""
-    room = _room(FakeRouterClient(state={ROOM: [_create("11")]}))
+    room = _room(FakeRouterClient(state={ROOM: [_create("11"), _member(BOB)]}))
 
     assert await room.may_post(ROOM, BOB) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content_field",
+    [
+        pytest.param({}, id="missing"),
+        pytest.param({"content": None}, id="null"),
+        pytest.param({"content": []}, id="list"),
+        pytest.param({"content": "bad"}, id="string"),
+    ],
+)
+async def test_posting_is_unknown_when_the_power_level_event_has_malformed_content(
+    content_field: dict[str, object],
+) -> None:
+    """Only an absent event permits the default power levels."""
+    levels = _power_levels()
+    del levels["content"]
+    levels.update(content_field)
+    room = _room(FakeRouterClient(state={ROOM: [_create("11"), _member(BOB), levels]}))
+
+    assert await room.is_member(ROOM, BOB) is True
+    assert await room.may_post(ROOM, BOB) is None
 
 
 @pytest.mark.asyncio

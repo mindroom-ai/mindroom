@@ -243,6 +243,27 @@ async def test_may_send_uses_the_events_level_then_events_default() -> None:
     assert open_room.may_send(CAROL, "m.room.message")
 
 
+@pytest.mark.parametrize(
+    ("levels", "encrypted", "allowed_at_50"),
+    [
+        ({"events": {"m.room.message": "50"}}, False, True),
+        ({"events_default": " 50 "}, False, True),
+        ({"events": {"m.room.message": True}, "events_default": 0}, False, False),
+        ({"events": {"m.room.message": 0, "m.room.encrypted": None}}, True, False),
+        ({"events": {"m.room.message": "fifty", "m.room.encrypted": 0}}, True, False),
+    ],
+)
+def test_may_send_honors_legacy_levels_and_denies_malformed_levels(
+    levels: dict[str, object],
+    encrypted: bool,
+    allowed_at_50: bool,
+) -> None:
+    """A malformed threshold denies sending even when every other applicable threshold allows it."""
+    power = RoomPower({"users": {ALICE: 50}, **levels}, frozenset(), encrypted=encrypted)
+    assert power.may_send(BOB, "m.room.message") is False
+    assert power.may_send(ALICE, "m.room.message") is allowed_at_50
+
+
 @pytest.mark.asyncio
 async def test_may_send_in_an_encrypted_room_needs_the_encrypted_level_too() -> None:
     """In an encrypted room a message goes out as `m.room.encrypted`, so that type's level must allow it as well."""
