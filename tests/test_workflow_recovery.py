@@ -12,6 +12,7 @@ import json
 import re
 import sqlite3
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -77,7 +78,8 @@ from tests.workflow_helpers import (
 from tests.workflow_live import kill_after_write
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable, Collection
+    from concurrent.futures import Executor
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
@@ -1537,6 +1539,76 @@ def _script_runtime(
         retention_seconds=3600.0,
         after_reconcile=None,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("queued", [False, True], ids=["executing-prune", "queued-recovery"])
+async def test_maintenance_timeout_attributes_offload(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    queued: bool,
+) -> None:
+    """A pass reports whether its worker started and logs once if the worker finishes after cancellation."""
+    script_runtime = _script_runtime(stack)
+    lifecycle = WorkflowRuntimeLifecycle(engine=stack.engine, script_runtime=script_runtime)  # type: ignore[arg-type]
+    loop = asyncio.get_running_loop()
+    run_in_executor = loop.run_in_executor
+    ready, release = asyncio.Event(), threading.Event()
+    deadline = asyncio.timeout(None)
+    # Expire the real asyncio timeout at the desired boundary rather than depending on host scheduling speed.
+    monkeypatch.setattr(
+        workflow_runtime,
+        "asyncio",
+        SimpleNamespace(timeout=lambda _seconds: deadline, to_thread=asyncio.to_thread),
+    )
+    prune = stack.store.prune
+
+    def slow_prune(cutoff: str, held: Collection[str] | None, *, keep_headless: bool) -> int:
+        loop.call_soon_threadsafe(ready.set)
+        assert release.wait(SETTLE_TIMEOUT_SECONDS)
+        return prune(cutoff, held, keep_headless=keep_headless)
+
+    monkeypatch.setattr(stack.store, "prune", slow_prune)
+    late_event = "workflow_maintenance_offload_finished_after_timeout"
+    with ThreadPoolExecutor(max_workers=1) as pool, structlog.testing.capture_logs() as logs:
+        if queued:
+            pool.submit(release.wait, SETTLE_TIMEOUT_SECONDS)
+
+        def submit[T](_executor: Executor | None, call: Callable[..., T], *args: object) -> asyncio.Future[T]:
+            future = run_in_executor(pool, call, *args)
+            if queued:
+                ready.set()
+            return future
+
+        with monkeypatch.context() as submitting:
+            submitting.setattr(loop, "run_in_executor", submit)
+            passing = asyncio.create_task(lifecycle._maintain())
+            try:
+                await asyncio.wait_for(ready.wait(), SETTLE_TIMEOUT_SECONDS)
+                deadline.reschedule(loop.time())
+                await passing
+                assert not any(entry["event"] == late_event for entry in logs)
+            finally:
+                release.set()
+                await run_in_executor(pool, lambda: None)  # Drain the worker before ending log capture.
+
+    [failed] = [entry for entry in logs if entry["event"] == "workflow_maintenance_pass_failed"]
+    assert failed["phase"] == ("recover" if queued else "prune")
+    assert failed["budget_seconds"] == script_runtime.pass_timeout_seconds / 2
+    assert failed["elapsed_ms"] >= 0
+    assert failed["offload_op"] == ("list_runs" if queued else "prune")
+    assert failed["worker_started"] is not queued
+    assert failed["queue_wait_ms"] >= 0
+    late = [entry for entry in logs if entry["event"] == late_event]
+    if queued:
+        assert failed["worker_elapsed_ms"] is None
+        assert not late
+    else:
+        [finished] = late
+        assert finished["op"] == "prune"
+        assert finished["queue_wait_ms"] == failed["queue_wait_ms"]
+        assert finished["exec_ms"] >= failed["worker_elapsed_ms"] >= 0
+        assert finished["total_ms"] == pytest.approx(finished["exec_ms"] + finished["queue_wait_ms"])
 
 
 @pytest.mark.asyncio
