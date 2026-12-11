@@ -1218,6 +1218,7 @@ async def test_join_leave_invite_create_room(config: Config, paths: RuntimePaths
         ("POST", CREATE_PATH, {"name": "Trip", "preset": "private_chat"}),
     ]
     assert all(request.query["user_id"] == [OWNER] for request in homeserver.requests)
+    assert homeserver.closed
 
 
 @pytest.mark.asyncio
