@@ -50,16 +50,12 @@ def _owners_first(runs: list[WorkflowRun]) -> list[WorkflowRun]:
 
 async def _owner_chain(engine: WorkflowEngine, run: WorkflowRun, offload: _Offload) -> list[WorkflowRun] | None:
     """Find nested owners from parent to root, ignoring ancestry left by independent resumes."""
-    owners: list[WorkflowRun] = []
-    seen = {run.run_id}
-    while run.owner and (parent := nested_owner_parent(run.owner, run.parent_run_id)) is not None:
-        if parent in seen:
-            return None
-        seen.add(parent)
-        run = await offload("owner_chain.get_run", partial(engine.store.get_run, parent))
-        owners.append(run)
-    if engine.store.is_postgres and (run.owner or "").startswith("inline:") and run.room_id.startswith("headless:"):
-        # Only the headless supervisor with a local owner lock can reclaim detached work.
+    owners = await offload("owner_chain", partial(engine.store.owner_chain, run)) if run.owner else []
+    if owners is None:
+        return None
+    root = owners[-1] if owners else run
+    # Only the headless supervisor with a local owner lock can reclaim detached work.
+    if engine.store.is_postgres and (root.owner or "").startswith("inline:") and root.room_id.startswith("headless:"):
         return None
     return owners
 
@@ -144,7 +140,8 @@ async def recover_runs(  # noqa: C901, PLR0912
                         )
             else:
                 settled = await engine.settle(run, replay=True)
-                await engine.ensure_run_budget(settled)
+                if not await engine.ensure_run_budget(settled, defer_pending=True):
+                    continue
                 # What was asked about is the owner the run had: a run that another one took since is left to it.
                 mine = (
                     settled.state is WorkflowRunState.STARTING
@@ -152,12 +149,10 @@ async def recover_runs(  # noqa: C901, PLR0912
                     and settled.owner == run.owner
                     and not engine.attended(run.owner)
                 )
-                may_launch = (reply_owner is None or engine.attended(reply_owner)) and all(
-                    owner.state in SERVED_RUN_STATES for owner in owners
-                )
                 launched = (
                     mine
-                    and may_launch
+                    and (reply_owner is None or engine.attended(reply_owner))
+                    and all(owner.state in SERVED_RUN_STATES for owner in owners)
                     and await engine.launch(run.run_id, owner=run.owner, epoch=settled.epoch, recovering=True)
                 )
                 if launched and launched.attempt > settled.attempt:

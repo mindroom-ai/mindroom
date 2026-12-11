@@ -47,7 +47,7 @@ type _BranchKey = str | _WorkflowBranch
 type _RunScope = Literal["run_cap", "session_cap"]
 _LimitingScope = Literal["child_pool", "run_cap", "explicit_cap", "branch_share", "session_cap"]
 type _ChildDecision = Literal["allow", "wrap_up", "stop"]
-type _SpendSource = tuple[Literal["own", "receipts"], str]
+type _SpendSource = tuple[Literal["own", "receipts", "workflow"], str]
 type BudgetStatus = dict[str, float | bool | str | None]
 type PendingReceipts = Mapping[str, tuple[float | None, bool]]
 
@@ -184,9 +184,12 @@ class RunCostBudget:
         self._parents: dict[str, str] = {}
         self._explicit_caps: dict[str, float] = {}
         self._workflow_scopes: dict[str, bool] = {}
+        self._workflow_floors: dict[str, float] = {}
+        self._dedicated_floor_usd = 0.0
         self._active: set[str] = set()
         self._wrapped: dict[str, BudgetLimit] = {}
         self._unknown_sources: set[_SpendSource] = set()
+        self._unreadable_scopes: set[str] = set()
         self._observed_total_usd: float | None = None
 
     def for_send(self, max_cost_usd: float | None, child_budget_fraction: float) -> RunCostBudget:
@@ -255,18 +258,56 @@ class RunCostBudget:
         parent: str | None,
         explicit_cap_usd: float | None,
         standalone: bool = False,
+        prior_spend_usd: float = 0.0,
+        prior_cost_unknown: bool = False,
+        prior_unreadable: bool = False,
+        dedicated: bool = False,
     ) -> None:
         """Track workflow charges and any shared cap without claiming a fair-share branch."""
         for budget, _ in self._ledgers():
             with budget._lock:
                 budget._workflow_scopes[scope_key] = standalone
+                if prior_spend_usd:
+                    budget._workflow_floors[scope_key] = prior_spend_usd
+                if prior_cost_unknown:
+                    budget._unknown_sources.add(("workflow", scope_key))
+                if prior_unreadable:
+                    budget._unreadable_scopes.add(scope_key)
+                if dedicated:
+                    # The root floor already includes settled spend in its nested runs.
+                    budget._dedicated_floor_usd = prior_spend_usd
                 if parent is not None:
                     budget._parents[scope_key] = parent
                 if explicit_cap_usd is not None:
                     budget._explicit_caps[scope_key] = explicit_cap_usd
 
-    def restore_child_receipts(self, parent: str, receipts: Mapping[str, float], *, unknown: bool) -> None:
-        """Restore inclusive receipts only for settled subtrees not already represented in the ledger."""
+    def set_unreadable(self, key: str, unreadable: bool) -> None:
+        """Track a source's checkpoint readability in every ledger sharing its spend."""
+        for budget, _ in self._ledgers():
+            with budget._lock:
+                if unreadable:
+                    budget._unreadable_scopes.add(key)
+                else:
+                    budget._unreadable_scopes.discard(key)
+
+    def has_unreadable_spend(self) -> bool:
+        """Check for storage loss, not merely missing pricing."""
+        for ledger, _ in self._ledgers():
+            with ledger._lock:
+                if ledger._unreadable_scopes:
+                    return True
+        return False
+
+    def restore_child_receipts(
+        self,
+        parent: str,
+        receipts: Mapping[str, float],
+        *,
+        unknown: bool,
+        retained_fallback_usd: float | None = None,
+    ) -> None:
+        """Restore missing descendant receipts, treating any retained subtotal as a spend floor."""
+        fallback_key = f"{parent}:retained"
         for budget, _ in self._ledgers():
             with budget._lock:
                 source = ("receipts", parent)
@@ -274,12 +315,33 @@ class RunCostBudget:
                     budget._unknown_sources.add(source)
                 else:
                     budget._unknown_sources.discard(source)
-                for key, usd in receipts.items():
+                budget._child_spend.pop(fallback_key, None)
+                budget._parents.pop(fallback_key, None)
+                budget._branch.pop(fallback_key, None)
+                if retained_fallback_usd is None:
+                    restored = receipts
+                else:
+                    represented = sum(
+                        usd
+                        for key, usd in budget._child_spend.items()
+                        if key != parent and parent in budget._ancestors(key)
+                    )
+                    shortfall = retained_fallback_usd - represented
+                    restored = {fallback_key: shortfall} if shortfall > 0 else {}
+                for key, usd in restored.items():
                     if key in budget._branch or key in budget._workflow_scopes:
                         continue
                     budget._parents[key] = parent
                     budget._branch[key] = budget._branch[parent]
                     budget._child_spend[key] = usd
+
+    def tracks_child(self, key: str) -> bool:
+        """Return whether any ledger in this budget already tracks ``key``."""
+        for budget, _ in self._ledgers():
+            with budget._lock:
+                if key in budget._branch or key in budget._child_spend or key in budget._unreadable_scopes:
+                    return True
+        return False
 
     def unregister_child(self, key: str) -> None:
         """Release an attempt's slot while retaining charges already attributed to its branch."""
@@ -288,7 +350,7 @@ class RunCostBudget:
                 budget._active.discard(key)
 
     def _totals(self, pending_children: float = 0.0) -> tuple[float, float, float]:
-        children = sum(self._child_spend.values(), pending_children)
+        children = sum(self._child_spend.values(), pending_children + self._dedicated_floor_usd)
         own = sum(self._spend.values(), 0.0)
         return max(own + children, self._observed_total_usd or 0.0), children, own
 
@@ -347,7 +409,9 @@ class RunCostBudget:
             spent, children, own = self._totals(sum(pending.values()))
             partial = bool(self._unknown_sources if unknown_sources is None else unknown_sources)
             unpriced = (
-                partial and not (self._spend or self._child_spend or pending) and self._observed_total_usd is None
+                partial
+                and not (self._spend or self._child_spend or pending or self._dedicated_floor_usd)
+                and self._observed_total_usd is None
             )
             return RunCostMeterSnapshot(
                 spent_usd=None if unpriced else spent,
@@ -423,7 +487,10 @@ class RunCostBudget:
         for ancestor in self._ancestors(key):
             cap = self._explicit_caps.get(ancestor)
             if cap is not None:
-                spent = sum(usd for child, usd in self._child_spend.items() if ancestor in self._ancestors(child))
+                spent = sum(
+                    (usd for child, usd in self._child_spend.items() if ancestor in self._ancestors(child)),
+                    self._workflow_floors.get(ancestor, 0.0),
+                )
                 spent += sum(
                     usd
                     for child, usd in (pending or {}).items()

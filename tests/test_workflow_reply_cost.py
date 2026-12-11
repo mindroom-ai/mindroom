@@ -469,10 +469,10 @@ async def test_collecting_a_recovered_stop_reconciles_child_spend_before_workflo
     writing, finish_write = asyncio.Event(), asyncio.Event()
     write_usage = agent_nodes.write_turn_usage
 
-    async def hold_usage(*args: Any) -> None:  # noqa: ANN401 - forwards the real usage writer
+    async def hold_usage(*args: Any) -> dict[int | str, dict[str, object]]:  # noqa: ANN401 - forwards the real usage writer
         writing.set()
         await finish_write.wait()
-        await write_usage(*args)
+        return await write_usage(*args)
 
     with monkeypatch.context() as patch:
         patch.setattr(agent_nodes, "write_turn_usage", hold_usage)
