@@ -24,6 +24,7 @@ import structlog
 from mindroom import authorization
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.authorization import accessed_entities
+from mindroom.budgets.run_budget import lookup_workflow_budget_binding
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.database import ResolvedStoreDatabase, StoreDatabaseConfig
 from mindroom.config.main import Config
@@ -831,6 +832,29 @@ async def test_refused_launch_of_an_automatic_resume_is_tried_again(stack: Workf
     assert stack.store.get_run(stack.run_id).attempt == 2
     # Said once for the attempt the run waits for, not with every try.
     assert [log["event"] for log in logs].count("workflow_launch_refused") == 1
+
+
+@pytest.mark.asyncio
+async def test_launch_retry_preserves_rebuilt_tree_budget(stack: WorkflowStack) -> None:
+    """A launch retry must not strand continuing nodes on different ledgers within one tree."""
+    parent = stack.reserve(SCRIPT, max_cost_usd=1.5)
+    child = stack.reserve(SCRIPT, parent_run_id=parent.run_id, owner="nested:child", max_cost_usd=1.0)
+    stack.store.add_usage(parent.run_id, "@0", 1, 1, parent.attempt, {"cost_usd": 0.30})
+    stack.store.add_usage(child.run_id, "@0", 1, 1, child.attempt, {"cost_usd": 0.40})
+    stack.scripts.refuse_launch = ScriptRuntimeNotReadyError("Still starting")
+    assert (await stack.engine.launch(parent.run_id, stack.context, recovering=True)).state is WorkflowRunState.STARTING
+    outer = lookup_workflow_budget_binding(parent.run_id)
+    inner = lookup_workflow_budget_binding(child.run_id)
+    assert outer is not None
+    assert inner is not None
+    assert outer.budget is inner.budget
+    assert outer.budget.total_spend_usd == pytest.approx(0.70)
+    assert outer.budget.child_admission_limit(inner.scope_key).spent_usd == pytest.approx(0.40)
+
+    stack.scripts.refuse_launch = None
+    assert (await stack.engine.launch(parent.run_id, stack.context)).state is WorkflowRunState.RUNNING
+    assert lookup_workflow_budget_binding(parent.run_id) is outer
+    assert lookup_workflow_budget_binding(child.run_id) is inner
 
 
 @pytest.mark.asyncio

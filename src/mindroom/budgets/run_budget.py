@@ -47,7 +47,7 @@ type _BranchKey = str | _WorkflowBranch
 type _RunScope = Literal["run_cap", "session_cap"]
 _LimitingScope = Literal["child_pool", "run_cap", "explicit_cap", "branch_share", "session_cap"]
 type _ChildDecision = Literal["allow", "wrap_up", "stop"]
-type _SpendSource = tuple[Literal["own", "receipts"], str]
+type _SpendSource = tuple[Literal["own", "receipts", "workflow"], str]
 type BudgetStatus = dict[str, float | bool | str | None]
 type PendingReceipts = Mapping[str, tuple[float | None, bool]]
 
@@ -184,6 +184,8 @@ class RunCostBudget:
         self._parents: dict[str, str] = {}
         self._explicit_caps: dict[str, float] = {}
         self._workflow_scopes: dict[str, bool] = {}
+        self._workflow_floors: dict[str, float] = {}
+        self._dedicated_floor_usd = 0.0
         self._active: set[str] = set()
         self._wrapped: dict[str, BudgetLimit] = {}
         self._unknown_sources: set[_SpendSource] = set()
@@ -255,11 +257,21 @@ class RunCostBudget:
         parent: str | None,
         explicit_cap_usd: float | None,
         standalone: bool = False,
+        prior_spend_usd: float = 0.0,
+        prior_cost_unknown: bool = False,
+        dedicated: bool = False,
     ) -> None:
         """Track workflow charges and any shared cap without claiming a fair-share branch."""
         for budget, _ in self._ledgers():
             with budget._lock:
                 budget._workflow_scopes[scope_key] = standalone
+                if prior_spend_usd:
+                    budget._workflow_floors[scope_key] = prior_spend_usd
+                if prior_cost_unknown:
+                    budget._unknown_sources.add(("workflow", scope_key))
+                if dedicated:
+                    # The root floor already includes settled spend in its nested runs.
+                    budget._dedicated_floor_usd = prior_spend_usd
                 if parent is not None:
                     budget._parents[scope_key] = parent
                 if explicit_cap_usd is not None:
@@ -288,7 +300,7 @@ class RunCostBudget:
                 budget._active.discard(key)
 
     def _totals(self, pending_children: float = 0.0) -> tuple[float, float, float]:
-        children = sum(self._child_spend.values(), pending_children)
+        children = sum(self._child_spend.values(), pending_children + self._dedicated_floor_usd)
         own = sum(self._spend.values(), 0.0)
         return max(own + children, self._observed_total_usd or 0.0), children, own
 
@@ -347,7 +359,9 @@ class RunCostBudget:
             spent, children, own = self._totals(sum(pending.values()))
             partial = bool(self._unknown_sources if unknown_sources is None else unknown_sources)
             unpriced = (
-                partial and not (self._spend or self._child_spend or pending) and self._observed_total_usd is None
+                partial
+                and not (self._spend or self._child_spend or pending or self._dedicated_floor_usd)
+                and self._observed_total_usd is None
             )
             return RunCostMeterSnapshot(
                 spent_usd=None if unpriced else spent,
@@ -387,7 +401,10 @@ class RunCostBudget:
             with ledger._lock:
                 distances = {ancestor: distance for distance, ancestor in enumerate(ledger._ancestors(key))}
                 for ancestor, limit in ledger._explicit_cap_entries(key):
-                    unknown = any(ancestor in ledger._ancestors(source) for _, source in ledger._unknown_sources)
+                    unknown = any(
+                        ancestor == source if kind == "workflow" else ancestor in ledger._ancestors(source)
+                        for kind, source in ledger._unknown_sources
+                    )
                     rank = (limit.remaining_usd, not unknown, distances[ancestor])
                     if best_rank is None or rank < best_rank:
                         cap, partial, best_rank = limit, unknown, rank
@@ -423,7 +440,10 @@ class RunCostBudget:
         for ancestor in self._ancestors(key):
             cap = self._explicit_caps.get(ancestor)
             if cap is not None:
-                spent = sum(usd for child, usd in self._child_spend.items() if ancestor in self._ancestors(child))
+                spent = sum(
+                    (usd for child, usd in self._child_spend.items() if ancestor in self._ancestors(child)),
+                    self._workflow_floors.get(ancestor, 0.0),
+                )
                 spent += sum(
                     usd
                     for child, usd in (pending or {}).items()

@@ -1,0 +1,200 @@
+"""Cost admission for the paused workflow turns in the real approval and job runtimes."""
+
+from __future__ import annotations
+
+import json
+from typing import TYPE_CHECKING
+
+import pytest
+import pytest_asyncio
+
+from mindroom.ai_run_metadata import prior_usage_by_run
+from mindroom.budgets.run_budget import lookup_workflow_budget_binding
+from mindroom.config.models import ModelConfig, ModelPricing
+from mindroom.delegation import recovery
+from mindroom.delegation.background import delegation_child
+from mindroom.delegation.state import child_execution_identity
+from mindroom.delegation.storage import open_child_storage
+from mindroom.llm.runs import RunStatus
+from mindroom.llm.usage import ProviderCall
+from mindroom.workflow_runs.agent_nodes import settle_agent
+from mindroom.workflow_runs.limits import run_usage
+from mindroom.workflow_runs.models import WorkflowNodeState
+from tests.fakes.scripted_model import answer, calls, tool_call, usage
+from tests.providers.golden_support import pipeline_provider
+from tests.test_workflow_approval_restart import _PROMPT, _Cards, _node, _paused_run, approval_stack
+from tests.workflow_helpers import NodeFailed
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+    from pathlib import Path
+
+    from tests.workflow_helpers import WorkflowStack
+
+
+@pytest_asyncio.fixture
+async def gated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[WorkflowStack]:
+    """Use a priced model to make provider and descendant charges visible to the cap."""
+    async with approval_stack(tmp_path, monkeypatch, pricing=ModelPricing(input=1, output=2)) as stack:
+        yield stack
+
+
+@pytest.mark.parametrize("case", ["workflow", "node", "earlier-write", "unstarted-only", "within-budget"])
+@pytest.mark.asyncio
+async def test_restarted_approval_accounts_for_own_and_received_spend(  # noqa: PLR0915 - assert both sides of restart
+    gated: WorkflowStack,
+    case: str,
+) -> None:
+    """Before reopening an approval, check cumulative own and descendant spend, without rebilling receipts."""
+    run = gated.store.get_run(gated.run_id)
+    if case != "node":
+        gated.store.update_run(run.run_id, run.epoch, max_cost_usd=1.0)
+    args = _PROMPT | ({"max_cost_usd": 1.0} if case == "node" else {})
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    earlier = case == "earlier-write"
+    received = case in ("workflow", "node", "within-budget")
+    prior = [calls(tool_call("append", "first", line="earlier"))] if earlier else []
+    if received:
+        gated.child_script(answer("helped", usage(350_000, 0)), agent="helper")
+        prior.append(
+            calls(tool_call("run_subagent", "help", task="Help", agent_name="helper"), metrics=usage(100_000, 0)),
+        )
+    spent = 150_000 if case == "within-budget" else 600_000 if received else 1_050_000
+    gated.child_script(*prior, calls(tool_call("append", "last", line="new"), metrics=usage(spent, 0)))
+    await gated.submit("@0", "agent", args)
+    if earlier:
+        await gated.until(lambda: cards.asked == ["first"])
+        await cards.decide("first")
+    await gated.until(lambda: "last" in cards.asked and _node(gated).state is WorkflowNodeState.WAITING)
+    await gated.restart()
+    assert await cards.decision("last") is None  # Shutdown itself must preserve the pause.
+    before = cards.asked.copy()
+    continued = gated.child_script(answer("sent", usage(50_000, 0)))
+    await gated.continue_agents()
+    if case == "within-budget":
+        binding = lookup_workflow_budget_binding(gated.run_id)
+        assert binding is not None
+        assert binding.budget.total_spend_usd == pytest.approx(0.60)
+        await gated.until(lambda: len(cards.asked) == len(before) + 1)
+        await cards.decide("last")
+        assert await gated.recover() == [gated.run_id]
+        assert await gated.result("@0", "agent", args) == "sent"
+        assert gated.counting_tool.lines == ["new"]
+        assert binding.budget.total_spend_usd == pytest.approx(0.65)
+    else:
+        assert await cards.decision("last") == "denied"
+        assert cards.asked == before
+        job = gated.node_job("@0")
+        assert job.status == "cancelled"
+        facts = delegation_child(job).budget_status
+        assert facts is not None
+        assert (facts["binding_spend_usd"], facts["binding_cap_usd"]) == pytest.approx((1.05, 1.0))
+        stopped = await _paused_run(gated)
+        assert stopped is not None
+        assert stopped.status is RunStatus.cancelled
+        assert not stopped.requirements
+        assert stopped.child_budget_stop == "stop"
+        assert stopped.child_workflow_budget_stop == (case != "node")
+        assert [tool.tool_call_id for tool in stopped.tools or () if tool.never_started] == ["last"]
+        run = gated.store.get_run(gated.run_id)
+        await settle_agent(gated.engine, run, _node(gated), run.epoch, block=False)
+        assert _node(gated).state == (
+            WorkflowNodeState.INDETERMINATE if earlier or received else WorkflowNodeState.CANCELLED
+        )
+        assert gated.counting_tool.lines == (["earlier"] if earlier else [])
+        assert not continued.requests
+        if case == "node":
+            assert await gated.recover() == [gated.run_id]
+            gated.child_script(answer("healthy sibling"))
+            assert await gated.result("@1", "agent", _PROMPT) == "healthy sibling"
+    assert run_usage(gated.store, gated.run_id)["cost_usd"] == pytest.approx(0.65 if case == "within-budget" else 1.05)
+
+
+@pytest.mark.asyncio
+async def test_sibling_can_exhaust_workflow_while_card_is_open(gated: WorkflowStack) -> None:
+    """A saved approval is not proof of dispatch: recheck spend before executing the approved call."""
+    run = gated.store.get_run(gated.run_id)
+    gated.store.update_run(run.run_id, run.epoch, max_cost_usd=1.0)
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    model = gated.child_script(
+        calls(tool_call("append", "held", line="never written"), metrics=usage(400_000, 0)),
+        answer("sibling used the remainder", usage(650_000, 0)),
+    )
+    await gated.submit("@0", "agent", _PROMPT)
+    await gated.until(lambda: cards.asked == ["held"])
+    assert await gated.result("@1", "agent", _PROMPT) == "sibling used the remainder"
+    await cards.decide("held")
+    with pytest.raises(NodeFailed) as failed:
+        await gated.result("@0", "agent", _PROMPT)
+    assert failed.value.receipt.state == "cancelled"
+    assert gated.counting_tool.lines == []
+    assert len(model.requests) == 2
+    frame = await _paused_run(gated)
+    assert frame is not None
+    assert frame.status is RunStatus.cancelled
+    assert frame.tools is not None
+    assert frame.tools[0].never_started
+    facts = gated.store.get_run(run.run_id).budget_stop
+    assert facts is not None
+    assert (facts["binding_spend_usd"], facts["binding_cap_usd"]) == pytest.approx((1.05, 1.0))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restart", [False, True], ids=["before-execution", "before-card-reopens"])
+async def test_approval_prices_billed_predecessor_after_model_switch(
+    gated: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    restart: bool,
+) -> None:
+    """Billed predecessor calls count even when the carried metrics do not include their cost."""
+    run = gated.store.get_run(gated.run_id)
+    gated.store.update_run(run.run_id, run.epoch, max_cost_usd=1.0)
+    config, paths = gated.context.config, gated.context.runtime_paths
+    config.agents["watcher"].tools = [*config.agents["watcher"].tools, "thread_model"]
+    config.agents["watcher"].allowed_subagent_models = ["default", "alternate"]
+    config.models["alternate"] = ModelConfig(provider="openai", id="alternate", pricing=ModelPricing(input=1, output=2))
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    model = gated.child_script(
+        calls(
+            tool_call("thread_model", "switch", action="switch", model_name="alternate", when="after-toolcall"),
+            metrics=usage(50_000, 0),
+        ),
+        calls(tool_call("append", "held", line="never written"), metrics=usage(400_000, 0)),
+    )
+    gated.script_agents(monkeypatch, provider=pipeline_provider)
+    held = await gated.submit("@0", "agent", _PROMPT)
+    await gated.until(lambda: cards.asked == ["held"])
+    child = delegation_child(gated.node_job("@0"))
+    paused = await recovery.paused_for_approval(child, config, paths)
+    assert paused is not None
+    [prior_id] = prior_usage_by_run(paused.metadata)
+    storage = open_child_storage(config, paths, child_execution_identity(child))
+    billed = ProviderCall(
+        provider_attempt_id="billed-retry",
+        provider="openai",
+        started_at=0,
+        duration_ms=20,
+        outcome="failed",
+        cost_usd=0.60,
+        tokens=usage(600_000, 0).tokens,
+    )
+    with storage.transaction(write=True) as connection:
+        connection.execute(
+            f"UPDATE {storage.names.usage} SET usage_data = json_insert(usage_data, '$.provider_calls[#]', json(?)) "  # noqa: S608 - storage table name
+            "WHERE session_id = ? AND run_id = ?",
+            (json.dumps(billed.to_dict()), child.session_id, prior_id),
+        )
+    if restart:
+        await gated.kill()
+        await gated.continue_agents()
+        assert cards.asked == ["held"]
+        assert await cards.decision("held") == "denied"
+    else:
+        await cards.decide("held")
+        await gated.settled(held)
+    facts = delegation_child(gated.node_job("@0")).budget_status
+    assert facts is not None
+    assert (facts["binding_spend_usd"], facts["binding_cap_usd"]) == pytest.approx((1.05, 1.0))
+    assert gated.counting_tool.lines == []
+    assert len(model.requests) == 2

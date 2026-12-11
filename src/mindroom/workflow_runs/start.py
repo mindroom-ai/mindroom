@@ -145,7 +145,7 @@ def workflow_resource_profiles_available(config: Config, paths: RuntimePaths) ->
     return workflow_placement(config, paths) == "worker" and resource_profiles_available(paths)
 
 
-async def reserve_workflow(
+async def reserve_workflow(  # noqa: C901 - reserve and bind under the same caller
     limits: WorkflowLimits,
     engine: WorkflowEngine,
     context: ToolExecutionContext,
@@ -239,7 +239,10 @@ async def reserve_workflow(
     run, created = await run_blocking_or_compensate(reserve, take_back)
     if outer is not None and created:
         await engine.nest(run)
-    engine.bind_run_budget(run, budget, prior_spend_usd=0.0, standalone=standalone)
+    if created:
+        engine.bind_run_budget(run, budget, standalone=standalone)
+    else:
+        await engine.ensure_run_budget(run, standalone=standalone)
     return run
 
 

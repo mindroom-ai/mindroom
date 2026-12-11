@@ -150,6 +150,7 @@ class UsageSummary:
     by_node: dict[str, UsageTotals]
     by_generation: dict[tuple[str, int], UsageTotals]
     turn_costs: list[float]
+    turn_keys: dict[tuple[str, int], set[str]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -502,6 +503,18 @@ class WorkflowRunStore:
     def child_runs(self, run_id: str) -> list[WorkflowRun]:
         """Return the runs that nodes of *run_id* started."""
         return self._select_runs("parent_run_id = ?", [run_id])
+
+    def owner_chain(self, run: WorkflowRun) -> list[WorkflowRun] | None:
+        """Return the current nested owners from nearest to root, or None for a cycle."""
+        owners = []
+        seen = {run.run_id}
+        while (parent := nested_owner_parent(run.owner, run.parent_run_id)) is not None:
+            if parent in seen:
+                return None
+            seen.add(parent)
+            run = self.get_run(parent)
+            owners.append(run)
+        return owners
 
     def live_owned_runs(self, run_id: str) -> list[tuple[str, str]]:
         """Return IDs and current owners of live runs started or resumed inline by *run_id*."""
@@ -958,6 +971,7 @@ class WorkflowRunStore:
         by_key: dict[str, list[dict[str, Any]]] = {}
         by_generation: dict[tuple[str, int], list[dict[str, Any]]] = {}
         turn_costs: list[float] = []
+        turn_keys: dict[tuple[str, int], set[str]] = defaultdict(set)
         for row in rows:
             used = json.loads(row["usage_json"])
             all_entries.append(used)
@@ -966,6 +980,7 @@ class WorkflowRunStore:
             if current_generations is None or current_generations.get(row["key"]) == row["generation"]:
                 by_key.setdefault(row["key"], []).append(used)
             by_generation.setdefault((row["key"], row["generation"]), []).append(used)
+            turn_keys[row["key"], row["generation"]].add(str(row["turn"]))
             if "sub:" not in str(row["turn"]) and (cost := used.get("cost_usd")) is not None:
                 turn_costs.append(cost)
         totals = sum_usage(all_entries)
@@ -976,6 +991,7 @@ class WorkflowRunStore:
             by_node={key: sum_usage(entries) for key, entries in by_key.items()},
             by_generation={key: sum_usage(entries) for key, entries in by_generation.items()},
             turn_costs=turn_costs,
+            turn_keys=dict(turn_keys),
         )
 
     def node_previews(self, run_id: str, *, max_chars: int = _PREVIEW_CHARS) -> dict[str, str]:

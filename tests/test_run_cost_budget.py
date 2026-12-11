@@ -560,3 +560,37 @@ async def test_scopes_and_registry_do_not_replace_other_executions() -> None:
     finally:
         unregister_workflow_budget("wf", new)
     assert lookup_workflow_budget_binding("wf") is None
+
+
+@pytest.mark.parametrize("dedicated", [False, True], ids=["attached-caller", "dedicated-ledger"])
+def test_workflow_prior_spend_is_cumulative_at_each_scope_without_rebilling(dedicated: bool) -> None:
+    """The outer floor is inclusive; the inner floor constrains only its own cap."""
+    budget = RunCostBudget(2 if dedicated else 5, child_budget_fraction=1)
+    if not dedicated:
+        budget.record_spend("caller", 0.1, is_child=False)
+    budget.register_workflow_scope(
+        "outer",
+        parent=None,
+        explicit_cap_usd=2,
+        prior_spend_usd=1.4,
+        dedicated=dedicated,
+    )
+    budget.register_workflow_scope(
+        "inner",
+        parent="outer",
+        explicit_cap_usd=0.6,
+        prior_spend_usd=0.4,
+        prior_cost_unknown=True,
+    )
+    assert budget.meter_snapshot().spent_usd == pytest.approx(1.4 if dedicated else 0.1)
+    budget.register_child("turn", parent="inner", explicit_cap_usd=None)
+    budget.record_spend("turn", 0.25, is_child=True)
+
+    outer = budget.child_admission_limit("outer")
+    assert (outer.spent_usd, outer.cap_usd) == pytest.approx((1.65, 2))
+    inner, partial = budget.child_cap_meter("turn")
+    assert inner is not None
+    assert partial
+    assert (inner.spent_usd, inner.cap_usd) == pytest.approx((0.65, 0.6))
+    assert inner.remaining_usd == 0
+    assert budget.total_spend_usd == pytest.approx(1.65 if dedicated else 0.35)

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
@@ -16,6 +16,7 @@ import pytest
 import pytest_asyncio
 
 from mindroom.approval import manager as approval_manager
+from mindroom.budgets.run_budget import lookup_workflow_budget_binding
 from mindroom.delegation import continuation, recovery
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.recovery import read_child_run
@@ -25,7 +26,7 @@ from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.event_journal.opening import _event_journal_sqlite_path
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.workflow_runs import engine as engine_module
-from mindroom.workflow_runs.models import WorkflowNodeState
+from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
 from tests.fakes.scripted_model import answer, calls, tool_call, usage
 from tests.tool_job_helpers import (
     _JOB_CARD_PRINCIPAL,
@@ -41,6 +42,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
+    from mindroom.config.models import ModelPricing
     from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
     from mindroom.workflow_runs.models import WorkflowNode
 
@@ -112,8 +114,26 @@ class _Cards:
 
 @pytest_asyncio.fixture
 async def gated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[WorkflowStack]:
-    """The harness with the real job runtime and scripted agents; `append` asks for an approval, on `stack.cards`."""
-    with workflow_stack(tmp_path, extra_tools=("workflow",)) as stack:
+    """A workflow whose append tool requires a real approval decision."""
+    async with approval_stack(tmp_path, monkeypatch) as stack:
+        yield stack
+
+
+@asynccontextmanager
+async def approval_stack(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    pricing: ModelPricing | None = None,
+) -> AsyncIterator[WorkflowStack]:
+    """Open the real approval and job runtimes with scripted child models."""
+    with workflow_stack(
+        tmp_path,
+        extra_tools=("workflow",),
+        other_agents=("helper",),
+        delegate_to=("helper",),
+        pricing=pricing,
+    ) as stack:
         monkeypatch.setattr(engine_module, "RECHECK_SECONDS", 0.05)
         stack.continues = lambda job: job.kind == "delegation"
         await stack.open_jobs()
@@ -357,3 +377,29 @@ async def test_ordinary_subagent_approval_wait_at_a_restart_is_unchanged(gated: 
     assert run is not None
     assert (ended.status, run.status, gated.jobs.awaiting_continuation()) == ("interrupted", RunStatus.error, ())
     assert (await cards.decision("c2"), await cards.decision("c3")) == ("denied", "denied")
+
+
+@pytest.mark.asyncio
+async def test_job_first_recovery_waits_for_reply_owner(gated: WorkflowStack) -> None:
+    """Even an approved tool cannot resume before the reply that owns its workflow."""
+    root = await gated.start(owner="turn:reply:delivery", max_cost_usd=1.0)
+    cards = await _waiting_on_two_cards(gated, decided=True)
+    await gated.kill()
+    job_id = gated.node_job("@0").job_id
+    before = cards.asked.copy()
+    model = gated.child_script(answer("must not run"))
+    await gated.continue_agents()
+
+    assert [job.job_id for job in gated.jobs.awaiting_continuation()] == [job_id]
+    assert lookup_workflow_budget_binding(root.run_id) is None
+    assert await cards.decision("c3") is None
+    assert (cards.asked, gated.counting_tool.lines, model.requests) == (before, ["a"], [])
+
+    async def reply_closed(agent: str, reply: str, delivery: str) -> bool:
+        assert (agent, reply, delivery) == (root.agent_name, "reply", "delivery")
+        return False
+
+    assert await gated.maintain(reply_open=reply_closed) == []
+    assert gated.store.get_run(root.run_id).state is WorkflowRunState.INTERRUPTED
+    await wait_for_status(gated.jobs, job_id, "cancelled")
+    assert await cards.decision("c3") == "denied"

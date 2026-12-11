@@ -21,8 +21,6 @@ from mindroom.budgets.limits import validate_max_cost_usd
 from mindroom.budgets.pricing import model_prices, price_provider_calls, price_run_usage
 from mindroom.budgets.run_budget import (
     BudgetLimit,
-    current_run_cost_budget,
-    lookup_workflow_budget_binding,
     run_cost_budget_scope,
 )
 from mindroom.delegation.background import DELEGATION_VETOED_KEY, delegation_child
@@ -30,15 +28,16 @@ from mindroom.delegation.cost import SubagentCost, received_delegation_ids, stor
 from mindroom.delegation.execution import delegation_call_job
 from mindroom.delegation.lifecycle import (
     DelegationPendingError,
+    NodeAdmissionRefusal,
     authorize_delegation,
+    child_own_usage,
     child_terminal_answer,
     delegation_cost_limit,
     prepare_child_turn,
     reload_stopped_child_result,
     reported_context_peak,
-    running_child_id,
 )
-from mindroom.delegation.recovery import read_child_run
+from mindroom.delegation.recovery import predecessor_run_ids, read_child_checkpoint, read_child_run
 from mindroom.delegation.state import (
     CONTINUE_SUBAGENT,
     RESTART_INTERRUPTION_REASON,
@@ -114,11 +113,12 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.workflow_runs.engine import WorkflowEngine
     from mindroom.workflow_runs.models import NodeReceipt, WorkflowRun
-    from mindroom.workflow_runs.store import WorkflowRunStore
+    from mindroom.workflow_runs.store import UsageSummary, WorkflowRunStore
 
 __all__ = [
     "AgentNodeError",
     "AgentRuntime",
+    "BudgetCheckpoint",
     "await_child",
     "delegated_request",
     "dispatch_agent",
@@ -192,6 +192,7 @@ class _ChildOutcome:
     budget_stopped: bool = False
     stop_reason: str | None = None
     budget_status: BudgetStatus | None = None
+    workflow_budget_stop: bool = False
 
 
 class AgentNodeError(Exception):
@@ -203,6 +204,34 @@ class AgentNodeError(Exception):
 
 
 @dataclass(frozen=True, slots=True)
+class BudgetCheckpoint:
+    """An unposted turn's own and received spend; its keys match the durable usage rows."""
+
+    key: str
+    child: DelegationChild
+    own_usd: float | None
+    unknown: bool
+    receipts: SubagentCost
+    own_posted: bool
+    receipts_posted: bool
+
+    def restore(self, budget: RunCostBudget, parent: str | None, scope: str | None) -> None:
+        """Restore only charges absent from the durable spend floor."""
+        budget.register_child(
+            self.key,
+            parent,
+            self.child.max_cost_usd,
+            workflow_branch=self.child.workflow_branch,
+            cap_parent=scope,
+        )
+        if not self.own_posted:
+            budget.record_spend(self.key, self.own_usd, is_child=True, unknown=self.unknown)
+        if not self.receipts_posted:
+            budget.restore_child_receipts(self.key, self.receipts.receipts, unknown=self.receipts.unknown)
+        budget.unregister_child(self.key)  # A retained checkpoint is not an active fair-share branch.
+
+
+@dataclass(frozen=True, slots=True)
 class AgentRuntime:
     """What the engine runs agent turns on: the job runtime, and the live configuration to read their runs with."""
 
@@ -210,6 +239,50 @@ class AgentRuntime:
     config: Config
     paths: RuntimePaths
     node_scope: Callable[[WorkflowRun, WorkflowNode], AbstractContextManager[None]] = lambda _run, _node: nullcontext()
+
+    def owner_stopped(self, run: WorkflowRun) -> bool:
+        """Fence work when the owning job was stopped before the engine processed its stop."""
+        job = self.jobs.retained_job(run.job_id) if run.job_id is not None else None
+        return job is not None and job.status in _STOPPED_JOB_STATUSES
+
+    async def budget_checkpoints(self, node: WorkflowNode, summary: UsageSummary) -> list[BudgetCheckpoint]:
+        """Read the retained job even if it ended, until its node's usage has been posted."""
+        handle = node.handle
+        if handle is None or handle.kind != "job":
+            return []
+        job = self.jobs.retained_job(handle.ref)
+        if job is None:
+            if handle.dispatched:
+                msg = "Waiting for the workflow agent's retained job."
+                raise DelegationPendingError(msg)
+            return []  # The node saved its dispatch intent but never submitted a job.
+        posted = summary.turn_keys.get((node.key, node.generation), set())
+        turns = _job_turns(job)
+        checkpoints = []
+        for saved in turns:
+            final = saved is turns[-1]
+            if final and job.adapter.get(DELEGATION_VETOED_KEY) is True:
+                continue
+            own_key, sub_key = _usage_turn_keys(node, saved, final=final)
+            if str(own_key) in posted and sub_key in posted:
+                continue
+            turn, record = await read_child_checkpoint(saved, self.config, self.paths, latest=final)
+            key = turn.delegation_id if final else turn.run_id
+            if record is None:
+                own, unknown = turn.cost_usd, True
+                sub = turn.subagents_cost_usd
+                if own is not None:
+                    own = max(0.0, own - (sub or 0.0))
+                receipts = SubagentCost({f"{key}:retained": sub} if sub is not None else {}, unknown=True)
+            else:
+                _, own, unknown = child_own_usage(record, self.config)
+                receipts = SubagentCost.from_metadata(record.metadata)
+                if LEGACY_COST_ID in receipts.receipts:
+                    receipts.receipts[f"{key}:{LEGACY_COST_ID}"] = receipts.receipts.pop(LEGACY_COST_ID)
+            checkpoints.append(
+                BudgetCheckpoint(key, turn, own, unknown, receipts, str(own_key) in posted, sub_key in posted),
+            )
+        return checkpoints
 
 
 def delegated_request(arguments: dict[str, object]) -> dict[str, object]:
@@ -510,28 +583,20 @@ async def _admit_node_budget(
     *,
     is_correction: bool,
 ) -> tuple[RunCostBudget | None, str | None]:
-    """Return the workflow's live ledger and enclosing cap scope, or refuse a turn with no budget left."""
-    if run.max_cost_usd is not None or run.parent_run_id is not None:
-        await engine.ensure_run_budget(run)
-    if (binding := lookup_workflow_budget_binding(run.run_id)) is not None:
-        budget, parent, scope_key = binding.budget, binding.parent_child_id, binding.scope_key
-    else:
-        budget, parent, scope_key = current_run_cost_budget(), running_child_id(), None
-    if budget is None:
-        return None, None
-    cap_parent = scope_key or parent
-    limit = budget.child_admission_limit(cap_parent)
-    if limit.remaining_usd <= 0:
-        await engine.note_node_budget_stop(run, limit, terminal=True)
-        raise AgentNodeError(budget.child_refusal(cap_parent, stop=limit), stop_reason="cost_limit")
-    branch = (run.run_id, node.key, node.generation)
-    if (
-        is_correction
-        and (stop := budget.workflow_correction_stop(branch, parent=parent, scope_key=scope_key)) is not None
-    ):
-        await engine.note_node_budget_stop(run, stop)
-        raise AgentNodeError(budget.child_refusal(cap_parent, stop=stop), stop_reason="cost_limit")
-    return budget, cap_parent
+    try:
+        admission = await engine.admit_node_turn(
+            run.run_id,
+            node.key,
+            node.generation,
+            expected=run,
+            new_node=node,
+            is_correction=is_correction,
+        )
+    except DelegationPendingError as exc:
+        raise ScriptRuntimeUnavailableError(str(exc)) from exc
+    if isinstance(admission, NodeAdmissionRefusal):
+        raise AgentNodeError(admission.reason, stop_reason="cost_limit" if admission.limit is not None else None)
+    return admission.budget, admission.parent
 
 
 async def launch_child(
@@ -756,7 +821,7 @@ async def _read_claimed_job(
     except BaseException as exc:
         # A failed read does not acknowledge the outcome. The authorized job snapshot can still price a lower bound.
         await runtime.jobs.release_wait(job.job_id, claim)
-        if isinstance(exc, OSError | sqlite3.OperationalError):
+        if isinstance(exc, OSError | sqlite3.DatabaseError):
             logger.exception("workflow_agent_outcome_unreadable", run_id=node.run_id, key=node.key)
             cost = delegation_child(job).cost_usd
             usage = unreadable_turn_usage(node, cost=cost, attempt=_final_attempt(job, run, node))
@@ -794,7 +859,19 @@ async def write_turn_usage(store: WorkflowRunStore, node: WorkflowNode, epoch: i
 
 def _job_turns(job: BackgroundJob) -> list[DelegationChild]:
     child = delegation_child(job)
-    return [*(replace(child, run_id=run_id) for run_id in job.adapter.get(SPENT_RUNS_KEY, ())), child]
+    return [
+        *(
+            replace(child, run_id=run_id, cost_usd=None, subagents_cost_usd=None)
+            for run_id in job.adapter.get(SPENT_RUNS_KEY, ())
+        ),
+        child,
+    ]
+
+
+def _usage_turn_keys(node: WorkflowNode, child: DelegationChild, *, final: bool) -> tuple[int | str, str]:
+    if final:
+        return int(node.links.get("turn", 1)), f"sub:{child.delegation_id}"
+    return f"{_EARLIER_TURN}{child.run_id}", f"{_EARLIER_TURN}sub:{child.run_id}"
 
 
 def _final_attempt(job: BackgroundJob, reading: WorkflowRun, node: WorkflowNode) -> int:
@@ -840,7 +917,7 @@ def _deadline_outcome(
     return None
 
 
-async def _job_outcome(
+async def _job_outcome(  # noqa: C901 - one settlement across current and cut-short turns
     job: BackgroundJob,
     runtime: AgentRuntime,
     reading: WorkflowRun,
@@ -861,11 +938,12 @@ async def _job_outcome(
     record = records[-1]
     usage: _TurnUsage = []
     node_name = redacted_title(node.name or node.key)
+    missing_predecessor = False
     for turn, rec in zip(turns, records, strict=True):
         is_final = turn is child
         # A continued job charges a cut-short turn to the preceding attempt.
         attempt = final_attempt if is_final else final_attempt - 1
-        key: int | str = int(node.links.get("turn", 1)) if is_final else f"{_EARLIER_TURN}{turn.run_id}"
+        key, sub_key = _usage_turn_keys(node, turn, final=is_final)
         if rec is None:
             if not (is_final and vetoed):
                 # Only the final run is the one the retained child snapshot actually describes.
@@ -875,9 +953,12 @@ async def _job_outcome(
             continue
         prior = prior_usage_by_run(rec.metadata)
         used = turn_usage(tuple(prior.values()), rec.metrics)
-        tools = {run_id: tool_evidence.get(run_id, []) for run_id in (rec.run_id, *prior)}
+        predecessors = predecessor_run_ids(rec)
+        missing = bool(predecessors - tool_evidence.keys())
+        missing_predecessor |= missing
+        tools = {run_id: tool_evidence.get(run_id, []) for run_id in (rec.run_id, *predecessors)}
         worked = any(tools.values()) or _did_model_work(rec, used)
-        if worked or (is_final and job.status == "completed"):
+        if missing or worked or (is_final and job.status == "completed"):
             entry = await _spent(
                 rec,
                 used,
@@ -887,6 +968,8 @@ async def _job_outcome(
                 evidence=tools,
                 cost_unknown=is_final and child.subagents_cost_unknown,
             )
+            if missing:
+                entry["mutation_unknown"] = True
             # Approval resumes share a record; restart continuations have their own step counts.
             if rec.model_calls is not None:
                 entry["steps"] = rec.model_calls
@@ -896,17 +979,21 @@ async def _job_outcome(
         theirs = child.subagents_cost_usd if is_final else SubagentCost(stored_receipts(rec.metadata)).usd
         if theirs is not None:
             # An entry of its own: a turn without a price keeps what its subagents are known to have cost.
-            sub_key = f"sub:{child.delegation_id}" if is_final else f"{_EARLIER_TURN}sub:{rec.run_id}"
             usage.append((sub_key, attempt, {"cost_usd": theirs}))
         if is_final and child.subagents_cost_unknown:
             # A subagent turn it received whose cost nobody knows makes the sum a lower bound, as an unpriced turn
             # does. A delegation that was refused ran no turn, and changes nothing.
             usage.append((f"sub:{child.delegation_id}:unpriced", attempt, {"cost_usd": None, "cost_unknown": True}))
-    unread = None in records[:-1] or (record is None and job.status == "interrupted")
+    unread = missing_predecessor or None in records[:-1] or (record is None and job.status == "interrupted")
     result = await _job_result(job, runtime.jobs)
     outcome = _read_child_end(job, node, child, record, tool_evidence, unread=unread, result=result)
     if child.budget_stopped:
-        outcome = replace(outcome, budget_stopped=True, budget_status=child.budget_status)
+        outcome = replace(
+            outcome,
+            budget_stopped=True,
+            budget_status=child.budget_status,
+            workflow_budget_stop=record is not None and record.child_workflow_budget_stop,
+        )
     return outcome, usage
 
 
@@ -934,11 +1021,7 @@ def _read_child_end(
     else:
         text = (record.unfinished_handoff(stopped) if record is not None else job.result) or _NO_ANSWER
     # An unread run may have written; a call still waiting for approval has not started.
-    made = any(
-        not tool.read_only and (tool.confirmed or not _never_started(tool))
-        for tools in tool_evidence.values()
-        for tool in tools
-    )
+    made = any(not tool.read_only and not _never_started(tool) for tools in tool_evidence.values() for tool in tools)
     could_have_written = may_have_written(None if unread else made)
     deadline = _deadline_outcome(
         job,
@@ -1061,7 +1144,7 @@ async def _spent(
         "input_tokens": own_tokens.input_tokens,
         "output_tokens": own_tokens.output_tokens,
         "tool_calls": len(own_tools),
-        "mutating_tool_calls": sum(not tool.read_only for tool in own_tools),
+        "mutating_tool_calls": sum(not tool.read_only and not _never_started(tool) for tool in own_tools),
         "cost_usd": cost,
         "cost_unknown": any(unknown) or bool(received_delegation_ids(run.metadata)),
         "tokens": tokens.to_dict(),
@@ -1081,7 +1164,9 @@ async def _spent(
 
 def _never_started(tool: ToolExecution) -> bool:
     """Return whether a call of a child's run still waited for a decision, or did when a restart ended its turn."""
-    return tool.is_paused or tool.result == RESTART_INTERRUPTION_REASON
+    return not tool.external_execution_required and (
+        tool.never_started or (not tool.confirmed and (tool.is_paused or tool.result == RESTART_INTERRUPTION_REASON))
+    )
 
 
 def _with_partial(message: str, partial_diagnostic: str | None) -> str:
@@ -1337,7 +1422,7 @@ async def _settle_turn(
             else:
                 state, result, error = outcome
                 if (budget_stop := child_outcome.budget_status) is not None:
-                    await engine.note_node_budget_stop(run, budget_stop)
+                    await engine.note_node_budget_stop(run, budget_stop, terminal=child_outcome.workflow_budget_stop)
                 stop = (
                     stop_override
                     or child_outcome.cause
@@ -1485,9 +1570,7 @@ async def node_prompt(engine: WorkflowEngine, run_id: str, key: str | None, gene
     live = node is not None and node.generation == generation and node.state in LIVE_NODE_STATES
     if live and (runtime := engine.agents()) is not None:
         # A Stop of the run's own job ends the run at its next pass: until then nothing of the run goes on.
-        owner = (await asyncio.to_thread(engine.store.get_run, run_id)).job_id
-        job = runtime.jobs.retained_job(owner) if owner is not None else None
-        live = job is None or job.status not in _STOPPED_JOB_STATUSES
+        live = not runtime.owner_stopped(await asyncio.to_thread(engine.store.get_run, run_id))
     if node is None or not live or not isinstance(node.request.get("prompt"), str):
         return None
     return first_prompt(node)

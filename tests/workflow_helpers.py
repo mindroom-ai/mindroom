@@ -1185,6 +1185,9 @@ class WorkflowStack:
             shutil.rmtree(path)
             (saved / path.name).rename(path)
         saved.rmdir()
+        # Process-local registrations don't survive SIGKILL (which this harness simulates in one process).
+        for run_id in tuple(self.engine._budgets.bindings):
+            self.engine.unbind_run_budget(run_id)
         # The dead primary's memory of the rows its saves left is gone with it: the next one writes every row.
         session_store._WRITTEN.clear()
         self._open()
