@@ -25,6 +25,7 @@ from mindroom.agent_loop.tools import NestedToolHost, PreparedTools
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.failure_text import failure_text
 from mindroom.goal_mode import persist_goal_outcome
+from mindroom.history.compaction_status import carry_live_compaction_request
 from mindroom.llm.events import RunFinished
 from mindroom.llm.messages import is_compaction_status_message, is_context_gauge_message, is_own_model_message
 from mindroom.llm.runs import RUN_LOOP_STOP_REASON, RunRecord, RunStatus, run_tool_executions
@@ -362,6 +363,7 @@ async def drive_run[R: AnyRunRecord](
     run_closes = AsyncExitStack()
     run_closes.push_async_callback(close_toolkits, closes)  # Toolkit connections close last.
     hooks = _with_model_call_budget(spec, record, hooks)
+    carry_live_compaction_request(record, ctx, resuming=resumed is not None)
     try:
         tools, nested_host = await _prepare_run_tools(spec, ctx, record, hooks, closes, run_closes, started=started)
         if entry is not None:

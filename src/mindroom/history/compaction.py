@@ -662,6 +662,12 @@ async def compact_running_turn(
 ) -> CompactionOutcome:
     """Summarize ``basis.runs`` and ``snapshots``, validate and size pre-commit, then append one row storing ``fold``."""
     scope = owner_scope(session)
+    after_tokens: int | None = None
+
+    def validate_final_summary(summary: str) -> None:
+        nonlocal after_tokens
+        after_tokens = rewritten_request_tokens(summary)
+
     summary, summary_model = await summarize_runs(
         summarizer,
         basis.summary,
@@ -670,8 +676,9 @@ async def compact_running_turn(
         max_summary_tokens=max_summary_tokens,
         model=model,
         enforce_xml_budget=True,
+        validate_final_summary=validate_final_summary,
     )
-    after_tokens = await asyncio.to_thread(rewritten_request_tokens, summary)
+    assert after_tokens is not None
     folded_run = RunRecord(
         run_id="",
         user_id=fold.run.user_id,

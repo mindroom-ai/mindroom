@@ -1414,19 +1414,19 @@ async def test_compaction_chunk_final_transient_failover_and_distinct_refuser_ch
     assert chunk.summary == "Compact summary."
     assert (len(primary.requests), len(backup.requests)) == (2, 1)
 
-    # 2. Primary fails over to B on quota and B refuses: refusal fallback ALSO configured as B is NOT invoked again.
+    # 2. The outer loop owns B. After B refuses, its duplicate in the provider chain must not run.
     fallback_stage._COOLDOWN_UNTIL.clear()
     quota_primary = _Model("primary", [[_quota()]])
     refusal = ModelSafeguardRefusal(provider="backup-provider", model_id="backup-id", usage=MessageMetrics())
-    avail_b = _Model("backup", [[refusal]])
-    refusal_b = _Model("backup", [_answer("backup", "must not run")])
+    inner_b = _Model("backup", [_answer("backup", "must not run")])
+    outer_b = _Model("backup", [[refusal]])
     summarizer_same_b = _summarizer(
-        _with_fallbacks(quota_primary, avail_b),
+        _with_fallbacks(quota_primary, inner_b),
         16_000,
         name="primary",
-        fallback=SummaryModel(refusal_b, "backup", 16_000),
+        fallback=SummaryModel(outer_b, "backup", 16_000),
     )
     with pytest.raises(ModelSafeguardRefusal):
         await summarize_chunk(summarizer_same_b, None, runs)
-    assert len(avail_b.requests) == 1
-    assert refusal_b.requests == []
+    assert inner_b.requests == []
+    assert len(outer_b.requests) == 1

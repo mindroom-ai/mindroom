@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from mindroom.ai_policy import AIPolicyError, is_model_allowed, refresh_active_ai_policy_scope
 from mindroom.failure_text import failure_text
-from mindroom.history.replay import estimate_summary_text_tokens
+from mindroom.history.replay import HistorySummaryBudgetError, estimate_summary_text_tokens
 from mindroom.history.summary_call import (
     DEFAULT_SUMMARY_RETRY_POLICY,
     CompactionForkToolCallError,
@@ -59,6 +59,7 @@ _FORK_FALLBACK_REASONS: tuple[tuple[type[Exception], str], ...] = (
     (CompactionForkToolCallError, "tool_call"),
     (CompactionSummaryOutputLimitError, "output_limit"),
     (SummaryBudgetExceededError, "exceeds_max_summary_tokens"),
+    (HistorySummaryBudgetError, "exceeds_max_summary_tokens"),
     (CompactionSummaryIncompleteError, "incomplete"),
     (ContextWindowExceeded, "context_window_exceeded"),
     (ProviderError, "provider_error"),
@@ -312,6 +313,17 @@ async def _check_summary_budget(summary: str, max_summary_tokens: int | None, mo
         raise SummaryBudgetExceededError(msg)
 
 
+async def _validate_summary(
+    summary: str,
+    max_summary_tokens: int | None,
+    model: ModelProvider | None,
+    validate_final_summary: Callable[[str], None] | None,
+) -> None:
+    await _check_summary_budget(summary, max_summary_tokens, model)
+    if validate_final_summary is not None:
+        await asyncio.to_thread(validate_final_summary, summary)
+
+
 def _after_native_checkpoint(previous_summary: str | None, runs: Sequence[AnyRunRecord]) -> _SummarySource | None:
     """Split off what the latest readable native checkpoint summarizes, computing ``replay_basis`` lazily.
 
@@ -369,6 +381,7 @@ async def _try_fork_summary(
     runs: Sequence[AnyRunRecord],
     max_summary_tokens: int | None,
     model: ModelProvider | None,
+    validate_final_summary: Callable[[str], None] | None,
 ) -> SummaryChunk | None:
     fork, state.fork = state.fork, None
     assert fork is not None
@@ -436,7 +449,7 @@ async def _try_fork_summary(
             reject_tool_calls=True,
             on_model_selected=selections.append,
         )
-        await _check_summary_budget(summary, max_summary_tokens, model)
+        await _validate_summary(summary, max_summary_tokens, model, validate_final_summary)
     except WarmCacheUnavailableError as exc:
         log_outcome("Compaction fork skipped", info=True, compaction_strategy="skipped", fork_skip_reason=str(exc))
         return None
@@ -471,11 +484,12 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
     max_summary_tokens: int | None = None,
     model: ModelProvider | None = None,
     xml_budget: _XmlBudget = "each_chunk",
+    validate_final_summary: Callable[[str], None] | None = None,
 ) -> SummaryChunk | None:
     """Try the warm fork once, else summarize an XML prefix unless the caller requires a fork."""
     st = state if state is not None else ChunkState(summarizer.model, summarizer.fallbacks)
     if st.fork is not None and runs:
-        chunk = await _try_fork_summary(summarizer, st, runs, max_summary_tokens, model)
+        chunk = await _try_fork_summary(summarizer, st, runs, max_summary_tokens, model, validate_final_summary)
         if chunk is not None:
             return chunk
     if st.fork_only:
@@ -578,7 +592,12 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                 finally:
                     serving_name, serving_identity = _serving_model(summarizer, candidate, selections)
                     fields["model_name"] = serving_name
-                await _check_summary_budget(summary, max_summary_tokens if check_replay_fit else None, model)
+                await _validate_summary(
+                    summary,
+                    max_summary_tokens if check_replay_fit else None,
+                    model,
+                    validate_final_summary if folded_count == len(runs) else None,
+                )
             except Exception as exc:
                 fields["duration_ms"] = _elapsed_ms(started)
                 logger.warning("Compaction summary chunk failed", **fields, error=failure_text(exc))
@@ -627,11 +646,13 @@ async def summarize_runs(
     max_summary_tokens: int | None = None,
     model: ModelProvider | None = None,
     enforce_xml_budget: bool = False,
+    validate_final_summary: Callable[[str], None] | None = None,
 ) -> tuple[str, str]:
     """Return the cumulative summary and its final serving model name without writing anything.
 
     When ``enforce_xml_budget`` is False (run-local mid-turn compaction), ``max_summary_tokens`` still gates the warm
-    fork so an oversized fork falls back to XML while the final run-local request is checked against ``fit_limit``.
+    fork so an oversized fork falls back to XML. ``validate_final_summary`` can reject a complete summary before
+    the candidate loop returns, allowing another model to retry the last chunk against the actual rewritten request.
     """
     state = ChunkState(summarizer.model, summarizer.fallbacks, fork=fork)
     summary, remaining = previous_summary, list(runs)
@@ -645,6 +666,7 @@ async def summarize_runs(
             max_summary_tokens=max_summary_tokens,
             model=model,
             xml_budget="last_chunk" if enforce_xml_budget else "none",
+            validate_final_summary=validate_final_summary,
         )
         if chunk is None:
             msg = "No compactable content fit the summary input budget."

@@ -2912,6 +2912,41 @@ async def test_manual_run_local_compaction_reports_a_rewrite_that_does_not_fit(
     assert not any(is_compaction_summary(message) for message in model.requests[1].messages)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manual", [False, True], ids=["automatic", "manual"])
+async def test_run_local_oversized_rewrite_falls_back_to_active_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    manual: bool,
+) -> None:
+    config, paths = _config(tmp_path, enabled=not manual, context_window=8000, replay_window_tokens=4000)
+    primary = summary_model("x" * 32_000)
+    install_model_providers(monkeypatch, {"summary": primary})
+    # Larger than the replay window, but small enough for the active model's window.
+    recovered = "fact " * 3600
+    model = ScriptedModel(
+        [
+            calls(tool_call("compact_context" if manual else "probe", "fold"), metrics=usage(4000, 1)),
+            answer(recovered),
+            answer("Task complete"),
+        ],
+    )
+    hook_context, _ = _observed_compaction_hooks(config, paths)
+    agent = _Agent(model, config, paths, extra_toolkits=(_compact_context_toolkit(config, paths),))
+
+    with tool_runtime_context(hook_context):
+        record = await _run(agent, "Do the task")
+
+    assert record.content == "Task complete"
+    assert len(primary.requests) == 1
+    _, fallback, resumed = model.requests
+    assert not fallback.tools
+    [summary] = [message for message in resumed.messages if is_compaction_summary(message)]
+    assert recovered.strip() in summary.get_content_string()
+    assert not any(is_compaction_status_message(message) for message in resumed.messages)
+
+
 _NATIVE_ROUTE = "test-route"
 
 

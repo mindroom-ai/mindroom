@@ -5323,7 +5323,7 @@ depends_on = []
 [[modules]]
 path = "mindroom.history.compaction_status"
 depends_on = ["mindroom.history.types", "mindroom.hooks.enrichment", "mindroom.llm"]
-visibility = ["mindroom.agent_loop", "mindroom.history.mid_turn_compaction", "mindroom.teams.runtime"]
+visibility = ["mindroom.agent_loop", "mindroom.history.mid_turn_compaction"]
 
 [[modules]]
 path = "mindroom.history.manual"
@@ -6802,7 +6802,6 @@ visibility = ["mindroom.teams.runtime"]
 [[modules]]
 path = "mindroom.teams.runtime"
 depends_on = [
-    "mindroom.history.compaction_status",
     "mindroom.agent_loop",
     "mindroom.history.request_messages",
     "mindroom.history.tool_output_lookup",

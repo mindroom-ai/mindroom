@@ -62,7 +62,7 @@ from tests.providers.openai_family_support import responses_adapter
 from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
     from mindroom.agent_loop.model_loop import BeforeRequestHook, RequestDecision
@@ -98,10 +98,16 @@ async def test_a_text_fallback_on_a_native_route_stops_asking_the_provider_to_co
 
     install_model_providers(monkeypatch, {"summary": summary_model()})
 
-    async def summarize(summarizer: Summarizer, *_args: object, **_kwargs: object) -> tuple[str, str]:
+    async def summarize(
+        summarizer: Summarizer,
+        *_args: object,
+        validate_final_summary: Callable[[str], None],
+        **_kwargs: object,
+    ) -> tuple[str, str]:
         if summary_fails:
             msg = "summary model unavailable"
             raise RuntimeError(msg)
+        validate_final_summary("SUMMARY")
         return "SUMMARY", summarizer.model.name
 
     monkeypatch.setattr(mid_turn_compaction, "summarize_runs", summarize)

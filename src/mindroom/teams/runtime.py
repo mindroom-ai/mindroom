@@ -29,7 +29,6 @@ from mindroom.agent_loop.run import (
     started_run_fields,
 )
 from mindroom.agent_loop.tools import PreparedTools, sorted_specs, tool_result_content
-from mindroom.history.compaction_status import PAUSED_TEAM_COMPACTION_KEY
 from mindroom.history.request_messages import build_resume_request
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
@@ -150,10 +149,6 @@ def continue_team(
     )
     check_approved_tools_offered(spec.leader, leader.approved)
     decisions.require_consumed()
-    ctx = context(record.run_id)
-    if ctx.compaction_requests and record.metadata is not None:
-        # Same-turn resumes still have the outstanding fold. A restored approval instead reports it lost.
-        record.metadata.pop(PAUSED_TEAM_COMPACTION_KEY, None)
 
     async def entry(members: _MemberRuns) -> None:
         for plan in plans:
@@ -167,7 +162,7 @@ def continue_team(
         spec,
         record,
         messages,
-        ctx=ctx,
+        ctx=context(record.run_id),
         hooks=hooks,
         persist=persist,
         template=request_template,

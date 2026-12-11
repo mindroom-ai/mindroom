@@ -381,9 +381,8 @@ def without_run_usage(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
 
 @dataclass(frozen=True)
 class _Fold:
-    """A fold's summary message, estimated rewritten size, and optional deferred commit callback."""
+    """A fold's estimated rewritten size and optional deferred commit callback."""
 
-    summary_message: Message
     rewritten_tokens: int
     commit: Callable[[], Awaitable[None]] | None = None
 
@@ -580,8 +579,6 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
             if not requested:
                 compaction.stopped_config = policy.config
             return
-        if fold.commit is not None:  # Scoped folds already checked fit before committing.
-            _require_fit(policy, fold.rewritten_tokens, fold.summary_message)
     except ConversationChangedError:
         # Stale basis or rejected append is transient: another writer changed the scope, so a later request can retry.
         report(failure="the conversation changed during compaction")
@@ -756,6 +753,16 @@ async def _summarize(
                 *(_snapshot_run(record, [message], None) for message in layout.history),
                 *_snapshots(record, layout, inputs),
             ]
+            prepared: tuple[list[Message], int] | None = None
+
+            def validate_final_summary(summary: str) -> None:
+                nonlocal prepared
+                summary_message = compaction_summary_message(summary, run_local=True)
+                rewritten = _rewritten_messages(messages, layout, summary_message)
+                rewritten_tokens = size_request(rewritten)
+                _require_fit(policy, rewritten_tokens, summary_message)
+                prepared = rewritten, rewritten_tokens
+
             summary, summary_model = await summarize_runs(
                 await asyncio.to_thread(
                     load_summarizer,
@@ -776,11 +783,10 @@ async def _summarize(
                 fork=_mid_turn_fork(policy, live_request, prompt_kept=layout.prompt_remains),
                 max_summary_tokens=None if budget_limit is None else max(0, budget_limit - kept_tokens),
                 model=compaction.model,
+                validate_final_summary=validate_final_summary,
             )
-            summary_message = compaction_summary_message(summary, run_local=True)
-            rewritten = _rewritten_messages(messages, layout, summary_message)
-            # Sizing can tokenize the whole request, so it stays off the event loop that serves every room.
-            rewritten_tokens = await asyncio.to_thread(size_request, rewritten)
+            assert prepared is not None
+            rewritten, rewritten_tokens = prepared
             compacted_run_count = 1 if (layout.folded and not layout.history) else None
 
             async def commit_run_local() -> None:
@@ -822,7 +828,7 @@ async def _summarize(
                     workspace_root=workspace_root,
                 )
 
-            return _Fold(summary_message, rewritten_tokens, commit=commit_run_local)
+            return _Fold(rewritten_tokens, commit=commit_run_local)
         store, session = scope_fold
         return await _compact_scope(
             compaction,
@@ -840,7 +846,7 @@ async def _summarize(
             hook_mode=hook_mode,
             focus=focus,
         )
-    except ConversationChangedError:
+    except (ConversationChangedError, HistorySummaryBudgetError):
         raise
     except Exception as error:
         logger.exception("Mid-turn compaction failed; continuing without it", run_id=record.run_id)
@@ -920,8 +926,7 @@ async def _compact_scope(
     )
     fold = _fold(record, layout)
     folded_calls = _folded_calls(fold)
-    prepared: tuple[Message, list[Message]] | None = None
-    committed_summary: list[Message] = []
+    prepared: list[Message] | None = None
 
     def size_rewritten(summary: str) -> int:
         nonlocal prepared
@@ -930,19 +935,17 @@ async def _compact_scope(
         rewritten_tokens = size_request(rewritten)
         # Verify exact rewritten provider request fit before hooks, SQLite commit, live mutation, or notices.
         _require_fit(policy, rewritten_tokens, summary_message)
-        prepared = (summary_message, rewritten)
+        prepared = rewritten
         return rewritten_tokens
 
     def on_commit(_summary: str) -> None:
         # Runs together with the row's commit, so a stopped or failed reply's record leaves the folded calls out.
         assert prepared is not None
-        summary_message, rewritten = prepared
-        committed_summary.append(summary_message)
         if compaction.turn_recorder is not None:
             compaction.turn_recorder.record_folded_tool_calls(folded_calls, prompt_folded=layout.prompt_folded)
         if layout.handoff_folded and compaction.on_handoff_folded is not None:
             compaction.on_handoff_folded()
-        _apply_rewrite(messages, rewritten, layout, record, mark_stem=True)
+        _apply_rewrite(messages, prepared, layout, record, mark_stem=True)
 
     plan = inputs.execution_plan
     snapshots = _snapshots(record, layout, inputs)
@@ -1016,9 +1019,9 @@ async def _compact_scope(
     )
     if conversation_changed:
         raise ConversationChangedError
-    if result.outcome is None or not committed_summary:
+    if result.outcome is None:
         return result.failure_reason or "no summary was committed"
-    return _Fold(committed_summary[0], result.outcome.after_tokens)
+    return _Fold(result.outcome.after_tokens)
 
 
 def _fold(record: AnyRunRecord, layout: _Layout) -> Fold:

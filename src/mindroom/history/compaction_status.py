@@ -18,14 +18,14 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord
 
 __all__ = [
-    "PAUSED_TEAM_COMPACTION_KEY",
+    "carry_live_compaction_request",
     "reconcile_orphaned_compaction_results",
     "report_compaction_status",
     "settle_compaction_at_loop_end",
 ]
 
-# A team has one coalesced request in its scope. A member may have sent its result before the leader can fold.
-PAUSED_TEAM_COMPACTION_KEY = "mindroom_pending_team_compaction"
+# An owner has one coalesced request in its scope, even if no direct tool result names it.
+_PAUSED_COMPACTION_KEY = "mindroom_pending_compaction"
 _PAUSE_SKIP = "Mid-turn compaction skipped: the run paused before compaction could run."
 _END_SKIP = "Mid-turn compaction skipped: the run ended before compaction could run."
 
@@ -109,6 +109,12 @@ def report_compaction_status(
         _append_status(messages, record, trailing, text, strict=strict)
 
 
+def carry_live_compaction_request(record: AnyRunRecord, run: RunContext, *, resuming: bool) -> None:
+    """Only a same-turn resume still has its fold in memory, so it need not report losing it."""
+    if resuming and run.compaction_requests and record.metadata is not None:
+        record.metadata.pop(_PAUSED_COMPACTION_KEY, None)
+
+
 def reconcile_orphaned_compaction_results(
     messages: list[Message],
     record: AnyRunRecord,
@@ -121,11 +127,11 @@ def reconcile_orphaned_compaction_results(
     trailing = _trailing_tools(messages) if results_unsent else {}
     candidates = {call_id: message for call_id, message in trailing.items() if call_id not in active_call_ids}
     rewritten = _rewrite_results(record, candidates, _PAUSE_SKIP)
-    lost_team_request = isinstance(record, TeamRunRecord) and (record.metadata or {}).pop(
-        PAUSED_TEAM_COMPACTION_KEY,
+    lost_request = (record.metadata or {}).pop(
+        _PAUSED_COMPACTION_KEY,
         False,
     )
-    if lost_team_request and not rewritten:
+    if lost_request and not rewritten:
         _append_status(messages, record, trailing, _PAUSE_SKIP, strict=strict)
 
 
@@ -137,7 +143,7 @@ def settle_compaction_at_loop_end(
     paused: bool,
     results_unsent: bool,
 ) -> None:
-    """Remember pending team work on a pause, or settle work the owner won't request again."""
+    """Remember a pending fold on a pause, or settle work the owner won't request again."""
     team = isinstance(record, TeamRunRecord)
     scope = run.history_scope
     if scope is not None and scope.kind == "team" and not team:
@@ -150,8 +156,8 @@ def settle_compaction_at_loop_end(
     requests = run.compaction_requests
     request = requests.get(scope) if requests is not None else None
     if paused:
-        if team and request is not None:
-            record.metadata = {**(record.metadata or {}), PAUSED_TEAM_COMPACTION_KEY: True}
+        if request is not None:
+            record.metadata = {**(record.metadata or {}), _PAUSED_COMPACTION_KEY: True}
         return
     reconcile_orphaned_compaction_results(
         messages,

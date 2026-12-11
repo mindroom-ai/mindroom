@@ -30,6 +30,7 @@ from mindroom.constants import (
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.history.compaction import compact_scope_history
 from mindroom.history.policy import resolve_history_preparation_inputs
+from mindroom.history.replay import HistorySummaryBudgetError
 from mindroom.history.runtime import _clear_manual_compaction_request
 from mindroom.history.storage import has_queued_force_compaction, read_scope_state
 from mindroom.history.summarizer import (
@@ -1139,14 +1140,13 @@ async def test_summary_chunk_uses_fallback_when_the_result_exceeds_the_replay_bu
 
 
 @pytest.mark.parametrize("explicit", [None, "backup"], ids=["active-only", "explicit-then-active"])
-@pytest.mark.parametrize("oversized", [False, True], ids=["refusal", "oversized-result"])
+@pytest.mark.parametrize("rejection", ["refusal", "replay-budget", "rewrite-fit"])
 @pytest.mark.asyncio
 async def test_dedicated_summary_model_failure_on_second_chunk_falls_back_to_active_model(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     explicit: str | None,
-    *,
-    oversized: bool,
+    rejection: str,
 ) -> None:
     config, runtime_paths = _make_config(tmp_path)
     config.models["summary"] = ModelConfig(provider="anthropic", id="summary-model", context_window=14_000)
@@ -1157,10 +1157,10 @@ async def test_dedicated_summary_model_failure_on_second_chunk_falls_back_to_act
     inputs = resolve_history_preparation_inputs(config=config, history_settings=settings, active_model_name="default")
     refusal = ModelSafeguardRefusal(provider="anthropic", usage=MessageMetrics(), model_id="summary-model")
     # The replay cap applies to the final chunk, not an intermediate summary carried into the next request.
-    first_summary = "first chunk summary" + (" detail" * 500 if oversized else "")
+    first_summary = "first chunk summary" + (" detail" * 500 if rejection != "refusal" else "")
     primary = summary_model(
         first_summary,
-        "too big " * 800 if oversized else refusal,
+        "too big " * 800 if rejection != "refusal" else refusal,
         provider="anthropic",
         default=None,
     )
@@ -1179,16 +1179,26 @@ async def test_dedicated_summary_model_failure_on_second_chunk_falls_back_to_act
     )
     runs = [_completed_run("one", padding=16_000), _completed_run("two", padding=16_000)]
 
+    checked: list[str] = []
+
+    def validate_rewrite(summary: str) -> None:
+        checked.append(summary)
+        if summary.startswith("too big"):
+            raise HistorySummaryBudgetError(summary_tokens=1600, available_tokens=256)
+
     summary, served = await summarize_runs(
         summarizer,
         None,
         runs,
-        max_summary_tokens=256,
+        max_summary_tokens=None if rejection == "rewrite-fit" else 256,
         model=active,
         enforce_xml_budget=True,
+        validate_final_summary=validate_rewrite if rejection == "rewrite-fit" else None,
     )
 
     assert (summary, served, len(primary.requests)) == ("integrated summary", "default", 2)
+    if rejection == "rewrite-fit":
+        assert checked == [("too big " * 800).strip(), "integrated summary"]
     [request] = active.requests
     assert first_summary in str(request.messages[-1].content)
     assert "two content" in str(request.messages[-1].content)
