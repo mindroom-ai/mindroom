@@ -422,6 +422,27 @@ async def test_posting_follows_the_power_levels_for_messages() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("thresholds", "expected"),
+    [
+        ({"events": {"m.room.message": "50"}}, (True, False)),
+        ({"events_default": " +50 "}, (True, False)),
+        ({"events": {"m.room.message": None}, "events_default": 0}, (None, None)),
+        ({"events_default": "50.0"}, (None, None)),
+        ({"events": "bad"}, (None, None)),
+    ],
+)
+async def test_posting_honors_legacy_levels_and_reports_malformed_levels_as_unknown(
+    thresholds: dict[str, object],
+    expected: tuple[bool | None, bool | None],
+) -> None:
+    """Distinguish a known refusal from a power level that could not be read."""
+    levels = _power_levels(users={ANN: 50}, **thresholds)
+    room = _room(FakeRouterClient(state={ROOM: [_create("9"), levels]}))
+    assert (await room.may_post(ROOM, ANN), await room.may_post(ROOM, BOB)) == expected
+
+
+@pytest.mark.asyncio
 async def test_the_router_is_held_to_the_power_levels_for_messages_too() -> None:
     """Whether the router may post its calls' messages follows the same rule; without a ready router it cannot tell."""
     levels = _power_levels(users={ROUTER: 0}, events_default=50)

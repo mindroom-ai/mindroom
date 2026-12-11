@@ -113,7 +113,7 @@ class CallRoom:
         return None if state is None else state.content("m.room.member", user_id).get("membership") == "join"
 
     async def may_post(self, room_id: str, user_id: str) -> bool | None:
-        """Return whether the room's power levels let the person send messages, as the room's message event type."""
+        """Return whether the person may send the room's message event type, or None when the levels are unreadable."""
         if not self.ready(room_id):
             return None
         client = self.reader(room_id)
@@ -125,7 +125,7 @@ class CallRoom:
         # Without power levels everyone is at level 0, which may post; room version 12 creators are never listed.
         power_levels = state.content("m.room.power_levels")
         required = send_power_level(power_levels, state.message_type())
-        return user_power_level(power_levels, user_id, state.creators()) >= required
+        return None if required is None else user_power_level(power_levels, user_id, state.creators()) >= required
 
     async def poster_may_post(self, room_id: str) -> bool | None:
         """Return whether the room's power levels let its poster send messages; no poster may not."""
