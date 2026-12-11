@@ -61,6 +61,7 @@ if TYPE_CHECKING:
     from mindroom.hooks.types import HookCallback
     from mindroom.mcp.config import MCPServerConfig
     from mindroom.memory.contracts import MemoryBackend
+    from mindroom.memory.runtime import MemoryRuntime
     from mindroom.oauth.providers import OAuthProvider
     from mindroom.plugin_lifecycle import PluginLifespan
     from mindroom.tool_system.declarations import ToolMetadata
@@ -181,6 +182,7 @@ class PluginGeneration:
     modules: Mapping[str, ModuleType] = field(default_factory=lambda: MappingProxyType({}))
     module_cache: Mapping[str, plugin_imports.ModuleCacheEntry] = field(default_factory=lambda: MappingProxyType({}))
     primary_owned: bool = False
+    memory: MemoryRuntime | None = field(default=None, repr=False)
     _hooks: weakref.WeakValueDictionary[_HookKey, HookRegistry] = field(
         default_factory=weakref.WeakValueDictionary,
         repr=False,

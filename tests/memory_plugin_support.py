@@ -22,6 +22,49 @@ async def create_memory_backend(settings, runtime_paths: RuntimePaths) -> Memory
 """
 
 
+LIFECYCLE_SOURCE = """\
+import asyncio
+from pathlib import Path
+from mindroom.plugin_api import MemoryBackend, RuntimePaths
+
+root = Path(__file__).parent
+closing = asyncio.Event()
+release = asyncio.Event()
+
+def record(action, name):
+    with (root.parent / 'events').open('a') as f:
+        print(f'{action}:{name}', file=f)
+
+record('import', root.name)
+
+class Backend:
+    def __init__(self, name, settings, paths):
+        self.name, self.settings, self.paths = name, settings, paths
+        self.loop = asyncio.get_running_loop()
+
+    async def aclose(self):
+        assert asyncio.get_running_loop() is self.loop
+        if self.settings.get('block_close'):
+            closing.set()
+            await release.wait()
+        record('close', self.name)
+        if self.settings.get('fail_close'):
+            raise RuntimeError('private-value')
+
+async def create_memory_backend(settings, runtime_paths: RuntimePaths) -> MemoryBackend:
+    name = settings.get('name', root.name)
+    record('open', name)
+    if settings.get('fail'):
+        raise RuntimeError('private-value')
+    return Backend(name, settings, runtime_paths)
+"""
+
+
+def memory_events(tmp_path: Path) -> list[str]:
+    """Return the ordered storage events, including imports."""
+    return (tmp_path / "events").read_text().splitlines()
+
+
 def write_memory_plugin(root: Path, source: str = _MEMORY_SOURCE, **manifest: object) -> Path:
     """Write one plugin with separate import and activation markers by default."""
     return _write_plugin(

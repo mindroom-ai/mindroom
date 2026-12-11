@@ -7072,8 +7072,21 @@ visibility = [
     "mindroom.memory._mem0_backend",
     "mindroom.memory.file_backend",
     "mindroom.memory.functions",
+    "mindroom.memory.runtime",
     "mindroom.plugin_api",
 ]
+
+[[modules]]
+path = "mindroom.memory.runtime"
+depends_on = [
+    "mindroom.background_tasks",
+    "mindroom.config.resolution",
+    "mindroom.logging_config",
+    "mindroom.memory.contracts",
+    "mindroom.tool_system.plugin_imports",
+    "mindroom.tool_system.plugins",
+]
+visibility = []
 
 [[modules]]
 path = "mindroom.memory._policy"
