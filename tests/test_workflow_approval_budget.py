@@ -11,16 +11,23 @@ import pytest
 import pytest_asyncio
 
 from mindroom.ai_run_metadata import prior_usage_by_run
-from mindroom.budgets.run_budget import lookup_workflow_budget_binding
+from mindroom.budgets.run_budget import current_run_cost_budget, lookup_workflow_budget_binding
 from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.delegation import recovery
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.continuation import continued_subagent_job
-from mindroom.delegation.lifecycle import DelegationPendingError
+from mindroom.delegation.lifecycle import DelegationPendingError, child_run_context
+from mindroom.delegation.sessions import load_retained_subagent_turn
 from mindroom.delegation.state import child_execution_identity
 from mindroom.delegation.storage import open_child_storage
 from mindroom.llm.runs import RunStatus
 from mindroom.llm.usage import ProviderCall
+from mindroom.run_metadata_keys import (
+    CONTINUED_RUNS_METADATA_KEY,
+    PRIOR_USAGE_BY_RUN_METADATA_KEY,
+    PRIOR_USAGE_RUN_METADATA_KEY,
+)
+from mindroom.session_storage.store import ConversationStore
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.workflow_runs.agent_nodes import settle_agent
 from mindroom.workflow_runs.limits import run_usage
@@ -31,7 +38,7 @@ from tests.test_workflow_approval_restart import _PROMPT, _Cards, _node, _paused
 from tests.workflow_helpers import NodeFailed
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Sequence
     from pathlib import Path
 
     from mindroom.delegation.state import DelegationChild
@@ -44,6 +51,135 @@ async def gated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterato
     """Use a priced model to make provider and descendant charges visible to the cap."""
     async with approval_stack(tmp_path, monkeypatch, pricing=ModelPricing(input=1, output=2)) as stack:
         yield stack
+
+
+@pytest_asyncio.fixture
+async def billed_predecessor(
+    gated: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[DelegationChild, RunRecord]:
+    """Pause a node at $1.05 on a $1 node-only cap, with $0.60 recoverable only from its predecessor's ledger."""
+    config, paths = gated.context.config, gated.context.runtime_paths
+    config.agents["watcher"].tools = [*config.agents["watcher"].tools, "thread_model"]
+    config.agents["watcher"].allowed_subagent_models = ["default", "alternate"]
+    config.models["alternate"] = ModelConfig(provider="openai", id="alternate", pricing=ModelPricing(input=1, output=2))
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    gated.child_script(
+        calls(
+            tool_call("thread_model", "switch", action="switch", model_name="alternate", when="after-toolcall"),
+            metrics=usage(600_000, 0),
+        ),
+        calls(tool_call("append", "held", line="never written"), metrics=usage(450_000, 0)),
+        answer("Approval must not execute"),
+    )
+    gated.script_agents(monkeypatch, provider=pipeline_provider)
+    await gated.submit("@0", "agent", _PROMPT | {"max_cost_usd": 1.0})
+    await gated.until(lambda: cards.asked == ["held"])
+    assert lookup_workflow_budget_binding(gated.run_id) is None
+    child = await load_retained_subagent_turn(delegation_child(gated.node_job("@0")), paths)
+    assert child is not None
+    assert child.cost_usd == pytest.approx(1.05)
+    paused = await recovery.paused_for_approval(child, config, paths)
+    assert paused is not None
+    [prior_id] = prior_usage_by_run(paused.metadata)
+    storage = open_child_storage(config, paths, child_execution_identity(child))
+    # Model an attempt whose provider billed it but did not return metrics for the continuation to carry.
+    assert storage.patch_run_metadata(
+        child.session_id,
+        child.run_id,
+        {
+            CONTINUED_RUNS_METADATA_KEY: [prior_id],
+            PRIOR_USAGE_BY_RUN_METADATA_KEY: {},
+            PRIOR_USAGE_RUN_METADATA_KEY: None,
+        },
+    )
+    paused = await recovery.paused_for_approval(child, config, paths)
+    assert paused is not None
+    return child, paused
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("busy", [True, False], ids=["busy", "storage-loss"])
+async def test_approval_budget_stop_does_not_drop_retained_spend_on_a_predecessor_read_error(
+    gated: WorkflowStack,
+    billed_predecessor: tuple[DelegationChild, RunRecord],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    busy: bool,
+) -> None:
+    """Contention defers admission; other storage loss charges the known floor as partial spend."""
+    child, paused = billed_predecessor
+    config, paths = gated.context.config, gated.context.runtime_paths
+    read = ConversationStore.run_provider_calls
+    error = sqlite3.OperationalError("database is locked") if busy else sqlite3.DatabaseError("unreadable")
+    with monkeypatch.context() as patch:
+        patch.setattr(ConversationStore, "run_provider_calls", Mock(side_effect=error))
+        async with child_run_context(child, config=config, runtime_paths=paths, resume=True) as observation:
+            if busy:
+                with pytest.raises(DelegationPendingError, match="checkpoint is temporarily unavailable"):
+                    await observation.approval_budget_stop(paused, config, paths)
+                assert child.cost_usd == pytest.approx(1.05)
+                patch.setattr(ConversationStore, "run_provider_calls", read)
+            stop = await observation.approval_budget_stop(paused, config, paths)
+            assert stop is not None
+            limit, workflow_scope = stop
+            assert not workflow_scope
+            assert (limit.spent_usd, limit.cap_usd, child.cost_usd) == pytest.approx((1.05, 1.0, 1.05))
+            if not busy:
+                assert child.own_cost_unknown
+                budget = current_run_cost_budget()
+                assert budget is not None
+                meter = budget.meter_snapshot()
+                assert meter.partial
+                assert meter.spent_usd == pytest.approx(1.05)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("persistent", [False, True], ids=["transient", "persistent"])
+async def test_node_approval_retries_a_locked_predecessor_without_dispatching(
+    gated: WorkflowStack,
+    billed_predecessor: tuple[DelegationChild, RunRecord],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    persistent: bool,
+) -> None:
+    """A decided approval cannot dispatch while the predecessor spend is unverified or over the cap."""
+    child, _ = billed_predecessor
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    read = ConversationStore.run_provider_calls
+    blocked = False
+
+    def busy_once(
+        store: ConversationStore,
+        session_id: str,
+        run_ids: Sequence[str],
+        *,
+        include_members: bool,
+    ) -> tuple[ProviderCall, ...]:
+        nonlocal blocked
+        if session_id == child.session_id and (persistent or not blocked):
+            blocked = True
+            msg = "database is locked"
+            raise sqlite3.OperationalError(msg)
+        return read(store, session_id, run_ids, include_members=include_members)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ConversationStore, "run_provider_calls", busy_once)
+        await cards.decide("held")
+        await gated.until(lambda: gated.node_job("@0").is_terminal)
+
+    assert gated.node_job("@0").status == ("failed" if persistent else "cancelled")
+    stopped = await _paused_run(gated)
+    assert stopped is not None
+    assert stopped.status is (RunStatus.error if persistent else RunStatus.cancelled)
+    assert [tool.tool_call_id for tool in stopped.tools or () if tool.never_started] == ["held"]
+    assert blocked
+    assert not gated.counting_tool.lines
+    assert len(gated.models["watcher"].requests) == 2
+    if not persistent:
+        facts = delegation_child(gated.node_job("@0")).budget_status
+        assert facts is not None
+        assert (facts["binding_spend_usd"], facts["binding_cap_usd"]) == pytest.approx((1.05, 1.0))
 
 
 @pytest.mark.parametrize("case", ["workflow", "node", "earlier-write", "unstarted-only", "within-budget"])

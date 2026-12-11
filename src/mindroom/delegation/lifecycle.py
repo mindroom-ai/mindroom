@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import time
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
@@ -136,6 +137,7 @@ __all__ = [
     "bot_in_room",
     "budget_for_child_admission",
     "caller_grants_child",
+    "checkpoint_read_errors",
     "child_own_usage",
     "child_run_context",
     "child_steering_before_request_hook",
@@ -161,6 +163,7 @@ __all__ = [
     "report_child_approval_wait",
     "reported_context_peak",
     "reserve_child_turn",
+    "retry_checkpoint_read",
     "running_child_id",
     "running_child_run",
     "settle_child_response",
@@ -253,7 +256,7 @@ class ChildRunObservation:
         if self.child.workflow_run_id is None or budget is None:
             return None
         # This prices all provider legs, including predecessors whose usage was not on the paused row.
-        await price_child(self.child, response, config, paths)
+        await price_child(self.child, response, config, paths, strict_predecessors=True)
         if self.caller_budget is not None:
             shared = budget.child_admission_limit(self.caller_budget_key)
             if shared.remaining_usd <= 0:
@@ -632,6 +635,8 @@ async def price_child(
     response: RunRecord,
     config: Config,
     paths: RuntimePaths,
+    *,
+    strict_predecessors: bool = False,
 ) -> tuple[tuple[int, int] | None, float | None]:
     """Set the turn's cost from its attempts and received subagents, returning its own usage for the activity feed."""
 
@@ -642,8 +647,24 @@ async def price_child(
             child_execution_identity(child),
         )
 
-    earlier_calls = await prior_provider_calls(storage, child.session_id, response.metadata, include_members=False)
-    tokens, own_usd, own_unknown = child_own_usage(response, config, earlier_calls=earlier_calls)
+    try:
+        with retry_checkpoint_read():
+            earlier_calls = await prior_provider_calls(
+                storage,
+                child.session_id,
+                response.metadata,
+                include_members=False,
+                raise_on_error=strict_predecessors,
+            )
+    except checkpoint_read_errors():
+        earlier_calls = None
+    tokens, own_usd, own_unknown = child_own_usage(response, config, earlier_calls=earlier_calls or ())
+    if earlier_calls is None:
+        # Without a complete read, the paused snapshot is a floor, not a replacement for recovered spend.
+        if child.cost_usd is not None:
+            retained_own = max(0.0, child.cost_usd - (child.subagents_cost_usd or 0.0))
+            own_usd = max(own_usd or 0.0, retained_own)
+        own_unknown = True
     # Keep the larger receipt subtotal: a crash can leave either the snapshot or the run row behind.
     received = SubagentCost.from_metadata(response.metadata)
     costs = (child.subagents_cost_usd, received.usd)
@@ -654,7 +675,7 @@ async def price_child(
     child.subagents_cost_unknown |= received.unknown
     observation, budget = running_child_run(), current_run_cost_budget()
     if observation is not None and observation.child is child:
-        observation.earlier_calls = earlier_calls
+        observation.earlier_calls = earlier_calls or ()
         if budget is not None:
             budget.record_spend(child.delegation_id, own_usd, is_child=True, unknown=own_unknown)
     return tokens, own_usd
@@ -1220,6 +1241,40 @@ def workflow_runs_agent(caller_name: str, agent_name: str, config: Config, joine
 
 class DelegationPendingError(Exception):
     """Whether a workflow run may run an agent cannot be told yet: the question is to be asked again."""
+
+
+@contextmanager
+def retry_checkpoint_read(error_cls: type[Exception] = DelegationPendingError) -> Iterator[None]:
+    """Treat contention as a reason to retry rather than as missing spend."""
+    try:
+        yield
+    except Exception as exc:
+        busy = isinstance(exc, BlockingIOError | TimeoutError)
+        if isinstance(exc, sqlite3.OperationalError):
+            code = vars(exc).get("sqlite_errorcode", 0)
+            busy = code & 0xFF in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED} or str(exc) == "database is locked"
+        if not busy:
+            try:
+                from psycopg.errors import LockNotAvailable  # noqa: PLC0415 - optional PostgreSQL extra
+                from psycopg_pool import PoolTimeout  # noqa: PLC0415 - optional PostgreSQL extra
+            except ImportError:
+                pass
+            else:
+                busy = isinstance(exc, LockNotAvailable | PoolTimeout)
+        if not busy:
+            raise
+        msg = "A delegated run's checkpoint is temporarily unavailable."
+        raise error_cls(msg) from exc
+
+
+def checkpoint_read_errors() -> tuple[type[Exception], ...]:
+    """Return the storage failures for which retained checkpoint data is a fallback."""
+    errors = (OSError, sqlite3.DatabaseError, ValueError, KeyError)
+    try:
+        from psycopg import Error as PostgresError  # noqa: PLC0415 - optional PostgreSQL extra
+    except ImportError:
+        return errors
+    return (*errors, PostgresError)
 
 
 def bot_in_room(bot: AgentBot | None, room_id: str | None) -> bool | None:

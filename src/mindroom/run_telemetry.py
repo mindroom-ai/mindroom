@@ -80,8 +80,9 @@ async def prior_provider_calls(
     metadata: Mapping[str, Any] | None,
     *,
     include_members: bool,
+    raise_on_error: bool = False,
 ) -> tuple[ProviderCall, ...]:
-    """Read a turn's named predecessors once, in dispatch order, within its session."""
+    """Read a turn's named predecessors in dispatch order, best-effort unless ``raise_on_error`` is set."""
     try:
         spent = prior_usage_by_run(metadata).keys() - {LEGACY_COST_ID}
         if isinstance(continued := (metadata or {}).get(CONTINUED_RUNS_METADATA_KEY), list):
@@ -98,6 +99,8 @@ async def prior_provider_calls(
         )
         return tuple(sorted({call.provider_attempt_id: call for call in calls}.values(), key=_dispatch_order))
     except Exception:
+        if raise_on_error:
+            raise
         logger.exception("prior_provider_calls_unavailable", session_id=session_id)
         return ()
 

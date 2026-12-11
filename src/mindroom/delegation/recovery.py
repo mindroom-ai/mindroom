@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import sqlite3
-from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Literal
@@ -14,10 +12,11 @@ from mindroom.delegation.background import delegation_child
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.hooks import after_delegation
 from mindroom.delegation.lifecycle import (
-    DelegationPendingError,
+    checkpoint_read_errors,
     finish_child_turn,
     price_child,
     record_child_budget_stop,
+    retry_checkpoint_read,
     settle_child_response,
 )
 from mindroom.delegation.sessions import (
@@ -51,8 +50,6 @@ from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
-
     from mindroom.budgets.run_budget import BudgetLimit
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -73,7 +70,6 @@ __all__ = [
     "predecessor_run_ids",
     "read_child_checkpoint",
     "read_child_run",
-    "retry_checkpoint_read",
     "settled_subagent",
 ]
 
@@ -162,30 +158,6 @@ def _with_child_evidence(
     return replace(run, provider_calls=[*calls, *run.provider_calls]) if calls else run
 
 
-@contextmanager
-def retry_checkpoint_read() -> Iterator[None]:
-    """Treat contention as a reason to retry rather than as missing spend."""
-    try:
-        yield
-    except Exception as exc:
-        busy = isinstance(exc, BlockingIOError | TimeoutError)
-        if isinstance(exc, sqlite3.OperationalError):
-            code = vars(exc).get("sqlite_errorcode", 0)
-            busy = code & 0xFF in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED} or str(exc) == "database is locked"
-        if not busy:
-            try:
-                from psycopg.errors import LockNotAvailable  # noqa: PLC0415 - optional PostgreSQL extra
-                from psycopg_pool import PoolTimeout  # noqa: PLC0415 - optional PostgreSQL extra
-            except ImportError:
-                pass
-            else:
-                busy = isinstance(exc, LockNotAvailable | PoolTimeout)
-        if not busy:
-            raise
-        msg = "A delegated run's checkpoint is temporarily unavailable."
-        raise DelegationPendingError(msg) from exc
-
-
 async def read_child_checkpoint(
     child: DelegationChild,
     config: Config,
@@ -195,17 +167,11 @@ async def read_child_checkpoint(
 ) -> tuple[DelegationChild, RunRecord | None]:
     """Read an unfinished turn's billable record, falling back to its retained snapshot on storage loss."""
     try:
-        from psycopg import Error as PostgresError  # noqa: PLC0415 - optional PostgreSQL extra
-    except ImportError:
-        errors = (OSError, sqlite3.DatabaseError, ValueError, KeyError)
-    else:
-        errors = (OSError, sqlite3.DatabaseError, ValueError, KeyError, PostgresError)
-    try:
         with retry_checkpoint_read():
             if latest:
                 child = await load_retained_subagent_turn(child, paths) or child
             return child, await read_child_run(child, config, paths, include_predecessor_calls=True)
-    except errors:
+    except checkpoint_read_errors():
         return child, None
 
 
@@ -238,7 +204,7 @@ async def read_child_run(
             return None
         if not response.run_id or response.session_id != session_id or response.user_id != identity.requester_id:
             msg = "Delegation session contains an outcome outside its requester identity"
-            raise ValueError(msg)
+            raise RuntimeError(msg)
         if tool_evidence is not None or include_predecessor_calls:
             return _with_child_evidence(storage, response, session_id, tool_evidence)
         return response

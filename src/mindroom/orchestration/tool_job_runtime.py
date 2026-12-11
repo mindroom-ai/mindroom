@@ -28,6 +28,7 @@ from mindroom.delegation.lifecycle import (
     bot_in_room,
     caller_grants_child,
     delegation_grant,
+    retry_checkpoint_read,
     workflow_runs_agent,
 )
 from mindroom.delegation.parent_updates import latest_blocker_seq
@@ -62,6 +63,7 @@ from mindroom.tool_jobs.runtime import (
     BackgroundJob,
     JobAccessError,
     JobGrant,
+    JobRecoveryBlockedError,
     ToolJobRuntime,
     is_workflow_node_job,
     parent_channel,
@@ -389,17 +391,18 @@ class ToolJobRuntimeCoordinator:
             # A gated tool call that runs as a job may wait on its approval card.
             return end_tool_call_approval(job)
         config = self.config_provider()
-        return await reconcile_delegation(
-            job,
-            config=config,
-            cleanup=partial(
-                interrupt_stopped_child,
+        with retry_checkpoint_read(JobRecoveryBlockedError):
+            return await reconcile_delegation(
+                job,
                 config=config,
+                cleanup=partial(
+                    interrupt_stopped_child,
+                    config=config,
+                    runtime_paths=self.runtime_paths,
+                    cancel_reason="Background execution was cancelled; tools were not replayed.",
+                ),
                 runtime_paths=self.runtime_paths,
-                cancel_reason="Background execution was cancelled; tools were not replayed.",
-            ),
-            runtime_paths=self.runtime_paths,
-        )
+            )
 
     async def _reply_stopped(self, job: BackgroundJob) -> bool:
         """Return whether the reply that started a job recorded a Stop since the job began.

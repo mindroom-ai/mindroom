@@ -11,6 +11,7 @@ import sqlite3
 from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import pytest
 import pytest_asyncio
@@ -25,6 +26,7 @@ from mindroom.event_journal.approval_calls import CallKey, tool_job_run_id
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.event_journal.opening import _event_journal_sqlite_path
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
+from mindroom.tool_jobs.runtime import JobRecoveryBlockedError
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
 from tests.fakes.scripted_model import answer, calls, tool_call, usage
@@ -189,6 +191,36 @@ async def test_paused_child_run_survives_a_graceful_restart_and_a_kill(gated: Wo
     assert [tool.tool_call_id for tool in run.tools or () if tool.is_paused] == ["c2", "c3"]
     assert (await cards.decision("c2"), await cards.decision("c3")) == ("approved", None)
     assert gated.counting_tool.lines == ["a"]
+
+
+@pytest.mark.asyncio
+async def test_cold_job_recovery_defers_a_locked_approval_checkpoint(
+    gated: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A busy checkpoint during the first cold job pass must not end the paused job or deny its approval."""
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    gated.child_script(calls(tool_call("append", "held", line="approved")))
+    await gated.submit("@0", "agent", _PROMPT)
+    await gated.until(lambda: cards.asked == ["held"] and _node(gated).waiting_on == "approval")
+    before, job_id = cards.saved(), gated.node_job("@0").job_id
+    await gated.kill(recover_jobs=False)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(recovery, "probe_child_storage", Mock(side_effect=sqlite3.OperationalError("database is locked")))
+        with pytest.raises(JobRecoveryBlockedError, match="checkpoint is temporarily unavailable"):
+            await gated.jobs.recover()
+
+    assert cards.saved() == before
+    await gated.jobs.recover()
+    assert [job.job_id for job in gated.jobs.awaiting_continuation()] == [job_id]
+    assert await cards.decision("held") is None
+    gated.child_script(answer("sent"))
+    await gated.continue_agents()
+    assert await gated.recover() == [gated.run_id]
+    await cards.decide("held")
+    assert await gated.result("@0", "agent", _PROMPT) == "sent"
+    assert gated.counting_tool.lines == ["approved"]
 
 
 async def _stopped(stack: WorkflowStack, stop: str) -> None:

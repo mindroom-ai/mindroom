@@ -1412,7 +1412,7 @@ class WorkflowEngine:
                     )
                     take = partial(take, kept_delivery=kept)
                 reopened = await run_blocking_until_complete(take)
-                await self.ensure_run_budget(reopened)
+                await self.ensure_run_budget(reopened, defer_pending=True)
                 return reopened
         except SupersededAttemptError:
             raise WorkflowRunStoreError(_TAKEN.format(run_id=run_id)) from None

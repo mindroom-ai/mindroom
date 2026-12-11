@@ -1164,11 +1164,12 @@ class WorkflowStack:
             for run_id in tuple(self.engine._budgets.bindings):
                 self.engine.unbind_run_budget(run_id)
 
-    async def kill(self) -> WorkflowStack:
+    async def kill(self, *, recover_jobs: bool = True) -> WorkflowStack:
         """Stop the primary as `SIGKILL` does and start the next one: only what was saved by now survives.
 
         The harness cannot stop a task without its cleanup, so it keeps a copy of everything durable as it is now,
         lets the runtimes stop, and puts the copy back before the next primary opens it.
+        Leave job recovery to the caller when testing a failure on the next primary's first pass.
         """
         durable = [self.tmp_path / name for name in ("storage", "control")]
         saved = self.tmp_path / "killed"
@@ -1183,7 +1184,9 @@ class WorkflowStack:
         session_store._WRITTEN.clear()
         self._open()
         if self.has_jobs:
-            await (await self.open_jobs()).recover()
+            jobs = await self.open_jobs()
+            if recover_jobs:
+                await jobs.recover()
         return self
 
     async def _retire_attempts(self, reason: str) -> None:

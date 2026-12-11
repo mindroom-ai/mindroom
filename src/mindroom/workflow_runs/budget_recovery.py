@@ -222,6 +222,7 @@ class BudgetRecovery:
         self._require_runtime(job_id)
         try:
             run, node, lineage = await asyncio.to_thread(target, expected)
+            self._require_runtime(job_id)
             if node is None:
                 return NodeAdmissionRefusal(RUN_ENDED)
             self._require_attended_reply(job_id, lineage[-1][1])
@@ -270,7 +271,9 @@ class BudgetRecovery:
         if budget is None and child.max_cost_usd is not None:
             budget = RunCostBudget(child.max_cost_usd, child_budget_fraction=1)
             runtime = self.engine.agents()
-            assert runtime is not None
+            if runtime is None:
+                msg = "The workflow or agent runtime is not ready to continue its job."
+                raise DelegationPendingError(msg)
             summary = await asyncio.to_thread(self.store.usage_summary, run.run_id)
             for checkpoint in await runtime.budget_checkpoints(node, summary) or []:
                 if checkpoint.key == child.delegation_id:

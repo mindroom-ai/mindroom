@@ -25,6 +25,7 @@ from mindroom.delegation.cost import SubagentCost, receive_subagent_cost, subage
 from mindroom.delegation.hooks import after_delegation, before_delegation
 from mindroom.delegation.job_approvals import request_child_approvals
 from mindroom.delegation.lifecycle import (
+    DelegationPendingError,
     authorize_delegation,
     budget_for_child_admission,
     child_run_context,
@@ -410,20 +411,8 @@ async def _execute_child(  # noqa: C901 - fresh and retained turns share the exe
     )
     observation.running = persisted
     observation.restore_approval_spend(carried_cost)
-    if (stop := await observation.approval_budget_stop(persisted, config, runtime_paths)) is not None:
-        if job_stopped_by_shutdown():
-            raise asyncio.CancelledError
-        limit, shared = stop
-        refused = await interrupt_child(
-            child,
-            config=config,
-            runtime_paths=runtime_paths,
-            reason="Child stopped at its cost limit before executing approved tools.",
-            budget_stop=limit,
-            workflow_budget_stop=shared,
-            undispatched_call_ids=confirmation_call_ids(persisted),
-        )
-        return _ChildOutcome(refused or persisted, {})
+    if (refused := await _stop_before_approved_tools(observation, persisted, config, runtime_paths)) is not None:
+        return _ChildOutcome(refused, {})
     await settle_child_response(
         child,
         persisted,
@@ -535,6 +524,44 @@ async def _execute_child(  # noqa: C901 - fresh and retained turns share the exe
                 include_folded_tool_outputs=False,
             )
     return _ChildOutcome(response, toolkit_owners)
+
+
+async def _stop_before_approved_tools(
+    observation: ChildRunObservation,
+    persisted: RunRecord,
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> RunRecord | None:
+    """Retry transient spend reads, then settle without dispatch if the cap is exhausted or the lock persists."""
+    for retry in range(5):
+        if retry:
+            await asyncio.sleep(0.02 * retry)
+        if job_stopped_by_shutdown():
+            raise asyncio.CancelledError
+        try:
+            if (stop := await observation.approval_budget_stop(persisted, config, runtime_paths)) is None:
+                return None
+        except DelegationPendingError:
+            continue
+        limit, shared = stop
+        reason, status = "Child stopped at its cost limit before executing approved tools.", "cancelled"
+        break
+    else:
+        limit, shared = None, False
+        reason, status = "Could not verify child spend before executing approved tools.", "failed"
+    if job_stopped_by_shutdown():
+        raise asyncio.CancelledError
+    settled = await interrupt_child(
+        observation.child,
+        config=config,
+        runtime_paths=runtime_paths,
+        reason=reason,
+        status=status,
+        budget_stop=limit,
+        workflow_budget_stop=shared,
+        undispatched_call_ids=confirmation_call_ids(persisted),
+    )
+    return settled or persisted
 
 
 async def _start_child_envelope(

@@ -24,7 +24,7 @@ from mindroom.delegation.lifecycle import (
     start_child_turn,
 )
 from mindroom.delegation.records import DelegationRecordLocator, DelegationRecordOwner
-from mindroom.delegation.recovery import _cancel_delegations, interrupt_child, read_child_run
+from mindroom.delegation.recovery import _cancel_delegations, interrupt_child, read_child_checkpoint, read_child_run
 from mindroom.delegation.sessions import reserve_subagent_turn
 from mindroom.delegation.state import (
     DELEGATION_STATE_KEY,
@@ -237,6 +237,21 @@ async def test_read_child_from_sqlite_session_database(tmp_path: Path, journal_m
         assert (run.run_id, run.content) == (child.run_id, "retained")
         if journal_mode == "delete":
             assert set(store.path.parent.iterdir()) == before_read
+
+
+@pytest.mark.asyncio
+async def test_child_checkpoint_does_not_hide_requester_identity_mismatch(tmp_path: Path) -> None:
+    """A checkpoint for the wrong requester is an integrity failure, not missing storage."""
+    config, paths, child = _config(), test_runtime_paths(tmp_path), _child()
+    store = open_child_storage(config, paths, _identity("child", child.session_id))
+    store.save_run(
+        new_scope_session(session_id=child.session_id, scope=child_scope(child)),
+        RunRecord(run_id=child.run_id, session_id=child.session_id, user_id="@other:example.test"),
+        record_usage=False,
+    )
+
+    with pytest.raises(RuntimeError, match="outside its requester identity"):
+        await read_child_checkpoint(child, config, paths, latest=False)
 
 
 @pytest.mark.asyncio

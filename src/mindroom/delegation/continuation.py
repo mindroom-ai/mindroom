@@ -19,6 +19,7 @@ from mindroom.delegation.lifecycle import (
     delegation_grant,
     original_prompt,
     prepare_child_turn,
+    retry_checkpoint_read,
     workflow_call_prompt,
     workflow_node_admission,
     workflow_work_left,
@@ -30,7 +31,6 @@ from mindroom.delegation.recovery import (
     interrupt_child,
     paused_for_approval,
     read_child_run,
-    retry_checkpoint_read,
     settled_subagent,
 )
 from mindroom.delegation.sessions import SubagentSessionError
