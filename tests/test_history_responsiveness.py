@@ -10,9 +10,13 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from mindroom.agent_loop.model_loop import LoopHooks
+from mindroom.agent_loop.run import run_agent
+from mindroom.config.models import CompactionConfig, ModelPricing, ModelPricingTier
 from mindroom.config.resolution import entity_model_name
 from mindroom.execution_preparation import _finalize_prepared_history
 from mindroom.history.compaction import compact_scope_history
+from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.request_size import request_sizer
 from mindroom.history.runtime import (
@@ -26,11 +30,15 @@ from mindroom.history.summarizer import SummaryModel, summarize_chunk
 from mindroom.history.summary_call import CompactionSummaryOutputLimitError
 from mindroom.history.types import HistoryScope, HistoryScopeState, with_force_compaction
 from mindroom.llm.errors import ModelSafeguardRefusal
-from mindroom.llm.messages import Message
+from mindroom.llm.messages import Message, is_context_gauge_message
+from mindroom.llm.provider import ModelRequest, TokenCounter
 from mindroom.llm.usage import MessageMetrics
+from mindroom.providers.identity import model_identity
 from mindroom.providers.openai.responses import ResponsesAdapter
 from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.token_counting.counts import count
+from tests.agent_loop.helpers import collect, context, spec, toolkit
+from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.fakes.summary_model import summary_model
 from tests.history_helpers import (
     RecordingCompactionLifecycle,
@@ -54,7 +62,6 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.history.types import CompactionLifecycle, HistoryPreparationInputs
-    from mindroom.llm.provider import ModelRequest
 
 
 def _agent_inputs(config: Config) -> HistoryPreparationInputs:
@@ -173,6 +180,56 @@ async def test_history_sizing_allows_loop_progress(
     assert all(loop_progress)
     if stage in {"prepare", "finalize"}:
         assert session == original
+
+
+@pytest.mark.asyncio
+async def test_cold_tiered_meter_renders_with_loop_progress(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first request awaits rendered cliff headroom off-loop before it sends the meter."""
+    config, paths = _make_config(
+        tmp_path,
+        context_window=200_000,
+        defaults_compaction=CompactionConfig(threshold_tokens=140_000, reserve_tokens=1_000),
+    )
+    configured = config.models["default"]
+    configured.pricing = ModelPricing(
+        input=1,
+        output=1,
+        tiers=[ModelPricingTier(above_input_tokens=120_000, input=5, output=5)],
+    )
+    model = ScriptedModel(
+        [answer("Done.")], identity=model_identity(configured), token_counter=TokenCounter(estimate=len)
+    )
+    loop_progress: list[bool] = []
+    monkeypatch.setattr(model, "request_tokens", _noting_loop_progress(model.request_tokens, loop_progress))
+    hook = mid_turn_compaction_hook(
+        config=config,
+        runtime_paths=paths,
+        scope=HistoryScope(kind="agent", scope_id="test_agent"),
+        model_name="default",
+        model=model,
+        history_settings=config.resolve_scope("test_agent").history_settings,
+        storage=None,
+        replay_plan=None,
+        prompt_id=None,
+        lifecycle=None,
+        turn_recorder=None,
+    )
+    await collect(
+        run_agent(
+            spec(model, toolkit()),
+            [Message(role="user", content="a" * 110_000)],
+            ctx=context(),
+            hooks=LoopHooks(before_request=(hook,)),
+            request_template=ModelRequest(messages=()),
+            persist=None,
+        ),
+    )
+
+    (request,) = model.requests
+    meter = request.messages[-1]
+    assert is_context_gauge_message(meter)
+    assert "near &gt;120k" in meter.get_content_string()
+    assert loop_progress == [True, True]  # Cold sizing and the metered candidate.
 
 
 @pytest.mark.asyncio

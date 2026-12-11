@@ -58,7 +58,7 @@ from mindroom.llm.provider import (
 )
 from mindroom.llm.request_context import bind_request_headers
 from mindroom.llm.request_identity import is_v2_stamp, request_prefixes
-from mindroom.llm.usage import MessageMetrics, RunMetrics, TokenCounts
+from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics, TokenCounts
 from mindroom.loop_hooks import _prune_in_turn_tool_images_hook
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY, native_compaction_route
 from mindroom.providers.anthropic import messages as claude_messages
@@ -102,7 +102,6 @@ from tests.providers.golden_support import (
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.llm.usage import ProviderCall
     from mindroom.providers.anthropic.settings import ClaudeRouteKind
 
 # Sonnet 5.5, the model these tests default to, asks the Anthropic and Vertex routes to drop stale replayed thinking.
@@ -243,6 +242,8 @@ async def test_stream_reports_start_usage_deltas_tool_calls_and_the_finished_mes
     )
     assert isinstance(final_usage, UsageReported)
     assert final_usage.final is True
+    for report in (events[0], delta_usage, final_usage):
+        assert report.request_tokens == (report.usage.tokens,)
     assert isinstance(completed, TurnCompleted)
     assert completed.stop_reason == "tool_use"
     message = completed.message
@@ -2275,11 +2276,13 @@ async def test_native_compaction_sends_the_edit_and_replays_the_recorded_checkpo
 
 
 @pytest.mark.asyncio
-async def test_native_compaction_prices_each_iteration_live_and_at_completion(tmp_path: Path) -> None:
+@pytest.mark.parametrize("route", ["anthropic", "vertexai_claude"])
+async def test_native_compaction_prices_each_iteration_live_and_at_completion(tmp_path: Path, route: str) -> None:
     """Neither the 60,600-token nor the 2,050-token iteration crosses the tier on its own."""
     checkpoint = {"type": "compaction", "content": "Summary so far.", "encrypted_content": "opaque"}
     wire = Wire(sse_reply([checkpoint, {"type": "text", "text": "Done."}], usage=_COMPACTION_USAGE))
-    adapter = route_provider("anthropic", tmp_path, wire, extra_kwargs={"base_url": "https://openrouter.ai/api"})
+    options = {"base_url": "https://openrouter.ai/api"} if route == "anthropic" else {}
+    adapter = route_provider(route, tmp_path, wire, extra_kwargs=options)
     provider = pipeline_provider(adapter)
     attempts: list[ProviderCall] = []
     request = ModelRequest(
@@ -2288,7 +2291,7 @@ async def test_native_compaction_prices_each_iteration_live_and_at_completion(tm
         provider_call_sink=ProviderCallSink(record=attempts.append),
     )
     pricing = ModelPricing(input=1, output=0, tiers=[ModelPricingTier(above_input_tokens=62_000, input=5, output=0)])
-    model = ModelConfig(provider="anthropic", id=provider.identity.id, pricing=pricing)
+    model = ModelConfig(provider=route, id=provider.identity.id, pricing=pricing)
     prices = model_prices(Config(models={"default": model}))
 
     with isolated_provider_environment():
@@ -2309,6 +2312,19 @@ async def test_native_compaction_prices_each_iteration_live_and_at_completion(tm
         prices=prices,
     )
     assert (cost, unknown) == (pytest.approx(0.06265), False)
+
+    # Pre-tier snapshots kept the billed sum, but not the iteration boundaries.
+    (attempt,) = attempts
+    legacy = attempt.to_dict()
+    del legacy["request_tokens"]
+    cost, unknown, _ = price_run_usage(
+        RunMetrics(tokens=finished.message.metrics.tokens),
+        (ProviderCall.from_dict(legacy),),
+        model_provider=provider.identity.provider,
+        model_id=model.id,
+        prices=prices,
+    )
+    assert (cost, unknown) == (pytest.approx(0.06265), True)
 
 
 @pytest.mark.asyncio
@@ -2371,7 +2387,7 @@ async def test_direct_claude_compacts_without_streaming_or_reshaping_the_cached_
     await claude_turn(provider, request)
     events = await claude_events(provider, replace(request, compact_on_demand=True, on_send=shows))
     [reported] = [event for event in events if isinstance(event, UsageReported)]
-    assert reported.request_tokens is None  # A single billed iteration needs no breakdown.
+    assert reported.request_tokens == (reported.usage.tokens,)
     compacted = events[-1]
     assert isinstance(compacted, TurnCompleted)
     normal, compact = wire.body(0), wire.body(1)

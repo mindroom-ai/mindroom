@@ -5695,8 +5695,9 @@ async def test_chat_merges_a_context_meter_into_the_last_tool_result(
     assert result.content == content
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("separator_headroom", [0, 2])
-def test_chat_meter_cannot_cross_a_pricing_cliff_when_folded_into_tool_output(
+async def test_chat_meter_cannot_cross_a_pricing_cliff_when_folded_into_tool_output(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     separator_headroom: int,
@@ -5725,7 +5726,7 @@ def test_chat_meter_cannot_cross_a_pricing_cliff_when_folded_into_tool_output(
 
     metered = replace(request, messages=[*request.messages, expected])
     assert adapter.request_tokens(metered, start=start) - tail_tokens == text_tokens + 2
-    notice = context_gauge(
+    notice = await context_gauge(
         request,
         size,
         adapter,

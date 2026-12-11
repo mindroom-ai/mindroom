@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import dataclass, replace
 from html import unescape
@@ -73,7 +74,7 @@ class ContextMeterTelemetry:
     child_limits: ChildMeterLimits | None = None
 
 
-def context_gauge(
+async def context_gauge(
     request: ModelRequest,
     request_size: RequestSize,
     model: ModelProvider,
@@ -126,32 +127,24 @@ def context_gauge(
     )
     text = _METER_PREFIX + " | ".join(filter(None, parts))
     notice = runtime_enrichment_message(key=CONTEXT_GAUGE_KEY, text=text, event="notice")
-    if ceiling is not None and not _notice_fits(
-        request,
-        request_size,
-        model,
-        notice,
-        ceiling,
-        check_rendered=next_cliff is not None,
-    ):
-        return None
-    return notice
+    if ceiling is None:
+        return notice
+    if next_cliff is not None:
+        fits = await asyncio.to_thread(_rendered_notice_fits, request, request_size, model, notice, ceiling)
+    else:
+        fits = request_size.tokens + count(model.token_counter, notice.get_content_string(), upper_bound=True) <= ceiling
+    return notice if fits else None
 
 
-def _notice_fits(
+def _rendered_notice_fits(
     request: ModelRequest,
     size: RequestSize,
     model: ModelProvider,
     notice: Message,
     ceiling: int,
-    *,
-    check_rendered: bool,
 ) -> bool:
-    text = notice.get_content_string()
-    if not check_rendered:
-        return size.tokens + count(model.token_counter, text, upper_bound=True) <= ceiling
     # A cliff check needs the tokenizer: the rendered estimate otherwise falls back to characters / 4.
-    added = model.token_counter.estimate(text)
+    added = model.token_counter.estimate(notice.get_content_string())
     if added is None or size.tokens + added > ceiling:
         return False
     # Measure the candidate on the primary route so any separators or merged blocks are included.

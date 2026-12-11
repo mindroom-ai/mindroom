@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from time import time
 from typing import TYPE_CHECKING
@@ -57,17 +58,19 @@ def _meter(
     native: NativeCompactionReplay | None = None,
     pricing: ModelPricing | None = None,
 ) -> Message | None:
-    return context_gauge(
-        ModelRequest(messages=messages, native_compaction=native),
-        size,
-        model,
-        warn_trigger=warn,
-        fold_trigger=fold,
-        limit=limit,
-        session=None,
-        pricing=pricing,
-        telemetry=telemetry or (lambda: snapshot),
-        staged_input=staged_input,
+    return asyncio.run(
+        context_gauge(
+            ModelRequest(messages=messages, native_compaction=native),
+            size,
+            model,
+            warn_trigger=warn,
+            fold_trigger=fold,
+            limit=limit,
+            session=None,
+            pricing=pricing,
+            telemetry=telemetry or (lambda: snapshot),
+            staged_input=staged_input,
+        ),
     )
 
 

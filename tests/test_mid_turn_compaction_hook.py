@@ -516,8 +516,9 @@ async def test_gauge_rearms_only_when_a_responses_checkpoint_replaces_the_old_no
     assert (active.id != old.id) == (checkpoint == "active")
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("active", "notice_after"), [(True, False), (True, True), (False, False)])
-def test_omitted_gauge_suppresses_a_new_notice_only_after_the_active_native_checkpoint(
+async def test_omitted_gauge_suppresses_a_new_notice_only_after_the_active_native_checkpoint(
     *,
     active: bool,
     notice_after: bool,
@@ -534,7 +535,7 @@ def test_omitted_gauge_suppresses_a_new_notice_only_after_the_active_native_chec
         strip_encrypted_replay=not active,
     )
 
-    notice = context_gauge(
+    notice = await context_gauge(
         request,
         RequestSize(1200, reported=False),
         ScriptedModel([]),

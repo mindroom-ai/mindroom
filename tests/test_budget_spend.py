@@ -569,9 +569,13 @@ def test_monthly_spend_uses_supplied_rates_at_retained_request_boundaries(
         pytest.param("claude_code", 120_000, None, 0.12, True, id="claude-legacy"),
         pytest.param("github_copilot", 120_000, (60_000, 60_000), 0.12, False, id="copilot-split"),
         pytest.param("github_copilot", 120_000, None, 0.12, True, id="copilot-legacy"),
+        pytest.param("anthropic", 120_000, None, 0.12, True, id="anthropic-legacy"),
+        pytest.param("vertexai_claude", 120_000, None, 0.12, True, id="vertex-legacy"),
+        pytest.param("anthropic", 120_000, (120_000,), 0.60, False, id="anthropic-single"),
+        pytest.param("vertexai_claude", 120_000, (120_000,), 0.60, False, id="vertex-single"),
     ],
 )
-def test_retained_sdk_dispatch_keeps_billable_request_boundaries(
+def test_retained_dispatch_keeps_billable_request_boundaries(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     provider: str,
@@ -582,7 +586,7 @@ def test_retained_sdk_dispatch_keeps_billable_request_boundaries(
     partial: bool,
 ) -> None:
     config = _config()
-    sdk_model = ModelConfig(
+    model_config = ModelConfig(
         provider=provider,
         id="test-model",
         pricing=ModelPricing(
@@ -591,10 +595,16 @@ def test_retained_sdk_dispatch_keeps_billable_request_boundaries(
             tiers=[ModelPricingTier(above_input_tokens=100_000, input=5, output=0)],
         ),
     )
-    config.models["sdk"] = sdk_model
-    identity = model_identity(sdk_model)
+    config.models["dispatch"] = model_config
+    identity = model_identity(model_config)
     key = (identity.provider, identity.id)
-    run = _requested_run("sdk", (NOW, key, total_input))
+    run = _requested_run("dispatch", (NOW, key, total_input))
+    if known_inputs is None:
+        # Older sessions may have a dated snapshot but no attempts at all.
+        _wire(monkeypatch, {_source(): (run,)})
+        assert collect_monthly_spend(config, _paths(tmp_path), NOW, model_prices(config)).spend_usd == {
+            ALICE: pytest.approx(cost),
+        }
     call = ProviderCall(
         provider_attempt_id="dispatch",
         provider=key[0],

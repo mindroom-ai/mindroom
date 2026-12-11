@@ -36,8 +36,16 @@ logger = get_logger(__name__)
 
 type _Rates = tuple[float, float, float, float]
 
-# These SDKs could already bundle multiple requests in old dispatches and assistant snapshots.
-_SDK_AGGREGATE_PROVIDERS = frozenset(ROUTE_PROVIDERS[route] for route in ("claude_code", "github_copilot"))
+# LEGACY_COMPAT: Some providers could bill several requests per dispatch without recording their boundaries.
+# Legacy format: A provider attempt or dated usage snapshot holds the sum of SDK requests or native-compaction
+# iterations, but no request_tokens. The counters do not establish that the dispatch was a single request.
+# Last legacy release: v2026.12.375 (replacement: tiered pricing records explicit billable request groups).
+# Handling: Price unsplit totals at the aggregate lower bound for these routes.
+# Coverage: tests/providers/test_anthropic_family_behavior.py;
+#   tests/test_budget_spend.py::test_retained_dispatch_keeps_billable_request_boundaries.
+_POSSIBLY_AGGREGATE_PROVIDERS = frozenset(
+    ROUTE_PROVIDERS[route] for route in ("claude_code", "github_copilot", "anthropic", "vertexai_claude")
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,7 +95,7 @@ def request_token_groups(
 ) -> tuple[tuple[TokenCounts, bool], ...]:
     """Separate known billable requests (True) from any aggregate remainder (False)."""
     if requests is None:
-        return ((totals, provider not in _SDK_AGGREGATE_PROVIDERS),)
+        return ((totals, provider not in _POSSIBLY_AGGREGATE_PROVIDERS),)
     remainder = totals - sum(requests, TokenCounts())
     if any(count < 0 for count in remainder.to_dict().values()):
         return ((totals, False),)

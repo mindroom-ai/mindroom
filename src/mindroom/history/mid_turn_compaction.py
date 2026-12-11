@@ -242,7 +242,7 @@ class _MidTurnCompaction:
         priced = model_prices(self.config).get((identity.provider, identity.id))
         return priced.pricing if priced is not None else None
 
-    def maybe_emit_gauge(
+    async def maybe_emit_gauge(
         self,
         state: LoopState,
         request: ModelRequest,
@@ -252,7 +252,7 @@ class _MidTurnCompaction:
         fold_trigger: int | None = None,
         limit: int | None,
     ) -> None:
-        notice = context_gauge(
+        notice = await context_gauge(
             request,
             size,
             self.model,
@@ -454,7 +454,7 @@ async def _size_request_if_compaction_due(
     warning = plan.trigger_tokens
     if (native := request.native_compaction) is not None and native.threshold is not None:
         warning = native.threshold
-    compaction.maybe_emit_gauge(
+    await compaction.maybe_emit_gauge(
         state,
         request,
         request_size,
@@ -482,7 +482,7 @@ async def _maybe_emit_meter_without_full_size(
         return
     size = await asyncio.to_thread(compaction._sizer.size_from_anchor, request)
     if size is not None:
-        compaction.maybe_emit_gauge(state, request, size, limit=limit)
+        await compaction.maybe_emit_gauge(state, request, size, limit=limit)
 
 
 async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> None:
