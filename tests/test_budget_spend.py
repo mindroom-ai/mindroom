@@ -373,6 +373,18 @@ def test_spend_charges_a_resumed_run_for_its_requests_this_month(
         run.status = RunStatus.completed
         run.messages = [*run.messages, request(resumed)]
         run.metrics = metrics(2_000_000)
+        # Only the resumed leg recorded attempts; the dated request rows still cover both legs.
+        run.provider_calls = [
+            ProviderCall(
+                provider_attempt_id="resumed-attempt",
+                provider=model.provider,
+                model_id=model.id,
+                outcome="completed",
+                started_at=resumed,
+                duration_ms=1,
+                tokens=TokenCounts(input_tokens=1_000_000, total_tokens=1_000_000),
+            ),
+        ]
         clock.setattr("mindroom.session_storage.store.time", lambda: resumed)
         persist_runs(storage, session, run)
 

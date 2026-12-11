@@ -28,9 +28,6 @@ __all__ = [
     "model_prices",
     "price_provider_calls",
     "price_run_usage",
-    "prompt_input_tokens",
-    "run_cost_summary",
-    "run_cost_usd",
 ]
 
 logger = get_logger(__name__)
@@ -44,7 +41,7 @@ class PricedModel:
     input_includes_cache: bool
 
 
-def prompt_input_tokens(totals: TokenCounts, priced: PricedModel) -> int:
+def _prompt_input_tokens(totals: TokenCounts, priced: PricedModel) -> int:
     """Return prompt input including cache, independent of the provider's usage convention."""
     if priced.input_includes_cache:
         return totals.input_tokens
@@ -53,21 +50,21 @@ def prompt_input_tokens(totals: TokenCounts, priced: PricedModel) -> int:
 
 def cost_usd(totals: TokenCounts, priced: PricedModel) -> float:
     """Price one request in full at its prompt-length tier."""
-    rates = priced.pricing.rates_for_input_tokens(prompt_input_tokens(totals, priced))
+    rates = priced.pricing.rates_for_input_tokens(_prompt_input_tokens(totals, priced))
     return _cost_at_rates(totals, priced, rates)
 
 
 def aggregate_cost_usd(totals: TokenCounts, priced: PricedModel) -> tuple[float, bool]:
     """Estimate combined usage at base rates, and report whether every request must fit the base tier."""
     threshold = priced.pricing.first_tier_tokens
-    exact = threshold is None or prompt_input_tokens(totals, priced) <= threshold
+    exact = threshold is None or _prompt_input_tokens(totals, priced) <= threshold
     return _cost_at_rates(totals, priced, priced.pricing), exact
 
 
 def cache_savings_usd(totals: TokenCounts, priced: PricedModel, *, per_request: bool) -> float:
     """Return the net cache discount, compared to uncached input at the same rates."""
     rates = (
-        priced.pricing.rates_for_input_tokens(prompt_input_tokens(totals, priced)) if per_request else priced.pricing
+        priced.pricing.rates_for_input_tokens(_prompt_input_tokens(totals, priced)) if per_request else priced.pricing
     )
     return (
         totals.cache_read_tokens * (rates.input - rates.cache_read_price)
@@ -181,39 +178,6 @@ def price_provider_calls(
         unknown |= call_unknown
         priced_calls.append(call)
     return tuple(priced_calls), unknown
-
-
-def run_cost_usd(
-    metrics: RunMetrics | None,
-    *,
-    model_provider: str | None,
-    model_id: str | None,
-    prices: Mapping[tuple[str, str], PricedModel],
-) -> float | None:
-    """Return the USD cost of one run's usage, or None when none of it used a priced model.
-
-    Per-model details price every model the run used, such as team members on other models,
-    as budgets do; without them the run's usage counters are priced at the run's own model.
-    """
-    return run_cost_summary(metrics, model_provider=model_provider, model_id=model_id, prices=prices)[0]
-
-
-def run_cost_summary(
-    metrics: RunMetrics | None,
-    *,
-    model_provider: str | None,
-    model_id: str | None,
-    prices: Mapping[tuple[str, str], PricedModel],
-) -> tuple[float | None, bool]:
-    """Return the known spend and whether any billable run counters were not priced."""
-    cost, unknown, _ = price_run_usage(
-        metrics,
-        (),
-        model_provider=model_provider,
-        model_id=model_id,
-        prices=prices,
-    )
-    return cost, unknown
 
 
 def _metrics_by_model(

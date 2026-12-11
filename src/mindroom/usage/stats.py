@@ -476,11 +476,7 @@ class _DailyUsageAccumulator:
         *,
         source_path: str,
     ) -> None:
-        requests = (
-            _reconciled_provider_totals(run, models)
-            if run.provider_calls
-            else _reconciled_request_totals(run, totals, models)
-        )
+        requests = _reconciled_provider_totals(run, models) or _reconciled_request_totals(run, totals, models)
         if requests is not None:
             counted_models: set[tuple[str, str]] = set()
             for index, (created_at, model_key, request_totals) in enumerate(

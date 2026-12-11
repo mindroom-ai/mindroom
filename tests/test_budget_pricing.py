@@ -19,7 +19,6 @@ from mindroom.budgets.pricing import (
     format_cost_usd,
     model_prices,
     price_run_usage,
-    run_cost_usd,
 )
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing, ModelPricingTier
@@ -258,14 +257,15 @@ def test_openai_memory_extraction_is_priced_by_any_openai_entry_of_its_model(
     extraction = mem0_usage(calls)
     assert extraction is not None
 
-    cost = run_cost_usd(
+    cost, unknown, _ = price_run_usage(
         extraction.metrics,
+        (),
         model_provider=extraction.provider,
         model_id=extraction.model,
         prices=model_prices(config),
     )
 
-    assert cost == pytest.approx(0.2)
+    assert (cost, unknown) == (pytest.approx(0.2), False)
 
 
 @pytest.mark.parametrize(
@@ -291,28 +291,30 @@ def test_a_run_stored_under_a_per_api_provider_name_is_priced_at_its_route_entry
         details={"model": [ModelMetrics(tokens=TokenCounts(input_tokens=1_000_000), id=model_id, provider=stored)]},
     )
 
-    cost = run_cost_usd(
+    cost, unknown, _ = price_run_usage(
         metrics,
+        (),
         model_provider=None,
         model_id=None,
         prices=model_prices(config),
     )
 
-    assert cost == pytest.approx(1.0)
+    assert (cost, unknown) == (pytest.approx(1.0), False)
 
 
 _GPT_X = PricedModel(ModelPricing(input=2.0, output=8.0), input_includes_cache=True)
 
 
 def test_single_model_run_is_priced_from_usage() -> None:
-    cost = run_cost_usd(
+    cost, unknown, _ = price_run_usage(
         RunMetrics(tokens=TokenCounts(input_tokens=1_000_000, output_tokens=100_000, total_tokens=1_100_000)),
+        (),
         model_provider="OpenAI",
         model_id="gpt-x",
         prices={("OpenAI", "gpt-x"): _GPT_X},
     )
 
-    assert cost == pytest.approx(2.8)
+    assert (cost, unknown) == (pytest.approx(2.8), False)
 
 
 def test_team_details_are_priced_per_model() -> None:
@@ -331,9 +333,9 @@ def test_team_details_are_priced_per_model() -> None:
         ("P", "b"): PricedModel(ModelPricing(input=10, output=10), input_includes_cache=True),
     }
 
-    cost = run_cost_usd(metrics, model_provider="P", model_id="a", prices=prices)
+    cost, unknown, _ = price_run_usage(metrics, (), model_provider="P", model_id="a", prices=prices)
 
-    assert cost == pytest.approx(11.0)
+    assert (cost, unknown) == (pytest.approx(11.0), False)
 
 
 def test_summed_team_metrics_keep_each_member_model_priced() -> None:
@@ -351,7 +353,8 @@ def test_summed_team_metrics_keep_each_member_model_priced() -> None:
         ("P", "b"): PricedModel(ModelPricing(input=10, output=10), input_includes_cache=True),
     }
 
-    assert run_cost_usd(leader + member, model_provider="P", model_id="a", prices=prices) == pytest.approx(11.0)
+    cost, unknown, _ = price_run_usage(leader + member, (), model_provider="P", model_id="a", prices=prices)
+    assert (cost, unknown) == (pytest.approx(11.0), False)
 
 
 def test_partly_priced_details_charge_only_priced_models() -> None:
@@ -365,19 +368,20 @@ def test_partly_priced_details_charge_only_priced_models() -> None:
     )
     prices = {("P", "a"): PricedModel(ModelPricing(input=1, output=1), input_includes_cache=True)}
 
-    assert run_cost_usd(metrics, model_provider="P", model_id="a", prices=prices) == pytest.approx(1.0)
+    cost, unknown, _ = price_run_usage(metrics, (), model_provider="P", model_id="a", prices=prices)
+    assert (cost, unknown) == (pytest.approx(1.0), True)
 
 
 def test_unpriced_run_has_no_cost() -> None:
     metrics = RunMetrics(tokens=TokenCounts(input_tokens=1_000, output_tokens=10))
 
-    assert run_cost_usd(metrics, model_provider="Ollama", model_id="qwen", prices={}) is None
+    assert price_run_usage(metrics, (), model_provider="Ollama", model_id="qwen", prices={}) == (None, True, ())
 
 
 def test_run_without_usage_has_no_cost() -> None:
     prices = {("OpenAI", "gpt-x"): _GPT_X}
 
-    assert run_cost_usd(None, model_provider="OpenAI", model_id="gpt-x", prices=prices) is None
+    assert price_run_usage(None, (), model_provider="OpenAI", model_id="gpt-x", prices=prices) == (None, False, ())
 
 
 @pytest.mark.parametrize(

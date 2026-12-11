@@ -19,7 +19,7 @@ from mindroom.agent_loop.model_loop import EMPTY_REQUEST
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import AgentSpec, RunContext, UnstoredSession
 from mindroom.ai_run_metadata import build_ai_run_metadata_content
-from mindroom.budgets.pricing import model_prices, run_cost_usd
+from mindroom.budgets.pricing import model_prices, price_run_usage
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing, ReasoningConfig
@@ -403,12 +403,14 @@ async def test_failed_primary_and_answering_fallback_keep_separate_usage_and_cos
         ("OpenAI", "gpt-6-mini", 500_000),
     ]
     # Primary billed $5 (1M * $5/M) + fallback billed $0.50 (500k * $1/M) = $5.50.
-    assert run_cost_usd(
+    cost, _, _ = price_run_usage(
         record.metrics,
+        record.provider_calls,
         model_provider=record.model_provider,
         model_id=record.model,
         prices=model_prices(config),
-    ) == pytest.approx(5.5)
+    )
+    assert cost == pytest.approx(5.5)
 
 
 @pytest.mark.asyncio

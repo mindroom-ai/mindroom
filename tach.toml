@@ -17273,6 +17273,8 @@ visibility = ["mindroom.history.manual", "mindroom.history.summarizer"]
 [[modules]]
 path = "mindroom.history.mid_turn_compaction"
 depends_on = [
+    "mindroom.config.models",
+    "mindroom.providers.identity",
     "mindroom.budgets.pricing",
     "mindroom.budgets.run_budget",
     "mindroom.run_telemetry",

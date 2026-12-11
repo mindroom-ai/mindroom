@@ -18,7 +18,7 @@ import pytest_asyncio
 import mindroom.live_frames.subagents as subagents_module
 from mindroom.ai import TurnResult, ai_response, run_delegated_child_response
 from mindroom.approval import manager as approval_manager
-from mindroom.budgets.pricing import model_prices, run_cost_usd
+from mindroom.budgets.pricing import model_prices, price_run_usage
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.models import ModelConfig, ModelPricing
@@ -1119,8 +1119,9 @@ async def test_subagent_usage_prices_the_run_model(
     spent = RunMetrics()
     for request in requests:
         spent.add(request, model_id=answered_by.id, provider=answered_by.provider)
-    cost = run_cost_usd(
+    cost, unknown, _ = price_run_usage(
         spent,
+        (),
         model_provider=answered_by.provider,
         model_id=answered_by.id,
         prices=model_prices(config),
@@ -1130,7 +1131,7 @@ async def test_subagent_usage_prices_the_run_model(
         await ai_response(turn, paths, config)
 
     last = await seen.wait_for_status("completed")
-    assert cost == pytest.approx(150 * 1e-6 + 15 * 2e-6)
+    assert (cost, unknown) == (pytest.approx(150 * 1e-6 + 15 * 2e-6), False)
     assert last.usage == {"input_tokens": 150, "output_tokens": 15, "tool_calls": 1, "cost_usd": cost}
 
 

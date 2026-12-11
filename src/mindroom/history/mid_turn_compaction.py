@@ -18,6 +18,7 @@ from uuid import uuid4
 from mindroom.agent_loop.model_loop import SendRequest
 from mindroom.budgets.pricing import model_prices
 from mindroom.budgets.run_budget import current_run_cost_budget, current_wall_time_budget
+from mindroom.config.models import fallback_references
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.helper_usage import get_helper_usage_owner
 from mindroom.history.compaction import (
@@ -62,6 +63,7 @@ from mindroom.llm.messages import (
 )
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.logging_config import get_logger
+from mindroom.providers.identity import model_identity
 from mindroom.run_metadata_keys import (
     AI_RUN_METADATA_KEY,
     PRIOR_USAGE_BY_RUN_METADATA_KEY,
@@ -242,6 +244,21 @@ class _MidTurnCompaction:
         priced = model_prices(self.config).get((identity.provider, identity.id))
         return priced.pricing if priced is not None else None
 
+    @cached_property
+    def _has_tiered_fallback(self) -> bool:
+        models = self.config.models
+        if self.model_name not in models:
+            return False
+        prices = model_prices(self.config)
+        for name in fallback_references(models, self.model_name):
+            model = models[name]
+            if model.pricing is not None and model.pricing.tiers:
+                return True
+            identity = model_identity(model)
+            if (priced := prices.get((identity.provider, identity.id))) is not None and priced.pricing.tiers:
+                return True
+        return False
+
     def maybe_emit_gauge(
         self,
         state: LoopState,
@@ -252,6 +269,9 @@ class _MidTurnCompaction:
         fold_trigger: int | None = None,
         limit: int | None,
     ) -> None:
+        # Failover can render and size this request differently. Don't append a notice we can't price-check there.
+        if self._has_tiered_fallback:
+            return
         notice = context_gauge(
             request,
             size,
@@ -473,13 +493,17 @@ async def _maybe_emit_meter_without_full_size(
     limit: int | None,
 ) -> None:
     tiered = compaction._pricing is not None and compaction._pricing.tiers
-    if not state.record.model_calls or (
-        not tiered
-        and not should_emit_periodic_meter(
-            request,
-            compaction.model,
-            staged_input=bool(state.staged_message_ids),
-            since_last_meter=compaction.meter_elapsed(state),
+    if (
+        not state.record.model_calls
+        or compaction._has_tiered_fallback
+        or (
+            not tiered
+            and not should_emit_periodic_meter(
+                request,
+                compaction.model,
+                staged_input=bool(state.staged_message_ids),
+                since_last_meter=compaction.meter_elapsed(state),
+            )
         )
     ):
         return

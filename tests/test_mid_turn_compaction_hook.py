@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from functools import partial
+from html import unescape
 from time import monotonic
 from typing import TYPE_CHECKING
 
@@ -15,7 +17,7 @@ from mindroom.agent_loop.tools import PreparedTools
 from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.ai_run_metadata import with_prior_usage
 from mindroom.budgets.run_budget import RunCostBudget, WallTimeBudget, run_cost_budget_scope, wall_time_budget_scope
-from mindroom.config.models import CompactionConfig, ModelConfig, ModelPricing
+from mindroom.config.models import CompactionConfig, ModelConfig, ModelPricing, ModelPricingTier
 from mindroom.delegation.cost import SubagentCost, receive_subagent_cost, receiving_subagent_cost
 from mindroom.history import mid_turn_compaction
 from mindroom.history.context_gauge import context_gauge
@@ -26,7 +28,7 @@ from mindroom.history.request_size import RequestSize, RequestSizer
 from mindroom.history.summary_message import is_compaction_summary
 from mindroom.history.types import HistoryScope, ResolvedReplayPlan
 from mindroom.hooks.enrichment import runtime_enrichment_message
-from mindroom.llm.errors import ModelSafeguardRefusal
+from mindroom.llm.errors import QUOTA_EXHAUSTED, ModelSafeguardRefusal, RateLimited
 from mindroom.llm.messages import CONTEXT_GAUGE_KEY, Message, is_context_gauge_message
 from mindroom.llm.provider import DeferredTools, ModelRequest, NativeCompactionReplay, TurnCompleted
 from mindroom.llm.runs import RunRecord, TeamRunRecord
@@ -36,13 +38,14 @@ from mindroom.providers import registry as provider_registry
 from mindroom.providers.identity import model_identity
 from mindroom.providers.openai.responses_wire import ResponsesWire, request_replay, responses_request_kwargs
 from mindroom.providers.openai.settings import ResponsesSettings
+from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.run_storage import RunStorage
 from mindroom.run_telemetry import project_run_telemetry
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.runtime_context import live_config_context
 from tests.agent_loop.helpers import collect, context, spec, toolkit
-from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
 from tests.history_helpers import (
     BIG_TOOL,
@@ -604,6 +607,73 @@ async def test_auto_disabled_meter_requires_an_anchor_and_reports_the_budget_cou
     assert "[meter] ctx " in text
     assert " | step 4, 6/10 tools | 10m | $0.03" in text
     assert "(lim " not in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tiered_fallback", [True, False], ids=["tiered", "flat"])
+async def test_meter_does_not_push_a_fallback_over_its_lower_pricing_cliff(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    tiered_fallback: bool,
+) -> None:
+    """A notice that fits under the primary's cliff must not move a failover request over its own cliff."""
+    primary_tier = ModelPricingTier(above_input_tokens=2000, input=5, output=5)
+    primary_pricing = ModelPricing(input=1, output=1, tiers=[primary_tier])
+    fallback_pricing = ModelPricing(
+        input=1,
+        output=1,
+        tiers=[ModelPricingTier(above_input_tokens=1000, input=5, output=5)] if tiered_fallback else [],
+    )
+    config, paths = _make_config(
+        tmp_path,
+        defaults_compaction=CompactionConfig(enabled=False),
+        models={
+            "default": ModelConfig(provider="openai", id="primary", pricing=primary_pricing, fallbacks=["backup"]),
+            "backup": ModelConfig(provider="openai", id="backup", pricing=fallback_pricing),
+        },
+    )
+
+    async def fail() -> None:
+        msg = "quota exhausted"
+        raise RateLimited(msg, provider="OpenAI", code=QUOTA_EXHAUSTED)
+
+    primary = ScriptedModel(
+        [calls(tool_call("probe", "first"), metrics=usage(100, 1)), [Await(fail)]],
+        identity=model_identity(config.models["default"]),
+    )
+    fallback = ScriptedModel([answer("fallback answer")], identity=model_identity(config.models["backup"]))
+
+    def fallback_tokens(request: ModelRequest, *, start: int = 0) -> int:
+        return 1000 + sum(is_context_gauge_message(message) for message in request.messages[start:])
+
+    monkeypatch.setattr(fallback, "request_tokens", fallback_tokens)
+    monkeypatch.setattr(RequestSizer, "size_from_anchor", lambda *_args: RequestSize(tokens=1700, reported=True))
+    model = WrappedProvider(
+        primary,
+        partial(
+            fallback_stream,
+            model_name="default",
+            chain=(ChainModel("backup", 4000, lambda: fallback, "meter-backup"),),
+            cooldown_key="meter-primary",
+        ),
+    )
+    _, record = await collect(
+        run_agent(
+            spec(model, toolkit(probe)),
+            [Message(role="user", content="Try it.")],
+            ctx=context(),
+            hooks=LoopHooks(before_request=(_run_local_hook(config, paths, model),)),
+            persist=None,
+            request_template=EMPTY_REQUEST,
+        ),
+    )
+
+    assert record.content == "fallback answer"
+    [sent] = fallback.requests
+    assert fallback.request_tokens(sent) == (1000 if tiered_fallback else 1001)
+    if not tiered_fallback:
+        assert "near >2k (5x)" in unescape(sent.messages[-1].get_content_string())
 
 
 @pytest.mark.asyncio

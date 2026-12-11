@@ -22,7 +22,7 @@ from mindroom.budgets.monitor import (
     budget_model,
     budget_user_id,
 )
-from mindroom.budgets.pricing import model_prices, run_cost_usd
+from mindroom.budgets.pricing import model_prices, price_run_usage
 from mindroom.budgets.spend import SpendSnapshot, _UnpricedModelUsage
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
 from mindroom.config.auth import AuthorizationConfig
@@ -817,7 +817,9 @@ async def test_a_rescan_keeps_the_total_a_finished_reply_added(tmp_path: Path) -
             ],
         ),
     )
-    cost = run_cost_usd(metrics, model_provider=model.provider, model_id=model.id, prices=model_prices(config))
+    prices = model_prices(config)
+    cost, unknown, _ = price_run_usage(metrics, (), model_provider=model.provider, model_id=model.id, prices=prices)
+    assert not unknown
     monitor.response_finished(ALICE_BRIDGE, cost, OCTOBER)
     assert monitor._spend_usd(ALICE) == pytest.approx(8.0)
     first_scan = monitor.status().snapshot

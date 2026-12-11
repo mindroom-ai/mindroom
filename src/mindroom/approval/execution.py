@@ -110,6 +110,7 @@ if TYPE_CHECKING:
     from mindroom.llm.events import RunEvent
     from mindroom.llm.messages import Message
     from mindroom.llm.runs import AnyRunRecord, RunRequirement, ToolExecution
+    from mindroom.llm.usage import ProviderCall
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
     from mindroom.run_storage import RunStorage
     from mindroom.streaming import ProgressPublisher
@@ -586,6 +587,7 @@ async def _stream_continuation_turn(
     resume: TurnResume,
     subagent_cost: SubagentCost,
     turn_recorder: TurnRecorder | None = None,
+    carried_provider_calls: Sequence[ProviderCall] = (),
 ) -> CompletedApprovalRun | PausedAttempt:
     """Stream resumed work and any fresh attempts into the continued reply through the shared response driver.
 
@@ -607,15 +609,15 @@ async def _stream_continuation_turn(
             turn_recorder.telemetry.model_name = model_name
         note_reply_model(config, model_name)
 
+    telemetry = turn_recorder.telemetry if turn_recorder is not None else None
+    earlier_calls = telemetry.earlier_calls if telemetry is not None else ()
     stream = stream_agent_response(
         ctx,
         runtime_paths,
         config,
         sinks=TurnSinks(
             turn_recorder=turn_recorder,
-            prior_provider_calls=(
-                turn_recorder.telemetry.earlier_calls if turn_recorder is not None and turn_recorder.telemetry else ()
-            ),
+            prior_provider_calls=(*earlier_calls, *carried_provider_calls),
             run_metadata_collector=run_metadata,
             on_completed=completed.append,
             on_model_resolved=note_resolved_model,
@@ -905,6 +907,7 @@ class AgentApprovalExecution:
                                 progress=progress,
                                 subagent_cost=subagent_cost,
                                 turn_recorder=turn_recorder,
+                                carried_provider_calls=persisted.provider_calls,
                             )
                     # The resume itself refuses decisions that do not cover the waiting calls exactly; this binds each
                     # approval to the toolkit it was granted for before the agent's tools are reached.
