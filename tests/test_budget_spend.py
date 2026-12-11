@@ -626,8 +626,7 @@ def test_retained_dispatch_keeps_billable_request_boundaries(
     assert model.cost_usd == pytest.approx(cost)
     assert collect_monthly_spend(config, paths, NOW, model_prices(config)).spend_usd == {ALICE: pytest.approx(cost)}
     report = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True)
-    expected_inputs = () if partial else known_inputs
-    assert tuple(request.totals.input_tokens for request in report.request_breakdown) == expected_inputs
+    assert tuple(request.totals.input_tokens for request in report.request_breakdown) == (known_inputs or ())
     assert report.request_coverage is not None
     assert report.request_coverage.unavailable_sources == int(partial)
 

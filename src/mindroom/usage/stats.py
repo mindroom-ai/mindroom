@@ -566,22 +566,22 @@ class _RequestUsageAccumulator:
             if requests is None:
                 self.unavailable_sources.add(row.source.path_label)
                 continue
-            groups = [(request, tokens, exact) for request in requests for tokens, exact in request.groups()]
-            if any(not exact for _, _, exact in groups):
-                self.unavailable_sources.add(row.source.path_label)
-                continue
-            self.requests.extend(
-                UsageRequestBreakdownRow(
-                    entity=entity,
-                    user_id=run.requester_id,
-                    model_provider=request.model_key[0],
-                    model=request.model_key[1],
-                    kind=run.kind,
-                    created_at=request.created_at,
-                    totals=tokens,
-                )
-                for request, tokens, _ in groups
-            )
+            for request in requests:
+                for tokens, per_request in request.groups():
+                    if not per_request:
+                        self.unavailable_sources.add(row.source.path_label)
+                        continue
+                    self.requests.append(
+                        UsageRequestBreakdownRow(
+                            entity=entity,
+                            user_id=run.requester_id,
+                            model_provider=request.model_key[0],
+                            model=request.model_key[1],
+                            kind=run.kind,
+                            created_at=request.created_at,
+                            totals=tokens,
+                        ),
+                    )
 
     def rows(self) -> tuple[UsageRequestBreakdownRow, ...]:
         """Return stable chronological request facts without exposing storage ordering."""
