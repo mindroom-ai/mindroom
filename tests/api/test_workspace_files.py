@@ -639,8 +639,8 @@ def test_minting_requires_a_session_room_and_confined_regular_file(client: _Clie
         ("@outsider:localhost", "ok", 403),
         (CAROL, "ok", 403),
         (BOB, "absent", 404),
-        (BOB, "folder", 403),
-        (BOB, "pipe", 403),
+        (BOB, "folder", 400),
+        (BOB, "pipe", 400),
         (BOB, "out", 403),
         (BOB, "", 400),
         (BOB, "../outside", 400),
@@ -665,7 +665,8 @@ def test_minting_requires_a_session_room_and_confined_regular_file(client: _Clie
         ("GET", "items=0-10", 200, 0, None),
         ("GET", "bytes=0-10, 20-30", 200, 0, None),
         ("HEAD", None, 200, 0, None),
-        ("HEAD", "bytes=1024-70000", 206, 1024, 70001),
+        ("HEAD", "bytes=1024-70000", 200, 0, None),
+        ("HEAD", "bytes=999999-", 200, 0, None),
     ],
 )
 def test_raw_streaming_ranges(
@@ -696,20 +697,25 @@ def test_raw_streaming_ranges(
     } | ({"content-range": f"bytes {first}-{end - 1}/{len(payload)}"} if status == 206 else {})
 
 
-@pytest.mark.parametrize(
-    ("method", "header"),
-    [
-        ("GET", "bytes=999999-"),
-        ("GET", "bytes=50-10"),
-        ("GET", "bytes=abc"),
-        ("HEAD", "bytes=999999-"),
-    ],
-)
-def test_raw_unsatisfiable(client: _Client, raw_video: tuple[bytes, str], method: str, header: str) -> None:
-    """Both methods advertise the full file size with 416 and no body."""
+def test_raw_if_range_without_a_validator_serves_the_full_file(client: _Client, raw_video: tuple[bytes, str]) -> None:
+    """If-Range cannot match because raw responses have no validators."""
+    payload, ticket = raw_video
+    result = client.http.get(
+        client._url("coder", "raw"),
+        params={"ticket": ticket},
+        headers={"Range": "bytes=0-1023", "If-Range": '"unknown-etag"'},
+    )
+    assert (result.status_code, result.content) == (200, payload)
+    assert result.headers["content-length"] == str(len(payload))
+    assert "content-range" not in result.headers
+
+
+@pytest.mark.parametrize("header", ["bytes=999999-", "bytes=50-10", "bytes=abc"])
+def test_raw_unsatisfiable(client: _Client, raw_video: tuple[bytes, str], header: str) -> None:
+    """An unsatisfiable GET advertises the full file size with 416 and no body."""
     payload, ticket = raw_video
     url = client._url("coder", "raw")
-    result = client.http.request(method, url, params={"ticket": ticket}, headers={"Range": header})
+    result = client.http.get(url, params={"ticket": ticket}, headers={"Range": header})
     assert (result.status_code, result.content) == (416, b"")
     assert dict(result.headers) == _RAW_HEADERS | {"content-range": f"bytes */{len(payload)}", "content-length": "0"}
 
@@ -737,12 +743,8 @@ def test_raw_has_no_json_size_cap(client: _Client, raw_root: Path) -> None:
     assert client.get(BOB, "coder", "file", path="large.mp4").status_code == 413
 
 
-def test_raw_refuses_missing_tampered_and_mis_scoped_tickets(
-    client: _Client,
-    raw_video: tuple[bytes, str],
-    tmp_path: Path,
-) -> None:
-    """Only this app's ticket for this room and agent authorizes a fetch, regardless of a session header."""
+def test_raw_refuses_missing_tampered_and_mis_scoped_tickets(client: _Client, raw_video: tuple[bytes, str]) -> None:
+    """Only an authentic ticket for this room and agent authorizes a fetch, regardless of a session header."""
     _, ticket = raw_video
     url = client._url("coder", "raw")
     prefix, signature = ticket.rsplit(".", 1)
@@ -751,8 +753,6 @@ def test_raw_refuses_missing_tampered_and_mis_scoped_tickets(
     assert client.http.get(url, params={"ticket": tampered}).status_code == 401
     for wrong_url in (url.replace(ROOM, "!other:localhost"), client._url("notes", "raw")):
         assert client.http.get(wrong_url, params={"ticket": ticket}).status_code == 403
-    other = _Client(_room(tmp_path / "other-app", _agents()))
-    assert other.http.get(other._url("coder", "raw"), params={"ticket": ticket}).status_code == 401
 
 
 @pytest.mark.parametrize("revocation", ["room", "workspace", "path"])
@@ -777,6 +777,37 @@ def test_raw_checks_live_access(
     assert client.http.get(client._url("coder", "raw"), params={"ticket": ticket}).status_code == 403
 
 
+@pytest.mark.parametrize("replace_parent", [False, True], ids=["file", "parent"])
+def test_raw_rejects_an_internal_link_replacing_the_signed_path(
+    client: _Client,
+    raw_root: Path,
+    replace_parent: bool,
+) -> None:
+    """A ticket cannot follow a new link, even to another file inside the same workspace."""
+    signed = raw_root / "signed" / "demo.mp4"
+    other = raw_root / "other" / "demo.mp4"
+    signed.parent.mkdir()
+    other.parent.mkdir()
+    signed.write_bytes(_MP4)
+    other.write_bytes(b"another file")
+    ticket = _raw_ticket(client, "signed/demo.mp4")
+    replaced, target = (signed.parent, other.parent) if replace_parent else (signed, other)
+    replaced.rename(raw_root / "old")
+    replaced.symlink_to(target, target_is_directory=replace_parent)
+
+    result = client.http.get(client._url("coder", "raw"), params={"ticket": ticket})
+    assert result.status_code == 403
+    assert result.json() == {"detail": "The signed file path was replaced by a link."}
+
+
+@pytest.mark.parametrize("path", ["../file", "/file", "", ".", "file\0"])
+def test_reopen_raw_file_rejects_invalid_canonical_paths(tmp_path: Path, path: str) -> None:
+    """Only a nonempty, relative POSIX path is eligible for ticket redemption."""
+    with pytest.raises(HTTPException) as invalid:
+        operations.reopen_raw_file(tmp_path, path)
+    assert invalid.value.status_code == 400
+
+
 @pytest.mark.parametrize(
     ("filename", "payload"),
     [
@@ -784,10 +815,11 @@ def test_raw_checks_live_access(
         ("page.html", b"<html></html>"),
         ("icon.svg", b'<svg xmlns="http://www.w3.org/2000/svg"/>'),
         ("module.js", b"console.log('hello')"),
+        ("clip.webm", b"\x1a\x45\xdf\xa3\x81\x00"),
     ],
 )
-def test_raw_never_serves_active_content_inline(client: _Client, raw_root: Path, filename: str, payload: bytes) -> None:
-    """Both active extensions and HTML disguised as a video download with inert metadata."""
+def test_raw_downloads_unrecognized_content(client: _Client, raw_root: Path, filename: str, payload: bytes) -> None:
+    """Active content and files without a recognized media signature download with inert metadata."""
     (raw_root / filename).write_bytes(payload)
     response = client.http.get(client._url("coder", "raw"), params={"ticket": _raw_ticket(client, filename)})
     assert (response.status_code, response.content) == (200, payload)
@@ -848,12 +880,14 @@ def test_raw_ticket_format_and_claim_validation() -> None:
 
 
 def test_byte_range_parser_validates_ascii_and_handles_large_decimal_offsets() -> None:
-    """Do not parse Unicode digits, and do not overflow or reject valid large ends and suffixes."""
+    """Clamp ordinary oversize bounds while rejecting malformed or excessively long integers."""
     huge = "9" * 5000
     assert raw.parse_byte_range("  ", 5) is None
-    assert raw.parse_byte_range(f"bytes=0002-{huge}", 5) == raw.ByteRange(2, 4)
-    assert raw.parse_byte_range(f"bytes=-{huge}", 5) == raw.ByteRange(0, 4)
-    for header in ("bytes=-", "bytes=1-2-3", "bytes=\uff12-", "bytes=-0", f"bytes={huge}-"):
+    assert raw.parse_byte_range("bytes=0002-999999", 5) == raw.ByteRange(2, 4)
+    assert raw.parse_byte_range("bytes=-999999", 5) == raw.ByteRange(0, 4)
+    malformed = ("bytes=-", "bytes=1-2-3", "bytes=\uff12-", "bytes=-0")
+    oversized = (f"bytes={huge}-", f"bytes=2-{huge}", f"bytes=-{huge}")
+    for header in (*malformed, *oversized):
         with pytest.raises(raw.UnsatisfiableRangeError) as invalid:
             raw.parse_byte_range(header, 5)
         assert invalid.value.size == 5
@@ -871,7 +905,7 @@ def test_byte_range_parser_validates_ascii_and_handles_large_decimal_offsets() -
         ("a.m4a", b"\x00\x00\x00\x10ftypmif1" + bytes(4), "application/octet-stream"),
         ("a.bin", b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm", "video/webm"),
         ("a.weba", b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm", "audio/webm"),
-        ("a.webm", b"\x1a\x45\xdf\xa3\x81\x00", "video/webm"),
+        ("a.webm", b"\x1a\x45\xdf\xa3\x81\x00", "application/octet-stream"),
         ("a.webm", b"\x1a\x45\xdf\xa3<?xml version='1.0'?>", "application/octet-stream"),
         ("a.bin", b"OggS\0\x80theora", "video/ogg"),
         ("a.ogv", b"OggS", "video/ogg"),

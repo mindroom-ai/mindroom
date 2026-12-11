@@ -109,12 +109,6 @@ class UnsatisfiableRangeError(ValueError):
         self.size = size
 
 
-def _bounded_decimal(digits: str, size: int) -> int:
-    # Byte offsets need only distinguish values up to size, even for thousands of digits.
-    significant = digits.lstrip("0")
-    return size if len(significant) > len(str(size)) else min(int(significant or "0"), size)
-
-
 def parse_byte_range(header: str | None, size: int) -> ByteRange | None:
     """Parse one byte range; ignore other units and multiple ranges instead of serving multipart responses."""
     value = (header or "").strip()
@@ -124,8 +118,13 @@ def parse_byte_range(header: str | None, size: int) -> ByteRange | None:
     if match is None or size == 0:
         raise UnsatisfiableRangeError(size)
     first, last = match.groups()
-    start = _bounded_decimal(first, size) if first else size - _bounded_decimal(last, size)
-    end = min(size - 1, _bounded_decimal(last, size)) if first and last else size - 1
+    end = size - 1
+    try:
+        start = int(first) if first else max(0, size - int(last))
+        if first and last:
+            end = min(end, int(last))
+    except ValueError:
+        raise UnsatisfiableRangeError(size) from None
     if start > end:
         raise UnsatisfiableRangeError(size)
     return ByteRange(start, end)
@@ -175,11 +174,8 @@ def _mpeg_frame(head: bytes) -> bool:
 def _container_type(head: bytes, suffix: str) -> str | None:
     if len(head) >= 12 and head[4:8] == b"ftyp":
         return _mp4_type(head, suffix)
-    if head.startswith(b"\x1a\x45\xdf\xa3"):
-        if b"\x42\x82\x84webm" in head:  # DocType element, four-byte value
-            return "audio/webm" if suffix == ".weba" else "video/webm"
-        if suffix == ".webm" and re.search(rb"<\s*[a-z!?/]", head, re.IGNORECASE) is None:
-            return "video/webm"
+    if head.startswith(b"\x1a\x45\xdf\xa3") and b"\x42\x82\x84webm" in head:  # WebM DocType element
+        return "audio/webm" if suffix == ".weba" else "video/webm"
     if head.startswith(b"OggS"):
         return "video/ogg" if suffix == ".ogv" or b"\x80theora" in head else "audio/ogg"
     if head.startswith(b"RIFF"):

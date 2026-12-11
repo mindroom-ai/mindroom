@@ -266,7 +266,7 @@ def _refuse_credential_place(*paths: PurePath) -> None:
 
 
 @contextmanager
-def _refusals(*, non_regular_status: int = 400) -> Iterator[None]:
+def _refusals() -> Iterator[None]:
     """Answer a filesystem error, or a link swapped in meanwhile, with its HTTP status."""
     try:
         yield
@@ -277,7 +277,7 @@ def _refusals(*, non_regular_status: int = 400) -> Iterator[None]:
     except FileExistsError:
         raise HTTPException(409, "Something is already there.") from None
     except ValueError:
-        raise HTTPException(non_regular_status, _NOT_A_FILE) from None
+        raise HTTPException(400, _NOT_A_FILE) from None
     except OSError as error:
         raise HTTPException(403, f"That can't be done here: {error.strerror}.") from None
 
@@ -365,9 +365,8 @@ def _open_regular(found: _Found) -> int:
     return descriptor
 
 
-def _open_raw_file(root: Path, path: PurePosixPath) -> OpenedRawFile:
-    found = _find(root, path)
-    with _refusals(non_regular_status=403):
+def _open_raw_file(found: _Found) -> OpenedRawFile:
+    with _refusals():
         fd = _open_regular(found)
         try:
             return OpenedRawFile(fd, os.fstat(fd).st_size, found.relative.as_posix(), found.relative.name)
@@ -378,15 +377,18 @@ def _open_raw_file(root: Path, path: PurePosixPath) -> OpenedRawFile:
 
 def open_raw_file(root: Path, raw_path: str) -> OpenedRawFile:
     """Open a client-named workspace file for streaming without the JSON read's size cap."""
-    return _open_raw_file(root, _relative(raw_path))
+    return _open_raw_file(_find(root, _relative(raw_path)))
 
 
 def reopen_raw_file(root: Path, canonical_path: str) -> OpenedRawFile:
     """Open a signed canonical path, whose POSIX names may contain literal tildes or backslashes."""
     path = PurePosixPath(canonical_path)
-    if path.is_absolute() or ".." in path.parts or "\0" in canonical_path:
+    if not path.parts or path.is_absolute() or ".." in path.parts or "\0" in canonical_path:
         raise HTTPException(400, "Expected a relative workspace path.")
-    return _open_raw_file(root, path)
+    found = _find(root, path)
+    if found.relative.as_posix() != canonical_path:
+        raise HTTPException(403, "The signed file path was replaced by a link.")
+    return _open_raw_file(found)
 
 
 def _read(found: _Found) -> tuple[bytes, os.stat_result]:

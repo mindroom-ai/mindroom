@@ -13,11 +13,9 @@ import asyncio
 import base64
 import os
 import secrets
-import threading
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Literal, Self
-from weakref import WeakKeyDictionary
 
 from anyio import CancelScope
 from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -58,15 +56,7 @@ __all__ = [
 router = APIRouter(prefix="/api/rooms/{room_id}", tags=["workspace-files"])
 
 _Room = Annotated[RoomReader, Depends(require_room_reader)]
-_SIGNING_KEYS: WeakKeyDictionary[object, bytes] = WeakKeyDictionary()
-_SIGNING_LOCK = threading.Lock()
-
-
-def _signing_key(request: Request) -> bytes:
-    with _SIGNING_LOCK:
-        if (key := _SIGNING_KEYS.get(request.app)) is None:
-            key = _SIGNING_KEYS[request.app] = secrets.token_bytes(32)
-        return key
+_RAW_TICKET_KEY = secrets.token_bytes(32)
 
 
 @dataclass(frozen=True)
@@ -203,7 +193,6 @@ async def _open_raw(
 
 @router.post("/agents/{agent_user_id}/workspace/raw-ticket")
 async def create_raw_ticket(
-    request: Request,
     response: Response,
     room: _Room,
     room_id: str,
@@ -215,7 +204,7 @@ async def create_raw_ticket(
     opened = await _open_raw(operations.open_raw_file, workspace.root, body.path)
     try:
         ticket, expires_at = raw.sign_raw_ticket(
-            _signing_key(request),
+            _RAW_TICKET_KEY,
             user_id=room.user.user_id,
             room_id=room_id,
             agent_user_id=agent_user_id,
@@ -256,7 +245,7 @@ async def read_raw_file(request: Request, room_id: str, agent_user_id: str, tick
     if not ticket:
         raise HTTPException(401, "A raw file ticket is required.")
     try:
-        claims = raw.verify_raw_ticket(_signing_key(request), ticket)
+        claims = raw.verify_raw_ticket(_RAW_TICKET_KEY, ticket)
     except raw.InvalidRawTicketError:
         raise HTTPException(401, "The raw file ticket is invalid or expired.") from None
     if (claims.room_id, claims.agent_user_id) != (room_id, agent_user_id):
@@ -272,17 +261,19 @@ async def read_raw_file(request: Request, room_id: str, agent_user_id: str, tick
             "Referrer-Policy": "no-referrer",
             "Accept-Ranges": "bytes",
         }
-        head = await _file_io(os.pread, opened.fd, 4096, 0)
-        try:
-            byte_range = raw.parse_byte_range(request.headers.get("range"), opened.size)
-        except raw.UnsatisfiableRangeError:
-            headers.update({"Content-Range": f"bytes */{opened.size}", "Content-Length": "0"})
-            return Response(status_code=416, headers=headers)
         start, end, status = 0, opened.size - 1, 200
-        if byte_range is not None:
-            start, end, status = byte_range.start, byte_range.end, 206
-            headers["Content-Range"] = f"bytes {start}-{end}/{opened.size}"
+        # Range is for GET only, and this route has no validators that could match If-Range.
+        if request.method == "GET" and "if-range" not in request.headers:
+            try:
+                byte_range = raw.parse_byte_range(request.headers.get("range"), opened.size)
+            except raw.UnsatisfiableRangeError:
+                headers.update({"Content-Range": f"bytes */{opened.size}", "Content-Length": "0"})
+                return Response(status_code=416, headers=headers)
+            if byte_range is not None:
+                start, end, status = byte_range.start, byte_range.end, 206
+                headers["Content-Range"] = f"bytes {start}-{end}/{opened.size}"
         length = end - start + 1
+        head = await _file_io(os.pread, opened.fd, 4096, 0)
         media_type, disposition = raw.sniff_safe_media(opened.name, head)
         headers["Content-Type"] = media_type
         headers["Content-Disposition"] = raw.content_disposition(disposition, opened.name)
