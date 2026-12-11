@@ -11,6 +11,7 @@ __all__ = [
     "DURABLE_DELIVERY_ID_KEY",
     "EDIT_REPLACEMENT_ONLY_CONTENT_KEYS",
     "INLINE_MEDIA_CONTENT_KEY",
+    "MEMBER_NOTIFICATION_CONTENT_KEY",
     "NONTERMINAL_STREAM_STATUSES",
     "NON_TURN_META_NOTICE_CONTENT_KEYS",
     "REASONING_CONTENT_KEY",
@@ -150,6 +151,8 @@ COMPACTIONS_CONTENT_KEY = "io.mindroom.compactions"
 SKILL_REVIEW_NOTICE_CONTENT_KEY = "io.mindroom.skill_review"
 TODO_POKE_CONTENT_KEY = "io.mindroom.todo_poke"
 UI_ACTION_CONTENT_KEY = "io.mindroom.ui_action"
+# A push-capable message for people, visible in context but never dispatched as work.
+MEMBER_NOTIFICATION_CONTENT_KEY = "io.mindroom.member_notification"
 # MindRoom runtime meta notices that are never conversation turns (excludes thread summaries).
 NON_TURN_META_NOTICE_CONTENT_KEYS = (
     COMPACTION_NOTICE_CONTENT_KEY,

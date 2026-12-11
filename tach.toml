@@ -14843,6 +14843,8 @@ depends_on = [
     "mindroom.runtime_env_policy",
     "mindroom.steward_duties",
     "mindroom.terminal.resolution",
+    "mindroom.matrix_content_keys",
+    "mindroom.reactive_triggers.matching",
 ]
 
 [[interfaces]]
@@ -17779,6 +17781,7 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.requester_identity",
     "mindroom.turn_restrictions",
+    "mindroom.matrix_content_keys",
 ]
 
 [[modules]]

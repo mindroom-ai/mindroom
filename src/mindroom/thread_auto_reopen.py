@@ -6,7 +6,12 @@ from typing import TYPE_CHECKING, cast
 
 from mindroom.constants import VISIBLE_ROUTER_VOICE_ECHO_KEY
 from mindroom.event_journal.projection import replacement_target, thread_root
-from mindroom.matrix_content_keys import NONTERMINAL_STREAM_STATUSES, RESOLVED_IN_TURN_KEY, STREAM_STATUS_KEY
+from mindroom.matrix_content_keys import (
+    MEMBER_NOTIFICATION_CONTENT_KEY,
+    NONTERMINAL_STREAM_STATUSES,
+    RESOLVED_IN_TURN_KEY,
+    STREAM_STATUS_KEY,
+)
 from mindroom.thread_snooze import THREAD_SNOOZE_CONTENT_KEY
 
 if TYPE_CHECKING:
@@ -83,6 +88,7 @@ def extract_auto_reopen_reply(
         THREAD_SNOOZE_CONTENT_KEY in content
         or content.get(RESOLVED_IN_TURN_KEY) is True
         or content.get(VISIBLE_ROUTER_VOICE_ECHO_KEY) is True
+        or content.get(MEMBER_NOTIFICATION_CONTENT_KEY) is True
     ) and is_managed():
         return None
     if not _qualifies_event_kind(source.get("type"), content, is_managed):

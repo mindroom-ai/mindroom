@@ -1350,15 +1350,21 @@ async def ask(body: Ask, messenger: Annotated[RoomMessenger, Depends(require_roo
 | `user` | The caller's `ClientUser` |
 | `await notice(text, *, thread_id=None, content=None)` | Posts `text` as an `m.notice` from a MindRoom account in the room, which mentions no one, acts for no one, and no agent answers; it checks no power level, so the route decides who may have MindRoom post |
 | `await relay(text, *, mentions, thread_id=None, content=None)` | Posts `text` for the caller as the first agent or team in `mentions`, below a line `Sent for <their Matrix ID>:`, mentioning exactly the agents and teams whose Matrix IDs `mentions` lists; each one, the one that posts included, answers the caller, and only if its access rules admit the caller |
+| `await notify_members(text, *, mentions, thread_id=None, content=None)` | Posts a push-capable `m.text` from a MindRoom account in the room, with `m.mentions.user_ids` set to exactly the named people; it neither attributes the message to the caller (`com.mindroom.original_sender`) nor adds a `Sent for` prefix |
 
-Both return the message's event ID, and post in the thread `thread_id` names, else in the room's timeline.
+All three return the message's event ID, and post in the thread `thread_id` names, else in the room's timeline.
 `content` adds namespaced keys of the plugin's own to the message, such as a card under one of its [reserved namespaces](#reserved-namespaces).
 It answers 400 and sends nothing when `content` sets a key of Matrix's own, one without a namespace such as `body` or `msgtype` or one under `m.` or `org.matrix.`, or, anywhere in it, a key under `com.mindroom.`, `io.mindroom.`, MindRoom Chat's `chat.mindroom.`, or a namespace another loaded plugin reserves and the posting plugin does not, so a route may pass a client's content through without letting it change the text, edit another message, forge another plugin's card, or claim to be someone else.
 Plugins that reserve the same namespace, such as a family of plugins sharing one, can each post keys in it, but a narrower namespace another plugin reserves inside it, such as `com.example.cards.` inside `com.example.`, stays refused.
 `relay()` answers 400 unless `mentions` names at least one agent or team and only agents and teams joined to the room, never a person or the owner account.
-Just before it sends, `relay()` checks the caller again, with the answers of `require_room_member` and `power()`: 401 once their session has ended, 403 once they have left the room or may no longer send `m.room.message` there, and 503 when either cannot be read.
-Both answer 503 with `No MindRoom agent is running; try again.` while none runs, with `No MindRoom agent is in this room.` in a room none has joined, or for `relay()` while the first one it mentions is not running there, and with `The message could not be sent; try again.` when Matrix refuses the message or the posting bot stops before it is sent.
+`notify_members()` answers 400 unless `mentions` contains Matrix IDs for 1–32 distinct joined people, which may include the caller but not bots; duplicates count once.
+Names and `@room` in the text do not add any mentions or notify the room, and each named person's push settings determine whether they receive an alert.
+The message does not wake any agent or router, even in a single-responder room, in a continuing thread, under unmentioned-message judgment, or with an `include_bots` reactive trigger.
+It does not reopen resolved threads and stays visible to models and summaries without making the posting bot a thread participant.
+Before sending, `relay()` and `notify_members()` check the caller again: 401 without a live session, 403 if the caller is not joined or cannot send `m.room.message`, and 503 if membership or power levels cannot be read.
+All three answer 503 with `No MindRoom agent is running; try again.` while none runs, with `No MindRoom agent is in this room.` in a room none has joined, or for `relay()` while the first one it mentions is not running there, and with `The message could not be sent; try again.` when Matrix refuses the message or the posting bot stops before it is sent.
 A plugin that uses `require_room_messenger` states `"mindroom_plugin_api": "1.12"` in its manifest, and `"1.15"` when it posts keys in a namespace another plugin also reserves.
+A plugin that calls `notify_members()` states `"mindroom_plugin_api": "1.64"`.
 
 A signed-in client asks which plugins the server serves with `GET /api/plugins`, with the same `Authorization` header and from the same browser origins, and a missing, unknown, or expired session answers 401.
 The answer's `plugin_api_version` is this MindRoom's [plugin API version](#plugin-api-versions) as `"MAJOR.MINOR"`, and `plugins` lists each enabled plugin that loaded, in config order, with its manifest `name` and `mindroom_plugin_api`, which is `null` when the manifest leaves it out:

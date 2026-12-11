@@ -11,6 +11,7 @@ from mindroom.constants import SOURCE_KIND_KEY
 from mindroom.contacts.turns import is_active_remote_agent_in_room
 from mindroom.dispatch_source import EXTERNAL_TRIGGER_SOURCE_KIND, REACTIVE_TRIGGER_SOURCE_KIND
 from mindroom.logging_config import get_logger
+from mindroom.matrix_content_keys import MEMBER_NOTIFICATION_CONTENT_KEY
 from mindroom.requester_identity import (
     equivalent_requester_ids,
     is_historical_managed_entity_id,
@@ -51,7 +52,9 @@ _PATTERN_SEARCH_TIMEOUT_SECONDS = 0.05
 
 
 def is_reactive_trigger_event_content(content: Mapping[str, object]) -> bool:
-    """Recognize trigger output and EventSource notices that room watches must not act on."""
+    """Recognize trigger output, EventSource notices, and member notifications that room watches must ignore."""
+    if content.get(MEMBER_NOTIFICATION_CONTENT_KEY) is True:
+        return True
     if content.get(SOURCE_KIND_KEY) in (REACTIVE_TRIGGER_SOURCE_KIND, EXTERNAL_TRIGGER_SOURCE_KIND):
         return True
     if content.get("msgtype") == "m.notice" and content.get(EVENT_SOURCE_NOTICE_KEY) is True:

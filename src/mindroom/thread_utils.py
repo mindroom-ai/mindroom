@@ -25,6 +25,7 @@ from mindroom.matrix.mentions import resolve_mentioned_user_ids_from_text
 from mindroom.matrix.room_membership import cached_joined_member_ids, room_membership_is_complete
 from mindroom.matrix.visible_body import skips_mentions, visible_content_from_content
 from mindroom.matrix_content_keys import (
+    MEMBER_NOTIFICATION_CONTENT_KEY,
     NON_TURN_META_NOTICE_CONTENT_KEYS,
     THREAD_SUMMARY_CONTENT_KEY,
     TODO_POKE_CONTENT_KEY,
@@ -385,7 +386,12 @@ def thread_participation_messages(
             or content.get(VISIBLE_ROUTER_VOICE_ECHO_KEY)
             or any(
                 key in content
-                for key in (THREAD_SUMMARY_CONTENT_KEY, TODO_POKE_CONTENT_KEY, *NON_TURN_META_NOTICE_CONTENT_KEYS)
+                for key in (
+                    THREAD_SUMMARY_CONTENT_KEY,
+                    TODO_POKE_CONTENT_KEY,
+                    MEMBER_NOTIFICATION_CONTENT_KEY,
+                    *NON_TURN_META_NOTICE_CONTENT_KEYS,
+                )
             )
         ):
             continue

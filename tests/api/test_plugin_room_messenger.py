@@ -1,4 +1,4 @@
-"""Plugin routes post to a room as the router: a notice that wakes no agent, or a relay for the signed-in user.
+"""Plugin routes post notices, member notifications, or relays without using the caller's Matrix account.
 
 A relay names its user as the original sender, so each agent it mentions answers that user under its access rules, and
 it checks the user again just before it sends. Nothing is ever posted from the user's account.
@@ -8,10 +8,10 @@ from __future__ import annotations
 
 import json
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, patch
 
 import nio
@@ -23,6 +23,7 @@ from mindroom.api.client_sessions import client_session_store
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
+from mindroom.config.matrix import MindRoomUserConfig
 from mindroom.config.models import ModelConfig
 from mindroom.constants import (
     EXACT_MENTIONS_KEY,
@@ -31,20 +32,28 @@ from mindroom.constants import (
     ORIGINAL_SENDER_KEY,
     ROUTER_AGENT_NAME,
     SOURCE_KIND_KEY,
+    WAKE_MENTIONED_KEY,
 )
+from mindroom.contacts.parties import remote_party
 from mindroom.event_journal.models import EventClass
 from mindroom.hooks.context import HookContextSupport
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.logging_config import get_logger
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
+from mindroom.matrix.state import matrix_state_for_runtime
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.matrix_content_keys import MEMBER_NOTIFICATION_CONTENT_KEY
 from mindroom.orchestration.plugin_http_runtime import bind_room_members
 from mindroom.plugin_http import RoomMessenger, require_room_messenger
+from mindroom.reactive_triggers.matching import is_reactive_trigger_event_content
 from mindroom.response_admission import ResponseAdmissionGate, admitted_response_decision
+from mindroom.thread_auto_reopen import extract_auto_reopen_reply
 from mindroom.thread_utils import analyze_message_mentions
 from mindroom.tool_system.plugins import PLUGIN_NAME_SCOPE_KEY
 from tests.api.test_plugin_room_readers import ALICE, BOB, CAROL, ROOM, _joined, _state
 from tests.bot_helpers import make_test_agent_bot
+from tests.contacts.test_admission import _contact
+from tests.contacts.test_admission import _setup as _contact_setup
 from tests.identity_helpers import persist_entity_accounts
 from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
@@ -57,7 +66,7 @@ from tests.support.delivery import delivered_matrix_side_effect
 from tests.support.plugins import publish_test_plugins
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterator, Mapping
+    from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
     from pathlib import Path
 
     from mindroom.bot import AgentBot
@@ -69,6 +78,10 @@ ALICES = "@mindroom_alices:localhost"
 ELSEWHERE = "@mindroom_elsewhere:localhost"
 CREW = "@mindroom_crew:localhost"
 DAVE = "@dave:example.org"
+BRIDGE_BOT = "@bridgebot:example.org"
+INTERNAL_USER = "@internal_account:localhost"
+RETIRED = "@old_responder:localhost"
+REMOTE = "@remote:other.org"
 MEMBERS = (ALICE, CAROL, BOB, ROUTER, OPEN, ALICES, CREW)
 # Alice administers the room; posting a message takes level 50, which Carol has and Bob lacks.
 POWER = {"users": {ALICE: 100, CAROL: 50, ROUTER: 100}, "events": {"m.room.message": 50}}
@@ -104,6 +117,8 @@ def _config(tmp_path: Path, reserved: Mapping[str, list[str]] | None = None) -> 
             },
             teams={"crew": TeamConfig(display_name="Crew", role="Both", agents=["open", "alices"], rooms=[ROOM])},
             models={"default": ModelConfig(provider="openai", id="test-model")},
+            bot_accounts=[BRIDGE_BOT],
+            mindroom_user=MindRoomUserConfig(username="internal_account"),
             plugins=[f"./plugins/{name}" for name in reserved],
         ),
         test_runtime_paths(tmp_path),
@@ -162,15 +177,18 @@ class _World:
     bots: dict[str, SimpleNamespace]
     tokens: list[str]
 
-    async def messenger(self, user_id: str, plugin: str = PLUGIN) -> RoomMessenger:
-        """The messenger a route of ``plugin`` gets, signed in with a client session of ``user_id``."""
-        token = client_session_store(self.app).create(user_id).token
-        self.tokens.append(token)
+    async def messenger(self, user_id: str | None, plugin: str = PLUGIN) -> RoomMessenger:
+        """The messenger a route of ``plugin`` gets with the chosen session, or no credentials."""
+        headers = []
+        if user_id is not None:
+            token = client_session_store(self.app).create(user_id).token
+            self.tokens.append(token)
+            headers = [(b"authorization", f"Bearer {token}".encode())]
         request = Request(
             {
                 "type": "http",
                 "app": self.app,
-                "headers": [(b"authorization", f"Bearer {token}".encode())],
+                "headers": headers,
                 PLUGIN_NAME_SCOPE_KEY: plugin,
             },
         )
@@ -294,6 +312,146 @@ async def test_notice_is_the_routers_and_wakes_no_agent(world: _World) -> None:
     assert world.config.get_room_reply_mode(runtime_paths_for(world.config), ROOM) == "auto"
     assert _event_class(OPEN, content) is EventClass.CONTEXT_ONLY
     assert _answers(world.config, OPEN, content)[0] == ROUTER
+
+
+@pytest.mark.asyncio
+async def test_notify_members_sends_exact_human_mentions_without_claiming_the_caller(world: _World) -> None:
+    """Duplicates do not count against the cap; the caller can be notified too, but names in the body do not count."""
+    messenger = await world.messenger(CAROL)
+    world.bots[ROUTER_AGENT_NAME].hook_context.conversation_reader.latest_thread_event_id.return_value = "$root"
+
+    with _transport() as transport:
+        event_id = await messenger.notify_members(
+            f"Build 12 finished @room {OPEN}",
+            mentions=[CAROL, ALICE] * 32,
+            thread_id="$root",
+            content={"com.example.asker.card": {"build": 12}},
+        )
+
+    assert event_id == "$sent"
+    content = _sent(transport, world.client)
+    assert content["msgtype"] == "m.text"
+    assert content["body"] == f"Build 12 finished @room {OPEN}"
+    assert content["m.mentions"] == {"user_ids": [CAROL, ALICE]}
+    assert content[EXACT_MENTIONS_KEY] is True
+    assert content[WAKE_MENTIONED_KEY] is False
+    assert content[MEMBER_NOTIFICATION_CONTENT_KEY] is True
+    assert ORIGINAL_SENDER_KEY not in content
+    assert content["com.example.asker.card"] == {"build": 12}
+    assert content["m.relates_to"]["rel_type"] == "m.thread"
+    assert content["m.relates_to"]["event_id"] == "$root"
+    assert is_reactive_trigger_event_content(content)
+    assert extract_auto_reopen_reply(_event(content).source, sender_is_managed=lambda sender: sender == ROUTER) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["router", "single-responder", "thread-continuation"])
+async def test_notify_members_projects_but_never_dispatches(world: _World, scenario: str) -> None:
+    """Send through the plugin API, then admit and drain the actual wire event on each kind of listener."""
+    room = _room()
+    receiver = ROUTER if scenario == "router" else OPEN
+    if scenario == "single-responder":
+        room.remove_member(ALICES)
+    bot = _agent(world.config, receiver)
+    assert bot.client is not None
+    bot.client.rooms[ROOM] = room
+    store = bot.journal_principal()
+    dispatcher = bot._journal_dispatcher
+    on_message = AsyncMock(wraps=dispatcher.callbacks.on_message)
+    dispatcher.callbacks = replace(dispatcher.callbacks, on_message=on_message)
+
+    thread_id = "$root" if scenario == "thread-continuation" else None
+    if thread_id is not None:
+        world.bots[ROUTER_AGENT_NAME].hook_context.conversation_reader.latest_thread_event_id.return_value = thread_id
+        root = _event({"msgtype": "m.text", "body": "Earlier answer"}, OPEN).source | {
+            "event_id": thread_id,
+            "origin_server_ts": 0,
+        }
+        history = ingestion_timeline_views(
+            room_id=ROOM,
+            source=root,
+            self_sender=receiver,
+            provenance=nio.TimelineEventProvenance.HISTORY,
+        )
+        assert history is not None
+        await store.admit(*history)
+
+    messenger = await world.messenger(CAROL)
+    with _transport() as transport:
+        event_id = await messenger.notify_members("Build 12 finished", mentions=[ALICE], thread_id=thread_id)
+    views = ingestion_timeline_views(
+        room_id=ROOM,
+        source=_event(_sent(transport, world.client)).source,
+        self_sender=receiver,
+        provenance=nio.TimelineEventProvenance.LIVE,
+        sender_is_managed=dispatcher.sender_is_managed,
+    )
+    assert views is not None
+    assert views[0].event_class is EventClass.CONTEXT_ONLY
+    await store.admit(*views)
+    assert not await store.is_pending(event_id)
+    assert await dispatcher.drain_once() == 0
+    on_message.assert_not_awaited()
+    page = await store.read_conversation(room_id=ROOM, thread_id=thread_id, limit=10)
+    assert page.messages[-1].content["body"] == "Build 12 finished"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mentions",
+    [[], ALICE, ALICE.encode(), [ALICE, 1], [f"@user{i}:example.org" for i in range(33)]],
+    ids=["empty", "str", "bytes", "non-str-item", "too-many"],
+)
+async def test_notify_members_rejects_invalid_mention_lists(world: _World, mentions: Sequence[object]) -> None:
+    """Reject malformed mention arguments and lists with too many distinct targets."""
+    messenger = await world.messenger(CAROL)
+    # Make all 33 users joined so the cap, not absence from the room, rejects the long list.
+    if isinstance(mentions, list) and len(mentions) == 33:
+        world.client.joined_members.return_value = _joined(ROOM, dict.fromkeys((*MEMBERS, *mentions)))
+    with _transport() as transport, pytest.raises(HTTPException) as refused:
+        await messenger.notify_members("hello", mentions=cast("Sequence[str]", mentions))
+    assert refused.value.status_code == 400
+    transport.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "target",
+    [DAVE, "bad-id", "@room", OPEN, CREW, ROUTER, BRIDGE_BOT, INTERNAL_USER, RETIRED, REMOTE],
+)
+async def test_notify_members_mentions_only_joined_humans(tmp_path: Path, target: str) -> None:
+    """A list with even one ineligible target is rejected, including known bots that are joined."""
+    if target == REMOTE:
+        config, paths = _contact_setup(tmp_path)
+        config = bind_runtime_paths(config, paths)
+        _contact(paths, requester=remote_party(REMOTE), room_id=ROOM)
+    else:
+        config = _config(tmp_path)
+        paths = runtime_paths_for(config)
+        matrix_state_for_runtime(paths).add_account("agent_retired", "old_responder", None, domain="localhost")
+    world = _world(config)
+    joined = (*MEMBERS, BRIDGE_BOT, INTERNAL_USER, RETIRED, REMOTE)
+    world.client.joined_members.return_value = _joined(ROOM, dict.fromkeys(joined))
+    messenger = await world.messenger(CAROL)
+    with _transport() as transport, pytest.raises(HTTPException) as refused:
+        await messenger.notify_members("hello", mentions=[ALICE, target])
+    assert refused.value.status_code == 400
+    assert str(refused.value.detail).endswith(f"not {target}.")
+    transport.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_notify_members_needs_a_room_poster(world: _World) -> None:
+    """Reading membership and power is not enough when no bot can post."""
+    messenger = await world.messenger(CAROL)
+    with (
+        patch("mindroom.plugin_http.room_poster", return_value=None),
+        _transport() as transport,
+        pytest.raises(HTTPException) as refused,
+    ):
+        await messenger.notify_members("hello", mentions=[ALICE])
+    assert (refused.value.status_code, refused.value.detail) == (503, "No MindRoom agent is in this room.")
+    transport.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -471,6 +629,7 @@ def _lose_power_read(world: _World) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["relay", "notify_members"])
 @pytest.mark.parametrize(
     ("change", "status"),
     [
@@ -492,35 +651,41 @@ def _lose_power_read(world: _World) -> None:
         "power-unreadable",
     ],
 )
-async def test_relay_checks_its_user_again_before_it_sends(
+async def test_post_checks_its_user_again_before_it_sends(
     world: _World,
+    kind: str,
     change: Callable[[_World], None],
     status: int,
 ) -> None:
-    """Between the route's check and the relay, an ended session, a departure or lost power stops the relay."""
+    """An ended session, departure or lost power stops a send before revealing who else is joined."""
     messenger = await world.messenger(CAROL)
     change(world)
 
+    # DAVE is not joined, so testing the target first would leak membership with a 400.
+    pending = messenger.notify_members("hello", mentions=[DAVE]) if kind == "notify_members" else _post(messenger, kind)
     with _transport() as transport, pytest.raises(HTTPException) as refused:
-        await messenger.relay("@open what changed?", mentions=[OPEN])
+        await pending
 
     assert refused.value.status_code == status
     transport.assert_not_awaited()
 
 
 def _post(messenger: RoomMessenger, kind: str, content: dict[str, Any] | None = None) -> Awaitable[str]:
-    """Post a notice, or a relay that mentions ``open``, with ``content``."""
+    """Post using the named method and supplied plugin content."""
     if kind == "notice":
         return messenger.notice("hello", content=content)
+    if kind == "notify_members":
+        return messenger.notify_members("hello", mentions=[ALICE], content=content)
     return messenger.relay("@open hello", mentions=[OPEN], content=content)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["notice", "relay"])
+@pytest.mark.parametrize("kind", ["notice", "relay", "notify_members"])
 @pytest.mark.parametrize(
     "content",
     [
         {ORIGINAL_SENDER_KEY: ALICE},
+        {MEMBER_NOTIFICATION_CONTENT_KEY: False},
         {"io.mindroom.exact_mentions": False},
         {"com.example.card": {"m.new_content": {ORIGINAL_SENDER_KEY: ALICE}}},
         {"com.example.cards": [{"io.mindroom.wake_mentioned": False}]},
@@ -535,6 +700,7 @@ def _post(messenger: RoomMessenger, kind: str, content: dict[str, Any] | None = 
     ],
     ids=[
         "original-sender",
+        "member-notification",
         "io-key",
         "nested",
         "in-a-list",
@@ -632,12 +798,13 @@ async def test_sharing_a_namespace_leaves_the_others_refused(tmp_path: Path, kin
 
 
 @pytest.mark.asyncio
-async def test_non_member_gets_no_messenger(world: _World) -> None:
-    """The route's dependency refuses a caller who is not joined to the room, as `require_room_member` does."""
+@pytest.mark.parametrize(("user_id", "status"), [(None, 401), (DAVE, 403)])
+async def test_messenger_requires_a_joined_client_session(world: _World, user_id: str | None, status: int) -> None:
+    """The route's dependency refuses a caller without a session or joined membership."""
     with pytest.raises(HTTPException) as refused:
-        await world.messenger(DAVE)
+        await world.messenger(user_id)
 
-    assert refused.value.status_code == 403
+    assert refused.value.status_code == status
 
 
 def _stop_open(world: _World) -> None:

@@ -19,7 +19,9 @@ from mindroom.constants import (
 )
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
+from mindroom.execution_preparation import _has_nothing_to_read
 from mindroom.matrix_content_keys import (
+    MEMBER_NOTIFICATION_CONTENT_KEY,
     NON_TURN_META_NOTICE_CONTENT_KEYS,
     THREAD_SUMMARY_CONTENT_KEY,
     TODO_POKE_CONTENT_KEY,
@@ -30,6 +32,7 @@ from mindroom.thread_utils import (
     get_agents_in_thread,
     get_last_thread_responder,
     has_multiple_non_agent_users_in_thread,
+    thread_participation_messages,
 )
 from tests.identity_helpers import entity_ids
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
@@ -329,3 +332,15 @@ def test_participation_and_last_responder_use_only_real_managed_replies(tmp_path
     assert get_last_thread_responder(history, config, paths) == ("ops", "fin")
     assert get_last_thread_responder(history, config, paths, eligible_agent_names={"fin"}) == "fin"
     assert get_last_thread_responder(history, config, paths, eligible_agent_names={"maya"}) is None
+
+
+def test_notification_is_model_context_but_not_a_managed_reply(config: Config) -> None:
+    """A managed poster's notification is readable but does not count as participation."""
+    registry = entity_identity_registry(config, runtime_paths_for(config))
+    notification = make_visible_message(
+        sender=registry.current_id("helper").full_id,
+        body="Build finished",
+        content={"msgtype": "m.text", MEMBER_NOTIFICATION_CONTENT_KEY: True},
+    )
+    assert list(thread_participation_messages([notification], config, registry)) == []
+    assert not _has_nothing_to_read(notification)
