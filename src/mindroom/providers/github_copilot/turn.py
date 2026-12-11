@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from copilot.session_events import (
@@ -84,6 +84,7 @@ class _Turn:
     unoffered_rounds: int = 0
     unoffered_batch: bool = False
     usage: MessageMetrics | None = None
+    request_tokens: list[TokenCounts] = field(default_factory=list)
     finish_reason: str | None = None
     message_ids: set[str] = field(default_factory=set)
     decode_unreliable: bool = False
@@ -149,8 +150,9 @@ class _Turn:
         ).with_totals()
         report = MessageMetrics(tokens=counts, context=counts)
         self.usage = report if self.usage is None else self.usage + report
+        self.request_tokens.append(counts)
         self.finish_reason = "content_filter" if data.content_filter_triggered else data.finish_reason
-        return UsageReported(self.usage, final=False)
+        return UsageReported(self.usage, final=False, request_tokens=tuple(self.request_tokens))
 
     def read(self, event: SessionEvent) -> StreamEvent:
         data = event.data
@@ -249,6 +251,7 @@ async def read_step(session: LiveSession, identity: ModelIdentity, timer: TurnTi
         if calls
         else _STOP_REASONS.get(turn.finish_reason or "", "incomplete" if turn.finish_reason else "end")
     )
+    request_tokens = tuple(turn.request_tokens)
     for output in finished_turn(
         identity,
         timer,
@@ -259,4 +262,4 @@ async def read_step(session: LiveSession, identity: ModelIdentity, timer: TurnTi
         stop_reason=stop,
         raw_stop_reason=turn.finish_reason,
     ):
-        yield output
+        yield replace(output, request_tokens=request_tokens) if isinstance(output, UsageReported) else output

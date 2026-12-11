@@ -34,6 +34,9 @@ __all__ = [
 
 logger = get_logger(__name__)
 
+# These SDKs could already bundle multiple requests in old dispatches and assistant snapshots.
+_SDK_AGGREGATE_PROVIDERS = frozenset(ROUTE_PROVIDERS[route] for route in ("claude_code", "github_copilot"))
+
 
 @dataclass(frozen=True, slots=True)
 class PricedModel:
@@ -71,8 +74,7 @@ def request_token_groups(
 ) -> tuple[tuple[TokenCounts, bool], ...]:
     """Separate known billable requests (True) from any aggregate remainder (False)."""
     if requests is None:
-        # Old Claude Code dispatches and assistant snapshots could already combine billable requests.
-        return ((totals, provider != ROUTE_PROVIDERS["claude_code"]),)
+        return ((totals, provider not in _SDK_AGGREGATE_PROVIDERS),)
     remainder = totals - sum(requests, TokenCounts())
     if any(count < 0 for count in remainder.to_dict().values()):
         return ((totals, False),)

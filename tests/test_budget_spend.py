@@ -26,6 +26,7 @@ from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import MessageMetrics, ModelMetrics, ProviderCall, RunMetrics, TokenCounts
 from mindroom.matrix_rtc.call_tools import record_call_token_usage
 from mindroom.matrix_rtc.voice_agent import RealtimeCallUsage, _RealtimeResponseUsage
+from mindroom.providers.identity import model_identity
 from mindroom.providers.registry import build_model_provider
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
@@ -560,18 +561,20 @@ def test_monthly_spend_uses_supplied_rates_at_retained_request_boundaries(
 
 
 @pytest.mark.parametrize(
-    ("total_input", "known_inputs", "cost", "partial"),
+    ("provider", "total_input", "known_inputs", "cost", "partial"),
     [
-        (120_000, (60_000, 60_000), 0.12, False),
-        (180_000, (60_000,), 0.18, True),
-        (240_000, (120_000,), 0.72, True),
-        (120_000, None, 0.12, True),
+        pytest.param("claude_code", 120_000, (60_000, 60_000), 0.12, False, id="claude-split"),
+        pytest.param("claude_code", 180_000, (60_000,), 0.18, True, id="claude-unattributed-ledger"),
+        pytest.param("claude_code", 240_000, (120_000,), 0.72, True, id="claude-known-tier-plus-ledger"),
+        pytest.param("claude_code", 120_000, None, 0.12, True, id="claude-legacy"),
+        pytest.param("github_copilot", 120_000, (60_000, 60_000), 0.12, False, id="copilot-split"),
+        pytest.param("github_copilot", 120_000, None, 0.12, True, id="copilot-legacy"),
     ],
-    ids=["split", "unattributed-ledger", "known-tier-plus-ledger", "legacy"],
 )
-def test_retained_claude_code_dispatch_keeps_billable_request_boundaries(
+def test_retained_sdk_dispatch_keeps_billable_request_boundaries(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    provider: str,
     total_input: int,
     known_inputs: tuple[int, ...] | None,
     cost: float,
@@ -579,17 +582,19 @@ def test_retained_claude_code_dispatch_keeps_billable_request_boundaries(
     partial: bool,
 ) -> None:
     config = _config()
-    config.models["claude"] = ModelConfig(
-        provider="claude_code",
-        id="claude-invented-1",
+    sdk_model = ModelConfig(
+        provider=provider,
+        id="test-model",
         pricing=ModelPricing(
             input=1,
             output=0,
             tiers=[ModelPricingTier(above_input_tokens=100_000, input=5, output=0)],
         ),
     )
-    key = (_provider(config, tmp_path, "claude"), "claude-invented-1")
-    run = _requested_run("claude-code", (NOW, key, total_input))
+    config.models["sdk"] = sdk_model
+    identity = model_identity(sdk_model)
+    key = (identity.provider, identity.id)
+    run = _requested_run("sdk", (NOW, key, total_input))
     call = ProviderCall(
         provider_attempt_id="dispatch",
         provider=key[0],

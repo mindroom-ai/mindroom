@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom.agent_loop.tools import media_follow_up
+from mindroom.budgets.pricing import PricedModel, price_run_usage
+from mindroom.config.models import ModelPricing, ModelPricingTier
 from mindroom.error_handling import describe_reply_error
 from mindroom.llm.errors import (
     QUOTA_EXHAUSTED,
@@ -29,6 +31,7 @@ from mindroom.llm.message_meta import ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     ModelRequest,
+    ProviderCallSink,
     ReasoningDelta,
     TextDelta,
     ToolCallReady,
@@ -37,7 +40,7 @@ from mindroom.llm.provider import (
     UsageReported,
     complete,
 )
-from mindroom.llm.usage import TokenCounts
+from mindroom.llm.usage import RunMetrics, TokenCounts
 from mindroom.providers.github_copilot.session import SESSIONS
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.media import media_fallback_stream
@@ -48,11 +51,13 @@ from tests.fakes.scripted_model import ScriptedModel, answer, tool_call
 from tests.providers.bare_adapter import completed, drain, drain_into, patch_turn_clock
 from tests.providers.github_copilot.fake_copilot import MODEL_ID, auto_metadata
 from tests.providers.github_copilot.support import fake_cli
+from tests.providers.golden_support import pipeline_provider
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.llm.provider import StreamEvent
+    from mindroom.llm.usage import ProviderCall
 
 pytestmark = pytest.mark.asyncio
 
@@ -146,6 +151,44 @@ async def test_a_reply_streams_reasoning_and_text_once_and_preserves_inclusive_i
     ]
     [sent] = cli.rpc("session.send")
     assert sent["prompt"] == "Hi!"
+
+
+async def test_multiple_usage_events_in_one_dispatch_are_priced_as_separate_requests(tmp_path: Path) -> None:
+    usage = {"inputTokens": 60_000, "finishReason": "stop"}
+    cli = fake_cli(tmp_path, {"text": ["Hello."], "usage": usage, "final_usage": usage})
+    provider = pipeline_provider(cli.provider())
+    identity = provider.identity
+    prices = {
+        (identity.provider, identity.id): PricedModel(
+            ModelPricing(input=1, output=0, tiers=[ModelPricingTier(above_input_tokens=100_000, input=5, output=0)]),
+            input_includes_cache=True,
+        ),
+    }
+    calls: list[ProviderCall] = []
+    events = await drain(
+        provider,
+        ModelRequest(messages=[_user("Hi!")], provider_call_sink=ProviderCallSink(record=calls.append)),
+    )
+    reports = [event for event in events if isinstance(event, UsageReported)]
+    assert [(event.final, event.usage.tokens.input_tokens) for event in reports] == [
+        (False, 60_000),
+        (False, 120_000),
+        (True, 120_000),
+    ]
+    [settled] = calls
+    snapshots = [(report.in_flight_call, report.usage.tokens) for report in reports]
+    snapshots.append((settled, completed(events).message.metrics.tokens))
+    for attempt, tokens in snapshots:
+        assert attempt is not None
+        cost, partial, _ = price_run_usage(
+            RunMetrics(tokens=tokens),
+            (attempt,),
+            model_provider=identity.provider,
+            model_id=identity.id,
+            prices=prices,
+        )
+        assert cost == pytest.approx(tokens.input_tokens / 1_000_000)
+        assert not partial
 
 
 async def test_auto_only_account_passes_preflight_and_streams_a_turn(tmp_path: Path) -> None:
