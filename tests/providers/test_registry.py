@@ -18,7 +18,7 @@ import threading
 from copy import deepcopy
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, get_args
-from unittest.mock import Mock, sentinel
+from unittest.mock import Mock, call, sentinel
 
 import anthropic
 import httpx
@@ -141,12 +141,45 @@ async def test_async_builder_keeps_loop_responsive_and_preserves_context(
                 budget_monitor=None,
                 fallback_models=(),
             )
-            assert builder.call_args.kwargs["model_name"] == "primary"
+            builder.assert_called_once_with(
+                config,
+                runtime_paths,
+                model_name="primary",
+                execution_identity=identity,
+                budget_monitor=None,
+                fallback_models=(),
+            )
         else:
             monkeypatch.setattr(registry, "build_model_provider", builder)
             result = await registry.abuild_model_provider(config, runtime_paths)
-            builder.assert_called_once_with(config, runtime_paths, "default", execution_identity=None, purpose="chat")
+            builder.assert_called_once_with(config, runtime_paths)
     assert result is sentinel.provider
+
+
+@pytest.mark.asyncio
+async def test_async_model_builder_forwards_only_supplied_arguments(
+    runtime_paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sync builders can rely on their own defaults and still receive explicitly supplied default values."""
+    config = Config()
+    identity = Mock(spec=ToolExecutionIdentity)
+    builder = Mock(return_value=sentinel.provider)
+    monkeypatch.setattr(registry, "build_model_provider", builder)
+
+    await registry.abuild_model_provider(config, runtime_paths)
+    await registry.abuild_model_provider(config, runtime_paths, "m")
+    await registry.abuild_model_provider(config, runtime_paths, "m", execution_identity=identity)
+    await registry.abuild_model_provider(config, runtime_paths, purpose="summary")
+    await registry.abuild_model_provider(config, runtime_paths, "default", execution_identity=None, purpose="chat")
+
+    assert builder.call_args_list == [
+        call(config, runtime_paths),
+        call(config, runtime_paths, "m"),
+        call(config, runtime_paths, "m", execution_identity=identity),
+        call(config, runtime_paths, purpose="summary"),
+        call(config, runtime_paths, "default", execution_identity=None, purpose="chat"),
+    ]
 
 
 def test_async_builder_keeps_loop_responsive_during_cold_anthropic_import(tmp_path: Path) -> None:

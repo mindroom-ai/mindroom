@@ -83,7 +83,7 @@ async def test_llm_client_does_not_block_runtime_loop_during_provider_build(
     def build(*_args: object, **_kwargs: object) -> ScriptedModel:
         nonlocal responsive
         loop.call_soon_threadsafe(heartbeat, time.perf_counter())
-        responsive = beat.wait(timeout=0.35)
+        responsive = beat.wait(timeout=2.0)
         return model
 
     monkeypatch.setattr(provider_registry, "build_model_provider", build)

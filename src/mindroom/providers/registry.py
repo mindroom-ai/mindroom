@@ -8,8 +8,9 @@ limit, the media fallback prompt, and the request log, then through its fallback
 from __future__ import annotations
 
 import asyncio
+from enum import Enum
 from functools import cache, partial
-from typing import TYPE_CHECKING, Any, cast, get_args
+from typing import TYPE_CHECKING, Any, Final, TypedDict, cast, get_args
 
 from mindroom.ai_policy import (
     check_tags_allowed,
@@ -295,27 +296,39 @@ def build_composer_model_provider(
     )
 
 
+class _Unset(Enum):
+    VALUE = "unset"
+
+
+_UNSET: Final = _Unset.VALUE
+
+
+class _ModelBuildKwargs(TypedDict, total=False):
+    execution_identity: ToolExecutionIdentity | None
+    purpose: AIPurpose
+
+
 async def abuild_model_provider(
     config: Config,
     runtime_paths: RuntimePaths,
-    model_name: str = "default",
+    model_name: str | _Unset = _UNSET,
     *,
-    execution_identity: ToolExecutionIdentity | None = None,
-    purpose: AIPurpose = "chat",
+    execution_identity: ToolExecutionIdentity | None | _Unset = _UNSET,
+    purpose: AIPurpose | _Unset = _UNSET,
 ) -> ModelProvider:
     """Build a configured provider with its full request pipeline and configured fallbacks.
 
     ``execution_identity`` scopes Codex and Kimi sessions and Claude Code and GitHub Copilot processes.
     Raises ``ValueError`` for an unknown model, unsupported provider, or unsupported provider settings.
     """
-    return await asyncio.to_thread(
-        build_model_provider,
-        config,
-        runtime_paths,
-        model_name,
-        execution_identity=execution_identity,
-        purpose=purpose,
-    )
+    # Leave omitted arguments to the sync builder, including replacements of that public seam.
+    kwargs: _ModelBuildKwargs = {}
+    if execution_identity is not _UNSET:
+        kwargs["execution_identity"] = execution_identity
+    if purpose is not _UNSET:
+        kwargs["purpose"] = purpose
+    model_args = () if model_name is _UNSET else (model_name,)
+    return await asyncio.to_thread(build_model_provider, config, runtime_paths, *model_args, **kwargs)
 
 
 async def abuild_composer_model_provider(
