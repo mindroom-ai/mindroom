@@ -32,7 +32,7 @@ _FRAME_PREVIEW_CHARACTERS = 200
 # Job summaries are small; do not decode or cache arbitrary multi-megabyte tool results on the streaming path.
 _MAX_JOB_RESULT_CHARACTERS = 64 * 1024
 _PREVIEW_KEYS = ("args_preview", "result_preview")
-_JOB_HANDLE_TEXT_KEYS = ("job_id", "tool", "status")
+_JOB_HANDLE_TEXT_KEYS = ("job_id", "tool", "run_id", "status")
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,7 +155,7 @@ def _fitted_entry(entry: dict[str, object], *, bare: bool) -> dict[str, object]:
     return {**others, **kept, "clipped": True}
 
 
-def _extract_job_handle(text: str) -> dict[str, str | bool] | None:
+def _extract_job_handle(text: str) -> dict[str, str | int | bool | None] | None:
     if not text.lstrip().startswith("{"):
         return None
     # A JSON key can also be spelled with Unicode escapes.
@@ -165,9 +165,17 @@ def _extract_job_handle(text: str) -> dict[str, str | bool] | None:
         value = json.loads(text)
     except (ValueError, RecursionError):
         return None
-    if not isinstance(value, dict) or not all(isinstance(value.get(key), str) for key in _JOB_HANDLE_TEXT_KEYS):
+    if not isinstance(value, dict) or not all(isinstance(value.get(key), str) for key in ("job_id", "status")):
         return None
-    handle: dict[str, str | bool] = {key: value[key] for key in _JOB_HANDLE_TEXT_KEYS}
+    handle: dict[str, str | int | bool | None] = {
+        key: value[key] for key in _JOB_HANDLE_TEXT_KEYS if isinstance(value.get(key), str)
+    }
+    if "tool" not in handle and "run_id" not in handle:
+        return None
+    if "run_id" in handle and "progress_revision" in value:
+        revision = value["progress_revision"]
+        if revision is None or (type(revision) is int and revision >= 0):
+            handle["progress_revision"] = revision
     if value.get("service") is True:
         handle["service"] = True
     return handle
@@ -193,8 +201,12 @@ def recover_job_handle(saved: str | None, result: str | None) -> str | None:
     if (
         not isinstance(safe, dict)
         or safe.keys() != handle.keys()
-        or safe.get("service") is not handle.get("service")
-        or any(not isinstance(safe[key], str) or safe[key] == REDACTION_FAILED for key in _JOB_HANDLE_TEXT_KEYS)
+        or any(
+            type(safe[key]) is not type(value)
+            or safe[key] == REDACTION_FAILED
+            or (not isinstance(value, str) and safe[key] != value)
+            for key, value in handle.items()
+        )
     ):
         return None
     minimal = json.dumps(safe, ensure_ascii=False)
@@ -204,7 +216,8 @@ def recover_job_handle(saved: str | None, result: str | None) -> str | None:
 def _job_handle(text: str | None, *, whole: bool) -> str | None:
     """Return a job handle, or None for any other result.
 
-    With ``whole``, a result within the preview cap stays as it is. Otherwise keep the identity, status, and service flag.
+    With ``whole``, a result within the preview cap stays as it is. Otherwise keep the identity, status, and any
+    service flag or workflow cursor.
     """
     if text is None or len(text) > _MAX_JOB_RESULT_CHARACTERS or (minimal := _parse_job_handle(text)) is None:
         return None

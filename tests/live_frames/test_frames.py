@@ -157,6 +157,30 @@ def test_a_job_handle_result_keeps_its_handle_in_frames() -> None:
     assert json.loads(short_bare["result_preview"]) == minimal
 
 
+def test_a_workflow_handle_keeps_its_run_and_revision_in_frames() -> None:
+    """A wait note does not turn a Matrix workflow handle into an invalid JSON preview."""
+    minimal = {
+        "job_id": "a" * 16,
+        "run_id": "wf-" + "b" * 32,
+        "status": "running",
+        "progress_revision": 0,
+    }
+    handle = {**minimal, "title": "Count things"}
+    raw = json.dumps({**handle, "note": "n" * 250})
+    entry = {"type": "tool_call_completed", "tool_name": "workflow_write", "result_preview": raw}
+    short = {**entry, "result_preview": json.dumps(handle)}
+    assert len(short["result_preview"]) <= 200 < len(raw)
+    assert fitted_tools((short,), bare=0) == (short,)
+
+    bare, cut = fitted_tools((entry, entry), bare=1)
+    for fitted in (cut, bare):
+        preview = fitted["result_preview"]
+        assert len(preview) <= 200
+        assert json.loads(preview) == minimal
+        assert fitted["clipped"] is True
+    assert frames.recover_job_handle(raw[:199] + "…", raw) == json.dumps(minimal)
+
+
 @pytest.mark.parametrize("service", [True, False, "true"])
 def test_compact_job_handles_keep_only_true_service_flags(service: object) -> None:
     """Both frame fitting and recovery from a truncated result preserve the optional service marker."""
