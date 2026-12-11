@@ -42,7 +42,7 @@ from mindroom.hooks.context import HookContextSupport
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.logging_config import get_logger
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
-from mindroom.matrix.state import matrix_state_for_runtime
+from mindroom.matrix.state import update_matrix_state
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix_content_keys import MEMBER_NOTIFICATION_CONTENT_KEY
 from mindroom.orchestration.plugin_http_runtime import bind_room_members
@@ -436,7 +436,10 @@ async def test_notify_members_mentions_only_joined_humans(tmp_path: Path, target
     else:
         config = _config(tmp_path)
         paths = runtime_paths_for(config)
-        matrix_state_for_runtime(paths).add_account("agent_retired", "old_responder", None, domain="localhost")
+        update_matrix_state(
+            paths,
+            lambda state: state.add_account("agent_retired", "old_responder", None, domain="localhost"),
+        )
     world = _world(config)
     joined = (*MEMBERS, BRIDGE_BOT, INTERNAL_USER, RETIRED, REMOTE)
     world.client.joined_members.return_value = _joined(ROOM, dict.fromkeys(joined))
@@ -459,7 +462,10 @@ async def test_human_members_matches_notification_targets(world: _World, tmp_pat
     )
     publish_test_plugins(config, paths)
     _contact(paths, requester=remote_party(REMOTE), room_id=remote_room)
-    matrix_state_for_runtime(paths).add_account("agent_retired", "old_responder", None, domain="localhost")
+    update_matrix_state(
+        paths,
+        lambda state: state.add_account("agent_retired", "old_responder", None, domain="localhost"),
+    )
     world = _world(config)
     joined = dict.fromkeys((*MEMBERS, BRIDGE_BOT, INTERNAL_USER, RETIRED, REMOTE, DAVE_BRIDGE)) | {
         CAROL: "Carol",
