@@ -14,6 +14,7 @@ __all__ = [
     "ENTRY_ENV",
     "FRESH_ATTEMPT_FILE_NAME",
     "GATEWAY_URL_ENV",
+    "INVALID_TOOL_ARGUMENTS_KIND",
     "MAX_SCRIPT_TOOL_REQUEST_BYTES",
     "MAX_SOURCE_BYTES",
     "MAX_TOKEN_BYTES",
@@ -41,6 +42,7 @@ ENTRY_ENV = "MINDROOM_SCRIPT_ENTRY"
 MAX_SOURCE_BYTES = 128 * 1024
 MAX_SCRIPT_TOOL_REQUEST_BYTES = 64 * 1024
 MAX_TOKEN_BYTES = 4096
+INVALID_TOOL_ARGUMENTS_KIND = "invalid_tool_arguments"
 SOURCE_FILE_NAME = "source.py"
 CAPABILITY_FILE_NAME = "capability"
 # An optional snapshot marker, not a wire field: older workers reject unknown fields in launch requests.

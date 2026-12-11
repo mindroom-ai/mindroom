@@ -332,16 +332,20 @@ class ReactiveTriggerService:
             self._script_check_poller.resume()
         self._loop.start()
 
-    async def stop_script_checks(self) -> None:
-        """Stop scheduling new script_check ticks, cancel active poller tasks, and drain runner cleanup."""
+    def close_script_check_admission(self) -> None:
+        """Stop admitting new ticks and diagnostic wakes before shutdown awaits."""
         self._script_checks_stopped = True
         self._script_check_poll_requested = False
+
+    async def stop_script_checks(self) -> None:
+        """Stop scheduling new script_check ticks, cancel active poller tasks, and drain runner cleanup."""
+        self.close_script_check_admission()
         if self._script_check_poller is not None:
             await self._script_check_poller.stop()
 
     async def stop(self) -> None:
         """Stop the background loop, cancel reconcile/restore/poll tasks, and reset transient wait/restore caches."""
-        self._script_checks_stopped = True
+        self.close_script_check_admission()
         reconcile_task = self._reconcile_task
         self._reconcile_task = None
         if reconcile_task is not None:

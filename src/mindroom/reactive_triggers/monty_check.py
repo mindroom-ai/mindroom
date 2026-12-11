@@ -17,7 +17,7 @@ from mindroom.reactive_triggers.script_check import (
     parse_script_check_tool_target,
     validate_script_check_source,
 )
-from mindroom.script_runs.launch_contract import MAX_SCRIPT_TOOL_REQUEST_BYTES
+from mindroom.script_runs.launch_contract import INVALID_TOOL_ARGUMENTS_KIND, MAX_SCRIPT_TOOL_REQUEST_BYTES
 from mindroom.script_runs.manager import script_execution_uses_worker
 from mindroom.script_runs.models import ScriptCallState, ScriptToolGrant
 from mindroom.script_sdk import json_wire_arguments
@@ -37,6 +37,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "MontyScriptCheckError",
+    "MontyScriptCheckToolCallRejectedError",
     "MontyScriptCheckUnavailableError",
     "resolve_script_check_source",
     "run_monty_script_check",
@@ -69,6 +70,10 @@ _encoded_state = _encode_json(state.snapshot(), "state", _MAX_STATE_BYTES)
 
 class MontyScriptCheckError(ValueError):
     """A Monty check failed without a usable result."""
+
+
+class MontyScriptCheckToolCallRejectedError(MontyScriptCheckError):
+    """An invalid-argument broker receipt was the failure that escaped the check."""
 
 
 class MontyScriptCheckUnavailableError(MontyScriptCheckError):
@@ -223,6 +228,9 @@ async def run_monty_script_check(
     broker: ScriptToolBroker,
 ) -> dict[str, object]:
     """Run one check and await its tools through the existing broker."""
+    # Monty carries a builtin exception type and its message, not host-side attributes or subclasses.
+    # Keep RuntimeError catchable as before, and scope the private marker to this tick.
+    rejection_marker = f"[{run.run_id}:invalid-tool-arguments] "
 
     async def call(call_id: str, grant: ScriptToolGrant, arguments: dict[str, object]) -> object:
         request = {
@@ -244,9 +252,18 @@ async def run_monty_script_check(
         if receipt.state is ScriptCallState.COMPLETED:
             return receipt.result
         detail = receipt.error.get("message") if isinstance(receipt.error, dict) else receipt.error
-        raise RuntimeError(str(detail or "Script check tool call failed."))
+        message = str(detail or "Script check tool call failed.")
+        if isinstance(receipt.error, dict) and receipt.error.get("kind") == INVALID_TOOL_ARGUMENTS_KIND:
+            message = rejection_marker + message
+        raise RuntimeError(message)
 
-    output = await _run_monty(source, initial_state, timeout_seconds=run.max_runtime_seconds, call=call)
+    try:
+        output = await _run_monty(source, initial_state, timeout_seconds=run.max_runtime_seconds, call=call)
+    except MontyScriptCheckError as exc:
+        marker = f"RuntimeError: {rejection_marker}"
+        if (message := str(exc)).startswith(marker):
+            raise MontyScriptCheckToolCallRejectedError(message.removeprefix(marker)) from None
+        raise
     assert isinstance(output, dict)
     return {
         "result": _decode_guest_json(output["result"], label="result", limit=MAX_SCRIPT_CHECK_RESULT_BYTES),

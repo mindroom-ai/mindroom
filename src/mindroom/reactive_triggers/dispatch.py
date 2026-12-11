@@ -678,8 +678,10 @@ async def dispatch_reactive_trigger_health_notice(
         config=config,
         runtime_paths=runtime_paths,
     )
-    if auto_wake and not await before_auto_wake():
-        return DispatchResult(status="retry", reason="stale_health_wake")
+    if auto_wake:
+        fresh = await before_auto_wake()
+        if not (fresh and target_bot.accepting_work and target_bot.client is not None):
+            return DispatchResult(status="retry", reason="target_unavailable" if fresh else "stale_health_wake")
     delivered = await send_matrix_message(
         target_bot.client,
         rule.target.room_id,

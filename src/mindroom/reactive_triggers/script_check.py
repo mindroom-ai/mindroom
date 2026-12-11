@@ -20,6 +20,7 @@ from mindroom.reactive_triggers.models import (
 )
 from mindroom.redaction import redact_sensitive_text
 from mindroom.requester_identity import equivalent_requester_ids, is_human_requester_id
+from mindroom.script_runs.launch_contract import INVALID_TOOL_ARGUMENTS_KIND
 from mindroom.script_runs.manager import (
     unsupported_private_script_worker_scope_message,
     unsupported_script_worker_backend_message,
@@ -727,11 +728,12 @@ SCRIPT_CHECK_BOOTSTRAP_SOURCE = (
     + f"""\
 import hashlib, hmac, sys, traceback
 from mindroom.script_runs.transport import ScriptGatewayTransport
-from mindroom.script_sdk import MindRoomTools
+from mindroom.script_sdk import MindRoomToolCallError, MindRoomTools
 
 _MODULE_LOAD_TOOL_ERROR = {SCRIPT_CHECK_MODULE_LOAD_TOOL_ERROR!r}
 _TOOL_SIGNATURE_ERROR = {_SCRIPT_CHECK_TOOL_SIGNATURE_ERROR!r}
 _AGENT_ERROR = {SCRIPT_CHECK_AGENT_ERROR!r}
+_INVALID_TOOL_ARGUMENTS_KIND = {INVALID_TOOL_ARGUMENTS_KIND!r}
 """
     + """\
 _MAX_ERROR_CHARS = 8000
@@ -781,6 +783,8 @@ def _main():
         err = ("".join(traceback.format_exception_only(type(exc), exc)).strip() or repr(exc))[:_MAX_ERROR_CHARS]
         try:
             body = {"result": None, "state": {}, "state_changed": False, "error": err}
+            if isinstance(exc, MindRoomToolCallError) and exc.kind == _INVALID_TOOL_ARGUMENTS_KIND:
+                body["error_call_id"] = exc.call_id
             transport.request_json("POST", f"runs/{run_id}/check-result", body)
         except Exception:
             pass

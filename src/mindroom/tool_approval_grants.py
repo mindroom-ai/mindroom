@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.mcp.config import resolved_mcp_tool_prefix
+from mindroom.reactive_triggers.authoring import is_script_check_write
 
 if TYPE_CHECKING:
     from mindroom.config.main import Config
@@ -171,10 +172,10 @@ def grant_operation(
             if not isinstance(remote, str) or not remote.strip():
                 return None
             return ApprovalOperation(approval_binding(config), tool_name, server_id, remote)
-    # watch_script executes arbitrary Python and must never receive a timed grant, even without a registry.
+    # Creating or replacing scheduled Python must never receive a timed grant, even without a registry.
     if tool_name == "triggers_write":
         action = arguments.get("action")
-        if not isinstance(action, str) or not action.strip() or action.strip() == "watch_script":
+        if not isinstance(action, str) or not action.strip() or is_script_check_write(arguments):
             return None
     if (action_scope := _action_scoped_tool(config, tool_name, tools=tools, toolkit_name=toolkit_name)) is not None:
         scope_owner, dispatch_arg = action_scope

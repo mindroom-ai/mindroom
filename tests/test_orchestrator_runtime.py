@@ -5162,6 +5162,10 @@ class TestMultiAgentOrchestrator:
             removed_entities=(),
             plugin_changes=(),
         )
+
+        async def record_first_shutdown_step() -> None:
+            assert orchestrator.reactive_triggers._script_checks_stopped
+
         active_during_script_shutdown: list[bool] = []
         scheduling_registries: list[HookRegistry] = []
 
@@ -5172,6 +5176,7 @@ class TestMultiAgentOrchestrator:
         assert context.is_active()
         assert orchestrator.scheduled_tasks.hooks.registry is active_registry
         with (
+            patch.object(orchestrator._startup_maintenance, "cancel", side_effect=record_first_shutdown_step) as cancel,
             patch.object(
                 type(orchestrator._script_runtime),
                 "shutdown",
@@ -5185,6 +5190,7 @@ class TestMultiAgentOrchestrator:
         ):
             await orchestrator.stop()
 
+        cancel.assert_awaited_once()
         assert active_during_script_shutdown == [False]
         # Schedule hooks no longer see the active registry once shutdown begins.
         assert [registry is active_registry for registry in scheduling_registries] == [False]

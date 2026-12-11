@@ -300,6 +300,7 @@ def _make_fake_bot(
     return SimpleNamespace(
         agent_name=agent_name,
         running=running,
+        accepting_work=running,
         client=client,
         matrix_id=SimpleNamespace(full_id=f"@mindroom_{agent_name}:localhost"),
         conversation_reader=reader or _FakeConversationReader(),
@@ -1540,9 +1541,39 @@ async def test_drain_script_health_notices_posts_passive_failure_before_recovery
 
 
 @pytest.mark.asyncio
+async def test_script_health_wake_waits_for_a_target_that_accepts_work(tmp_path: Path) -> None:
+    """A bot can stop accepting work while the drain resolves the thread tip."""
+    service, bot, _ = _seed_script_health_notice(tmp_path, same_room=True, error_code="tool_call_invalid")
+    store = service.store
+    assert store is not None
+
+    async def read_thread_tip(**_kwargs: object) -> str:
+        bot.accepting_work = False
+        return "$tip"
+
+    with (
+        patch.object(bot.conversation_reader, "latest_thread_event_id", side_effect=read_thread_tip),
+        patch("mindroom.reactive_triggers.dispatch.send_matrix_message", new_callable=AsyncMock) as send,
+    ):
+        assert await service._drain_due_health_notices_once() == 0
+    send.assert_not_awaited()
+    (pending,) = store.list_due_health_notices(now=time.time() + 3600)
+    assert pending.failure_sent_at is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "mode",
-    ["auto_wake", "passive_capped", "ineligible", "moved", "draft_only", "disabled", "recovered", "stopped"],
+    [
+        "auto_wake",
+        "passive_capped",
+        "ineligible",
+        "moved",
+        "draft_only",
+        "disabled",
+        "recovered",
+        "stopped",
+    ],
 )
 async def test_script_health_wake_is_scoped_and_rechecked(tmp_path: Path, mode: str) -> None:
     """The reserved wake is one restricted owner-agent mention, never a vehicle for executable instructions."""
@@ -1568,7 +1599,7 @@ async def test_script_health_wake_is_scoped_and_rechecked(tmp_path: Path, mode: 
         if mode == "recovered":
             _record_script_health_recovery(store, rule)
         elif mode == "stopped":
-            await service.stop_script_checks()
+            service.close_script_check_admission()
         elif mode == "disabled":
             assert store.set_enabled(rule.trigger_id, False)
         return "$tip"

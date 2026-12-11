@@ -55,6 +55,7 @@ from mindroom.matrix.room_reconciliation import read_room_state
 from mindroom.matrix.state import resolve_room_id
 from mindroom.oauth.providers import OAuthConnectionRequired, oauth_connection_required_payload
 from mindroom.reactive_triggers import github_pr as ghpr
+from mindroom.reactive_triggers.authoring import has_script_source, is_script_check_write
 from mindroom.reactive_triggers.external_sources import (
     check_external_event_source_access,
     validate_subscription_against_source,
@@ -1220,7 +1221,7 @@ class TriggersTools(Toolkit):
         offer_output_path=False,
         required_capability=lambda args: (
             (AUTOMATION_WRITE_CAPABILITY, SCRIPT_CHECK_WRITE_CAPABILITY)
-            if args.get("action") == "watch_script" or (args.get("action") == "update" and _has_script_source(args))
+            if is_script_check_write(args)
             else AUTOMATION_WRITE_CAPABILITY
         ),
         capability_verifier=_verify_watch_pr_restriction,
@@ -1841,7 +1842,7 @@ class TriggersTools(Toolkit):
         now = time.time()
         validated = await _build_updated_reactive_record(context, existing=existing, args=args, now=now, call=call)
         source_text = None
-        if _has_script_source(args):
+        if has_script_source(args):
             source = validated.source
             assert isinstance(source, ScriptCheckSourceSpec)
             if context.agent_name != source.agent or context.room_id != source.room_id:
@@ -2321,10 +2322,6 @@ def _validate_heartbeat_interval(interval: object, *, allow_clear: bool = False)
     return interval
 
 
-def _has_script_source(args: _TriggerParams) -> bool:
-    return args.get("source") is not None or args.get("path") is not None
-
-
 def _validate_update_args(args: _TriggerParams) -> str:
     resolved_trigger_id = _require_non_empty_arg(args["trigger_id"], "trigger_id", "update")
     if args["source"] is not None and args["path"] is not None:
@@ -2689,11 +2686,11 @@ def _validate_source_update_field_compatibility(source: TriggerSourceSpec, args:
     if args["match"] is not None and not isinstance(source, ExternalEventSourceSpec):
         msg = "match is only valid for external_event triggers."
         raise ValueError(msg)
-    if (args["poll_interval_seconds"] is not None or _has_script_source(args)) and not isinstance(
+    if (args["poll_interval_seconds"] is not None or has_script_source(args)) and not isinstance(
         source,
         ScriptCheckSourceSpec,
     ):
-        field = "source or path" if _has_script_source(args) else "poll_interval_seconds"
+        field = "source or path" if has_script_source(args) else "poll_interval_seconds"
         msg = f"{field} is only valid for script_check triggers."
         raise ValueError(msg)
 

@@ -43,6 +43,7 @@ from mindroom.tool_system.tool_function import (
     tool_outcome,
 )
 from mindroom.tool_system.tool_hooks import run_sync_tool_entrypoint
+from mindroom.tool_system.tool_schema import ToolSignatureError
 from mindroom.tool_system.toolkits import StreamCollector, model_arguments
 
 if TYPE_CHECKING:
@@ -126,12 +127,13 @@ class CallResult:
     own. ``declined`` is a call a plugin hook refused and ``denied`` one the run's approval gate refused; both answer
     with a failed ``ToolOutcome`` whose text says why. ``connection_required`` is a call that needs its requester to
     connect an OAuth account, answered with the connection payload. ``value`` is the answer unchanged, None when the
-    call raised.
+    call raised. ``invalid_arguments`` distinguishes an entrypoint signature rejection from other failures.
     """
 
     status: CallStatus
     value: object = None
     error: Exception | None = None
+    invalid_arguments: bool = False
 
     @property
     def succeeded(self) -> bool:
@@ -336,6 +338,13 @@ async def run_tool_call(
         read_service(function, call.arguments, allow=has_job_admission)
         with bind_current_tool_call(call), tool_runtime_model_context(context.model_name):
             value = await _run_chain(call, middleware)
+    except ToolSignatureError as error:
+        # A tool can invoke another validated function from inside its body.
+        return CallResult(
+            "failed",
+            error=error.validation_error,
+            invalid_arguments=error.entrypoint is inspect.unwrap(function.entrypoint),
+        )
     except Exception as error:
         return CallResult("failed", error=error)
     return _call_result(value)

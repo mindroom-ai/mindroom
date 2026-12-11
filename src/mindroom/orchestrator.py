@@ -1783,6 +1783,7 @@ class _MultiAgentOrchestrator:
         # First, so integration events that arrive from now on are refused instead of reaching stopping bots.
         integration_runtimes = self._unbind_integrations()
         bind_tool_approval_decisions(None)
+        self.reactive_triggers.close_script_check_admission()
         self.fleet.begin_process_shutdown()
         self._skill_reviews.begin_shutdown()
         self.agent_cli_registry.close()

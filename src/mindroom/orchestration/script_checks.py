@@ -17,6 +17,7 @@ from mindroom.logging_config import get_logger
 from mindroom.reactive_triggers.models import ReactiveTriggerRecord, ScriptCheckCheckpoint, ScriptCheckSourceSpec
 from mindroom.reactive_triggers.monty_check import (
     MontyScriptCheckError,
+    MontyScriptCheckToolCallRejectedError,
     MontyScriptCheckUnavailableError,
     run_monty_script_check,
 )
@@ -403,6 +404,7 @@ class _ScriptCheckRunner:
                 return _failed_tick("monty_unavailable", str(exc), run_id=run_id)
             except MontyScriptCheckError as exc:
                 slot.error = str(exc)
+                slot.call_rejected = isinstance(exc, MontyScriptCheckToolCallRejectedError)
             else:
                 slot.result = output["result"]
                 slot.state = cast("dict[str, object]", output["state"])

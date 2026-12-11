@@ -77,6 +77,25 @@ async def test_argument_case_matches_golden(case_id: str, probe_functions: dict[
 
 
 @pytest.mark.asyncio
+async def test_signature_rejection_belongs_to_the_invoked_entrypoint() -> None:
+    """Bad arguments to a helper inside a tool body are not bad arguments to the outer call."""
+
+    def inner(value: int) -> int:
+        return value
+
+    [helper] = _functions(inner).values()
+
+    async def outer() -> object:
+        return helper.entrypoint(value="not an integer")
+
+    [function] = _functions(outer).values()
+    rejected = await run_tool_call(helper, {"value": "not an integer"}, _context(), middleware=())
+    failed = await run_tool_call(function, {}, _context(), middleware=())
+    assert (rejected.status, rejected.invalid_arguments) == ("failed", True)
+    assert (failed.status, failed.invalid_arguments) == ("failed", False)
+
+
+@pytest.mark.asyncio
 async def test_current_call_exposes_session_state_and_identity() -> None:
     """A native tool reads the call's identity and mutable session state through ``current_call()``."""
     seen: list[tuple[str, str | None]] = []

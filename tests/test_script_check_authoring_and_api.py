@@ -693,7 +693,7 @@ async def test_metadata_only_update_list_redaction_history_and_test(tmp_path: Pa
 
 @pytest.mark.asyncio
 async def test_approval_alias_grants_non_resumable_and_voice_responder(tmp_path: Path) -> None:
-    """ApprovalAlias, grants, non-resumable passthrough, and voice responder (Astra #4) gate only watch_script."""
+    """Script write policy covers creation and source replacement, but not metadata-only edits."""
     assert _NON_CODE_TRIGGER_ACTIONS | {"watch_script"} == set(_WRITE_ALLOWED_PARAMS)
     registry = builtin_tool_registry()
     triggers_alias = registry.entries["triggers"].approval_aliases["triggers_write"]
@@ -703,8 +703,20 @@ async def test_approval_alias_grants_non_resumable_and_voice_responder(tmp_path:
         False,
     )
     assert triggers_alias.judged_as == "script_write"
-    judged = triggers_alias.judge({"action": "watch_script", "source": _SRC})
-    assert judged == [{"action": "start", "source": _SRC, "path": None, "name": None}]
+    script_calls = (
+        {"action": "watch_script", "prompt": "Alert", "source": _SRC},
+        {"action": "update", "trigger_id": "t1", "source": _SRC},
+        {"action": "update", "trigger_id": "t1", "path": "check.py"},
+    )
+    for arguments in script_calls:
+        assert triggers_alias.judge(arguments) == [
+            {
+                "action": "start",
+                "source": arguments.get("source"),
+                "path": arguments.get("path"),
+                "name": arguments.get("trigger_id"),
+            },
+        ]
     assert (
         triggers_alias.judge({"action": "update", "trigger_id": "t1"}),
         triggers_alias.judge({"action": "list"}),
@@ -724,16 +736,9 @@ async def test_approval_alias_grants_non_resumable_and_voice_responder(tmp_path:
         rules=[ApprovalRuleConfig(match="script_write", action="require_approval")],
     )
     ctx, _ = _make_ctx(tmp_path, tool_approval=approval_cfg)
-    assert (
-        grant_operation(
-            ctx.config,
-            "triggers_write",
-            {"action": "watch_script", "source": _SRC},
-            tools=registry,
-            toolkit_name="triggers",
-        )
-        is None
-    )
+    for arguments in script_calls:
+        assert grant_operation(ctx.config, "triggers_write", arguments, tools=registry, toolkit_name="triggers") is None
+        assert grant_operation(ctx.config, "triggers_write", arguments) is None
     assert (
         grant_operation(ctx.config, "triggers_read", {"action": "list"}, tools=registry, toolkit_name="triggers")
         is not None
@@ -764,15 +769,11 @@ async def test_approval_alias_grants_non_resumable_and_voice_responder(tmp_path:
     call_ctx = ToolCallContext(run_id="nonres-1", session_id="sess-1", user_id=_OWNER)
     with tool_runtime_context(ctx):
         ok_list = await run_tool_call(by_name["triggers_read"], {"action": "list"}, call_ctx, middleware=())
-        denied_ws = await run_tool_call(
-            by_name["triggers_write"],
-            {"action": "watch_script", "prompt": "p", "source": _SRC},
-            call_ctx,
-            middleware=(),
-        )
+        for arguments in script_calls:
+            denied = await run_tool_call(by_name["triggers_write"], arguments, call_ctx, middleware=())
+            assert isinstance(denied.value, ToolOutcome)
+            assert (denied.status, denied.value.refused_by) == ("denied", "approval")
     assert ok_list.status == "ok"
-    assert isinstance(denied_ws.value, ToolOutcome)
-    assert (denied_ws.status, denied_ws.value.refused_by) == ("denied", "approval")
 
     def _cfg_with(*rule_matches: str) -> Config:
         return bind_runtime_paths(
@@ -801,7 +802,7 @@ async def test_approval_alias_grants_non_resumable_and_voice_responder(tmp_path:
     )
     assert desk_offered.functions == ()
 
-    # Astra #4: Voice responder allows triggers_read(list) and triggers_write(update) while refusing watch_script when script_write requires approval
+    # The voice responder can still offer the tool, but must refuse code-bearing calls.
     def _voice_build(cfg: Config, *, read_gated: bool = False) -> AgentBuild:
         chat = create_agent(
             "coder",
@@ -829,15 +830,15 @@ async def test_approval_alias_grants_non_resumable_and_voice_responder(tmp_path:
     assert vwrite.gate is None
     with tool_runtime_context(ctx):
         v_list = await run_tool_call(vread, {"action": "list"}, call_ctx, middleware=vmw)
-        v_ws = await run_tool_call(
-            vwrite,
-            {"action": "watch_script", "prompt": "Alert", "source": _SRC},
-            call_ctx,
-            middleware=vmw,
-        )
+        for arguments in script_calls:
+            v_denied = await run_tool_call(vwrite, arguments, call_ctx, middleware=vmw)
+            assert v_denied.status == "failed"
+            assert v_denied.value == ToolOutcome(
+                content=_TEXT_CHAT_REQUIRED_MESSAGE,
+                is_error=True,
+                counts_as_tool_failure=False,
+            )
     assert (v_list.status, json.loads(str(v_list.value))["status"]) == ("ok", "ok")
-    assert v_ws.status == "failed"
-    assert v_ws.value == ToolOutcome(content=_TEXT_CHAT_REQUIRED_MESSAGE, is_error=True, counts_as_tool_failure=False)
 
     # When triggers_read and triggers_write themselves require approval, voice responder refuses list too
     cfg_trig = _cfg_with("triggers_read", "triggers_write")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from mindroom.reactive_triggers.authoring import is_script_check_write
 from mindroom.tool_system.declarations import ApprovalAlias, SetupType, ToolCategory, ToolFileAccess, ToolStatus
 from mindroom.tool_system.registration import register_tool_with_metadata
 
@@ -34,7 +35,7 @@ def _judge_triggers_script_check(arguments: Mapping[str, object]) -> list[dict[s
     if not isinstance(action, str) or not action.strip():
         return None
     normalized = action.strip()
-    if normalized == "watch_script":
+    if is_script_check_write(arguments):
         return [
             {
                 "action": "start",

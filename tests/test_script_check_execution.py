@@ -26,6 +26,7 @@ import httpx
 import nio
 import pytest
 from fastapi import FastAPI
+from pydantic import TypeAdapter
 from structlog.testing import capture_logs
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
@@ -238,7 +239,7 @@ class _FeedToolkit(Toolkit):
     def __init__(self, items: list[str]) -> None:
         self.items = items
         self.reads = 0
-        super().__init__(name="feed", tools=[self.fetch_items, self.confirm_op, self.flaky_op])
+        super().__init__(name="feed", tools=[self.fetch_items, self.confirm_op, self.flaky_op, self.limit_items])
 
     def offered_function(self, function: ToolFunction) -> ToolFunction:
         return replace(function, gate=ToolGate.CONFIRM) if function.name == "confirm_op" else function
@@ -252,13 +253,20 @@ class _FeedToolkit(Toolkit):
 
     def flaky_op(self) -> str:
         msg = "HTTP 500 upstream error"
-        raise RuntimeError(msg)
+        raise ConnectionError(msg)
+
+    def limit_items(self, limit: int) -> str:
+        if limit < 0:
+            # An actual ValidationError from the tool body, not from its argument boundary.
+            TypeAdapter(int).validate_python("invalid upstream value")
+        return json.dumps(self.items[:limit])
 
 
 class _FakeBot:
     def __init__(self, ctx: ToolRuntimeContext, *, send_log: list[dict[str, Any]]) -> None:
         self.agent_name, self.running, self.config, self.send_log = ctx.agent_name, True, ctx.config, send_log
         self.conversation_reader, self.orchestrator = ctx.conversation_reader, None
+        self.accepting_work = True
         client = make_matrix_client_mock(user_id="@mindroom_coder:example.org")
         client.rooms = {
             _ROOM: SimpleNamespace(users={_OWNER: object(), "@mindroom_coder:example.org": object()}, encrypted=False),
@@ -574,6 +582,51 @@ async def test_watch_script_posts_sanitized_unexpected_keyword_failure(tmp_path:
         assert content["msgtype"] == "m.text"
         assert "error_code=tool_call_invalid" in content["body"]
         assert secret not in content["body"]
+
+
+@pytest.mark.parametrize("runtime", [pytest.param("worker", marks=_LINUX_ONLY), "monty"])
+@pytest.mark.parametrize(
+    ("body", "expected_error", "expected_delivery"),
+    [
+        ("return tool('feed.limit_items', limt=1)", "tool_call_invalid", "auto_wake"),
+        ("return tool('feed.limit_items', limit=[])", "tool_call_invalid", "auto_wake"),
+        ("state['items'] = json.loads(tool('feed.limit_items', limit='1'))", None, None),
+        ("return tool('feed.limit_items', limit=-1)", "script_error", "passive"),
+        (
+            "try:\n        tool('feed.limit_items', limt=1)\n    except RuntimeError:\n        return tool('feed.flaky_op')",
+            "script_error",
+            "passive",
+        ),
+    ],
+    ids=["unknown-keyword", "invalid-type", "coercion", "body-validation-error", "caught-rejection-then-network-error"],
+)
+@pytest.mark.asyncio
+async def test_script_check_classifies_only_the_escaping_tool_rejection(
+    tmp_path: Path,
+    runtime: ScriptCheckRuntime,
+    body: str,
+    expected_error: str | None,
+    expected_delivery: str | None,
+) -> None:
+    """Validate at the actual call boundary and wake only for an uncaught invalid tool call."""
+    with registered_toolkit("feed", lambda: _FeedToolkit(["a", "b"])):
+        async with _live_harness(tmp_path, tools=["triggers", "script", "feed"], runtime=runtime) as h:
+            rule = _create_live_rule(h, "sc_tool_call", f"def check():\n    {body}\n", runtime=runtime)
+            assert await h.service._poll_script_checks_once() == 0
+            first = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+            assert first.last_error_code == expected_error
+            if expected_error is None:
+                assert first.state == {"items": ["a"]}
+                assert h.trig_store.list_due_health_notices() == []
+                return
+            h.trig_store.upsert_script_check_checkpoint(rule.trigger_id, first.model_copy(update={"next_poll_at": 0.0}))
+            assert await h.service._poll_script_checks_once() == 0
+            (notice,) = h.trig_store.list_due_health_notices()
+            assert (notice.error_code, notice.delivery_mode) == (expected_error, expected_delivery)
+            if "flaky_op" in body:
+                assert "HTTP 500 upstream error" in notice.error_message
+            cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+            assert cp.auto_wake_count == int(expected_delivery == "auto_wake")
 
 
 @_LINUX_ONLY

@@ -10607,6 +10607,7 @@ depends_on = []
 [[modules]]
 path = "mindroom.tool_system.invocation"
 depends_on = [
+    "mindroom.tool_system.tool_schema",
     "mindroom.tool_system.context_scope",
     "mindroom.tool_system.toolkits",
     "mindroom.tool_system.output_files",
@@ -17828,6 +17829,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.reactive_triggers.script_check"
 depends_on = [
+    "mindroom.script_runs.launch_contract",
     "mindroom.approval.tool_approval",
     "mindroom.matrix.room_reconciliation",
     "mindroom.reactive_triggers.models",
@@ -17922,8 +17924,13 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.reactive_triggers.authoring"
+depends_on = []
+
+[[modules]]
 path = "mindroom.custom_tools.triggers"
 depends_on = [
+    "mindroom.reactive_triggers.authoring",
     "mindroom.config.resolution",
     "mindroom.config.judgment_resolution",
     "mindroom.reactive_triggers.monty_check",
@@ -17968,6 +17975,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.tools.triggers"
 depends_on = [
+    "mindroom.reactive_triggers.authoring",
     "mindroom.custom_tools.triggers",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
@@ -21534,7 +21542,7 @@ depends_on = ["mindroom.logging_config"]
 
 [[modules]]
 path = "mindroom.tool_approval_grants"
-depends_on = ["mindroom.config.tool_aliases", "mindroom.mcp.config"]
+depends_on = ["mindroom.config.tool_aliases", "mindroom.mcp.config", "mindroom.reactive_triggers.authoring"]
 
 [[modules]]
 path = "mindroom.trafilatura_call_limit"
