@@ -360,12 +360,17 @@ def with_prior_usage(metadata: dict[str, Any] | None, prior_usage: Mapping[str, 
     return {**(metadata or {}), PRIOR_USAGE_RUN_METADATA_KEY: usage.to_dict(), PRIOR_USAGE_BY_RUN_METADATA_KEY: by_run}
 
 
-def predecessor_run_ids(metadata: Mapping[str, Any] | None) -> set[str]:
-    """Identify prior legs of this turn, including those that billed calls without reporting metrics."""
-    spent = prior_usage_by_run(metadata).keys() - {LEGACY_COST_ID}
-    if isinstance(continued := (metadata or {}).get(CONTINUED_RUNS_METADATA_KEY), list):
-        spent.update(run_id for run_id in continued if isinstance(run_id, str) and run_id != LEGACY_COST_ID)
-    return spent
+def predecessor_run_ids(metadata: Mapping[str, Any] | None) -> tuple[str, ...]:
+    """Identify prior legs in usage order, then append continued runs that may have billed without metrics."""
+    continued = (metadata or {}).get(CONTINUED_RUNS_METADATA_KEY)
+    billed = continued if isinstance(continued, list) else ()
+    return tuple(
+        dict.fromkeys(
+            run_id
+            for run_id in (*prior_usage_by_run(metadata), *billed)
+            if isinstance(run_id, str) and run_id != LEGACY_COST_ID
+        ),
+    )
 
 
 def prior_usage_by_run(metadata: Mapping[str, Any] | None) -> dict[str, RunMetrics]:

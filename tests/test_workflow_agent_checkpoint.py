@@ -43,8 +43,8 @@ def stack(tmp_path: Path) -> Iterator[WorkflowStack]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["billed-predecessor", "locked-predecessor", "missing-final-run"])
-async def test_retained_spend_survives_settlement_and_rebuild(
+@pytest.mark.parametrize("scenario", ["billed-predecessor", "locked-predecessor", "missing-turns"])
+async def test_retained_spend_survives_settlement_and_rebuild(  # noqa: PLR0915 - compare the same spend before and after posting
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
     scenario: str,
@@ -57,9 +57,10 @@ async def test_retained_spend_survives_settlement_and_rebuild(
     identity = replace(owner, agent_name=child.child_agent_name, session_id=child.session_id)
     child.execution_identity = serialize_tool_execution_identity(identity)
     child.workflow_run_id, child.workflow_node_key, child.workflow_generation = run.run_id, "@0", 1
-    veto = scenario != "missing-final-run"
+    veto = scenario != "missing-turns"
     if not veto:
         child.cost_usd = 0.4
+        child.subagents_cost_usd = 0.15
 
     job = BackgroundJob(
         job_id="job",
@@ -68,7 +69,11 @@ async def test_retained_spend_survives_settlement_and_rebuild(
         depth=0,
         kind="delegation",
         status="failed",
-        adapter={"child": child_snapshot(child)},
+        adapter={
+            "child": child_snapshot(child),
+            SPENT_RUNS_KEY: ["stopped"],
+            SPENT_WORKFLOW_TURNS_KEY: {"stopped": ["previous-delegation", 1.0]},
+        },
     )
     node = WorkflowNode(
         run_id=run.run_id,
@@ -84,13 +89,7 @@ async def test_retained_spend_survives_settlement_and_rebuild(
     )
     node = stack.store.put_node(node, run.epoch)
     if veto:
-        job.adapter.update(
-            {
-                DELEGATION_VETOED_KEY: True,
-                SPENT_RUNS_KEY: ["stopped"],
-                SPENT_WORKFLOW_TURNS_KEY: {"stopped": ["previous-delegation", 1.0]},
-            },
-        )
+        job.adapter[DELEGATION_VETOED_KEY] = True
         charge = ProviderCall(
             provider_attempt_id="priced-attempt",
             provider="openai",
@@ -124,6 +123,12 @@ async def test_retained_spend_survives_settlement_and_rebuild(
         context.runtime_paths,
     )
     stack.engine.agents = lambda: runtime
+    if not veto:
+        earlier, final = await runtime.budget_checkpoints(node)
+        # The legacy adapter knows no spend; it must not borrow the final snapshot's amounts.
+        assert (earlier.cost, earlier.receipts.usd) == (None, None)
+        assert (final.cost, final.receipts.usd, final.unknown) == (pytest.approx(0.25), 0.15, True)
+        assert final.receipts.unknown
     if scenario == "locked-predecessor":
         read_calls = ConversationStore.run_provider_calls
 

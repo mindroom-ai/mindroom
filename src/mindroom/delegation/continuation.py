@@ -204,6 +204,8 @@ async def continued_subagent_job(  # noqa: C901, PLR0911, PLR0912 - one restart 
             spec,
             job,
             child,
+            run=run,
+            config=config,
             prompt=prompt,
             continuations=continuations + (not for_user),
             paused=paused is not None,
@@ -290,6 +292,8 @@ async def _record_continuation_adapter(
     job: BackgroundJob,
     child: DelegationChild,
     *,
+    run: RunRecord | None,
+    config: Config,
     prompt: str,
     continuations: int,
     paused: bool,
@@ -306,9 +310,16 @@ async def _record_continuation_adapter(
     if carried_cost is None:
         # The job stays the call of its workflow run, which reads what each run of the call used and did.
         spec.adapter[SPENT_RUNS_KEY] = [*dict.fromkeys([*job.adapter.get(SPENT_RUNS_KEY, ()), child.run_id])]
+        own, descendants = child.own_cost_usd, child.subagents_cost_usd
+        if run is not None:
+            _, run_own, _ = child_own_usage(run, config)
+            run_descendants = SubagentCost.from_metadata(run.metadata).usd
+            # The row and the settled snapshot can have different known floors.
+            own = max((usd for usd in (own, run_own) if usd is not None), default=None)
+            descendants = max((usd for usd in (descendants, run_descendants) if usd is not None), default=None)
         spec.adapter[SPENT_WORKFLOW_TURNS_KEY] = {
             **job.adapter.get(SPENT_WORKFLOW_TURNS_KEY, {}),
-            child.run_id: [child.delegation_id, child.max_cost_usd],
+            child.run_id: [child.delegation_id, child.max_cost_usd, own, descendants],
         }
         # The run keeps the call's prompt, so the job, whose every snapshot repeats its adapter, keeps a mark
         # in its place.
@@ -367,7 +378,13 @@ async def _sent_or_resumed(
         if owners is None or run is None:
             return "its paused turn cannot be resumed", run
         return (child.task, (run, owners)), run
-    run = await read_child_run(child, config, runtime_paths)
+    # A cut-short workflow turn may contain approval or model-switch predecessors that billed separately.
+    run = await read_child_run(
+        child,
+        config,
+        runtime_paths,
+        include_predecessor_calls=child.workflow_run_id is not None,
+    )
     if run is not None and run.child_budget_stop is not None:
         return run.unfinished_handoff("Restart interrupted the cost-limited child."), run
     prompt = await _continuation_prompt(job, child, run, config)

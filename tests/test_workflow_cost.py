@@ -18,12 +18,14 @@ import pytest_asyncio
 from mindroom.budgets.run_budget import current_run_cost_budget, lookup_workflow_budget_binding
 from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.delegation import continuation
+from mindroom.delegation.background import delegation_child
 from mindroom.delegation.execution import delegation_call_job
 from mindroom.delegation.lifecycle import NodeAdmissionRefusal, running_child_id
 from mindroom.delegation.state import SPENT_RUNS_KEY, SPENT_WORKFLOW_TURNS_KEY
 from mindroom.llm.provider import TextDelta
 from mindroom.providers.identity import model_identity
 from mindroom.script_runs.models import ScriptRunState
+from mindroom.session_storage.store import ConversationStore
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs.limits import run_usage
@@ -47,6 +49,7 @@ if TYPE_CHECKING:
 
     from mindroom.budgets.run_budget import RunCostBudget
     from mindroom.delegation.state import DelegationChild
+    from mindroom.llm.runs import AnyRunRecord
     from mindroom.tool_jobs.runtime import JobSpec
     from mindroom.workflow_runs.models import WorkflowRun
 
@@ -1191,6 +1194,57 @@ async def test_live_nested_spend_reduces_the_restart_continuations_allowance(
     stack.run_id = parent.run_id
     await stack.until(lambda: stack.node_job("@0").status in {"completed", "failed"})
     assert len(continuation.requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("descendants", [False, True], ids=["own-only", "with-subagent"])
+async def test_second_restart_keeps_spend_when_the_first_turn_is_lost(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    descendants: bool,
+) -> None:
+    """The first restart saves a floor that still exhausts the cap after the first turn's row disappears."""
+    run = stack.store.get_run(stack.run_id)
+    assert run.max_cost_usd is None
+    stack.continues = lambda job: job.kind == "delegation"
+    args = _PROMPT | {"max_cost_usd": 1.0}
+    stopped = [Await(asyncio.Event().wait), *answer("never")]
+    if descendants:
+        stack.child_script(answer("helped", usd_usage(0.35)), agent="helper")
+        tool = tool_call("run_subagent", "first", task="Help", agent_name="helper")
+    else:
+        tool = tool_call("read_peer_messages", "first")
+    first = stack.child_script(calls(tool, metrics=usd_usage(0.25 if descendants else 0.60)), stopped)
+    await stack.submit("@0", "agent", args)
+    await stack.until(lambda: len(first.requests) == 2)
+    lost_id = delegation_child(stack.node_job("@0")).run_id
+
+    await stack.restart()
+    assert await stack.recover() == [run.run_id]
+    # Stop after the billed response checkpoints, before the live guard can check the next model request.
+    stack.counting_tool.after_effect = asyncio.Event().wait
+    stack.child_script(calls(tool_call("append", "second", line="second"), metrics=usd_usage(0.45)))
+    await stack.continue_agents()
+    await stack.until(lambda: stack.counting_tool.lines == ["second"])
+    assert stack.node_job("@0").adapter[SPENT_RUNS_KEY] == [lost_id]
+    await stack.restart()
+
+    get_run = ConversationStore.get_run
+
+    def missing_first(store: ConversationStore, run_id: str) -> AnyRunRecord | None:
+        return None if run_id == lost_id else get_run(store, run_id)
+
+    monkeypatch.setattr(ConversationStore, "get_run", missing_first)
+    forbidden = stack.child_script(answer("must not continue"))
+    await stack.continue_agents()
+    assert stack.node_job("@0").status == "interrupted"
+    assert not forbidden.requests
+    assert_budget_facts(stack.store.get_run(run.run_id).budget_stop, 1.05, 1.0)
+
+    assert await stack.recover() == [run.run_id]
+    await stack.settled(await stack.submit("@0", "agent", args))
+    used = run_usage(stack.store, run.run_id)
+    assert (used["cost_usd"], used["cost_unknown"]) == (pytest.approx(1.05), True)
 
 
 @pytest.mark.asyncio

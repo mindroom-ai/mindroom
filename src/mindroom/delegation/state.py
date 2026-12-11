@@ -327,6 +327,13 @@ class DelegationChild:
             self.budget_status = retained.budget_status
 
     @property
+    def own_cost_usd(self) -> float | None:
+        """Return the own portion of the snapshot's retained total, excluding received spend."""
+        if self.cost_usd is None:
+            return None
+        return max(0.0, self.cost_usd - (self.subagents_cost_usd or 0.0))
+
+    @property
     def cost_unknown(self) -> bool:
         """Whether this turn or one of its received children has incomplete spend."""
         return self.own_cost_unknown or self.subagents_cost_unknown

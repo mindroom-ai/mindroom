@@ -299,7 +299,7 @@ class AgentRuntime:
             final = saved_turn is turns[-1]
             if final and vetoed:
                 continue
-            turn, record, unknown = await self._checkpoint_record(
+            turn, record = await self._checkpoint_record(
                 node,
                 saved_turn,
                 latest=final,
@@ -307,12 +307,14 @@ class AgentRuntime:
             )
             own, sub = _usage_turn_keys(node, turn, final=final)
             # Even a turn without a checkpoint can still own nested work.
-            cost, receipts = None, SubagentCost()
-            if record is not None:
+            if record is None:
+                cost, unknown = (turn.own_cost_usd if final else turn.cost_usd), True
+                receipts = SubagentCost()
+                if turn.subagents_cost_usd is not None:
+                    receipts = SubagentCost({f"{turn.delegation_id}:retained": turn.subagents_cost_usd}, unknown=True)
+            else:
                 _, cost, unknown = child_own_usage(record, self.config)
                 receipts = SubagentCost.from_metadata(record.metadata)
-            elif final:
-                cost, unknown = turn.cost_usd, True
             if LEGACY_COST_ID in receipts.receipts:
                 receipts.receipts[f"{turn.delegation_id}:{LEGACY_COST_ID}"] = receipts.receipts.pop(LEGACY_COST_ID)
             # LEGACY_COMPAT: Adapters through v2026.12.360 saved a remainder and only predecessor run IDs.
@@ -329,21 +331,21 @@ class AgentRuntime:
         *,
         latest: bool,
         retained: tuple[DelegationChild, RunRecord | None] | None,
-    ) -> tuple[DelegationChild, RunRecord | None, bool]:
+    ) -> tuple[DelegationChild, RunRecord | None]:
         try:
             with retry_checkpoint_read():
                 if retained is not None:
                     turn, record = retained
                     if record is None or not predecessor_run_ids(record.metadata):
-                        return turn, record, False
+                        return turn, record
                 elif latest:
                     turn = await retained_child_attempt(turn, self.paths)
                 record = await read_child_run(turn, self.config, self.paths, include_predecessor_calls=True)
-                return turn, record, False
+                return turn, record
         except (OSError, sqlite3.DatabaseError, ValueError, KeyError):
             # The affected node's outcome reader handles permanent loss; keep other continuations recoverable.
             logger.exception("workflow_agent_checkpoint_unreadable", run_id=node.run_id, key=node.key)
-            return turn, None, True
+            return turn, None
 
 
 def delegated_request(arguments: dict[str, object]) -> dict[str, object]:
@@ -928,9 +930,21 @@ def _job_turns(job: BackgroundJob) -> list[DelegationChild]:
     spent = job.adapter.get(SPENT_WORKFLOW_TURNS_KEY, {})
     turns = []
     for run_id in job.adapter.get(SPENT_RUNS_KEY, ()):
-        # Older adapters knew the run ID, but not its delegation or cap.
-        delegate, cap = spent.get(run_id, (f"run:{run_id}", None))
-        turns.append(replace(child, run_id=run_id, delegation_id=delegate, max_cost_usd=cap))
+        # LEGACY_COMPAT: The initial unreleased writer saved only [delegation_id, cap]; older jobs lack even that.
+        # Neither has a cost floor. Do not copy the final turn's saved costs. Covered by the missing-turns case in
+        # tests/test_workflow_agent_checkpoint.py::test_retained_spend_survives_settlement_and_rebuild.
+        delegate, cap, *costs = spent.get(run_id, (f"run:{run_id}", None))
+        own, descendants = costs or (None, None)
+        turns.append(
+            replace(
+                child,
+                run_id=run_id,
+                delegation_id=delegate,
+                max_cost_usd=cap,
+                cost_usd=own,
+                subagents_cost_usd=descendants,
+            ),
+        )
     return [*turns, child]
 
 
@@ -938,6 +952,19 @@ def _usage_turn_keys(node: WorkflowNode, turn: DelegationChild, *, final: bool) 
     if final:
         return int(node.links.get("turn", 1)), f"sub:{turn.delegation_id}"
     return f"{_EARLIER_TURN}{turn.run_id}", f"{_EARLIER_TURN}sub:{turn.run_id}"
+
+
+def _missing_turn_usage(node: WorkflowNode, turn: DelegationChild, attempt: int, *, final: bool) -> _TurnUsage:
+    """Post the known floor using the same own and descendant keys as checkpoint recovery."""
+    key, sub_key = _usage_turn_keys(node, turn, final=final)
+    cost = turn.own_cost_usd if final else turn.cost_usd
+    entry: dict[str, object] = {"cost_usd": cost, "cost_unknown": True, "delegation_id": turn.delegation_id}
+    if not final:
+        entry["mutation_unknown"] = True
+    usage: _TurnUsage = [(key, attempt, entry)]
+    if turn.subagents_cost_usd is not None:
+        usage.append((sub_key, attempt, {"cost_usd": turn.subagents_cost_usd, "delegation_id": turn.delegation_id}))
+    return usage
 
 
 def _final_attempt(job: BackgroundJob, reading: WorkflowRun, node: WorkflowNode) -> int:
@@ -1008,20 +1035,11 @@ async def _job_outcome(
         is_final = turn is child
         # A continued job charges a cut-short turn to the preceding attempt.
         attempt = final_attempt if is_final else final_attempt - 1
-        key, sub_key = _usage_turn_keys(node, turn, final=is_final)
         if rec is None:
             if not (is_final and vetoed):
-                # Only the final run is the one the retained child snapshot actually describes.
-                cost = child.cost_usd if is_final else None
-                mutation = {} if is_final else {"mutation_unknown": True}
-                usage.append(
-                    (
-                        key,
-                        attempt,
-                        {"cost_usd": cost, "cost_unknown": True, "delegation_id": turn.delegation_id, **mutation},
-                    ),
-                )
+                usage.extend(_missing_turn_usage(node, turn, attempt, final=is_final))
             continue
+        key, sub_key = _usage_turn_keys(node, turn, final=is_final)
         prior = prior_usage_by_run(rec.metadata)
         used = turn_usage(tuple(prior.values()), rec.metrics)
         tools = {run_id: tool_evidence.get(run_id, []) for run_id in (rec.run_id, *predecessor_run_ids(rec.metadata))}

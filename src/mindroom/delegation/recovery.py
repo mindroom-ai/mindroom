@@ -139,7 +139,7 @@ def _with_predecessors(
     tools: ChildToolEvidence | None,
 ) -> RunRecord:
     """Read billed attempts and, when requested, keep tool evidence by originating run."""
-    prior = tuple(predecessor_run_ids(run.metadata))
+    prior = predecessor_run_ids(run.metadata)
     if tools is not None:
         tools[run.run_id] = run.tools or []
         for run_id in prior:
