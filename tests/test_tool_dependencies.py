@@ -517,6 +517,7 @@ def test_install_via_uv_sync_targets_active_virtualenv(monkeypatch: pytest.Monke
     monkeypatch.setattr("mindroom.tool_system.dependencies._in_virtualenv", lambda: True)
     monkeypatch.setattr(dependencies, "_is_uv_tool_install", lambda: False)
     monkeypatch.setattr(dependencies, "_has_lockfile", lambda: True)
+    monkeypatch.setattr(dependencies, "_project_owns_current_environment", lambda: True)
     monkeypatch.setattr(dependencies, "_find_uv_binary", find_uv)
     monkeypatch.setattr("mindroom.tool_system.dependencies.subprocess.run", fake_run)
 
@@ -542,6 +543,60 @@ def test_install_via_uv_sync_targets_active_virtualenv(monkeypatch: pytest.Monke
     env = captured["env"]
     assert isinstance(env, dict)
     assert env["VIRTUAL_ENV"] == sys.prefix
+
+
+@pytest.mark.parametrize("via_dispatch", [False, True], ids=["direct", "auto-install"])
+@pytest.mark.parametrize("kind", ["foreign-editable", "non-editable", "no-direct-url", "bad-json", "no-dist", "owner"])
+def test_checkout_sync_requires_matching_editable_install(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    via_dispatch: bool,
+    kind: str,
+) -> None:
+    """Only the checkout that owns the editable install may sync the active virtualenv."""
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (checkout / "uv.lock").touch()
+    alias = tmp_path / "checkout alias"
+    alias.symlink_to(checkout, target_is_directory=True)
+    dist_info = tmp_path / "mindroom-1.0.dist-info"
+    if kind != "no-dist":
+        dist_info.mkdir()
+    if kind not in {"no-dist", "no-direct-url"}:
+        source = tmp_path if kind == "foreign-editable" else alias
+        direct_url = {"url": source.as_uri(), "dir_info": {"editable": kind != "non-editable"}}
+        content = "{" if kind == "bad-json" else json.dumps(direct_url)
+        (dist_info / "direct_url.json").write_text(content, encoding="utf-8")
+
+    def distribution(name: str) -> importlib_metadata.Distribution:
+        assert name == "mindroom"
+        if not dist_info.exists():
+            raise importlib_metadata.PackageNotFoundError(name)
+        return importlib_metadata.PathDistribution(dist_info)
+
+    syncs: list[tuple[list[str], Path]] = []
+
+    def run(cmd: list[str], *, cwd: Path, **_kwargs: object) -> SimpleNamespace:
+        syncs.append((cmd, cwd))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(dependencies, "_PROJECT_ROOT", checkout)
+    monkeypatch.setattr(dependencies, "_is_uv_tool_install", lambda: False)
+    monkeypatch.setattr(dependencies, "_in_virtualenv", lambda: True)
+    monkeypatch.setattr(dependencies, "_find_uv_binary", lambda: "/custom/bin/uv")
+    monkeypatch.setattr(dependencies, "_install_in_environment", lambda _extras: pytest.fail("Unexpected pip fallback"))
+    monkeypatch.setattr(importlib_metadata, "distribution", distribution)
+    monkeypatch.setattr(subprocess, "run", run)
+
+    install = _install_optional_extras if via_dispatch else _install_via_uv_sync
+    owns_checkout = kind == "owner"
+    installed = install(["wikipedia"])
+    assert len(syncs) == int(owns_checkout), syncs
+    assert installed is owns_checkout
+    if via_dispatch and not owns_checkout:
+        monkeypatch.setattr(dependencies, "_find_uv_binary", lambda: None)
+        assert install(["wikipedia"]) is False
+        assert not syncs
 
 
 def _uv_tool_entrypoints(launcher: Path) -> str:
