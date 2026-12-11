@@ -60,6 +60,7 @@ from mindroom.tool_system.invocation import (
 )
 from mindroom.tool_system.progress import structured_tool_result
 from mindroom.tool_system.runtime_context import DetachedToolRuntime, tool_execution_scope
+from mindroom.tool_system.tool_access import InvalidToolArgumentsError, validate_tool_arguments
 from mindroom.tool_system.tool_calls import sanitize_failure_text
 from mindroom.tool_system.tool_function import (
     ToolGate,
@@ -252,6 +253,7 @@ class ScriptCheckTickSlot:
     state_changed: bool = False
     error: str | None = None
     approval_denied: bool = False
+    call_rejected: bool = False
     tool_denied: bool = False
     denial_error: str | None = None
 
@@ -857,6 +859,12 @@ class ScriptToolBroker:
             )
             if denial is not None:
                 return CallResult("denied", turn_restrictions_refusal(function, denial))
+            if tick_slot is not None:
+                try:
+                    validate_tool_arguments(function, arguments)
+                except InvalidToolArgumentsError:
+                    tick_slot.call_rejected = True
+                    raise
             authored_decision = await _request_authored_confirmation(
                 runtime_resolver=self.runtime_resolver,
                 origin=origin,

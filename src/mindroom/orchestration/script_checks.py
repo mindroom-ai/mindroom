@@ -177,7 +177,7 @@ def _evaluate_outcome(
         if timed_out or (final is not None and final.cancellation_reason == MAX_RUNTIME_EXCEEDED)
         else "process_exited_without_result"
         if not slot.submitted
-        else "script_error"
+        else ("tool_call_invalid" if slot.call_rejected else "script_error")
         if slot.error is not None
         else None
         if _is_clean_exit(final)

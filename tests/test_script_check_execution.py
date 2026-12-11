@@ -62,6 +62,7 @@ from mindroom.reactive_triggers.script_check import (
     _MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS,
     _SCRIPT_CHECK_TOOL_SIGNATURE_ERROR,
     SCRIPT_CHECK_BOOTSTRAP_SOURCE,
+    SCRIPT_CHECK_RUNTIME_GLOBALS,
     sanitize_script_check_output_excerpt,
 )
 from mindroom.reactive_triggers.script_check_poller import ScriptCheckPoller
@@ -561,16 +562,18 @@ async def test_watch_script_posts_sanitized_unexpected_keyword_failure(tmp_path:
         h.trig_store.upsert_script_check_checkpoint(trigger_id, first.model_copy(update={"next_poll_at": 0.0}))
         assert await h.service._poll_script_checks_once() == 0
         (notice,) = h.trig_store.list_due_health_notices()
-        assert (notice.trigger_id, notice.error_code) == (trigger_id, "script_error")
+        assert (notice.trigger_id, notice.error_code) == (trigger_id, "tool_call_invalid")
         detail = notice.error_message
         assert detail is not None
         assert "timeout" in detail
-        assert "unexpected keyword argument" in detail.lower()
-        assert "***redacted***" in detail
+        assert "unexpected property" in detail.lower()
+        assert notice.delivery_mode == "auto_wake"
         assert secret not in detail
         assert await h.service._drain_due_health_notices_once() == 1
-        text = " ".join(detail.split())
-        assert h.send_log[-1]["content"]["body"] == f"⚠️ Trigger `{trigger_id}` failed (`script_error`): {text}"
+        content = h.send_log[-1]["content"]
+        assert content["msgtype"] == "m.text"
+        assert "error_code=tool_call_invalid" in content["body"]
+        assert secret not in content["body"]
 
 
 @_LINUX_ONLY
@@ -822,6 +825,36 @@ async def test_tick_distinguishes_unreadable_from_missing_membership(
         assert (outcome.status, outcome.error_code) == (status, error_code)
         client.room_get_state_event.assert_awaited_once_with(_ROOM, "m.room.member", _OWNER)
         client.room_get_state.assert_not_awaited()
+
+
+@pytest.mark.parametrize("runtime", ["monty", pytest.param("worker", marks=_LINUX_ONLY)])
+@pytest.mark.asyncio
+async def test_check_preimports_json_and_keeps_serialization_private(
+    tmp_path: Path,
+    runtime: ScriptCheckRuntime,
+) -> None:
+    """The guest can use and rebind json without touching the runtime's serializer."""
+    source = """\
+initial = json.loads('{"count": 1}')
+
+def check():
+    global json
+    state["value"] = json.dumps(initial)
+    json = None
+    return {"count": initial["count"]}
+"""
+    if runtime == "worker":
+        # The worker exposes exactly the authoring contract, not its private serializer alias.
+        source = f"assert sorted(globals()) == {sorted(SCRIPT_CHECK_RUNTIME_GLOBALS | {'__builtins__'})!r}\n" + source
+    async with _live_harness(tmp_path, tools=["triggers", "script"], runtime=runtime) as h:
+        rule = _create_live_rule(h, "sc_json", source, runtime=runtime)
+        assert await h.service._poll_script_checks_once() == 1
+        cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+        assert cp is not None
+        assert cp.last_error_code is None
+        assert json.loads(cp.state["value"]) == {"count": 1}
+        (firing,) = h.trig_store.list_firings(trigger_id=rule.trigger_id)
+        assert firing.event.data == {"count": 1}
 
 
 @pytest.mark.parametrize("runtime", ["monty", pytest.param("worker", marks=_LINUX_ONLY)])
@@ -1672,8 +1705,6 @@ async def test_monty_check_delivers_on_change_without_a_worker(
     items = ["a"]
     feed = _FeedToolkit(items)
     source = """\
-import json
-
 if __name__ == "__main__":
     state.set("bad", True)
 

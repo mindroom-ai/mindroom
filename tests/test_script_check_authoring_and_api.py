@@ -1,4 +1,4 @@
-"""Tests for triggers(action="watch_script"): authoring guards, router relay, metadata-only update, and voice responder."""
+"""Tests for triggers(action="watch_script"): authoring guards, router relay, in-place updates, and voice responder."""
 
 from __future__ import annotations
 
@@ -267,11 +267,18 @@ async def _call(tool: TriggersTools, ctx: ToolRuntimeContext, **kwargs: object) 
         pytest.param(_MALFORMED_TURN_RESTRICTIONS, id="malformed"),
     ],
 )
-def test_watch_script_is_refused_before_approval(tmp_path: Path, restrictions: TurnRestrictions) -> None:
+@pytest.mark.parametrize("action", ["watch_script", "update"])
+def test_script_check_code_write_is_refused_before_approval(
+    tmp_path: Path,
+    restrictions: TurnRestrictions,
+    action: str,
+) -> None:
     """An approval rule cannot turn a forbidden watch_script into a prompt for the user."""
     context, _ = _make_ctx(tmp_path, turn_restrictions=restrictions)
     function = replace(toolkit_offers(TriggersTools(), "triggers_write"), gate=ToolGate.POLICY)
-    arguments = {"action": "watch_script", "prompt": "Notify me", "source": _SRC}
+    arguments = {"action": action, "prompt": "Notify me", "source": _SRC}
+    if action == "update":
+        arguments["trigger_id"] = "check"
     message = (
         NO_TOOLS_DENIAL_MESSAGE
         if restrictions.no_tools
@@ -500,6 +507,85 @@ async def test_automation_router_relay_and_event_source_watch_turn_guards(tmp_pa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("use_path", [False, True], ids=["inline", "workspace-path"])
+async def test_update_script_source_in_place(tmp_path: Path, use_path: bool) -> None:
+    """Validate replacements and change runtime atomically without losing identity, state, or wake budget."""
+    pytest.importorskip("pydantic_monty")
+    tool = TriggersTools()
+    ctx, _ = _make_ctx(tmp_path)
+    tid = "sc_replace"
+    assert (await _call(tool, ctx, action="watch_script", trigger_id=tid, prompt="Alert", source=_SRC))[
+        "status"
+    ] == "ok"
+    store = ReactiveTriggerStore(ctx.runtime_paths)
+    old = store.get_trigger(tid)
+    cp = store.get_script_check_checkpoint(tid)
+    assert old is not None
+    assert cp is not None
+    failed = cp.model_copy(
+        update={"state": {"cursor": 9}, "consecutive_errors": 2, "last_error_code": "invalid_result"},
+    )
+    assert store.record_script_check_error(
+        tid,
+        failed,
+        error_code="invalid_result",
+        error_message="Expected dict",
+        expected_rule_uid=old.rule_uid,
+        expected_revision=cp.revision,
+    )
+    (notice,) = store.list_due_health_notices()
+    assert notice.delivery_mode == "auto_wake"
+    wrong_agent, _ = _make_ctx(tmp_path, agent_name="planner")
+    for context, args, error in (
+        (ctx, {"source": _SRC, "path": "check.py"}, "exactly one"),
+        (ctx, {"source": "def check(): return unavailable()"}, "undefined name"),
+        (wrong_agent, {"source": _SRC}, "executing agent"),
+    ):
+        result = await _call(tool, context, action="update", trigger_id=tid, **args)
+        assert result["status"] == "error"
+        assert error in result["message"]
+    assert store.get_trigger(tid) == old
+    assert store.list_due_health_notices() == [notice]
+
+    replacement = 'parsed = json.loads("42")\ndef check(): return {"value": parsed}\n'
+    ctx, notify = _make_ctx(tmp_path, script_check_runtime="monty")
+    (ctx.agent_workspace_root(create=True) / "check.py").write_text(replacement, encoding="utf-8")
+    args = {"path": "check.py"} if use_path else {"source": replacement}
+    result = await _call(tool, ctx, action="update", trigger_id=tid, **args)
+    assert result["status"] == "ok", result
+    updated, after = store.get_trigger(tid), store.get_script_check_checkpoint(tid)
+    assert updated is not None
+    assert after is not None
+    assert updated.rule_uid == old.rule_uid
+    assert updated.target == old.target
+    assert updated.source == old.source.model_copy(
+        update={
+            "runtime": "monty",
+            "source_digest": hashlib.sha256(replacement.encode()).hexdigest(),
+        },
+    )
+    assert after == failed.model_copy(
+        update={
+            "revision": cp.revision + 1,
+            "source_utf8": replacement,
+            "next_poll_at": updated.updated_at,
+            "updated_at": updated.updated_at,
+            "consecutive_errors": 0,
+            "last_error_code": None,
+            "auto_wake_count": 1,
+        },
+    )
+    assert store.list_due_health_notices() == []
+    assert not store.upsert_script_check_checkpoint(
+        tid,
+        failed,
+        expected_rule_uid=old.rule_uid,
+        expected_revision=cp.revision,
+    )
+    notify.assert_called_once()
+
+
+@pytest.mark.asyncio
 async def test_metadata_only_update_list_redaction_history_and_test(tmp_path: Path) -> None:
     """Update is metadata-only (rejects source/path, bumps revision on interval edit); list/history redact cleanly."""
     tool = TriggersTools()
@@ -549,11 +635,7 @@ async def test_metadata_only_update_list_redaction_history_and_test(tmp_path: Pa
         expected_revision=1,
     )  # type: ignore[arg-type]
 
-    bad_src = await _call(tool, ctx, action="update", trigger_id="sc_u", source=_SRC)
-    bad_path = await _call(tool, ctx, action="update", trigger_id="sc_u", path="a.py")
     ok_upd = await _call(tool, ctx, action="update", trigger_id="sc_u", prompt="Updated", poll_interval_seconds=90)
-    assert (bad_src["status"], "cannot be used with action='update'" in bad_src["message"]) == ("error", True)
-    assert (bad_path["status"], "cannot be used with action='update'" in bad_path["message"]) == ("error", True)
     assert (ok_upd["status"], ok_upd["trigger"]["source"]["poll_interval_seconds"]) == ("ok", 90)
     cp_after = store.get_script_check_checkpoint("sc_u")
     assert cp_after is not None

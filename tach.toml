@@ -17745,6 +17745,7 @@ path = "mindroom.reactive_triggers.store"
 depends_on = [
     "mindroom.event_sources",
     "mindroom.reactive_triggers.models",
+    "mindroom.reactive_triggers.script_check",
     "mindroom.file_locks",
     "mindroom.logging_config",
     "mindroom.matrix.state",
@@ -21307,6 +21308,7 @@ depends_on = [
     "mindroom.tool_system.invocation",
     "mindroom.tool_system.progress",
     "mindroom.tool_system.runtime_context",
+    "mindroom.tool_system.tool_access",
     "mindroom.tool_system.tool_calls",
     "mindroom.tool_system.tool_function",
     "mindroom.tool_system.tool_hooks",

@@ -339,6 +339,7 @@ class ScriptCheckPoller:
                 "state": next_state,
                 "next_poll_at": now + delay,
                 "consecutive_errors": 0,
+                "auto_wake_count": 0,
                 "last_error_code": None,
                 "last_error_message": None,
                 "active_error_streak_id": None,

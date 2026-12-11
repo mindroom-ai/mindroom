@@ -47,6 +47,8 @@ type _ToolCall = Callable[[str, ScriptToolGrant, dict[str, object]], Awaitable[o
 _TOOL_REQUEST_ENCODER = json.JSONEncoder(allow_nan=False, separators=(",", ":"))
 _MONTY_INSTALL_HINT = "Install the MindRoom python-sandbox extra to use Monty script checks."
 _BINDINGS = """\
+import json
+
 state = _CheckState(_initial_state)
 
 def tool(*args, **kwargs):

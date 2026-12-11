@@ -10,6 +10,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Literal
 from weakref import WeakValueDictionary
 
@@ -340,6 +341,7 @@ class ReactiveTriggerService:
 
     async def stop(self) -> None:
         """Stop the background loop, cancel reconcile/restore/poll tasks, and reset transient wait/restore caches."""
+        self._script_checks_stopped = True
         reconcile_task = self._reconcile_task
         self._reconcile_task = None
         if reconcile_task is not None:
@@ -1422,9 +1424,11 @@ class ReactiveTriggerService:
                 config=self.config_provider(),
                 runtime_paths=self.runtime_paths,
                 memberships=self.memberships,
+                before_auto_wake=partial(self._recheck_health_wake, store, rule, notice.id),
             )
             if result.status == "retry":
-                await self._run_store_update_safe(store.defer_health_notice, notice.id)
+                if result.reason != "stale_health_wake":
+                    await self._run_store_update_safe(store.defer_health_notice, notice.id)
                 break
             delivered = result.status == "delivered"
             sent += int(delivered)
@@ -1434,6 +1438,19 @@ class ReactiveTriggerService:
             if not await self._run_store_update_safe(store.mark_health_notice_failure_sent, notice.id, shield=True):
                 break
         return sent
+
+    async def _recheck_health_wake(
+        self,
+        store: ReactiveTriggerStore,
+        rule: ReactiveTriggerRecord,
+        notice_id: int,
+    ) -> bool:
+        live = await asyncio.to_thread(store.get_open_health_notice_rule, notice_id, rule_uid=rule.rule_uid)
+        return (
+            not self._script_checks_stopped
+            and live is not None
+            and (live.source, live.target, live.owner_user_id) == (rule.source, rule.target, rule.owner_user_id)
+        )
 
     async def _load_firing_rule(
         self,
