@@ -15,7 +15,6 @@ from uuid import uuid4
 
 import aiohttp
 import nio
-from nio.client.async_client import client_session
 from nio.client.base_client import _SyncItem, logged_in_async
 from nio.durable.codec import freeze_event
 from nio.store.database import DefaultStore, SqliteStore
@@ -40,6 +39,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from nio.client.async_client import AsyncDataT
+    from nio.durable import DurableSync
 
 
 logger = get_logger(__name__)
@@ -48,23 +48,26 @@ _SINGLE_ATTEMPT_TRANSPORT: ContextVar[bool] = ContextVar("matrix_single_attempt_
 _SCOPED_TO_DEVICE_PREFIX = "mindroom-scoped-"
 
 
-@dataclass(frozen=True, slots=True)
+# A child task can inherit the ContextVar; scope exit must revoke that copy too.
+@dataclass(slots=True)
 class _ScopedToDeviceSend:
     client: MindRoomAsyncClient
     tx_id: str
     authorize: Callable[[], bool]
+    active: bool = True
 
 
 _SCOPED_TO_DEVICE_SEND: ContextVar[_ScopedToDeviceSend | None] = ContextVar("matrix_scoped_to_device", default=None)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _ScopedRoomSend:
     client: MindRoomAsyncClient
     endpoint: str
     tx_id: str
     authorize: Callable[[], bool] | None
     wire_event_type: str | None
+    active: bool = True
 
 
 _SCOPED_ROOM_SEND: ContextVar[_ScopedRoomSend | None] = ContextVar("matrix_scoped_room_send", default=None)
@@ -211,12 +214,15 @@ class MindRoomAsyncClient(nio.AsyncClient):
     _transport_failure_logged = False
     cross_signed_device_id: str | None = None
     on_matrix_http_event: Callable[[nio.AuthenticatedToDeviceEvent], asyncio.Task[None] | None] | None = None
+    _matrix_http_pending: list[nio.AuthenticatedToDeviceEvent] | None = None
+    _matrix_http_delivery: asyncio.Task[None] | None = None
+    _matrix_http_closes = 0
 
     def _iter_to_device(self, response: nio.Response) -> Iterator[_SyncItem]:
         # In pinned nio, durable sync consumes this iterator inside its synchronous
         # crypto transaction. Never yield a clear RPC to the record freezer (even
         # for malformed or unauthenticated RPCs); raw sync retains only the Olm
-        # ciphertext for encrypted events. Dispatch best-effort after the commit.
+        # ciphertext for encrypted events. Dispatch best-effort after WAL fsync.
         durable = self._durable_session
         # Nio calls this hook only with its sync response variants.
         for item in super()._iter_to_device(response):  # ty: ignore[invalid-argument-type]
@@ -227,19 +233,52 @@ class MindRoomAsyncClient(nio.AsyncClient):
                 or event.type not in {HTTP_HELLO_REQUEST_TYPE, HTTP_REQUEST_TYPE}
             ):
                 yield item
-            elif self.on_matrix_http_event is not None and isinstance(event, nio.AuthenticatedToDeviceEvent):
-                asyncio.get_running_loop().call_soon(self._deliver_matrix_http_event, event)
+            elif (
+                not self._matrix_http_closes
+                and self.on_matrix_http_event is not None
+                and isinstance(event, nio.AuthenticatedToDeviceEvent)
+            ):
+                if self._matrix_http_pending is None:
+                    self._matrix_http_pending = []
+                    # Start on the next loop turn, even with an eager task factory.
+                    self._matrix_http_delivery = asyncio.Task(self._deliver_matrix_http_events(durable))
+                self._matrix_http_pending.append(event)
 
-    def _deliver_matrix_http_event(self, event: nio.AuthenticatedToDeviceEvent) -> None:
-        durable = self._durable_session
-        # A failed commit poisons the session before the loop can run this callback.
-        if (
-            durable is not None
-            and not durable.poisoned
-            and not durable.closing
-            and self.on_matrix_http_event is not None
-        ):
-            self.on_matrix_http_event(event)
+    async def _deliver_matrix_http_events(self, durable: DurableSync) -> None:
+        try:
+            # A failed commit poisons durable before this task starts. The barrier
+            # also checks for closing/poison and includes commits made while waiting.
+            await durable._make_durable()
+            handler = self.on_matrix_http_event
+            if handler is None or durable.closing or durable.closed or durable.poisoned or self._matrix_http_closes:
+                return
+            for event in self._matrix_http_pending or ():
+                try:
+                    handler(event)
+                except Exception as exc:
+                    # Do not log an exception that may contain the clear RPC.
+                    logger.error("matrix_http_event_delivery_failed", error_type=type(exc).__name__)  # noqa: TRY400
+        except (OSError, nio.LocalProtocolError):
+            # Volatile RPCs are dropped when the session is no longer usable.
+            pass
+        finally:
+            self._matrix_http_pending = self._matrix_http_delivery = None
+
+    async def close(self) -> None:
+        """Discard volatile RPCs still waiting on durability and close HTTP transport."""
+        self._matrix_http_closes += 1
+        delivery = self._matrix_http_delivery
+        if delivery is not None:
+            delivery.cancel()
+        try:
+            try:
+                await super().close()
+            finally:
+                if delivery is not None:
+                    await asyncio.gather(delivery, return_exceptions=True)
+        finally:
+            self._matrix_http_pending = self._matrix_http_delivery = None
+            self._matrix_http_closes -= 1
 
     @property
     def config(self) -> nio.AsyncClientConfig:
@@ -278,6 +317,7 @@ class MindRoomAsyncClient(nio.AsyncClient):
         try:
             yield
         finally:
+            scope.active = False
             _SCOPED_ROOM_SEND.reset(token)
 
     def _room_send_authorization(self, endpoint: str, tx_id: str) -> Callable[[], bool] | None:
@@ -289,7 +329,9 @@ class MindRoomAsyncClient(nio.AsyncClient):
             return None
         if scope.wire_event_type is not None and event_type != quote(scope.wire_event_type, safe=""):
             raise MatrixRoomSendAbortedError
-        return scope.authorize
+        if (authorize := scope.authorize) is None:
+            return None
+        return lambda: scope.active and authorize()
 
     @contextmanager
     def scoped_to_device_send(
@@ -304,11 +346,12 @@ class MindRoomAsyncClient(nio.AsyncClient):
         try:
             yield scope.tx_id
         finally:
+            scope.active = False
             _SCOPED_TO_DEVICE_SEND.reset(token)
 
     def _scoped_to_device(self, tx_id: str) -> _ScopedToDeviceSend | None:
         scope = _SCOPED_TO_DEVICE_SEND.get()
-        return scope if scope is not None and scope.client is self and scope.tx_id == tx_id else None
+        return scope if scope is not None and scope.active and scope.client is self and scope.tx_id == tx_id else None
 
     def retire_pending_encrypted_to_device(self, expected_tx_id: str | None = None) -> None:
         """Retire a denied transaction, or any retained pinned ciphertext on desktop-store open."""
@@ -345,21 +388,19 @@ class MindRoomAsyncClient(nio.AsyncClient):
         timeout: float | None = None,  # noqa: ASYNC109 - nio's request timeout parameter
     ) -> aiohttp.ClientResponse:
         """Prepare dynamic request headers before every transport attempt and bound ``timeout=0`` requests."""
-        if self._process_shutdown_transport_fenced:
-            raise _MatrixTransportShutdownError
+        self._assert_transport_open()
         endpoint, _, tx_id = path.partition("?")[0].rpartition("/")
         is_put = method.upper() == "PUT"
         room_send_authorize = self._room_send_authorization(endpoint, tx_id) if is_put else None
         scoped = is_put and endpoint.endswith("/sendToDevice/m.room.encrypted")
         scoped_tx_id = tx_id if scoped and tx_id.startswith(_SCOPED_TO_DEVICE_PREFIX) else None
         if scoped_tx_id and self._durable_session and self._scoped_to_device(scoped_tx_id) is None:
-            # A durable drain that doesn't own this scope retires the request in nio's own transaction.
+            # Local-only acknowledgment: nio retires it in its outbound transaction without any wire effect.
             return cast("aiohttp.ClientResponse", _RetiredScopedResponse())
         custom_headers = self.config.custom_headers
         if isinstance(custom_headers, _AsyncRequestHeaders):
             await custom_headers.prepare()
-        if self._process_shutdown_transport_fenced:
-            raise _MatrixTransportShutdownError
+        self._assert_transport_open()
         # aiohttp can replay custom headers and request bodies on cross-origin redirects.
         allow_redirects = not (
             custom_headers
@@ -396,7 +437,21 @@ class MindRoomAsyncClient(nio.AsyncClient):
         self._transport_failure_logged = False
         return response
 
-    @client_session
+    def _assert_transport_open(self) -> None:
+        if self._process_shutdown_transport_fenced:
+            raise _MatrixTransportShutdownError
+
+    async def _http_session(self) -> aiohttp.ClientSession:
+        self._assert_transport_open()
+        try:
+            session = await super()._http_session()
+        except nio.LocalProtocolError:
+            # Close and the process shutdown fence can race the same WAL wait.
+            self._assert_transport_open()
+            raise
+        self._assert_transport_open()
+        return session
+
     async def _send_with_transport_policy(  # noqa: C901 - enforce transport policy on each bounded redirect
         self,
         method: str,
@@ -411,7 +466,7 @@ class MindRoomAsyncClient(nio.AsyncClient):
         room_send_authorize: Callable[[], bool] | None,
     ) -> aiohttp.ClientResponse:
         """Send with explicit timeout and redirect policy rather than nio defaults."""
-        assert self.client_session is not None
+        session = await self._http_session()
         request_headers = dict(headers) if headers is not None else {}
         if self.config.custom_headers is not None:
             request_headers.update(self.config.custom_headers)
@@ -428,9 +483,8 @@ class MindRoomAsyncClient(nio.AsyncClient):
             req: aiohttp.ClientRequest,
             send: aiohttp.ClientHandlerType,
         ) -> aiohttp.ClientResponse:
-            # Aiohttp can also retry a disconnected PUT inside request(), after our redirect check.
-            if self._process_shutdown_transport_fenced:
-                raise _MatrixTransportShutdownError
+            # Recheck live policy after the WAL wait, including aiohttp's own redirects and retries.
+            self._assert_transport_open()
             if room_send_authorize is not None and not room_send_authorize():
                 raise MatrixRoomSendAbortedError
             if scoped_tx_id is not None:
@@ -441,6 +495,7 @@ class MindRoomAsyncClient(nio.AsyncClient):
             return await send(req)
 
         while True:
+            self._assert_transport_open()
             if deadline is not None:
                 remaining = deadline - monotonic()
                 if remaining <= 0:
@@ -453,7 +508,7 @@ class MindRoomAsyncClient(nio.AsyncClient):
                     sock_read=request_timeout.sock_read,
                     ceil_threshold=request_timeout.ceil_threshold,
                 )
-            response = await self.client_session.request(
+            response = await session.request(
                 method,
                 url,
                 data=data,
@@ -462,9 +517,7 @@ class MindRoomAsyncClient(nio.AsyncClient):
                 trace_request_ctx=trace_context,
                 timeout=hop_timeout,
                 allow_redirects=allow_redirects,
-                middlewares=(authorize_attempt,)
-                if scoped_tx_id is not None or room_send_authorize is not None
-                else None,
+                middlewares=(authorize_attempt,),
             )
             if allow_redirects or response.status not in _REDIRECT_STATUSES:
                 return response

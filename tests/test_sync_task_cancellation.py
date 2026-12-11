@@ -836,6 +836,8 @@ async def test_process_shutdown_fences_matrix_transport_before_response_drain() 
     session_closed = False
 
     class ProbeSession:
+        closed = False
+
         async def request(self, *_args: object, **_kwargs: object) -> object:
             nonlocal request_count
             request_count += 1
@@ -843,6 +845,7 @@ async def test_process_shutdown_fences_matrix_transport_before_response_drain() 
 
         async def close(self) -> None:
             nonlocal session_closed
+            self.closed = True
             session_closed = True
 
     client = MindRoomAsyncClient("https://example.org", "@mindroom_busy:example.org")
@@ -905,6 +908,8 @@ async def test_process_shutdown_preparation_does_not_wait_for_transport_close() 
     coalescing_drained = asyncio.Event()
 
     class BlockingSession:
+        closed = False
+
         async def request(self, *_args: object, **_kwargs: object) -> object:
             message = "fenced shutdown reached the HTTP session"
             raise AssertionError(message)
@@ -912,6 +917,7 @@ async def test_process_shutdown_preparation_does_not_wait_for_transport_close() 
         async def close(self) -> None:
             close_started.set()
             await release_close.wait()
+            self.closed = True
 
     client = MindRoomAsyncClient("https://example.org", "@mindroom_busy:example.org")
     client.client_session = BlockingSession()  # type: ignore[assignment]
@@ -977,12 +983,14 @@ async def test_router_process_shutdown_fences_transport_before_first_await() -> 
     release_router_cleanup = asyncio.Event()
 
     class ProbeSession:
+        closed = False
+
         async def request(self, *_args: object, **_kwargs: object) -> object:
             message = "router send reached the HTTP session before the shutdown fence"
             raise AssertionError(message)
 
         async def close(self) -> None:
-            return
+            self.closed = True
 
     client = MindRoomAsyncClient("https://example.org", "@mindroom_router:example.org")
     client.client_session = ProbeSession()  # type: ignore[assignment]
