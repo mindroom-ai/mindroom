@@ -30,7 +30,7 @@ from mindroom.history.types import HistoryScope, ResolvedReplayPlan
 from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.messages import CONTEXT_GAUGE_KEY, Message, is_context_gauge_message
-from mindroom.llm.provider import DeferredTools, ModelRequest, NativeCompactionReplay, TurnCompleted
+from mindroom.llm.provider import DeferredTools, ModelRequest, NativeCompactionReplay, TokenCounter, TurnCompleted
 from mindroom.llm.runs import RunRecord, TeamRunRecord
 from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics, TokenCounts
 from mindroom.prompt_message_tags import render_msg_tag
@@ -640,6 +640,62 @@ async def test_anchor_only_meter_sees_a_large_tool_result_cross_the_pricing_clif
     _, near, crossed = model.requests
     assert "near >2k (5x)" in unescape(near.messages[-1].get_content_string())
     assert "tier >2k (5x)" in unescape(crossed.messages[-1].get_content_string())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mail_length", "expected_marker"),
+    [(1600, "near"), (1900, None), (2000, None), (2400, "tier")],
+    ids=["both-fit", "only-meter-crosses", "exact-cliff-without-meter", "mail-crosses"],
+)
+async def test_pricing_meter_respects_the_optional_input_in_the_final_request(
+    tmp_path: Path,
+    mail_length: int,
+    expected_marker: str | None,
+) -> None:
+    """The optional tail goes out first in priority; only the sent messages enter replay."""
+    config, paths = _make_config(tmp_path, defaults_compaction=CompactionConfig(threshold_tokens=30_000))
+    configured = config.models["default"]
+    model = ScriptedModel(
+        [answer("Done.")],
+        identity=model_identity(configured),
+        token_counter=TokenCounter(estimate=len),
+    )
+    prompt = Message(role="user", content="p" * 12_000)
+    mail = Message(role="user", content="m" * mail_length)
+    exact_mail = replace(mail, content="m" * 2000)
+    cliff = model.request_tokens(ModelRequest(messages=(prompt, exact_mail)))
+    configured.pricing = ModelPricing(
+        input=1,
+        output=1,
+        tiers=[ModelPricingTier(above_input_tokens=cliff, input=5, output=5)],
+    )
+
+    async def optional_input(_state: LoopState) -> Message:
+        return mail
+
+    _, record = await collect(
+        run_agent(
+            replace(spec(model), system_messages=()),
+            [prompt],
+            ctx=context(),
+            hooks=LoopHooks(before_request=(_run_local_hook(config, paths, model),), optional_input=optional_input),
+            persist=None,
+            request_template=EMPTY_REQUEST,
+        ),
+    )
+
+    (sent,) = model.requests
+    assert sent.optional_tail_id == mail.id
+    assert sent.messages[-1] == mail
+    assert (model.request_tokens(sent) > cliff) == (mail_length > 2000)
+    assert [message.id for message in record.messages[:-1]] == [message.id for message in sent.messages]
+    meters = [message for message in sent.messages if is_context_gauge_message(message)]
+    if expected_marker is None:
+        assert meters == []
+    else:
+        (meter,) = meters
+        assert f" | {expected_marker} >" in unescape(meter.get_content_string())
 
 
 @pytest.mark.asyncio

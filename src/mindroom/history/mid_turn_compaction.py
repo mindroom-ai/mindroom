@@ -252,22 +252,29 @@ class _MidTurnCompaction:
         fold_trigger: int | None = None,
         limit: int | None,
     ) -> None:
-        notice = await context_gauge(
-            request,
-            size,
-            self.model,
-            warn_trigger=warn_trigger,
-            fold_trigger=fold_trigger,
-            limit=limit,
-            session=scope_fold[1] if (scope_fold := self.scope_fold) is not None else None,
-            pricing=self._pricing,
-            telemetry=lambda: self._meter_telemetry(state),
-            staged_input=bool(state.staged_message_ids),
-            since_last_meter=self.meter_elapsed(state),
-        )
-        if notice is not None:
+        async def meter(final: ModelRequest) -> Message | None:
+            notice = await context_gauge(
+                request,
+                size,
+                self.model,
+                warn_trigger=warn_trigger,
+                fold_trigger=fold_trigger,
+                limit=limit,
+                session=scope_fold[1] if (scope_fold := self.scope_fold) is not None else None,
+                pricing=self._pricing,
+                telemetry=lambda: self._meter_telemetry(state),
+                staged_input=bool(state.staged_message_ids),
+                since_last_meter=self.meter_elapsed(state),
+                optional_request=final if final.optional_tail_id is not None else None,
+            )
+            if notice is not None:
+                self.last_meter_at = monotonic()
+            return notice
+
+        if self._pricing is not None and self._pricing.tiers:
+            state.request_notice = meter
+        elif (notice := await meter(request)) is not None:
             state.messages.append(notice)
-            self.last_meter_at = monotonic()
 
     @property
     def scope_fold(self) -> tuple[ConversationStore, ConversationSession] | None:

@@ -150,6 +150,8 @@ class LoopState:
     # Input included in request sizing but not yet observed by a lead request.
     staged_message_ids: set[str] = field(default_factory=set)
     started_monotonic: float | None = None
+    # A notice that must see the selected optional input before it can enter the request or replay.
+    request_notice: Callable[[ModelRequest], Awaitable[Message | None]] | None = None
 
     @property
     def history_messages(self) -> Sequence[Message]:
@@ -270,8 +272,8 @@ class LoopHooks:
     - ``before_request``: awaited in order before every model request, after the request cap; a hook may rewrite
       ``state.messages`` in place (mid-turn compaction), append to them (the approval receipt), or end the loop
       (participation, the skill review's budget).
-    - ``optional_input``: after request preparation, load a message for this request only. It enters replay only
-      if the answering route included it and produced text or tool calls.
+    - ``optional_input``: after request preparation, load a message for this request only, before any deferred notice
+      is fitted around it. It enters replay only if the answering route included it and produced text or tool calls.
     - ``stream_steer``: resolves the active reply's hook per request; it may end the loop before the stream commits.
     - ``after_turn``: awaited in order with the loop state (whose messages end with the accepted assistant message),
       the request that produced it, and that message, before loop exit or after a tool batch is recorded but before
@@ -419,18 +421,9 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
             if isinstance(decision, EndRun):
                 stop_reason = decision.reason
                 break
-            request = state.request()
             requires_input = continuation is not None and continuation.requires_optional_input
-            if hooks.optional_input is not None and (extra := await hooks.optional_input(state)) is not None:
-                request = replace(
-                    request,
-                    messages=(*request.messages, extra),
-                    optional_tail_id=extra.id,
-                    requires_optional_tail=requires_input,
-                )
-            elif requires_input:
-                break
-            if _interrupted(hooks):
+            request = await _request_for_dispatch(hooks, state, requires_input=requires_input)
+            if request is None:
                 break
             started_prose = False
             steer = (
@@ -619,6 +612,31 @@ async def _before_request(hooks: LoopHooks, state: LoopState) -> RequestDecision
         if _interrupted(hooks):
             return EndRun("interrupted")
     return SendRequest()
+
+
+async def _request_for_dispatch(hooks: LoopHooks, state: LoopState, *, requires_input: bool) -> ModelRequest | None:
+    """Select the optional tail before fitting a deferred notice, which stays out of the checkpoint until then."""
+    request = state.request()
+    extra = await hooks.optional_input(state) if hooks.optional_input is not None else None
+    if _interrupted(hooks) or (extra is None and requires_input):
+        return None
+    if extra is not None:
+        request = replace(
+            request,
+            messages=(*request.messages, extra),
+            optional_tail_id=extra.id,
+            requires_optional_tail=requires_input,
+        )
+    notice_for, state.request_notice = state.request_notice, None
+    if notice_for is not None:
+        notice = await notice_for(request)
+        if _interrupted(hooks):
+            return None
+        if notice is not None:
+            state.messages.append(notice)
+            messages = (*request.messages, notice) if extra is None else (*request.messages[:-1], notice, extra)
+            request = replace(request, messages=messages)
+    return request
 
 
 async def _continue_after_text(hooks: LoopHooks, state: LoopState, turn: TurnCompleted) -> ContinueText | None:
