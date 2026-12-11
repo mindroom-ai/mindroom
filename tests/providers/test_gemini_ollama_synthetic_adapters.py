@@ -17,6 +17,7 @@ import aiohttp
 import google.auth.exceptions
 import httpx
 import pytest
+from google import genai
 from google.genai.types import GenerateContentConfig, HttpOptions, ResourceScope
 from google.oauth2.credentials import Credentials
 from pydantic import BaseModel
@@ -180,7 +181,7 @@ def lazy_adapter(
 
     adapter = build_adapter(GEMINI if is_gemini else OLLAMA, tmp_path, respond)
     assert isinstance(adapter, (gemini_adapter.GeminiProvider, ollama_adapter.OllamaProvider))
-    module, name = (gemini_adapter.genai, "Client") if is_gemini else (ollama_adapter, "AsyncClient")
+    module, name = (genai, "Client") if is_gemini else (ollama_adapter, "AsyncClient")
     constructor = Mock(wraps=getattr(module, name))
     monkeypatch.setattr(module, name, constructor)
     return adapter, constructor
@@ -197,7 +198,7 @@ async def test_lazy_client_is_built_once_off_loop_and_reused(
     monkeypatch: pytest.MonkeyPatch,
     cold_requests: int,
 ) -> None:
-    """Cold requests share one off-loop construction; a warm request skips the executor."""
+    """Cold requests share one off-loop construction; a warm request uses the cached client directly."""
     adapter, constructor = lazy_adapter
     loop_thread = threading.get_ident()
 
@@ -222,11 +223,13 @@ async def test_lazy_client_is_built_once_off_loop_and_reused(
     offload = AsyncMock(wraps=asyncio.to_thread)
     monkeypatch.setattr(asyncio, "to_thread", offload)
     await asyncio.gather(*(_stream_to_completion(adapter) for _ in range(cold_requests)))
+    assert sum(call.args[0] == adapter._sdk_client for call in offload.call_args_list) == cold_requests
+    offload.reset_mock()
 
     client = adapter._client
     await _stream_to_completion(adapter)
     assert adapter._client is client
-    assert offload.call_count == cold_requests
+    assert not any(call.args[0] == adapter._sdk_client for call in offload.call_args_list)
     constructor.assert_called_once()
 
 
