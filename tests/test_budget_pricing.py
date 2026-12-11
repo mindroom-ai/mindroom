@@ -515,6 +515,30 @@ def test_duplicate_attempt_reuses_cost_when_tokens_are_unchanged(updated_input: 
     assert (cost, unknown, calls) == (expected, False, (replace(settled, cost_usd=expected, tokens=updated or tokens),))
 
 
+def test_duplicate_attempt_preserves_the_partial_cost_it_reuses() -> None:
+    tokens = TokenCounts(input_tokens=120_000).with_totals()
+    settled = ProviderCall(
+        provider_attempt_id="dispatch",
+        provider="GitHub Copilot",
+        model_id="long",
+        outcome="completed",
+        started_at=0,
+        duration_ms=1,
+        tokens=tokens,
+        cost_usd=0.24,
+        cost_unknown=True,
+    )
+    duplicate = replace(settled, cost_usd=None, cost_unknown=False)
+
+    assert price_run_usage(
+        RunMetrics(tokens=tokens),
+        (settled, duplicate),
+        model_provider=settled.provider,
+        model_id=settled.model_id,
+        prices={},
+    ) == (0.24, True, (settled,))
+
+
 def test_a_tiered_alias_is_not_lost_to_an_equally_weighted_flat_alias() -> None:
     config = Config(
         models={

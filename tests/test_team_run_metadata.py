@@ -346,7 +346,6 @@ def test_a_team_reply_on_priced_models_publishes_its_cost_at_each_model_s_prices
                     started_at=1,
                     duration_ms=1,
                     tokens=member_usage.tokens,
-                    request_tokens=(member_usage.tokens,),
                 ),
             ],
         ),

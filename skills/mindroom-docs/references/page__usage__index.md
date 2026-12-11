@@ -138,9 +138,7 @@ Usage with no usable date is left out of daily rows but stays in all-time totals
 Each request row has `entity`, `user_id`, `provider`, `model`, `kind`, epoch-seconds `created_at`, and all nine counters in `totals`, sorted by time.
 Rows keep individual provider calls apart so a consumer can apply per-request pricing, such as context-length tiers.
 Rows contain no prices, prompts, responses, session IDs, or run IDs.
-Rows are exported only when the available counters reconcile with the run's recorded totals and per-model totals.
-A row with `unsplit: true` is a legacy dispatch total with unknown request boundaries, not a single request; don't apply a per-request pricing tier to it.
-The flag is omitted on ordinary request rows. Unsplit rows and missing detail mark `request_coverage` incomplete while aggregate totals stay available.
+Only requests whose counters match their run's recorded totals are exported; missing detail marks `request_coverage` incomplete while aggregate totals stay available.
 
 ### Voice Call Duration
 

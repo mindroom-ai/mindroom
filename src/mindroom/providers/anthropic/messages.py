@@ -359,11 +359,10 @@ class ClaudeProvider:
                     if event.type in _USAGE_EVENT_TYPES:
                         # The SDK has already added the event's usage to its accumulated message.
                         usage = events.current_message_snapshot.usage
-                        metrics = parse_claude_usage(usage)
                         yield UsageReported(
-                            metrics,
+                            parse_claude_usage(usage),
                             final=False,
-                            request_tokens=parse_claude_iteration_tokens(usage) or (metrics.tokens,),
+                            request_tokens=parse_claude_iteration_tokens(usage),
                         )
                     elif isinstance(event, (ParsedMessageStopEvent, ParsedBetaMessageStopEvent)):
                         for ending in self._finished_turn(event.message, request, body, timer, cache_routing=routing):
@@ -441,8 +440,7 @@ class ClaudeProvider:
             message,
             stop_reason,
             raw_stop_reason=raw_stop_reason if stop_reason in ABNORMAL_STOP_REASONS else None,
-            # A singleton distinguishes a confirmed request from older unsplit compaction usage.
-            request_tokens=request_tokens or (message.metrics.tokens,),
+            request_tokens=request_tokens,
         )
 
     def _output_format(self, schema: type[BaseModel] | None) -> dict[str, Any] | None:

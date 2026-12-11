@@ -433,9 +433,9 @@ def test_mixed_model_requests_keep_models_and_actual_dates(
     assert "private" not in stored
 
 
-@pytest.mark.parametrize("legacy_provider", ["Anthropic", "VertexAI"])
-def test_legacy_claude_usage_does_not_hide_a_known_request(tmp_path: Path, legacy_provider: str) -> None:
-    """Legacy dispatch totals remain available without suggesting they represent one billable request."""
+@pytest.mark.parametrize("legacy_provider", ["Anthropic (Claude Code)", "GitHub Copilot"])
+def test_legacy_sdk_dispatch_does_not_hide_a_known_request(tmp_path: Path, legacy_provider: str) -> None:
+    """Export the known request and keep the legacy SDK dispatch only in aggregate totals."""
     created_at = 1_700_000_000
     first = TokenCounts(input_tokens=5_000).with_totals()
     second = TokenCounts(input_tokens=7_000).with_totals()
@@ -450,7 +450,7 @@ def test_legacy_claude_usage_does_not_hide_a_known_request(tmp_path: Path, legac
             tokens=first + second,
             details={
                 "model": [
-                    ModelMetrics(tokens=first, id="claude", provider=legacy_provider),
+                    ModelMetrics(tokens=first, id="sdk-model", provider=legacy_provider),
                     ModelMetrics(tokens=second, id="gpt", provider="OpenAI"),
                 ],
             },
@@ -463,7 +463,7 @@ def test_legacy_claude_usage_does_not_hide_a_known_request(tmp_path: Path, legac
                 metrics=MessageMetrics(tokens=tokens),
             )
             for offset, (model, provider, tokens) in enumerate(
-                [("claude", legacy_provider, first), ("gpt", "OpenAI", second)],
+                [("sdk-model", legacy_provider, first), ("gpt", "OpenAI", second)],
                 start=1,
             )
         ],
@@ -473,12 +473,8 @@ def test_legacy_claude_usage_does_not_hide_a_known_request(tmp_path: Path, legac
     report = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True, include_daily=True)
 
     assert [(row.model_provider, row.model, row.created_at, row.totals) for row in report.request_breakdown] == [
-        (legacy_provider, "claude", created_at + 1, first),
         ("OpenAI", "gpt", created_at + 2, second),
     ]
-    legacy, known = report.request_breakdown
-    assert legacy.to_dict()["unsplit"] is True
-    assert "unsplit" not in known.to_dict()
     assert report.request_coverage is not None
     assert report.request_coverage.unavailable_sources == 1
     assert report.daily_breakdown[0].totals == report.totals == first + second

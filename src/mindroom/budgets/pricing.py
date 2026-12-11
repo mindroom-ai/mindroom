@@ -36,15 +36,12 @@ logger = get_logger(__name__)
 
 type _Rates = tuple[float, float, float, float]
 
-# LEGACY_COMPAT: Some providers could bill several requests per dispatch without recording their boundaries.
-# Legacy format: A provider attempt or dated usage snapshot holds the sum of SDK requests or native-compaction
-# iterations, but no request_tokens. The counters do not establish that the dispatch was a single request.
+# LEGACY_COMPAT: Legacy Claude Code and Copilot SDK dispatches can bundle multiple billable requests.
+# Legacy format: A provider attempt or dated usage snapshot holds the SDK total without request_tokens.
 # Last legacy release: v2026.12.375 (replacement: tiered pricing records explicit billable request groups).
 # Handling: Price unsplit totals at the aggregate lower bound for these routes.
-# Coverage: tests/test_budget_spend.py::test_retained_dispatch_keeps_billable_request_boundaries.
-_POSSIBLY_AGGREGATE_PROVIDERS = frozenset(
-    ROUTE_PROVIDERS[route] for route in ("claude_code", "github_copilot", "anthropic", "vertexai_claude")
-)
+# Coverage: tests/test_budget_spend.py::test_retained_sdk_dispatch_keeps_billable_request_boundaries.
+_SDK_AGGREGATE_PROVIDERS = frozenset(ROUTE_PROVIDERS[route] for route in ("claude_code", "github_copilot"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,7 +91,7 @@ def request_token_groups(
 ) -> tuple[tuple[TokenCounts, bool], ...]:
     """Separate known billable requests (True) from any aggregate remainder (False)."""
     if requests is None:
-        return ((totals, provider not in _POSSIBLY_AGGREGATE_PROVIDERS),)
+        return ((totals, provider not in _SDK_AGGREGATE_PROVIDERS),)
     remainder = totals - sum(requests, TokenCounts())
     if any(count < 0 for count in remainder.to_dict().values()):
         return ((totals, False),)
@@ -269,19 +266,20 @@ def price_run_usage(
     unique: dict[str, ProviderCall] = {}
     for call in calls:
         previous = unique.get(call.provider_attempt_id)
-        unique[call.provider_attempt_id] = (
-            call
-            if previous is None
-            else replace(
-                call,
-                cost_usd=(
-                    previous.cost_usd
-                    if call.cost_usd is None and (call.tokens is None or call.tokens == previous.tokens)
-                    else call.cost_usd
-                ),
-                tokens=previous.tokens if call.tokens is None else call.tokens,
-                request_tokens=previous.request_tokens if call.tokens is None else call.request_tokens,
-            )
+        if previous is None:
+            unique[call.provider_attempt_id] = call
+            continue
+        reuse_cost = (
+            call.cost_usd is None
+            and previous.cost_usd is not None
+            and (call.tokens is None or call.tokens == previous.tokens)
+        )
+        unique[call.provider_attempt_id] = replace(
+            call,
+            cost_usd=previous.cost_usd if reuse_cost else call.cost_usd,
+            cost_unknown=(previous.cost_unknown or call.cost_unknown) if reuse_cost else call.cost_unknown,
+            tokens=previous.tokens if call.tokens is None else call.tokens,
+            request_tokens=previous.request_tokens if call.tokens is None else call.request_tokens,
         )
     priced, calls_unknown = price_provider_calls(unique.values(), prices)
     cost: float | None = None

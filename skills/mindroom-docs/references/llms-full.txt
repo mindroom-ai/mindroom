@@ -8008,9 +8008,7 @@ Usage with no usable date is left out of daily rows but stays in all-time totals
 Each request row has `entity`, `user_id`, `provider`, `model`, `kind`, epoch-seconds `created_at`, and all nine counters in `totals`, sorted by time.
 Rows keep individual provider calls apart so a consumer can apply per-request pricing, such as context-length tiers.
 Rows contain no prices, prompts, responses, session IDs, or run IDs.
-Rows are exported only when the available counters reconcile with the run's recorded totals and per-model totals.
-A row with `unsplit: true` is a legacy dispatch total with unknown request boundaries, not a single request; don't apply a per-request pricing tier to it.
-The flag is omitted on ordinary request rows. Unsplit rows and missing detail mark `request_coverage` incomplete while aggregate totals stay available.
+Only requests whose counters match their run's recorded totals are exported; missing detail marks `request_coverage` incomplete while aggregate totals stay available.
 
 ### Voice Call Duration
 
@@ -8200,7 +8198,8 @@ Usage of models without prices, such as local models or subscription logins, cos
 Memory extraction with `memory.llm.provider: openai` is charged at the prices of an `openai` model entry with the same model ID.
 A realtime voice call's speech tokens are charged at the prices of an `openai` model entry with the same model ID, and a live call's billed duration is not charged.
 Long-context rates apply to each request, not to the combined tokens of a reply or day.
-When retained request detail is missing or does not reconcile, budgets and 7-day usage analytics estimate spend at base rates.
+When retained request detail is missing or does not reconcile, budgets and 7-day usage analytics estimate spend as a lower bound using the cheapest reachable rate for each token component.
+This uses base rates when tiers only raise prices, and lower rates for components with reachable tier discounts.
 Live cost displays can mark such spend as partial if the combined prompt tokens could have crossed a pricing threshold.
 Reasoning and thinking tokens are charged at the output price.
 Audio tokens count at the model's text prices.
