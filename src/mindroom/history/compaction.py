@@ -636,7 +636,7 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901, PLR0915
                 break
             if is_terminal:
                 break
-    except Exception:
+    except (Exception, asyncio.CancelledError):
         if remaining and last_chunk is not None and not fork_only:
             await run_coroutine_until_complete(_report_failed_prefix(last_chunk, len(runs) - len(remaining)))
         raise
