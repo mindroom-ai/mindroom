@@ -999,6 +999,72 @@ def test_script_check_trigger_summary_owner_health_and_cross_room_redaction(tmp_
     }
 
 
+@pytest.mark.parametrize("method", ["GET", "PATCH"])
+def test_script_check_checkpoint_read_does_not_follow_reused_trigger_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+) -> None:
+    """A rule replaced after the owner's read or toggle must not expose its replacement's health."""
+    h = _Harness(tmp_path)
+    script = "def check():\n    return None\n"
+    checkpoint = ScriptCheckCheckpoint(
+        revision=1,
+        source_utf8=script,
+        identity_json={"channel": "matrix"},
+        next_poll_at=1_764_001_000.0,
+        updated_at=1_764_000_400.0,
+    )
+    source = ScriptCheckSourceSpec(
+        agent="assistant",
+        room_id=ROOM_A,
+        source_digest=hashlib.sha256(script.encode()).hexdigest(),
+        poll_interval_seconds=120,
+    )
+    record = h.add_reactive("tr_script", source, initial_script_check_checkpoint=checkpoint)
+
+    def replace_rule() -> None:
+        assert h.reactive_store.delete_trigger(record.trigger_id)
+        h.reactive_store.create_trigger(
+            record.model_copy(update={"rule_uid": "replacement", "owner_user_id": BOB}),
+            initial_script_check_checkpoint=checkpoint.model_copy(
+                update={
+                    "last_run_at": checkpoint.updated_at,
+                    "consecutive_errors": 2,
+                    "auto_wake_count": 1,
+                    "last_error_code": "script_error",
+                    "last_error_message": "Private replacement diagnostic",
+                },
+            ),
+        )
+
+    if method == "GET":
+
+        async def joined_members(room_id: str) -> nio.JoinedMembersResponse:
+            replace_rule()
+            return joined_members_response(room_id, h.client.user_id, ALICE, BOB)
+
+        h.client.joined_members.side_effect = joined_members
+        response = h.http.get(CLIENT_TRIGGERS, headers=_signed_in(h.app, ALICE))
+        assert response.status_code == 200
+        (row,) = response.json()["rooms"][ROOM_A]
+    else:
+
+        def set_enabled_then_replace(*args: Any, **kwargs: Any) -> management.TriggerRecord:  # noqa: ANN401
+            updated = management.set_trigger_enabled_sync(*args, **kwargs)
+            replace_rule()
+            return updated
+
+        monkeypatch.setattr(room_triggers, "set_trigger_enabled_sync", set_enabled_then_replace)
+        response = h.req("PATCH", ROOM_A, ALICE, record.trigger_id, {"enabled": False})
+        assert response.status_code == 200
+        row = response.json()
+        assert row["enabled"] is False
+
+    assert h.reactive_store.get_trigger_row_identity(record.trigger_id) == ("replacement", BOB)
+    assert row["script_check"] == asdict(ScriptCheckSummary("assistant", 120, source.source_digest))
+
+
 def test_script_check_quota_rejected_reenable_preserves_checkpoint(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

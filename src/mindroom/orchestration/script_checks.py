@@ -23,10 +23,10 @@ from mindroom.reactive_triggers.monty_check import (
 from mindroom.reactive_triggers.script_check import (
     SCRIPT_CHECK_BOOTSTRAP_SOURCE,
     check_script_check_access,
-    classify_script_check_error_code,
     read_owner_joined,
     sanitize_script_check_output_excerpt,
 )
+from mindroom.reactive_triggers.script_check_health import classify_script_check_error_code
 from mindroom.reactive_triggers.script_check_poller import ScriptCheckTickOutcome, ScriptCheckTickRunner
 from mindroom.script_runs.manager import (
     ScriptRunManager,

@@ -31,10 +31,6 @@ _NON_CODE_TRIGGER_ACTIONS = frozenset(
 
 
 def _judge_triggers_script_check(arguments: Mapping[str, object]) -> list[dict[str, object]] | None:
-    action = arguments.get("action")
-    if not isinstance(action, str) or not action.strip():
-        return None
-    normalized = action.strip()
     if is_script_check_write(arguments):
         return [
             {
@@ -44,7 +40,8 @@ def _judge_triggers_script_check(arguments: Mapping[str, object]) -> list[dict[s
                 "name": arguments.get("trigger_id") or arguments.get("description"),
             },
         ]
-    if normalized in _NON_CODE_TRIGGER_ACTIONS:
+    action = arguments.get("action")
+    if isinstance(action, str) and action.strip() in _NON_CODE_TRIGGER_ACTIONS:
         return []
     return None
 

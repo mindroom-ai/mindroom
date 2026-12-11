@@ -30,7 +30,7 @@ from mindroom.cancellation import request_task_cancel
 from mindroom.failure_text import failure_text
 from mindroom.runtime_resolution import resolve_agent_execution
 from mindroom.script_runs.faults import hold
-from mindroom.script_runs.launch_contract import INVALID_TOOL_ARGUMENTS_KIND, digest_arguments
+from mindroom.script_runs.launch_contract import digest_arguments
 from mindroom.script_runs.models import (
     ScriptCallClaim,
     ScriptCallRecord,
@@ -70,6 +70,7 @@ from mindroom.tool_system.tool_access import InvalidToolArgumentsError, validate
 from mindroom.tool_system.tool_calls import sanitize_failure_text
 from mindroom.tool_system.tool_function import (
     OUTPUT_PATH_ARGUMENT,
+    SERVICE_ARGUMENT,
     ToolGate,
     ToolOutcome,
     check_turn_restrictions,
@@ -142,8 +143,9 @@ _INVALID_RESULT_ERROR = {
     "message": "The tool returned a result that cannot be represented as strict JSON.",
     "retryable": False,
 }
+_INVALID_TOOL_ARGUMENTS_KIND = "invalid_tool_arguments"
 _SCRIPT_CHECK_RECEIPT_ERROR_CODES = {
-    INVALID_TOOL_ARGUMENTS_KIND: "tool_call_invalid",
+    _INVALID_TOOL_ARGUMENTS_KIND: "tool_call_invalid",
     "approval_denied": "approval_required",
     "approval_evaluation_failed": "approval_evaluation_failed",
     "capability_revoked": "tool_denied",
@@ -862,12 +864,13 @@ class ScriptToolBroker:
         arguments: dict[str, object],
         metadata: dict[str, object] | None,
     ) -> dict[str, object]:
-        if run.run_kind == "script_check" and isinstance(result.error, ToolApprovalScriptError):
+        script_check = run.run_kind == "script_check"
+        if script_check and isinstance(result.error, ToolApprovalScriptError):
             message = sanitize_failure_text(result.failure_text)
             if (slot := self._check_ticks.get(run.run_id)) is not None:
                 slot.approval_evaluation_error = message
             return {"kind": "approval_evaluation_failed", "message": message, "retryable": False}
-        if run.run_kind == "script_check" and result.error is not None:
+        if script_check and result.error is not None:
             detail = (
                 result.error
                 if isinstance(result.error, InvalidToolArgumentsError)
@@ -875,28 +878,19 @@ class ScriptToolBroker:
             )
             if detail is not None:
                 return {
-                    "kind": INVALID_TOOL_ARGUMENTS_KIND,
+                    "kind": _INVALID_TOOL_ARGUMENTS_KIND,
                     "message": sanitize_failure_text(f"{function.name}: {detail}"),
                     "retryable": False,
                 }
-        tool_refused = (
-            result.status in {"denied", "declined"}
-            or isinstance(result.error, ToolApprovalScriptError)
-            or (isinstance(result.value, ToolOutcome) and result.value.refused_by is not None)
-        )
+        refused_by = result.value.refused_by if isinstance(result.value, ToolOutcome) else None
+        tool_refused = result.status in {"denied", "declined"} or refused_by is not None
         message = sanitize_failure_text(result.failure_text)
         self._mark_script_check_tool_denied(run.run_id, when=tool_refused, reason=message)
-        approval_denied = result.status == "denied" and not (
-            isinstance(result.value, ToolOutcome) and result.value.refused_by == "turn_restrictions"
+        approval_denied = result.status == "denied" and refused_by != "turn_restrictions"
+        kind = (
+            "approval_denied" if approval_denied else "tool_denied" if script_check and tool_refused else "tool_failure"
         )
-        kind = "approval_denied" if approval_denied else "tool_failure"
-        if run.run_kind == "script_check" and tool_refused and not approval_denied:
-            kind = "tool_denied"
-        error: dict[str, object] = {
-            "kind": kind,
-            "message": message,
-            "retryable": False,
-        }
+        error: dict[str, object] = {"kind": kind, "message": message, "retryable": False}
         if metadata is not None and metadata.get("not_started") is True:
             # The call's own word that it never left for its tool: all that makes a workflow run it again.
             error["not_started"] = True
@@ -1335,6 +1329,8 @@ def _validate_script_check_tool_arguments(prepared: _PreparedExecution, argument
     ignored = function.compat_parameters - signature.parameters.keys()
     if function.output_file_policy is not None:
         ignored = {*ignored, OUTPUT_PATH_ARGUMENT}
+    if function.offer_service:
+        ignored = {*ignored, SERVICE_ARGUMENT}
     kwargs = {name: value for name, value in model_arguments(arguments, function).items() if name not in ignored}
     mark = tool_mark(entrypoint)
     if mark is not None and mark.parameters is not None:

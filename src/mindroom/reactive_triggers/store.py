@@ -34,7 +34,8 @@ from mindroom.reactive_triggers.models import (
     TriggerHealthNoticeRecord,
     TriggerSourceSpec,
 )
-from mindroom.reactive_triggers.script_check import (
+from mindroom.reactive_triggers.script_check_health import (
+    SCRIPT_CHECK_AUTO_WAKE_LIMIT,
     is_deterministic_script_check_failure,
     script_check_health_wake_eligible,
 )
@@ -67,7 +68,6 @@ __all__ = [
 logger = get_logger(__name__)
 
 _SCHEMA_VERSION = 9
-_SCRIPT_CHECK_AUTO_WAKE_LIMIT = 2
 _DB_FILENAME = "reactive_triggers.db"
 _TRIGGER_ID_LOCK_FILENAME = ".trigger_id_creation.lock"
 _FINISHED_FIRING_STATUSES = ("triaged_no", "delivered", "failed", "skipped")
@@ -472,6 +472,8 @@ class ReactiveTriggerStore:
             pause_reason = "pr_closed" if live.disabled_reason == "pr_closed" else "manual"
             requested_reason = record.disabled_reason if record.enabled else pause_reason
             effective_disabled_reason = requested_reason if update_enabled else live.disabled_reason
+            old = live.source
+            new = _merge_updated_source(old, record.source, replace_code=script_check_source_utf8 is not None)
             persisted = record.model_copy(
                 update={
                     "rule_uid": live_uid,
@@ -479,11 +481,9 @@ class ReactiveTriggerStore:
                     "disabled_reason": effective_disabled_reason,
                     "fire_count": live.fire_count,
                     "last_fired_at": live.last_fired_at,
+                    "source": new,
                 },
             )
-            old = live.source
-            new = _merge_updated_source(old, persisted.source, replace_code=script_check_source_utf8 is not None)
-            persisted = persisted.model_copy(update={"source": new})
             script_check = isinstance(old, ScriptCheckSourceSpec) and isinstance(new, ScriptCheckSourceSpec)
             ts, ex_exp, owner = persisted.updated_at, existing["expires_at"], str(existing["owner_user_id"])
             was_on = live.enabled and (ex_exp is None or float(ex_exp) > ts)
@@ -814,7 +814,7 @@ class ReactiveTriggerStore:
         """Save a PR poll error and return whether it opened a new notice streak."""
         ts = checkpoint.updated_at
         with self._write_transaction() as conn:
-            if not _rule_is_active(conn, trigger_id, expected_rule_uid, ts):
+            if _active_rule_row(conn, trigger_id, expected_rule_uid, ts) is None:
                 return False
             live = _get_github_pr_checkpoint(conn, trigger_id)
             live_next_poll_at = live.next_poll_at if live is not None else None
@@ -1027,12 +1027,7 @@ class ReactiveTriggerStore:
         """Save a script tick error and return whether it opened a new notice streak."""
         ts = checkpoint.updated_at
         with self._write_transaction() as conn:
-            row = conn.execute(
-                "SELECT * FROM reactive_triggers WHERE trigger_id=? AND rule_uid=? "
-                "AND enabled=1 AND (expires_at IS NULL OR expires_at>?)",
-                (trigger_id, expected_rule_uid, ts),
-            ).fetchone()
-            if row is None:
+            if (row := _active_rule_row(conn, trigger_id, expected_rule_uid, ts)) is None:
                 return False
             live = conn.execute(
                 "SELECT revision, active_error_streak_id, auto_wake_count FROM script_check_checkpoints WHERE trigger_id=?",
@@ -1050,7 +1045,7 @@ class ReactiveTriggerStore:
                     and (rule := _try_record_from_row(row)) is not None
                     and script_check_health_wake_eligible(rule)
                 ):
-                    mode = "auto_wake" if wake_count < _SCRIPT_CHECK_AUTO_WAKE_LIMIT else "passive_capped"
+                    mode = "auto_wake" if wake_count < SCRIPT_CHECK_AUTO_WAKE_LIMIT else "passive_capped"
                     wake_count += int(mode == "auto_wake")
                 streak_id = _queue_health_notice(
                     conn,
@@ -2033,7 +2028,7 @@ def _read_schema_version(conn: sqlite3.Connection) -> int | None:
     if row is None:
         return None
     version = int(row["version"])
-    if version not in (1, 2, 3, 4, 5, 6, 7, 8, _SCHEMA_VERSION):
+    if not 1 <= version <= _SCHEMA_VERSION:
         msg = f"Unsupported reactive triggers schema version: {row['version']}"
         raise ReactiveTriggerStoreError(msg)
     return version
@@ -2422,15 +2417,12 @@ def _check_script_check_quota(
         raise ReactiveTriggerLimitError(msg)
 
 
-def _rule_is_active(conn: sqlite3.Connection, trigger_id: str, rule_uid: str, now: float) -> bool:
-    return (
-        conn.execute(
-            "SELECT 1 FROM reactive_triggers WHERE trigger_id=? AND rule_uid=? "
-            "AND enabled=1 AND (expires_at IS NULL OR expires_at>?)",
-            (trigger_id, rule_uid, now),
-        ).fetchone()
-        is not None
-    )
+def _active_rule_row(conn: sqlite3.Connection, trigger_id: str, rule_uid: str, now: float) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM reactive_triggers WHERE trigger_id=? AND rule_uid=? "
+        "AND enabled=1 AND (expires_at IS NULL OR expires_at>?)",
+        (trigger_id, rule_uid, now),
+    ).fetchone()
 
 
 def _queue_health_notice(
@@ -2487,6 +2479,14 @@ def _merge_updated_source(old: TriggerSourceSpec, new: TriggerSourceSpec, *, rep
     return new
 
 
+def _require_script_check_checkpoint(conn: sqlite3.Connection, trigger_id: str) -> ScriptCheckCheckpoint:
+    row = conn.execute("SELECT * FROM script_check_checkpoints WHERE trigger_id = ?", (trigger_id,)).fetchone()
+    if row is None:
+        msg = f"Script check checkpoint not found: {trigger_id}"
+        raise ReactiveTriggerStoreError(msg)
+    return _script_check_checkpoint_from_row(row)
+
+
 def _reset_script_check_checkpoint(
     conn: sqlite3.Connection,
     *,
@@ -2494,11 +2494,7 @@ def _reset_script_check_checkpoint(
     now: float,
     source_utf8: str | None = None,
 ) -> None:
-    cp_row = conn.execute("SELECT * FROM script_check_checkpoints WHERE trigger_id = ?", (trigger_id,)).fetchone()
-    if cp_row is None:
-        msg = f"Script check checkpoint not found: {trigger_id}"
-        raise ReactiveTriggerStoreError(msg)
-    live_cp = _script_check_checkpoint_from_row(cp_row)
+    live_cp = _require_script_check_checkpoint(conn, trigger_id)
     updated_cp = live_cp.model_copy(
         update={
             "revision": live_cp.revision + 1,
@@ -2537,11 +2533,7 @@ def _sync_script_check_checkpoint_on_update(
         return
     if new_poll_interval_seconds == old_poll_interval_seconds:
         return
-    cp_row = conn.execute("SELECT * FROM script_check_checkpoints WHERE trigger_id = ?", (trigger_id,)).fetchone()
-    if cp_row is None:
-        msg = f"Script check checkpoint not found: {trigger_id}"
-        raise ReactiveTriggerStoreError(msg)
-    live_cp = _script_check_checkpoint_from_row(cp_row)
+    live_cp = _require_script_check_checkpoint(conn, trigger_id)
     interval = float(new_poll_interval_seconds)
     next_poll_at = max(
         now,

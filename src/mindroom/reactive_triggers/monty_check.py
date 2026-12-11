@@ -10,13 +10,12 @@ from mindroom.monty_runtime import drive_monty, resolve_monty_binary
 from mindroom.reactive_triggers.script_check import (
     MAX_SCRIPT_CHECK_RESULT_BYTES,
     MAX_SCRIPT_CHECK_STATE_BYTES,
-    SCRIPT_CHECK_AGENT_ERROR,
-    SCRIPT_CHECK_MODULE_LOAD_TOOL_ERROR,
     SCRIPT_CHECK_STATE_PRELUDE,
     check_script_check_access,
     parse_script_check_tool_target,
     validate_script_check_source,
 )
+from mindroom.reactive_triggers.script_check_health import SCRIPT_CHECK_AGENT_ERROR, SCRIPT_CHECK_MODULE_LOAD_TOOL_ERROR
 from mindroom.script_runs.broker import script_check_receipt_error_code
 from mindroom.script_runs.launch_contract import MAX_SCRIPT_TOOL_REQUEST_BYTES
 from mindroom.script_runs.manager import script_execution_uses_worker

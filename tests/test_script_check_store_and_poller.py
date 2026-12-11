@@ -34,19 +34,21 @@ from mindroom.reactive_triggers.models import (
 )
 from mindroom.reactive_triggers.script_check import (
     _MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS,
-    _SCRIPT_CHECK_TOOL_SIGNATURE_ERROR,
-    SCRIPT_CHECK_AGENT_ERROR,
     agent_supports_script_check,
     build_script_check_dry_run_event,
     check_script_check_access,
     clamp_script_check_poll_interval,
-    is_deterministic_script_check_failure,
     is_owner_joined_in_state,
     normalize_script_check_event,
-    script_check_exception_type,
-    script_check_health_summary,
     validate_script_check_source,
     validate_script_check_state,
+)
+from mindroom.reactive_triggers.script_check_health import (
+    SCRIPT_CHECK_AGENT_ERROR,
+    SCRIPT_CHECK_TOOL_SIGNATURE_ERROR,
+    is_deterministic_script_check_failure,
+    script_check_exception_type,
+    script_check_health_summary,
 )
 from mindroom.reactive_triggers.script_check_poller import ScriptCheckPoller, ScriptCheckTickOutcome
 from mindroom.reactive_triggers.service import ReactiveTriggerService
@@ -310,7 +312,7 @@ def test_validate_source_state_and_normalize_event() -> None:
 )
 def test_validate_tool_call_rejects_invalid_literals_and_arity(call: str) -> None:
     """Bad calls to the injected tool give actionable, line-numbered authoring errors."""
-    with pytest.raises(ValueError, match=rf"Line 2: {re.escape(_SCRIPT_CHECK_TOOL_SIGNATURE_ERROR)}"):
+    with pytest.raises(ValueError, match=rf"Line 2: {re.escape(SCRIPT_CHECK_TOOL_SIGNATURE_ERROR)}"):
         validate_script_check_source(f"def check():\n    return {call}\n".encode())
 
 

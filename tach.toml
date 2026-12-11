@@ -6123,6 +6123,7 @@ depends_on = [
     "mindroom.reactive_triggers.monty_check",
     "mindroom.reactive_triggers.models",
     "mindroom.reactive_triggers.script_check",
+    "mindroom.reactive_triggers.script_check_health",
     "mindroom.reactive_triggers.script_check_poller",
     "mindroom.tool_system.worker_routing",
     "mindroom.script_runs.models",
@@ -17745,7 +17746,7 @@ path = "mindroom.reactive_triggers.store"
 depends_on = [
     "mindroom.event_sources",
     "mindroom.reactive_triggers.models",
-    "mindroom.reactive_triggers.script_check",
+    "mindroom.reactive_triggers.script_check_health",
     "mindroom.file_locks",
     "mindroom.logging_config",
     "mindroom.matrix.state",
@@ -17797,6 +17798,7 @@ depends_on = [
     "mindroom.reactive_triggers.external_sources",
     "mindroom.reactive_triggers.github_pr",
     "mindroom.reactive_triggers.script_check",
+    "mindroom.reactive_triggers.script_check_health",
     "mindroom.reactive_triggers.matching",
     "mindroom.reactive_triggers.models",
     "mindroom.reactive_triggers.store",
@@ -17831,10 +17833,15 @@ depends_on = [
     "mindroom.approval.tool_approval",
     "mindroom.matrix.room_reconciliation",
     "mindroom.reactive_triggers.models",
+    "mindroom.reactive_triggers.script_check_health",
     "mindroom.redaction",
     "mindroom.requester_identity",
     "mindroom.script_runs.manager",
 ]
+
+[[modules]]
+path = "mindroom.reactive_triggers.script_check_health"
+depends_on = ["mindroom.reactive_triggers.models"]
 
 [[modules]]
 path = "mindroom.reactive_triggers.monty_check"
@@ -17844,6 +17851,7 @@ depends_on = [
     "mindroom.script_runs.launch_contract",
     "mindroom.script_sdk",
     "mindroom.reactive_triggers.script_check",
+    "mindroom.reactive_triggers.script_check_health",
     "mindroom.script_runs.manager",
     "mindroom.script_runs.models",
     "mindroom.workers.backend",
@@ -17944,6 +17952,7 @@ depends_on = [
     "mindroom.reactive_triggers.matching",
     "mindroom.reactive_triggers.models",
     "mindroom.reactive_triggers.script_check",
+    "mindroom.reactive_triggers.script_check_health",
     "mindroom.reactive_triggers.store",
     "mindroom.reactive_triggers.triage",
     "mindroom.thread_tags",

@@ -100,8 +100,8 @@ from mindroom.reactive_triggers.script_check import (
     build_script_check_dry_run_event,
     check_script_check_access,
     clamp_script_check_poll_interval,
-    script_check_health_summary,
 )
+from mindroom.reactive_triggers.script_check_health import script_check_health_summary
 from mindroom.reactive_triggers.store import (
     ReactiveTriggerDuplicateError,
     ReactiveTriggerLimitError,
@@ -2687,12 +2687,11 @@ def _validate_source_update_field_compatibility(source: TriggerSourceSpec, args:
     if args["match"] is not None and not isinstance(source, ExternalEventSourceSpec):
         msg = "match is only valid for external_event triggers."
         raise ValueError(msg)
-    if (args["poll_interval_seconds"] is not None or has_script_source(args)) and not isinstance(
-        source,
-        ScriptCheckSourceSpec,
-    ):
-        field = "source or path" if has_script_source(args) else "poll_interval_seconds"
-        msg = f"{field} is only valid for script_check triggers."
+    if has_script_source(args) and not isinstance(source, ScriptCheckSourceSpec):
+        msg = "source or path is only valid for script_check triggers."
+        raise ValueError(msg)
+    if args["poll_interval_seconds"] is not None and not isinstance(source, ScriptCheckSourceSpec):
+        msg = "poll_interval_seconds is only valid for script_check triggers."
         raise ValueError(msg)
 
 

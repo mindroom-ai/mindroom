@@ -1,6 +1,7 @@
 """Authoring validation, event normalization, and access/identity helpers for script_check triggers."""
 
 from __future__ import annotations
+import __future__
 
 import ast
 import builtins
@@ -17,10 +18,18 @@ from typing import TYPE_CHECKING, Any, Literal, NoReturn
 
 from mindroom.approval.tool_approval import tool_may_require_approval
 from mindroom.matrix.room_reconciliation import read_room_member_joined
-from mindroom.reactive_triggers.models import (
-    ScriptCheckCheckpoint,
-    ScriptCheckSourceSpec,
-    TriggerEvent,
+from mindroom.reactive_triggers.models import TriggerEvent
+from mindroom.reactive_triggers.script_check_health import (
+    SCRIPT_CHECK_AGENT_ERROR,
+    SCRIPT_CHECK_AUTO_WAKE_LIMIT,
+    SCRIPT_CHECK_MODULE_LOAD_TOOL_ERROR,
+    SCRIPT_CHECK_STATE_LOAD_ERROR,
+    SCRIPT_CHECK_TOOL_SIGNATURE_ERROR,
+    classify_script_check_error_code,
+    is_deterministic_script_check_failure,
+    script_check_exception_type,
+    script_check_health_summary,
+    script_check_health_wake_eligible,
 )
 from mindroom.redaction import redact_sensitive_text
 from mindroom.requester_identity import equivalent_requester_ids, is_human_requester_id
@@ -38,15 +47,15 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.room_reconciliation import RoomStateSnapshot
-    from mindroom.reactive_triggers.models import ReactiveTriggerRecord
 
 __all__ = [
     "MAX_SCRIPT_CHECK_RESULT_BYTES",
     "MAX_SCRIPT_CHECK_STATE_BYTES",
     "SCRIPT_CHECK_AGENT_ERROR",
+    "SCRIPT_CHECK_AUTO_WAKE_LIMIT",
     "SCRIPT_CHECK_BOOTSTRAP_SOURCE",
     "SCRIPT_CHECK_MODULE_LOAD_TOOL_ERROR",
-    "SCRIPT_CHECK_RUNTIME_GLOBALS",
+    "SCRIPT_CHECK_PREBOUND_HELPERS",
     "SCRIPT_CHECK_STATE_PRELUDE",
     "agent_supports_script_check",
     "build_script_check_dry_run_event",
@@ -71,33 +80,10 @@ _MAX_SCRIPT_CHECK_SOURCE_BYTES = 64 * 1024
 MAX_SCRIPT_CHECK_STATE_BYTES = 32 * 1024
 MAX_SCRIPT_CHECK_RESULT_BYTES = 64 * 1024
 _MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS = 500
-_SCRIPT_CHECK_TOOL_SIGNATURE_ERROR = "Use tool(toolkit, function, **kwargs) or tool('toolkit.function', **kwargs)."
 _SCRIPT_CHECK_EVENT_KIND = "script_check.match"
-SCRIPT_CHECK_RUNTIME_GLOBALS = frozenset({"__name__", "tool", "state", "agent", "json"})
+_SCRIPT_CHECK_RUNTIME_GLOBALS = frozenset({"__name__", "tool", "state", "agent", "json"})
+SCRIPT_CHECK_PREBOUND_HELPERS = ", ".join(sorted(_SCRIPT_CHECK_RUNTIME_GLOBALS - {"__name__", "agent"}))
 _DYNAMIC_NAME_LOOKUP = frozenset({"globals", "vars", "exec", "eval", "__import__"})
-_DETERMINISTIC_ERROR_CODES = frozenset(
-    {
-        "tool_denied",
-        "approval_required",
-        "invalid_result",
-        "invalid_state",
-        "tool_call_invalid",
-    },
-)
-_DETERMINISTIC_EXCEPTIONS = frozenset(
-    {
-        "NameError",
-        "UnboundLocalError",
-        "SyntaxError",
-        "IndentationError",
-        "TabError",
-        "ImportError",
-        "ModuleNotFoundError",
-        "TypeError",
-        "AttributeError",
-    },
-)
-
 _ENVELOPE_STR_LIMITS = {"title": 500, "summary": 2000, "text": 8000, "actor": 256, "dedupe_key": 256}
 _ENVELOPE_KEYS = frozenset(_ENVELOPE_STR_LIMITS) | {"data"}
 
@@ -114,9 +100,9 @@ def parse_script_check_tool_target(args: tuple[object, ...]) -> tuple[str, str]:
         case (str(toolkit), str(function)):
             pass
         case _:
-            _reject(_SCRIPT_CHECK_TOOL_SIGNATURE_ERROR)
+            _reject(SCRIPT_CHECK_TOOL_SIGNATURE_ERROR)
     if not toolkit.strip() or not function.strip():
-        _reject(_SCRIPT_CHECK_TOOL_SIGNATURE_ERROR)
+        _reject(SCRIPT_CHECK_TOOL_SIGNATURE_ERROR)
     return toolkit, function
 
 
@@ -210,7 +196,7 @@ def _validate_tool_calls(tree: ast.Module) -> None:
 
 
 def _validate_tool_call_signature(call: ast.Call) -> None:
-    message = f"Line {call.lineno}: {_SCRIPT_CHECK_TOOL_SIGNATURE_ERROR}"
+    message = f"Line {call.lineno}: {SCRIPT_CHECK_TOOL_SIGNATURE_ERROR}"
     if any(isinstance(arg, ast.Dict | ast.List | ast.Tuple | ast.Set) for arg in call.args):
         _reject(message)
     match call.args:
@@ -244,15 +230,16 @@ def _validate_defined_names(source_text: str, tree: ast.Module, code: CodeType) 
         return
 
     annotations: list[ast.expr] = []
+    deferred = sys.version_info >= (3, 14) or bool(code.co_flags & __future__.annotations.compiler_flag)
     loads = [
         node
-        for node in _walk_without_unevaluated_annotations(tree, annotations)
+        for node in _walk_evaluated_nodes(tree, annotations, deferred=deferred)
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
     ]
     module = symtable.symtable(_without_annotation_expressions(source_text, annotations), "<script_check>", "exec")
     defined = (
         set(dir(builtins))
-        | SCRIPT_CHECK_RUNTIME_GLOBALS
+        | _SCRIPT_CHECK_RUNTIME_GLOBALS
         | {
             "__builtins__",
             "__doc__",
@@ -290,7 +277,7 @@ def _validate_defined_names(source_text: str, tree: ast.Module, code: CodeType) 
     prefix = f"Line {line}: " if first is not None else ""
     similar = difflib.get_close_matches(name, sorted(defined), n=1, cutoff=0.75)
     hint = f"Did you mean {similar[0]!r}?" if similar else f"If it is a module, add `import {name}`."
-    _reject(f"{prefix}undefined name {name!r}. {hint} Pre-bound globals: json, state, tool.")
+    _reject(f"{prefix}undefined name {name!r}. {hint} Pre-bound globals: {SCRIPT_CHECK_PREBOUND_HELPERS}.")
 
 
 def _global_load_positions(code: CodeType) -> set[tuple[int, int, str]]:
@@ -308,14 +295,7 @@ def _global_load_positions(code: CodeType) -> set[tuple[int, int, str]]:
     return positions
 
 
-def _walk_without_unevaluated_annotations(tree: ast.Module, annotations: list[ast.expr]) -> Iterator[ast.AST]:
-    deferred = sys.version_info >= (3, 14) or any(
-        isinstance(stmt, ast.ImportFrom)
-        and stmt.level == 0
-        and stmt.module == "__future__"
-        and any(alias.name == "annotations" for alias in stmt.names)
-        for stmt in tree.body
-    )
+def _walk_evaluated_nodes(tree: ast.Module, annotations: list[ast.expr], *, deferred: bool) -> Iterator[ast.AST]:
     pending: list[tuple[ast.AST, bool]] = [(tree, False)]
     while pending:
         node, in_function = pending.pop()
@@ -461,19 +441,6 @@ def clamp_script_check_poll_interval(raw: int | None, *, min_seconds: int) -> in
     return max(min_seconds, min(300 if raw is None else raw, 86400))
 
 
-def script_check_health_summary(checkpoint: ScriptCheckCheckpoint | None) -> dict[str, object] | None:
-    """Return owner-visible script_check health counters without exposing code, identity, or state."""
-    if checkpoint is None:
-        return None
-    return {
-        "consecutive_errors": checkpoint.consecutive_errors,
-        "auto_wake_count": checkpoint.auto_wake_count,
-        "last_error_code": checkpoint.last_error_code,
-        "last_error_message": checkpoint.last_error_message,
-        "last_run_at": checkpoint.last_run_at,
-    }
-
-
 def build_script_check_dry_run_event(
     trigger_id: str,
     *,
@@ -510,13 +477,7 @@ class _ScriptCheckAccessFailure:
 
 
 def _script_check_agent_failure(config: Config, agent_name: str) -> _ScriptCheckAccessFailure | None:
-    if agent_name not in config.agents:
-        return _ScriptCheckAccessFailure(
-            "agent_script_check_unavailable",
-            "agent",
-            f"Agent {agent_name!r} requires 'triggers' plus 'script' or 'workflow' tools for script_check triggers.",
-        )
-    resolved = set(config.resolve_agent(agent_name).tools.tool_names)
+    resolved = set(config.resolve_agent(agent_name).tools.tool_names) if agent_name in config.agents else set()
     if "triggers" not in resolved or not ({"script", "workflow"} & resolved):
         return _ScriptCheckAccessFailure(
             "agent_script_check_unavailable",
@@ -627,69 +588,11 @@ async def read_owner_joined(
     )
 
 
-SCRIPT_CHECK_MODULE_LOAD_TOOL_ERROR = "tool() is not allowed during module load; call tool() inside check()."
-SCRIPT_CHECK_AGENT_ERROR = (
-    "agent() is not allowed inside script_check triggers; return a dict payload from check() to wake the target agent."
-)
-_SCRIPT_CHECK_STATE_LOAD_ERROR = "state mutations are not allowed during module load; mutate state inside check()."
-_DETERMINISTIC_RUNTIME_ERRORS = frozenset(
-    f"RuntimeError: {message}"
-    for message in (
-        SCRIPT_CHECK_AGENT_ERROR,
-        SCRIPT_CHECK_MODULE_LOAD_TOOL_ERROR,
-        _SCRIPT_CHECK_TOOL_SIGNATURE_ERROR,
-        _SCRIPT_CHECK_STATE_LOAD_ERROR,
-    )
-)
-
-
-def script_check_exception_type(error_message: str | None) -> str | None:
-    """Return only an allowlisted exception type, never diagnostic text."""
-    message = error_message or ""
-    if message in _DETERMINISTIC_RUNTIME_ERRORS:
-        return "RuntimeError"
-    head = message.partition("\n")[0].partition(":")[0]
-    if head in _DETERMINISTIC_EXCEPTIONS:
-        return head
-    # CPython's exception-only syntax diagnostics put the location and caret before the exception type.
-    if message.lstrip().startswith('File "'):
-        tail = message.rstrip().rsplit("\n", 1)[-1].partition(":")[0]
-        if tail in {"SyntaxError", "IndentationError", "TabError"}:
-            return tail
-    return None
-
-
-def classify_script_check_error_code(error_message: str) -> str:
-    """Classify known check contract failures consistently across both runtimes."""
-    if error_message.startswith("ValueError: script_check result "):
-        return "invalid_result"
-    if error_message.startswith("ValueError: script_check state "):
-        return "invalid_state"
-    return "script_error"
-
-
-def is_deterministic_script_check_failure(error_code: str, error_message: str | None) -> bool:
-    """Recognize script defects without waking on transient failures or unknown errors."""
-    return error_code in _DETERMINISTIC_ERROR_CODES or (
-        error_code == "script_error" and script_check_exception_type(error_message) is not None
-    )
-
-
-def script_check_health_wake_eligible(rule: ReactiveTriggerRecord) -> bool:
-    """Only wake the executing agent, in the source room, on a non-draft target."""
-    return (
-        isinstance(rule.source, ScriptCheckSourceSpec)
-        and rule.source.agent == rule.target.agent
-        and rule.source.room_id == rule.target.room_id
-        and not rule.target.draft_only
-    )
-
-
 SCRIPT_CHECK_STATE_PRELUDE = (
     f"""\
 _MAX_STATE_BYTES = {MAX_SCRIPT_CHECK_STATE_BYTES}
 _MAX_RESULT_BYTES = {MAX_SCRIPT_CHECK_RESULT_BYTES}
-_STATE_LOAD_ERROR = {_SCRIPT_CHECK_STATE_LOAD_ERROR!r}
+_STATE_LOAD_ERROR = {SCRIPT_CHECK_STATE_LOAD_ERROR!r}
 """
     """\
 import json as _check_json
@@ -811,7 +714,7 @@ from mindroom.script_runs.transport import ScriptGatewayTransport
 from mindroom.script_sdk import MindRoomToolCallError, MindRoomTools
 
 _MODULE_LOAD_TOOL_ERROR = {SCRIPT_CHECK_MODULE_LOAD_TOOL_ERROR!r}
-_TOOL_SIGNATURE_ERROR = {_SCRIPT_CHECK_TOOL_SIGNATURE_ERROR!r}
+_TOOL_SIGNATURE_ERROR = {SCRIPT_CHECK_TOOL_SIGNATURE_ERROR!r}
 _AGENT_ERROR = {SCRIPT_CHECK_AGENT_ERROR!r}
 """
     + """\

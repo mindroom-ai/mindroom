@@ -61,11 +61,13 @@ from mindroom.reactive_triggers.models import (
 from mindroom.reactive_triggers.monty_check import resolve_script_check_source
 from mindroom.reactive_triggers.script_check import (
     _MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS,
-    _SCRIPT_CHECK_TOOL_SIGNATURE_ERROR,
+    _SCRIPT_CHECK_RUNTIME_GLOBALS,
     SCRIPT_CHECK_BOOTSTRAP_SOURCE,
-    SCRIPT_CHECK_RUNTIME_GLOBALS,
-    is_deterministic_script_check_failure,
     sanitize_script_check_output_excerpt,
+)
+from mindroom.reactive_triggers.script_check_health import (
+    SCRIPT_CHECK_TOOL_SIGNATURE_ERROR,
+    is_deterministic_script_check_failure,
 )
 from mindroom.reactive_triggers.script_check_poller import ScriptCheckPoller
 from mindroom.reactive_triggers.service import ReactiveTriggerService
@@ -73,12 +75,7 @@ from mindroom.reactive_triggers.store import ReactiveTriggerStore
 from mindroom.reactive_triggers.triage import TriageOutcome
 from mindroom.redaction import REDACTED
 from mindroom.script_runs.broker import ScriptCheckTickSlot, ScriptRuntimeWorkerAuthority, ScriptToolBroker
-from mindroom.script_runs.launch_contract import (
-    GATEWAY_URL_ENV,
-    INVALID_TOOL_ARGUMENTS_KIND,
-    RUN_ID_ENV,
-    TOKEN_PATH_ENV,
-)
+from mindroom.script_runs.launch_contract import GATEWAY_URL_ENV, RUN_ID_ENV, TOKEN_PATH_ENV
 from mindroom.script_runs.manager import ScriptRunManager, ScriptRunManagerError
 from mindroom.script_runs.models import ScriptCallState, ScriptRunRecord, ScriptRunState, ScriptToolGrant, utc_timestamp
 from mindroom.script_runs.policy import resolve_current_script_tool
@@ -686,7 +683,7 @@ async def test_script_check_classifies_only_the_escaping_tool_rejection(
                 publish.assert_called_once()
                 assert publish.call_args.kwargs["state"] is ScriptCallState.FAILED
                 error = publish.call_args.kwargs["error"]
-                assert (error["kind"], error["retryable"]) == (INVALID_TOOL_ARGUMENTS_KIND, False)
+                assert (error["kind"], error["retryable"]) == ("invalid_tool_arguments", False)
                 assert "sample-input" not in error["message"]
             if expected_error is None:
                 assert first.state == {"items": ["a"]}
@@ -826,6 +823,28 @@ def check():
             invoke.assert_awaited_once()
             escaped = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
             assert (escaped.last_error_code, escaped.last_error_message) == ("tool_call_invalid", message)
+
+
+@_LINUX_ONLY
+@pytest.mark.parametrize("service", [False, None])
+@pytest.mark.asyncio
+async def test_script_check_shell_accepts_disabled_service(tmp_path: Path, service: bool | None) -> None:
+    """An explicit false or null service flag still runs an ordinary foreground shell call."""
+    source = f"""\
+def check():
+    output = tool("shell.run_shell_command", args="echo check-output", service={service!r})
+    state["shell_ran"] = "check-output" in output
+"""
+    async with _live_harness(
+        tmp_path,
+        tools=["triggers", "script", "shell"],
+        policy={"script_check_allowed_tools": ["shell"]},
+    ) as h:
+        rule = _create_live_rule(h, "sc_shell_service", source)
+        assert await h.service._poll_script_checks_once() == 0
+        checkpoint = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+        assert checkpoint.last_error_code is None, checkpoint.last_error_message
+        assert checkpoint.state == {"shell_ran": True}
 
 
 @_LINUX_ONLY
@@ -1148,7 +1167,7 @@ def check():
 """
     if runtime == "worker":
         # The worker exposes exactly the authoring contract, not its private serializer alias.
-        source = f"assert sorted(globals()) == {sorted(SCRIPT_CHECK_RUNTIME_GLOBALS | {'__builtins__'})!r}\n" + source
+        source = f"assert sorted(globals()) == {sorted(_SCRIPT_CHECK_RUNTIME_GLOBALS | {'__builtins__'})!r}\n" + source
     async with _live_harness(tmp_path, tools=["triggers", "script"], runtime=runtime) as h:
         rule = _create_live_rule(h, "sc_json", source, runtime=runtime)
         assert await h.service._poll_script_checks_once() == 1
@@ -2285,7 +2304,7 @@ async def test_script_check_invalid_dynamic_tool_target(tmp_path: Path, runtime:
         assert await h.service._poll_script_checks_once() == 0
         cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
         assert cp.last_error_code == "script_error"
-        assert _SCRIPT_CHECK_TOOL_SIGNATURE_ERROR in (cp.last_error_message or "")
+        assert SCRIPT_CHECK_TOOL_SIGNATURE_ERROR in (cp.last_error_message or "")
 
 
 @_LINUX_ONLY
