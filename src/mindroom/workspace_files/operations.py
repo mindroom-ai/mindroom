@@ -39,6 +39,7 @@ __all__ = [
     "ENTRY_KINDS",
     "FileContent",
     "Folder",
+    "OpenedRawFile",
     "Saved",
     "StaleEtagError",
     "create_file",
@@ -47,7 +48,9 @@ __all__ = [
     "list_folder",
     "make_folder",
     "move",
+    "open_raw_file",
     "read_file",
+    "reopen_raw_file",
     "save_file",
 ]
 
@@ -142,6 +145,16 @@ class FileContent:
     mtime: int
     etag: str
     """The SHA-256 of the content, in hex."""
+
+
+@dataclass(frozen=True)
+class OpenedRawFile:
+    """A confined regular file; the caller owns its descriptor."""
+
+    fd: int
+    size: int
+    path: str
+    name: str
 
 
 @dataclass(frozen=True)
@@ -334,14 +347,54 @@ def list_folder(root: Path, raw_path: str) -> Folder:
     return Folder(shown, entries, truncated)
 
 
-def _read(found: _Found) -> tuple[bytes, os.stat_result]:
-    """Read a regular file, refusing anything else before opening it, and one over ``_MAX_FILE_BYTES`` with 413."""
+def _open_regular(found: _Found) -> int:
+    """Open the canonical target through its directory descriptor; the caller owns the returned file descriptor."""
     if not found.relative.parts:
         raise HTTPException(400, _NOT_A_FILE)
-    with _refusals(), open_directory_within_root(found.base, found.relative.parent) as directory:
-        if not stat.S_ISREG(os.stat(found.relative.name, dir_fd=directory, follow_symlinks=False).st_mode):
-            raise HTTPException(400, _NOT_A_FILE)
-        descriptor = open_regular_file_at(directory, found.relative.name)
+    descriptor = None
+    try:
+        with open_directory_within_root(found.base, found.relative.parent) as directory:
+            if stat.S_ISREG(os.stat(found.relative.name, dir_fd=directory, follow_symlinks=False).st_mode):
+                descriptor = open_regular_file_at(directory, found.relative.name)
+    except BaseException:
+        if descriptor is not None:
+            os.close(descriptor)
+        raise
+    if descriptor is None:
+        raise ValueError(_NOT_A_FILE)
+    return descriptor
+
+
+def _open_raw_file(found: _Found) -> OpenedRawFile:
+    with _refusals():
+        fd = _open_regular(found)
+        try:
+            return OpenedRawFile(fd, os.fstat(fd).st_size, found.relative.as_posix(), found.relative.name)
+        except BaseException:
+            os.close(fd)
+            raise
+
+
+def open_raw_file(root: Path, raw_path: str) -> OpenedRawFile:
+    """Open a client-named workspace file for streaming without the JSON read's size cap."""
+    return _open_raw_file(_find(root, _relative(raw_path)))
+
+
+def reopen_raw_file(root: Path, canonical_path: str) -> OpenedRawFile:
+    """Open a signed canonical path, whose POSIX names may contain literal tildes or backslashes."""
+    path = PurePosixPath(canonical_path)
+    if not path.parts or path.is_absolute() or ".." in path.parts or "\0" in canonical_path:
+        raise HTTPException(400, "Expected a relative workspace path.")
+    found = _find(root, path)
+    if found.relative.as_posix() != canonical_path:
+        raise HTTPException(403, "The signed file path was replaced by a link.")
+    return _open_raw_file(found)
+
+
+def _read(found: _Found) -> tuple[bytes, os.stat_result]:
+    """Read a regular file, refusing one over ``_MAX_FILE_BYTES`` with 413."""
+    with _refusals():
+        descriptor = _open_regular(found)
     with os.fdopen(descriptor, "rb") as file:
         status = os.fstat(file.fileno())
         payload = b"" if status.st_size > _MAX_FILE_BYTES else file.read(_MAX_FILE_BYTES + 1)
@@ -354,6 +407,7 @@ def read_file(root: Path, raw_path: str) -> FileContent:
     """Return a file's content, size, time and etag."""
     path = _relative(raw_path)
     payload, status = _read(_find(root, path))
+    encoding: Literal["utf-8", "base64"]
     try:
         encoding, content = "utf-8", payload.decode("utf-8")
     except UnicodeDecodeError:

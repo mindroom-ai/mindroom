@@ -665,7 +665,7 @@ Matrix sync callback
 | `media_inputs.py` | Shared media-input container passed across bot, teams, and AI layers |
 | `http_validation.py` | Shared 422 handler for the dashboard API, sandbox runner, and plugin routes that returns FastAPI's validation error detail without the rejected request values |
 | `api/` | FastAPI REST API (dashboard, credentials, OpenAI-compatible endpoint) |
-| `api/client_api.py` | Built-in client routes shared with direct HTTP and the isolated HTTP-only app for Matrix |
+| `api/client_api.py` | Built-in client routes for direct HTTP and the isolated HTTP-only app for Matrix, which omits the workspace raw routes |
 | `api/app_state.py` | One API app's state: what it owns itself, and the one `EmbeddedRuntime` value `mindroom run` lends it while it serves |
 | `api/auth_user.py` | The typed login of one API request and the one rule for which Matrix user it acts as |
 | `api/open_access.py` | Host allow-list and browser-origin guard for requests served without a credential (open dashboard auth, unauthenticated `/v1`) |
@@ -748,8 +748,9 @@ Matrix sync callback
 | `room_agent_access.py` | The room access check the worker Computer and plugin routes share, and each admitted agent's workspace root and file and terminal access for one caller in one room |
 | `api/agent_profiles.py` | `GET /api/rooms/{room_id}/agents/{agent_user_id}/profile`: an agent's role, the model it runs in the room, and a catalog of the toolkits its config gives its Matrix turns there (registry names, descriptions, categories; no toolkit is built), for Chat's agent card |
 | `api/room_triggers.py` | `GET`/`PATCH`/`DELETE /api/rooms/{room_id}/triggers`: client-session room-scoped trigger listing (with cross-room watch redaction and allowlisted fields) plus strict owner-only enable/disable and delete; `GET /api/client/triggers`: same listing grouped by joined room |
-| `api/workspace_files.py` | Chat clients' `/api/rooms/{room_id}` routes to the workspaces of a room's agents: list them, read and change their files, follow changes |
+| `api/workspace_files.py` | Chat clients' `/api/rooms/{room_id}` routes to the workspaces of a room's agents: list them, read and change their files, stream raw files over direct HTTP with signed tickets and `Range` support, and follow changes |
 | `workspace_files/operations.py` | The file operations behind those routes, confined to the workspace without following links out, and the credentials they hide (`is_hidden`) |
+| `workspace_files/raw.py` | Signed raw download tickets, single byte-range parsing, and safe media sniffing and `Content-Disposition` for raw responses |
 | `workspace_files/watch.py` | One scanner per workspace that feeds its change streams the changed paths, scanning without following links |
 | `access_policy.py` | Resolve membership access config into immutable effective room and responder policies |
 | `config/access.py` | Membership access configuration models (responder access, room defaults) |
