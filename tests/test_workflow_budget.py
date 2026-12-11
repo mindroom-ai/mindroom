@@ -2485,7 +2485,7 @@ async def test_attachment_updates_branch_when_nested_binding_advances(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["sqlite-locked", "pool-timeout", "unreadable"])
+@pytest.mark.parametrize("failure", ["sqlite-locked", "pool-timeout", "sqlite-unreadable", "postgres-unreadable"])
 async def test_checkpoint_read_failure_does_not_end_a_healthy_sibling(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
@@ -2496,9 +2496,11 @@ async def test_checkpoint_read_failure_does_not_end_a_healthy_sibling(
         error = pytest.importorskip("psycopg_pool").PoolTimeout("pool checkout timed out")
     elif failure == "sqlite-locked":
         error = sqlite3.OperationalError("database is locked")
+    elif failure == "postgres-unreadable":
+        error = pytest.importorskip("psycopg").OperationalError("database protocol returned a malformed response")
     else:
         error = sqlite3.DatabaseError("database disk image is malformed")
-    busy = failure != "unreadable"
+    busy = failure in ("sqlite-locked", "pool-timeout")
     stack.continues = lambda job: job.kind == "delegation"
     run = await stack.start(max_cost_usd=1.0)
     healthy, affected = {"prompt": "Healthy"}, {"prompt": "Affected", "agent": "helper"}

@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -29,7 +29,7 @@ from mindroom.history.storage import new_scope_session
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.workflow_runs.agent_nodes import _never_started, settle_agent
-from mindroom.workflow_runs.models import WorkflowNodeState
+from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
 from tests.fakes.scripted_model import answer, calls, tool_call, usage
 from tests.tool_job_helpers import (
     wait_for_status,
@@ -205,6 +205,40 @@ async def test_stop_of_the_run_ends_an_agent_that_still_waits_to_be_resumed(gate
     # line, so no resume runs it again without `rerun`.
     ended = (workflow_node(gated).state, run is not None and run.status)
     assert ended == (WorkflowNodeState.INDETERMINATE, RunStatus.cancelled)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("loses_owner", [False, True], ids=["unattended", "loses-owner-during-admission"])
+async def test_job_first_recovery_leaves_an_orphan_reply_approval_untouched(
+    gated: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    loses_owner: bool,
+) -> None:
+    """A closed reply's job must not dispatch a saved approval before orphan recovery cancels it."""
+    root = await gated.start(owner="turn:reply:delivery", max_cost_usd=1.0)
+    cards = await _waiting_on_two_cards(gated, decided=True)
+    await gated.kill()
+    job_id = gated.node_job("@0").job_id
+    assert (await cards.decision("c2"), await cards.decision("c3")) == ("approved", None)
+    model = gated.child_script(answer("must not run"))
+    asked = cards.asked.copy()
+    with monkeypatch.context() as patch:
+        if loses_owner:
+            patch.setattr(gated.engine, "attended", Mock(side_effect=[True, False]))
+        await gated.continue_agents()
+
+        assert [job.job_id for job in gated.jobs.awaiting_continuation()] == [job_id]
+    assert (cards.asked, gated.counting_tool.lines, model.requests) == (asked, ["a"], [])
+
+    async def reply_closed(agent: str, reply: str, delivery: str) -> bool:
+        assert (agent, reply, delivery) == (root.agent_name, "reply", "delivery")
+        return False
+
+    assert await gated.maintain(reply_open=reply_closed) == []
+    assert gated.store.get_run(root.run_id).state is WorkflowRunState.INTERRUPTED
+    await wait_for_status(gated.jobs, job_id, "cancelled")
+    assert await cards.decision("c3") == "denied"
+    assert (cards.asked, gated.counting_tool.lines, model.requests) == (asked, ["a"], [])
 
 
 @pytest.mark.asyncio

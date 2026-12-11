@@ -350,10 +350,12 @@ async def _assert_rebuild_blocks_admission(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("unreadable", ["earlier", "final", "job-result"])
+@pytest.mark.parametrize("backend", ["sqlite", "postgres", "postgres-pool"])
 async def test_settlement_keeps_spend_when_a_read_raises(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
     unreadable: str,
+    backend: str,
 ) -> None:
     """An unreadable outcome releases the wait without losing spend on either turn."""
     result_unreadable = unreadable == "job-result"
@@ -362,18 +364,24 @@ async def test_settlement_keeps_spend_when_a_read_raises(
     runtime, job, run, node = _continued_job(stack, (earlier_own, 0.25), (0.125, 0.25), cap=cap)
     claim = JobClaim("test-claim")
     message = "unreadable database"
+    if backend == "postgres":
+        error = pytest.importorskip("psycopg").OperationalError(message)
+    elif backend == "postgres-pool":
+        error = pytest.importorskip("psycopg_pool").PoolClosed(message)
+    else:
+        error = sqlite3.DatabaseError(message)
     read_run = ConversationStore.get_run
 
     def get_run(store: ConversationStore, run_id: str) -> AnyRunRecord | None:
         if run_id == unreadable:
-            raise sqlite3.DatabaseError(message)
+            raise error
         return read_run(store, run_id)
 
     log = Mock()
     with monkeypatch.context() as patch:
         patch.setattr(agent_nodes.logger, "exception", log)
         if result_unreadable:
-            patch.setattr(agent_nodes, "_job_result", AsyncMock(side_effect=sqlite3.DatabaseError(message)))
+            patch.setattr(agent_nodes, "_job_result", AsyncMock(side_effect=error))
         else:
             patch.setattr(ConversationStore, "get_run", get_run)
         if unreadable == "final":

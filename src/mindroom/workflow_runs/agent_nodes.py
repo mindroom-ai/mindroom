@@ -180,7 +180,17 @@ _WORKFLOW_TIMED_OUT_KEY = "workflow_timed_out"
 
 # Ledger entries one agent turn adds: (ledger_key, attempt, usage_payload).
 type _TurnUsage = list[tuple[int | str, int, dict[str, object]]]
-type _OutcomeReadError = OSError | sqlite3.DatabaseError | ValueError
+
+
+def _storage_read_errors() -> tuple[type[Exception], ...]:
+    """Errors that leave a delegated turn's stored outcome or usage unreadable."""
+    errors = (OSError, sqlite3.DatabaseError, ValueError)
+    try:
+        from psycopg import Error  # noqa: PLC0415 - optional postgres extra
+    except ImportError:
+        return errors
+    # psycopg_pool's PoolError also inherits from psycopg.Error.
+    return (*errors, Error)
 
 
 @dataclass(frozen=True, slots=True)
@@ -342,7 +352,7 @@ class AgentRuntime:
                     turn = await retained_child_attempt(turn, self.paths)
                 record = await read_child_run(turn, self.config, self.paths, include_predecessor_calls=True)
                 return turn, record
-        except (OSError, sqlite3.DatabaseError, ValueError, KeyError):
+        except (*_storage_read_errors(), KeyError):
             # The affected node's outcome reader handles permanent loss; keep other continuations recoverable.
             logger.exception("workflow_agent_checkpoint_unreadable", run_id=node.run_id, key=node.key)
             return turn, None
@@ -886,7 +896,7 @@ async def _read_claimed_job(
     """Read the claimed outcome, keeping its subtotal but not its claim when storage is unreadable."""
     try:
         outcome, usage = await _job_outcome(job, runtime, run, node)
-    except (OSError, sqlite3.DatabaseError, ValueError) as exc:
+    except _storage_read_errors() as exc:
         outcome, usage = exc, None
     except BaseException:
         await runtime.jobs.release_wait(job.job_id, claim)
@@ -1054,19 +1064,19 @@ async def _job_outcome(
     runtime: AgentRuntime,
     reading: WorkflowRun,
     node: WorkflowNode,
-) -> tuple[_ChildOutcome | _OutcomeReadError, _TurnUsage]:
+) -> tuple[_ChildOutcome | Exception, _TurnUsage]:
     """Read a job's answer and retain each turn's usage even if another turn is unreadable."""
     turns = _job_turns(job)
     child = turns[-1]
     tool_evidence: ChildToolEvidence = {}
     record = None
-    read_error: _OutcomeReadError | None = None
+    read_error: Exception | None = None
     unread = False
     usage: _TurnUsage = []
     for turn, attempt, is_final in _settlement_turns(job, turns, reading, node):
         try:
             rec = await read_child_run(turn, runtime.config, runtime.paths, tool_evidence=tool_evidence)
-        except (OSError, sqlite3.DatabaseError, ValueError) as exc:
+        except _storage_read_errors() as exc:
             read_error = read_error or exc
             rec = None
         if is_final:
@@ -1095,7 +1105,7 @@ async def _job_outcome(
     try:
         result = await _job_result(job, runtime.jobs)
         outcome = _read_child_end(job, node, child, record, tool_evidence, unread=unread, result=result)
-    except (OSError, sqlite3.DatabaseError, ValueError) as exc:
+    except _storage_read_errors() as exc:
         return exc, usage
     if child.budget_stopped:
         outcome = replace(

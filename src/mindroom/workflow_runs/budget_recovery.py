@@ -376,15 +376,12 @@ class BudgetRecovery:
             return NodeAdmissionRefusal(RUN_ENDED)
         if node is None:
             return NodeAdmissionRefusal(RUN_ENDED)
+        self._require_attended_reply(job_id, lineage[-1][1])
         await self.ensure(run)
         binding = lookup_workflow_budget_binding(run_id)
         cutoff = None
-        if (
-            is_correction
-            or nested_owner_parent(run.owner, run.parent_run_id) is not None
-            or not binding
-            or binding.has_outer_cap
-        ):
+        nested = nested_owner_parent(run.owner, run.parent_run_id) is not None
+        if is_correction or nested or not binding or binding.has_outer_cap:
             cutoff = await asyncio.to_thread(budget_exceeded, self.store, run)
         child, record = retained or (None, None)
         private = None
@@ -403,6 +400,7 @@ class BudgetRecovery:
             raise DelegationPendingError(msg)
         if current is None:
             return NodeAdmissionRefusal(RUN_ENDED)
+        self._require_attended_reply(job_id, current_lineage[-1][1])
         if lineage != current_lineage:  # The node can survive an ancestor invalidating its ledger rebuild.
             msg = "An enclosing workflow moved during budget recovery."
             raise DelegationPendingError(msg)
@@ -435,6 +433,11 @@ class BudgetRecovery:
         ):
             return await self._refuse(run, budget, cap_parent, limit)
         return NodeAdmission(budget, cap_parent)
+
+    def _require_attended_reply(self, job_id: str | None, root: str | None) -> None:
+        if job_id is not None and root and root.startswith("turn:") and not self.engine.attended(root):
+            msg = "Waiting for reply ownership recovery before continuing workflow job."
+            raise DelegationPendingError(msg)
 
     def _node_admission_target(
         self,
