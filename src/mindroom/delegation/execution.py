@@ -348,7 +348,7 @@ def _require_child_context(
     return context
 
 
-async def _execute_child(  # noqa: C901 - fresh and retained turns share the execution boundary
+async def _execute_child(  # noqa: C901, PLR0911 - fresh and retained turns share the execution boundary
     child: DelegationChild,
     *,
     observation: ChildRunObservation,
@@ -480,6 +480,10 @@ async def _execute_child(  # noqa: C901 - fresh and retained turns share the exe
         # the resume checkpoints as the child's fresh run does: a crash then keeps its work for its continuation.
         checkpoints=job_owns_execution(),
     )
+    # A sibling can spend the remaining workflow budget while resume setup awaits.
+    refused = await _stop_before_approved_tools(observation, persisted, config, runtime_paths, live_only=True)
+    if refused is not None:
+        return _ChildOutcome(refused, {})
     with tool_runtime_context(child_tool_runtime_context(context, child, config=config)):
         response = await _continue_child(
             runner,
@@ -531,15 +535,22 @@ async def _stop_before_approved_tools(
     persisted: RunRecord,
     config: Config,
     runtime_paths: RuntimePaths,
+    *,
+    live_only: bool = False,
 ) -> RunRecord | None:
-    """Retry transient spend reads, then settle without dispatch if the cap is exhausted or the lock persists."""
-    for retry in range(5):
+    """Retry transient spend reads early; settle without dispatch if the cap binds or spend cannot be verified."""
+    for retry in range(1 if live_only else 5):
         if retry:
             await asyncio.sleep(0.02 * retry)
         if job_stopped_by_shutdown():
             raise asyncio.CancelledError
         try:
-            if (stop := await observation.approval_budget_stop(persisted, config, runtime_paths)) is None:
+            stop = (
+                observation.live_approval_budget_stop()
+                if live_only
+                else await observation.approval_budget_stop(persisted, config, runtime_paths)
+            )
+            if stop is None:
                 return None
         except DelegationPendingError:
             continue

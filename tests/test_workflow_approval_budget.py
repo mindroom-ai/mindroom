@@ -557,6 +557,43 @@ async def test_sibling_can_exhaust_workflow_while_card_is_open(gated: WorkflowSt
     assert (facts["binding_spend_usd"], facts["binding_cap_usd"]) == pytest.approx((1.05, 1.0))
 
 
+@pytest.mark.asyncio
+async def test_sibling_can_exhaust_workflow_during_approval_setup(
+    gated: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Recheck the live cap after the approved child's resume setup yields to a sibling."""
+    cards = await _pause_under_shared_cap(gated)
+    gated.child_script(answer("sent"))
+    release = asyncio.Event()
+    model = gated.child_script([Await(release.wait), *answer("Sibling answer", usage(600_000, 0))], agent="helper")
+    sibling = await gated.submit("@1", "agent", _PROMPT | {"agent": "helper"})
+    await gated.until(lambda: model.requests)
+
+    async def resolve_after_sibling(*_args: object, **_kwargs: object) -> Mock:
+        budget = current_run_cost_budget()
+        assert budget is not None
+        assert budget.total_spend_usd == pytest.approx(0.45)
+        release.set()
+        assert (await gated.settled(sibling)).state == "completed"
+        return Mock(knowledge=None)
+
+    monkeypatch.setattr(execution, "resolve_agent_knowledge_access_async", resolve_after_sibling)
+    await cards.decide("held")
+    await gated.until(lambda: _node(gated).state not in LIVE_NODE_STATES)
+
+    assert gated.counting_tool.calls == 0
+    assert _node(gated).state is WorkflowNodeState.CANCELLED
+    stopped = await _paused_run(gated)
+    assert stopped is not None
+    assert [tool.tool_call_id for tool in stopped.tools or () if tool.never_started] == ["held"]
+    assert stopped.child_workflow_budget_stop
+    assert delegation_child(gated.node_job("@0")).budget_stopped
+    facts = gated.store.get_run(gated.run_id).budget_stop
+    assert facts is not None
+    assert (facts["binding_spend_usd"], facts["binding_cap_usd"]) == pytest.approx((1.05, 1.0))
+
+
 async def _pause_under_shared_cap(gated: WorkflowStack) -> _Cards:
     run = gated.store.get_run(gated.run_id)
     gated.store.update_run(run.run_id, run.epoch, max_cost_usd=1.0)

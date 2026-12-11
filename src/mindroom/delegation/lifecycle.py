@@ -252,11 +252,16 @@ class ChildRunObservation:
         paths: RuntimePaths,
     ) -> tuple[BudgetLimit | None, bool] | None:
         """Meter a paused workflow turn after restoring its receipts, without consuming a wrap-up."""
-        budget = current_run_cost_budget()
-        if self.child.workflow_run_id is None or budget is None:
+        if self.child.workflow_run_id is None or current_run_cost_budget() is None:
             return None
         # This prices all provider legs, including predecessors whose usage was not on the paused row.
         _, _, unreadable = await _price_child(self.child, response, config, paths, strict_predecessors=True)
+        return self.live_approval_budget_stop(unreadable=unreadable)
+
+    def live_approval_budget_stop(self, *, unreadable: bool = False) -> tuple[BudgetLimit | None, bool] | None:
+        """Check the current workflow ledger without reading storage or consuming a wrap-up."""
+        if self.child.workflow_run_id is None or (budget := current_run_cost_budget()) is None:
+            return None
         if self.caller_budget is not None:
             shared = budget.child_admission_limit(self.caller_budget_key)
             if shared.remaining_usd <= 0:
