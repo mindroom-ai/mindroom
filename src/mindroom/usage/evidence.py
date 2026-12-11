@@ -18,6 +18,24 @@ if TYPE_CHECKING:
 
     from mindroom.llm.usage import ProviderCall, RequestUsage, RunMetrics
 
+__all__ = [
+    "UNKNOWN_MODEL",
+    "AttemptEvidence",
+    "BillableEvidence",
+    "BillablePiece",
+    "ModelKey",
+    "Timestamp",
+    "attempt_evidence",
+    "billable_components",
+    "interpret_evidence",
+    "live_evidence",
+    "model_totals",
+    "retained_requests",
+    "stored_token_counts",
+    "unsplit_boundary",
+    "usage_model_key",
+]
+
 type ModelKey = tuple[str, str]
 type Timestamp = int | float
 type _Boundary = Literal["request", "aggregate"]
@@ -84,16 +102,18 @@ class BillableEvidence:
         """Iterate known attempts and the logical counters they didn't already cover."""
         return chain(chain.from_iterable(a.pieces for a in self.attempts), self.residual)
 
-    def exportable_requests(self) -> tuple[BillablePiece, ...]:
-        """Export only fully reconciled and dated requests, never partial billable evidence."""
+    def exportable_requests(self) -> tuple[tuple[BillablePiece, ...], bool]:
+        """Return proven, dated requests from a reconciled run and whether they cover all its usage."""
         if not self.attempts_complete or any(attempt.partial for attempt in self.attempts):
-            return ()
+            return (), False
         pieces = tuple(self.pieces())
-        if any(piece.boundary != "request" or piece.created_at is None or "unknown" in piece.model for piece in pieces):
-            return ()
-        if _totals_by_model(pieces) != dict(self.models) or sum((p.tokens for p in pieces), _ZERO) != self.totals:
-            return ()
-        return pieces
+        by_model = _totals_by_model(pieces)
+        if not pieces or by_model != dict(self.models) or sum(by_model.values(), _ZERO) != self.totals:
+            return (), False
+        requests = tuple(
+            p for p in pieces if p.boundary == "request" and p.created_at is not None and "unknown" not in p.model
+        )
+        return requests, len(requests) == len(pieces)
 
 
 def usage_model_key(provider: str | None, model: str | None) -> ModelKey:

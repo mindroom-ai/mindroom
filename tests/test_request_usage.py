@@ -434,8 +434,8 @@ def test_mixed_model_requests_keep_models_and_actual_dates(
 
 
 @pytest.mark.parametrize("legacy_provider", ["Anthropic (Claude Code)", "GitHub Copilot"])
-def test_legacy_sdk_dispatch_prevents_partial_request_export(tmp_path: Path, legacy_provider: str) -> None:
-    """A mixed run with one unproven boundary stays in aggregate reports only."""
+def test_legacy_sdk_dispatch_does_not_hide_a_known_request(tmp_path: Path, legacy_provider: str) -> None:
+    """Export the known request and keep the legacy SDK dispatch only in aggregate totals."""
     created_at = 1_700_000_000
     first = TokenCounts(input_tokens=5_000).with_totals()
     second = TokenCounts(input_tokens=7_000).with_totals()
@@ -472,7 +472,9 @@ def test_legacy_sdk_dispatch_prevents_partial_request_export(tmp_path: Path, leg
 
     report = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True, include_daily=True)
 
-    assert report.request_breakdown == ()
+    assert [(row.model_provider, row.model, row.created_at, row.totals) for row in report.request_breakdown] == [
+        ("OpenAI", "gpt", created_at + 2, second),
+    ]
     assert report.request_coverage is not None
     assert report.request_coverage.unavailable_sources == 1
     assert report.daily_breakdown[0].totals == report.totals == first + second

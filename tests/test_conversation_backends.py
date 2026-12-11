@@ -786,7 +786,7 @@ def test_retained_reader_preserves_billable_attempt_evidence(
     (day,), _ = collect_admin_daily_usage_with_entities(config=config, runtime_paths=paths)
     assert day.model_breakdown[0].cost_usd == pytest.approx(live)
     report = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True)
-    assert report.request_breakdown == ()
+    assert tuple(request.totals for request in report.request_breakdown) == (() if malformed_split else (attempt,))
     assert report.request_coverage is not None
     assert report.request_coverage.unavailable_sources == 1
 

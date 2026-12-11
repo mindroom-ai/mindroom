@@ -17,6 +17,8 @@ if TYPE_CHECKING:
     from mindroom.llm.usage import ProviderCall, RequestUsage, RunMetrics
     from mindroom.usage.evidence import AttemptEvidence, BillablePiece, ModelKey
 
+__all__ = ["price_provider_calls", "price_run_usage", "revalue_piece"]
+
 
 type _Prices = Mapping[ModelKey, PricedModel]
 

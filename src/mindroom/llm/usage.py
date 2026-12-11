@@ -372,9 +372,10 @@ class ProviderCall:
         }
 
     @classmethod
-    def from_dict(cls, data: object) -> Self | None:
-        """Read the usable part of a stored attempt."""
-        return cls.decode(data).value
+    def from_dict(cls, data: object, *, strict_request_tokens: bool = False) -> Self | None:
+        """Read the usable part of a stored attempt, or reject a damaged request breakdown in strict mode."""
+        decoded = cls.decode(data)
+        return decoded.value if decoded.complete or not strict_request_tokens else None
 
     @classmethod
     def decode(cls, data: object) -> Decoded[Self | None]:
@@ -474,6 +475,7 @@ def _count_model(totals: list[ModelMetrics], entry: ModelMetrics) -> None:
 
 __all__ = [
     "TOKEN_FIELDS",
+    "Decoded",
     "HelperUsage",
     "MessageMetrics",
     "ModelMetrics",

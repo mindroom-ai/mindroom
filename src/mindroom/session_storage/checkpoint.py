@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+__all__ = ["checkpoint_read_errors", "retry_checkpoint_read"]
+
 
 @contextmanager
 def retry_checkpoint_read(error_cls: type[Exception]) -> Iterator[None]:

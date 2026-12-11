@@ -893,6 +893,28 @@ def test_plugin_api_exports_exactly_the_supported_names() -> None:
     assert all(hasattr(plugin_api, name) for name in plugin_api.__all__)
 
 
+def test_provider_call_from_dict_keeps_strict_request_token_validation() -> None:
+    """Plugins can reject a damaged request breakdown without changing best-effort reads."""
+    tokens = plugin_api.TokenCounts(input_tokens=7)
+    call = plugin_api.ProviderCall(
+        provider_attempt_id="one",
+        provider="OpenAI",
+        started_at=1.5,
+        duration_ms=10.0,
+        outcome="completed",
+        tokens=tokens,
+        request_tokens=(tokens,),
+    )
+    payload = call.to_dict()
+    assert plugin_api.ProviderCall.from_dict(payload, strict_request_tokens=True) == call
+    damaged = payload | {"request_tokens": [{"input_tokens": -1}]}
+    assert plugin_api.ProviderCall.from_dict(damaged, strict_request_tokens=True) is None
+    best_effort = plugin_api.ProviderCall.from_dict(damaged)
+    assert best_effort is not None
+    assert best_effort.tokens == tokens
+    assert best_effort.request_tokens == ()
+
+
 def test_report_tool_progress_only_forwards_to_an_active_reporter() -> None:
     """A plugin can report progress during a tool call or call the same code without a listener."""
     reports: list[str] = []

@@ -103,9 +103,10 @@ _PRIVATE_COVERAGE_NOTE = (
 )
 _REQUEST_COVERAGE_NOTE = (
     "Request breakdown contains stored provider requests with usable timestamps and token counters. "
-    "Request counters must reconcile with both run totals and recorded per-model totals. "
+    "Usage evidence must reconcile with both run totals and recorded per-model totals. "
     "Requests without stored model attribution may inherit it from a single known run model. "
-    "Runs with missing, unreadable, ambiguous, or mismatched details are excluded without changing aggregate totals. "
+    "Unreconciled runs and usage without proven request boundaries, usable timestamps, or model attribution are "
+    "omitted without changing aggregate totals. "
     "Stored team-member requests are included without adding top-level runs. "
     "Usage lost before request capture and deleted sessions cannot be reconstructed. "
     "Unavailable sources include retained session usage without matching request detail."
@@ -539,7 +540,8 @@ class _RequestUsageAccumulator:
             # Usage stored before per-run snapshots has no request detail.
             self.unavailable_sources.add(row.source.path_label)
         for run, evidence in entries:
-            if not (requests := evidence.exportable_requests()):
+            requests, complete = evidence.exportable_requests()
+            if not complete:
                 self.unavailable_sources.add(row.source.path_label)
             for request in requests:
                 assert request.created_at is not None

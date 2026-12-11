@@ -26,6 +26,23 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord, RunRecord
     from mindroom.llm.usage import ProviderCall
 
+__all__ = [
+    "TurnUsage",
+    "UsageScope",
+    "attempt_metrics",
+    "carry_provider_calls",
+    "carry_usage",
+    "dispatch_order",
+    "merge_usage",
+    "predecessor_run_ids",
+    "prior_usage_by_run",
+    "project_turn_usage",
+    "turn_members",
+    "turn_metrics",
+    "turn_metrics_by_run",
+    "with_prior_usage",
+]
+
 
 type UsageScope = Literal["own_run", "turn"]
 

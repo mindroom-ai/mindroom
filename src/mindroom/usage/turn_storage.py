@@ -16,6 +16,8 @@ if TYPE_CHECKING:
     from mindroom.llm.usage import ProviderCall
     from mindroom.session_storage.store import ConversationStore
 
+__all__ = ["prior_approval_provider_calls", "prior_provider_calls"]
+
 logger = get_logger(__name__)
 
 

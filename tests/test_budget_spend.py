@@ -702,9 +702,7 @@ def test_retained_dispatch_keeps_billable_request_boundaries(
     assert model.cost_usd == pytest.approx(cost)
     assert collect_monthly_spend(config, paths, NOW, model_prices(config)).spend_usd == {ALICE: pytest.approx(cost)}
     report = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True)
-    assert tuple(request.totals.input_tokens for request in report.request_breakdown) == (
-        () if partial else known_inputs
-    )
+    assert tuple(request.totals.input_tokens for request in report.request_breakdown) == (known_inputs or ())
     live_cost, unknown, _ = price_run_usage(
         RunMetrics(tokens=TokenCounts(**_counters(total_input))),
         (call,),
@@ -894,11 +892,11 @@ def test_retained_tiers_price_requests_not_daily_totals(
 
 
 @pytest.mark.parametrize(
-    ("logical_input", "calls_with_tokens", "expected"),
+    ("logical_input", "calls_with_tokens", "expected", "exported_inputs"),
     [
-        pytest.param(150, ((150, 10), (150, 0)), 0.0016, id="completed-plus-interrupted"),
-        pytest.param(200_000, ((120_000, 0),), 0.68, id="exact-call-plus-bounded-residual"),
-        pytest.param(0, ((150, 0),), 0.00075, id="attempt-only"),
+        pytest.param(150, ((150, 10), (150, 0)), 0.0016, (), id="completed-plus-interrupted"),
+        pytest.param(200_000, ((120_000, 0),), 0.68, (120_000,), id="exact-call-plus-bounded-residual"),
+        pytest.param(0, ((150, 0),), 0.00075, (), id="attempt-only"),
     ],
 )
 def test_live_and_scans_keep_attempts_alongside_logical_usage(
@@ -906,6 +904,7 @@ def test_live_and_scans_keep_attempts_alongside_logical_usage(
     logical_input: int,
     calls_with_tokens: tuple[tuple[int, int], ...],
     expected: float,
+    exported_inputs: tuple[int, ...],
 ) -> None:
     config = _config()
     config.models["astra"].pricing = ModelPricing(
@@ -958,7 +957,7 @@ def test_live_and_scans_keep_attempts_alongside_logical_usage(
     assert day.totals == totals
     assert day.model_breakdown[0].cost_usd == pytest.approx(live)
     report = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True)
-    assert report.request_breakdown == ()
+    assert tuple(request.totals.input_tokens for request in report.request_breakdown) == exported_inputs
     assert report.request_coverage is not None
     assert report.request_coverage.unavailable_sources == 1
 
