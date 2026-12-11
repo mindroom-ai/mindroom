@@ -141,11 +141,13 @@ async def test_sibling_can_exhaust_workflow_while_card_is_open(gated: WorkflowSt
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("restart", [False, True], ids=["before-execution", "before-card-reopens"])
+@pytest.mark.parametrize("crosses_after_approval", [False, True], ids=["already-exhausted", "exhausted-after-resume"])
 async def test_approval_prices_billed_predecessor_after_model_switch(
     gated: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
     *,
     restart: bool,
+    crosses_after_approval: bool,
 ) -> None:
     """Billed predecessor calls count even when the carried metrics do not include their cost."""
     run = gated.store.get_run(gated.run_id)
@@ -160,7 +162,12 @@ async def test_approval_prices_billed_predecessor_after_model_switch(
             tool_call("thread_model", "switch", action="switch", model_name="alternate", when="after-toolcall"),
             metrics=usage(50_000, 0),
         ),
-        calls(tool_call("append", "held", line="never written"), metrics=usage(400_000, 0)),
+        calls(
+            tool_call("append", "held", line="approved"),
+            metrics=usage(200_000 if crosses_after_approval else 400_000, 0),
+        ),
+        calls(tool_call("text", "inspect", size=1), metrics=usage(300_000, 0)),
+        answer("The cap should block this request."),
     )
     gated.script_agents(monkeypatch, provider=pipeline_provider)
     held = await gated.submit("@0", "agent", _PROMPT)
@@ -188,13 +195,20 @@ async def test_approval_prices_billed_predecessor_after_model_switch(
     if restart:
         await gated.kill()
         await gated.continue_agents()
-        assert cards.asked == ["held"]
-        assert await cards.decision("held") == "denied"
-    else:
+        if crosses_after_approval:
+            await gated.until(lambda: cards.asked == ["held", "held"])
+            assert await gated.recover() == [gated.run_id]
+            held = await gated.submit("@0", "agent", _PROMPT)
+        else:
+            assert cards.asked == ["held"]
+            assert await cards.decision("held") == "denied"
+    if not restart or crosses_after_approval:
         await cards.decide("held")
         await gated.settled(held)
+    assert gated.counting_tool.lines == (["approved"] if crosses_after_approval else [])
+    assert len(model.requests) == (3 if crosses_after_approval else 2)
     facts = delegation_child(gated.node_job("@0")).budget_status
     assert facts is not None
-    assert (facts["binding_spend_usd"], facts["binding_cap_usd"]) == pytest.approx((1.05, 1.0))
-    assert gated.counting_tool.lines == []
-    assert len(model.requests) == 2
+    assert (facts["binding_spend_usd"], facts["binding_cap_usd"]) == pytest.approx(
+        (1.15 if crosses_after_approval else 1.05, 1.0),
+    )

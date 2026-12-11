@@ -268,10 +268,8 @@ class AgentRuntime:
             turn, record = await read_child_checkpoint(saved, self.config, self.paths, latest=final)
             key = turn.delegation_id if final else turn.run_id
             if record is None:
-                own, unknown = turn.cost_usd, True
+                own, unknown = _snapshot_own_cost(turn), True
                 sub = turn.subagents_cost_usd
-                if own is not None:
-                    own = max(0.0, own - (sub or 0.0))
                 receipts = SubagentCost({f"{key}:retained": sub} if sub is not None else {}, unknown=True)
             else:
                 _, own, unknown = child_own_usage(record, self.config)
@@ -822,8 +820,7 @@ async def _read_claimed_job(
         await runtime.jobs.release_wait(job.job_id, claim)
         if isinstance(exc, OSError | sqlite3.DatabaseError):
             logger.exception("workflow_agent_outcome_unreadable", run_id=node.run_id, key=node.key)
-            cost = delegation_child(job).cost_usd
-            usage = unreadable_turn_usage(node, cost=cost, attempt=_final_attempt(job, run, node))
+            usage = unreadable_turn_usage(node, child=delegation_child(job), attempt=_final_attempt(job, run, node))
             if job.status in ("cancelled", "failed") and job.adapter.get(_WORKFLOW_TIMED_OUT_KEY) is True:
                 failure = job.result if job.status == "failed" else None
                 diagnostic = "\n\n".join(part for part in (failure, str(exc)) if part)
@@ -836,17 +833,21 @@ async def _read_claimed_job(
 def unreadable_turn_usage(
     node: WorkflowNode,
     *,
-    cost: float | None = None,
+    child: DelegationChild | None = None,
     attempt: int | None = None,
 ) -> _TurnUsage:
-    """Keep an idempotent ledger entry for dispatched work whose outcome cannot be read."""
-    return [
-        (
-            int(node.links.get("turn", 1)),
-            node.attempt if attempt is None else attempt,
-            {"cost_usd": cost, "cost_unknown": True},
-        ),
-    ]
+    """Keep what is known about dispatched work, using the same own and receipt keys as a readable turn."""
+    attempt = node.attempt if attempt is None else attempt
+    own = None if child is None else _snapshot_own_cost(child)
+    usage: _TurnUsage = [(int(node.links.get("turn", 1)), attempt, {"cost_usd": own, "cost_unknown": True})]
+    if child is not None and child.subagents_cost_usd is not None:
+        _, sub_key = _usage_turn_keys(node, child, final=True)
+        usage.append((sub_key, attempt, {"cost_usd": child.subagents_cost_usd}))
+    return usage
+
+
+def _snapshot_own_cost(child: DelegationChild) -> float | None:
+    return None if child.cost_usd is None else max(0.0, child.cost_usd - (child.subagents_cost_usd or 0.0))
 
 
 async def write_turn_usage(store: WorkflowRunStore, node: WorkflowNode, epoch: int, usage: _TurnUsage) -> None:
@@ -944,11 +945,10 @@ async def _job_outcome(  # noqa: C901 - one settlement across current and cut-sh
         attempt = final_attempt if is_final else final_attempt - 1
         key, sub_key = _usage_turn_keys(node, turn, final=is_final)
         if rec is None:
-            if not (is_final and vetoed):
-                # Only the final run is the one the retained child snapshot actually describes.
-                cost = child.cost_usd if is_final else None
-                mutation = {} if is_final else {"mutation_unknown": True}
-                usage.append((key, attempt, {"cost_usd": cost, "cost_unknown": True, **mutation}))
+            if not is_final:
+                usage.append((key, attempt, {"cost_usd": None, "cost_unknown": True, "mutation_unknown": True}))
+            elif not vetoed:
+                usage.extend(unreadable_turn_usage(node, child=child, attempt=attempt))
             continue
         prior = prior_usage_by_run(rec.metadata)
         used = turn_usage(tuple(prior.values()), rec.metrics)

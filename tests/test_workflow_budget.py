@@ -793,6 +793,50 @@ async def _hold_node_settlement(*_args: object, **_kwargs: object) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("read_error", [False, True], ids=["missing-row", "unreadable-store"])
+async def test_recovery_does_not_rebill_receipts_in_posted_snapshot(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    read_error: bool,
+) -> None:
+    """Rebuilding a capped workflow counts a posted unreadable turn and its receipts only once."""
+    run = await stack.start(max_cost_usd=0.8)
+    stack.child_script(answer("helped", _usd(0.35)), agent="helper")
+    stack.child_script(
+        calls(tool_call("run_subagent", "help", task="Help", agent_name="helper"), metrics=_usd(0.10)),
+        answer("done", _usd(0.15)),
+    )
+
+    async def read_unavailable(*_args: object, **_kwargs: object) -> None:
+        if read_error:
+            msg = "Unreadable child turn"
+            raise OSError(msg)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(agent_nodes, "read_child_run", read_unavailable)
+        patch.setattr(stack.engine, "settle_node", _hold_node_settlement)
+        await stack.submit("@0", "agent", {"prompt": "Delegate and report"})
+        await stack.until(lambda: run_usage(stack.store, run.run_id)["cost_usd"] == pytest.approx(0.60))
+        child = delegation_child(stack.node_job("@0"))
+        assert child.subagents_cost_usd == pytest.approx(0.35)
+        await stack.restart()
+
+    def probe(config: Config, paths: RuntimePaths, identity: ToolExecutionIdentity) -> ConversationStore | None:
+        return None if identity.session_id == child.session_id else probe_child_storage(config, paths, identity)
+
+    monkeypatch.setattr(child_recovery, "probe_child_storage", probe)
+    assert await stack.recover() == [run.run_id]
+    binding = lookup_workflow_budget_binding(run.run_id)
+    assert binding is not None
+    assert binding.budget.total_spend_usd == pytest.approx(0.60)
+    assert binding.budget.meter_snapshot().partial
+    stack.child_script(answer("sibling continued", _usd(0.10)))
+    assert await stack.result("@1", "agent", {"prompt": "Sibling"}) == "sibling continued"
+    assert run_usage(stack.store, run.run_id)["cost_usd"] == pytest.approx(0.70)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("scoped", [False, True], ids=["lead", "child-scope"])
 async def test_managed_workflow_retains_decision_facts_across_restart(stack: WorkflowStack, *, scoped: bool) -> None:
     """A saved node wrap-up, not the eventual subtotal, explains the cost stop after a managed run replays."""

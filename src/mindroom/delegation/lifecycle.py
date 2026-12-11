@@ -198,6 +198,8 @@ class ChildRunObservation:
     # ends, a cut-off one too; what an attempt that hands over no terminal record, such as a cancelled one, used is
     # read here. Another run's loop in this context, such as a turn one of the child's tools runs, never replaces it.
     running: RunRecord | None = None
+    # Keep the billed predecessor calls priced at approval admission in subsequent cumulative readings.
+    earlier_calls: tuple[ProviderCall, ...] = ()
     # Keep the original chunks for redaction at the listener: a credential can span multiple text deltas.
     activity: str | None = ""
     # The ID the child's turn carries in its hooks and tool calls, also across a continuation that starts a new run.
@@ -651,8 +653,10 @@ async def price_child(
     child.own_cost_unknown = own_unknown
     child.subagents_cost_unknown |= received.unknown
     observation, budget = running_child_run(), current_run_cost_budget()
-    if budget is not None and observation is not None and observation.child is child:
-        budget.record_spend(child.delegation_id, own_usd, is_child=True, unknown=own_unknown)
+    if observation is not None and observation.child is child:
+        observation.earlier_calls = earlier_calls
+        if budget is not None:
+            budget.record_spend(child.delegation_id, own_usd, is_child=True, unknown=own_unknown)
     return tokens, own_usd
 
 
@@ -685,12 +689,12 @@ def child_own_usage(
 
 def _record_child_spend(
     budget: RunCostBudget,
-    child: DelegationChild,
+    observation: ChildRunObservation,
     record: RunRecord,
     config: Config,
 ) -> None:
-    _, cost, unknown = child_own_usage(record, config)
-    budget.record_spend(child.delegation_id, cost, is_child=True, unknown=unknown)
+    _, cost, unknown = child_own_usage(record, config, earlier_calls=observation.earlier_calls)
+    budget.record_spend(observation.child.delegation_id, cost, is_child=True, unknown=unknown)
 
 
 def budget_for_child_admission(
@@ -710,7 +714,7 @@ def budget_for_child_admission(
     if budget is not None and observation is not None:
         caller = observation.running if record is None else record
         if observation.owns(caller):
-            _record_child_spend(budget, observation.child, caller, config)
+            _record_child_spend(budget, observation, caller, config)
         key = observation.child.delegation_id
         return budget, budget.remaining_for_child(key), key
     if parent_workflow_id is not None and (binding := lookup_workflow_budget_binding(parent_workflow_id)) is not None:
@@ -756,7 +760,7 @@ def child_usage_hook(config: Config) -> BeforeRequestHook:
         budget = current_run_cost_budget()
         if budget is None:
             return SendRequest()
-        _record_child_spend(budget, child, record, config)
+        _record_child_spend(budget, observation, record, config)
         decision, stop = budget.child_limit_decision(child.delegation_id, request_index=state.request_index)
         if decision == "allow" or stop is None:
             return SendRequest()
@@ -857,7 +861,10 @@ def _publish_usage(observation: ChildRunObservation, config: Config) -> None:
     """Publish what the child's turn has used as its live record counts it, unless the child has moved to a new run."""
     record = observation.running
     if observation.owns(record):
-        _publish(observation.child.delegation_id, lambda feed: feed.usage(*child_own_usage(record, config)[:2]))
+        _publish(
+            observation.child.delegation_id,
+            lambda feed: feed.usage(*child_own_usage(record, config, earlier_calls=observation.earlier_calls)[:2]),
+        )
 
 
 def _publish(delegation_id: str, update: Callable[[ActivityFeed], object]) -> None:
@@ -1088,7 +1095,7 @@ def _finish_budget_attempt(budget: RunCostBudget | None, observation: ChildRunOb
     try:
         record = observation.current_record() or observation.running
         if observation.owns(record):
-            _record_child_spend(budget, observation.child, record, config)
+            _record_child_spend(budget, observation, record, config)
             if record.child_budget_stop is not None and (facts := _saved_budget_facts(record)) is not None:
                 caller = observation.caller_budget
                 status = receiving_budget_status(caller, scope_key=observation.caller_budget_key)

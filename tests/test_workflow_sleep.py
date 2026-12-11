@@ -125,7 +125,7 @@ async def test_child_sleep_does_not_arm_when_parent_budget_is_exhausted(stack: W
     """A queued timer's long poll ends with the interrupted attempt, not the far-off deadline."""
     parent = stack.store.get_run(stack.run_id)
     stack.store.update_run(parent.run_id, parent.epoch, max_cost_usd=1.0)
-    child = await stack.start(parent_run_id=parent.run_id, parent_node_key="@0")
+    child = await stack.start(parent_run_id=parent.run_id, parent_node_key="@0", owner="nested:child")
     attempt = stack.attempt
     stack.store.add_usage(parent.run_id, "@0", 1, 1, parent.attempt, {"cost_usd": 1.0}, epoch=parent.epoch)
 
