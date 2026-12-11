@@ -177,6 +177,8 @@ def _evaluate_outcome(
         if not slot.submitted
         else (slot.tool_error_code or classify_script_check_error_code(slot.error))
         if slot.error is not None
+        else "approval_evaluation_failed"
+        if slot.approval_evaluation_error is not None
         else "approval_required"
         if slot.approval_denied
         else "tool_denied"
@@ -189,6 +191,8 @@ def _evaluate_outcome(
         raw_error = slot.error
         if error_code in {"approval_required", "tool_denied"}:
             raw_error = raw_error or slot.denial_error
+        elif error_code == "approval_evaluation_failed":
+            raw_error = raw_error or slot.approval_evaluation_error
         elif error_code == "timeout":
             raw_error = raw_error or "Script check exceeded its time limit."
         elif error_code in {"process_exited_without_result", "nonzero_exit"} and final is not None:

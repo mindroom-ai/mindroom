@@ -21311,6 +21311,7 @@ depends_on = [
     "mindroom.script_runs.reasons",
     "mindroom.script_runs.store",
     "mindroom.tool_jobs.resources",
+    "mindroom.tool_system.authoring",
     "mindroom.tool_system.automation_approval",
     "mindroom.tool_system.invocation",
     "mindroom.tool_system.progress",

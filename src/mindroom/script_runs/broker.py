@@ -6,13 +6,16 @@ import asyncio
 import hmac
 import inspect
 import json
-from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial
 from threading import Event
 from typing import TYPE_CHECKING, Any, Protocol
+
+from pydantic import ConfigDict, ValidationError
+from pydantic.experimental.arguments_schema import generate_arguments_schema
+from pydantic_core import ArgsKwargs, SchemaValidator
 
 from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.approval.tool_approval import (
@@ -49,6 +52,7 @@ from mindroom.script_runs.store import (
     script_capability_hash,
 )
 from mindroom.tool_jobs.resources import ExecutionResourceReference, current_response_resources
+from mindroom.tool_system.authoring import tool_mark
 from mindroom.tool_system.automation_approval import NEVER_PREAPPROVE_TOOLKITS, build_automation_approval_config
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.invocation import (
@@ -62,7 +66,7 @@ from mindroom.tool_system.invocation import (
 )
 from mindroom.tool_system.progress import structured_tool_result
 from mindroom.tool_system.runtime_context import DetachedToolRuntime, tool_execution_scope
-from mindroom.tool_system.tool_access import InvalidToolArgumentsError, validate_tool_arguments
+from mindroom.tool_system.tool_access import InvalidToolArgumentsError
 from mindroom.tool_system.tool_calls import sanitize_failure_text
 from mindroom.tool_system.tool_function import (
     OUTPUT_PATH_ARGUMENT,
@@ -141,6 +145,7 @@ _INVALID_RESULT_ERROR = {
 _SCRIPT_CHECK_RECEIPT_ERROR_CODES = {
     INVALID_TOOL_ARGUMENTS_KIND: "tool_call_invalid",
     "approval_denied": "approval_required",
+    "approval_evaluation_failed": "approval_evaluation_failed",
     "capability_revoked": "tool_denied",
     "tool_denied": "tool_denied",
 }
@@ -263,13 +268,14 @@ class ScriptCheckTickSlot:
     state_changed: bool = False
     error: str | None = None
     approval_denied: bool = False
+    approval_evaluation_error: str | None = None
     tool_error_code: str | None = None
     tool_denied: bool = False
     denial_error: str | None = None
 
 
 def script_check_receipt_error_code(receipt: ScriptCallRecord) -> str | None:
-    """Recognize deterministic failures of the tool call whose error escaped the check."""
+    """Classify the tool receipt whose error escaped the check."""
     if receipt.state is ScriptCallState.FAILED and isinstance(receipt.error, dict):
         kind = receipt.error.get("kind")
         if isinstance(kind, str):
@@ -856,6 +862,11 @@ class ScriptToolBroker:
         arguments: dict[str, object],
         metadata: dict[str, object] | None,
     ) -> dict[str, object]:
+        if run.run_kind == "script_check" and isinstance(result.error, ToolApprovalScriptError):
+            message = sanitize_failure_text(result.failure_text)
+            if (slot := self._check_ticks.get(run.run_id)) is not None:
+                slot.approval_evaluation_error = message
+            return {"kind": "approval_evaluation_failed", "message": message, "retryable": False}
         if run.run_kind == "script_check" and result.error is not None:
             detail = (
                 result.error
@@ -1317,23 +1328,33 @@ _SHELL_COMMAND = ScriptToolGrant("shell", "run_shell_command")
 
 def _validate_script_check_tool_arguments(prepared: _PreparedExecution, arguments: dict[str, object]) -> None:
     function = prepared.function
-    schema = function.parameters
-    if function.output_file_policy is not None and OUTPUT_PATH_ARGUMENT in arguments:
-        properties = schema.get("properties", {})
-        if isinstance(properties, Mapping) and OUTPUT_PATH_ARGUMENT not in properties:
-            # The installed wrapper owns validation of this argument, even when it isn't advertised.
-            schema = {**schema, "properties": {**properties, OUTPUT_PATH_ARGUMENT: True}}
     entrypoint = prepared.toolkit.functions.get(function.name)
-    # Inspect the original signature: a worker stand-in can take **kwargs even when the tool cannot.
-    if (
-        "additionalProperties" not in schema
-        and isinstance(properties := schema.get("properties"), Mapping)
-        and entrypoint is not None
-        and not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in inspect.signature(entrypoint).parameters.values())
-    ):
-        compat = (arguments.keys() - properties.keys()) & function.compat_parameters
-        schema = {**schema, "additionalProperties": False, "properties": {**properties, **dict.fromkeys(compat, True)}}
-    validate_tool_arguments(schema, arguments, nullable_optional_parameters=function.nullable_optional_parameters)
+    if entrypoint is None:
+        return
+    signature = inspect.signature(entrypoint)
+    ignored = function.compat_parameters - signature.parameters.keys()
+    if function.output_file_policy is not None:
+        ignored = {*ignored, OUTPUT_PATH_ARGUMENT}
+    kwargs = {name: value for name, value in arguments.items() if name not in ignored}
+    mark = tool_mark(entrypoint)
+    if mark is not None and mark.parameters is not None:
+        # Explicitly authored tools do not install a Pydantic entrypoint.
+        try:
+            signature.bind(**kwargs)
+        except TypeError:
+            raise InvalidToolArgumentsError from None
+        return
+    # Match validate_call's native coercions without invoking the tool or changing what approval sees.
+    schema = generate_arguments_schema(
+        entrypoint,
+        schema_type="arguments",
+        config=ConfigDict(arbitrary_types_allowed=True),
+    )
+    try:
+        SchemaValidator(schema).validate_python(ArgsKwargs((), kwargs))
+    except ValidationError as exc:
+        detail = InvalidToolArgumentsError.from_unexpected_keyword(function.parameters, kwargs, exc)
+        raise (detail or InvalidToolArgumentsError()) from None
 
 
 def _shell_exit_completes(

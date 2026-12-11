@@ -712,10 +712,10 @@ async def test_script_check_classifies_only_the_escaping_tool_rejection(
 @pytest.mark.parametrize("runtime", [pytest.param("worker", marks=_LINUX_ONLY), "monty"])
 @pytest.mark.asyncio
 async def test_script_check_accepts_hidden_output_path(tmp_path: Path, runtime: ScriptCheckRuntime) -> None:
-    """The broker accepts the output wrapper's hidden argument without advertising it on read_file."""
+    """Read with native integer coercion and a hidden output path, without advertising the path."""
     source = """\
 def check():
-    tool("filesystem.read_file", path="input.txt", mindroom_output_path="saved.txt")
+    tool("filesystem.read_file", path="input.txt", offset="2", mindroom_output_path="saved.txt")
 """
     async with _live_harness(tmp_path, tools=["triggers", "script", "filesystem"], runtime=runtime) as h:
         grant = ScriptToolGrant("filesystem", "read_file")
@@ -725,12 +725,14 @@ def check():
         assert "mindroom_output_path" not in resolved.function.parameters["properties"]
 
         workspace = h.ctx.agent_workspace_root(create=True)
-        (workspace / "input.txt").write_text("sample watch output\n", encoding="utf-8")
+        (workspace / "input.txt").write_text("skip this line\nsecond line\nsample watch output\n", encoding="utf-8")
         rule = _create_live_rule(h, "sc_hidden_output_path", source, runtime=runtime)
         assert await h.service._poll_script_checks_once() == 0
         checkpoint = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
         assert checkpoint.last_error_code is None, checkpoint.last_error_message
-        assert "sample watch output" in (workspace / "saved.txt").read_text(encoding="utf-8")
+        saved = (workspace / "saved.txt").read_text(encoding="utf-8")
+        assert "sample watch output" in saved
+        assert "skip this line" not in saved
 
 
 @pytest.mark.asyncio
@@ -2228,10 +2230,10 @@ async def test_script_check_invalid_dynamic_tool_target(tmp_path: Path, runtime:
 
 @_LINUX_ONLY
 @pytest.mark.asyncio
-async def test_script_check_hook_veto_and_approval_script_failure_block_commit_while_ordinary_errors_recover(
+async def test_script_check_hook_veto_blocks_commit_while_ordinary_errors_recover(
     tmp_path: Path,
 ) -> None:
-    """Astra follow-up #1 & P2 #3: hook veto & approval-script failure set tool_denied; ordinary tool errors recover."""
+    """A hook veto is sticky, but a tool body failure can be caught and recovered from."""
 
     @hook(EVENT_TOOL_BEFORE_CALL)
     async def veto_fetch(context: ToolBeforeCallContext) -> None:
@@ -2290,27 +2292,48 @@ async def test_script_check_hook_veto_and_approval_script_failure_block_commit_w
             assert (cp_rec.state, cp_rec.last_error_code, cp_rec.consecutive_errors) == ({"recovered": True}, None, 0)
             assert len(h_veto.trig_store.list_firings(trigger_id="sc_recover")) == 1
 
-        # 2. Approval script raising during evaluate_tool_approval caught inside check() -> tool_denied, no state/firing.
-        script_dir = tmp_path / "approval_fail"
-        script_dir.mkdir(parents=True, exist_ok=True)
-        (script_dir / "broken_approval.py").write_text(
-            "def check(tool_name, arguments, agent_name):\n    raise RuntimeError('approval script crashed')\n",
-            encoding="utf-8",
-        )
+
+@pytest.mark.parametrize("runtime", [pytest.param("worker", marks=_LINUX_ONLY), "monty"])
+@pytest.mark.parametrize("catch", [False, True], ids=["escaping", "caught"])
+@pytest.mark.asyncio
+async def test_script_check_approval_evaluation_failure_remains_passive(
+    tmp_path: Path,
+    runtime: ScriptCheckRuntime,
+    *,
+    catch: bool,
+) -> None:
+    """A timed-out approval script blocks the check but never wakes the agent."""
+    (tmp_path / "broken_approval.py").write_text(
+        "def check(tool_name, arguments, agent_name):\n    raise TimeoutError('approval backend timed out')\n",
+        encoding="utf-8",
+    )
+    call = 'tool("feed.fetch_items")'
+    body = f"try:\n        {call}\n    except RuntimeError:\n        pass" if catch else call
+    source = f"def check():\n    state.set('dirty', 1)\n    {body}\n    return {{'title': 'Would fire'}}\n"
+    feed = _FeedToolkit([])
+    with registered_toolkit("feed", lambda: feed):
         async with _live_harness(
-            script_dir,
+            tmp_path,
             tools=["triggers", "script", "feed"],
+            runtime=runtime,
             tool_approval={
                 "default": "auto_approve",
                 "rules": [{"match": "fetch_items", "script": "broken_approval.py"}],
             },
-        ) as h_appr:
-            _create_live_rule(h_appr, "sc_appr_fail", catch_fetch_src)
-            assert await h_appr.service._poll_script_checks_once() == 0
-            cp_appr = h_appr.trig_store.get_script_check_checkpoint("sc_appr_fail")
-            assert cp_appr is not None
-            assert (cp_appr.state, cp_appr.last_error_code, cp_appr.consecutive_errors) == ({}, "tool_denied", 1)
-            assert h_appr.trig_store.list_firings(trigger_id="sc_appr_fail") == []
+        ) as h:
+            rule = _create_live_rule(h, "sc_appr_fail", source, runtime=runtime)
+            assert await h.service._poll_script_checks_once() == 0
+            cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+            h.trig_store.upsert_script_check_checkpoint(rule.trigger_id, cp.model_copy(update={"next_poll_at": 0.0}))
+            assert await h.service._poll_script_checks_once() == 0
+            cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+            assert (cp.state, cp.last_error_code, cp.auto_wake_count) == ({}, "approval_evaluation_failed", 0)
+            assert feed.reads == 0
+            assert h.trig_store.list_firings(trigger_id=rule.trigger_id) == []
+            (notice,) = h.trig_store.list_due_health_notices()
+            assert notice.delivery_mode == "passive"
+            assert await h.service._drain_due_health_notices_once() == 1
+            assert h.send_log[-1]["content"]["msgtype"] == "m.notice"
 
 
 @pytest.mark.asyncio
