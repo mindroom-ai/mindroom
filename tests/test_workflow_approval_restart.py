@@ -11,7 +11,7 @@ import sqlite3
 from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
@@ -254,6 +254,39 @@ async def _stopped(stack: WorkflowStack, stop: str) -> None:
     # The job that goes on with its paused turn never reads as working: a stop right now finds it waiting again.
     assert stack.node_job("@0").status == "awaiting_approval"
     assert await stack.recover() == [stack.run_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read", ["admit_node_turn", "node_work_left"])
+async def test_cold_continuation_retries_busy_workflow_read(
+    gated: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    read: str,
+) -> None:
+    """Contention during a continuation pass leaves the approval job pending for the next pass."""
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    gated.child_script(calls(tool_call("append", "held", line="approved")))
+    await gated.submit("@0", "agent", _PROMPT)
+    await gated.until(lambda: cards.asked == ["held"] and _node(gated).waiting_on == "approval")
+    await gated.kill()
+    job = gated.node_job("@0")
+    before = cards.saved()
+    busy = sqlite3.OperationalError("database is busy")
+    busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
+
+    with monkeypatch.context() as patch:
+        patch.setattr(gated.engine, read, AsyncMock(side_effect=[busy]))
+        await gated.continue_agents()
+    assert gated.jobs.awaiting_continuation() == (job,)
+    assert cards.saved() == before
+
+    gated.child_script(answer("sent"))
+    await gated.continue_agents()
+    await gated.until(lambda: cards.asked == ["held", "held"])
+    await cards.decide("held")
+    assert await gated.recover() == [gated.run_id]
+    assert await gated.result("@0", "agent", _PROMPT) == "sent"
+    assert gated.counting_tool.lines == ["approved"]
 
 
 @pytest.mark.asyncio

@@ -529,6 +529,48 @@ async def test_empty_response_retry_spend_does_not_block_sibling_approval(
 
 
 @pytest.mark.asyncio
+async def test_billed_empty_response_retry_settles_approval_at_workflow_cap(
+    gated: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The dropped attempt billed tokens but could not have made a mutating call."""
+    run = gated.store.get_run(gated.run_id)
+    gated.store.update_run(run.run_id, run.epoch, max_cost_usd=1.0)
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    gated.child_script(
+        answer("", usage(200_000, 0)),
+        calls(tool_call("append", "held", line="never written"), metrics=usage(400_000, 0)),
+        answer("sibling used the remainder", usage(450_000, 0)),
+    )
+    gated.script_agents(monkeypatch, provider=pipeline_provider)
+    await gated.submit("@0", "agent", _PROMPT)
+    await gated.until(lambda: cards.asked == ["held"] and _node(gated).waiting_on == "approval")
+    child = delegation_child(gated.node_job("@0"))
+    config, paths = gated.context.config, gated.context.runtime_paths
+    paused = await recovery.paused_for_approval(child, config, paths)
+    assert paused is not None
+    [empty_run_id] = recovery.predecessor_run_ids(paused)
+    storage = open_child_storage(config, paths, child_execution_identity(child))
+    assert storage.get_run(empty_run_id) is None
+    assert storage.run_provider_calls(child.session_id, [empty_run_id], include_members=False, require_all=True)
+
+    assert await gated.result("@1", "agent", _PROMPT) == "sibling used the remainder"
+    await cards.decide("held")
+    await gated.until(lambda: _node(gated).state not in LIVE_NODE_STATES)
+
+    assert _node(gated).state is WorkflowNodeState.CANCELLED
+    assert delegation_child(gated.node_job("@0")).budget_stopped
+    stopped = await _paused_run(gated)
+    assert stopped is not None
+    assert [tool.tool_call_id for tool in stopped.tools or () if tool.never_started] == ["held"]
+    assert gated.counting_tool.lines == []
+    summary = gated.store.usage_summary(run.run_id)
+    assert not summary.has_unreadable_usage
+    assert summary.by_node["@0"]["cost_usd"] == pytest.approx(0.60)
+    assert summary.totals["cost_usd"] == pytest.approx(1.05)
+
+
+@pytest.mark.asyncio
 async def test_sibling_can_exhaust_workflow_while_card_is_open(gated: WorkflowStack) -> None:
     """A saved approval is not proof of dispatch: recheck spend before executing the approved call."""
     run = gated.store.get_run(gated.run_id)
@@ -890,6 +932,41 @@ async def test_open_approval_refuses_when_a_sibling_outcome_becomes_unreadable(
     gated.child_script(answer("sent"))
     await cards.decide("held")
     await gated.until(lambda: _node(gated).state not in LIVE_NODE_STATES)
+    await _assert_unstarted_approval_failed(gated)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("turn", "used"),
+    [
+        (1, {"cost_usd": 0.60, "cost_unknown": True}),
+        ("cut:legacy", {"cost_usd": 0.60, "cost_unknown": True, "mutation_unknown": True}),
+    ],
+    ids=["inclusive", "earlier-turn"],
+)
+async def test_restarted_approval_preserves_legacy_unreadable_spend(
+    gated: WorkflowStack,
+    turn: int | str,
+    used: dict[str, object],
+) -> None:
+    """Legacy fallbacks omitted cost_unreadable but cannot prove headroom under a capped workflow."""
+    run = gated.store.get_run(gated.run_id)
+    gated.store.update_run(run.run_id, run.epoch, max_cost_usd=1.0)
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    gated.child_script(calls(tool_call("append", "held", line="never written"), metrics=usage(200_000, 0)))
+    await gated.submit("@0", "agent", _PROMPT)
+    await gated.until(lambda: cards.asked == ["held"] and _node(gated).waiting_on == "approval")
+    assert gated.store.add_usage(run.run_id, "@1", 1, turn, run.attempt, used)
+
+    await gated.kill()
+    summary = gated.store.usage_summary(run.run_id)
+    assert summary.totals["cost_usd"] == pytest.approx(0.60)
+    assert summary.has_unreadable_usage
+    await gated.continue_agents()
+
+    assert cards.asked == ["held"]
+    assert await cards.decision("held") == "denied"
+    await settle_agent(gated.engine, run, _node(gated), run.epoch, block=False)
     await _assert_unstarted_approval_failed(gated)
 
 

@@ -109,7 +109,7 @@ async def continued_subagent_job(  # noqa: C901, PLR0911, PLR0912 - one restart 
         if isinstance(child, str):
             return child
         sent = await _sent_or_resumed(job, child, config, runtime_paths)
-    admission = await workflow_node_admission(child, job.job_id) if child.workflow_run_id is not None else None
+        admission = await workflow_node_admission(child, job.job_id) if child.workflow_run_id is not None else None
     run = sent[2] if not isinstance(sent, str) else None
     # Refusing new work must not discard a saved peer acknowledgement.
     if run is not None and reconcile_run is not None:
@@ -159,7 +159,8 @@ async def continued_subagent_job(  # noqa: C901, PLR0911, PLR0912 - one restart 
         follow_up.workflow_node_key = child.workflow_node_key
         follow_up.workflow_generation = child.workflow_generation
     if child.workflow_run_id is not None:
-        follow_up.node_timeout_seconds = await workflow_work_left(child, job.job_id)
+        with retry_checkpoint_read():
+            follow_up.node_timeout_seconds = await workflow_work_left(child, job.job_id)
     if carried_cost is not None:
         follow_up.cost_usd = follow_up.subagents_cost_usd = carried_cost.usd
         follow_up.subagents_cost_unknown = carried_cost.unknown

@@ -155,11 +155,11 @@ class UsageSummary:
     has_unreadable_usage: bool = False
 
 
-# LEGACY_COMPAT: Inclusive fallback rows for unreadable agent turns.
-# Legacy format: A numbered turn with just cost_usd and cost_unknown included its descendant receipts.
-# Last legacy release: v2026.12.374; split fallback postings retain provider_calls on the own-cost row.
-# Handling: Leave the inclusive amount in place and do not restore or append separate receipts for it.
-# Coverage: tests/test_workflow_budget.py::test_recovery_does_not_rebill_receipts_in_posted_snapshot.
+# LEGACY_COMPAT: Unreadable agent-turn fallbacks; last legacy release v2026.12.374.
+# Legacy format: Numbered cost_usd/cost_unknown rows included receipts; earlier turns added mutation_unknown.
+# Handling: Preserve unreadability (now explicit in cost_unreadable); do not rebill inclusive receipts.
+# Coverage: tests/test_workflow_budget.py::test_recovery_does_not_rebill_receipts_in_posted_snapshot
+# and tests/test_workflow_approval_budget.py::test_restarted_approval_preserves_legacy_unreadable_spend.
 def _inclusive_turn_usage(usage: dict[str, object]) -> bool:
     return (
         usage.keys() == {"cost_usd", "cost_unknown"} and usage["cost_unknown"] is True and usage["cost_usd"] is not None
@@ -1010,6 +1010,9 @@ class WorkflowRunStore:
             turn_keys[row["key"], row["generation"]].add(turn)
             if turn.isdecimal() and _inclusive_turn_usage(used):
                 inclusive_turn_keys.add((row["key"], row["generation"], turn))
+                has_unreadable_usage = True
+            elif used.keys() == {"cost_usd", "cost_unknown", "mutation_unknown"} and used["cost_unknown"] is True:
+                has_unreadable_usage = True
             if "sub:" not in turn and (cost := used.get("cost_usd")) is not None:
                 turn_costs.append(cost)
         totals = sum_usage(all_entries)

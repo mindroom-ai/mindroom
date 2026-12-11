@@ -964,7 +964,7 @@ def _deadline_outcome(
     return None
 
 
-async def _job_outcome(  # noqa: C901, PLR0912, PLR0915 - one settlement across current and cut-short turns
+async def _job_outcome(  # noqa: C901 - one settlement across current and cut-short turns
     job: BackgroundJob,
     runtime: AgentRuntime,
     reading: WorkflowRun,
@@ -991,7 +991,6 @@ async def _job_outcome(  # noqa: C901, PLR0912, PLR0915 - one settlement across 
     ]
     record = records[-1]
     usage: _TurnUsage = []
-    missing_predecessor = False
     for turn, rec in zip(turns, records, strict=True):
         is_final = turn is child
         # A continued job charges a cut-short turn to the preceding attempt.
@@ -1012,12 +1011,10 @@ async def _job_outcome(  # noqa: C901, PLR0912, PLR0915 - one settlement across 
             continue
         used = turn_usage(tuple(prior_usage_by_run(rec.metadata).values()), rec.metrics)
         predecessors = predecessor_run_ids(rec)
-        missing = bool(predecessors - tool_evidence.keys())
         usage_unreadable = rec.run_id in unreadable_runs
-        missing_predecessor |= missing
         tools = {run_id: tool_evidence.get(run_id, []) for run_id in (rec.run_id, *predecessors)}
         worked = any(tools.values()) or _did_model_work(rec, used)
-        if missing or usage_unreadable or worked or (is_final and job.status == "completed"):
+        if usage_unreadable or worked or (is_final and job.status == "completed"):
             entry = await _spent(
                 rec,
                 used,
@@ -1031,8 +1028,6 @@ async def _job_outcome(  # noqa: C901, PLR0912, PLR0915 - one settlement across 
                 entry["cost_unreadable"] = True
                 if is_final and (retained := _snapshot_own_cost(child)) is not None:
                     entry["cost_usd"] = max(cast("float | None", entry["cost_usd"]) or 0.0, retained)
-            if missing:
-                entry["mutation_unknown"] = True
             # Approval resumes share a record; restart continuations have their own step counts.
             if rec.model_calls is not None:
                 entry["steps"] = rec.model_calls
@@ -1047,7 +1042,7 @@ async def _job_outcome(  # noqa: C901, PLR0912, PLR0915 - one settlement across 
             # A subagent turn it received whose cost nobody knows makes the sum a lower bound, as an unpriced turn
             # does. A delegation that was refused ran no turn, and changes nothing.
             usage.append((f"sub:{child.delegation_id}:unpriced", attempt, {"cost_usd": None, "cost_unknown": True}))
-    unread = missing_predecessor or None in records[:-1] or (record is None and job.status == "interrupted")
+    unread = None in records[:-1] or (record is None and job.status == "interrupted")
     result = await _job_result(job, runtime.jobs)
     outcome = _read_child_end(job, node, child, record, tool_evidence, unread=unread, result=result)
     if child.budget_stopped:
