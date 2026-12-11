@@ -18,6 +18,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.constants import SKIP_MENTIONS_KEY
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
+from mindroom.delegation.lifecycle import NodeAdmission
 from mindroom.delivery_gateway import DeliveryGateway, DeliveryGatewayDeps, ResponseIdentity
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
@@ -639,7 +640,7 @@ async def test_silent_workflow_child_approval_preserves_source_kind_and_isolates
         engine = cast(
             "WorkflowEngine",
             SimpleNamespace(
-                ensure_run_budget=AsyncMock(),
+                admit_node_turn=AsyncMock(return_value=NodeAdmission(None, None)),
                 authorize=lambda _run: context,
                 agents=lambda: AgentRuntime(runtime, context.config, context.runtime_paths),
                 store=store,
