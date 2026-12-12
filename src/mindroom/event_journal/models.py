@@ -464,6 +464,7 @@ class ReplyRowFacts:
     placeholder_only: bool
     # Legacy edits kept this body when their target was bound after preparation.
     new_text: str | None = None
+    requires_memory_authorization: bool = False
 
 
 @dataclass(frozen=True, slots=True)

@@ -25,6 +25,7 @@ from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.cancellation import USER_STOP_CANCEL_MSG, current_task_is_process_shutdown
 from mindroom.constants import SKIP_MENTIONS_KEY, SOURCE_KIND_KEY
 from mindroom.error_handling import describe_reply_error, model_error_labels, with_error_fallback
+from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.matrix_delivery import (
     MatrixDeliveryWorker,
     PermanentDeliveryError,
@@ -35,7 +36,7 @@ from mindroom.event_journal.matrix_delivery import (
     StuckDelivery,
 )
 from mindroom.event_journal.outbox import RUN_SUCCEEDED_RESULT_KEY, matrix_delivery_payload
-from mindroom.event_journal.projection import ProjectedEvent, replacement_target, thread_root
+from mindroom.event_journal.projection import ProjectedEvent, replacement_target, thread_root, visible_content
 from mindroom.event_journal.replies import (
     AppliedTransition,
     PreparedReplyRow,
@@ -53,6 +54,7 @@ from mindroom.final_delivery import (
     Suppression,
     hook_failure_reason,
 )
+from mindroom.hooks.state import build_hook_room_state_events_querier, build_hook_room_state_snapshot_querier
 from mindroom.live_frames.frames import LIVE_CHECKPOINT_KEY
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import (
@@ -67,6 +69,7 @@ from mindroom.matrix.client_delivery import (
     send_message_outcome,
     send_room_event_result,
 )
+from mindroom.matrix.client_session import MatrixDeliveryAuthorizationError
 from mindroom.matrix.inline_media import attach_inline_media
 from mindroom.matrix.large_messages import (
     MatrixEventTooLargeError,
@@ -86,6 +89,13 @@ from mindroom.matrix.room_history_reads import (
 )
 from mindroom.matrix.segmented_messages import first_segment_target_bytes, segment_matrix_content
 from mindroom.matrix.state_failures import is_transient_homeserver_status
+from mindroom.memory.contracts import (
+    MemoryDeliveryAuthorizationContext,
+    MemoryExposure,
+    MemoryPolicyError,
+)
+from mindroom.memory.reply_binding import decode_exposures, decode_reply_binding, encode_reply_binding
+from mindroom.memory.runtime import authorize_memory_delivery
 from mindroom.message_target import MessageTarget
 from mindroom.reply_lifecycle import NoteKind, ReplyState
 from mindroom.reply_lifecycle import Outcome as ReplyOutcome
@@ -151,7 +161,7 @@ if TYPE_CHECKING:
     )
     from mindroom.hooks.context import MessageEnvelope, ResponseDraft
     from mindroom.matrix.provenance import OutboundProvenance
-    from mindroom.memory.contracts import MemoryExposure, MemoryReplyBinding
+    from mindroom.memory.contracts import MemoryReplyBinding
     from mindroom.response_lifecycle import ResponseHookService
     from mindroom.response_sources import ResponseSources
     from mindroom.streaming import (
@@ -418,6 +428,34 @@ def _shown_before(reply: rl.Reply, handle: SpanHandle | None) -> Presentation:
     return shown
 
 
+_MEMORY_DELIVERY_KEY = "memory_delivery"
+_INVALID_MEMORY_DELIVERY = "Invalid protected Matrix reply metadata"
+_UNSUPPORTED_MEMORY_DELIVERY = "Protected Matrix replies require one inline text event"
+
+
+def _requires_memory_authorization(row: MatrixDelivery) -> bool:
+    # The independent reply-row flag also detects lost FINAL result metadata.
+    return (row.reply_row is not None and row.reply_row.requires_memory_authorization) or (
+        row.result is not None and _MEMORY_DELIVERY_KEY in row.result
+    )
+
+
+def _require_inline_text(content: dict[str, Any], row: MatrixDelivery, edits_event_id: str | None) -> None:
+    answer = visible_content(content)
+    if (
+        answer.get("msgtype") != "m.text"
+        or not isinstance(answer.get("body"), str)
+        or any(key in item for item in (content, answer) for key in ("file", "url", "io.mindroom.long_text"))
+    ):
+        raise PermanentDeliveryError(_UNSUPPORTED_MEMORY_DELIVERY)
+    if (
+        replacement_target(content) != edits_event_id
+        or ("m.new_content" in content) != (edits_event_id is not None)
+        or (edits_event_id is None and thread_root(content) != row.thread_id)
+    ):
+        raise PermanentDeliveryError(_INVALID_MEMORY_DELIVERY)
+
+
 def _reply_row_wire_content(claimed: MatrixDelivery) -> dict[str, Any]:
     """Reproduce the envelope of a claimed, pre-upgrade wrapperless reply edit.
 
@@ -652,10 +690,16 @@ _MATRIX_DELIVERY_FAILURE_REASONS: dict[MatrixDeliveryFailureKind, str] = {
     MatrixDeliveryFailureKind.ENCRYPTION_REFUSED: "homeserver refuses encrypted events",
     MatrixDeliveryFailureKind.SEND_EXCEPTION: "matrix delivery raised a local exception",
     MatrixDeliveryFailureKind.UNEXPECTED_RESPONSE: "matrix delivery returned an unexpected response",
+    MatrixDeliveryFailureKind.AUTHORIZATION_DENIED: "protected Matrix reply withheld",
+    MatrixDeliveryFailureKind.AUTHORIZATION_UNAVAILABLE: "protected Matrix authorization unavailable",
 }
 # Refusals no resend can change: the outbox records them as permanent failures instead of retrying.
 _PERMANENT_MATRIX_DELIVERY_FAILURES = frozenset(
-    {MatrixDeliveryFailureKind.PAYLOAD_TOO_LARGE, MatrixDeliveryFailureKind.ENCRYPTION_REFUSED},
+    {
+        MatrixDeliveryFailureKind.PAYLOAD_TOO_LARGE,
+        MatrixDeliveryFailureKind.ENCRYPTION_REFUSED,
+        MatrixDeliveryFailureKind.AUTHORIZATION_DENIED,
+    },
 )
 
 
@@ -777,6 +821,67 @@ class DeliveryGateway:
         """Send one claimed delivery and return the event Matrix accepted."""
         return (await self._send_claimed(claimed)).event_id
 
+    async def _memory_delivery_context(
+        self,
+        row: MatrixDelivery,
+        client: nio.AsyncClient,
+        *,
+        edits_event_id: str | None,
+    ) -> MemoryDeliveryAuthorizationContext:
+        """Verify the requirement against the exact journal write, then bind live readers to its sender."""
+        raw = None if row.result is None else row.result.get(_MEMORY_DELIVERY_KEY)
+        if (
+            not isinstance(raw, dict)
+            or row.reply_id is None
+            or row.span_id is None
+            or row.reply_row is None
+            or not row.reply_row.requires_memory_authorization
+            or row.reply_row.placeholder_only
+            or row.stage is not DeliveryStage.FINAL
+            or row.event_type != "m.room.message"
+            or (raw.get("reply_id"), raw.get("span_id")) != (row.reply_id, row.span_id)
+            or (row.result is not None and _SEGMENT_PAYLOADS_RESULT_KEY in row.result)
+        ):
+            raise PermanentDeliveryError(_INVALID_MEMORY_DELIVERY)
+        try:
+            binding = decode_reply_binding(raw.get("binding"))
+            exposures = tuple(MemoryExposure(*pair) for pair in decode_exposures(raw.get("exposures")))
+        except ValueError:
+            raise PermanentDeliveryError(_INVALID_MEMORY_DELIVERY) from None
+        reply = await self.deps.outbox.replies.load(row.reply_id)
+        if (
+            reply is None
+            or (binding.caller, binding.room_id, binding.thread_id) != (reply.entity_name, row.room_id, row.thread_id)
+            or journal_principal_id(binding.caller, binding.sender_id) != self.deps.outbox.principal_id
+            or binding.caller != self.deps.agent_name
+            or (reply.room_id, reply.thread_id, reply.event_id) != (row.room_id, row.thread_id, edits_event_id)
+        ):
+            raise PermanentDeliveryError(_INVALID_MEMORY_DELIVERY)
+        return MemoryDeliveryAuthorizationContext(
+            selector=binding.selector,
+            caller=binding.caller,
+            members=binding.members,
+            sender_id=binding.sender_id,
+            room_id=binding.room_id,
+            thread_id=binding.thread_id,
+            turn_id=binding.turn_id,
+            origin=binding.origin,
+            protected_callers=binding.protected_callers,
+            exposures=exposures,
+            _events_reader=build_hook_room_state_events_querier(client),
+            _snapshot_reader=build_hook_room_state_snapshot_querier(client),
+        )
+
+    async def _authorize_memory_attempt(self, row: MatrixDelivery, ctx: MemoryDeliveryAuthorizationContext) -> None:
+        if row.membership_epoch != await self.deps.outbox.membership_epoch(row.room_id):
+            raise MatrixDeliveryAuthorizationError(denied=False)
+        try:
+            await authorize_memory_delivery(self.deps.runtime.config, self.deps.runtime_paths, ctx)
+        except MemoryPolicyError:
+            raise MatrixDeliveryAuthorizationError(denied=True) from None
+        except Exception:
+            raise MatrixDeliveryAuthorizationError(denied=False) from None
+
     async def _send_frozen(
         self,
         claimed: MatrixDelivery,
@@ -787,14 +892,34 @@ class DeliveryGateway:
         operation: str = "send_message",
     ) -> DeliveredMatrixEvent:
         """Send one frozen event of a claimed delivery, mapping refusals to exceptions."""
+        client = self._ready_client()
+        guard = None
+        fence = None
+        if _requires_memory_authorization(claimed):
+            _require_inline_text(content, claimed, claimed.edits_event_id)
+            if transaction_id != claimed.transaction_id:
+                raise PermanentDeliveryError(_INVALID_MEMORY_DELIVERY)
+            ctx = await self._memory_delivery_context(claimed, client, edits_event_id=claimed.edits_event_id)
+            guard = partial(self._authorize_memory_attempt, claimed, ctx)
+            device_id = client.device_id
+
+            def fence() -> bool:
+                return (
+                    self.deps.runtime.client is client
+                    and client.user_id == ctx.sender_id
+                    and client.device_id == device_id
+                )
+
         outcome = await send_frozen_outcome(
-            self._ready_client(),
+            client,
             claimed.room_id,
             FrozenContent(content),
             operation=operation,
             message_type=claimed.event_type,
             transaction_id=transaction_id,
             transient_failure_recoverable=True,
+            authorize_attempt=guard,
+            write_allowed=fence,
         )
         if isinstance(outcome, MatrixDeliveryFailure):
             detail = _matrix_delivery_failure_reason(outcome)
@@ -905,6 +1030,7 @@ class DeliveryGateway:
             event_type="m.room.message",
             sending_device_id=self.deps.sending_device_id(),
             resolve_delivered=self._delivered_under_a_previous_device,
+            resend_after_reconciliation_miss=lambda row: not _requires_memory_authorization(row),
             handoff=handoff,
             completes_turns=True,
             process_shutdown_requested=current_task_is_process_shutdown,
@@ -1142,7 +1268,11 @@ class DeliveryGateway:
         return (
             intent
             if isinstance(intent, MatrixDeliveryFailure)
-            else PreparedReplyRow(response_intent=intent, result=result)
+            else PreparedReplyRow(
+                response_intent=intent,
+                result=result,
+                requires_memory_authorization=result is not None and _MEMORY_DELIVERY_KEY in result,
+            )
         )
 
     async def _deliver_reply_write(  # noqa: C901, PLR0912
@@ -2145,7 +2275,7 @@ class DeliveryGateway:
         if stream is not None and stream.record_live_presentation is not None and not _answer_owed(current_span()):
             await stream.record_live_presentation()
 
-    async def _deliver_final(self, request: FinalDeliveryRequest) -> FinalDeliveryOutcome:  # noqa: C901, PLR0911
+    async def _deliver_final(self, request: FinalDeliveryRequest) -> FinalDeliveryOutcome:  # noqa: C901, PLR0911, PLR0912
         """Prepare the answer, then write a single terminal row for its reply."""
         stream = request.stream_completion
         edited_event_id = (stream.event_id if stream is not None else None) or request.existing_event_id
@@ -2158,6 +2288,16 @@ class DeliveryGateway:
         handle = current_span()
         if handle is None or handle.exited:
             return _refused_reply_outcome(None, request, request.tool_trace, request.extra_content)
+        protected = request.identity._memory_reply_binding
+        if protected is not None and (
+            stream is not None
+            or protected.origin != request.identity.response_envelope.origin
+            or (protected.room_id, protected.thread_id) != (request.target.room_id, request.target.resolved_thread_id)
+            or (protected.room_id, protected.thread_id) != (handle.reply.room_id, handle.reply.thread_id)
+            or protected.turn_id != request.identity.turn_id
+            or protected.caller != handle.reply.entity_name
+        ):
+            return FinalDeliveryOutcome(ending=Failed(FailureCause.DELIVERY_FAILED))
         handle.base = handle.base.with_turn_restrictions(request.identity.response_envelope.origin.restrictions)
         handle.silent_schedule = request.identity.silent_schedule
         streamed_answer = stream if stream is not None and (stream.span.text.strip() or handle.base.segments) else None
@@ -2209,6 +2349,17 @@ class DeliveryGateway:
             if request.run_succeeded is None
             else {**(result or {}), RUN_SUCCEEDED_RESULT_KEY: request.run_succeeded}
         )
+
+        if protected is not None:
+            result = {
+                **(result or {}),
+                _MEMORY_DELIVERY_KEY: {
+                    "binding": encode_reply_binding(protected),
+                    "exposures": [(ref.backend, ref.token) for ref in request.identity._memory_exposures],
+                    "reply_id": handle.reply_id,
+                    "span_id": handle.span_id,
+                },
+            }
 
         self._add_final_metadata(request, handle, extra_content, edited_existing=edited_event_id is not None)
         try:
@@ -2854,7 +3005,7 @@ class DeliveryGateway:
             intent["new_text"] = new_text
         return intent
 
-    async def _prepare_unattempted_delivery(
+    async def _prepare_unattempted_delivery(  # noqa: C901
         self,
         pending: MatrixDelivery,
         *,
@@ -2885,7 +3036,8 @@ class DeliveryGateway:
             room_id,
             room_encrypted=encryption,
         )
-        split = self.deps.runtime.config.defaults.large_message_strategy == "split"
+        protected = _requires_memory_authorization(pending)
+        split = not protected and self.deps.runtime.config.defaults.large_message_strategy == "split"
         wire_content = fit_reasoning_to_ordinary_event(
             client,
             room_id,
@@ -2904,7 +3056,13 @@ class DeliveryGateway:
             else None
         )
         result = pending.result
-        if segmented is not None:
+        if protected:
+            await self._memory_delivery_context(pending, client, edits_event_id=edits_event_id)
+            _require_inline_text(wire_content, pending, edits_event_id)
+            if not fits_one_event(client, room_id, wire_content, room_encrypted=True):
+                raise PermanentDeliveryError(_UNSUPPORTED_MEMORY_DELIVERY)
+            prepared = wire_content
+        elif segmented is not None:
             prepared = segmented.first
             result = {**(result or {}), _SEGMENT_PAYLOADS_RESULT_KEY: list(segmented.continuations)}
             self.deps.logger.info(

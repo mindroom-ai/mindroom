@@ -669,7 +669,12 @@ async def build_call_tools(
     )
     active_model_name = turn_model.model_name
     call_function_filter = functools.partial(_function_available_during_call, config=config, agent_name=agent_name)
-    context = replace(context, active_model_name=active_model_name, tool_function_filter=call_function_filter)
+    context = replace(
+        context,
+        active_model_name=active_model_name,
+        tool_function_filter=call_function_filter,
+        _voice_call=True,
+    )
     execution_identity = context.execution_identity
     resolved_instructions_room_id = instructions_room_id or room_id
     speaking_rate_toolkit = _speaking_rate_toolkit(

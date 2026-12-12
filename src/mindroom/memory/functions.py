@@ -242,6 +242,8 @@ def _check_reply_binding(
         if required and identity is not None and identity.channel == "matrix":
             raise MemoryPolicyError
         return
+    if turn._voice_call:
+        return
     binding = turn._memory_reply_binding
     if not required:
         members = (caller,) if isinstance(caller, str) else caller

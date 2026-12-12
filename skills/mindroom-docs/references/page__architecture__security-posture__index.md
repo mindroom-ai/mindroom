@@ -8,6 +8,7 @@ If a finding contradicts an intentional behavior below, do not change the code; 
 
 A worker container, reached through the sandbox proxy, is the only security boundary between an agent and the MindRoom runtime.
 [Memory providers](https://docs.mindroom.chat/plugins/#memory-backends) are trusted deployed plugin code that decides visibility and mutation rights for its own records.
+[Opt-in delivery authorization](https://docs.mindroom.chat/plugins/#authorize-matrix-delivery) protects the runtime’s Matrix answer path, not arbitrary tool or plugin I/O, later reuse of model history, or previously delivered text.
 [AI Policy & Trust Zones](https://docs.mindroom.chat/ai-policy/#scope-boundaries) govern configured AI calls, not general network egress or access to stored data.
 
 Tools that run arbitrary programs cannot be confined inside their own process, because a program started by a shell or Python tool ignores any in-process path or command check.

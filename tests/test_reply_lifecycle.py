@@ -1765,7 +1765,7 @@ def test_a_refused_terminal_row_owes_the_delivery_failed_note() -> None:
     """However Matrix refused the answer, on a placeholder or as the reply's only message, the user is told."""
     reply, span = _turn()
     for refused in (replace(reply, event_id="$reply", placeholder_only=True), reply):
-        failed = rl._terminal_write_failed(refused, span, now_ns=NOW)
+        failed = rl._terminal_write_failed(refused, span, show_note=True, now_ns=NOW)
         assert failed.reply is not None
         assert failed.reply.state is ReplyState.FAILED
         assert failed.reply.owed_write == rl.OwedWrite(span.span_id, rl.NoteKind.DELIVERY_FAILED)
@@ -1991,7 +1991,7 @@ def test_progress_confirmation_clears_placeholder_only_before_a_failed_final() -
     assert final.reply is not None
     assert not final.reply.placeholder_only
     ended = _span_after(final, span.span_id)
-    failed = rl._terminal_write_failed(final.reply, ended, now_ns=NOW)
+    failed = rl._terminal_write_failed(final.reply, ended, show_note=True, now_ns=NOW)
     assert failed.reply is not None
     # The progress stays its event's content, never redacted as a placeholder; the note ends it.
     assert failed.reply.owed_write == rl.OwedWrite(span.span_id, rl.NoteKind.DELIVERY_FAILED)

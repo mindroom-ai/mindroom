@@ -216,6 +216,7 @@ class ToolRuntimeContext:
     # Only reply contexts collect contributions; member and delegated views share the reply's list.
     _memory_exposures: list[MemoryExposure] | None = field(default=None, kw_only=True, repr=False, compare=False)
     _memory_reply_binding: MemoryReplyBinding | None = field(default=None, kw_only=True, repr=False, compare=False)
+    _voice_call: bool = field(default=False, kw_only=True, repr=False, compare=False)
     # Delegated turns keep the root reply's ID alongside its shared exposure ledger.
     _memory_exposure_turn_id: str | None = field(default=None, kw_only=True, repr=False, compare=False)
     # Threads resolved during this turn; underscore-prefixed so it stays out of the plugin API constructor signature

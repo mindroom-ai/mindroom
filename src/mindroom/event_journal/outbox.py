@@ -1057,7 +1057,12 @@ def _delivery(row: Row) -> MatrixDelivery:
 
 
 def _reply_row_json(facts: ReplyRowFacts) -> str:
-    return _canonical_json({"placeholder_only": facts.placeholder_only})
+    return _canonical_json(
+        {
+            "placeholder_only": facts.placeholder_only,
+            **({"requires_memory_authorization": True} if facts.requires_memory_authorization else {}),
+        },
+    )
 
 
 def _reply_row(stored: str) -> ReplyRowFacts:
@@ -1066,6 +1071,7 @@ def _reply_row(stored: str) -> ReplyRowFacts:
     return ReplyRowFacts(
         placeholder_only=data.get("placeholder_only") is True,
         new_text=new_text if isinstance(new_text, str) else None,
+        requires_memory_authorization="requires_memory_authorization" in data,
     )
 
 

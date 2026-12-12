@@ -209,6 +209,7 @@ def wait_mode(
     # A call a CLI command makes returns to that command, whose own result is what the reply saves.
     if (
         inline_only
+        or context._memory_reply_binding is not None
         or job_owns_execution()
         or depth > 0
         or tool.function.controls_run
@@ -438,7 +439,12 @@ async def _admit(actor: JobActor, inner: Sequence[ToolMiddleware], call: ToolCal
         raise ValueError(SERVICE_REQUIRES_MANAGED_CALL)
     if job_approval and mode != "managed":
         raise ValueError(_UNASKABLE)
-    background_after = _wait_budget(call, mode=mode, depth=actor.depth, inline_only=actor.inline_only)
+    background_after = _wait_budget(
+        call,
+        mode=mode,
+        depth=actor.depth,
+        inline_only=actor.inline_only or scope.context._memory_reply_binding is not None,
+    )
     owner = scope.context.execution_identity
     job_checkpoint()
     with authorized_tool_call(owner, job_call):

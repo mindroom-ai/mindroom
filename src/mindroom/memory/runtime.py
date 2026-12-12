@@ -16,19 +16,21 @@ from mindroom.memory.contracts import (
     MemoryCapabilities,
     MemoryDeliveryAuthorizer,
     MemoryOperation,
+    MemoryPolicyError,
 )
 from mindroom.tool_system.plugin_imports import PluginValidationError
-from mindroom.tool_system.plugins import validate_memory_plugins
+from mindroom.tool_system.plugins import config_plugins, validate_memory_plugins
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
     from mindroom.config.main import Config
     from mindroom.config.plugin import PluginEntryConfig
-    from mindroom.memory.contracts import MemoryProvider
+    from mindroom.constants import RuntimePaths
+    from mindroom.memory.contracts import MemoryDeliveryAuthorizationContext, MemoryProvider
     from mindroom.tool_system.plugins import ConfigPlugins, MemoryFactory, PluginGeneration
 
-__all__ = ["MemoryRuntime", "bind_memory", "retire_memory"]
+__all__ = ["MemoryRuntime", "authorize_memory_delivery", "bind_memory", "retire_memory"]
 
 logger = get_logger(__name__)
 
@@ -192,3 +194,34 @@ async def retire_memory(generation: PluginGeneration) -> None:
     """Release this generation's references without waiting for borrowed instances."""
     if generation.memory is not None:
         await generation.memory.retire()
+
+
+async def authorize_memory_delivery(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    ctx: MemoryDeliveryAuthorizationContext,
+) -> None:
+    """Authorize with the current compatible provider; even a denial from a superseded binding is stale."""
+    view = config_plugins(config, runtime_paths)
+    owner = view.generation.memory
+    name = ctx.selector.removeprefix("plugin:")
+    if not view.generation.primary_owned or owner is None or owner.stopping or not ctx.selector.startswith("plugin:"):
+        raise MemoryBackendUnavailableError
+    backend = owner.backend(name, view)
+    if not backend.capabilities.requires_delivery_authorization or not isinstance(backend, MemoryDeliveryAuthorizer):
+        raise MemoryBackendUnavailableError
+    denied = False
+    async with owner.borrow(name):
+        try:
+            result = await backend.authorize_delivery(ctx)
+        except MemoryPolicyError:
+            denied = True
+        except Exception:
+            raise MemoryBackendUnavailableError from None
+        else:
+            if result is not None:  # A wrong return type is not permission.
+                raise MemoryBackendUnavailableError
+    if owner.retired or owner.stopping or config_plugins(config, runtime_paths).generation is not view.generation:
+        raise MemoryBackendUnavailableError
+    if denied:
+        raise MemoryPolicyError

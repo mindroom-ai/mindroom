@@ -9,15 +9,28 @@ from unittest.mock import patch
 import pytest
 
 from mindroom.config.main import Config
-from mindroom.memory.contracts import MemoryBackendUnavailableError
-from mindroom.memory.runtime import bind_memory, retire_memory
+from mindroom.memory.contracts import (
+    MemoryBackendUnavailableError,
+    MemoryDeliveryAuthorizationContext,
+    MemoryPolicyError,
+)
+from mindroom.memory.runtime import authorize_memory_delivery, bind_memory, retire_memory
 from mindroom.startup_errors import PermanentStartupError
 from mindroom.tool_system import plugins as plugins_module
 from mindroom.tool_system.plugin_imports import PluginValidationError
-from mindroom.tool_system.plugins import config_plugins
-from tests.memory_plugin_support import LIFECYCLE_SOURCE, loaded_plugins, memory_events, write_memory_plugin
+from mindroom.tool_system.plugins import config_plugins, publish_plugins
+from tests.memory_plugin_support import (
+    LIFECYCLE_SOURCE,
+    bound_memory_plugins,
+    loaded_plugins,
+    memory_events,
+    memory_provider,
+    memory_turn,
+    write_memory_plugin,
+)
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.support.config_reload import initialize_from_config_file
+from tests.support.turn_inputs import message_origin
 from tests.test_plugin_lifecycle import _apply_config_change
 
 if TYPE_CHECKING:
@@ -392,3 +405,40 @@ async def test_cancelled_provider_shutdown_still_closes_journal(tmp_path: Path) 
     assert journal._in_use_lock.closed
     assert orchestrator._open_journal is None
     assert not orchestrator._journal_held
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stale_denial", [False, True], ids=["stale-allow", "stale-denial"])
+async def test_authorization_rejects_a_decision_from_a_replaced_provider(tmp_path: Path, *, stale_denial: bool) -> None:
+    """Borrow the current provider and invalidate its decision if it is replaced mid-check."""
+    async with memory_turn(tmp_path, requires_delivery_authorization=True) as turn:
+        config, paths = turn.config, turn.runtime_paths
+        ctx = MemoryDeliveryAuthorizationContext(
+            selector="plugin:notes",
+            caller="general",
+            members=(),
+            sender_id="@agent:test",
+            room_id=turn.room_id,
+            thread_id=turn.resolved_thread_id,
+            turn_id="reply",
+            origin=message_origin(sender_id=turn.requester_id),
+            exposures=(),
+        )
+        old = memory_provider(turn.plugins)
+        publish_plugins(turn.plugins.generation)
+        async with bound_memory_plugins(config, paths) as replacement:
+
+            async def reload_authorizer(context: MemoryDeliveryAuthorizationContext) -> None:
+                assert context is ctx
+                publish_plugins(replacement.generation)
+                await retire_memory(turn.plugins.generation)
+                assert not old.closed
+                if stale_denial:
+                    raise MemoryPolicyError
+
+            old.authorize_delivery = reload_authorizer
+            with pytest.raises(MemoryBackendUnavailableError):
+                await authorize_memory_delivery(config, paths, ctx)
+            assert old.closed
+            await authorize_memory_delivery(config, paths, ctx)
+            assert memory_provider(replacement).authorizations == [ctx]

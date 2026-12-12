@@ -5427,7 +5427,7 @@ depends_on = [
     "mindroom.message_target",
     "mindroom.requester_identity",
     "mindroom.response_shutdown_diagnostics",
-    "mindroom.cancellation",
+    "mindroom.cancellation", "mindroom.memory.runtime", "mindroom.hooks.state", "mindroom.memory.contracts", "mindroom.memory.reply_binding", "mindroom.matrix.client_session",
 ]
 
 [[modules]]
@@ -7242,6 +7242,7 @@ visibility = []
 path = "mindroom.memory.contracts"
 depends_on = []
 visibility = [
+    "mindroom.delivery_gateway",
     "mindroom.approval.continuation_runner",
     "mindroom.delegation.lifecycle",
     "mindroom.memory.reply_binding",
@@ -7259,7 +7260,7 @@ visibility = [
 [[modules]]
 path = "mindroom.memory.reply_binding"
 depends_on = ["mindroom.memory.contracts", "mindroom.turn_origin"]
-visibility = ["mindroom.event_journal"]
+visibility = ["mindroom.delivery_gateway", "mindroom.event_journal"]
 
 [[modules]]
 path = "mindroom.memory.runtime"
@@ -7271,7 +7272,7 @@ depends_on = [
     "mindroom.tool_system.plugin_imports",
     "mindroom.tool_system.plugins",
 ]
-visibility = ["mindroom.headless", "mindroom.orchestrator", "mindroom.plugin_testing"]
+visibility = ["mindroom.delivery_gateway", "mindroom.headless", "mindroom.orchestrator", "mindroom.plugin_testing"]
 
 [[modules]]
 path = "mindroom.memory._policy"
@@ -8055,6 +8056,7 @@ depends_on = [
     "mindroom.startup_errors",
 ]
 visibility = [
+    "mindroom.delivery_gateway",
     "mindroom.bot",
     "mindroom.sharing.matrix_access",
     "mindroom.matrix.client_delivery",
@@ -10131,7 +10133,6 @@ depends_on = [
 path = "mindroom.tool_system.context_scope"
 depends_on = []
 visibility = [
-    "mindroom.tool_jobs.background_after",
     "mindroom.memory.functions",
     "mindroom.execution_preparation",
     "mindroom.owner_run_options",
@@ -12612,7 +12613,7 @@ visibility = ["mindroom.matrix.large_messages"]
 [[interfaces]]
 expose = ["MatrixDeliveryAuthorizationError", "MatrixRoomSendAbortedError"]
 from = ["mindroom.matrix.client_session"]
-visibility = ["mindroom.matrix.client_delivery"]
+visibility = ["mindroom.delivery_gateway", "mindroom.matrix.client_delivery"]
 
 [[interfaces]]
 expose = ["MatrixToDeviceSendAbortedError"]
@@ -16542,7 +16543,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.tool_jobs.background_after"
-depends_on = ["mindroom.tool_system.context_scope"]
+depends_on = []
 visibility = [
     "mindroom.tool_jobs.runtime",
     "mindroom.tool_jobs.execution",

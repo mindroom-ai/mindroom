@@ -220,6 +220,7 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](https://docs.mindroom.chat/hooks/) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
+Plugin API 1.69 adds [delivery authorization for buffered Matrix replies](#authorize-matrix-delivery).
 Plugin API 1.68 adds [`OAuthDiscoveryConfig.client_registration`](#oauth-providers), an opt-in registration preference of `"auto"`, `"dcr"`, or `"cimd"`.
 Plugin API 1.67 adds [memory backends](#memory-backends), [reply memory exposures](https://docs.mindroom.chat/hooks/#reply-memory-exposures), and [multi-type room state snapshots](https://docs.mindroom.chat/hooks/#room-state-and-recent-messages).
 Plugin API 1.66 adds optional `ProviderCall.request_tokens`, the known individual token counts when one dispatch combines multiple billable requests.
@@ -1870,13 +1871,14 @@ Core does not rerank or merge plugin results, and the provider must check mutati
 For `MemoryAddResult`, use `created` or `updated` when a write succeeds, `duplicate` when the memory was already present, and `similar` when no write occurred but there are possible matches.
 Return only safe, editable rows in `similar`; MindRoom does not run its own similarity search on a plugin add.
 
-Set `context_label` to label recalled notes in the prompt and declare capabilities with `MemoryCapabilities`, whose three flags default to `False`:
+Set `context_label` to label recalled notes in the prompt and declare capabilities with `MemoryCapabilities`, whose flags default to `False`:
 
 | Flag | When enabled |
 | --- | --- |
 | `stores_conversations` | MindRoom hands eligible completed agent or configured team conversations to the provider |
 | `supports_entrypoint_context` | MindRoom loads reusable entrypoint context and can refresh it on compaction |
 | `supports_scope_hint` | The `memory` tool accepts a nonblank `scope` for `add`, `search`, and `list` and passes it as `ctx.scope` |
+| `requires_delivery_authorization` | MindRoom buffers Matrix replies that can use this provider and calls its `authorize_delivery` before each attempt to send the final answer |
 
 `scope` is an advisory provider input, not an access grant, and the tool rejects it when unsupported.
 Implement unused optional methods as no-ops, returning `None` or `MemoryEntrypointContext()` as appropriate.
@@ -1899,6 +1901,33 @@ For an entrypoint, record a reference to the entire reusable source on each turn
 `ctx.exposures` returns an immutable tuple of contributions so far, `()` for an empty reply ledger, or `None` when there is no reply ledger.
 A deferred `store_conversation` receives the completed reply's frozen tuple, including contributions after approval, and `ctx.expose()` has no effect there or on detached calls.
 Use non-secret strings and see [Reply memory exposures](https://docs.mindroom.chat/hooks/#reply-memory-exposures) for the snapshots, approval retention, and delivered event ID.
+
+### Authorize Matrix delivery
+
+To opt in, declare `mindroom_plugin_api: "1.69"` in the manifest, set `MemoryCapabilities(requires_delivery_authorization=True)`, and implement the optional `MemoryDeliveryAuthorizer` protocol from `mindroom.plugin_api`:
+
+```python
+async def authorize_delivery(self, ctx: MemoryDeliveryAuthorizationContext) -> None:
+    audience = await ctx.query_room_state_snapshot(("m.room.member", "com.example.memory_policy"))
+    if audience is None:
+        raise MemoryBackendUnavailableError()
+    if not self.may_disclose(ctx, audience):
+        raise MemoryPolicyError()
+```
+
+Implement `may_disclose` as your provider's policy, checking the current audience against every contribution that matters.
+The immutable context carries `selector`, `caller` (the responding agent or team), `members`, `sender_id`, `room_id`, `thread_id`, `turn_id`, the original `requester_id` and `origin`, and the full ordered `exposures` tuple, including repeats and references from other providers.
+An empty tuple still requires a decision; never put anything sensitive in a reference, since it can be [retained in plaintext](https://docs.mindroom.chat/architecture/matrix-event-journal-security/).
+Both state readers use the destination room: `query_room_state_events(event_type)` reads one type, and `query_room_state_snapshot(event_types)` reads the types together.
+An unavailable read is not an empty result, and a check is not atomic with delivery.
+Return `None` to allow the attempt, raise `MemoryPolicyError()` to permanently withhold the write, or raise `MemoryBackendUnavailableError()` to leave it pending without rerunning the turn.
+Each attempt uses the currently serving instance of the saved selector, even after reload or restart; don't cache allow decisions across attempts.
+
+These replies show typing but no previews or approval cards, still require tool consent, and support only one inline text answer or replacement.
+Use one protected selector across all contributing agents; configured team memory selection rules still apply.
+Voice and other non-Matrix replies are outside this contract.
+Before opting in, upgrade every process that can resume approvals or send queued replies, then drain affected work or retire it without sending.
+Keep compatible authorization for outstanding replies, and drain or retire protected work before rolling back to a binary that cannot enforce it.
 
 ## Event sources
 

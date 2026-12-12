@@ -675,6 +675,7 @@ class PreparedReplyRow:
     payload: Mapping[str, object] | None = None
     response_intent: Mapping[str, object] | None = None
     result: Mapping[str, object] | None = None
+    requires_memory_authorization: bool = False
 
     def __post_init__(self) -> None:
         """A prepared reply row carries either wire content or a response to materialize."""
@@ -804,7 +805,14 @@ def fail_row(
     applied = apply(
         transaction,
         principal_id,
-        rl.write_failed(reply, span, _write_facts(delivery), now_ns=time.time_ns()),
+        rl.write_failed(
+            reply,
+            span,
+            _write_facts(delivery),
+            # A failure note can recreate the previously shown answer as an edit. It is not an authorized FINAL.
+            show_note=delivery.reply_row is None or not delivery.reply_row.requires_memory_authorization,
+            now_ns=time.time_ns(),
+        ),
     )
     if delivery.edits_event_id is None:
         reply_messages.drop_unbindable_stops(transaction, principal_id, reply.room_id)

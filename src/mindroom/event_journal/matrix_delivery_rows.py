@@ -552,7 +552,10 @@ def enqueue_reply_row(
         and stage is not DeliveryStage.INITIAL
         and replies.has_unresolved_rows(transaction, principal_id, reply.reply_id)
     )
-    facts = ReplyRowFacts(placeholder_only=request.placeholder_only)
+    facts = ReplyRowFacts(
+        placeholder_only=request.placeholder_only,
+        requires_memory_authorization=prepared.requires_memory_authorization,
+    )
     if stage is DeliveryStage.EDIT:
         delivery_id = replies.edit_delivery_id(span.delivery_id, row.sequence)
         if not claim_membership_epoch(

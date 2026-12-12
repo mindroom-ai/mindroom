@@ -965,10 +965,17 @@ def write_acknowledged(
     return Transition(outcome=Outcome.APPLIED, reply=_touch(updated, now_ns))
 
 
-def write_failed(reply: Reply, span: Span, write: WriteFacts, *, now_ns: int) -> Transition:
+def write_failed(
+    reply: Reply,
+    span: Span,
+    write: WriteFacts,
+    *,
+    show_note: bool = True,
+    now_ns: int,
+) -> Transition:
     """Apply a permanent refusal of one of the span's rows."""
     if write.stage is WriteStage.FINAL:
-        return _terminal_write_failed(reply, span, now_ns=now_ns)
+        return _terminal_write_failed(reply, span, show_note=show_note, now_ns=now_ns)
     if (
         reply.state is ReplyState.PAUSED
         and reply.approval_id is not None
@@ -1007,12 +1014,12 @@ def _failed_pause(reply: Reply, span: Span, *, now_ns: int) -> Transition:
     )
 
 
-def _terminal_write_failed(reply: Reply, span: Span, *, now_ns: int) -> Transition:
+def _terminal_write_failed(reply: Reply, span: Span, *, show_note: bool, now_ns: int) -> Transition:
     """A span's terminal row failed for good after the span ended: the reply says its delivery failed."""
     if span.span_id != reply.last_span_id:
         # A later span claims the reply only after this row resolved, so this is not its row.
         return replace(_unchanged(Outcome.STALE, reply), unmodeled="refused_row_of_an_older_span")
-    owed = OwedWrite(span.span_id, NoteKind.DELIVERY_FAILED)
+    owed = OwedWrite(span.span_id, NoteKind.DELIVERY_FAILED) if show_note else None
     return Transition(
         outcome=Outcome.APPLIED,
         reply=replace(_set_state(reply, ReplyState.FAILED, now_ns), owed_write=owed),

@@ -2,13 +2,13 @@
 
 **Date:** 2026-12-12
 
-**Status:** Proposed.
+**Status:** Implemented.
 
 ## Decision
 
 A memory plugin can require MindRoom to collect an entire Matrix answer before showing it and ask the provider whether each attempt to send it is still allowed.
 The provider decides whether its contributions may be disclosed; MindRoom makes sure the answer cannot take a path that skips the decision.
-This is an additive opt-in to [pluggable memory backends](2026-12-11-pluggable-memory-backends-design.md), proposed for Plugin API 1.69 on top of 1.68.
+This is an additive opt-in to [pluggable memory backends](2026-12-11-pluggable-memory-backends-design.md), available in Plugin API 1.69 on top of 1.68.
 Replies that cannot reach an opted-in provider keep their current behavior.
 
 ### Why checking before enqueue is not enough

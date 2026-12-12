@@ -136,6 +136,8 @@ _EXPORTS = [
     "MemoryBackendUnavailableError",
     "MemoryCallContext",
     "MemoryCapabilities",
+    "MemoryDeliveryAuthorizationContext",
+    "MemoryDeliveryAuthorizer",
     "MemoryEntrypointContext",
     "MemoryExposure",
     "MemoryNotFoundError",
@@ -361,7 +363,9 @@ _SIGNATURES = {
     "ManagedEntity": "(name, kind, display_name, tool_names)",
     "MemoryAddResult": "(status, similar)",
     "MemoryBackendUnavailableError": "()",
-    "MemoryCapabilities": "(stores_conversations, supports_entrypoint_context, supports_scope_hint)",
+    "MemoryCapabilities": (
+        "(stores_conversations, supports_entrypoint_context, supports_scope_hint, requires_delivery_authorization)"
+    ),
     "MemoryEntrypointContext": "(source_path, text)",
     "MemoryExposure": "(backend, token)",
     "MemoryNotFoundError": "(memory_id)",
@@ -555,6 +559,7 @@ _ANNOTATION_TYPES = [
     "EventSourceInactiveError",
     "EventSourceReceiptReadError",
     "MemoryCallContext",
+    "MemoryDeliveryAuthorizationContext",
     "MemoryResult",
     "OAuthConnectionRequired",
     "OAuthProviderError",
@@ -633,6 +638,12 @@ _MEMBERS = {
         "store_conversation": "(self, ctx, messages)",
         "load_entrypoint_context": "(self, ctx)",
         "aclose": "(self)",
+    },
+    "mindroom.plugin_api.MemoryDeliveryAuthorizer": {"authorize_delivery": "(self, ctx)"},
+    "mindroom.plugin_api.MemoryDeliveryAuthorizationContext": {
+        "requester_id": "property",
+        "query_room_state_events": "(self, event_type)",
+        "query_room_state_snapshot": "(self, event_types)",
     },
     "mindroom.plugin_api.MemoryCallContext": {
         "agent_name": "property",
@@ -917,7 +928,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 68), "cfa3f08783a8b72cbfc386962da5d012de24de96168c04513a2d2ec4100daeb3")
+_PINNED_VERSION = ((1, 69), "e67eb5dfa8fbedebd4229bfa29d3714c7b1c67746341451474699d308f9d4848")
 
 
 def _is_enum(obj: object) -> bool:

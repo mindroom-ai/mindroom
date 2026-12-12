@@ -744,9 +744,13 @@ class ApprovalManager:
             send=send,
             event_type=_EVENT_TYPE,
             resend_after_reconciliation_miss=lambda delivery: (
-                delivery.payload is not None
-                and delivery.payload.get("status") == "approved"
-                and delivery.payload.get("approvable") is False
+                # A terminal edit cannot duplicate an actionable root card.
+                delivery.edits_event_id is not None
+                or (
+                    delivery.payload is not None
+                    and delivery.payload.get("status") == "approved"
+                    and delivery.payload.get("approvable") is False
+                )
             ),
             sending_device_id=device_id,
             resolve_delivered=resolve_delivered,

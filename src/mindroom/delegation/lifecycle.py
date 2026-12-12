@@ -1516,7 +1516,7 @@ def authorize_delegation(  # noqa: C901, PLR0911
     ):
         return f"Cannot delegate to '{agent_name}': a private agent runs only for a person or bot account."
 
-    if runtime_context is not None:
+    if runtime_context is not None and not runtime_context._voice_call:
         binding = runtime_context._memory_reply_binding
         try:
             selector = protected_memory_selector(

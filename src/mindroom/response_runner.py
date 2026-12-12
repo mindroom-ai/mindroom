@@ -2498,7 +2498,8 @@ class ResponseRunner:
                 )
                 # Only a participation check that chose to stay silent ends a turn declined.
                 if (
-                    request.participation is not None
+                    lifecycle.identity._memory_reply_binding is None
+                    and request.participation is not None
                     and request.participation.decline_reaction is not None
                     and delivery.ending == DECLINED.ending
                 ):

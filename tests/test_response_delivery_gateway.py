@@ -11,6 +11,7 @@ import asyncio
 import json
 import threading
 import time
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -19,6 +20,8 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 import aiohttp
 import nio
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 from nio.crypto.attachments import decrypt_attachment
 from structlog.testing import capture_logs
 
@@ -48,7 +51,7 @@ from mindroom.event_journal.matrix_delivery import (
     StuckDelivery,
 )
 from mindroom.event_journal.models import DepartureSource, EventClass, EventKind, InboundEvent
-from mindroom.event_journal.outbox import matrix_delivery_payload
+from mindroom.event_journal.outbox import RUN_SUCCEEDED_RESULT_KEY, matrix_delivery_payload
 from mindroom.event_journal.replies import PreparedReplyRow, ReplyRowRequest
 from mindroom.event_journal.sqlite_backend import SqliteBackend
 from mindroom.final_delivery import (
@@ -82,6 +85,13 @@ from mindroom.matrix_content_keys import (
     STREAM_STATUS_KEY,
     TOOL_TRACE_CONTENT_KEY,
 )
+from mindroom.memory.contracts import (
+    MemoryBackendUnavailableError,
+    MemoryDeliveryAuthorizationContext,
+    MemoryExposure,
+    MemoryPolicyError,
+    MemoryReplyBinding,
+)
 from mindroom.message_target import MessageTarget
 from mindroom.reply_lifecycle import NoteKind
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
@@ -92,11 +102,13 @@ from mindroom.response_sources import ResponseSources
 from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN
 from mindroom.streaming import StreamCompletion
 from mindroom.tool_system.events import ToolTraceEntry, tool_markers_out_of_text
+from mindroom.tool_system.plugins import publish_plugins
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
-from tests.identity_helpers import entity_ids
+from tests.identity_helpers import entity_ids, persist_entity_accounts
 from tests.journal_helpers import admit_room_event
 from tests.journal_membership_helpers import admit_room_membership
+from tests.memory_plugin_support import bound_memory_plugins, memory_provider, memory_turn
 from tests.reply_span_helpers import end_span_as_locked_turn, final_in_resume_span, final_in_span, reply_span
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
@@ -120,6 +132,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal.models import MatrixDelivery
     from mindroom.event_journal.store import EventJournalStore, PrincipalStore
     from mindroom.event_journal.views import MatrixDeliveryView
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 
 async def _empty_stream() -> AsyncIterator[str]:
@@ -377,6 +390,237 @@ async def test_direct_text_publishes_its_explicit_provenance(tmp_path: Path) -> 
     content = gateway.deps.runtime.client.room_send.await_args.kwargs["content"]
     assert content[TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY]}
     assert ACTING_REQUESTER_KEY not in content
+
+
+def _protected_final(
+    *,
+    existing_event_id: str | None = None,
+    source_kind: str = MESSAGE_SOURCE_KIND,
+) -> FinalDeliveryRequest:
+    request = TestTurnDeliveryGoesThroughTheOutbox._final_request("buffered answer", source_kind=source_kind)
+    binding = MemoryReplyBinding(
+        selector="plugin:notes",
+        caller="agent",
+        members=(),
+        sender_id=_AGENT_USER_ID,
+        room_id=_ROOM_ID,
+        thread_id=request.target.resolved_thread_id,
+        turn_id=request.identity.turn_id,
+        origin=request.identity.response_envelope.origin,
+    )
+    return replace(
+        request,
+        existing_event_id=existing_event_id,
+        run_succeeded=True,
+        identity=replace(request.identity, _memory_reply_binding=binding),
+    )
+
+
+@asynccontextmanager
+async def _memory_gateway(
+    tmp_path: Path,
+    principal: PrincipalStore,
+    memory: ToolRuntimeContext,
+    app: web.Application,
+) -> AsyncIterator[DeliveryGateway]:
+    gateway = _gateway(tmp_path, principal)
+    gateway = replace(gateway, deps=replace(gateway.deps, runtime_paths=memory.runtime_paths))
+    gateway.deps.runtime.config = memory.config
+    persist_entity_accounts(memory.config, memory.runtime_paths)
+    async with TestServer(app) as server:
+        client = MindRoomAsyncClient(str(server.make_url("")), _AGENT_USER_ID)
+        client.restore_login(_AGENT_USER_ID, "CURRENT-DEVICE", "test-token")
+        client.rooms[_ROOM_ID] = nio.MatrixRoom(_ROOM_ID, _AGENT_USER_ID)
+        gateway.deps.runtime.client = client
+        try:
+            yield gateway
+        finally:
+            await client.close()
+
+
+async def test_protected_final_rechecks_before_the_http_retry(tmp_path: Path, journal_store: EventJournalStore) -> None:
+    """Revocation after the first Matrix PUT blocks aiohttp's retry of the already-frozen FINAL."""
+    principal = journal_store.principal(f"agent@{_AGENT_USER_ID}")
+    request = _protected_final()
+    puts: list[tuple[str, dict[str, object]]] = []
+    checks: list[MemoryDeliveryAuthorizationContext] = []
+
+    async def state(_request: web.Request) -> web.Response:
+        events = [
+            {
+                "type": "test.audience",
+                "state_key": "",
+                "sender": "@user:localhost",
+                "event_id": "$audience",
+                "origin_server_ts": 1,
+                "content": {"allowed": not puts},
+            },
+        ]
+        return web.json_response(events)
+
+    async def receive(http: web.Request) -> web.Response:
+        puts.append((http.path.rsplit("/", 1)[-1], await http.json()))
+        if len(puts) == 1:
+            assert http.transport is not None
+            http.transport.close()
+        return web.json_response({"event_id": "$accepted"})
+
+    async def authorize(ctx: MemoryDeliveryAuthorizationContext) -> None:
+        checks.append(ctx)
+        snapshot = await ctx.query_room_state_snapshot(("test.audience",))
+        assert snapshot is not None
+        if not snapshot["test.audience"][""].content["allowed"]:
+            error = MemoryPolicyError()
+            error.args = ("provider-private explanation",)
+            raise error
+
+    app = web.Application()
+    app.router.add_get("/{path:.*}/state", state)
+    app.router.add_put("/{path:.*}/send/{event_type}/{tx}", receive)
+    async with memory_turn(tmp_path / "memory", requires_delivery_authorization=True) as memory:
+        publish_plugins(memory.plugins.generation)
+        memory_provider(memory.plugins).authorize_delivery = authorize
+        async with _memory_gateway(tmp_path, principal, memory, app) as gateway:
+            await final_in_span(gateway, principal, request)
+
+    row = await _turn_row(principal, DeliveryStage.FINAL)
+    assert len(puts) == 1
+    assert puts[0][0] == row.transaction_id
+    assert puts[0][1]["body"] == "buffered answer"
+    assert len(checks) == 2
+    assert checks[0].exposures == checks[1].exposures == ()
+    assert checks[1].origin == request.identity.response_envelope.origin
+    assert checks[1].turn_id == request.identity.turn_id
+    assert row.result is not None
+    assert row.result[RUN_SUCCEEDED_RESULT_KEY] is True
+    assert row.acknowledged_event_id is None
+    assert row.permanent_failure_reason is not None
+    assert "provider-private" not in row.permanent_failure_reason
+
+
+@pytest.mark.parametrize("recovery", ["create", "edit", "missing", "device-change"])
+async def test_protected_final_recovers_only_its_frozen_write(  # noqa: PLR0915
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+    recovery: str,
+) -> None:
+    """A replacement authorizes the same debt, but a missing receipt or non-deduplicating retry cannot send it."""
+    principal = journal_store.principal(f"agent@{_AGENT_USER_ID}")
+    edited = "$prior" if recovery in {"edit", "device-change"} else None
+    request = _protected_final(existing_event_id=edited, source_kind=SILENT_SCHEDULE_SOURCE_KIND)
+    request.identity._memory_exposures.extend([MemoryExposure("plugin:other", "item")] * 2)
+    puts: dict[str, dict[str, object]] = {}
+
+    async def receive(http: web.Request) -> web.Response:
+        tx = http.match_info["tx"]
+        assert tx not in puts
+        puts[tx] = await http.json()
+        return web.json_response({"event_id": "$accepted"})
+
+    async def observe(http: web.Request) -> web.Response:
+        event_id = http.match_info["event_id"]
+        content = (
+            next(iter(puts.values())) if event_id == "$accepted" and puts else {"msgtype": "m.text", "body": "old"}
+        )
+        return web.json_response(
+            {
+                "room_id": _ROOM_ID,
+                "event_id": event_id,
+                "sender": _AGENT_USER_ID,
+                "origin_server_ts": 2,
+                "type": "m.room.message",
+                "content": content,
+            },
+        )
+
+    app = web.Application()
+    app.router.add_put("/{path:.*}/send/{event_type}/{tx}", receive)
+    app.router.add_get("/{path:.*}/event/{event_id}", observe)
+    async with memory_turn(tmp_path / "memory", requires_delivery_authorization=True) as memory:
+        publish_plugins(memory.plugins.generation)
+        old = memory_provider(memory.plugins)
+        old.authorize_delivery = AsyncMock(side_effect=MemoryBackendUnavailableError())
+        async with _memory_gateway(tmp_path, principal, memory, app) as gateway:
+            await final_in_span(gateway, principal, request, regenerates=edited is not None)
+            row = await _turn_row(principal, DeliveryStage.FINAL)
+            assert row.payload is not None
+            assert row.attempted
+            assert not row.resolved
+            assert not puts
+            old.authorize_delivery.assert_awaited_once()
+            if recovery == "missing":
+                # Lose the complete result, not just the authorization entry: the reply-row marker still fences it.
+                await principal._backend.write(
+                    lambda txn: txn.execute(
+                        "UPDATE matrix_delivery_outbox SET result_json = NULL WHERE transaction_id = ?",
+                        (row.transaction_id,),
+                    ),
+                )
+            async with bound_memory_plugins(memory.config, memory.runtime_paths) as replacement:
+                publish_plugins(replacement.generation)
+                current = memory_provider(replacement)
+                restarted = (
+                    replace(gateway, deps=replace(gateway.deps, sending_device_id=lambda: "NEW-DEVICE"))
+                    if recovery == "device-change"
+                    else replace(gateway)
+                )
+                if recovery == "device-change":
+                    with patch.object(
+                        DeliveryGateway,
+                        "_delivered_under_a_previous_device",
+                        new=AsyncMock(return_value=None),
+                    ):
+                        await restarted.recover_deliveries()
+                        assert not (await _turn_row(principal, DeliveryStage.FINAL)).resolved
+                    # A positive reconciliation is an acknowledgement, not a new attempt, even without an authorizer.
+                    with patch.object(
+                        DeliveryGateway,
+                        "_delivered_under_a_previous_device",
+                        new=AsyncMock(return_value="$accepted"),
+                    ):
+                        await restarted.recover_deliveries()
+                else:
+                    await restarted.recover_deliveries()
+                resolved = await _turn_row(principal, DeliveryStage.FINAL)
+                assert (resolved.payload, resolved.transaction_id) == (row.payload, row.transaction_id)
+                if recovery == "missing":
+                    assert resolved.permanently_failed
+                    assert not current.authorizations
+                    assert not puts
+                else:
+                    assert resolved.acknowledged_event_id == "$accepted"
+                    if recovery == "device-change":
+                        assert not current.authorizations
+                        assert not puts
+                    else:
+                        assert set(puts) == {row.transaction_id}
+                        (decision,) = current.authorizations
+                        assert decision.exposures == tuple(request.identity._memory_exposures)
+                        assert decision.origin == request.identity.response_envelope.origin
+                        assert decision.requester_id == request.identity.response_envelope.requester_id
+                    # Scanning a known ack cannot call the provider or produce another write.
+                    authorizations = list(current.authorizations)
+                    await restarted.recover_deliveries()
+                    assert current.authorizations == authorizations
+
+
+@pytest.mark.parametrize("strategy", ["split", "sidecar"])
+async def test_protected_final_does_not_start_an_oversized_publisher(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+    strategy: _LargeMessageStrategy,
+) -> None:
+    """Neither oversized delivery strategy starts an independent publication for protected text."""
+    principal = journal_store.principal(f"agent@{_AGENT_USER_ID}")
+    gateway = _gateway(tmp_path, principal, large_message_strategy=strategy)
+    request = replace(_protected_final(), response_text="private draft " * 9_000)
+    with patch("mindroom.delivery_gateway.prepare_large_message", new=AsyncMock()) as upload:
+        await final_in_span(gateway, principal, request)
+        upload.assert_not_awaited()
+    gateway.deps.runtime.client.room_send.assert_not_awaited()
+    row = await _turn_row(principal, DeliveryStage.FINAL)
+    assert row.permanently_failed
+    assert row.payload is None
 
 
 class TestTurnDeliveryGoesThroughTheOutbox:

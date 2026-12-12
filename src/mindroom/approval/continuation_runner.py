@@ -1325,6 +1325,9 @@ class ApprovalContinuationRunner:
             if current is None:
                 return False
             continuation = current
+        if continuation.invalid_memory_reply:
+            # An acknowledgement may settle, but an untrusted continuation cannot drive post-response publishers.
+            return await self.deps.replies.finish_approval(continuation.approval_id)
         recovered_outcome = await self._approval_outcome_from_delivery(delivery)
         request = self.approval_response_request(continuation, target=target)
         lifecycle = self.locked.build_lifecycle(

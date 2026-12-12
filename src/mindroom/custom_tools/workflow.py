@@ -353,6 +353,9 @@ class WorkflowTools(Toolkit, ManagedWorkflowToolkit):
         return arguments
 
     async def _run_write(self, action: str, arguments: dict[str, Any]) -> str:
+        if (turn := get_tool_runtime_context()) is not None and turn._memory_reply_binding is not None:
+            msg = "This reply cannot start or resume a workflow that publishes independently."
+            raise WorkflowRunStoreError(msg)
         if (context := _headless_context()) is not None:
             if (
                 (turn := context.authority.job_host) is not None

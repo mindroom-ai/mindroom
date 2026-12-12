@@ -613,16 +613,13 @@ class MatrixDeliveryWorker:
             already_delivered = await self._resolve_delivered_event(claimed)
             if already_delivered is not None:
                 return await self._acknowledge(claimed, already_delivered)
-            # An actionable root card must not be duplicated after an
-            # inconclusive bounded scan. Its terminal edit is different: the
-            # exact decision is already durable, so replaying the identical
-            # replacement preserves cleanup liveness without another action.
+            # A producer can withhold a fresh send when bounded reconciliation could not prove delivery.
             may_resend = (
                 self.resend_after_reconciliation_miss(claimed)
                 if callable(self.resend_after_reconciliation_miss)
-                else self.resend_after_reconciliation_miss
+                else self.resend_after_reconciliation_miss or claimed.edits_event_id is not None
             )
-            if not may_resend and claimed.edits_event_id is None:
+            if not may_resend:
                 return _FlushOutcome(event_id=None, retry_reason="retry_required")
         # Only advance the device marker after reconciliation. A failed room
         # scan must not make recovery mistake the previous attempt for its own.
