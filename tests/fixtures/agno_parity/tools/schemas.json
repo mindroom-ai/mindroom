@@ -11493,6 +11493,69 @@
       }
     ]
   },
+  "reminders": {
+    "instructions": null,
+    "guidance": null,
+    "functions": [
+      {
+        "name": "reminders",
+        "description": "Manage the requester's private, server-delivered reminders for Matrix messages.\n- `create`: set a reminder with `due_at` (ISO-8601 with time zone), optionally `room_id`, `event_id`, `thread_root_id`, and `note`. In this room, the event defaults to the replied-to message or current message. Another room requires an explicit event ID. Use only a note supplied by the requester; never copy or summarize the source message as a note.\n- `list`: list reminders, optionally filtered by `room_id` or `status` and paged with `cursor`. Shared-room lists are restricted to the current room and hide notes. Use a private DM for all rooms and notes.\n- `update`: change a pending reminder by `reminder_id`, with `due_at`, `note`, or `clear_note=true`. Only use a note supplied by the requester. Shared rooms hide notes and omit source room and event details when updating another room's reminder. Use a private DM for full records.\n- `cancel`: cancel a pending reminder by `reminder_id`.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": [
+                "create",
+                "list",
+                "update",
+                "cancel"
+              ]
+            },
+            "room_id": {
+              "type": "string"
+            },
+            "event_id": {
+              "type": "string"
+            },
+            "thread_root_id": {
+              "type": "string"
+            },
+            "due_at": {
+              "type": "string"
+            },
+            "note": {
+              "type": "string"
+            },
+            "reminder_id": {
+              "type": "string"
+            },
+            "clear_note": {
+              "type": "boolean"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "pending",
+                "delivered",
+                "cancelled",
+                "failed"
+              ]
+            },
+            "cursor": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "action"
+          ]
+        },
+        "strict": false,
+        "gate": null,
+        "stop_after_tool_call": false
+      }
+    ]
+  },
   "replicate": {
     "instructions": null,
     "guidance": null,

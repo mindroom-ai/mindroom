@@ -114,6 +114,20 @@ class TestSlidingBot(ThreadingBehaviorTestBase):
     """The bot updates its existing session after room resolution and joins."""
 
     @pytest.mark.asyncio
+    async def test_ensure_sliding_room_subscription_keeps_configured_rooms(self, bot: AgentBot) -> None:
+        """Subscribe to a room absent from the cache without dropping the bot's configured rooms."""
+        bot.config.matrix_sync = MatrixSyncConfig(mode="sliding")
+        session = create_autospec(DurableSync, instance=True)
+        session.client = SimpleNamespace(rooms={})
+        bot._ingestion_session = session
+        dm = "!reminder:localhost"
+
+        await bot.ensure_sliding_room_subscription(dm)
+
+        session.update_sliding_subscriptions.assert_awaited_once()
+        assert set(session.update_sliding_subscriptions.await_args.args[0]) == {*bot.rooms, dm}
+
+    @pytest.mark.asyncio
     async def test_owned_login_receives_agent_connection_and_resolved_rooms(
         self,
         bot: AgentBot,
