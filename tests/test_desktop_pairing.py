@@ -31,36 +31,46 @@ from mindroom.config.personal_agents import (
     personal_agent_roster_path,
 )
 from mindroom.config.runtime import validate_config_with_runtime
-from mindroom.credentials.manager import get_runtime_credentials_manager
-from mindroom.desktop.credentials import load_desktop_credentials, save_desktop_credentials
+from mindroom.credentials.manager import CredentialsManager, CredentialsUnreadableError, get_runtime_credentials_manager
+from mindroom.desktop.configuration import desktop_configuration_state
+from mindroom.desktop.credentials import load_desktop_credentials, pair_desktop_computer
 from mindroom.desktop.identity import DesktopControllerIdentity, DesktopIdentityError
 from mindroom.desktop.pairing import (
     DesktopPairingError,
     claim_desktop_pairing,
-    complete_desktop_pairing,
     confirm_desktop_pairing,
     create_desktop_pairing,
 )
 from mindroom.desktop.pairing_client import send_desktop_pairing_claim
 from mindroom.desktop.pairing_receiver import _DesktopPairingReceiver, register_desktop_pairing_receiver
 from mindroom.desktop.protocol import (
+    DESKTOP_COMPUTERS_REQUEST_EVENT_TYPE,
+    DESKTOP_COMPUTERS_RESULT_EVENT_TYPE,
+    DESKTOP_DEVICE_UPDATE_CONFIRMED_EVENT_TYPE,
+    DESKTOP_DEVICE_UPDATE_REQUEST_EVENT_TYPE,
     DESKTOP_DISCONNECT_CONFIRMED_EVENT_TYPE,
+    DESKTOP_DISCONNECT_CONFIRMED_V2_EVENT_TYPE,
     DESKTOP_DISCONNECT_REQUEST_EVENT_TYPE,
+    DESKTOP_DISCONNECT_REQUEST_V2_EVENT_TYPE,
     DESKTOP_PAIRING_ACCEPTED_EVENT_TYPE,
     DESKTOP_PAIRING_CLAIM_EVENT_TYPE,
     DESKTOP_PAIRING_CONFIRM_EVENT_TYPE,
     DESKTOP_PAIRING_CONFIRMED_EVENT_TYPE,
     DESKTOP_SETUP_OFFER_EVENT_TYPE,
     DESKTOP_SETUP_REQUEST_EVENT_TYPE,
+    DesktopComputersRequest,
     DesktopDisconnectConfirmed,
     DesktopDisconnectRequest,
     DesktopPairingAccepted,
     DesktopPairingClaim,
     DesktopPairingConfirm,
     DesktopPairingConfirmed,
+    DesktopPairingMetadata,
+    DesktopRosterResult,
     DesktopSetupDescriptor,
     DesktopSetupOffer,
     DesktopSetupRequest,
+    DesktopTargetedDeviceRequest,
     desktop_pairing_verification,
 )
 from mindroom.matrix.device_identity import PinnedMatrixDevice
@@ -73,6 +83,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.personal_agents import _write_personal_agent_roster
 from tests.access_schema_support import joined_members_response, refresh_memberships
 from tests.authorization_helpers import make_test_bot_for_entity, make_test_command_handler_context
+from tests.desktop_roster_helpers import seed_desktop_document
 from tests.identity_helpers import entity_ids, persist_entity_accounts
 from tests.runtime_fixture_helpers import make_matrix_client_mock, test_runtime_paths
 
@@ -81,6 +92,9 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+
+
+_TOMBSTONE = {"v": 2, "legacy_untargeted_ok": False, "devices": []}
 
 
 def test_pairing_binds_claim_and_confirmation_to_requester_agent(tmp_path: Path) -> None:
@@ -114,7 +128,8 @@ def test_pairing_binds_claim_and_confirmation_to_requester_agent(tmp_path: Path)
         now=101,
     )
 
-    with pytest.raises(DesktopPairingError, match="requester and agent"):
+    with (
+        pytest.raises(DesktopPairingError, match="requester and agent"),
         confirm_desktop_pairing(
             runtime_paths,
             token=pairing.token,
@@ -122,10 +137,13 @@ def test_pairing_binds_claim_and_confirmation_to_requester_agent(tmp_path: Path)
             agent_name="computer",
             verification="ignored",
             now=102,
-        )
+        ),
+    ):
+        pass
 
     verification = desktop_pairing_verification(pairing.token, "fingerprint")
-    with pytest.raises(DesktopPairingError, match="verification"):
+    with (
+        pytest.raises(DesktopPairingError, match="verification"),
         confirm_desktop_pairing(
             runtime_paths,
             token=pairing.token,
@@ -133,22 +151,25 @@ def test_pairing_binds_claim_and_confirmation_to_requester_agent(tmp_path: Path)
             agent_name="computer",
             verification="wrong-device",
             now=102,
-        )
+        ),
+    ):
+        pass
 
-    confirmed = confirm_desktop_pairing(
+    with confirm_desktop_pairing(
         runtime_paths,
         token=pairing.token,
         requester_id="@alice:example.org",
         agent_name="computer",
         verification=verification,
         now=102,
-    )
+    ) as confirmed:
+        pass
     assert confirmed.device_user_id == "@alice:example.org"
     assert confirmed.device_id == "DEVICE"
     assert confirmed.device_ed25519 == "fingerprint"
 
-    complete_desktop_pairing(runtime_paths, token=pairing.token)
-    with pytest.raises(DesktopPairingError, match="invalid or expired"):
+    with (
+        pytest.raises(DesktopPairingError, match="invalid or expired"),
         confirm_desktop_pairing(
             runtime_paths,
             token=pairing.token,
@@ -156,7 +177,40 @@ def test_pairing_binds_claim_and_confirmation_to_requester_agent(tmp_path: Path)
             agent_name="computer",
             verification=verification,
             now=103,
-        )
+        ),
+    ):
+        pass
+
+
+@pytest.mark.parametrize("retry", [None, DesktopPairingMetadata(label="Travel")])
+def test_repeated_desktop_claim_preserves_unsupplied_metadata(
+    tmp_path: Path,
+    retry: DesktopPairingMetadata | None,
+) -> None:
+    """A retry can update a supplied field without clearing the other fields at confirmation."""
+    paths = test_runtime_paths(tmp_path)
+    pairing = create_desktop_pairing(paths, requester_id="@alice:example.org", agent_name="computer")
+    identity = {
+        "token": pairing.token,
+        "agent_name": "computer",
+        "device_user_id": "@alice:example.org",
+        "device_id": "DEVICE",
+        "device_ed25519": "fingerprint",
+    }
+    initial = DesktopPairingMetadata(hostname="desk.local", platform="darwin", label="Desk")
+    claim_desktop_pairing(paths, **identity, metadata=initial)
+    expected = (
+        initial if retry is None else DesktopPairingMetadata(hostname="desk.local", platform="darwin", label="Travel")
+    )
+    assert claim_desktop_pairing(paths, **identity, metadata=retry).metadata == expected
+    with confirm_desktop_pairing(
+        paths,
+        token=pairing.token,
+        requester_id="@alice:example.org",
+        agent_name="computer",
+        verification=desktop_pairing_verification(pairing.token, "fingerprint"),
+    ) as confirmed:
+        assert confirmed.metadata == expected
 
 
 def test_pairing_stores_only_a_hash_and_expires(tmp_path: Path) -> None:
@@ -217,13 +271,14 @@ async def test_pairing_claim_uses_authenticated_device_store_identity(
         runtime_paths=runtime_paths,
     ).on_event(event)
 
-    confirmed = confirm_desktop_pairing(
+    with confirm_desktop_pairing(
         runtime_paths,
         token=pairing.token,
         requester_id="@alice:example.org",
         agent_name="computer",
         verification=desktop_pairing_verification(pairing.token, "signed-fingerprint"),
-    )
+    ) as confirmed:
+        pass
     assert (
         confirmed.device_user_id,
         confirmed.device_id,
@@ -503,6 +558,38 @@ def test_setup_command_uses_public_homeserver_and_access_flag(
     assert "m.mentions" not in message_content
 
 
+@pytest.mark.parametrize("paired", [False, True], ids=["unpaired", "legacy-pairing"])
+def test_setup_command_warns_about_legacy_replacement_only_when_paired(tmp_path: Path, *, paired: bool) -> None:
+    """Setup distinguishes first-time pairing from adding to an existing pairing."""
+    paths = test_runtime_paths(tmp_path)
+    scope = DesktopCommandScope(
+        _desktop_config(paths),
+        paths,
+        "computer",
+        "@alice:example.org",
+        lambda name: DesktopControllerIdentity(name, "@computer:example.org", "CLOUD", "cloud-key"),
+    )
+    manager = get_runtime_credentials_manager(paths)
+    store_scope = {"requester_id": scope.requester_id, "agent_name": scope.agent_name}
+    legacy = {"device_user_id": scope.requester_id, "device_id": "ONE", "device_ed25519": "one-key"}
+    if paired:
+        seed_desktop_document(manager, legacy, **store_scope)
+
+    response = handle_desktop_command("setup", scope=scope)
+
+    assert "Desktop pairing started" in response
+    assert "\n```bash\nmindroom desktop setup " in response
+    warning = "Older MindRoom Chat versions replace a sole legacy pairing instead of adding a second computer."
+    if paired:
+        assert "run the terminal command below" in response
+        assert "multi-computer-capable MindRoom Chat" in response
+        assert warning in response
+    else:
+        assert "MindRoom Chat for macOS, choose **Give Mac Access**" in response
+        assert warning not in response
+    assert load_desktop_credentials(manager, **store_scope) == (legacy if paired else None)
+
+
 def test_confirmation_keeps_claim_retryable_when_controller_lookup_fails(
     tmp_path: Path,
 ) -> None:
@@ -547,6 +634,38 @@ def test_confirmation_keeps_claim_retryable_when_controller_lookup_fails(
     assert "controller unavailable" in handle_desktop_command(f"confirm {token} {verification}", scope=scope)
     identity_lookup.side_effect = None
     assert "Desktop paired" in handle_desktop_command(f"confirm {token} {verification}", scope=scope)
+
+
+def test_chat_confirmation_reports_consumed_code_when_roster_write_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed publication needs a new code, not a retry of the same confirmation."""
+    paths = test_runtime_paths(tmp_path)
+    scope = DesktopCommandScope(
+        _desktop_config(paths),
+        paths,
+        "computer",
+        "@alice:example.org",
+        lambda name: DesktopControllerIdentity(name, "@computer:example.org", "CLOUD", "cloud-key"),
+    )
+    code = create_desktop_pairing(paths, requester_id=scope.requester_id, agent_name=scope.agent_name).token
+    claim_desktop_pairing(
+        paths,
+        token=code,
+        agent_name=scope.agent_name,
+        device_user_id=scope.requester_id,
+        device_id="HELPER1",
+        device_ed25519="helper1-key",
+    )
+    confirm = f"confirm {code} {desktop_pairing_verification(code, 'helper1-key')}"
+    monkeypatch.setattr(CredentialsManager, "save_credentials", Mock(side_effect=OSError))
+
+    response = handle_desktop_command(confirm, scope=scope)
+
+    assert "pairing code was consumed" in response
+    assert "start setup or rotation again" in response
+    assert "invalid or expired" in handle_desktop_command(confirm, scope=scope)
 
 
 def test_chat_confirmation_saves_only_the_initiating_requester_agent_scope(
@@ -664,7 +783,7 @@ def test_chat_confirmation_saves_only_the_initiating_requester_agent_scope(
 
     assert "mindroom desktop setup" in handle_desktop_command("rotate", scope=alice_scope)
     assert "Usage:" in handle_desktop_command("unknown", scope=alice_scope)
-    assert "disconnect confirm" in handle_desktop_command("disconnect", scope=alice_scope)
+    assert "disconnect --computer pair:" in handle_desktop_command("disconnect", scope=alice_scope)
     assert "Desktop is configured" in handle_desktop_command("status", scope=alice_scope)
 
     assert "Desktop disconnected" in handle_desktop_command("disconnect confirm", scope=alice_scope)
@@ -679,7 +798,7 @@ def test_desktop_command_contains_pairing_database_errors(
 ) -> None:
     """A transient SQLite failure becomes a retryable chat response."""
     monkeypatch.setattr(
-        "mindroom.commands.desktop_commands._load_desktop_credentials",
+        "mindroom.commands.desktop_commands.load_desktop_credentials",
         Mock(side_effect=sqlite3.OperationalError("database is locked")),
     )
     paths = test_runtime_paths(tmp_path)
@@ -711,14 +830,15 @@ def test_claim_enforces_requester_account_for_olm_while_preserving_legacy_bridge
         now=101,
     )
     assert legacy_claimed.device_user_id == "@desktop-bridge:example.org"
-    legacy_confirmed = confirm_desktop_pairing(
+    with confirm_desktop_pairing(
         runtime_paths,
         token=legacy.token,
         requester_id="@alice:example.org",
         agent_name="computer",
         verification=desktop_pairing_verification(legacy.token, "bridge-fingerprint"),
         now=102,
-    )
+    ) as legacy_confirmed:
+        pass
     assert legacy_confirmed.device_user_id == "@desktop-bridge:example.org"
 
     # Olm-initiated pairing (initiator_device_id is set): another Matrix account is rejected.
@@ -752,7 +872,8 @@ def test_claim_enforces_requester_account_for_olm_while_preserving_legacy_bridge
     )
     assert claimed.device_user_id == "@alice:example.org"
     # Legacy /desktop confirm (without initiator_device_id) cannot confirm an Olm-initiated pairing.
-    with pytest.raises(DesktopPairingError, match="initiating device"):
+    with (
+        pytest.raises(DesktopPairingError, match="initiating device"),
         confirm_desktop_pairing(
             runtime_paths,
             token=olm.token,
@@ -760,7 +881,9 @@ def test_claim_enforces_requester_account_for_olm_while_preserving_legacy_bridge
             agent_name="computer",
             verification=desktop_pairing_verification(olm.token, "helper-fingerprint"),
             now=103,
-        )
+        ),
+    ):
+        pass
 
 
 def test_pairing_db_migrates_legacy_schema_without_initiator_columns(tmp_path: Path) -> None:
@@ -883,6 +1006,9 @@ def _olm_receiver(
 async def _start_and_claim_olm_pairing(
     receiver: _DesktopPairingReceiver,
     sent: list[tuple[PinnedMatrixDevice, str, dict[str, object]]],
+    *,
+    helper_id: str = "HELPER1",
+    helper_key: str = "helper1-key",
 ) -> tuple[DesktopSetupOffer, str]:
     await receiver.on_event(
         _olm_event(
@@ -898,19 +1024,20 @@ async def _start_and_claim_olm_pairing(
     assert event_type == DESKTOP_SETUP_OFFER_EVENT_TYPE
     offer = DesktopSetupOffer.from_content(content)
     assert offer.eligible is True
+    assert offer.multi_computer is True
     assert offer.code is not None
 
     await receiver.on_event(
         _olm_event(
             sender="@alice:example.org",
-            device_id="HELPER1",
-            ed25519="helper1-key",
+            device_id=helper_id,
+            ed25519=helper_key,
             event_type=DESKTOP_PAIRING_CLAIM_EVENT_TYPE,
             content=DesktopPairingClaim(offer.code).to_content(),
         ),
     )
     target, event_type, content = sent.pop()
-    assert target == PinnedMatrixDevice("@alice:example.org", "HELPER1", "helper1-key")
+    assert target == PinnedMatrixDevice("@alice:example.org", helper_id, helper_key)
     assert event_type == DESKTOP_PAIRING_ACCEPTED_EVENT_TYPE
     return offer, DesktopPairingAccepted.from_content(content).verification
 
@@ -950,6 +1077,7 @@ async def test_olm_pairing_happy_path_setup_claim_confirm(
             verification=verification,
             device_id="HELPER1",
             device_ed25519="helper1-key",
+            metadata=DesktopPairingMetadata(label="Office", hostname="fallback.local", platform="darwin"),
         ).to_content(),
     )
     await receiver.on_event(confirm_event)
@@ -961,11 +1089,17 @@ async def test_olm_pairing_happy_path_setup_claim_confirm(
         agent_name="computer",
         ok=True,
     )
-    assert load_desktop_credentials(
+    saved = load_desktop_credentials(
         get_runtime_credentials_manager(runtime_paths),
         requester_id="@alice:example.org",
         agent_name="computer",
-    ) == {"device_user_id": "@alice:example.org", "device_id": "HELPER1", "device_ed25519": "helper1-key"}
+    )
+    assert saved is not None
+    assert saved["v"] == 2
+    assert saved["legacy_untargeted_ok"] is True
+    (row,) = desktop_configuration_state(saved).devices
+    assert row.pin == PinnedMatrixDevice("@alice:example.org", "HELPER1", "helper1-key")
+    assert (row.summary.label, row.summary.hostname, row.summary.platform) == ("Office", "fallback.local", "darwin")
 
     # Replaying confirmation fails because the token was consumed.
     await receiver.on_event(confirm_event)
@@ -995,6 +1129,41 @@ async def test_olm_pairing_happy_path_setup_claim_confirm(
     assert denied.eligible is False
     assert denied.code is None
     assert denied.error is not None
+
+
+@pytest.mark.asyncio
+async def test_olm_confirmation_reports_consumed_code_when_roster_write_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Chat must start setup again when confirmation consumes the token but cannot publish the roster."""
+    paths = test_runtime_paths(tmp_path)
+    devices = {"@alice:example.org": {"CHAT1": _olm_device("chat1-key"), "HELPER1": _olm_device("helper1-key")}}
+    receiver, sent = _olm_receiver(paths, monkeypatch, devices=devices)
+    offer, verification = await _start_and_claim_olm_pairing(receiver, sent)
+    assert offer.code is not None
+    confirm = DesktopPairingConfirm("confirm-nonce-012345", offer.code, verification, "HELPER1", "helper1-key")
+    event = _olm_event(
+        sender="@alice:example.org",
+        device_id="CHAT1",
+        ed25519="chat1-key",
+        event_type=DESKTOP_PAIRING_CONFIRM_EVENT_TYPE,
+        content=confirm.to_content(),
+    )
+    monkeypatch.setattr(CredentialsManager, "save_credentials", Mock(side_effect=CredentialsUnreadableError))
+
+    await receiver.on_event(event)
+
+    _, event_type, content = sent.pop()
+    assert event_type == DESKTOP_PAIRING_CONFIRMED_EVENT_TYPE
+    reply = DesktopPairingConfirmed.from_content(content)
+    assert reply.nonce == confirm.nonce
+    assert not reply.ok
+    assert reply.error is not None
+    assert "pairing code was consumed" in reply.error
+    assert "start setup again" in reply.error
+    await receiver.on_event(event)
+    assert "invalid or expired" in (DesktopPairingConfirmed.from_content(sent.pop()[2]).error or "")
 
 
 @pytest.mark.asyncio
@@ -1109,8 +1278,136 @@ async def test_olm_pairing_confirm_rejects_mismatched_device_key_or_verification
 
 
 @pytest.mark.asyncio
+async def test_olm_legacy_disconnect_survives_repairing_an_empty_roster(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Deployed Chat can disconnect, pair again, and disconnect again using its v1 RPC."""
+    paths = test_runtime_paths(tmp_path)
+    user = "@alice:example.org"
+    devices = {user: {"CHAT1": _olm_device("chat1-key"), "HELPER1": _olm_device("helper1-key")}}
+    receiver, sent = _olm_receiver(paths, monkeypatch, devices=devices)
+    manager = get_runtime_credentials_manager(paths)
+
+    for attempt in range(2):
+        offer, verification = await _start_and_claim_olm_pairing(receiver, sent)
+        assert offer.code is not None
+        confirm = DesktopPairingConfirm(
+            f"confirm-round-{attempt:05}",
+            offer.code,
+            verification,
+            "HELPER1",
+            "helper1-key",
+        )
+        await receiver.on_event(
+            _olm_event(
+                sender=user,
+                device_id="CHAT1",
+                ed25519="chat1-key",
+                event_type=DESKTOP_PAIRING_CONFIRM_EVENT_TYPE,
+                content=confirm.to_content(),
+            ),
+        )
+        assert DesktopPairingConfirmed.from_content(sent.pop()[2]).ok
+        disconnect = DesktopDisconnectRequest(f"disconnect-round-{attempt:05}", "computer")
+        await receiver.on_event(
+            _olm_event(
+                sender=user,
+                device_id="CHAT1",
+                ed25519="chat1-key",
+                event_type=DESKTOP_DISCONNECT_REQUEST_EVENT_TYPE,
+                content=disconnect.to_content(),
+            ),
+        )
+        assert DesktopDisconnectConfirmed.from_content(sent.pop()[2]).ok
+        assert load_desktop_credentials(manager, requester_id=user, agent_name="computer") == _TOMBSTONE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("capabilities", "expected"),
+    [
+        pytest.param((False, False), ("HELPER2",), id="legacy-repair"),
+        pytest.param((False, True), ("HELPER1", "HELPER2"), id="opt-into-multi-computer"),
+        pytest.param((False, True, False), ("HELPER1", "HELPER2", "HELPER3"), id="legacy-on-multi-computer"),
+        pytest.param((True, False), ("HELPER1", "HELPER2"), id="legacy-on-single-nonlegacy-row"),
+    ],
+)
+async def test_olm_pairing_confirm_preserves_legacy_or_adds_computers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capabilities: tuple[bool, ...],
+    expected: tuple[str, ...],
+) -> None:
+    """A legacy helper replacement preserves its slot; multi-computer pairing never clobbers a row."""
+    paths = test_runtime_paths(tmp_path)
+    user = "@alice:example.org"
+    devices = {user: {"CHAT1": _olm_device("chat1-key")}}
+    receiver, sent = _olm_receiver(paths, monkeypatch, devices=devices)
+    manager = get_runtime_credentials_manager(paths)
+    rosters = []
+    for index, multi_computer in enumerate(capabilities, start=1):
+        helper_id, helper_key = f"HELPER{index}", f"helper{index}-key"
+        devices[user][helper_id] = _olm_device(helper_key)
+        offer, verification = await _start_and_claim_olm_pairing(
+            receiver,
+            sent,
+            helper_id=helper_id,
+            helper_key=helper_key,
+        )
+        assert offer.code is not None
+        confirm = DesktopPairingConfirm(
+            f"confirm-round-{index:05}",
+            offer.code,
+            verification,
+            helper_id,
+            helper_key,
+            metadata=DesktopPairingMetadata(label="Office", hostname="old.local", platform="darwin")
+            if index == 1
+            else DesktopPairingMetadata(),
+            multi_computer=multi_computer,
+        )
+        await receiver.on_event(
+            _olm_event(
+                sender=user,
+                device_id="CHAT1",
+                ed25519="chat1-key",
+                event_type=DESKTOP_PAIRING_CONFIRM_EVENT_TYPE,
+                content=confirm.to_content(),
+            ),
+        )
+        assert DesktopPairingConfirmed.from_content(sent.pop()[2]).ok
+        saved = load_desktop_credentials(manager, requester_id=user, agent_name="computer")
+        rosters.append(desktop_configuration_state(saved))
+
+    state = rosters[-1]
+    assert rosters[0].legacy_untargeted_ok is not capabilities[0]
+    assert tuple(row.pin.device_id for row in state.devices) == expected
+    assert state.legacy_untargeted_ok is (len(expected) == 1)
+    if len(expected) == 1:
+        old, new = rosters[0].devices[0].summary, state.devices[0].summary
+        assert new.pairing_ref != old.pairing_ref
+        assert (new.paired_at_ms, new.label) == (old.paired_at_ms, "Office")
+        assert new.hostname is None
+        assert new.platform is None
+        await receiver.on_event(
+            _olm_event(
+                sender=user,
+                device_id="CHAT1",
+                ed25519="chat1-key",
+                event_type=DESKTOP_DISCONNECT_REQUEST_EVENT_TYPE,
+                content=DesktopDisconnectRequest("disconnect-after-repair", "computer").to_content(),
+            ),
+        )
+        assert DesktopDisconnectConfirmed.from_content(sent.pop()[2]).ok
+        assert load_desktop_credentials(manager, requester_id=user, agent_name="computer") == _TOMBSTONE
+    else:
+        assert state.devices[:-1] == rosters[-2].devices
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("generated", [False, True], ids=["static", "former-owner"])
-async def test_olm_disconnect_deletes_credentials(
+async def test_olm_disconnect_writes_tombstone(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     generated: bool,
@@ -1118,13 +1415,13 @@ async def test_olm_disconnect_deletes_credentials(
     """An authenticated sender can delete only their credentials, even after losing ownership."""
     runtime_paths = test_runtime_paths(tmp_path)
     creds_manager = get_runtime_credentials_manager(runtime_paths)
-    save_desktop_credentials(
+    seed_desktop_document(
         creds_manager,
         {"device_user_id": "@alice:example.org", "device_id": "ALICE", "device_ed25519": "alice-key"},
         requester_id="@alice:example.org",
         agent_name="computer",
     )
-    save_desktop_credentials(
+    seed_desktop_document(
         creds_manager,
         {"device_user_id": "@bob:example.org", "device_id": "BOB", "device_ed25519": "bob-key"},
         requester_id="@bob:example.org",
@@ -1165,7 +1462,9 @@ async def test_olm_disconnect_deletes_credentials(
         agent_name="computer",
         ok=True,
     )
-    assert load_desktop_credentials(creds_manager, requester_id="@alice:example.org", agent_name="computer") is None
+    assert (
+        load_desktop_credentials(creds_manager, requester_id="@alice:example.org", agent_name="computer") == _TOMBSTONE
+    )
     assert load_desktop_credentials(creds_manager, requester_id="@bob:example.org", agent_name="computer") is not None
 
 
@@ -1276,8 +1575,6 @@ async def test_slash_desktop_setup_named_agent_in_multi_agent_room_and_rejects_o
     verification = desktop_pairing_verification(token, "alice-key")
     confirm_reply = await run_cmd(f"confirm dev {token} {verification}")
     assert "Desktop paired" in confirm_reply
-    assert "MindRoom Chat for macOS" in confirm_reply
-    assert "**Give Mac Access**" in confirm_reply
     assert "Desktop is configured" in await run_cmd("status dev")
 
     _record_created_desktop_owner(config, runtime_paths, "dev", "@bob:localhost")
@@ -1426,8 +1723,13 @@ async def test_setup_request_reports_ineligible_when_policy_disabled_or_explicit
 
 
 @pytest.mark.asyncio
-async def test_confirm_accepts_named_and_unnamed_forms_in_single_agent_room(tmp_path: Path) -> None:
-    """In a 1-agent room, both `/desktop confirm <code> <ver>` and `/desktop confirm <agent> <code> <ver>` succeed."""
+@pytest.mark.parametrize("explicit_agent", [False, True], ids=["unnamed", "named_with_label"])
+async def test_confirm_accepts_dash_prefixed_codes_in_named_and_unnamed_forms(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    explicit_agent: bool,
+) -> None:
+    """A generated-format pairing code starting with `--` is positional, not an option."""
     runtime_paths = test_runtime_paths(tmp_path)
     config = _desktop_config(runtime_paths)
     persist_entity_accounts(config, runtime_paths, usernames={"computer": "mindroom_computer"})
@@ -1448,34 +1750,49 @@ async def test_confirm_accepts_named_and_unnamed_forms_in_single_agent_room(tmp_
     )
     assert await ensure_room_membership_synced(client, room, sender_id="@alice:localhost")
 
-    for use_named in (False, True):
+    with monkeypatch.context() as patch:
+        patch.setattr("mindroom.desktop.pairing.secrets.token_urlsafe", lambda _: "--" + "a" * 30)
         pairing = create_desktop_pairing(runtime_paths, requester_id="@alice:localhost", agent_name="computer")
-        claim_desktop_pairing(
-            runtime_paths,
-            token=pairing.token,
-            agent_name="computer",
-            device_user_id="@alice:localhost",
-            device_id="DEV1",
-            device_ed25519="dev1-key",
+    claim_desktop_pairing(
+        runtime_paths,
+        token=pairing.token,
+        agent_name="computer",
+        device_user_id="@alice:localhost",
+        device_id="DEV1",
+        device_ed25519="dev1-key",
+    )
+    ver = desktop_pairing_verification(pairing.token, "dev1-key")
+    agent_arg = "computer " if explicit_agent else ""
+    label_arg = ' --label "--Office Mac"' if explicit_agent else ""
+    args_text = f"confirm {agent_arg}{pairing.token} {ver}{label_arg}"
+    assert desktop_room_agent(config, runtime_paths, room, "@alice:localhost", args_text=args_text) == "computer"
+    scope = DesktopCommandScope(
+        config=config,
+        runtime_paths=runtime_paths,
+        agent_name="computer",
+        requester_id="@alice:localhost",
+        controller_identity=lambda _name: SimpleNamespace(
+            user_id="@mindroom_computer:localhost",
+            device_id="CLOUD",
+            ed25519="cloud-key",
+        ),
+    )
+    reply = handle_desktop_command(args_text, scope=scope)
+    assert "Desktop paired" in reply
+    saved = load_desktop_credentials(
+        get_runtime_credentials_manager(runtime_paths),
+        requester_id="@alice:localhost",
+        agent_name="computer",
+    )
+    (computer,) = desktop_configuration_state(saved).devices
+    assert computer.summary.label == ("--Office Mac" if explicit_agent else None)
+    if explicit_agent:
+        response = handle_desktop_command(
+            'rename --computer "--Office Mac" --label "--Studio Mac"',
+            scope=scope,
         )
-        ver = desktop_pairing_verification(pairing.token, "dev1-key")
-        args_text = f"confirm computer {pairing.token} {ver}" if use_named else f"confirm {pairing.token} {ver}"
-        assert desktop_room_agent(config, runtime_paths, room, "@alice:localhost", args_text=args_text) == "computer"
-        reply = handle_desktop_command(
-            args_text,
-            scope=DesktopCommandScope(
-                config=config,
-                runtime_paths=runtime_paths,
-                agent_name="computer",
-                requester_id="@alice:localhost",
-                controller_identity=lambda _name: SimpleNamespace(
-                    user_id="@mindroom_computer:localhost",
-                    device_id="CLOUD",
-                    ed25519="cloud-key",
-                ),
-            ),
-        )
-        assert "Desktop paired" in reply
+        assert "Desktop renamed" in response
+        assert "--Studio Mac" in handle_desktop_command("list", scope=scope)
 
 
 @pytest.mark.asyncio
@@ -1515,7 +1832,7 @@ async def test_disconnect_succeeds_under_disabled_desktop_pairing_via_chat_and_o
     )
     assert await ensure_room_membership_synced(client, room, sender_id="@alice:example.org")
 
-    save_desktop_credentials(creds_manager, saved_creds, requester_id="@alice:example.org", agent_name="computer")
+    seed_desktop_document(creds_manager, saved_creds, requester_id="@alice:example.org", agent_name="computer")
     assert (
         desktop_room_agent(disabled_config, runtime_paths, room, "@alice:example.org", args_text="setup computer")
         is None
@@ -1545,7 +1862,9 @@ async def test_disconnect_succeeds_under_disabled_desktop_pairing_via_chat_and_o
         ),
     )
     assert "Desktop disconnected" in chat_reply
-    assert load_desktop_credentials(creds_manager, requester_id="@alice:example.org", agent_name="computer") is None
+    assert (
+        load_desktop_credentials(creds_manager, requester_id="@alice:example.org", agent_name="computer") == _TOMBSTONE
+    )
 
     # Room ownership check still rejects rooms with another human even for disconnect.
     room_with_bob = nio.MatrixRoom(room_id="!twohumans:localhost", own_user_id="@mindroom_computer:localhost")
@@ -1571,7 +1890,7 @@ async def test_disconnect_succeeds_under_disabled_desktop_pairing_via_chat_and_o
     )
 
     # 2. Olm disconnect_request.v1 succeeds under disabled policy while setup_request.v1 stays rejected.
-    save_desktop_credentials(creds_manager, saved_creds, requester_id="@alice:example.org", agent_name="computer")
+    seed_desktop_document(creds_manager, saved_creds, requester_id="@alice:example.org", agent_name="computer")
     devices = {"@alice:example.org": {"CHAT1": _olm_device("chat1-key")}}
     receiver, sent = _olm_receiver(
         runtime_paths,
@@ -1596,7 +1915,9 @@ async def test_disconnect_succeeds_under_disabled_desktop_pairing_via_chat_and_o
         agent_name="computer",
         ok=True,
     )
-    assert load_desktop_credentials(creds_manager, requester_id="@alice:example.org", agent_name="computer") is None
+    assert (
+        load_desktop_credentials(creds_manager, requester_id="@alice:example.org", agent_name="computer") == _TOMBSTONE
+    )
 
 
 @pytest.mark.asyncio
@@ -1662,7 +1983,7 @@ async def test_olm_pairing_receiver_rejects_unauthorized_pairing(
     )
     creds_manager = get_runtime_credentials_manager(runtime_paths)
     existing_creds = {"device_user_id": "@mallory:example.org", "device_id": "OLD", "device_ed25519": "old-key"}
-    save_desktop_credentials(creds_manager, existing_creds, requester_id="@mallory:example.org", agent_name="computer")
+    seed_desktop_document(creds_manager, existing_creds, requester_id="@mallory:example.org", agent_name="computer")
 
     # 1. setup_request.v1 from unauthorized sender -> silently dropped, no homeserver/cloudflare_access leaked.
     await receiver.on_event(
@@ -1813,14 +2134,17 @@ async def test_legacy_dedicated_bridge_account_claim_requires_ownership_only_for
         _record_created_desktop_owner(config, runtime_paths, "computer", "@bob:example.org")
         await receiver.on_event(claim_event)
         assert sent == []
-        with pytest.raises(DesktopPairingError, match="has not claimed"):
+        with (
+            pytest.raises(DesktopPairingError, match="has not claimed"),
             confirm_desktop_pairing(
                 runtime_paths,
                 token=legacy.token,
                 requester_id=owner,
                 agent_name="computer",
                 verification=desktop_pairing_verification(legacy.token, "bridge1-key"),
-            )
+            ),
+        ):
+            pass
         _record_created_desktop_owner(config, runtime_paths, "computer", owner)
 
     await receiver.on_event(claim_event)
@@ -1937,7 +2261,7 @@ async def test_former_co_owner_can_disconnect_through_chat_dispatch(
     manager = get_runtime_credentials_manager(paths)
     stored = {"device_user_id": "@bridge:example.org", "device_id": "DESKTOP", "device_ed25519": "desktop-key"}
     for requester in (_OWNER, _REVOKED_CO_OWNER):
-        save_desktop_credentials(manager, stored, requester_id=requester, agent_name=agent)
+        seed_desktop_document(manager, stored, requester_id=requester, agent_name=agent)
     await send("$setup", "/desktop setup")
     await send("$other", "/help")
     await send("$wrong-target", "/desktop disconnect computer confirm")
@@ -1947,15 +2271,18 @@ async def test_former_co_owner_can_disconnect_through_chat_dispatch(
     await send("$preview", "/desktop disconnect research")
     assert load_desktop_credentials(manager, requester_id=_REVOKED_CO_OWNER, agent_name=agent) == stored
     client.room_send.assert_awaited_once()
-    assert "/desktop disconnect research confirm" in client.room_send.await_args.kwargs["content"]["body"]
+    assert "/desktop disconnect research --computer pair:" in client.room_send.await_args.kwargs["content"]["body"]
     client.room_send.reset_mock()
     client.room_send.return_value = nio.RoomSendResponse("$confirmation", room.room_id)
 
     await send("$disconnect", "/desktop disconnect research confirm")
-    assert load_desktop_credentials(manager, requester_id=_REVOKED_CO_OWNER, agent_name=agent) is None
+    assert load_desktop_credentials(manager, requester_id=_REVOKED_CO_OWNER, agent_name=agent) == _TOMBSTONE
     assert load_desktop_credentials(manager, requester_id=_OWNER, agent_name=agent) == stored
     client.room_send.assert_awaited_once()
     assert "Desktop disconnected" in client.room_send.await_args.kwargs["content"]["body"]
+    client.room_send.reset_mock()
+    await send("$already-disconnected", "/desktop disconnect research confirm")
+    client.room_send.assert_not_awaited()
     hooks.assert_not_awaited()
 
 
@@ -2011,7 +2338,7 @@ async def test_olm_pairing_checks_live_roster_before_reload(
     manager = get_runtime_credentials_manager(paths)
     assert load_desktop_credentials(manager, requester_id=_REVOKED_CO_OWNER, agent_name=agent) is None
     stored = {"device_user_id": _REVOKED_CO_OWNER, "device_id": "OLD", "device_ed25519": "old-key"}
-    save_desktop_credentials(manager, stored, requester_id=_REVOKED_CO_OWNER, agent_name=agent)
+    seed_desktop_document(manager, stored, requester_id=_REVOKED_CO_OWNER, agent_name=agent)
     await receiver.on_event(
         _olm_event(
             sender=_REVOKED_CO_OWNER,
@@ -2022,7 +2349,7 @@ async def test_olm_pairing_checks_live_roster_before_reload(
         ),
     )
     assert DesktopDisconnectConfirmed.from_content(sent.pop()[2]).ok
-    assert load_desktop_credentials(manager, requester_id=_REVOKED_CO_OWNER, agent_name=agent) is None
+    assert load_desktop_credentials(manager, requester_id=_REVOKED_CO_OWNER, agent_name=agent) == _TOMBSTONE
 
 
 @pytest.mark.asyncio
@@ -2142,11 +2469,16 @@ async def test_olm_pairing_receiver_authorizes_current_room_members_via_shared_r
     )
     confirmed = DesktopPairingConfirmed.from_content(sent.pop()[2])
     assert confirmed == DesktopPairingConfirmed(nonce="bob-confirm-012345", agent_name="computer", ok=True)
-    assert load_desktop_credentials(
+    saved = load_desktop_credentials(
         get_runtime_credentials_manager(runtime_paths),
         requester_id="@bob:example.org",
         agent_name="computer",
-    ) == {"device_user_id": "@bob:example.org", "device_id": "HELP_B", "device_ed25519": "help-b-key"}
+    )
+    assert saved is not None
+    assert saved["v"] == 2
+    assert saved["legacy_untargeted_ok"] is True
+    (row,) = desktop_configuration_state(saved).devices
+    assert row.pin == PinnedMatrixDevice("@bob:example.org", "HELP_B", "help-b-key")
 
 
 @pytest.mark.asyncio
@@ -2280,3 +2612,166 @@ async def test_olm_pairing_receiver_authorizes_lazy_room_member_via_membership_i
     )
     assert len(fallback_sent) == 1
     assert DesktopSetupOffer.from_content(fallback_sent.pop()[2]).eligible is True
+
+
+@pytest.mark.asyncio
+async def test_olm_roster_rpcs_are_exact_scoped_and_revoke_legacy_disconnect(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Public lists and exact-target writes are requester scoped; v1 cannot remove from a changed roster."""
+    paths = test_runtime_paths(tmp_path)
+    manager = get_runtime_credentials_manager(paths)
+    requester = "@alice:example.org"
+    devices = {requester: {"CHAT": _olm_device("chat-key")}, "@bob:example.org": {"CHAT": _olm_device("bob-key")}}
+    receiver, sent = _olm_receiver(paths, monkeypatch, devices=devices, config=_desktop_config(paths))
+    scope = {"requester_id": requester, "agent_name": "computer"}
+    for name in ("ONE", "TWO"):
+        code = create_desktop_pairing(paths, **scope).token
+        claim_desktop_pairing(
+            paths,
+            token=code,
+            agent_name="computer",
+            device_user_id=requester,
+            device_id=name,
+            device_ed25519=f"{name}-key",
+            metadata=DesktopPairingMetadata(hostname=f"{name}.local"),
+        )
+        pair_desktop_computer(
+            paths,
+            **scope,
+            token=code,
+            verification=desktop_pairing_verification(code, f"{name}-key"),
+        )
+
+    nonce = "computer-nonce-01234"
+
+    async def call(kind: str, payload: dict[str, object], *, bob: bool = False) -> tuple[str, dict[str, object]]:
+        sender = "@bob:example.org" if bob else requester
+        key = "bob-key" if bob else "chat-key"
+        await receiver.on_event(
+            _olm_event(sender=sender, device_id="CHAT", ed25519=key, event_type=kind, content=payload),
+        )
+        target, reply_type, content = sent.pop()
+        assert target == PinnedMatrixDevice(sender, "CHAT", key)
+        return reply_type, content
+
+    request = DesktopComputersRequest(nonce, "computer")
+    reply_type, content = await call(DESKTOP_COMPUTERS_REQUEST_EVENT_TYPE, request.to_content())
+    assert reply_type == DESKTOP_COMPUTERS_RESULT_EVENT_TYPE
+    assert "ed25519" not in json.dumps(content)
+    reply = DesktopRosterResult.from_content(content, listing=True)
+    assert reply.ok
+    assert reply.computers is not None
+    one, two = reply.computers
+    assert [(row.device_id, row.hostname) for row in (one, two)] == [("ONE", "ONE.local"), ("TWO", "TWO.local")]
+    _, bob_list = await call(DESKTOP_COMPUTERS_REQUEST_EVENT_TYPE, request.to_content(), bob=True)
+    assert DesktopRosterResult.from_content(bob_list, listing=True).computers == ()
+
+    wrong_target = DesktopTargetedDeviceRequest(nonce, "computer", one.device_id, two.pairing_ref)
+    actual_target = DesktopTargetedDeviceRequest(nonce, "computer", one.device_id, one.pairing_ref)
+    for spec, bob in ((wrong_target, False), (actual_target, True)):
+        reply_type, failure = await call(DESKTOP_DISCONNECT_REQUEST_V2_EVENT_TYPE, spec.to_content(), bob=bob)
+        assert reply_type == DESKTOP_DISCONNECT_CONFIRMED_V2_EVENT_TYPE
+        assert DesktopRosterResult.from_content(failure, version=2).code == "computer_not_found"
+
+    legacy = DesktopDisconnectRequest(nonce, "computer").to_content()
+    for remaining in (2, 1):
+        _, refused = await call(DESKTOP_DISCONNECT_REQUEST_EVENT_TYPE, legacy)
+        assert "targeted disconnect" in (DesktopDisconnectConfirmed.from_content(refused).error or "")
+        assert len(desktop_configuration_state(load_desktop_credentials(manager, **scope)).devices) == remaining
+        row = one if remaining == 2 else two
+        if remaining == 2:
+            for label in ("Office", None):
+                update = DesktopTargetedDeviceRequest(nonce, "computer", row.device_id, row.pairing_ref, label)
+                reply_type, result = await call(
+                    DESKTOP_DEVICE_UPDATE_REQUEST_EVENT_TYPE,
+                    update.to_content(update_label=True),
+                )
+                assert reply_type == DESKTOP_DEVICE_UPDATE_CONFIRMED_EVENT_TYPE
+                assert DesktopRosterResult.from_content(result).ok
+                assert (
+                    desktop_configuration_state(load_desktop_credentials(manager, **scope)).devices[0].summary.label
+                    == label
+                )
+        disconnect = DesktopTargetedDeviceRequest(nonce, "computer", row.device_id, row.pairing_ref)
+        _, result = await call(DESKTOP_DISCONNECT_REQUEST_V2_EVENT_TYPE, disconnect.to_content())
+        assert DesktopRosterResult.from_content(result, version=2).ok
+    # Repeating an untargeted disconnect after the last row is removed is an idempotent v1 success.
+    _, already_disconnected = await call(DESKTOP_DISCONNECT_REQUEST_EVENT_TYPE, legacy)
+    assert DesktopDisconnectConfirmed.from_content(already_disconnected) == DesktopDisconnectConfirmed(
+        nonce,
+        "computer",
+        ok=True,
+    )
+    assert load_desktop_credentials(manager, **scope) == _TOMBSTONE
+
+
+def test_desktop_commands_select_one_computer_for_rotate_rename_and_disconnect(tmp_path: Path) -> None:
+    """Command previews pin the generation, and rotation cannot silently append or replace another row."""
+    paths = test_runtime_paths(tmp_path)
+    scope = DesktopCommandScope(
+        _desktop_config(paths),
+        paths,
+        "computer",
+        "@alice:example.org",
+        lambda _: SimpleNamespace(user_id="@computer:example.org", device_id="CLOUD", ed25519="cloud-key"),
+    )
+
+    def command(text: str) -> str:
+        return handle_desktop_command(text, scope=scope)
+
+    def confirm(
+        offer: str,
+        device_id: str,
+        extra: str = "",
+        *,
+        metadata: DesktopPairingMetadata | None = None,
+    ) -> str:
+        match = re.search(r"--code ([A-Za-z0-9_-]+)", offer)
+        assert match is not None
+        code = match.group(1)
+        claim_desktop_pairing(
+            paths,
+            token=code,
+            agent_name="computer",
+            device_user_id=scope.requester_id,
+            device_id=device_id,
+            device_ed25519=f"{device_id}-key",
+            metadata=metadata,
+        )
+        return command(f"confirm {code} {desktop_pairing_verification(code, f'{device_id}-key')} {extra}")
+
+    assert "Desktop paired" in confirm(
+        command("setup"),
+        "ONE",
+        '--label "Office Mac"',
+        metadata=DesktopPairingMetadata(hostname="retired.local", platform="darwin"),
+    )
+    assert "Desktop paired" in confirm(command("setup"), "TWO")
+    summary = command("list")
+    assert "Office Mac" in summary
+    assert summary.count("pair:") == 2
+    for op in ("rotate", "rename --label desk", "disconnect confirm"):
+        assert "computer_required" in command(op)
+    preview = command('disconnect --computer "Office Mac"')
+    ref_match = re.search(r"--computer (pair:[A-Za-z0-9_-]+) confirm", preview)
+    assert ref_match is not None
+    stale_selector = ref_match.group(1)
+    assert "Desktop renamed" in command('rename --computer TWO --label "Travel Mac"')
+    before_rotation = command("list")
+    rotation = command(f"rotate --computer {stale_selector}")
+    assert "Office Mac" in rotation
+    assert stale_selector in rotation
+    assert "Give Mac Access" not in rotation
+    assert command("list") == before_rotation
+    confirmation = confirm(rotation, "NEW")
+    assert "Desktop paired" in confirmation
+    assert "Give Mac Access" not in confirmation
+    assert "computer_not_found" in command(f"disconnect --computer {stale_selector} confirm")
+    for selector in ("retired.local", "retired"):
+        assert "computer_not_found" in command(f"disconnect --computer {selector}")
+    assert "darwin" not in command("status")
+    assert "Desktop disconnected" in command('disconnect --computer "Travel Mac" confirm')
+    assert "Office Mac" in command("status")
+    assert "NEW" in command("status")

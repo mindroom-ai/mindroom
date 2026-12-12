@@ -52,6 +52,7 @@ from mindroom.desktop.native_protocol import (
     NativeProtocolError,
     NativeRequest,
     encode_native_message,
+    native_computer_metadata,
     parse_native_request,
 )
 from mindroom.desktop.shell import DesktopApprovalInterlock
@@ -193,6 +194,7 @@ class _NativeDesktopHost:
         state = "stopping" if self._shutting_down else "stopped" if self._helper_stopped else "running"
         return {
             "device": {
+                **native_computer_metadata(),
                 "helper": {"state": state, "version": self._helper_version},
                 "permissions": _permission_status(),
                 "extension_peer": self._extension_hub.status_summary(),

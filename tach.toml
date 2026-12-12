@@ -2229,6 +2229,7 @@ visibility = [
     "mindroom.slack.integration",
     "mindroom.slack.oauth",
     "mindroom.thread_workflow",
+    "mindroom.tool_approval_grants",
     "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.settings",
     "mindroom.tool_system.toolkit_builder",
@@ -3712,6 +3713,7 @@ depends_on = [
     "mindroom.api.credentials_target",
     "mindroom.credentials.policy",
     "mindroom.credentials.sync",
+    "mindroom.desktop.configuration",
     "mindroom.embeddings.embedder_health",
     "mindroom.embeddings.factory",
     "mindroom.tool_system.settings",
@@ -3789,6 +3791,7 @@ depends_on = [
     "mindroom.api.config_lifecycle",
     "mindroom.api.dashboard_credential_scope",
     "mindroom.config.models",
+    "mindroom.desktop.configuration",
     "mindroom.oauth.credential_lifecycle",
     "mindroom.tool_system.placement",
     "mindroom.tool_system.worker_routing",
@@ -7883,6 +7886,7 @@ depends_on = []
 visibility = [
     "mindroom.matrix.http_receiver",
     "mindroom.desktop.configuration",
+    "mindroom.desktop.credentials",
     "mindroom.desktop.native_config",
     "mindroom.cli.desktop",
     "mindroom.custom_tools.browser",
@@ -7958,6 +7962,10 @@ depends_on = [
 [[modules]]
 path = "mindroom.desktop.credentials"
 depends_on = [
+    "mindroom.desktop.pairing",
+    "mindroom.desktop.protocol",
+    "mindroom.file_locks",
+    "mindroom.matrix.device_identity",
     "mindroom.credentials.manager",
     "mindroom.desktop.configuration",
     "mindroom.tool_system.worker_routing",
@@ -8053,6 +8061,7 @@ visibility = ["mindroom.orchestration.bot_receivers"]
 [[modules]]
 path = "mindroom.desktop.pairing_client"
 depends_on = [
+    "mindroom.desktop.native_protocol",
     "mindroom.desktop.transport",
     "mindroom.desktop.protocol",
     "mindroom.desktop.session",
@@ -9397,6 +9406,7 @@ depends_on = [
     "mindroom.desktop.native_config",
     "mindroom.desktop.native_messaging_framing",
     "mindroom.desktop.pairing_client",
+    "mindroom.desktop.protocol",
     "mindroom.desktop.provider",
     "mindroom.desktop.session",
     "mindroom.desktop.shell_prompt",
@@ -13205,9 +13215,10 @@ from = ["mindroom.mcp.toolkit"]
 
 [[interfaces]]
 expose = [
-    "delete_desktop_credentials",
+    "DesktopPairingPostConsumeError",
     "load_desktop_credentials",
-    "save_desktop_credentials",
+    "mutate_desktop_computer",
+    "pair_desktop_computer",
 ]
 from = ["mindroom.desktop.credentials"]
 visibility = [
@@ -21637,7 +21648,18 @@ depends_on = ["mindroom.logging_config"]
 
 [[modules]]
 path = "mindroom.tool_approval_grants"
-depends_on = ["mindroom.config.tool_aliases", "mindroom.mcp.config", "mindroom.reactive_triggers.authoring"]
+depends_on = [
+    "mindroom.browser.call_limit",
+    "mindroom.config.authored_overrides",
+    "mindroom.config.models",
+    "mindroom.config.tool_aliases",
+    "mindroom.credentials.manager",
+    "mindroom.mcp.config",
+    "mindroom.reactive_triggers.authoring",
+    "mindroom.tool_system.placement",
+    "mindroom.tool_system.registry",
+    "mindroom.tool_system.worker_routing",
+]
 
 [[modules]]
 path = "mindroom.trafilatura_call_limit"

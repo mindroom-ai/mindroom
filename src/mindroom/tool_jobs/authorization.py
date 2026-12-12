@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 from mindroom.config.knowledge_graph import KNOWLEDGE_GRAPH_READ_ACTIONS
 from mindroom.config.models import EffectiveToolConfig
 from mindroom.config.resolution import edits_knowledge_graph
-from mindroom.desktop.credentials import has_ready_self_service_desktop
+from mindroom.desktop.credentials import has_desktop_pairing, has_ready_self_service_desktop
 from mindroom.tool_system.agent_tools import resolve_agent_tools, turn_keeps_room_tools
 from mindroom.tool_system.construction import tool_config_signature
 from mindroom.tool_system.filters import tool_name_allowed
@@ -23,6 +23,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = ["authority_snapshot", "locally_allowed", "toolkit_authority", "toolkit_offered"]
+
+_UNSET = object()
 
 # LEGACY_COMPAT: Pre-upgrade read-only knowledge_graph function names retained so saved read jobs
 # stay authorized when `knowledge_graph_edits=False`, while unknown or retired edit jobs fail closed.
@@ -85,6 +87,7 @@ def locally_allowed(
     authority: dict[str, Any],
     runtime_paths: RuntimePaths | None = None,
     require_worker: bool = False,
+    desktop_pairing_ref: object = _UNSET,
 ) -> bool:
     """Check current authored ownership and filters without remote availability probes.
 
@@ -98,6 +101,16 @@ def locally_allowed(
         return False
     construction = authority.get("construction")
     if not isinstance(construction, dict):
+        return False
+    bound_desktop_shell = (
+        toolkit_name == "desktop" and tool_name == "run_desktop_shell" and desktop_pairing_ref is not _UNSET
+    )
+    if bound_desktop_shell and (
+        not isinstance(desktop_pairing_ref, str)
+        or runtime_paths is None
+        or owner.requester_id is None
+        or not has_desktop_pairing(runtime_paths, owner.agent_name, owner.requester_id, desktop_pairing_ref)
+    ):
         return False
     agent_tools = resolve_agent_tools(config, owner.agent_name, tools)
     candidates = agent_tools.candidates(
@@ -123,7 +136,10 @@ def locally_allowed(
         and tools.available("desktop")
         and bool(owner.requester_id)
         and runtime_paths is not None
-        and has_ready_self_service_desktop(config, runtime_paths, owner.agent_name, owner.requester_id)
+        and (
+            bound_desktop_shell
+            or has_ready_self_service_desktop(config, runtime_paths, owner.agent_name, owner.requester_id)
+        )
     ):
         entry = EffectiveToolConfig(name="desktop", tool_config_overrides={}, authored_name="desktop")
     if entry is None or (
@@ -136,9 +152,14 @@ def locally_allowed(
         tool_name == "knowledge_graph" and origin.get("action") in KNOWLEDGE_GRAPH_READ_ACTIONS
     ) or tool_name in _RETIRED_KNOWLEDGE_GRAPH_READ_FUNCTIONS
     edits_graph = entry.name == "knowledge_graph" and not is_graph_read
-    if edits_graph and not edits_knowledge_graph(config, owner.agent_name):
-        return False
-    return _configured_tool_allowed(config, tools, entry, tool_name, origin, construction)
+    return (not edits_graph or edits_knowledge_graph(config, owner.agent_name)) and _configured_tool_allowed(
+        config,
+        tools,
+        entry,
+        tool_name,
+        origin,
+        construction,
+    )
 
 
 def _configured_tool_allowed(

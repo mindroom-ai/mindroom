@@ -283,8 +283,8 @@ def parse_tool_arguments(
 
     JSON first, then a Python literal; ``[]`` means the call has no arguments and decodes to None; any other
     non-object is an error the model reads.
-    Top-level strings none, null, true, and false read as ``_argument_value`` decides; a paused call stores the
-    result and resumes with it, so a resumed call receives the same values.
+    Top-level strings none, null, true, and false read as ``_argument_value`` decides unless the function marks
+    the argument as literal. A paused call stores the result and resumes with the same values.
     Values the model sent for framework-reserved parameter names are dropped.
     """
     if not raw_arguments:
@@ -302,7 +302,7 @@ def parse_tool_arguments(
         return ToolArgumentError(_NOT_AN_OBJECT_ERROR_TEXT, "not_object")
     cleaned = {
         name: value
-        if function.offer_service and name == SERVICE_ARGUMENT
+        if name in function.literal_arguments or (function.offer_service and name == SERVICE_ARGUMENT)
         else _argument_value(name, value, function.parameters)
         for name, value in decoded.items()
     }

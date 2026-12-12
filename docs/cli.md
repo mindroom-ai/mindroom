@@ -827,6 +827,7 @@ to allow an app for one run. To save access before `mindroom desktop run`, use
  Pair and save the desktop connection for CLI use.
 
 ╭─ Options ──────────────────────────────────────────────────────────────────────────────╮
+│ --label                 TEXT  Display name for this computer in the agent chat.        │
 │ --config        -c      PATH  MindRoom config path used for runtime env.               │
 │ --storage-path  -s      PATH  Desktop bridge state directory.                          │
 │ --help          -h            Show this message and exit.                              │

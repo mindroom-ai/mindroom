@@ -399,7 +399,7 @@ Every command also works with `!` instead of `/` (`!help`), including in clients
 - `/answer [id] <answer>` - Answer a question a workflow run asked you
 - `/workflows` - List this conversation's workflow runs and saved workflows
 - `/config <operation>` - Manage configuration
-- `/desktop [setup|status|confirm|rotate|disconnect]` - Manage your Desktop target
+- `/desktop [setup|status|list|confirm|rotate|rename|disconnect]` - Add computers with `setup`; `list` shows `pair:<ref>` selectors for `--computer <selector>` on `rotate`, `rename`, and `disconnect`
 - `/mode <agent> minimal|standard|show|reset` - Switch one agent between standard tools and a Bash-only interface
 - `/compact [agent_or_team]` - Compact context now, after any in-progress reply in this conversation
 - `/model [name|name@level|list|reset]` - Show or switch the model used in the current thread

@@ -211,6 +211,8 @@ def timed_grant_operation(
     *,
     runtime_paths: RuntimePaths | None = None,
     tools: ToolRegistry | None = None,
+    agent_name: str | None = None,
+    requester_id: str | None = None,
 ) -> ApprovalOperation | None:
     """Return the operation a timed approval of this call covers; a tool's own confirmation is approved only once."""
     if tool.approval_type != POLICY_CONFIRMATION_APPROVAL_TYPE:
@@ -224,6 +226,9 @@ def timed_grant_operation(
         dict(tool.tool_args or {}),
         tools=resolved_tools,
         toolkit_name=call.toolkit_name,
+        runtime_paths=runtime_paths,
+        agent_name=agent_name,
+        requester_id=requester_id,
     )
 
 
@@ -263,7 +268,15 @@ async def _publish_cards(
             expires_at_ns=call.expires_at_ns,
             agent_name=call.invoking_agent,
             thread_id=target.resolved_thread_id,
-            grant_operation=timed_grant_operation(config, tool, call, tools=tools),
+            grant_operation=timed_grant_operation(
+                config,
+                tool,
+                call,
+                runtime_paths=runtime_paths,
+                tools=tools,
+                agent_name=call.invoking_agent,
+                requester_id=continuation.requester_id,
+            ),
             explicit_confirmation=tool.approval_type == EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
         )
         if card is None:

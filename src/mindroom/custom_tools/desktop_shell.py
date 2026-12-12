@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from mindroom.desktop import DESKTOP_REQUESTER_PAIRING_GUIDANCE, DESKTOP_REQUESTER_REPAIR_GUIDANCE, protocol
 from mindroom.desktop.client import DesktopRequestError, desktop_response_router
-from mindroom.desktop.configuration import DesktopConfigurationState, DesktopConfigurationStatus
+from mindroom.desktop.configuration import DesktopComputerError, desktop_timeout_seconds, resolve_desktop_computer
 from mindroom.desktop.media import DesktopMediaError, download_encrypted_media
 from mindroom.desktop.protocol import DesktopAction, DesktopCommand, DesktopResponse
 from mindroom.matrix.device_identity import PinnedMatrixDevice
@@ -36,6 +36,7 @@ from mindroom.tool_system.progress import report_tool_metadata, report_tool_prog
 if TYPE_CHECKING:
     from collections.abc import Awaitable
 
+    from mindroom.desktop.configuration import DesktopComputer, DesktopConfigurationState
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 __all__ = ["desktop_setup_error", "run_desktop_shell_command"]
@@ -85,6 +86,10 @@ def desktop_setup_error(error: str | None, *, chat: bool) -> str:
 def _not_started(message: str, *, has_output_path: bool = False) -> _Result:
     report_tool_metadata(not_started=True)
     return ToolOutputFileHandled(message) if has_output_path else message
+
+
+def _computer_prefix(computer: DesktopComputer) -> str:
+    return f"[{computer.summary.selector}]"
 
 
 def _with_truncation_notice(message: str, *, truncated: bool) -> str:
@@ -143,6 +148,22 @@ async def _await_with_approval_status[T](coro: Awaitable[T], *, context: ToolRun
         raise
 
 
+async def _bind_managed_pairing(context: ToolRuntimeContext, scope: tuple[str, str], pairing_ref: str) -> None:
+    """Publish the actual target of a shell job before sending anything to the computer."""
+    job_id = current_job_id()
+    runtime = get_background_runtime(context.runtime_paths) if job_id is not None else None
+    if runtime is None or job_id is None:
+        return
+    job = runtime.retained_job(job_id)
+    # Inline calls made inside another kind of job do not own that job's provenance.
+    if job is None or (job.toolkit_name, job.tool_name) != ("desktop", "run_desktop_shell"):
+        return
+    if scope != (job.owner.requester_id, job.owner.agent_name):
+        msg = "Desktop pairing scope does not match the managed shell job's owner."
+        raise _DesktopShellError(msg)
+    await runtime.save_adapter(job_id, desktop_pairing_ref=pairing_ref)
+
+
 def _unwrap_request_status(response: DesktopResponse, request_id: str) -> DesktopResponse | None:
     """Return the recorded response, None if still queued/running, or raise ``_DesktopShellError``."""
     if not response.ok:
@@ -170,14 +191,15 @@ class _DesktopShellRunner:
     def __init__(
         self,
         context: ToolRuntimeContext,
-        configuration: DesktopConfigurationState,
+        computer: DesktopComputer,
+        transport_timeout: float,
         scope: tuple[str, str],
         capture: output_capture.ShellOutputCapture | None = None,
     ) -> None:
-        assert configuration.target is not None
         self.context = context
-        self.target = configuration.target
-        self.transport_timeout = configuration.timeout_seconds
+        self.computer = computer
+        self.target = computer.pin
+        self.transport_timeout = transport_timeout
         self.scope = scope
         self.capture = capture
         self.session_id = uuid4().hex
@@ -219,12 +241,12 @@ class _DesktopShellRunner:
                 status_response = await self._raw("request_status", {"request_id": request_id}, self.transport_timeout)
             except (DesktopRequestError, OlmToDeviceError) as exc:
                 if attempt == len(_RECOVERY_DELAYS_SECONDS):
-                    msg = f"Failed to recover desktop shell request {request_id!r}: {exc}"
+                    msg = f"Failed to recover the desktop shell request. Try {self.computer.recovery_call(request_id)}; do not rerun it."
                     raise _DesktopShellError(msg) from exc
             else:
                 if (recovered := _unwrap_request_status(status_response, request_id)) is not None:
                     return recovered
-        msg = f"Desktop shell request {request_id!r} did not settle within the recovery window."
+        msg = f"Desktop shell request did not settle. Try {self.computer.recovery_call(request_id)}; do not rerun it."
         raise _DesktopShellError(msg)
 
     async def _request_optional(
@@ -322,7 +344,7 @@ class _DesktopShellRunner:
             suffix = f" (exit code {self.exit_code})" if self.exit_code is not None else ""
             msg = (
                 f"The desktop shell command finished{suffix}, but its full output could not be downloaded: {exc}. "
-                f'Recover it without re-running the command via desktop_read(action="request_status", request_id={response.request_id!r}).'
+                f"Recover it without re-running the command via {self.computer.recovery_call(response.request_id)}."
             )
             raise _DesktopShellError(msg) from exc
         self.truncated = bool(result.get("output_truncated") or result.get("stderr_truncated"))
@@ -400,6 +422,12 @@ class _DesktopShellRunner:
         self.capture.interruption = message
         return ToolOutputFileHandled(json.dumps(self.capture.publish(exit_code)))
 
+    def _live_shell_status_hint(self) -> str:
+        return (
+            "Inspect live shell handles with "
+            f'desktop_read(action="status", computer="{self.computer.summary.selector}") before taking further action.'
+        )
+
     def _format_timeout_result(self, *, tail: int, timeout_seconds: float, confirmed: bool) -> _Result:
         finished = self.state != "running"
         exit_code = self.exit_code if finished else None
@@ -411,10 +439,13 @@ class _DesktopShellRunner:
         if not confirmed:
             unconfirmed = (
                 f"Timed out after {timeout_seconds:g}s, but stopping the remote command could not be confirmed; "
-                "it may still be running on the desktop."
+                f"it may still be running on the desktop. {self._live_shell_status_hint()}"
             )
             message = unconfirmed + message.removeprefix(f"Stopped after {timeout_seconds:g}s.")
-        notice = _with_truncation_notice(message, truncated=finished and self.truncated)
+        notice = _with_truncation_notice(
+            f"{_computer_prefix(self.computer)} {message}",
+            truncated=finished and self.truncated,
+        )
         return self._interrupt_or_return(notice, exit_code)
 
     def _format_finished(self, *, has_more: bool, tail: int) -> _Result:
@@ -429,10 +460,14 @@ class _DesktopShellRunner:
                 return self._interrupt_or_return(self.warning or fallback, exit_code)
             return ToolOutputFileHandled(json.dumps(self.capture.publish(exit_code)))
         if exit_code is None:
-            return "Error: Desktop shell command ended without an exit code."
+            return f"Error: {_computer_prefix(self.computer)} Desktop shell command ended without an exit code."
         if exit_code != 0:
             errors = self.buffers[1].render() if self.buffers[1] else None
-            body = format_shell_completion(self.buffers[0].render(tail=tail), errors, return_code=exit_code)
+            body = f"{_computer_prefix(self.computer)} " + format_shell_completion(
+                self.buffers[0].render(tail=tail),
+                errors,
+                return_code=exit_code,
+            )
         else:
             body = format_shell_success(self.buffers[0], self.buffers[1], tail)
             if self.state == "killed":
@@ -493,19 +528,35 @@ async def run_desktop_shell_command(
     context: ToolRuntimeContext | None,
     credential_scope: tuple[str, str] | None,
     configuration: DesktopConfigurationState,
+    computer: str | None,
+    default_timeout_seconds: float,
 ) -> str | ToolOutputFileHandled:
     """Run one shell command on the paired desktop with native ``run_shell_command`` semantics."""
     output_request = current_tool_output_file_request()
     has_output_path = output_request is not None and output_request.path is not None
-    if configuration.status is not DesktopConfigurationStatus.READY or configuration.target is None:
-        setup_error = f"Error: {desktop_setup_error(configuration.error, chat=credential_scope is not None)}"
-        return _not_started(setup_error, has_output_path=has_output_path)
+    try:
+        row = resolve_desktop_computer(configuration, computer)
+    except DesktopComputerError as exc:
+        if exc.choices:
+            report_tool_metadata(code=exc.code, computers=exc.choices)
+        detail = (
+            f"{exc.code}: {exc} Choices: {json.dumps(exc.choices)}"
+            if exc.choices
+            else desktop_setup_error(configuration.error, chat=credential_scope is not None)
+        )
+        return _not_started(f"Error: {detail}", has_output_path=has_output_path)
+    report_tool_metadata(computer=row.receipt())
+    identifier = _computer_prefix(row)
     if context is None:
-        context_error = "Error: Desktop shell requires a live Matrix runtime context."
-        return _not_started(context_error, has_output_path=has_output_path)
+        return _not_started(
+            f"Error: {identifier} Desktop shell requires a live Matrix runtime context.",
+            has_output_path=has_output_path,
+        )
     assert credential_scope is not None
     try:
+        transport_timeout = row.timeout_seconds or desktop_timeout_seconds(default_timeout_seconds) or 30.0
         command_str, tail_lines, timeout_limit, cwd_str = _validate_args(args, tail, kill_after, cwd)
+        await _bind_managed_pairing(context, credential_scope, row.summary.pairing_ref)
         capture: output_capture.ShellOutputCapture | None = None
         if output_request is not None and output_request.path is not None:
             policy = output_request.policy
@@ -517,8 +568,8 @@ async def run_desktop_shell_command(
             )
             capture = output_capture.ShellOutputCapture(destination)
     except Exception as exc:
-        return _not_started(f"Error: {exc}", has_output_path=has_output_path)
-    runner = _DesktopShellRunner(context, configuration, credential_scope, capture=capture)
+        return _not_started(f"Error: {identifier} {exc}", has_output_path=has_output_path)
+    runner = _DesktopShellRunner(context, row, transport_timeout, credential_scope, capture=capture)
     try:
         return await runner.execute(command_str, tail_lines, timeout_limit, cwd_str)
     except asyncio.CancelledError:
@@ -533,11 +584,16 @@ async def run_desktop_shell_command(
             note = (
                 "The remote command was stopped."
                 if stopped
-                else "Stopping the remote command could not be confirmed; it may still be running on the desktop."
+                else (
+                    "Stopping the remote command could not be confirmed; "
+                    f"it may still be running on the desktop. {runner._live_shell_status_hint()}"
+                )
             )
             suffix = "" if not detail or detail.endswith((".", "!", "?")) else "."
             detail = f"{detail}{suffix} {note}" if detail else note
-        return runner._interrupt_or_return(f"Error: {detail}" if capture is None else detail)
+        return runner._interrupt_or_return(
+            f"Error: {identifier} {detail}" if capture is None else f"{identifier} {detail}",
+        )
     finally:
         if capture is not None:
             capture.spool.close()

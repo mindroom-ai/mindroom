@@ -10869,7 +10869,7 @@
         {
           "authored_override": true,
           "default": null,
-          "description": "Required for target=desktop; dedicated Matrix account used by the local desktop bridge.",
+          "description": "Standalone desktop pin only: Matrix account used by the local bridge. Self-service pairs use the Desktop roster.",
           "env": [],
           "label": "Desktop Matrix User ID",
           "name": "device_user_id",
@@ -10882,7 +10882,7 @@
         {
           "authored_override": true,
           "default": null,
-          "description": "Required for target=desktop; exact device ID printed by 'mindroom desktop login'.",
+          "description": "Standalone desktop pin only: exact device ID printed by 'mindroom desktop login'.",
           "env": [],
           "label": "Desktop Matrix Device ID",
           "name": "device_id",
@@ -10895,7 +10895,7 @@
         {
           "authored_override": true,
           "default": null,
-          "description": "Required for target=desktop; exact Ed25519 fingerprint of the local bridge device.",
+          "description": "Standalone desktop pin only: exact Ed25519 fingerprint of the local bridge device.",
           "env": [],
           "label": "Desktop Device Fingerprint",
           "name": "device_ed25519",

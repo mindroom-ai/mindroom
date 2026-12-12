@@ -9,11 +9,13 @@ from typing import TYPE_CHECKING
 
 from nio import AuthenticatedToDeviceEvent
 
+from mindroom.desktop.native_protocol import native_computer_metadata
 from mindroom.desktop.protocol import (
     DESKTOP_PAIRING_ACCEPTED_EVENT_TYPE,
     DESKTOP_PAIRING_CLAIM_EVENT_TYPE,
     DesktopPairingAccepted,
     DesktopPairingClaim,
+    DesktopPairingMetadata,
     DesktopProtocolError,
     desktop_pairing_verification,
     event_content,
@@ -66,10 +68,14 @@ async def _run_pairing_claim(
     controller: PinnedMatrixDevice,
     *,
     code: str,
+    label: str | None = None,
     source: DurableSync | None = None,
     timeout_seconds: float = _PAIRING_ACCEPT_TIMEOUT_SECONDS,
 ) -> str:
     """Retry one claim until its pinned controller authenticates and acknowledges it."""
+    device = native_computer_metadata()
+    metadata = DesktopPairingMetadata.from_content({**device, "label": label})
+    claim = DesktopPairingClaim(code, metadata)
     verification = desktop_pairing_verification(code, client_ed25519_fingerprint(client))
     received = asyncio.Event()
     accepted = asyncio.Event() if source is not None else received
@@ -84,7 +90,7 @@ async def _run_pairing_claim(
         if source is not None:
             await prepare_desktop_client(client)
         async with asyncio.timeout(timeout_seconds):
-            claim_task = asyncio.create_task(_retry_claim(client, controller, code, accepted))
+            claim_task = asyncio.create_task(_retry_claim(client, controller, claim, accepted))
             tasks.add(claim_task)
             if source is not None:
                 transport = DesktopTransport(
@@ -116,6 +122,7 @@ async def send_desktop_pairing_claim(
     controller: PinnedMatrixDevice,
     *,
     code: str,
+    label: str | None = None,
     timeout_seconds: float = _PAIRING_ACCEPT_TIMEOUT_SECONDS,
 ) -> str:
     """Retry one claim on a standalone owned session until its pinned controller acknowledges it."""
@@ -123,6 +130,7 @@ async def send_desktop_pairing_claim(
         owner.client,
         controller,
         code=code,
+        label=label,
         source=owner.source,
         timeout_seconds=timeout_seconds,
     )
@@ -153,7 +161,7 @@ def _acknowledge_pairing(received: asyncio.Event, accepted: asyncio.Event) -> No
 async def _retry_claim(
     client: nio.AsyncClient,
     controller: PinnedMatrixDevice,
-    code: str,
+    claim: DesktopPairingClaim,
     accepted: asyncio.Event,
 ) -> None:
     while not accepted.is_set():
@@ -161,7 +169,7 @@ async def _retry_claim(
             client,
             controller,
             event_type=DESKTOP_PAIRING_CLAIM_EVENT_TYPE,
-            content=DesktopPairingClaim(code).to_content(),
+            content=claim.to_content(),
         )
         try:
             async with asyncio.timeout(_PAIRING_RETRY_SECONDS):

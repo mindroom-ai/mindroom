@@ -170,6 +170,9 @@ const discoveredOAuthCard = (
 const hasConfigFields = (integration: Integration) =>
   Boolean(integration.config_fields?.length);
 
+const usesDesktopPairing = (integration: Integration) =>
+  integration.id === "desktop" || integration.config_service === "desktop";
+
 const hasManualOAuthFallback = (integration: Integration) =>
   integration.setup_type === "oauth" &&
   Boolean(integration.oauth_fallback_fields?.length);
@@ -595,6 +598,9 @@ export function Integrations() {
   };
 
   const handleIntegrationAction = async (integration: Integration) => {
+    if (usesDesktopPairing(integration)) {
+      return;
+    }
     if (blocksScopedDashboardCredentials(integration)) {
       toast({
         title: "Shared-only dashboard configuration",
@@ -673,6 +679,9 @@ export function Integrations() {
     integration: Integration,
     disconnect: () => Promise<DisconnectToast | undefined>,
   ) => {
+    if (usesDesktopPairing(integration)) {
+      return;
+    }
     if (blocksScopedDashboardCredentials(integration)) {
       toast({
         title: "Shared-only dashboard configuration",
@@ -752,6 +761,15 @@ export function Integrations() {
   );
 
   const getActionButton = (integration: Integration) => {
+    if (usesDesktopPairing(integration)) {
+      return (
+        <Badge variant="outline" className="text-muted-foreground">
+          {integration.status === "connected"
+            ? "Manage with /desktop"
+            : "Pair with /desktop"}
+        </Badge>
+      );
+    }
     if (blocksScopedDashboardCredentials(integration)) {
       return (
         <Button disabled variant="outline" size="sm">

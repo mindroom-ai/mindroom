@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import shlex
 import sqlite3
 from dataclasses import dataclass
@@ -13,26 +14,27 @@ from mindroom.constants import runtime_matrix_homeserver
 from mindroom.credentials.manager import CredentialsUnreadableError, get_runtime_credentials_manager
 from mindroom.desktop import DESKTOP_PAIRING_GUIDANCE
 from mindroom.desktop.configuration import (
+    DesktopComputerError,
     DesktopConfigurationState,
     DesktopConfigurationStatus,
     desktop_configuration_state,
     desktop_disconnect_error,
     desktop_pairing_error,
     desktop_pairing_owners,
+    resolve_desktop_computer,
 )
 from mindroom.desktop.credentials import (
-    delete_desktop_credentials,
+    DesktopPairingPostConsumeError,
     load_desktop_credentials,
-    save_desktop_credentials,
+    mutate_desktop_computer,
+    pair_desktop_computer,
 )
 from mindroom.desktop.identity import DesktopIdentityError
 from mindroom.desktop.pairing import (
     DesktopPairingError,
-    complete_desktop_pairing,
-    confirm_desktop_pairing,
     create_desktop_pairing,
 )
-from mindroom.desktop.protocol import DesktopSetupDescriptor
+from mindroom.desktop.protocol import DesktopPairingMetadata, DesktopSetupDescriptor, desktop_metadata_text
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.matrix.room_membership import (
     cached_joined_member_ids,
@@ -49,6 +51,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.desktop.identity import DesktopControllerIdentity
+    from mindroom.desktop.protocol import DesktopComputerSummary
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,11 +65,6 @@ class DesktopCommandScope:
     controller_identity: Callable[[str], DesktopControllerIdentity]
 
 
-def _chat_pairing_desktop_error(config: Config, agent_name: str) -> str | None:
-    """Return why an agent cannot own requester-scoped Desktop pairing."""
-    return desktop_pairing_error(config, agent_name)
-
-
 @dataclass(frozen=True, slots=True)
 class _ParsedDesktopCommand:
     operation: str
@@ -74,37 +72,70 @@ class _ParsedDesktopCommand:
     token: str | None = None
     verification: str | None = None
     confirmed: bool = False
+    computer: str | None = None
+    label: str | None = None
 
 
 def _parse_desktop_args(args_text: str) -> _ParsedDesktopCommand | None:
-    parts = args_text.split()
-    if not parts:
-        return _ParsedDesktopCommand(operation="status")
-    op, *rest = parts
-    result: _ParsedDesktopCommand | None = None
-    match op.lower(), rest:
-        case ("setup" | "rotate" | "status") as action, []:
-            result = _ParsedDesktopCommand(operation=action)
-        case ("setup" | "rotate" | "status") as action, [agent]:
-            result = _ParsedDesktopCommand(operation=action, target_agent=agent)
-        case "confirm", [token, verification]:
-            result = _ParsedDesktopCommand(operation="confirm", token=token, verification=verification)
-        case "confirm", [agent, token, verification]:
-            result = _ParsedDesktopCommand(
-                operation="confirm",
-                target_agent=agent,
-                token=token,
-                verification=verification,
-            )
-        case "disconnect", []:
-            result = _ParsedDesktopCommand(operation="disconnect", confirmed=False)
-        case "disconnect", [arg] if arg.lower() == "confirm":
-            result = _ParsedDesktopCommand(operation="disconnect", confirmed=True)
-        case "disconnect", [agent]:
-            result = _ParsedDesktopCommand(operation="disconnect", target_agent=agent, confirmed=False)
-        case "disconnect", [agent, arg] if arg.lower() == "confirm":
-            result = _ParsedDesktopCommand(operation="disconnect", target_agent=agent, confirmed=True)
-    return result
+    try:
+        parts = shlex.split(args_text)
+    except ValueError:
+        return None
+    op = parts[0].lower() if parts else "status"
+    if op == "confirm":
+        return _parse_desktop_confirmation(parts[1:])
+    arguments = _split_desktop_options(parts[1:])
+    if arguments is None:
+        return None
+    rest, options = arguments
+    allowed = {
+        "rotate": {"--computer"},
+        "disconnect": {"--computer"},
+        "rename": {"--computer", "--label"},
+    }
+    if options.keys() - allowed.get(op, set()) or (op == "rename" and "--label" not in options):
+        return None
+    confirmed = op == "disconnect" and bool(rest) and rest[-1].lower() == "confirm"
+    if confirmed:
+        rest.pop()
+    if op not in {"setup", "rotate", "status", "list", "rename", "disconnect"} or len(rest) > 1:
+        return None
+    return _ParsedDesktopCommand(
+        op,
+        rest[0] if rest else None,
+        confirmed=confirmed,
+        computer=options.get("--computer"),
+        label=options.get("--label"),
+    )
+
+
+def _parse_desktop_confirmation(parts: list[str]) -> _ParsedDesktopCommand | None:
+    # The URL-safe pairing code can start with "--". Only scan for the trailing label option.
+    label = None
+    if len(parts) >= 4 and parts[-2] == "--label":
+        parts, label = parts[:-2], parts[-1]
+    if len(parts) not in {2, 3} or parts[-1].startswith("--"):
+        return None
+    target_agent = parts[0] if len(parts) == 3 else None
+    if target_agent is not None and target_agent.startswith("--"):
+        return None
+    return _ParsedDesktopCommand("confirm", target_agent, token=parts[-2], verification=parts[-1], label=label)
+
+
+def _split_desktop_options(parts: list[str]) -> tuple[list[str], dict[str, str]] | None:
+    options: dict[str, str] = {}
+    rest = []
+    args = iter(parts)
+    for arg in args:
+        if not arg.startswith("--"):
+            rest.append(arg)
+            continue
+        # A selector or label can start with dashes too; the next word is the option's value.
+        value = next(args, None)
+        if arg in options or value is None:
+            return None
+        options[arg] = value
+    return rest, options
 
 
 def desktop_room_agent(
@@ -131,8 +162,8 @@ def desktop_room_agent(
     target_agent = parsed.target_agent if parsed is not None else None
     eligibility_check = (
         desktop_disconnect_error
-        if parsed is not None and parsed.operation == "disconnect"
-        else _chat_pairing_desktop_error
+        if parsed is not None and parsed.operation in {"disconnect", "list", "status", "rename"}
+        else desktop_pairing_error
     )
     if target_agent is not None:
         if target_agent not in answering:
@@ -178,31 +209,43 @@ async def admits_desktop_revocation(
         )
     except CredentialsUnreadableError:
         return False
-    return saved is not None
+    return desktop_configuration_state(saved).status is DesktopConfigurationStatus.READY
 
 
 def _validate_desktop_scope(scope: DesktopCommandScope) -> None:
-    eligibility_error = _chat_pairing_desktop_error(scope.config, scope.agent_name)
+    eligibility_error = desktop_pairing_error(scope.config, scope.agent_name)
     if eligibility_error is not None:
         raise DesktopPairingError(eligibility_error)
 
 
-def _load_desktop_credentials(scope: DesktopCommandScope) -> dict[str, object] | None:
-    _validate_desktop_scope(scope)
-    return load_desktop_credentials(
-        get_runtime_credentials_manager(scope.runtime_paths),
-        requester_id=scope.requester_id,
-        agent_name=scope.agent_name,
-    )
+def _configuration(scope: DesktopCommandScope) -> DesktopConfigurationState:
+    try:
+        saved = load_desktop_credentials(
+            get_runtime_credentials_manager(scope.runtime_paths),
+            requester_id=scope.requester_id,
+            agent_name=scope.agent_name,
+        )
+    except CredentialsUnreadableError:
+        return DesktopConfigurationState(
+            DesktopConfigurationStatus.INVALID,
+            error="Stored Desktop credentials could not be read.",
+        )
+    return desktop_configuration_state(saved)
 
 
-def _setup_response(scope: DesktopCommandScope, *, explicit_agent: bool = False) -> str:
+def _setup_response(
+    scope: DesktopCommandScope,
+    *,
+    explicit_agent: bool = False,
+    rotation: DesktopComputerSummary | None = None,
+) -> str:
     _validate_desktop_scope(scope)
     controller = scope.controller_identity(scope.agent_name)
     pairing = create_desktop_pairing(
         scope.runtime_paths,
         requester_id=scope.requester_id,
         agent_name=scope.agent_name,
+        rotate_pairing_ref=rotation.pairing_ref if rotation is not None else None,
     )
     homeserver = scope.runtime_paths.env_value("MINDROOM_DESKTOP_MATRIX_HOMESERVER") or runtime_matrix_homeserver(
         scope.runtime_paths,
@@ -237,12 +280,29 @@ def _setup_response(scope: DesktopCommandScope, *, explicit_agent: bool = False)
         agent_name=scope.agent_name,
         cloudflare_access=cloudflare_access,
     )
+    if rotation is None and _configuration(scope).devices:
+        intro = (
+            "🔐 **Desktop pairing started**\n\n"
+            "**Warning:** Older MindRoom Chat versions replace a sole legacy pairing instead of adding a second "
+            "computer.\n\n"
+            "To add another computer, choose **Give Mac Access** in the agent's room with a multi-computer-capable "
+            "MindRoom Chat client or, on the computer you want to add, run the terminal command below. "
+        )
+    elif rotation is None:
+        intro = (
+            "🔐 **Desktop pairing started**\n\n"
+            "To pair in MindRoom Chat for macOS, choose **Give Mac Access** in the agent's room "
+            "and follow the prompts instead.\n\n"
+            "For terminal setup, run this command on your computer. "
+        )
+    else:
+        name = _display_text(rotation.label or rotation.hostname or rotation.device_id)
+        intro = (
+            f"🔐 **Desktop rotation started** for {name} (`{rotation.selector}`).\n\n"
+            "Run this command on the replacement computer to claim this rotation code. "
+        )
     return (
-        "🔐 **Desktop pairing started**\n\n"
-        "To pair in MindRoom Chat for macOS, choose **Give Mac Access** in the agent's room "
-        "and follow the prompts instead.\n\n"
-        "For terminal setup, run this command on your computer. "
-        "It logs in if needed, claims the pairing, and saves the terminal setup:\n\n"
+        f"{intro}It logs in if needed, claims the pairing, and saves the terminal setup:\n\n"
         f"```bash\n{setup_command}\n```\n\n"
         + (
             f"Then return here and run `/desktop confirm {scope.agent_name} <code> <verification>` "
@@ -250,7 +310,7 @@ def _setup_response(scope: DesktopCommandScope, *, explicit_agent: bool = False)
             if explicit_agent
             else "Then return here and run the exact `!desktop confirm ...` command it prints.\n\n"
         )
-        + "Current Desktop target remains unchanged until confirmation.\n\n"
+        + "Current Desktop pairings remain unchanged until confirmation.\n\n"
         "**Legacy setup for the MindRoom menu bar app**\n\n"
         "If you still use the older MindRoom.app, paste this JSON into **Computer access > Connect** "
         "and follow the app's prompts. MindRoom Chat does not need this JSON.\n\n"
@@ -259,20 +319,24 @@ def _setup_response(scope: DesktopCommandScope, *, explicit_agent: bool = False)
 
 
 def _status_response(scope: DesktopCommandScope) -> str:
-    try:
-        credentials = _load_desktop_credentials(scope)
-    except CredentialsUnreadableError:
-        state = DesktopConfigurationState(
-            status=DesktopConfigurationStatus.INVALID,
-            error="Stored Desktop credentials could not be read.",
-        )
-    else:
-        state = desktop_configuration_state(credentials)
+    state = _configuration(scope)
     if state.status is DesktopConfigurationStatus.READY:
-        return f"✅ Desktop is configured for you and agent `{scope.agent_name}`."
+        lines = []
+        for row in state.devices:
+            info = row.summary
+            details = " · ".join(
+                _display_text(value) for value in (info.label, info.hostname, info.platform, info.device_id) if value
+            )
+            lines.append(f"- {details} — `{info.selector}`")
+        return f"✅ Desktop is configured for you and agent `{scope.agent_name}`.\n\n" + "\n".join(lines)
     if state.status is DesktopConfigurationStatus.INVALID:
-        return f"⚠️ Desktop configuration is invalid: {state.error} Pair again to replace it. {DESKTOP_PAIRING_GUIDANCE}"
+        return f"⚠️ Desktop configuration is invalid: {state.error} Ask an administrator to repair the stored roster."
     return f"Desktop setup is required for you and agent `{scope.agent_name}`. {DESKTOP_PAIRING_GUIDANCE}"
+
+
+def _display_text(value: str) -> str:
+    # Pairing metadata is user-controlled; avoid turning it into markup in a status reply.
+    return re.sub(r"([\\`*_{}\[\]()<>!~])", r"\\\1", value)
 
 
 def _run_command(scope: DesktopCommandScope, controller: DesktopControllerIdentity) -> str:
@@ -289,39 +353,20 @@ def _run_command(scope: DesktopCommandScope, controller: DesktopControllerIdenti
     return " \\\n  ".join(parts)
 
 
-def _confirm_response(scope: DesktopCommandScope, token: str, verification: str) -> str:
+def _confirm_response(scope: DesktopCommandScope, token: str, verification: str, label: str | None) -> str:
     _validate_desktop_scope(scope)
-    pending = confirm_desktop_pairing(
+    controller = scope.controller_identity(scope.agent_name)
+    run_command = _run_command(scope, controller)
+    computer = pair_desktop_computer(
         scope.runtime_paths,
         token=token,
         requester_id=scope.requester_id,
         agent_name=scope.agent_name,
         verification=verification,
+        metadata=DesktopPairingMetadata(label=desktop_metadata_text(label, "label")),
     )
-    assert pending.device_user_id is not None
-    assert pending.device_id is not None
-    assert pending.device_ed25519 is not None
-    credentials: dict[str, object] = {
-        "device_user_id": pending.device_user_id,
-        "device_id": pending.device_id,
-        "device_ed25519": pending.device_ed25519,
-    }
-    state = desktop_configuration_state(credentials)
-    if state.status is not DesktopConfigurationStatus.READY:
-        raise DesktopPairingError(state.error or "Claimed Desktop device identity is invalid.")
-    controller = scope.controller_identity(scope.agent_name)
-    run_command = _run_command(scope, controller)
-    save_desktop_credentials(
-        get_runtime_credentials_manager(scope.runtime_paths),
-        credentials,
-        requester_id=scope.requester_id,
-        agent_name=scope.agent_name,
-    )
-    complete_desktop_pairing(scope.runtime_paths, token=token)
     return (
-        f"✅ Desktop paired for you and agent `{scope.agent_name}`.\n\n"
-        "To pair in MindRoom Chat for macOS instead, stop any running Desktop bridge "
-        "and choose **Give Mac Access** in the agent's room.\n\n"
+        f"✅ Desktop paired for you and agent `{scope.agent_name}`: `{computer.summary.selector}`.\n\n"
         "For a first terminal run with no saved access, use this command to allow an app for this run:\n\n"
         f"```bash\n{run_command}\n```\n\n"
         "Replace `APPLICATION_ID` with one exact local application ID and repeat `--allow-app` as needed. "
@@ -332,26 +377,31 @@ def _confirm_response(scope: DesktopCommandScope, token: str, verification: str)
     )
 
 
-def _disconnect_response(
-    scope: DesktopCommandScope,
-    *,
-    confirmed: bool,
-    explicit_agent: bool = False,
-) -> str:
-    if not confirmed:
-        confirm_cmd = (
-            f"/desktop disconnect {scope.agent_name} confirm" if explicit_agent else "/desktop disconnect confirm"
-        )
-        return f"This removes your Desktop target for agent `{scope.agent_name}`. Run `{confirm_cmd}` to continue."
-    eligibility_error = desktop_disconnect_error(scope.config, scope.agent_name)
-    if eligibility_error is not None:
-        raise DesktopPairingError(eligibility_error)
-    delete_desktop_credentials(
+def _targeted_response(scope: DesktopCommandScope, parsed: _ParsedDesktopCommand) -> str:
+    if parsed.operation == "rotate":
+        _validate_desktop_scope(scope)
+    elif (error := desktop_disconnect_error(scope.config, scope.agent_name)) is not None:
+        raise DesktopPairingError(error)
+    row = resolve_desktop_computer(_configuration(scope), parsed.computer)
+    selector = row.summary.selector
+    explicit_agent = parsed.target_agent is not None
+    if parsed.operation == "rotate":
+        return _setup_response(scope, explicit_agent=explicit_agent, rotation=row.summary)
+    rename = parsed.operation == "rename"
+    if not rename and not parsed.confirmed:
+        agent = f" {scope.agent_name}" if explicit_agent else ""
+        confirm_cmd = f"/desktop disconnect{agent} --computer {selector} confirm"
+        return f"This removes computer `{selector}` for agent `{scope.agent_name}`. Run `{confirm_cmd}` to continue."
+    mutate_desktop_computer(
         get_runtime_credentials_manager(scope.runtime_paths),
         requester_id=scope.requester_id,
         agent_name=scope.agent_name,
+        target=(row.pin.device_id, row.summary.pairing_ref),
+        update_label=rename,
+        label=parsed.label,
     )
-    return f"✅ Desktop disconnected for you and agent `{scope.agent_name}`."
+    action = "renamed" if rename else "disconnected"
+    return f"✅ Desktop {action} for you and agent `{scope.agent_name}`: `{selector}`."
 
 
 def handle_desktop_command(args_text: str, *, scope: DesktopCommandScope) -> str:
@@ -359,9 +409,11 @@ def handle_desktop_command(args_text: str, *, scope: DesktopCommandScope) -> str
     parsed = _parse_desktop_args(args_text)
     if parsed is None:
         return (
-            "Usage: `/desktop setup [agent]`, `/desktop status [agent]`, "
-            "`/desktop confirm [agent] <code> <verification>`, "
-            "`/desktop rotate [agent]`, or `/desktop disconnect [agent] [confirm]`."
+            "Usage: `/desktop setup [agent]`, `/desktop status|list [agent]`, "
+            "`/desktop confirm [agent] <code> <verification> [--label <name>]`, "
+            "`/desktop rotate [agent] [--computer <selector>]`, "
+            "`/desktop rename [agent] [--computer <selector>] --label <name>`, "
+            "or `/desktop disconnect [agent] [--computer <selector>] [confirm]`."
         )
     if parsed.target_agent is not None and parsed.target_agent != scope.agent_name:
         return (
@@ -372,24 +424,34 @@ def handle_desktop_command(args_text: str, *, scope: DesktopCommandScope) -> str
         if owners is not None and scope.requester_id not in owners:
             return "❌ Desktop setup failed: Only this agent's owners can set up or inspect its Desktop pairing."
     try:
-        if parsed.operation in {"setup", "rotate"}:
-            response = _setup_response(scope, explicit_agent=parsed.target_agent is not None)
-        elif parsed.operation == "status":
-            response = _status_response(scope)
-        elif parsed.operation == "confirm":
-            assert parsed.token is not None
-            assert parsed.verification is not None
-            response = _confirm_response(scope, parsed.token, parsed.verification)
-        else:
-            response = _disconnect_response(
-                scope,
-                confirmed=parsed.confirmed,
-                explicit_agent=parsed.target_agent is not None,
-            )
-    except sqlite3.Error:
-        return "❌ Desktop setup is temporarily unavailable. Please try again."
+        return _execute_desktop_command(scope, parsed)
+    except DesktopComputerError as exc:
+        choices = ", ".join(
+            f"`{choice['selector']}` ({_display_text(str(choice['label'] or choice['hostname'] or choice['device_id']))})"
+            for choice in exc.choices
+        )
+        guidance = f" Use `--computer <selector>`: {choices}." if choices else ""
+        response = f"❌ Desktop command failed ({exc.code}): {exc}{guidance}"
+    except DesktopPairingPostConsumeError as exc:
+        response = f"❌ {exc} To continue, start setup or rotation again."
+    except (CredentialsUnreadableError, OSError, sqlite3.Error):
+        response = "❌ Desktop setup is temporarily unavailable. Please try again."
     except (DesktopIdentityError, DesktopPairingError, ValueError) as exc:
-        return f"❌ Desktop setup failed: {exc}"
+        response = f"❌ Desktop setup failed: {exc}"
+    return response
+
+
+def _execute_desktop_command(scope: DesktopCommandScope, parsed: _ParsedDesktopCommand) -> str:
+    if parsed.operation == "setup":
+        response = _setup_response(scope, explicit_agent=parsed.target_agent is not None)
+    elif parsed.operation in {"status", "list"}:
+        response = _status_response(scope)
+    elif parsed.operation == "confirm":
+        assert parsed.token is not None
+        assert parsed.verification is not None
+        response = _confirm_response(scope, parsed.token, parsed.verification, parsed.label)
+    else:
+        response = _targeted_response(scope, parsed)
     return response
 
 

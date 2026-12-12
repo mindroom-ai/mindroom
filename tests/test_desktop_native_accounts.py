@@ -510,6 +510,9 @@ async def test_account_scope_rejects_malformed_missing_and_device_keys(tmp_path:
     }
     assert set(host.status()) == {"device", "accounts"}
     assert set(cast("dict[str, object]", host.status()["device"])) == {
+        "computer_name",
+        "hostname",
+        "platform",
         "helper",
         "permissions",
         "extension_peer",

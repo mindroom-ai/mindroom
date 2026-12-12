@@ -551,6 +551,8 @@ def scheduled_call_offers_any_arguments(
     authored_confirmation: bool,
     tools: ToolRegistry | None = None,
     toolkit_name: str | None = None,
+    runtime_paths: RuntimePaths | None = None,
+    agent_name: str | None = None,
 ) -> bool:
     """Return whether a scheduled call's card may offer approving any arguments.
 
@@ -561,7 +563,16 @@ def scheduled_call_offers_any_arguments(
     """
     if not config.tool_approval.scheduled_any_arguments or approver_id != requester_id or authored_confirmation:
         return False
-    operation = grant_operation(config, tool_name, arguments, tools=tools, toolkit_name=toolkit_name)
+    operation = grant_operation(
+        config,
+        tool_name,
+        arguments,
+        tools=tools,
+        toolkit_name=toolkit_name,
+        runtime_paths=runtime_paths,
+        agent_name=agent_name,
+        requester_id=requester_id,
+    )
     return operation is not None and operation.mcp_server_id is None
 
 

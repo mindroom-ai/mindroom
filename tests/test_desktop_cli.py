@@ -374,12 +374,26 @@ def test_desktop_setup_logs_in_only_when_needed(
     monkeypatch.setattr(desktop_cli, "desktop_login", login)
     monkeypatch.setattr(desktop_cli, "_claim_pairing", pair)
 
-    result = runner.invoke(desktop_app, _SETUP_ARGS)
+    result = runner.invoke(desktop_app, [*_SETUP_ARGS, "--label", "Travel Mac"])
 
     assert result.exit_code == 0, result.output
     assert login.called is not session_exists
     assert pair.call_args.kwargs["code"] == "short-code"
+    assert pair.call_args.kwargs["label"] == "Travel Mac"
     assert "!desktop confirm short-code VERIFY123" in result.output
+
+
+@pytest.mark.usefixtures("cli_runtime")
+def test_desktop_setup_rejects_invalid_label_before_login(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An invalid label must not start SSO or claim a pairing code."""
+    login = MagicMock()
+    monkeypatch.setattr(desktop_cli, "desktop_login", login)
+
+    result = runner.invoke(desktop_app, [*_SETUP_ARGS, "--label", " PaIr:desk "])
+
+    assert result.exit_code != 0
+    assert "Desktop label cannot start with 'pair:'." in result.stderr
+    login.assert_not_called()
 
 
 @pytest.mark.usefixtures("cli_runtime")

@@ -145,6 +145,23 @@ def _credentials_aad(service: str) -> bytes:
     return service.encode("utf-8")
 
 
+def _unique_desktop_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    document = dict(pairs)
+    if len(document) != len(pairs):
+        msg = "Desktop credential JSON contains duplicate object keys"
+        raise ValueError(msg)
+    return document
+
+
+def _decode_credentials_json(payload: bytes, service: str) -> dict[str, Any]:
+    object_hook = _unique_desktop_json_object if service == "desktop" else None
+    data = json.loads(payload.decode("utf-8"), object_pairs_hook=object_hook)
+    if not isinstance(data, dict):
+        msg = "Credential payload must contain a JSON object"
+        raise TypeError(msg)
+    return data
+
+
 def _encrypted_credentials_payload(
     credentials: dict[str, Any],
     *,
@@ -166,11 +183,7 @@ def _decrypt_credentials_payload(payload: bytes, *, service: str, key: bytes) ->
     nonce = encrypted_payload[:_AES_GCM_NONCE_SIZE]
     ciphertext = encrypted_payload[_AES_GCM_NONCE_SIZE:]
     plaintext = AESGCM(key).decrypt(nonce, ciphertext, _credentials_aad(service))
-    data = json.loads(plaintext.decode("utf-8"))
-    if not isinstance(data, dict):
-        msg = "Encrypted credential payload must contain a JSON object"
-        raise TypeError(msg)
-    return data
+    return _decode_credentials_json(plaintext, service)
 
 
 def _ensure_private_directory(path: Path, *, harden_existing: bool = False) -> None:
@@ -571,17 +584,14 @@ class CredentialsManager:
                 service=normalized_service,
                 key=self._encryption_key,
             )
-        data = json.loads(payload.decode("utf-8"))
-        if not isinstance(data, dict):
-            msg = "Credential payload must contain a JSON object"
-            raise TypeError(msg)
-        return data
+        return _decode_credentials_json(payload, normalized_service)
 
-    def load_credentials(self, service: str) -> dict[str, Any] | None:
+    def load_credentials(self, service: str, *, fail_on_unreadable: bool = False) -> dict[str, Any] | None:
         """Load credentials for a service.
 
         Args:
             service: Name of the service
+            fail_on_unreadable: Raise CredentialsUnreadableError instead of ignoring an unreadable saved document.
 
         Returns:
             Credentials dictionary or None if not found
@@ -589,7 +599,7 @@ class CredentialsManager:
         """
         normalized_service = validate_service_name(service)
         credentials_path = self._credentials_file(normalized_service)
-        return self._load_credentials_file(normalized_service, credentials_path)
+        return self._load_credentials_file(normalized_service, credentials_path, fail_on_unreadable=fail_on_unreadable)
 
     def read_saved_credentials(self, service: str) -> dict[str, Any] | None:
         """Return the document saved for ``service``, None when none is, never a declared one.
@@ -608,10 +618,19 @@ class CredentialsManager:
         payload = _read_credentials_payload(credentials_path)
         return None if payload is None else self.decode_credentials(normalized_service, payload)
 
-    def _load_credentials_file(self, normalized_service: str, credentials_path: Path) -> dict[str, Any] | None:
+    def _load_credentials_file(
+        self,
+        normalized_service: str,
+        credentials_path: Path,
+        *,
+        fail_on_unreadable: bool = False,
+    ) -> dict[str, Any] | None:
         try:
             saved = self._read_saved(normalized_service, credentials_path)
         except _UNREADABLE_CREDENTIALS_ERRORS as exc:
+            if fail_on_unreadable:
+                msg = f"Stored credentials for {normalized_service} could not be loaded"
+                raise CredentialsUnreadableError(msg) from exc
             logger.warning(
                 "Failed to load encrypted credentials"
                 if self._encryption_key is not None
@@ -1080,13 +1099,23 @@ class CredentialLayers:
     # Why saves and deletes are refused when there is no store.
     refusal: str
 
-    def load(self, service: str) -> dict[str, Any] | None:
+    def load(
+        self,
+        service: str,
+        *,
+        fail_on_unreadable: bool = False,
+    ) -> dict[str, Any] | None:
         """Return the service's document: the store's fields over the shared layer's."""
-        shared = self.shared.load_credentials(service) if self.shared is not None else None
+
+        def read(manager: CredentialsManager | None) -> dict[str, Any] | None:
+            if manager is None:
+                return None
+            return manager.load_credentials(service, **({"fail_on_unreadable": True} if fail_on_unreadable else {}))
+
+        shared = read(self.shared)
         if self.granted_only:
             shared = _grantable_document(shared)
-        own = self.store.load_credentials(service) if self.store is not None else None
-        return _merge_credential_layers(shared, own)
+        return _merge_credential_layers(shared, read(self.store))
 
     def writable_store(self) -> CredentialsManager:
         """Return the store saves and deletes go to, refusing a target that has none."""

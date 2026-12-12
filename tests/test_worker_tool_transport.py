@@ -916,7 +916,7 @@ async def test_browser_primary_placement_binds_positional_arguments(
     ("arguments", "error"),
     [
         ({"target": "host", "node": "unsupported"}, "node parameter is not supported"),
-        ({"target": "desktop"}, "configured Matrix desktop device identity"),
+        ({"target": "desktop"}, "setup_required"),
     ],
 )
 async def test_browser_invalid_targets_fail_before_worker_lease(
@@ -930,7 +930,10 @@ async def test_browser_invalid_targets_fail_before_worker_lease(
         result = await run_offered(agent, "browser_read", {"action": "status", **arguments})
 
     assert result.is_error
-    assert error in result.content
+    if arguments["target"] == "desktop":
+        assert json.loads(result.content)["code"] == error
+    else:
+        assert error in result.content
 
 
 @pytest.mark.asyncio

@@ -77,7 +77,11 @@ _COMMAND_DOCS = {
     CommandType.HELP: ("/help [topic]", "Get help"),
     CommandType.RELOAD_PLUGINS: ("/reload-plugins", "Reload configured plugins (admin only)"),
     CommandType.CONFIG: ("/config <operation>", "Manage configuration"),
-    CommandType.DESKTOP: ("/desktop [setup|status|confirm|rotate|disconnect]", "Manage your Desktop target"),
+    CommandType.DESKTOP: (
+        "/desktop [setup|status|list|confirm|rotate|rename|disconnect]",
+        "Add computers with `setup`; `list` shows `pair:<ref>` selectors for `--computer <selector>` "
+        "on `rotate`, `rename`, and `disconnect`",
+    ),
     CommandType.MODEL: ("/model [name|name@level|list|reset]", "Show or switch the model used in the current thread"),
     CommandType.ROOM_MODEL: (
         "/room_model [name|name@level|list|reset]",

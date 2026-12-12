@@ -369,7 +369,7 @@ class DesktopResponseRouter:
             except OlmToDeviceError as exc:
                 msg = (
                     f"Desktop delivery failed: {exc}. The action outcome is unknown; do not repeat automatically. "
-                    f"Query request_status with request_id={command.request_id!r}."
+                    "Follow the recovery instructions for the selected computer."
                 )
                 raise DesktopRequestError(msg, request_id=command.request_id) from exc
         finally:
@@ -402,7 +402,6 @@ def _timeout_message(command: DesktopCommand, *, timeout_seconds: float) -> str:
     message = (
         f"Desktop device did not answer within {timeout_seconds:g} seconds. "
         "Ensure the local `mindroom desktop run` process is running; do not guess another command name or flags."
-        f" Query request_status with request_id={command.request_id!r} to recover the recorded outcome."
     )
     if command.action == "run_shell":
         return (
@@ -412,21 +411,13 @@ def _timeout_message(command: DesktopCommand, *, timeout_seconds: float) -> str:
     if command.action == "check_shell":
         return (
             f"{message} A finished handle's output is handed over only once, so do not call check_shell again "
-            "for this handle; call it again only if request_status reports not_found."
+            "for this handle unless its recorded outcome shows it was not found."
         )
     if command.action == "kill_shell":
-        return f"{message} The kill outcome is unknown; query request_status before deciding the next step."
+        return f"{message} The kill outcome is unknown."
     if command.action not in DESKTOP_CONTROL_ACTIONS:
         return message
-    recovery_action = (
-        "browser_read(action='tabs' or 'snapshot', target='desktop')"
-        if command.action in DESKTOP_BROWSER_ACTIONS
-        else "get_app_state"
-    )
-    return (
-        f"{message} The action outcome is unknown and it may have completed; do not repeat it automatically. "
-        f"Request {recovery_action} before deciding the next step."
-    )
+    return f"{message} The action outcome is unknown and it may have completed; do not repeat it automatically."
 
 
 _ROUTERS: weakref.WeakKeyDictionary[nio.AsyncClient, DesktopResponseRouter] = weakref.WeakKeyDictionary()

@@ -8,12 +8,23 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
+from pydantic import TypeAdapter, ValidationError
+
+from mindroom.browser.call_limit import BROWSER_FUNCTION_NAMES
+from mindroom.config.authored_overrides import AUTHORED_OVERRIDE_INHERIT
+from mindroom.config.models import ToolConfigEntry
 from mindroom.config.tool_aliases import canonical_tool_name
+from mindroom.credentials.manager import CredentialsUnreadableError, credential_layers, get_runtime_credentials_manager
 from mindroom.mcp.config import resolved_mcp_tool_prefix
 from mindroom.reactive_triggers.authoring import is_script_check_write
+from mindroom.tool_system.placement import primary_owns_tool_settings
+from mindroom.tool_system.registry import builtin_tool_registry
+from mindroom.tool_system.worker_routing import build_agent_toolkit_worker_target, build_requester_execution_identity
 
 if TYPE_CHECKING:
     from mindroom.config.main import Config
+    from mindroom.config.personal_agents import PersonalAgentTemplateConfig
+    from mindroom.constants import RuntimePaths
     from mindroom.tool_system.registry import ToolRegistry
 
 __all__ = [
@@ -30,6 +41,7 @@ __all__ = [
     "approval_timestamp",
     "canonical_arguments",
     "grant_operation",
+    "is_current_grant_operation",
     "valid_auto_approve_seconds",
 ]
 
@@ -38,6 +50,8 @@ AUTO_APPROVE_OPTIONS = (300, 600, 1800)
 EXACT_ARGUMENTS = "exact_arguments"
 ANY_ARGUMENTS = "any_arguments"
 SCHEDULED_SCOPE_OPTIONS = (EXACT_ARGUMENTS, ANY_ARGUMENTS)
+_DESKTOP_GRANT_EXCLUSIONS = frozenset({"desktop_read", "desktop_control", "run_desktop_shell"})
+_BROWSER_HOST_SCOPE = "browser-host:"
 
 
 def valid_auto_approve_seconds(value: object) -> bool:
@@ -65,7 +79,8 @@ class ApprovalOperation:
         operation = [self.tool_name]
         if self.mcp_server_id is not None and self.mcp_tool_name is not None:
             operation.extend((self.mcp_server_id, self.mcp_tool_name))
-        return self.binding + ":" + json.dumps(operation, separators=(",", ":"))
+        target = _BROWSER_HOST_SCOPE if self.tool_name in BROWSER_FUNCTION_NAMES else ""
+        return self.binding + ":" + target + json.dumps(operation, separators=(",", ":"))
 
     def scope_wire(self, scope_id: str, entity_name: str, invoking_agent: str) -> dict[str, object]:
         """Describe the same resolved target without exposing private bindings."""
@@ -78,6 +93,17 @@ class ApprovalOperation:
             "invoking_agent": invoking_agent,
             "operation": operation,
         }
+
+
+def is_current_grant_operation(tool_name: str, operation: str) -> bool:
+    """Reject persisted scopes for operations that can no longer receive the consent they offered."""
+    # LEGACY_COMPAT: Pre-roster Desktop and Browser scopes did not bind a target.
+    # Legacy format: action keys without a routing scope, last written by v2026.12.387 before multi-computer Desktop.
+    # Handling: Reject Desktop scopes and Browser scopes without the host marker; exact-call approval is unaffected.
+    # Coverage: tests/test_tool_approval_grants.py::test_pre_upgrade_desktop_offers_and_grants_are_stale_after_restart.
+    return tool_name not in _DESKTOP_GRANT_EXCLUSIONS and (
+        tool_name not in BROWSER_FUNCTION_NAMES or operation.partition(":")[2].startswith(_BROWSER_HOST_SCOPE)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,7 +119,13 @@ class ApprovalGrantScope:
     invoking_agent: str
 
 
-_ACTION_SCOPED_TOOLS = frozenset({"memory", "todo", "scheduler", "attachment"})
+_BUILTIN_ARGUMENT_SCOPES = {
+    "memory": ("memory", "action"),
+    "todo": ("todo", "action"),
+    "scheduler": ("scheduler", "action"),
+    "attachment": ("attachment", "action"),
+}
+_TOOL_ENTRIES = TypeAdapter(list[ToolConfigEntry])
 _TOOLKIT_DISPATCH_SCOPED_ARGS: dict[tuple[str, str], str] = {
     ("file_generation", "generate_file"): "format",
     ("visualization", "create_chart"): "chart_type",
@@ -131,8 +163,8 @@ def _action_scoped_tool(
     tools: ToolRegistry | None,
     toolkit_name: str | None,
 ) -> tuple[str, str] | None:
-    if tool_name in _ACTION_SCOPED_TOOLS:
-        return tool_name, "action"
+    if (builtin_scope := _BUILTIN_ARGUMENT_SCOPES.get(tool_name)) is not None:
+        return builtin_scope
     candidates = None if toolkit_name is None else _candidate_toolkits(config, toolkit_name)
     if (
         candidates is not None
@@ -156,6 +188,133 @@ def _action_scoped_tool(
     return _toolkit_dispatch_scope(tool_name, tools=tools, candidate_toolkits=None)
 
 
+def _is_host_browser_target(target: object) -> bool:
+    return isinstance(target, str) and target.strip().lower() == "host"
+
+
+def _has_non_host_browser_default(entries: list[ToolConfigEntry]) -> bool:
+    return any(
+        entry.name == "browser"
+        and (target := entry.overrides.get("default_target", "host")) != AUTHORED_OVERRIDE_INHERIT
+        and not _is_host_browser_target(target)
+        for entry in entries
+    )
+
+
+def _has_non_host_template_browser_default(template: PersonalAgentTemplateConfig) -> bool:
+    if _has_non_host_browser_default(template.agent.tools):
+        return True
+    try:
+        return any(
+            _has_non_host_browser_default(_TOOL_ENTRIES.validate_python(overrides["tools"]))
+            for overrides in template.users.values()
+            if "tools" in overrides
+        )
+    except ValidationError:
+        return True  # A raw, malformed per-user override cannot establish a host-only default.
+
+
+def _has_non_host_stored_browser_default(runtime_paths: RuntimePaths) -> bool:
+    """Check both runtime stores conservatively when no invoking agent is known."""
+    try:
+        manager = get_runtime_credentials_manager(runtime_paths)
+        shared = manager.shared_manager()
+        stores = (manager,) if shared is manager else (manager, shared)
+        return any(
+            not _is_host_browser_target(
+                (store.load_credentials("browser", fail_on_unreadable=True) or {}).get("default_target", "host"),
+            )
+            for store in stores
+        )
+    except (CredentialsUnreadableError, ValueError):
+        return True
+
+
+def _agent_browser_targets_computer(
+    config: Config,
+    agent_name: str,
+    *,
+    tools: ToolRegistry | None,
+    runtime_paths: RuntimePaths | None,
+    requester_id: str | None,
+) -> bool:
+    """Resolve the invoking agent's Browser target with the same authored-over-stored precedence as the toolkit."""
+    try:
+        agent = config.resolve_agent(agent_name)
+        authored = next((entry.tool_config_overrides for entry in agent.tools.authored if entry.name == "browser"), {})
+        if (target := authored.get("default_target", AUTHORED_OVERRIDE_INHERIT)) != AUTHORED_OVERRIDE_INHERIT:
+            return not _is_host_browser_target(target)
+        if runtime_paths is None:
+            return False
+        worker_target = build_agent_toolkit_worker_target(
+            agent.policy.effective_execution_scope,
+            agent_name,
+            is_private=agent.policy.is_private,
+            execution_identity=build_requester_execution_identity(
+                agent_name=agent_name,
+                runtime_paths=runtime_paths,
+                requester_id=requester_id,
+            ),
+            runtime_paths=runtime_paths,
+        )
+        # Match resolve_tool_settings, but fail closed rather than ignoring an unreadable saved default.
+        settings = credential_layers(
+            "browser",
+            credentials_manager=get_runtime_credentials_manager(runtime_paths),
+            worker_target=worker_target,
+            allowed_shared_services=config.get_worker_grantable_credentials(),
+            primary_built_tool=primary_owns_tool_settings(
+                "browser",
+                tools if tools is not None else builtin_tool_registry(),
+                runtime_paths=runtime_paths,
+            ),
+        ).load("browser", fail_on_unreadable=True)
+        return not _is_host_browser_target((settings or {}).get("default_target", "host"))
+    except (CredentialsUnreadableError, OSError, ValueError):
+        return True  # Unknown routing or unreadable settings cannot establish a host-only default.
+
+
+def _browser_targets_computer(
+    config: Config,
+    arguments: dict[str, object],
+    *,
+    tools: ToolRegistry | None,
+    runtime_paths: RuntimePaths | None,
+    agent_name: str | None,
+    requester_id: str | None,
+) -> bool:
+    if arguments.get("computer") is not None:
+        return True
+    if (target := arguments.get("target")) is not None and target != "":
+        return not _is_host_browser_target(target)
+    # Host-only Browser offers hide `target`. Use the invoking agent's effective default when known.
+    if agent_name is not None:
+        return _agent_browser_targets_computer(
+            config,
+            agent_name,
+            tools=tools,
+            runtime_paths=runtime_paths,
+            requester_id=requester_id,
+        )
+    return (
+        _has_non_host_browser_default(config.defaults.tools)
+        or any(_has_non_host_browser_default(agent.tools) for agent in config.agents.values())
+        or any(_has_non_host_template_browser_default(template) for template in config.personal_agents.values())
+        or (runtime_paths is not None and _has_non_host_stored_browser_default(runtime_paths))
+    )
+
+
+def _grant_excluded(tool_name: str, arguments: dict[str, object]) -> bool:
+    # Pairings can change without changing an operation's config binding, even for an explicit computer selector.
+    if tool_name in _DESKTOP_GRANT_EXCLUSIONS:
+        return True
+    # Creating or replacing scheduled Python must never receive a timed grant, even without a registry.
+    if tool_name == "triggers_write":
+        action = arguments.get("action")
+        return not isinstance(action, str) or not action.strip() or is_script_check_write(arguments)
+    return False
+
+
 def grant_operation(
     config: Config,
     tool_name: str,
@@ -163,8 +322,23 @@ def grant_operation(
     *,
     tools: ToolRegistry | None = None,
     toolkit_name: str | None = None,
+    runtime_paths: RuntimePaths | None = None,
+    agent_name: str | None = None,
+    requester_id: str | None = None,
 ) -> ApprovalOperation | None:
     """Bind a concrete tool operation, including generic MCP dispatch targets and action-dispatched tools."""
+    if _grant_excluded(tool_name, arguments) or (
+        tool_name in BROWSER_FUNCTION_NAMES
+        and _browser_targets_computer(
+            config,
+            arguments,
+            tools=tools,
+            runtime_paths=runtime_paths,
+            agent_name=agent_name,
+            requester_id=requester_id,
+        )
+    ):
+        return None
     for server_id, server in config.mcp_servers.items():
         prefix = resolved_mcp_tool_prefix(server_id, server)
         if tool_name == f"{prefix}_call_tool":
@@ -172,11 +346,6 @@ def grant_operation(
             if not isinstance(remote, str) or not remote.strip():
                 return None
             return ApprovalOperation(approval_binding(config), tool_name, server_id, remote)
-    # Creating or replacing scheduled Python must never receive a timed grant, even without a registry.
-    if tool_name == "triggers_write":
-        action = arguments.get("action")
-        if not isinstance(action, str) or not action.strip() or is_script_check_write(arguments):
-            return None
     if (action_scope := _action_scoped_tool(config, tool_name, tools=tools, toolkit_name=toolkit_name)) is not None:
         scope_owner, dispatch_arg = action_scope
         dispatch_value = arguments.get(dispatch_arg)

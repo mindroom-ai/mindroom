@@ -55,7 +55,7 @@ Set `defaults.desktop_pairing: explicit_only` to restrict pairing to agents that
 Never put device identity fields in agent YAML for the `desktop` tool; each user pairs their own computer through chat.
 Pairings are already scoped to one requester and one agent, so add `private: {per: user_agent}` only when the agent's whole runtime and state should also be requester-private.
 The tool needs a live Matrix room and runs in the primary agent process, so it is unavailable in [OpenAI-compatible API](https://docs.mindroom.chat/openai-api/) runs.
-To drive the user's signed-in browser, also configure the [`browser`](https://docs.mindroom.chat/tools/web-scraping-and-browser/#browser) tool with the bridge's device identity and follow [Use the Signed-In Browser Profile](#use-the-signed-in-browser-profile).
+To drive the user's signed-in browser, also enable the [`browser`](https://docs.mindroom.chat/tools/web-scraping-and-browser/#browser) tool and follow [Use the Signed-In Browser Profile](#use-the-signed-in-browser-profile).
 
 ## 2. Pair the Computer
 
@@ -284,6 +284,8 @@ Restricted pages, such as browser settings and the Chrome Web Store, cannot be a
   Then click **Reload** when the update banner appears in the popup. If the running unpacked version predates this check and shows no banner, reload it once from the browser's extensions page. Later updates can be detected directly from the unpacked files, whether Chat or the CLI staged them.
 
 See [`browser`](https://docs.mindroom.chat/tools/web-scraping-and-browser/#browser) for desktop target configuration and supported actions, and the [Privacy Policy](https://docs.mindroom.chat/privacy/#browser-extension) for what data the extension handles.
+A standalone Browser pin applies only before you pair Desktop for that agent.
+If you disconnect the last paired computer, Browser returns `setup_required` instead of falling back to the static pin.
 To allow loopback destinations (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`) in the [desktop browser network checks](#security-model) without also allowing other private destinations, turn on **Allow localhost and loopback sites** in **Settings → This Mac → Browser Control** or set `browser.allow_loopback: true` in the desktop native config and restart the desktop bridge.
 For app-level control of the browser window, or for Safari and other browsers, allowlist the browser as an application.
 
@@ -472,7 +474,10 @@ MindRoom's normal [tool output files](https://docs.mindroom.chat/tools/execution
 ## Uncertain Outcomes
 
 A timeout returns the original `request_id` and an unknown outcome; the action may still be queued or may have run (and `run_desktop_shell` automatically recovers uncertain transport replies via `request_status` without replaying commands).
-Call `desktop_read(action="request_status", request_id="...")` to read `queued`, `running`, `completed`, `unknown`, or `not_found`, including after the bridge restarts.
+For paired computers, call `desktop_read(action="request_status", request_id="...")` to read `queued`, `running`, `completed`, `unknown`, or `not_found`, including after the bridge restarts.
+Pass the original result's canonical `pair:<ref>` as `computer` so Desktop or Browser recovery goes back to the same pairing even if a label changed.
+If that pairing has been removed or replaced, do not retry the original action on another computer.
+For a standalone Browser pin without a Desktop pairing, inspect the same computer with a Browser read instead of polling or repeating the uncertain action.
 Only the requester and agent that sent the action can read its outcome; other callers get `not_found`, and `not_found` does not prove that the action never ran.
 Do not repeat an uncertain action automatically; observe current state first, because some apps change their UI and still report an error.
 Work interrupted by a bridge restart is never replayed and can report `unknown`.
@@ -511,12 +516,16 @@ tool_approval:
 Observation and read-only folder access (`desktop_read`) stay immediate while matched app-control actions (`desktop_control`) wait for the original requester's approval in Matrix.
 Matrix approval does not replace an absent or expired local lease, and it does not cover the separate `browser` tool.
 Adding a rule matching `run_desktop_shell` adds a chat confirmation before a shell request is sent, and the command still waits for approval on the computer.
+Timed grants from approval cards are unavailable for `desktop_read`, `desktop_control`, `run_desktop_shell`, and desktop-targeted `browser_*` calls so a grant cannot carry over to another computer or a rotated pairing.
+An explicitly enabled conversation-wide `/auto_approve` window still applies to these calls.
+Local per-controller shell approvals on each paired Mac are unchanged.
 
 ## Operations
 
-- **Rotate the local device**: Run `mindroom desktop login --replace`, revoke the old device in your Matrix account settings, then run `!desktop rotate` in the agent chat and follow its pairing command.
+- **Rotate the local device**: Run `mindroom desktop login --replace` and revoke the old device in your Matrix account settings.
   `--replace` does not revoke the old device by itself.
-  If a `browser` tool uses the desktop target, update its `device_id` and `device_ed25519` settings to the new device, or its calls fail.
+  For a paired computer, then run `!desktop rotate --computer <selector>` in the agent chat and follow its pairing command.
+  For a standalone Browser pin without a Desktop pairing, update the Browser pin's `device_id` and `device_ed25519` to the new device directly instead of running `!desktop rotate`.
 - **Add or change cloud controllers**: The v2 command journal (`commands.sqlite3`) and `v: 2` native config isolate command history and allowlists per controller inside one storage directory, so a single bridge can serve multiple paired cloud controllers or rotate an existing controller device without switching `--storage-path`.
   In MindRoom Chat, use **Give Mac Access** in the new agent's room to add another pairing without removing existing access.
   Run `mindroom desktop setup` to re-pair or rotate an existing terminal controller in place, or to replace a single-controller terminal setup.
@@ -529,23 +538,32 @@ Adding a rule matching `run_desktop_shell` adds a chat confirmation before a she
 
 ### `!desktop`
 
-Manage your Desktop pairing for one Desktop-enabled agent.
+Manage your paired computers for one Desktop-enabled agent.
 Run these commands in a private Matrix room containing only you and one Desktop-enabled agent, plus the owner account if it is in the room:
 
 ```text
 !desktop setup
 !desktop status
-!desktop confirm <code> <verification>
-!desktop rotate
-!desktop disconnect
-!desktop disconnect confirm
+!desktop list
+!desktop confirm <code> <verification> [--label <name>]
+!desktop rotate [--computer <selector>]
+!desktop rename [--computer <selector>] --label <name>
+!desktop disconnect [--computer <selector>]
+!desktop disconnect --computer <selector> confirm
 ```
 
-`!desktop setup` starts manual pairing, and `!desktop confirm` completes it with the exact command that local setup prints.
-`!desktop rotate` starts the same flow while leaving the current pairing active until confirmation.
-`!desktop status`, or `!desktop` alone, reports whether a Desktop target is configured for you and this agent.
+To add another computer without removing existing pairings, use the terminal command from `!desktop setup` or a multi-computer-capable MindRoom Chat client.
+Older MindRoom Chat versions replace a sole legacy pairing instead of adding a second computer.
+Complete each setup with the confirmation command that local setup prints.
+`!desktop list` lists paired computers and their canonical `pair:<ref>` selectors, and `!desktop status` reports whether Desktop is configured for you and this agent.
+Use `--computer <selector>` to rotate, rename, or disconnect a specific computer by its label, hostname, device ID, or canonical selector.
+Rotation replaces only the selected pairing and leaves it active until confirmation.
+Give each computer a distinct name with a command such as `!desktop rename --computer pair:<ref> --label "Office Mac"`.
+Custom labels cannot start with `pair:` (case-insensitive).
+For tool calls, use `desktop_read(action="list_computers")` to see the choices, then pass the selector as `computer` to Desktop tools, shell, or Browser with `target="desktop"`.
+A selector is required when more than one computer is paired; if a name is ambiguous, use the canonical selector from the list.
 In MindRoom Chat for macOS, bare `/desktop` opens the access sheet instead of reporting status. Subcommands such as `/desktop status` still go to the agent.
-`!desktop disconnect` asks for confirmation, and `!desktop disconnect confirm` removes your pairing for this agent, so its `desktop` calls need setup again.
+`!desktop disconnect` prints a confirmation command that removes only the selected pairing.
 The agent can report setup status, but it cannot start, confirm, rotate, or disconnect pairing on your behalf.
 
 ## Current Limits

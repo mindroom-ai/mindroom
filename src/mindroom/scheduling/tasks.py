@@ -1221,6 +1221,8 @@ async def schedule_approved_tool_call(
         authored_confirmation=call.authored_confirmation,
         tools=config_plugins(config, context.runtime_paths).tools,
         toolkit_name=call.toolkit_name,
+        runtime_paths=context.runtime_paths,
+        agent_name=agent_name,
     )
     workflow = ScheduledWorkflow(
         schedule_type="once",

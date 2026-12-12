@@ -842,6 +842,8 @@ async def test_native_status_matches_v2_golden(
     offline_runtime_session: _OfflineMatrix,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr("mindroom.desktop.native_protocol.socket.gethostname", lambda: "fixture-computer.local")
+    monkeypatch.setattr("mindroom.desktop.native_protocol.sys.platform", "darwin")
     monkeypatch.setattr("mindroom.desktop.browser_extension_hub.bundled_browser_extension_version", lambda: "1.2.3")
     monkeypatch.setattr("mindroom.desktop.native_host._browser_runtime_available", lambda _: True)
     perms = _mock_macos_permissions(monkeypatch)

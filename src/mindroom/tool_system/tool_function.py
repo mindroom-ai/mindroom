@@ -128,6 +128,7 @@ class ToolFunction:
     ``parameters`` is the final JSON schema the model receives; readers must not mutate it.
     ``nullable_optional_parameters`` names derived parameters whose ``None`` branch ``parameters`` omitted because
     their default is ``None``, so execution-side validation still accepts explicit JSON ``null`` for them.
+    ``literal_arguments`` names arguments that bypass model-string coercion (for example, a selector named "null").
     ``compat_parameters`` names entrypoint parameters intentionally omitted from an open ``parameters`` schema for
     compactness or capability gating, so scheduled-call validation still accepts and type-checks them against the
     entrypoint without reopening parameters hidden because an action was disabled.
@@ -164,6 +165,7 @@ class ToolFunction:
     returns: str | None = None
     managed_description: str | None = None
     nullable_optional_parameters: frozenset[str] = frozenset()
+    literal_arguments: frozenset[str] = frozenset()
     compat_parameters: frozenset[str] = frozenset()
     strict: bool | None = None
     gate: ToolGate | None = None

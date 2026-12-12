@@ -42,11 +42,13 @@ from mindroom.desktop.protocol import (
     DesktopPairingClaim,
     DesktopPairingConfirm,
     DesktopPairingConfirmed,
+    DesktopPairingMetadata,
     DesktopProtocolError,
     DesktopResponse,
     DesktopSetupDescriptor,
     DesktopSetupOffer,
     DesktopSetupRequest,
+    DesktopTargetedDeviceRequest,
     EncryptedDesktopMedia,
     desktop_app_state_options,
     desktop_full_state,
@@ -416,7 +418,11 @@ def test_olm_pairing_confirm_and_status_responses_round_trip_and_validate() -> N
     )
     confirm_content = confirm.to_content()
     assert confirm_content["v"] == 1
+    assert "multi_computer" not in confirm_content
     assert DesktopPairingConfirm.from_content(confirm_content) == confirm
+    multi = replace(confirm, multi_computer=True)
+    assert multi.to_content()["multi_computer"] is True
+    assert DesktopPairingConfirm.from_content(multi.to_content()) == multi
     for change in (
         {"v": 2},
         {"nonce": "   "},
@@ -425,9 +431,14 @@ def test_olm_pairing_confirm_and_status_responses_round_trip_and_validate() -> N
         {"verification": "v" * 65},
         {"device_id": "d" * 257},
         {"device_ed25519": "k" * 257},
+        {"multi_computer": "true"},
+        {"multi_computer": 1},
+        {"multi_computer": None},
     ):
         with pytest.raises(DesktopProtocolError):
             DesktopPairingConfirm.from_content({**confirm_content, **change})
+    with pytest.raises(DesktopProtocolError, match="label cannot start with 'pair:'"):
+        DesktopPairingConfirm.from_content({**confirm_content, "label": " PaIr:desk "})
 
     for cls in (DesktopPairingConfirmed, DesktopDisconnectConfirmed):
         ok_reply = cls(nonce=nonce, agent_name="computer", ok=True)
@@ -855,3 +866,40 @@ async def test_gui_control_action_contract_matches_across_standalone_batch_and_h
         with pytest.raises(DesktopProtocolError):
             await runner(provider, cmd, destination=InputDestination(APP_ID, "s1"))
         assert provider.calls == []
+
+
+def test_pairing_metadata_is_additive_and_sanitized() -> None:
+    """Old payloads still parse; new optional display strings are bounded and cannot carry control characters."""
+    old = DesktopPairingClaim("code").to_content()
+    claim = DesktopPairingClaim.from_content(
+        {**old, "hostname": " mac.local ", "platform": "darwin", "label": "Desk", "computer_name": "unused"},
+    )
+    assert "computer_name" not in claim.to_content()
+    assert claim.metadata == DesktopPairingMetadata(label="Desk", hostname="mac.local", platform="darwin")
+    for invalid in ("a\nb", "a" * 256, 1, "  "):
+        with pytest.raises(DesktopProtocolError, match="hostname"):
+            DesktopPairingClaim.from_content({**old, "hostname": invalid})
+    with pytest.raises(DesktopProtocolError, match="label cannot start with 'pair:'"):
+        DesktopPairingClaim.from_content({**old, "label": " PaIr:desk "})
+    assert DesktopPairingClaim.from_content({**old, "hostname": "pair:desk", "platform": "pair:mac"}).metadata == (
+        DesktopPairingMetadata(hostname="pair:desk", platform="pair:mac")
+    )
+
+
+def test_targeted_disconnect_has_a_distinct_version_and_rename_requires_label_field() -> None:
+    """Old disconnect parsers must never accept a targeted payload, and null explicitly clears a label."""
+    request = DesktopTargetedDeviceRequest("nonce-test-0123456", "code", "DEVICE", "Ref_1")
+    content = request.to_content()
+    assert DesktopTargetedDeviceRequest.from_content(content) == request
+    with pytest.raises(DesktopProtocolError, match="version"):
+        DesktopDisconnectRequest.from_content(content)
+    for fields in ({"device_id": " "}, {"pairing_ref": "invalid.ref"}, {"pairing_ref": None}):
+        with pytest.raises(DesktopProtocolError):
+            DesktopTargetedDeviceRequest.from_content({**content, **fields})
+    rename = request.to_content(update_label=True)
+    assert DesktopTargetedDeviceRequest.from_content(rename, update_label=True) == request
+    with pytest.raises(DesktopProtocolError, match="label cannot start with 'pair:'"):
+        DesktopTargetedDeviceRequest.from_content({**rename, "label": " PaIr:desk "}, update_label=True)
+    del rename["label"]
+    with pytest.raises(DesktopProtocolError, match="missing label"):
+        DesktopTargetedDeviceRequest.from_content(rename, update_label=True)

@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import json
+import socket
+import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 from uuid import UUID
@@ -46,6 +48,18 @@ _NATIVE_ACTIONS = frozenset(
     },
 )
 _REQUEST_KEYS = frozenset({"v", "request_id", "action", "parameters"})
+
+
+def native_computer_metadata() -> dict[str, str]:
+    """Return machine display metadata shared by native status and the pairing claim sender."""
+    try:
+        hostname = socket.gethostname()
+    except OSError:
+        hostname = ""
+    if not hostname.isprintable() or not hostname.strip():
+        hostname = "localhost"
+    hostname = hostname.strip()[:255]
+    return {"hostname": hostname, "computer_name": hostname.partition(".")[0] or hostname, "platform": sys.platform}
 
 
 class NativeProtocolError(ValueError):
@@ -147,5 +161,6 @@ __all__ = [
     "NativeProtocolError",
     "NativeRequest",
     "encode_native_message",
+    "native_computer_metadata",
     "parse_native_request",
 ]
