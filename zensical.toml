@@ -85,6 +85,7 @@ nav = [
       { "Media & Content" = "tools/media-and-content.md" },
       { "Matrix & Threads" = "tools/matrix-and-attachments.md" },
       { "Matrix Message Tool" = "tools/matrix-message.md" },
+      { "Matrix Polls" = "tools/polls.md" },
       { "Chat UI Actions" = "tools/chat-ui.md" },
       { "Messaging & Social" = "tools/messaging-and-social.md" },
       { "Project Management" = "tools/project-management.md" },

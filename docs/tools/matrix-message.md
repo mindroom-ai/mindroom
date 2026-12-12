@@ -113,6 +113,7 @@ The tool also takes the standard [`mindroom_output_path`](execution-and-coding.m
 
 `send` requires text, attachments, or both.
 `edit` requires non-empty text and can only edit messages the agent's own account sent.
+Edit a native Matrix poll through [`polls(action="edit")`](polls.md) instead.
 [Interactive prompts](../interactive.md) cannot be sent or edited through this tool and return `Interactive prompts are only supported in normal agent responses.`; put them in the agent's normal reply instead.
 `read` returns recent messages with their event IDs, and thread reads also list which messages can be edited.
 Room-timeline reads skip encrypted messages the agent cannot decrypt, and `limit` counts fetched events, so edits and unreadable messages can leave fewer visible messages than `limit`.

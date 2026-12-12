@@ -326,6 +326,7 @@ class VisibleMessage:
     revision_event_id: str
     revision_ts: int
     content: Mapping[str, object]
+    event_type: str = "m.room.message"
 
 
 class HydrationPolicy(IntEnum):

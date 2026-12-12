@@ -579,6 +579,8 @@ Matrix sync callback
 | `matrix_content_keys.py` | Matrix wire keys and values for routing, scheduling, stream status, and rich message content |
 | `matrix/message_content.py` | Canonical extraction and sidecar resolution for received Matrix messages and edits |
 | `matrix/message_builder.py` | Message content building helpers |
+| `matrix/polls.py` | Native Matrix poll wire formats, replacements, and vote tallying |
+| `custom_tools/polls.py` | Room-context `polls` toolkit for creating, reading, editing, and closing native polls |
 | `matrix/inline_dollar_math.py` | Inline dollar math and currency boundary matching for formatted messages |
 | `matrix/guarded_rooms.py` | The one room a task context may send into only from an allowed scope, checked by every Matrix send: a contact turn guards its contact room, and `matrix_message` allows the sends its contact policy approved |
 | `matrix/provisioning.py` | Hosted provisioning client flow used for local pairing and server-side agent registration |

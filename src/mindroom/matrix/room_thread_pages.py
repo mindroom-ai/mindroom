@@ -16,9 +16,11 @@ from mindroom.matrix.client_visible_messages import (
     RawRoomEventResponse,
     decrypt_bundled_replacement,
     has_redaction_marker,
+    is_visible_poll_start_event,
 )
 from mindroom.matrix.conversation_hydration import readable_event
 from mindroom.matrix.event_info import EventInfo
+from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
 from mindroom.matrix.state_failures import StateFailure, state_failure
 from mindroom.matrix_content_keys import CALL_CONTENT_KEY, CONVERSATION_CONTENT_KEY, ROOM_THREAD_MODE_EVENT_TYPE
 from mindroom.matrix_identifiers import is_concrete_matrix_user_id
@@ -196,7 +198,7 @@ async def raw_room_messages_page(
         start=start,
         limit=100,
         direction=nio.MessageDirection.back,
-        message_filter={"types": list(ROOM_HISTORY_MESSAGE_TYPES)},
+        message_filter={"types": [*ROOM_HISTORY_MESSAGE_TYPES, *POLL_START_EVENT_TYPES]},
     )
     return await _send_thread_page(client, _RawRoomMessagesResponse, method, path, room_id)
 
@@ -260,22 +262,23 @@ def is_standalone_thread_root(client: nio.AsyncClient, room_id: str, event: nio.
         or not _object(source.get("content"))
         or has_redaction_marker(source)
         or not EventInfo.from_event(source).can_be_thread_root
+        or _has_bundled_thread_replies(source)
     ):
-        return False
-    if _has_bundled_thread_replies(source):
         return False
     clear = readable_event(client, event)
     if (
         clear is None
         or isinstance(clear, nio.RedactedEvent)
-        or clear.source.get("type") != "m.room.message"
         or not EventInfo.from_event(clear.source).can_be_thread_root
     ):
         return False
+    if clear.source.get("type") != "m.room.message":
+        return is_visible_poll_start_event(clear)
     edit, _unreadable = decrypt_bundled_replacement(
         client,
         source,
         sender=event.sender,
+        event_type="m.room.message",
         event_id=event.event_id,
         room_id=room_id,
     )

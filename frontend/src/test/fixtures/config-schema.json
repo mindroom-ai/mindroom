@@ -1143,6 +1143,19 @@
           "description": "Optional mapping of top-level argument names to scalar matchers or non-empty lists of matchers; every listed key must match",
           "title": "Arguments"
         },
+        "mcp_read_only": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "True matches only MCP tools whose trusted, current catalog declares readOnlyHint: true. False matches everything else, including non-MCP tools and tools with false, missing, stale, or uncached hints. Tool, agent, and argument filters still apply.",
+          "title": "Mcp Read Only"
+        },
         "action": {
           "anyOf": [
             {
@@ -4197,6 +4210,17 @@
           "description": "Whether a client may be obtained automatically, by dynamic registration or client ID metadata document",
           "title": "Dynamic Client Registration",
           "type": "boolean"
+        },
+        "client_registration": {
+          "default": "auto",
+          "description": "Automatic client setup: auto prefers dynamic client registration (DCR) and uses a client ID metadata document (CIMD) only without a registration endpoint; dcr or cimd requires that method. An operator-configured client takes precedence.",
+          "enum": [
+            "auto",
+            "dcr",
+            "cimd"
+          ],
+          "title": "Client Registration",
+          "type": "string"
         },
         "token_endpoint_auth_method": {
           "default": "none",

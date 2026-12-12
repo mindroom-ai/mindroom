@@ -2278,15 +2278,15 @@ class TestMarkersFromAnOlderWalk:
         assert await bodies(alice, "$root") == ["the question", "the whole answer", "a newer question"]
         assert await alice.conversation_is_complete(room_id=ROOM, thread_id="$root")
 
-    async def test_the_previous_walk_versions_markers_walk_threads_again_and_keep_rooms(
+    async def test_stale_thread_marker_rewalks_only_that_conversation(
         self,
         alice: PrincipalStore,
         journal_store: EventJournalStore,
     ) -> None:
         """A thread the previous walk marked gets back an ordinary edit, and the room it marked is not walked again.
 
-        Only the thread walk changed. The previous one trusted a recursive walk
-        to deliver ordinary edits, which older Tuwunel paging dropped.
+        The stale thread walk trusted a recursive walk to deliver ordinary
+        edits, which older Tuwunel paging dropped. The room marker is current.
         """
         epoch = await alice.membership_epoch(ROOM)
         reply = raw("$reply", "first wording", sender=BOB, ts=2_000, thread_id="$root")
@@ -2307,9 +2307,8 @@ class TestMarkersFromAnOlderWalk:
             attempted_policy_rank=HydrationPolicy.PROMPT,
             expected_membership_epoch=epoch,
         )
-        await journal_store.backend.write(
-            lambda transaction: transaction.execute("UPDATE conversation_hydration SET walk_version = 1"),
-        )
+        downgrade_thread = "UPDATE conversation_hydration SET walk_version = 1 WHERE thread_id = '$root'"
+        await journal_store.backend.write(lambda transaction: transaction.execute(downgrade_thread))
         client = FakeClient(
             events={"$root": raw("$root", "the question")},
             relations={"$root": [reply, edit], "$reply": [edit]},

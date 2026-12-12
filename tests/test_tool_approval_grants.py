@@ -1303,6 +1303,7 @@ def test_mcp_dispatch_identity_includes_remote_operation_and_binding() -> None:
         ("x", "x_read", ("search_posts", "get_home_timeline")),
         ("x", "x_write", ("create_post", "reply_to_post", "send_dm")),
         (None, "attachment", ("list", "get", "register", "inline_image")),
+        ("polls", "polls", ("get", "create", "edit", "close")),
     ],
 )
 def test_action_dispatched_grant_operation_binds_to_action(

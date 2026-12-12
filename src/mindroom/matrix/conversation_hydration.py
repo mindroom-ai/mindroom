@@ -69,9 +69,10 @@ from mindroom.event_journal.projection import (
 )
 from mindroom.event_journal.reads import PAGE_CONTENT_BUDGET_BYTES
 from mindroom.logging_config import get_logger
-from mindroom.matrix.event_types import is_timeline_event
+from mindroom.matrix.event_types import POLL_START_EVENT_TYPES, VISIBLE_MESSAGE_EVENT_TYPES, is_timeline_event
 from mindroom.matrix.legacy_media_edits import readable_legacy_file_edit
 from mindroom.matrix.message_content import resolve_event_source_content
+from mindroom.matrix.polls import parse_poll_start_event_content
 from mindroom.matrix.provenance import PROVENANCE_CONTENT_KEYS
 from mindroom.matrix.sidecar_content import holds_unresolved_sidecar, without_sidecar_reference
 from mindroom.matrix.transport_progress import is_transport_progress_revision, is_unfinished_reply
@@ -232,7 +233,7 @@ def _redaction_target(event: nio.Event) -> str | None:
     if isinstance(event, nio.RedactionEvent):
         # A redaction is never encrypted, so a decrypted one is a sender's claim the homeserver never checked.
         return None if event.decrypted else storable_matrix_id(event.redacts)
-    if event.source.get("type") != "m.room.message":
+    if event.source.get("type") not in VISIBLE_MESSAGE_EVENT_TYPES:
         return None
     return event.event_id if _is_redacted(event.source) else None
 
@@ -295,11 +296,12 @@ def _projected_from_event(room_id: str, event: nio.Event, *, self_sender: str) -
     live admission, because a cold read fetches the whole relation tree and
     would otherwise reinstall every progress edit the live path just declined.
     """
-    if not is_timeline_event(event.source):
+    event_type = event.source.get("type")
+    if not isinstance(event_type, str) or not is_timeline_event(event.source):
         return None
     content = event.source.get("content")
     content = content if isinstance(content, dict) else {}
-    if has_agent_username(event.sender):
+    if event_type not in POLL_START_EVENT_TYPES and has_agent_username(event.sender):
         # A fetch stores what sync stores: an agent's reply with its tool markers in its text.
         content = tool_markers_in_text(content)
     redacts = _redaction_target(event)
@@ -314,8 +316,9 @@ def _projected_from_event(room_id: str, event: nio.Event, *, self_sender: str) -
             replaces_event_id=None,
             redacts_event_id=redacts,
             transaction_id=event.transaction_id,
+            event_type=event_type,
         )
-    if not content or event.source.get("type") != "m.room.message":
+    if not content or event_type not in VISIBLE_MESSAGE_EVENT_TYPES:
         return None
     projected = ProjectedEvent(
         event_id=event.event_id,
@@ -327,7 +330,10 @@ def _projected_from_event(room_id: str, event: nio.Event, *, self_sender: str) -
         replaces_event_id=replacement_target(content),
         redacts_event_id=None,
         transaction_id=event.transaction_id,
+        event_type=event_type,
     )
+    if event_type in POLL_START_EVENT_TYPES:
+        return projected if parse_poll_start_event_content(content, event_type) else None
     if is_transport_progress_revision(projected, self_sender=self_sender):
         return None
     return projected
@@ -513,10 +519,19 @@ class _Revision:
     """The revision of a logical message that is currently on the server."""
 
     event_id: str
+    event_type: str
     origin_server_ts: int
     sender: str
     transaction_id: str | None
     content: Mapping[str, object]
+
+
+def _is_replacement_of(relation: ProjectedEvent, original: ProjectedEvent) -> bool:
+    return (
+        relation.replaces_event_id == original.event_id
+        and relation.sender == original.sender
+        and relation.event_type == original.event_type
+    )
 
 
 def _reduce_current_revision(
@@ -530,9 +545,7 @@ def _reduce_current_revision(
     """
     winner = original
     for relation in relations:
-        if relation.replaces_event_id != original.event_id:
-            continue
-        if relation.sender != original.sender:
+        if not _is_replacement_of(relation, original):
             continue
         if not is_newer_revision(
             (relation.origin_server_ts, relation.event_id),
@@ -547,6 +560,7 @@ def _reduce_current_revision(
     }
     return _Revision(
         event_id=winner.event_id,
+        event_type=winner.event_type,
         origin_server_ts=winner.origin_server_ts,
         sender=winner.sender,
         transaction_id=winner.transaction_id,
@@ -555,10 +569,8 @@ def _reduce_current_revision(
 
 
 def _edited_by_sender(original: ProjectedEvent, relations: Sequence[ProjectedEvent]) -> bool:
-    """Return whether the relations hold an edit of one message by its own sender."""
-    return any(
-        relation.replaces_event_id == original.event_id and relation.sender == original.sender for relation in relations
-    )
+    """Return whether the relations hold an eligible edit of one message by its sender."""
+    return any(_is_replacement_of(relation, original) for relation in relations)
 
 
 @dataclass
@@ -1297,6 +1309,7 @@ class ConversationHydrator:
         window_messages: int | None,
         unreadable: _UnreadableHistory,
         edits_only: bool = False,
+        edit_event_type: str | None = None,
         root_hidden: bool = False,
     ) -> _Walk:
         """Walk the relation tree newest first, filtering by type only for ``edits_only``.
@@ -1327,7 +1340,9 @@ class ConversationHydrator:
 
         ``edits_only`` walks just the event's direct ``m.replace`` relations.
         That is every relation a reduction of one message reads, and a lookup
-        a recursive walk can neither reorder nor drop edits from.
+        a recursive walk can neither reorder nor drop edits from. If the root's
+        ``edit_event_type`` is known, discard replacements of another wire type
+        after decryption, not via a server filter that would skip Megolm edits.
 
         ``root_hidden`` marks a thread root the server already refused to serve.
         A matching relations refusal stops the walk early but preserves any events already read.
@@ -1383,7 +1398,7 @@ class ConversationHydrator:
                         complete = False
                     else:
                         projected = _projected_from_event(room_id, readable, self_sender=self.self_sender)
-                        if projected is not None:
+                        if projected is not None and edit_event_type in (None, projected.event_type):
                             events.append(projected)
                             if _is_logical_message(projected):
                                 admitted += 1
@@ -1566,6 +1581,7 @@ class ConversationHydrator:
             window_messages=None,
             unreadable=unreadable,
             edits_only=True,
+            edit_event_type=projected.event_type,
         )
         revision = _reduce_current_revision(projected, relations.events)
         content = await self._resolved_content(revision.event_id, revision.sender, revision.content)
@@ -1598,6 +1614,7 @@ class ConversationHydrator:
         return await self.store.install_refetched_revision(
             request,
             revision_event_id=revision.event_id,
+            revision_event_type=revision.event_type,
             revision_ts=revision.origin_server_ts,
             revision_sender=revision.sender,
             revision_transaction_id=revision.transaction_id,

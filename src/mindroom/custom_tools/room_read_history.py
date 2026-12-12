@@ -13,6 +13,7 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.conversation_hydration import readable_event
 from mindroom.matrix.conversation_reads import complete_thread_history
 from mindroom.matrix.event_info import EventInfo
+from mindroom.matrix.event_types import VISIBLE_MESSAGE_EVENT_TYPES
 from mindroom.matrix.history_visibility import (
     RoomHistoryState,
     filter_event_ids,
@@ -80,7 +81,7 @@ async def _membership_cutoffs(
 ) -> tuple[int | None, int | None]:
     config, paths = context.current_config, context.runtime_paths
     requester = context.requester_id
-    requester_scoped = for_requester or is_human_requester_id(requester, config, paths)
+    requester_scoped = for_requester or (requester is not None and is_human_requester_id(requester, config, paths))
     if requester_scoped:
         members = (
             state.joined_members.keys() & equivalent_requester_ids(requester, config, paths) if requester else set()
@@ -404,7 +405,7 @@ class RoomReadHistoryWindow:
     async def _original_root_content(self, thread_id: str) -> dict[str, Any] | None:
         """An edit can omit the fork marker; only readable original content can prove it was absent."""
         source = await self._read_replacement_original(thread_id)
-        if source is None or source.get("type") != "m.room.message":
+        if source is None or source.get("type") not in VISIBLE_MESSAGE_EVENT_TYPES:
             return None
         content = source.get("content")
         return content if isinstance(content, dict) and content else None
@@ -416,7 +417,10 @@ class RoomReadHistoryWindow:
         allow_redacted: bool = False,
     ) -> dict[str, Any] | None:
         response = await self._fetch_event(event_id)
-        return None if response is None else self._readable_event_source(response, allow_redacted=allow_redacted)
+        if response is None:
+            return None
+        source = self._readable_event_source(response, allow_redacted=allow_redacted)
+        return source if source is not None and source.get("event_id") == event_id else None
 
     async def _fetch_event(self, event_id: str) -> nio.RoomGetEventResponse | None:
         try:

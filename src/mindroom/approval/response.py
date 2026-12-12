@@ -146,13 +146,16 @@ async def plan_approval_calls(
     tools = config_plugins(config, runtime_paths).tools
     decisions: dict[str, tuple[ApprovalDecision | None, float, bool, str | None]] = {}
     for tool, invoking_agent in identified:
+        toolkit_name = toolkit_owners.get((invoking_agent, tool.tool_name))
         requires_approval, timeout_seconds = await evaluate_tool_approval(
             config,
             runtime_paths,
             tool.tool_name,
             dict(tool.tool_args or {}),
             invoking_agent,
-            toolkit_approval_alias(config, tools, toolkit_owners.get((invoking_agent, tool.tool_name)), tool.tool_name),
+            toolkit_approval_alias(config, tools, toolkit_name, tool.tool_name),
+            requester_id=requester_id,
+            toolkit_name=toolkit_name,
         )
         tool_authored_confirmation = (
             tool.requires_confirmation is True and tool.approval_type != POLICY_CONFIRMATION_APPROVAL_TYPE

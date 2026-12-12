@@ -30,6 +30,7 @@ from mindroom.entity_resolution import (
 from mindroom.logging_config import get_logger
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.client_room_admin import get_joined_rooms
+from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix_content_keys import TODO_POKE_CONTENT_KEY, is_member_notification
 from mindroom.requester_identity import is_human_requester_id, mindroom_user_id
@@ -194,6 +195,7 @@ class TodoPokeRuntimeCoordinator:
                     thread_id=thread_id,
                     limit=_HUMAN_ACTIVITY_WINDOW_MESSAGES,
                     before=before,
+                    exclude_event_types=POLL_START_EVENT_TYPES,
                 )
                 for msg in reversed(page.messages):
                     cursor = (msg.created_ts, msg.logical_event_id)

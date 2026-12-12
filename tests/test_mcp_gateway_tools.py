@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import pytest
-from mcp.types import CallToolResult, ImageContent, TextContent
+from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 
 from mindroom import constants
 from mindroom.api.config_lifecycle import ApiSnapshot
@@ -1575,14 +1575,22 @@ async def test_mcp_body_failure_returns_redacted_error_without_retry(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("read_only_bypass", [False, True])
 async def test_mcp_policy_approval_blocks_discovery_schema_and_dispatch(
     context: AgentToolContext,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    read_only_bypass: bool,
 ) -> None:
-    """An authenticated upstream still cannot run a policy-gated MCP function."""
+    """The gateway cannot run a potentially gated MCP function, even with an annotated read-only bypass."""
     context = _connected_mcp_context(context, monkeypatch)
     config = context.config.model_copy(deep=True)
     config.tool_approval.default = "require_approval"
+    if read_only_bypass:
+        _FakeClientSession.tool_list[0].annotations = ToolAnnotations(read_only_hint=True)
+        config.tool_approval.rules = [
+            ApprovalRuleConfig(match="example_echo", mcp_read_only=True, action="auto_approve"),
+        ]
     context = replace(context, config=config)
     manager = MCPServerManager(context.runtime_paths)
     try:
