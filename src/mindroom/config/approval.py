@@ -55,13 +55,6 @@ def _canonical_arguments_json(arguments: Mapping[str, Any] | None) -> str:
     return json.dumps(arguments, sort_keys=True, separators=(",", ":"))
 
 
-def _validate_mcp_read_only(value: object) -> object:
-    if value is not None and type(value) is not bool:
-        msg = "mcp_read_only must be a boolean or null"
-        raise ValueError(msg)
-    return value
-
-
 class ApprovalRuleConfig(BaseModel):
     """One ordered tool-approval rule."""
 
@@ -158,7 +151,14 @@ class ApprovalRuleConfig(BaseModel):
             raise ValueError(msg)
         return value
 
-    _validate_mcp_read_only = field_validator("mcp_read_only", mode="before")(_validate_mcp_read_only)
+    @field_validator("mcp_read_only", mode="before")
+    @classmethod
+    def reject_non_bool_mcp_read_only(cls, value: object) -> object:
+        """Reject non-Boolean values before Pydantic coerces them."""
+        if value is not None and type(value) is not bool:
+            msg = "mcp_read_only must be a boolean or null"
+            raise ValueError(msg)
+        return value
 
     @field_validator("timeout_days", mode="before")
     @classmethod

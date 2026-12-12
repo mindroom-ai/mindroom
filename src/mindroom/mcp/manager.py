@@ -176,6 +176,11 @@ def _session_is_alive(state: MCPServerState) -> bool:
     return state.connected and state.session is not None and (owner_task is None or not owner_task.done())
 
 
+def _oauth_lease_version(access_token: str, credential_generation: str) -> MCPOAuthLeaseVersion:
+    token_hash = hashlib.sha256(access_token.encode("utf-8")).hexdigest()
+    return MCPOAuthLeaseVersion(token_hash=token_hash, credential_generation=credential_generation)
+
+
 def _request_session_needs_refresh(state: MCPServerState, *, refresh_stale: bool) -> bool:
     if state.catalog is None:
         return True
@@ -652,7 +657,15 @@ class MCPServerManager:
             worker_target = self._oauth_credential_context(base_state, worker_target=worker_target).worker_target
         except OAuthConnectionRequired:
             return None
-        state = self._cached_oauth_state(base_state, worker_target)
+        provider_id = base_state.oauth_provider_id
+        if base_state.retired or base_state.last_error is not None or provider_id is None:
+            return None
+        try:
+            self._require_configured_oauth_target(base_state.server_id, worker_target)
+            key = self._scope_session_key(base_state, worker_target, provider_id=provider_id)
+        except (MCPConnectionError, OAuthProviderError):
+            return None
+        state = None if key.oauth_scope_key in self._retired_scope_keys else self._scoped_states.get(key)
         if state is None or state.retired or state.stale or state.last_error is not None:
             return None
         return state.catalog
@@ -718,10 +731,7 @@ class MCPServerManager:
             or not oauth_credentials_usable(context.provider, self.runtime_paths, credentials)
         ):
             return None
-        current_lease = MCPOAuthLeaseVersion(
-            token_hash=hashlib.sha256(token.encode("utf-8")).hexdigest(),
-            credential_generation=snapshot.generation,
-        )
+        current_lease = _oauth_lease_version(token, snapshot.generation)
         still_current = (
             not self._shutdown
             and self._states.get(server_id) is base_state
@@ -732,23 +742,6 @@ class MCPServerManager:
             and state.oauth_lease_version == current_lease
         )
         return _healthy_approval_catalog(state) if still_current else None
-
-    def _cached_oauth_state(
-        self,
-        base_state: MCPServerState,
-        worker_target: ResolvedWorkerTarget | None,
-    ) -> MCPServerState | None:
-        provider_id = base_state.oauth_provider_id
-        if base_state.retired or base_state.last_error is not None or provider_id is None:
-            return None
-        try:
-            self._require_configured_oauth_target(base_state.server_id, worker_target)
-            key = self._scope_session_key(base_state, worker_target, provider_id=provider_id)
-        except (MCPConnectionError, OAuthProviderError):
-            return None
-        if key.oauth_scope_key in self._retired_scope_keys:
-            return None
-        return self._scoped_states.get(key)
 
     @asynccontextmanager
     async def retire_oauth_scope_session(
@@ -1024,10 +1017,7 @@ class MCPServerManager:
                     state,
                     credential_context=credential_context,
                 )
-                lease_version = MCPOAuthLeaseVersion(
-                    token_hash=hashlib.sha256(access_token.encode("utf-8")).hexdigest(),
-                    credential_generation=credential_generation,
-                )
+                lease_version = _oauth_lease_version(access_token, credential_generation)
                 if state.oauth_lease_version != lease_version:
                     async with state.call_lock.write():
                         await self._disconnect_state(state)
@@ -2072,10 +2062,7 @@ class MCPServerManager:
         access_token = credentials.get("token") or credentials.get("access_token")
         if not isinstance(access_token, str):
             raise _MCPAuthorizationChangedError
-        authoritative_version = MCPOAuthLeaseVersion(
-            token_hash=hashlib.sha256(access_token.encode("utf-8")).hexdigest(),
-            credential_generation=snapshot.generation,
-        )
+        authoritative_version = _oauth_lease_version(access_token, snapshot.generation)
         if authoritative_version != authorization_lease.version:
             raise _MCPAuthorizationChangedError
 

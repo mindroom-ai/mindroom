@@ -76,6 +76,20 @@ class OAuthDiscoveryConfig:
     error_label: str = "OAuth"
     client_registration: Literal["auto", "dcr", "cimd"] = "auto"
 
+    def __post_init__(self) -> None:
+        """Reject incompatible automatic client registration settings."""
+        if self.client_registration not in ("auto", "dcr", "cimd"):
+            msg = "client_registration must be auto, dcr, or cimd"
+            raise ValueError(msg)
+        if self.client_registration != "auto" and not self.dynamic_client_registration:
+            msg = f"client_registration: {self.client_registration} requires dynamic_client_registration: true"
+            raise ValueError(msg)
+        if self.client_registration == "cimd" and (
+            self.discovery != "auto" or self.token_endpoint_auth_method != _PUBLIC_TOKEN_ENDPOINT_AUTH_METHOD
+        ):
+            msg = "client_registration: cimd requires discovery: auto and token_endpoint_auth_method: none"
+            raise ValueError(msg)
+
 
 @dataclass(frozen=True, slots=True)
 class _DiscoveredOAuthMetadata:

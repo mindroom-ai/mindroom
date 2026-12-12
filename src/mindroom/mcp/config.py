@@ -95,18 +95,6 @@ def normalize_mcp_server_id(server_id: str) -> str:
     return _validate_mcp_identifier(server_id, subject="MCP server id")
 
 
-def _validate_client_registration(auth: MCPOAuthConfig) -> MCPOAuthConfig:
-    if auth.client_registration != "auto" and not auth.dynamic_client_registration:
-        msg = f"client_registration: {auth.client_registration} requires dynamic_client_registration: true"
-        raise ValueError(msg)
-    if auth.client_registration == "cimd" and (
-        auth.discovery != "auto" or auth.token_endpoint_auth_method != "none"  # noqa: S105
-    ):
-        msg = "client_registration: cimd requires discovery: auto and token_endpoint_auth_method: none"
-        raise ValueError(msg)
-    return auth
-
-
 class MCPOAuthConfig(BaseModel):
     """OAuth settings for worker-scoped remote MCP servers."""
 
@@ -150,7 +138,18 @@ class MCPOAuthConfig(BaseModel):
     client_config_services: list[str] = Field(default_factory=list, description="Provider-specific client config")
     shared_client_config_services: list[str] = Field(default_factory=list, description="Shared client config services")
 
-    _validate_client_registration = model_validator(mode="after")(_validate_client_registration)
+    @model_validator(mode="after")
+    def validate_client_registration(self) -> Self:
+        """Require settings compatible with the selected client registration mode."""
+        if self.client_registration != "auto" and not self.dynamic_client_registration:
+            msg = f"client_registration: {self.client_registration} requires dynamic_client_registration: true"
+            raise ValueError(msg)
+        if self.client_registration == "cimd" and (
+            self.discovery != "auto" or self.token_endpoint_auth_method != "none"  # noqa: S105
+        ):
+            msg = "client_registration: cimd requires discovery: auto and token_endpoint_auth_method: none"
+            raise ValueError(msg)
+        return self
 
     @field_validator("provider_id")
     @classmethod
