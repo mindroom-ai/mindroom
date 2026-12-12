@@ -653,7 +653,6 @@ depends_on = [
 ]
 visibility = [
     "mindroom.orchestrator",
-    "mindroom.agent_activity.approvals",
     "mindroom.agent_cli.delegation",
     "mindroom.agent_reply_membership_sync",
     "mindroom.approval.continuation_rules",
