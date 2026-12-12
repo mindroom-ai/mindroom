@@ -97,6 +97,7 @@ from mindroom.hooks.types import (
 from mindroom.interactive import InteractiveMetadata
 from mindroom.llm.runs import RunRecord, TeamRunRecord
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+from mindroom.matrix.guarded_rooms import guarded_room
 from mindroom.matrix.presence import should_use_streaming
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.thread_forks import fork_parent_scopes
@@ -107,7 +108,7 @@ from mindroom.matrix_content_keys import (
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
 )
-from mindroom.memory.contracts import MemoryExposure
+from mindroom.memory.contracts import MemoryExposure, MemoryPolicyError, MemoryReplyBinding
 from mindroom.post_response_effects import ResponseOutcome
 from mindroom.reply_lifecycle import ApprovalFailureKind, NoteKind
 from mindroom.reply_presentation import (
@@ -116,6 +117,7 @@ from mindroom.reply_presentation import (
     Presentation,
     current_answer,
     decode_presentation,
+    encode_presentation,
     note_segment,
     render_body,
     with_display_body,
@@ -148,7 +150,7 @@ from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.usage.turn_storage import prior_approval_provider_calls
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
     from contextlib import AbstractAsyncContextManager
 
     from mindroom.active_runs import ActiveRunPublisher
@@ -225,11 +227,15 @@ def _approval_memory_scope(
     return list(continuation.team_member_names), continuation.entity_name
 
 
-def _paused_answer() -> PausedAnswer:
+def _paused_answer(buffered: str | None = None) -> PausedAnswer:
     """Return the answer the current approval resume continues, as its reply's records keep it."""
     handle = current_span()
     assert handle is not None, "every approval resume runs in its reply's resume span"
-    segment = current_answer(handle.base, handle.span_id)
+    segment = (
+        current_answer(handle.base, handle.span_id)
+        if buffered is None
+        else current_answer(decode_presentation(buffered), None)
+    )
     if segment is None:
         return PausedAnswer()
     # The resume completes these entries in place; the span's base keeps what the pause showed.
@@ -282,6 +288,8 @@ def _advanced_pause_outcome(
     current: ApprovalContinuation,
     presentation: _ApprovalPausePresentation,
 ) -> FinalDeliveryOutcome:
+    if current.memory_reply_binding is not None:
+        return FinalDeliveryOutcome(ending=AwaitingApproval())
     return FinalDeliveryOutcome(
         ending=AwaitingApproval(),
         event_id=current.response_event_id,
@@ -392,7 +400,7 @@ class ApprovalContinuationRunner:
             extra_content={STREAM_STATUS_KEY: STREAM_STATUS_APPROVAL_PENDING},
         )
 
-    async def suspend_for_approval(
+    async def suspend_for_approval(  # noqa: C901, PLR0911, PLR0912
         self,
         paused: PausedAttempt,
         *,
@@ -406,6 +414,8 @@ class ApprovalContinuationRunner:
         team_mode: str | None = None,
         budget_fallback_from: str | None = None,
         routing_metadata: dict[str, object] | None = None,
+        memory_reply_binding: MemoryReplyBinding | None = None,
+        memory_exposures: Sequence[MemoryExposure] | None = None,
     ) -> FinalDeliveryOutcome:
         """Persist a paused run, expose its cards, and leave the response lock."""
         requester_id = request.user_id or execution_identity.requester_id
@@ -421,7 +431,13 @@ class ApprovalContinuationRunner:
                 and (handle := current_span()) is not None
                 and current.claim_span_id == handle.span_id
             ):
-                presentation = await self._advance_pause(current, paused, target=target, in_place=False)
+                presentation = await self._advance_pause(
+                    current,
+                    paused,
+                    target=target,
+                    in_place=False,
+                    memory_exposures=memory_exposures,
+                )
                 return _advanced_pause_outcome(current, presentation)
             if (
                 paused.cli_call is not None
@@ -431,13 +447,18 @@ class ApprovalContinuationRunner:
                 and current.cli_call == paused.cli_call
             ):
                 await self._end_expired_in_place_wait()
+                if current.memory_reply_binding is not None:
+                    return FinalDeliveryOutcome(ending=AwaitingApproval())
                 return FinalDeliveryOutcome(
                     ending=AwaitingApproval(),
                     event_id=current.response_event_id,
                     is_visible_response=True,
                     tool_trace=tuple(paused.tool_trace) if show_tool_calls else (),
                 )
-        require_ordered_pause_presentation(paused, show_tool_calls=show_tool_calls)
+        if memory_reply_binding is None:
+            require_ordered_pause_presentation(paused, show_tool_calls=show_tool_calls)
+        elif memory_exposures is None:
+            raise MemoryPolicyError
         identified_tools = identify_approval_tools(
             paused,
             default_agent_name=self.deps.agent_name,
@@ -455,14 +476,23 @@ class ApprovalContinuationRunner:
             )
             approval_pending = plan.waiting_text is not None
             stream_status = STREAM_STATUS_APPROVAL_PENDING if approval_pending else STREAM_STATUS_PENDING
-            shown = await self._show_pause(
-                paused,
-                waiting_text=plan.waiting_text,
-                target=target,
-                stream_status=stream_status,
-            )
+            buffered = None
+            if memory_reply_binding is not None:
+                if any(call.decision is None for call in plan.calls):
+                    return FinalDeliveryOutcome(ending=Failed(FailureCause.ERROR))
+                handle = current_span()
+                assert handle is not None
+                buffered = encode_presentation(_pause_display(handle, paused, waiting_text=None).canonical)
+                shown = _ShownPause(handle.reply.event_id, None, handle, _PauseDisplay(handle.base, "", (), None))
+            else:
+                shown = await self._show_pause(
+                    paused,
+                    waiting_text=plan.waiting_text,
+                    target=target,
+                    stream_status=stream_status,
+                )
             response_event_id = shown.response_event_id
-            if response_event_id is None:
+            if response_event_id is None and memory_reply_binding is None:
                 msg = "Could not publish the suspended approval response"
                 raise RuntimeError(msg)  # noqa: TRY301
 
@@ -497,7 +527,11 @@ class ApprovalContinuationRunner:
                 request_body=request.response_envelope.body,
                 attachment_ids=tuple(request.attachment_ids or ()),
                 runtime_attachment_ids=paused.runtime_attachment_ids,
-                memory_exposures=_exposure_pairs(paused.memory_exposures),
+                memory_exposures=_exposure_pairs(
+                    paused.memory_exposures if memory_exposures is None else memory_exposures,
+                ),
+                memory_reply_binding=memory_reply_binding,
+                buffered_presentation=buffered,
                 mentioned_agents=request.response_envelope.mentioned_agents,
                 hook_source=request.response_envelope.hook_source,
                 message_received_depth=request.response_envelope.message_received_depth,
@@ -546,6 +580,8 @@ class ApprovalContinuationRunner:
                 target=target,
                 failure_reason="Approval card creation failed",
             )
+            if memory_reply_binding is not None:
+                return FinalDeliveryOutcome(ending=AwaitingApproval())
             return FinalDeliveryOutcome(
                 ending=AwaitingApproval(),
                 event_id=response_event_id,
@@ -688,7 +724,13 @@ class ApprovalContinuationRunner:
         target: MessageTarget,
     ) -> None:
         """Record the next pause of a run that waits in place, with its reply's pause row."""
-        await self._advance_pause(current, paused, target=target, in_place=True)
+        await self._advance_pause(
+            current,
+            paused,
+            target=target,
+            in_place=True,
+            memory_exposures=paused.memory_exposures if current.memory_reply_binding is not None else None,
+        )
 
     async def _end_expired_in_place_wait(self) -> None:
         """End the span of a response-local wait that expired; the reply waits for the decision."""
@@ -736,6 +778,7 @@ class ApprovalContinuationRunner:
                 pause_decision(handle, display.canonical, in_place=in_place, stage=None),
                 enqueue=partial(self.deps.approval_store.pause_for_approval, continuation),
             )
+        assert continuation.response_event_id is not None
         shown_now = await self._edit_pause_row(
             handle,
             continuation,
@@ -814,9 +857,14 @@ class ApprovalContinuationRunner:
         *,
         target: MessageTarget,
         in_place: bool = False,
+        memory_exposures: Sequence[MemoryExposure] | None = None,
     ) -> _ApprovalPausePresentation:
         """Replace one claim with the run's next exact pause generation, recorded with the reply's pause row."""
-        require_ordered_pause_presentation(paused, show_tool_calls=current.show_tool_calls)
+        protected = current.memory_reply_binding is not None
+        if current.invalid_memory_reply or (protected and memory_exposures is None):
+            raise MemoryPolicyError
+        if not protected:
+            require_ordered_pause_presentation(paused, show_tool_calls=current.show_tool_calls)
         identified = identify_approval_tools(paused, default_agent_name=current.entity_name)
         plan = await plan_approval_calls(
             identified,
@@ -827,6 +875,8 @@ class ApprovalContinuationRunner:
             room_id=target.room_id,
             thread_id=target.resolved_thread_id,
         )
+        if protected and any(call.decision is None for call in plan.calls):
+            raise MemoryPolicyError
         approval_pending = plan.waiting_text is not None
         handle = current_span()
         assert handle is not None, "a chained pause runs in its reply's span"
@@ -843,15 +893,24 @@ class ApprovalContinuationRunner:
             delegation_storage_bindings=paused.delegation_storage_bindings,
             cli_call=paused.cli_call,
             runtime_attachment_ids=paused.runtime_attachment_ids,
-            memory_exposures=_exposure_pairs(paused.memory_exposures),
+            memory_exposures=_exposure_pairs(paused.memory_exposures if memory_exposures is None else memory_exposures),
+            buffered_presentation=encode_presentation(display.canonical) if protected else None,
         )
-        publishing, shown_with_pause = await self._advance_reply_pause(
-            target,
-            advance,
-            display=display,
-            stream_status=stream_status,
-            in_place=in_place,
-        )
+        if protected:
+            shown_with_pause = await self.deps.delivery_gateway.pause_shown_reply(
+                handle,
+                pause_decision(handle, handle.base, in_place=in_place, stage=None),
+                enqueue=partial(self.deps.approval_store.pause_for_approval, advance),
+            )
+            publishing = await self.deps.approval_store.approval_continuation(advance.approval_id)
+        else:
+            publishing, shown_with_pause = await self._advance_reply_pause(
+                target,
+                advance,
+                display=display,
+                stream_status=stream_status,
+                in_place=in_place,
+            )
         if publishing is None:
             msg = "Could not persist the chained approval pause"
             raise RuntimeError(msg)
@@ -889,9 +948,9 @@ class ApprovalContinuationRunner:
             progress=progress,
             history_scope=history_scope,
             target=runtime.tool_context.target,
-            execution_identity=runtime.tool_context.execution_identity,
             show_tool_calls=runtime.show_tool_calls,
             settle_terminal=True,
+            tool_context=runtime.tool_context,
             budget_fallback_from=runtime.budget_fallback_from,
             routing_metadata=runtime.routing_metadata,
         ) as handler:
@@ -904,7 +963,7 @@ class ApprovalContinuationRunner:
         progress: TurnProgress,
         history_scope: HistoryScope,
         target: MessageTarget,
-        execution_identity: ToolExecutionIdentity,
+        tool_context: ToolRuntimeContext,
         show_tool_calls: bool,
         settle_terminal: bool,
         budget_fallback_from: str | None,
@@ -919,12 +978,16 @@ class ApprovalContinuationRunner:
                 self.suspend_for_approval,
                 request=request,
                 target=target,
-                execution_identity=execution_identity,
+                execution_identity=tool_context.execution_identity,
                 entity_kind="agent",
                 budget_fallback_from=budget_fallback_from,
                 routing_metadata=routing_metadata,
                 history_scope=history_scope,
                 show_tool_calls=show_tool_calls,
+                memory_reply_binding=tool_context._memory_reply_binding,
+                memory_exposures=tool_context._memory_exposures
+                if tool_context._memory_reply_binding is not None
+                else None,
             ),
             authorize=lambda: self.locked.request_remains_authorized(request),
             settle_terminal=settle_terminal,
@@ -943,6 +1006,8 @@ class ApprovalContinuationRunner:
         current = await self.deps.approval_store.approval_continuation(approval_id)
         if current is None or current.state != "claimed" or current.claim_span_id != claim_span_id:
             return None
+        if current.invalid_memory_reply or current.memory_reply_binding != identity._memory_reply_binding:
+            raise MemoryPolicyError
         exposures = _exposure_pairs(identity._memory_exposures)
         destination = None
         if tool_context is not None and (scope := _approval_memory_scope(current, tool_context.config)) is not None:
@@ -972,6 +1037,11 @@ class ApprovalContinuationRunner:
         recorder: TurnRecorder | None = None,
     ) -> tuple[FinalDeliveryOutcome, ApprovalContinuation]:
         """Deliver execution output against the latest native continuation generation."""
+        if claimed.invalid_memory_reply or (
+            claimed.memory_reply_binding is not None
+            and claimed.memory_reply_binding.sender_id != self.deps.matrix_full_id
+        ):
+            raise MemoryPolicyError
         resume_memory = resume_memory or _ResumeMemory()
         tool_trace: list[ToolTraceEntry] = []
         provisional_ai_run: dict[str, Any] | None = None
@@ -992,7 +1062,9 @@ class ApprovalContinuationRunner:
                 visible_progress_callback=self.lifecycle_coordinator.visible_progress_callback(target),
                 pending_mid_turn_callback=self.lifecycle_coordinator.pending_mid_turn_callback(target),
             )
-            if not request.quiet
+            if claimed.memory_reply_binding is None
+            and claimed.response_event_id is not None
+            and not request.quiet
             and await should_use_streaming(
                 self.locked.client(),
                 claimed.room_id,
@@ -1042,6 +1114,8 @@ class ApprovalContinuationRunner:
         if current is None or (current.state == "claimed" and current.claim_span_id != claimed.claim_span_id):
             return FinalDeliveryOutcome(ending=AwaitingApproval()), claimed
         if current.state in {"waiting", "ready"}:
+            if current.memory_reply_binding is not None:
+                return FinalDeliveryOutcome(ending=AwaitingApproval()), current
             return (
                 FinalDeliveryOutcome(
                     ending=AwaitingApproval(),
@@ -1053,7 +1127,12 @@ class ApprovalContinuationRunner:
                 ),
                 current,
             )
-        presentation = await self._advance_pause(current, result, target=target)
+        presentation = await self._advance_pause(
+            current,
+            result,
+            target=target,
+            memory_exposures=identity._memory_exposures if current.memory_reply_binding else None,
+        )
         current = await self.deps.approval_store.approval_continuation(claimed.approval_id) or claimed
         return _advanced_pause_outcome(current, presentation), current
 
@@ -1100,6 +1179,7 @@ class ApprovalContinuationRunner:
                 response_kind=continuation_response_kind(claimed),
                 telemetry=telemetry,
                 memory_exposures=_restore_exposures(claimed),
+                memory_reply_binding=claimed.memory_reply_binding,
             )
             recorder = TurnRecorder(telemetry=telemetry)
             post_effect_continuation = claimed
@@ -1156,7 +1236,7 @@ class ApprovalContinuationRunner:
             )
             ending = outcome.ending
             await self._settle_claimed_resume_ending(post_effect_continuation, ending, target=target)
-        if not claimed.participation_turn:
+        if not claimed.participation_turn and claimed.memory_reply_binding is None:
             self.locked.queue_fallback_login_notice(request, outcome)
         return ending
 
@@ -1251,6 +1331,7 @@ class ApprovalContinuationRunner:
             request,
             response_kind=continuation_response_kind(continuation),
             memory_exposures=_restore_exposures(continuation),
+            memory_reply_binding=continuation.memory_reply_binding,
         )
         settled = self.locked.pending_turn_end(continuation.turn_id)
         run = settled.run if settled is not None else None
@@ -1495,7 +1576,7 @@ class ApprovalContinuationRunner:
         request: ResponseRequest,
         target: MessageTarget,
         tool_trace_collector: list[ToolTraceEntry],
-        memory_exposures: list[MemoryExposure] | None = None,
+        memory_exposures: Sequence[MemoryExposure] | None = None,
         on_tool_context: Callable[[ToolRuntimeContext], None] | None = None,
         recorder: TurnRecorder | None = None,
         progress: ProgressPublisher | None,
@@ -1528,8 +1609,11 @@ class ApprovalContinuationRunner:
             tool_context,
             runtime_attachment_ids=list(runtime_attachment_ids),
             _memory_exposures=memory_exposures,
+            _memory_reply_binding=continuation.memory_reply_binding,
             tool_calls_shown=continuation.show_tool_calls and not request.quiet,
-            _matrix_reply_available=request.contact is None and not request.quiet,
+            _matrix_reply_available=continuation.memory_reply_binding is None
+            and request.contact is None
+            and not request.quiet,
         )
         if on_tool_context is not None:
             on_tool_context(tool_context)
@@ -1543,8 +1627,12 @@ class ApprovalContinuationRunner:
             request.system_enrichment_items,
             request.response_envelope,
         )
-        paused_answer = _paused_answer()
-        with approval_receipt_context((*continuation.earlier_calls, *continuation.calls), run_id=continuation.run_id):
+        paused_answer = _paused_answer(continuation.buffered_presentation)
+        guard = guarded_room(target.room_id) if continuation.memory_reply_binding is not None else nullcontext()
+        with (
+            guard,
+            approval_receipt_context((*continuation.earlier_calls, *continuation.calls), run_id=continuation.run_id),
+        ):
             async with response_typing_indicator(
                 self.locked.client(),
                 request,
@@ -1603,9 +1691,9 @@ class ApprovalContinuationRunner:
                             progress=TurnProgress(),
                             history_scope=continuation.history_scope or self.deps.state_writer.history_scope(),
                             target=target,
-                            execution_identity=execution_identity,
                             show_tool_calls=continuation.show_tool_calls,
                             settle_terminal=False,
+                            tool_context=tool_context,
                             budget_fallback_from=continuation.budget_fallback_from,
                             routing_metadata=continuation.routing_metadata,
                         ),
@@ -1975,14 +2063,17 @@ class ApprovalContinuationRunner:
             return False
         if await self.deps.replies.finish_approval(current.approval_id):
             return True
+        if current.response_event_id is None:
+            return False
+        protected = current.memory_reply_binding is not None or current.invalid_memory_reply
         written = await self.deps.delivery_gateway.write_approval_failure_note(
             current.response_event_id,
             approval_id=current.approval_id,
             note=_FAILURE_NOTES.get(failure.kind, NoteKind.ERROR),
-            text=failure.reason,
+            text="The reply could not be delivered." if protected else failure.reason,
             target=continuation_target(current),
             model_name=current.runtime_model_name,
-            error_info=failure.error_info if failure.kind is ApprovalFailureKind.ERROR else None,
+            error_info=failure.error_info if not protected and failure.kind is ApprovalFailureKind.ERROR else None,
             turn_restrictions=current.origin.restrictions,
             silent_schedule=current.silent_schedule,
         )

@@ -79,6 +79,8 @@ from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import CHILD_BUDGET_STOP, CHILD_CONTEXT_PEAK, PROVIDER_CALLS_INCOMPLETE, RunRecord, RunStatus
 from mindroom.llm.usage import Decoded
 from mindroom.logging_config import get_logger
+from mindroom.memory.contracts import MemoryBackendUnavailableError
+from mindroom.memory.functions import protected_memory_selector
 from mindroom.model_usage import message_context_tokens
 from mindroom.redaction import REDACTION_FAILED, redact_sensitive_text
 from mindroom.requester_identity import is_access_checked_requester_id
@@ -91,7 +93,7 @@ from mindroom.tool_system.context_scope import get_detached_requester_context, g
 from mindroom.tool_system.output_files import finalize_tool_output_file_async
 from mindroom.tool_system.progress import append_bounded_text, report_tool_progress, structured_tool_result
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.runtime_context import attachment_id_available_in_tool_runtime_context
+from mindroom.tool_system.runtime_context import attachment_id_available_in_tool_runtime_context, live_plugins
 from mindroom.tool_system.tool_environment import shell_scratch_scope
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
@@ -165,6 +167,7 @@ __all__ = [
     "receiving_budget_status",
     "record_child_budget_stop",
     "reload_stopped_child_result",
+    "reply_memory_participants",
     "report_child_approval_wait",
     "reported_context_peak",
     "reserve_child_turn",
@@ -990,6 +993,9 @@ def _open_feed(observation: ChildRunObservation, context: ToolRuntimeContext | N
     Switching live frames off does not stop a feed already open, so a resumed attempt without a sink keeps its feed's.
     """
     child, parent = observation.child, observation.parent
+    if context is not None and context._memory_reply_binding is not None:
+        ActivityFeed.discard(child.delegation_id)
+        return
     # The outermost child of the chain was delegated by the agent in the room whose turn started it.
     root = parent
     while root is not None and root.parent is not None:
@@ -1334,6 +1340,53 @@ def _answers_requester(grant: _DelegationGrant, requester_id: str, agent_name: s
         raise DelegationPendingError(msg) from exc
 
 
+def reply_memory_participants(context: ToolRuntimeContext, members: tuple[str, ...]) -> set[str]:
+    """Bound the agents that can contribute to this Matrix reply through native delegation."""
+    config = context.config
+    participants = set(members)
+    if context.turn_restrictions.no_tools:
+        return participants
+    frontier = participants.copy()
+    for depth in range(MAX_DELEGATION_DEPTH):
+        following: set[str] = set()
+        for caller in frontier:
+            if caller not in config.agents:
+                continue
+            tools = caller_toolkit_names(caller, config, context.plugins.tools, delegation_depth=depth)
+            targets = set(config.agents[caller].delegate_to) if "delegate" in tools else set()
+            if "workflow" in tools and context.orchestrator is not None:
+                targets.update(
+                    agent
+                    for agent in config.agents
+                    if workflow_runs_agent(
+                        caller,
+                        agent,
+                        config,
+                        bot_in_room(
+                            context.orchestrator.agent_bots.get(agent),
+                            context.room_id,
+                        ),
+                    )
+                    is not False
+                )
+            for target in targets - participants:
+                if target in config.agents and _answers_requester(
+                    "delegate",
+                    context.requester_id,
+                    target,
+                    context.room_id,
+                    config,
+                    context.runtime_paths,
+                    context.require_agent_reply_memberships(),
+                ):
+                    following.add(target)
+        if not following:
+            break
+        participants.update(following)
+        frontier = following
+    return participants
+
+
 def _target_refusal(
     caller_name: str,
     agent_name: str,
@@ -1393,7 +1446,7 @@ def _model_refusal(
     return f"Cannot delegate: {detail}."
 
 
-def authorize_delegation(  # noqa: PLR0911
+def authorize_delegation(  # noqa: C901, PLR0911
     caller_name: str,
     agent_name: str,
     task: str,
@@ -1462,6 +1515,22 @@ def authorize_delegation(  # noqa: PLR0911
         runtime_paths,
     ):
         return f"Cannot delegate to '{agent_name}': a private agent runs only for a person or bot account."
+
+    if runtime_context is not None:
+        binding = runtime_context._memory_reply_binding
+        try:
+            selector = protected_memory_selector(
+                agent_name,
+                active_config,
+                runtime_paths,
+                plugins=live_plugins(active_config, runtime_paths),
+            )
+        except MemoryBackendUnavailableError:
+            return "Cannot delegate: memory provider unavailable."
+        if (selector is not None and (binding is None or binding.selector != selector)) or (
+            binding is not None and agent_name in binding.protected_callers and selector != binding.selector
+        ):
+            return "Cannot delegate: this reply cannot use the target's memory provider."
 
     if depth >= MAX_DELEGATION_DEPTH:
         return "Cannot delegate: the maximum delegation depth was reached."

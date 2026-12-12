@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import TYPE_CHECKING, cast
 
 from mindroom.dispatch_source import (
     EXTERNAL_TRIGGER_SOURCE_KIND,
@@ -15,7 +16,15 @@ from mindroom.dispatch_source import (
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
     is_automation_source_kind,
 )
-from mindroom.turn_restrictions import TurnRestrictions
+from mindroom.turn_restrictions import (
+    UNATTENDED_TURN_RESTRICTIONS,
+    TurnRestrictions,
+    from_legacy_hook_source,
+    parse_turn_restrictions,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 __all__ = [
     "SenderKind",
@@ -23,6 +32,8 @@ __all__ = [
     "TurnOrigin",
     "TurnTrust",
     "classify_turn_origin",
+    "origin_from_dict",
+    "origin_to_dict",
     "original_sender_for_router_relay",
     "requester_id_from_trusted_original_sender",
 ]
@@ -272,3 +283,97 @@ def _turn_intent(
     else:
         intent = TurnIntent.USER_MESSAGE
     return intent
+
+
+def origin_to_dict(origin: TurnOrigin) -> dict[str, object]:
+    """Serialize exact hook origin without coupling the store to responses."""
+    return {
+        "transport_sender_id": origin.transport_sender_id,
+        "requester_id": origin.requester_id,
+        "sender_entity_name": origin.sender_entity_name,
+        "requester_entity_name": origin.requester_entity_name,
+        "sender_kind": origin.sender_kind.value,
+        "requester_kind": origin.requester_kind.value,
+        "intent": origin.intent.value,
+        "source_kind": origin.source_kind,
+        "trust": origin.trust.value,
+        "acts_for_requester": origin.acts_for_requester,
+        "automation_origin": origin.automation_origin,
+        "silent": origin.silent,
+        "restrictions": origin.restrictions.to_dict(),
+    }
+
+
+def origin_from_dict(
+    stored: Mapping[str, object],
+    *,
+    legacy_hook_source: object = None,
+    exact: bool = False,
+) -> TurnOrigin:
+    """Restore one exact hook origin from the durable snapshot."""
+    intent = TurnIntent(cast("str", stored["intent"]))
+    source_kind = cast("str", stored["source_kind"])
+    automation_origin = raw_origin if isinstance(raw_origin := stored.get("automation_origin"), str) else None
+    # LEGACY_COMPAT: Approval continuations with watch provenance only on the outer context.
+    # Legacy format: `context_json.hook_source` when `origin.restrictions` is absent.
+    # Last legacy release: v2026.12.80 is the newest native writer at implementation; replacement: unreleased.
+    # Handling: restore legacy denials only; a new snapshot retains the exact bound scope of the paused turn.
+    # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_continuation_restores_turn_restrictions.
+    restrictions = (
+        parse_turn_restrictions(stored["restrictions"], allow_none=True)
+        if "restrictions" in stored
+        else from_legacy_hook_source(legacy_hook_source if isinstance(legacy_hook_source, str) else None)
+    )
+    # A pre-upgrade pause bypasses current ingress. Reapply the unattended floor, not a derived policy.
+    if not exact and (
+        is_automation_source_kind(source_kind)
+        or is_automation_source_kind(automation_origin)
+        or intent in {TurnIntent.SCHEDULED_FIRE, TurnIntent.JOB_FOLLOW_UP}
+    ):
+        restrictions = TurnRestrictions.combine((restrictions, UNATTENDED_TURN_RESTRICTIONS))
+    origin = TurnOrigin(
+        transport_sender_id=cast("str", stored["transport_sender_id"]),
+        requester_id=cast("str", stored["requester_id"]),
+        sender_entity_name=cast("str | None", stored.get("sender_entity_name")),
+        requester_entity_name=cast("str | None", stored.get("requester_entity_name")),
+        sender_kind=SenderKind(cast("str", stored["sender_kind"])),
+        requester_kind=SenderKind(cast("str", stored["requester_kind"])),
+        intent=intent,
+        source_kind=source_kind,
+        trust=TurnTrust(cast("str", stored["trust"])),
+        # LEGACY_COMPAT: Approval continuation origins without the acts-for-requester flag.
+        # Legacy format: the stored origin of an approval continuation had no acts_for_requester key.
+        # Last legacy release: every release before this change ships, v2026.11.87 the newest when written, stores
+        #   origins without the flag; replacement: unreleased, the first release with this change stores it in every
+        #   origin.
+        # Handling: absence reads as False, so the speaker comes from the origin's intent alone, as it did for every
+        #   continuation paused before contact turns let another sender's message run for an agent's owner.
+        # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_continuation_origin_without_the_acts_for_requester_flag_loads_with_it_unset.
+        acts_for_requester=stored.get("acts_for_requester") is True,
+        silent=stored.get("silent") is True,  # TurnOrigin also restores the legacy silent-schedule default.
+        automation_origin=automation_origin,
+        restrictions=restrictions,
+    )
+    if exact and (
+        origin_to_dict(origin) != stored
+        or not all(
+            isinstance(value, str) and value
+            for value in (
+                origin.requester_id,
+                origin.transport_sender_id,
+                origin.source_kind,
+            )
+        )
+        or any(
+            value is not None and not isinstance(value, str)
+            for value in (
+                origin.sender_entity_name,
+                origin.requester_entity_name,
+            )
+        )
+        or not isinstance(stored.get("acts_for_requester"), bool)
+        or not isinstance(stored.get("silent"), bool)
+    ):
+        msg = "Invalid stored turn origin"
+        raise ValueError(msg)
+    return origin

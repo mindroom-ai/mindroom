@@ -5,6 +5,8 @@ from __future__ import annotations
 import sys
 from typing import Any, Literal
 
+from mindroom.tool_system.context_scope import get_tool_runtime_context
+
 __all__ = [
     "BACKGROUND_AFTER",
     "ToolWaitMode",
@@ -55,6 +57,13 @@ def validate_wait_seconds(value: object, *, argument: str) -> float | None:
 def read_background_after(arguments: dict[str, Any] | None, *, owned_execution: bool) -> float | None:
     """Validate a call's `background_after` before accepting execution side effects."""
     value = validate_wait_seconds((arguments or {}).get(BACKGROUND_AFTER), argument=BACKGROUND_AFTER)
+    if (
+        value is not None
+        and (turn := get_tool_runtime_context()) is not None
+        and turn._memory_reply_binding is not None
+    ):
+        msg = "Buffered Matrix replies cannot detach tool execution."
+        raise ValueError(msg)
     if value is not None and owned_execution:
         msg = f"{BACKGROUND_AFTER} cannot detach nested execution from its outer job; omit it or pass null"
         raise ValueError(msg)

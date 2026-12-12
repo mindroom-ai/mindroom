@@ -11,26 +11,22 @@ from mindroom.dispatch_source import (
     SCHEDULED_SOURCE_KIND,
     SILENT_SCHEDULE_SOURCE_KIND,
     ScheduledHistoryBudget,
-    is_automation_source_kind,
 )
 from mindroom.history.types import HistoryScope
+from mindroom.memory.reply_binding import decode_exposures, decode_reply_binding, encode_reply_binding
 from mindroom.redaction import redact_sensitive_text
 from mindroom.reply_lifecycle import ApprovalFailureKind, ReplyState
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload, serialize_tool_execution_identity
-from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
-from mindroom.turn_restrictions import (
-    UNATTENDED_TURN_RESTRICTIONS,
-    TurnRestrictions,
-    from_legacy_hook_source,
-    parse_turn_restrictions,
-)
+from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust, origin_from_dict, origin_to_dict
 
 from . import approval_calls, approval_signals, membership_state, outbox, reply_messages, reply_spans
+from .identity import matrix_user_of_principal
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from mindroom.memory.contracts import MemoryReplyBinding
     from mindroom.response_sources import ResponseSources
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -199,72 +195,6 @@ class ApprovalMemoryTurn:
     body: str
 
 
-def _origin_to_dict(origin: TurnOrigin) -> dict[str, object]:
-    """Serialize exact hook origin without coupling the store to responses."""
-    return {
-        "transport_sender_id": origin.transport_sender_id,
-        "requester_id": origin.requester_id,
-        "sender_entity_name": origin.sender_entity_name,
-        "requester_entity_name": origin.requester_entity_name,
-        "sender_kind": origin.sender_kind.value,
-        "requester_kind": origin.requester_kind.value,
-        "intent": origin.intent.value,
-        "source_kind": origin.source_kind,
-        "trust": origin.trust.value,
-        "acts_for_requester": origin.acts_for_requester,
-        "automation_origin": origin.automation_origin,
-        "silent": origin.silent,
-        "restrictions": origin.restrictions.to_dict(),
-    }
-
-
-def _origin_from_dict(stored: Mapping[str, object], *, legacy_hook_source: object) -> TurnOrigin:
-    """Restore one exact hook origin from the durable snapshot."""
-    intent = TurnIntent(cast("str", stored["intent"]))
-    source_kind = cast("str", stored["source_kind"])
-    automation_origin = raw_origin if isinstance(raw_origin := stored.get("automation_origin"), str) else None
-    # LEGACY_COMPAT: Approval continuations with watch provenance only on the outer context.
-    # Legacy format: `context_json.hook_source` when `origin.restrictions` is absent.
-    # Last legacy release: v2026.12.80 is the newest native writer at implementation; replacement: unreleased.
-    # Handling: restore legacy denials only; a new snapshot retains the exact bound scope of the paused turn.
-    # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_continuation_restores_turn_restrictions.
-    restrictions = (
-        parse_turn_restrictions(stored["restrictions"], allow_none=True)
-        if "restrictions" in stored
-        else from_legacy_hook_source(legacy_hook_source if isinstance(legacy_hook_source, str) else None)
-    )
-    # A pre-upgrade pause bypasses current ingress. Reapply the unattended floor, not a derived policy.
-    if (
-        is_automation_source_kind(source_kind)
-        or is_automation_source_kind(automation_origin)
-        or intent in {TurnIntent.SCHEDULED_FIRE, TurnIntent.JOB_FOLLOW_UP}
-    ):
-        restrictions = TurnRestrictions.combine((restrictions, UNATTENDED_TURN_RESTRICTIONS))
-    return TurnOrigin(
-        transport_sender_id=cast("str", stored["transport_sender_id"]),
-        requester_id=cast("str", stored["requester_id"]),
-        sender_entity_name=cast("str | None", stored.get("sender_entity_name")),
-        requester_entity_name=cast("str | None", stored.get("requester_entity_name")),
-        sender_kind=SenderKind(cast("str", stored["sender_kind"])),
-        requester_kind=SenderKind(cast("str", stored["requester_kind"])),
-        intent=intent,
-        source_kind=source_kind,
-        trust=TurnTrust(cast("str", stored["trust"])),
-        # LEGACY_COMPAT: Approval continuation origins without the acts-for-requester flag.
-        # Legacy format: the stored origin of an approval continuation had no acts_for_requester key.
-        # Last legacy release: every release before this change ships, v2026.11.87 the newest when written, stores
-        #   origins without the flag; replacement: unreleased, the first release with this change stores it in every
-        #   origin.
-        # Handling: absence reads as False, so the speaker comes from the origin's intent alone, as it did for every
-        #   continuation paused before contact turns let another sender's message run for an agent's owner.
-        # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_continuation_origin_without_the_acts_for_requester_flag_loads_with_it_unset.
-        acts_for_requester=stored.get("acts_for_requester") is True,
-        silent=stored.get("silent") is True,  # TurnOrigin also restores the legacy silent-schedule default.
-        automation_origin=automation_origin,
-        restrictions=restrictions,
-    )
-
-
 @dataclass(frozen=True, slots=True)
 class ApprovalContinuation:
     """The MindRoom context required to continue one persisted pause."""
@@ -277,7 +207,7 @@ class ApprovalContinuation:
     room_id: str
     thread_id: str | None
     requester_id: str
-    response_event_id: str
+    response_event_id: str | None
     sources: ResponseSources
     calls: tuple[ApprovalCall, ...]
     state: ApprovalContinuationState
@@ -302,6 +232,9 @@ class ApprovalContinuation:
     # Files registered by tools this turn, not incoming attachments or Matrix reply metadata.
     runtime_attachment_ids: tuple[str, ...] = ()
     memory_exposures: tuple[tuple[str, str], ...] = ()
+    memory_reply_binding: MemoryReplyBinding | None = None
+    buffered_presentation: str | None = field(default=None, repr=False)
+    invalid_memory_reply: bool = False
     # None until FINAL is checkpointed; "none" explicitly forbids a conversation write.
     memory_destination: str | None = None
     mentioned_agents: tuple[str, ...] = ()
@@ -377,6 +310,16 @@ def _context(continuation: ApprovalContinuation) -> dict[str, object]:
         "runtime_attachment_ids": list(continuation.runtime_attachment_ids),
         **({"memory_exposures": continuation.memory_exposures} if continuation.memory_exposures else {}),
         **(
+            {
+                "protected_reply": True,
+                "memory_reply_binding": encode_reply_binding(continuation.memory_reply_binding),
+                "memory_exposures": continuation.memory_exposures,
+                "buffered_presentation": continuation.buffered_presentation,
+            }
+            if continuation.memory_reply_binding is not None
+            else {}
+        ),
+        **(
             {"memory_destination": continuation.memory_destination}
             if continuation.memory_destination is not None
             else {}
@@ -394,7 +337,7 @@ def _context(continuation: ApprovalContinuation) -> dict[str, object]:
         ),
         "silent_schedule": continuation.silent_schedule,
         **({"participation_turn": True} if continuation.participation_turn else {}),
-        "origin": _origin_to_dict(continuation.origin),
+        "origin": origin_to_dict(continuation.origin),
         "memory_prompt": continuation.memory_prompt,
         "memory_thread_history": [
             {"sender": turn.sender, "body": turn.body} for turn in continuation.memory_thread_history
@@ -461,17 +404,57 @@ def _from_rows(
     span_id = cast("str | None", row["span_id"])
     span = None if span_id is None else reply_spans.load(transaction, principal_id, span_id)
     reply = None if span is None else reply_messages.load(transaction, principal_id, span.reply_id)
-    if span is None or reply is None or reply.event_id is None:
+    if span is None or reply is None:
         message = f"Approval continuation {row['approval_id']!r} lost the reply it paused"
         raise ValueError(message)
     claim_span_id = cast("str | None", row["claim_span_id"])
     claimed = row["state"] == "ready" and claim_span_id is not None
     claim_span = None if claim_span_id is None else reply_spans.load(transaction, principal_id, claim_span_id)
     generation = int(row["generation"])
-    origin = _origin_from_dict(
-        cast("dict[str, object]", stored["origin"]),
-        legacy_hook_source=stored.get("hook_source"),
-    )
+    protected = "protected_reply" in stored or "memory_reply_binding" in stored or reply.event_id is None
+    binding = None
+    invalid_memory_reply = False
+    buffered_presentation = None
+    if protected:
+        try:
+            binding = decode_reply_binding(stored.get("memory_reply_binding"))
+            exposures = decode_exposures(stored.get("memory_exposures"))
+            buffered_presentation = stored.get("buffered_presentation")
+            if (
+                stored.get("protected_reply") is not True
+                or not isinstance(buffered_presentation, str)
+                or binding.caller != reply.entity_name
+                or binding.sender_id != matrix_user_of_principal(principal_id)
+                or (binding.room_id, binding.thread_id) != (reply.room_id, reply.thread_id)
+                or binding.requester_id != stored["requester_id"]
+                or binding.turn_id != stored["turn_id"]
+                or binding.members != tuple(stored["team_member_names"])
+                or origin_to_dict(binding.origin) != stored["origin"]
+            ):
+                msg = "Invalid buffered approval reply"
+                raise ValueError(msg)  # noqa: TRY301 - malformed protected context cannot resume
+            origin = binding.origin
+        except (KeyError, TypeError, ValueError):
+            binding, exposures, buffered_presentation = None, (), None
+            invalid_memory_reply = True
+            # Unusable origins must not prevent the journal from retiring the pause.
+            origin = TurnOrigin(
+                transport_sender_id="",
+                requester_id=cast("str", stored.get("requester_id", "")),
+                sender_entity_name=None,
+                requester_entity_name=None,
+                sender_kind=SenderKind.MANAGED_ENTITY,
+                requester_kind=SenderKind.MANAGED_ENTITY,
+                intent=TurnIntent.MANAGED_MESSAGE,
+                source_kind="message",
+                trust=TurnTrust.EXTERNAL,
+            )
+    else:
+        origin = origin_from_dict(
+            cast("dict[str, object]", stored["origin"]),
+            legacy_hook_source=stored.get("hook_source"),
+        )
+        exposures = tuple((str(backend), str(token)) for backend, token in stored.get("memory_exposures", ()))
     # The replay budget limits history, not which tool capabilities the origin grants.
     budget = _scheduled_history_budget(stored.get("scheduled_history_budget"))
     # LEGACY_COMPAT: Before the history budget was persisted, missing context did not distinguish zero from unlimited.
@@ -535,7 +518,10 @@ def _from_rows(
         #   ordered selector/token pairs and the intended conversation destination before FINAL.
         # Handling: missing references read as empty; an uncheckpointed FINAL retains live destination selection.
         # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_legacy_continuation_has_no_memory_exposures.
-        memory_exposures=tuple((str(backend), str(token)) for backend, token in stored.get("memory_exposures", ())),
+        memory_exposures=exposures,
+        memory_reply_binding=binding,
+        invalid_memory_reply=invalid_memory_reply,
+        buffered_presentation=buffered_presentation,
         memory_destination=cast("str | None", stored.get("memory_destination")),
         mentioned_agents=tuple(cast("list[str]", stored["mentioned_agents"])),
         hook_source=cast("str | None", stored["hook_source"]),
@@ -779,6 +765,7 @@ class ApprovalAdvance:
     continuation_count: int | None = None
     runtime_attachment_ids: tuple[str, ...] = ()
     memory_exposures: tuple[tuple[str, str], ...] = ()
+    buffered_presentation: str | None = None
 
     def apply(self, transaction: Transaction, principal_id: str) -> ApprovalContinuation | None:
         """Replace the claimed generation with this next exact pause."""
@@ -814,6 +801,7 @@ class ApprovalAdvance:
             runtime_attachment_ids=runtime_attachment_ids,
             # The resumed tool context already includes every earlier contribution, including repeats.
             memory_exposures=self.memory_exposures,
+            buffered_presentation=self.buffered_presentation,
             memory_destination=None,
         )
         updated = transaction.fetchone(

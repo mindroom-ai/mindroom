@@ -650,7 +650,7 @@ depends_on = [
     "mindroom.sqlite_utils",
     "mindroom.tool_approval_grants",
     "mindroom.turn_origin",
-    "mindroom.turn_restrictions",
+    "mindroom.turn_restrictions", "mindroom.memory.reply_binding",
 ]
 visibility = [
     "mindroom.orchestrator",
@@ -1994,7 +1994,7 @@ depends_on = [
     "mindroom.cancellation",
     "mindroom.hooks.context",
     "mindroom.hooks.types",
-    "mindroom.usage.turn_storage",
+    "mindroom.usage.turn_storage", "mindroom.matrix.guarded_rooms",
 ]
 visibility = ["mindroom.bot"]
 
@@ -6749,7 +6749,7 @@ depends_on = [
     "mindroom.cancellation",
     "mindroom.tool_jobs.instances",
     "mindroom.usage.turn",
-    "mindroom.usage.turn_storage",
+    "mindroom.usage.turn_storage", "mindroom.memory.contracts", "mindroom.delegation.lifecycle", "mindroom.memory.functions",
 ]
 
 [[modules]]
@@ -7243,6 +7243,9 @@ path = "mindroom.memory.contracts"
 depends_on = []
 visibility = [
     "mindroom.approval.continuation_runner",
+    "mindroom.delegation.lifecycle",
+    "mindroom.memory.reply_binding",
+    "mindroom.response_runner",
     "mindroom.reply_turn.locked_turn",
     "mindroom.custom_tools.memory",
     "mindroom.memory._backend",
@@ -7252,6 +7255,11 @@ visibility = [
     "mindroom.memory.runtime",
     "mindroom.plugin_api",
 ]
+
+[[modules]]
+path = "mindroom.memory.reply_binding"
+depends_on = ["mindroom.memory.contracts", "mindroom.turn_origin"]
+visibility = ["mindroom.event_journal"]
 
 [[modules]]
 path = "mindroom.memory.runtime"
@@ -7371,6 +7379,8 @@ depends_on = [
     "mindroom.timing",
 ]
 visibility = [
+    "mindroom.delegation.lifecycle",
+    "mindroom.response_runner",
     "mindroom.memory.auto_flush",
     "mindroom.ai",
     "mindroom.custom_tools.memory",
@@ -7800,6 +7810,7 @@ depends_on = [
 path = "mindroom.matrix.guarded_rooms"
 depends_on = []
 visibility = [
+    "mindroom.approval.continuation_runner",
     "mindroom.command_turn_executor",
     "mindroom.commands.handler",
     "mindroom.contacts.policy",
@@ -10120,6 +10131,7 @@ depends_on = [
 path = "mindroom.tool_system.context_scope"
 depends_on = []
 visibility = [
+    "mindroom.tool_jobs.background_after",
     "mindroom.memory.functions",
     "mindroom.execution_preparation",
     "mindroom.owner_run_options",
@@ -14813,9 +14825,10 @@ depends_on = [
     "mindroom.budgets.limits",
     "mindroom.session_storage.checkpoint",
     "mindroom.session_storage.lanes",
-    "mindroom.usage.turn",
+    "mindroom.usage.turn", "mindroom.memory.functions", "mindroom.memory.contracts",
 ]
 visibility = [
+    "mindroom.response_runner",
     "mindroom.custom_tools.polls",
     "mindroom.delegation.background",
     "mindroom.workflow_runs.peer_delivery",
@@ -16529,7 +16542,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.tool_jobs.background_after"
-depends_on = []
+depends_on = ["mindroom.tool_system.context_scope"]
 visibility = [
     "mindroom.tool_jobs.runtime",
     "mindroom.tool_jobs.execution",

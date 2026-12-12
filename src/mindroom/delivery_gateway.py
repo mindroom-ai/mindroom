@@ -151,7 +151,7 @@ if TYPE_CHECKING:
     )
     from mindroom.hooks.context import MessageEnvelope, ResponseDraft
     from mindroom.matrix.provenance import OutboundProvenance
-    from mindroom.memory.contracts import MemoryExposure
+    from mindroom.memory.contracts import MemoryExposure, MemoryReplyBinding
     from mindroom.response_lifecycle import ResponseHookService
     from mindroom.response_sources import ResponseSources
     from mindroom.streaming import (
@@ -471,6 +471,7 @@ class ResponseIdentity:
     # Set for a contact turn, whose answer is never shown.
     contact_turn: bool = False
     silent_schedule: dict[str, str] | None = None
+    _memory_reply_binding: MemoryReplyBinding | None = field(default=None, kw_only=True, repr=False)
     _memory_exposures: list[MemoryExposure] = field(default_factory=list, compare=False, hash=False, repr=False)
 
 
@@ -2424,7 +2425,7 @@ class DeliveryGateway:
         )
         reply = await self.deps.outbox.replies.load(handle.reply_id)
         audit = None
-        if edited_event_id is None:
+        if edited_event_id is None and request.identity._memory_reply_binding is None:
             try:
                 audit = await self._prepare_silent_run(request, handle, reply, suppression_reason, snapshot)
             except Exception:

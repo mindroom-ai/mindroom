@@ -253,7 +253,7 @@ async def _publish_cards(
     for index, (tool, call) in enumerate(zip(plan.tools, plan.calls, strict=True)):
         if call.decision is not None:
             continue
-        if manager is None or approver is None:
+        if manager is None or approver is None or continuation.response_event_id is None:
             raise RuntimeError(failure_reason)
         card = await manager.prepare_reply_card(
             approval_id=f"{continuation.approval_id}-{continuation.generation}-{index}",

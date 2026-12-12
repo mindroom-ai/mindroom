@@ -29,11 +29,12 @@ from mindroom.background_tasks import run_blocking_until_complete, run_coroutine
 from mindroom.bot_runtime_view import RunPhase
 from mindroom.cancellation import classify_cancel_source, current_task_is_process_shutdown
 from mindroom.config.judgment_resolution import cold_cache
-from mindroom.config.resolution import entity_timezone, show_reasoning, show_tool_calls
+from mindroom.config.resolution import entity_timezone, memory_plugin_selectors, show_reasoning, show_tool_calls
 from mindroom.contacts.turns import contact_kickoff_item, contact_room, contact_turn_instructions, contact_turn_tools
 from mindroom.conversation_resolver import DegradedThreadHistoryError, read_fresh_thread_history
 from mindroom.conversation_state_writer import ReplySession
 from mindroom.delegation.background import carried_job_cost
+from mindroom.delegation.lifecycle import reply_memory_participants
 from mindroom.dispatch_source import is_automation_source_kind
 from mindroom.entity_resolution import entity_identity_registry, persisted_bot_user_ids
 from mindroom.error_handling import log_reply_error, model_error_labels
@@ -70,6 +71,8 @@ from mindroom.matrix_content_keys import (
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
 )
+from mindroom.memory.contracts import MemoryBackendUnavailableError, MemoryPolicyError, MemoryReplyBinding
+from mindroom.memory.functions import protected_memory_selector
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn_judgment import create_mid_turn_gate
 from mindroom.orchestration.runtime import log_cancelled_response
@@ -1974,7 +1977,47 @@ class ResponseRunner:
         except Exception:
             self.deps.logger.warning("contact_turn_receipt_failed", room_id=request.room_id, exc_info=True)
 
-    async def _prepare_locked_turn(  # noqa: C901 - ordered gates shared by fixed, agent, and team turns
+    def _protected_reply(self, request: ResponseRequest, member_names: tuple[str, ...]) -> MemoryReplyBinding | None:
+        if not memory_plugin_selectors(self.deps.runtime.config):
+            return None
+        context = self.deps.tool_runtime.build_turn_context(
+            request.response_envelope.target,
+            user_id=request.user_id,
+            source_envelope=request.response_envelope,
+            turn_id=request.turn_id,
+        )
+        callers = member_names or (self.deps.agent_name,)
+        selected = {
+            caller: selector
+            for caller in reply_memory_participants(context, callers)
+            if (
+                selector := protected_memory_selector(
+                    caller,
+                    context.config,
+                    context.runtime_paths,
+                    plugins=context.plugins,
+                )
+            )
+            is not None
+        }
+        if not selected:
+            return None
+        selectors = set(selected.values())
+        if len(selectors) != 1 or request.contact is not None:
+            raise MemoryPolicyError
+        return MemoryReplyBinding(
+            selector=selectors.pop(),
+            caller=self.deps.agent_name,
+            members=member_names,
+            sender_id=self.deps.matrix_full_id,
+            room_id=context.room_id,
+            thread_id=context.resolved_thread_id,
+            turn_id=request.turn_id,
+            origin=request.response_envelope.origin,
+            protected_callers=tuple(sorted(selected)),
+        )
+
+    async def _prepare_locked_turn(  # noqa: C901, PLR0915 - ordered gates shared by fixed, agent, and team turns
         self,
         request: ResponseRequest,
         *,
@@ -2035,6 +2078,16 @@ class ResponseRunner:
         if route_refreshed:
             self.lifecycle_coordinator.install_mid_turn_gate(target, self._mid_turn_gate(request))
         team = await self._select_model_path(request, team)
+        try:
+            binding = self._protected_reply(request, () if team is None else team.member_names)
+        except (MemoryBackendUnavailableError, MemoryPolicyError):
+            await self._end_unanswered(
+                request,
+                FinalDeliveryOutcome(ending=Failed(FailureCause.ERROR)),
+                response_kind=response_kind,
+                post_response_outcome=ResponseOutcome(),
+            )
+            return Owned()
         request, participation = await _normalize_late_stopped_reply(request, participation)
         runtime_model: TurnModel | None = None
         team_models: TeamTurnModelSelection | None = None
@@ -2081,19 +2134,21 @@ class ResponseRunner:
             else None,
         )
         activate_run(participation)
-        new_placeholder_event_id = await self._send_placeholder(
-            request,
-            history_scope=history_scope,
-            execution_identity=execution_identity,
-            placeholder_message=(
-                None
-                if request.quiet or request.participation is not None
-                else AGENT_PLACEHOLDER
-                if team is None
-                else TEAM_PLACEHOLDER
-            ),
-        )
-        self.locked.start_stop_button(request, new_placeholder_event_id or existing_event_id(request))
+        new_placeholder_event_id = None
+        if binding is None:
+            new_placeholder_event_id = await self._send_placeholder(
+                request,
+                history_scope=history_scope,
+                execution_identity=execution_identity,
+                placeholder_message=(
+                    None
+                    if request.quiet or request.participation is not None
+                    else AGENT_PLACEHOLDER
+                    if team is None
+                    else TEAM_PLACEHOLDER
+                ),
+            )
+            self.locked.start_stop_button(request, new_placeholder_event_id or existing_event_id(request))
 
         async def prepare_turn() -> _LockedTurn | SourceFate | _TerminalClaimedSource:
             try:
@@ -2118,6 +2173,7 @@ class ResponseRunner:
                         history_scope=history_scope,
                         execution_identity=execution_identity,
                         participation=participation,
+                        binding=binding,
                     )
                 assert team_models is not None
                 return await self._prepare_team_turn(
@@ -2125,8 +2181,20 @@ class ResponseRunner:
                     team=team,
                     team_models=team_models,
                     history_scope=history_scope,
+                    binding=binding,
                 )
             except Exception as error:
+                if binding is not None and not isinstance(
+                    error,
+                    (ReplyMembershipPendingError, RevisionSnapshotChangedError, ResponseAdmissionRefusedError),
+                ):
+                    await self._end_unanswered(
+                        request,
+                        FinalDeliveryOutcome(ending=Failed(FailureCause.ERROR)),
+                        response_kind=response_kind,
+                        post_response_outcome=ResponseOutcome(),
+                    )
+                    return Owned()
                 _reraise_preparation_error(
                     error,
                     retry_selection_history=request.selection_thread_id is not None,
@@ -2212,6 +2280,7 @@ class ResponseRunner:
         team: _TeamResponseRequest,
         team_models: TeamTurnModelSelection,
         history_scope: HistoryScope,
+        binding: MemoryReplyBinding | None = None,
     ) -> _LockedTurn:
         """Prepare an admitted team turn: its members' context, its leader's dispatch, and the stream that runs it."""
         target = request.response_envelope.target
@@ -2256,7 +2325,8 @@ class ResponseRunner:
                 tool_context,
                 tool_calls_shown=show_tool_calls and not request.quiet,
                 _memory_exposures=[],
-                _matrix_reply_available=not request.quiet,
+                _memory_reply_binding=binding,
+                _matrix_reply_available=binding is None and not request.quiet,
             ),
         )
         self._set_span_reply_model(runtime.active_model_name)
@@ -2351,6 +2421,7 @@ class ResponseRunner:
                 queue_memory_persistence=queue_memory_persistence,
                 persist_response_event_id=persist_response_event_id,
             ),
+            collect_only=binding is not None,
             team_member_names=team.member_names,
             team_mode=mode.value,
         )
@@ -2396,6 +2467,7 @@ class ResponseRunner:
             response_kind=turn.response_kind,
             telemetry=telemetry,
             memory_exposures=turn.runtime.tool_context._memory_exposures,
+            memory_reply_binding=turn.runtime.tool_context._memory_reply_binding,
         )
 
         # Set once the turn's generation returned a delivery; a turn cut short later, such as by a Stop during
@@ -2459,11 +2531,16 @@ class ResponseRunner:
                     team_mode=dispatched.team_mode,
                     budget_fallback_from=dispatched.runtime.budget_fallback_from,
                     routing_metadata=dispatched.runtime.routing_metadata,
+                    memory_reply_binding=dispatched.runtime.tool_context._memory_reply_binding,
+                    memory_exposures=dispatched.runtime.tool_context._memory_exposures
+                    if dispatched.runtime.tool_context._memory_reply_binding is not None
+                    else None,
                 ),
                 participation=dispatched.runtime.participation,
                 reply_session=ReplySession(dispatched.history_scope, dispatched.runtime.tool_context),
             )
-        self.locked.queue_fallback_login_notice(request, outcome)
+        if lifecycle.identity._memory_reply_binding is None:
+            self.locked.queue_fallback_login_notice(request, outcome)
 
     @asynccontextmanager
     async def _turn_dispatch_scope(
@@ -2500,10 +2577,14 @@ class ResponseRunner:
         assert handle is not None, "a turn delivers once its reply is claimed"
         # The automatic compactions this reply runs, which its writes carry; the span keeps them for its ending note.
         compactions = handle.compactions
-        compaction_lifecycle = self._build_compaction_lifecycle(
-            target=turn.runtime.tool_context.target,
-            request=request,
-            compactions=compactions,
+        compaction_lifecycle = (
+            ReplyCompactionLifecycle(compactions, None)
+            if response_identity._memory_reply_binding is not None
+            else self._build_compaction_lifecycle(
+                target=turn.runtime.tool_context.target,
+                request=request,
+                compactions=compactions,
+            )
         )
         # The caller-owned collectors stay live: the gateway snapshots the run metadata as the stream ends.
         run_metadata_content: dict[str, Any] = {}
@@ -2752,7 +2833,11 @@ class ResponseRunner:
                 contact_receipt=lambda: self._send_contact_receipt(request),
                 active_runs=self.active_runs,
             ):
-                with tool_runtime_context(runtime.tool_context):
+                binding = runtime.tool_context._memory_reply_binding
+                with (
+                    guarded_room(request.room_id) if binding is not None else nullcontext(),
+                    tool_runtime_context(runtime.tool_context),
+                ):
                     response_text = await collect()
             _raise_if_process_shutdown()
         except asyncio.CancelledError as exc:
@@ -2795,6 +2880,7 @@ class ResponseRunner:
         active_model_name: str | None = None,
         planned_model_name: str | None = None,
         participation: ParticipationGate | None = None,
+        binding: MemoryReplyBinding | None = None,
     ) -> PreparedResponseRuntime:
         """Resolve shared runtime context for one streaming or non-streaming response."""
         resolved_target = request.response_envelope.target
@@ -2834,8 +2920,9 @@ class ResponseRunner:
                 tool_context,
                 tool_calls_shown=show_tool_calls and not request.quiet,
                 _memory_exposures=[],
+                _memory_reply_binding=binding,
                 # Contacts and silent schedules can send through tools without a final reply.
-                _matrix_reply_available=request.contact is None and not request.quiet,
+                _matrix_reply_available=binding is None and request.contact is None and not request.quiet,
             ),
             participation=participation,
             budget_fallback_from=turn_model.budget_fallback_from,
@@ -2953,6 +3040,7 @@ class ResponseRunner:
         history_scope: HistoryScope,
         execution_identity: ToolExecutionIdentity,
         participation: ParticipationGate | None,
+        binding: MemoryReplyBinding | None = None,
     ) -> _LockedTurn:
         """Prepare an admitted agent turn: its model, runtime, effects, and the stream that runs it."""
         config = self.deps.runtime.config
@@ -2988,6 +3076,8 @@ class ResponseRunner:
         resolve = partial(resolve_turn_plan, participation=participation, replay=replay)
         plan = None if saved else await resolve(self.deps.tool_runtime, request, runtime_model, execution_identity)
         selection = None if request.requires_model_loop else saved or (plan.workflow if plan else None)
+        if binding is not None and selection is not None:
+            raise MemoryPolicyError
         active_model_name = (
             None
             if selection or (plan and plan.model_name)
@@ -3001,6 +3091,7 @@ class ResponseRunner:
             active_model_name=active_model_name,
             planned_model_name=plan.model_name if plan else None,
             participation=participation,
+            binding=binding,
         )
         if plan is not None:
             runtime = replace(runtime, planned_agent_mode=plan.agent_mode, routing_metadata=plan.routing_metadata)
@@ -3096,7 +3187,7 @@ class ResponseRunner:
                 matrix_metadata=_turn_run_metadata(request),
                 storage=partial(self.deps.state_writer.create_storage, execution_identity, scope=history_scope),
             ),
-            collect_only=selection is not None,
+            collect_only=binding is not None or selection is not None,
             post_response_deps=lambda: self.locked.post_response_deps(
                 request,
                 queue_memory_persistence=queue_memory_persistence,

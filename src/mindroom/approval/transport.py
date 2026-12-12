@@ -205,7 +205,11 @@ class ApprovalMatrixTransport:
                 resolve_delivered=partial(
                     self._resolve_approval_delivery,
                     client,
-                    source_event_ids=(continuation.response_event_id,),
+                    source_event_ids=(
+                        (continuation.response_event_id,)
+                        if continuation.response_event_id
+                        else continuation.source_event_ids
+                    ),
                 ),
             ).flush(delivery_id=delivery_id, stage=DeliveryStage.FINAL)
         except ToolApprovalTransportError:

@@ -120,7 +120,7 @@ from mindroom.matrix_content_keys import (
 )
 from mindroom.media_inputs import MediaInputs
 from mindroom.memory import functions as memory
-from mindroom.memory.contracts import MemoryAddResult, MemoryExposure
+from mindroom.memory.contracts import MemoryAddResult, MemoryExposure, MemoryReplyBinding
 from mindroom.message_target import MessageTarget, ResponseLifecycleKey
 from mindroom.mid_turn import MidTurnGate, MidTurnOutcome, QueuedMessage
 from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome, apply_post_response_effects
@@ -220,7 +220,13 @@ from tests.delegation_helpers import turn_tool_context
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
 from tests.identity_helpers import persist_entity_accounts
 from tests.matrix_state_helpers import make_room_get_state_mock, save_matrix_state
-from tests.memory_plugin_support import memory_provider, memory_turn, note_state, record_reply_hooks
+from tests.memory_plugin_support import (
+    bound_memory_plugins,
+    memory_provider,
+    memory_turn,
+    note_state,
+    record_reply_hooks,
+)
 from tests.reply_span_helpers import paused_for_approval, response_span
 from tests.reply_turn_helpers import runner_for
 from tests.response_runner_helpers import (
@@ -3617,6 +3623,78 @@ async def test_automatic_pause_without_visible_event_sends_ordered_tools(tmp_pat
     assert outcome.extra_content == {STREAM_STATUS_KEY: STREAM_STATUS_PENDING}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("needs_human", [True, False], ids=["withhold", "ready"])
+async def test_buffered_pause_preserves_consent_without_publishing(tmp_path: Path, needs_human: bool) -> None:
+    """A protected pause may persist only a decided call; it never publishes its partial answer or arguments."""
+    runner = unwrap_extracted_collaborator(_bot(tmp_path)._response_runner)
+    store = runner.deps.replies.store
+    await _admit_approval_source(store)
+    target = _target(thread_id="$thread")
+    request = _plain_request(target, source_event_id="$source")
+    paused = _ordered_pause(
+        PausedAttempt(
+            session_id="session-1",
+            run_id="run-1",
+            requirements=(
+                RunRequirement(
+                    ToolExecution(
+                        tool_call_id="call-1",
+                        tool_name="inspect",
+                        tool_args={"input": "private argument"},
+                    ),
+                ),
+            ),
+            toolkit_owners={("general", "inspect"): "test_toolkit"},
+        ),
+    )
+    binding = MemoryReplyBinding(
+        selector="plugin:notes",
+        caller="general",
+        members=(),
+        sender_id=runner.deps.matrix_full_id,
+        room_id=target.room_id,
+        thread_id=target.resolved_thread_id,
+        turn_id=request.turn_id,
+        origin=request.response_envelope.origin,
+    )
+    exposures = [MemoryExposure("plugin:other", "record-1")] * 2
+    with (
+        patch("mindroom.approval.response.resolve_tool_approval_approver", return_value="@approver:localhost"),
+        patch("mindroom.approval.response.evaluate_tool_approval", new=AsyncMock(return_value=(needs_human, 60.0))),
+    ):
+        async with _in_reply_span(runner, request, placeholder_event_id=None) as (edit, send):
+            outcome = await runner.approvals.suspend_for_approval(
+                paused,
+                request=request,
+                target=target,
+                execution_identity=runner.deps.tool_runtime.build_execution_identity(
+                    target=target,
+                    user_id=request.user_id,
+                ),
+                entity_kind="agent",
+                history_scope=runner.deps.state_writer.history_scope(),
+                show_tool_calls=True,
+                memory_reply_binding=binding,
+                memory_exposures=exposures,
+            )
+            send.assert_not_awaited()
+            edit.assert_not_awaited()
+    saved = await store.approvals.approval_continuation_for_source("$source")
+    if needs_human:
+        assert isinstance(outcome.ending, Failed)
+        assert saved is None
+    else:
+        assert isinstance(outcome.ending, AwaitingApproval)
+        assert saved is not None
+        assert saved.state == "ready"
+        assert saved.response_event_id is None
+        assert saved.memory_reply_binding == binding
+        assert saved.memory_exposures == (("plugin:other", "record-1"),) * 2
+        assert saved.buffered_presentation is not None
+        assert paused.response_text in json.loads(saved.buffered_presentation)["segments"][-1]["text"]
+
+
 @pytest.mark.parametrize(
     ("turn_visibility", "reloaded_visibility"),
     [(False, True), (True, False)],
@@ -6370,6 +6448,35 @@ async def test_non_streaming_failed_edit_preserving_old_body_does_not_mark_subst
     deliver_final.assert_awaited_once()
     assert "first_substantive_reply" not in timing.marks
     assert "first_substantive_kind" not in timing.metadata
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("indirect", [False, True], ids=["solo", "delegate"])
+async def test_opt_in_reply_collects_before_any_matrix_write(tmp_path: Path, *, indirect: bool) -> None:
+    """A streaming requester cannot see even a placeholder when the reply can reach protected memory."""
+    bot = _bot(tmp_path)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    async with memory_turn(tmp_path / "provider", requires_delivery_authorization=True) as fixture:
+        _configure_memory_bot(bot, fixture)
+        if indirect:
+            bot.config.agents["helper"] = fixture.config.agents["helper"]
+            persist_entity_accounts(bot.config, runner.deps.runtime_paths)
+            bot.config.agents["general"].memory_backend = "file"
+            bot.config.agents["general"].tools = ["delegate"]
+            bot.config.agents["general"].delegate_to = ["helper"]
+        plugins = fixture.plugins.for_config(bot.config, runner.deps.runtime_paths)
+        # Bind the real provider under the bot's runtime paths, just as startup does.
+        async with bound_memory_plugins(bot.config, plugins.runtime_paths) as serving:
+            publish_plugins(serving.generation)
+            final = AsyncMock(return_value=completed_outcome("$final", body="one two"))
+            with (
+                _agent_turn(streamed_answer(AsyncMock(return_value="one two")), streaming=True),
+                patch.object(DeliveryGateway, "deliver_final", new=final),
+                patch.object(DeliveryGateway, "deliver_stream", new=AsyncMock(side_effect=AssertionError("streamed"))),
+            ):
+                await runner.generate_response(_plain_request(_target()))
+                runner.deps.delivery_gateway.send_text.assert_not_awaited()
+            assert final.await_args.args[0].response_text == "one two"
 
 
 @pytest.mark.asyncio

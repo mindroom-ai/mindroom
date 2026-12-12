@@ -1008,7 +1008,7 @@ class ResponseHookService:
         delivery_kind: Literal["sent", "edited"],
         run: RunTelemetry | None = None,
     ) -> None:
-        if identity.response_kind == "ai" and self.reply_mirror is not None:
+        if identity._memory_reply_binding is None and identity.response_kind == "ai" and self.reply_mirror is not None:
             try:
                 mirror = self.reply_mirror(identity.response_envelope, response_text)
                 if mirror is not None:

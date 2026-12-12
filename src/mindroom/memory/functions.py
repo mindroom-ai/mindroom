@@ -65,6 +65,7 @@ __all__ = [
     "get_agent_memory",
     "list_all_agent_memories",
     "memory_capabilities",
+    "protected_memory_selector",
     "search_agent_memories",
     "store_conversation_memory",
     "update_agent_memory",
@@ -154,6 +155,23 @@ def memory_capabilities(
     selector, backend, _ = _resolve(caller, config, runtime_paths, plugins)
     with _provider_errors(selector, operation="capabilities"):
         return backend.capabilities if backend is not None else MemoryCapabilities()
+
+
+def protected_memory_selector(
+    caller: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    plugins: ConfigPlugins,
+) -> str | None:
+    """Return the effective opt-in selector; an unavailable plugin is not an ordinary provider."""
+    selector = caller_memory_backend(config, caller)
+    if (
+        selector.startswith("plugin:")
+        and memory_capabilities(caller, config, runtime_paths, plugins=plugins).requires_delivery_authorization
+    ):
+        return selector
+    return None
 
 
 def _build_call_context(

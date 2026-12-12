@@ -474,6 +474,13 @@ class ActivityFeed:
         """Return the feed of a child that has not ended, such as one waiting for its approvals."""
         return _OPEN.get(delegation_id)
 
+    @staticmethod
+    def discard(delegation_id: str) -> None:
+        """Retire a retained feed before a buffered attempt can update or flush it."""
+        feed = _OPEN.pop(delegation_id, None)
+        if feed is not None and feed._sender is not None:
+            feed._sender.cancel()
+
     def text(self, text: str) -> None:
         """Add the child's words; they go out with the next window's snapshot."""
         if text:

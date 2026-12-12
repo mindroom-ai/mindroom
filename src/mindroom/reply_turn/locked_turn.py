@@ -43,7 +43,7 @@ from mindroom.final_delivery import (
 )
 from mindroom.judgment.conversation import conversation_context_before_sources
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
-from mindroom.memory.contracts import MemoryBackendUnavailableError, MemoryPolicyError
+from mindroom.memory.contracts import MemoryBackendUnavailableError, MemoryPolicyError, MemoryReplyBinding
 from mindroom.memory.functions import MemorySource, memory_capabilities, store_conversation_memory
 from mindroom.providers.login_notices import (
     connections_model_accounts_url,
@@ -545,7 +545,7 @@ class LockedTurns:
             )
             raise
 
-    async def _attempt_outcome(
+    async def _attempt_outcome(  # noqa: PLR0911
         self,
         request: ResponseRequest,
         *,
@@ -554,6 +554,7 @@ class LockedTurns:
         approval_suspension_handler: Callable[[ResponsePausedForApproval], Awaitable[FinalDeliveryOutcome]] | None,
         participation: ParticipationGate | None,
         response_kind: str,
+        protected: bool,
     ) -> FinalDeliveryOutcome:
         """Run the turn's attempt and return how it ended: what it delivered, its pause, its cancellation, or its failure.
 
@@ -567,7 +568,7 @@ class LockedTurns:
                 response_function=response_function,
                 existing_event_id=existing_event_id(request),
                 user_id=request.user_id,
-                show_stop_button=not request.quiet,
+                show_stop_button=not request.quiet and not protected,
             )
         except ResponsePausedForApproval as error:
             if approval_suspension_handler is None:
@@ -575,7 +576,8 @@ class LockedTurns:
             try:
                 return await approval_suspension_handler(error)
             except Exception as suspension_error:
-                self.deps.logger.exception("approval_suspension_failed", error=str(suspension_error))
+                if not protected:
+                    self.deps.logger.exception("approval_suspension_failed", error=str(suspension_error))
                 # The span's exit shows the failure unless the pause already committed, which hands the reply to its
                 # approval's failure settlement.
                 return FinalDeliveryOutcome(
@@ -585,6 +587,8 @@ class LockedTurns:
         except Exception as error:
             if current_task_is_process_shutdown():
                 raise
+            if protected:
+                return FinalDeliveryOutcome(ending=Failed(FailureCause.ERROR))
             if participation is not None and participation.decline("run_failed_before_decision"):
                 # A failure before the participation decision stays quiet.
                 self.deps.logger.exception("Response skipped before participation", error=str(error))
@@ -640,6 +644,7 @@ class LockedTurns:
         row, ``session:started`` fires once the attempt settles, before the lifecycle's finalization.
         """
         target = request.response_envelope.target
+        protected = lifecycle.identity._memory_reply_binding is not None
         cancelled: asyncio.CancelledError | None = None
         resumed = (claimed := current_span()) is not None and claimed.span.kind is rl.SpanKind.APPROVAL_RESUME
         async with (
@@ -659,6 +664,7 @@ class LockedTurns:
                         approval_suspension_handler=approval_suspension_handler,
                         participation=participation,
                         response_kind=lifecycle.identity.response_kind,
+                        protected=protected,
                     )
                 except asyncio.CancelledError as error:
                     if current_task_is_process_shutdown():
@@ -673,7 +679,7 @@ class LockedTurns:
                     outcome,
                     target=target,
                     delivery_started=progress.delivery_started,
-                    contact_turn=request.contact is not None,
+                    contact_turn=request.contact is not None or protected,
                 )
             progress.ending = outcome.ending
             await self._finalize_locked_outcome(
@@ -800,6 +806,7 @@ class LockedTurns:
         response_kind: str,
         telemetry: TurnTelemetry | None = None,
         memory_exposures: list[MemoryExposure] | None = None,
+        memory_reply_binding: MemoryReplyBinding | None = None,
     ) -> ResponseLifecycle:
         """Build one request's response lifecycle, with the identity its hooks and delivery carry."""
         if (handle := current_span()) is not None:
@@ -820,6 +827,7 @@ class LockedTurns:
                 contact_turn=request.contact is not None,
                 silent_schedule=request.silent_schedule,
                 _memory_exposures=[] if memory_exposures is None else memory_exposures,
+                _memory_reply_binding=memory_reply_binding,
             ),
             pipeline_timing=request.pipeline_timing,
             telemetry=telemetry,
