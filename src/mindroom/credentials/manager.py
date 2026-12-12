@@ -1113,7 +1113,7 @@ class CredentialLayers:
                 return None
             if saved_only:
                 return manager.read_saved_credentials(service)
-            return manager.load_credentials(service, fail_on_unreadable=fail_on_unreadable)
+            return manager.load_credentials(service, **({"fail_on_unreadable": True} if fail_on_unreadable else {}))
 
         shared = read(self.shared)
         if self.granted_only:

@@ -72,7 +72,7 @@ The requester-scoped RPCs are:
   explicit label or null to clear).
 
 A legacy client may use untargeted `disconnect_request.v1` while the scope has a single pairing and `legacy_untargeted_ok` is true.
-A legacy confirmation can replace the sole legacy pairing after helper session loss, preserving untargeted disconnect without overwriting a roster already opted into multi-computer mode.
+As on `main`, a `pairing_confirm.v1` without `multi_computer: true` can replace the sole legacy row even if it was paired via the CLI or helper, preserving untargeted disconnect without overwriting a roster that has opted into multi-computer mode.
 An additive pairing of a different computer, an explicit rotation to a different identity, or a removal disables untargeted disconnect for the remaining roster.
 Removing the last device leaves an empty v2 tombstone with the flag false: the tool and revocation admission see **no pairing**.
 An untargeted disconnect of an empty roster succeeds without changing it, and the first pairing onto an empty roster enables untargeted disconnect again unless the confirmation opts into multi-computer mode.
