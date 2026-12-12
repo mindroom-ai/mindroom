@@ -445,7 +445,9 @@ async def build_memory_prompt_parts(
         search_outcome = await _search(backend, ctx, prompt, recall=True)
         label = backend.context_label
         entrypoint = (
-            await backend.load_entrypoint_context(ctx) if backend.capabilities.supports_entrypoint_context else None
+            await backend.load_entrypoint_context(replace(ctx))
+            if backend.capabilities.supports_entrypoint_context
+            else None
         )
     agent_memories = search_outcome.results
     if agent_memories:

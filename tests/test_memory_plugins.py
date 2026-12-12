@@ -527,6 +527,22 @@ async def test_plugin_recall_reads_live_state_and_never_warms_a_dynamic_prefix(t
 
 
 @pytest.mark.asyncio
+async def test_plugin_prompt_operations_share_a_reply_ledger_not_a_call_context(tmp_path: Path) -> None:
+    """Recall and entrypoint loading use one pinned provider but receive fresh operation contexts."""
+    async with memory_turn(tmp_path, supports_entrypoint_context=True) as turn:
+        backend = memory_provider(turn.plugins)
+        exposures: list[MemoryExposure] = []
+        with tool_runtime_context(replace(turn, _memory_exposures=exposures)):
+            await memory.build_memory_prompt_parts("q", "general", turn.config, turn.runtime_paths)
+
+        (first, recall_ctx, *_), (second, entrypoint_ctx) = backend.calls
+        assert (first, second) == ("recall", "entrypoint")
+        assert recall_ctx is not entrypoint_ctx
+        assert recall_ctx._exposures is entrypoint_ctx._exposures is exposures
+        assert exposures == [MemoryExposure("plugin:notes", "recall"), MemoryExposure("plugin:notes", "entrypoint")]
+
+
+@pytest.mark.asyncio
 async def test_plugin_reader_preserves_empty_fallback_missing_and_transport_failure(tmp_path: Path) -> None:
     """Only Matrix error responses consult the steward. Transport failures are not healthy misses."""
     async with memory_turn(tmp_path) as turn:
