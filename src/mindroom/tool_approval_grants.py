@@ -231,11 +231,8 @@ def _agent_browser_targets_computer(
             return not _is_host_browser_target(target)
         if runtime_paths is None:
             return False
-        manager = get_runtime_credentials_manager(runtime_paths)
-        scope = agent.policy.effective_execution_scope
-        if scope is None:
-            settings = manager.read_saved_credentials("browser")
-        else:
+        worker_target = None
+        if (scope := agent.policy.effective_execution_scope) is not None:
             worker_target = build_agent_toolkit_worker_target(
                 scope,
                 agent_name,
@@ -247,15 +244,15 @@ def _agent_browser_targets_computer(
                 ),
                 runtime_paths=runtime_paths,
             )
-            settings = load_scoped_credentials(
-                "browser",
-                credentials_manager=manager,
-                worker_target=worker_target,
-                allowed_shared_services=config.get_worker_grantable_credentials(),
-                # Like resolve_tool_settings: the registered Browser's settings belong to the primary, not its worker.
-                primary_built_tool=not sandbox_proxy_config(runtime_paths).runner_mode,
-                saved_only=True,
-            )
+        settings = load_scoped_credentials(
+            "browser",
+            credentials_manager=get_runtime_credentials_manager(runtime_paths),
+            worker_target=worker_target,
+            allowed_shared_services=config.get_worker_grantable_credentials(),
+            # Like resolve_tool_settings: the registered Browser's settings belong to the primary, not its worker.
+            primary_built_tool=not sandbox_proxy_config(runtime_paths).runner_mode,
+            saved_only=True,
+        )
         return not _is_host_browser_target((settings or {}).get("default_target", "host"))
     except (CredentialsUnreadableError, ValueError):
         return True  # Unknown routing or unreadable settings cannot establish a host-only default.

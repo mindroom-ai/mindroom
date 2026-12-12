@@ -651,9 +651,25 @@ def test_browser_timed_grant_uses_merged_authored_default(tmp_path: Path) -> Non
     assert _browser_tabs_grant(config, "agent_c", runtime_paths=paths) is None
 
 
-@pytest.mark.parametrize("placement", ["global", "shared", "agent", "user", "user_agent"])
+@pytest.mark.parametrize(
+    ("placement", "agent_name"),
+    [
+        pytest.param("global", "computer", id="global"),
+        pytest.param("shared", "computer", id="shared-unscoped-agent"),
+        pytest.param("shared", None, id="shared-unknown-agent"),
+        pytest.param("agent", "computer", id="agent"),
+        pytest.param("user", "computer", id="user"),
+        pytest.param("user_agent", "computer", id="user_agent"),
+    ],
+)
 @pytest.mark.parametrize("unreadable", [False, True], ids=["desktop-default", "unreadable"])
-def test_browser_timed_grants_check_dashboard_default(tmp_path: Path, placement: str, *, unreadable: bool) -> None:
+def test_browser_timed_grants_check_dashboard_default(
+    tmp_path: Path,
+    placement: str,
+    agent_name: str | None,
+    *,
+    unreadable: bool,
+) -> None:
     """Dashboard settings can route an omitted target to a desktop without an authored config change."""
     paths = test_runtime_paths(tmp_path)
     paths = replace(
@@ -687,8 +703,7 @@ def test_browser_timed_grants_check_dashboard_default(tmp_path: Path, placement:
             tools=registry,
             toolkit_name="browser",
             runtime_paths=paths,
-            # With no invoking agent, both the runtime and its separate shared store are checked conservatively.
-            agent_name=None if placement == "shared" else "computer",
+            agent_name=agent_name,
             requester_id=_USER,
         )
 
@@ -698,5 +713,7 @@ def test_browser_timed_grants_check_dashboard_default(tmp_path: Path, placement:
         store.get_credentials_path("browser").write_text("not JSON")
     else:
         store.save_credentials("browser", {"default_target": "desktop"})
+    if placement == "shared":
+        assert manager.read_saved_credentials("browser") is None
     assert operation() is None
     assert operation(target="host") == host
