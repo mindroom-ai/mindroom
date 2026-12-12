@@ -193,6 +193,11 @@ class PluginGeneration:
     )
     _hooks_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
+    @property
+    def primary_publication(self) -> PluginGeneration | None:
+        """Return the primary publication this snapshot belongs to, if any."""
+        return (self._primary_publication or self) if self.primary_owned else None
+
     def _hook_registry(self, configured: Sequence[_ConfiguredPlugin]) -> HookRegistry:
         """Share hook snapshots while live views hold them, by resolved roots and compilation inputs.
 
@@ -721,7 +726,7 @@ def publish_plugins(generation: PluginGeneration) -> PluginReloadResult:
 def release_plugins(generation: PluginGeneration) -> None:
     """Unpublish this generation or its worker snapshot, leaving newer primary publications alone."""
     with _PLUGIN_LOCK:
-        if _PUBLISHED is generation or _PUBLISHED._primary_publication is generation:
+        if _PUBLISHED is generation or _PUBLISHED.primary_publication is generation:
             publish_plugins(PluginGeneration())
 
 
@@ -789,7 +794,7 @@ def _refresh_plugins_locked(
             },
             primary_owned=published.primary_owned,
             memory=published.memory,
-            primary_publication=(published._primary_publication or published) if published.primary_owned else None,
+            primary_publication=published.primary_publication,
         )
         if changed:
             _log_loaded_plugins(generation)
