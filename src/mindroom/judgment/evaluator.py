@@ -15,7 +15,7 @@ from mindroom.ai_policy import (
     rebind_ai_policy_scope,
     refresh_active_ai_policy_scope,
 )
-from mindroom.budgets.pricing import model_prices, price_provider_calls
+from mindroom.budgets.pricing import model_prices
 from mindroom.config.judgment import LLMJudgmentConfig, OpenAIDecisionsJudgmentConfig
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.credentials.sync import get_api_key_for_provider, get_api_key_for_service
@@ -28,6 +28,7 @@ from mindroom.judgment.observation import JudgmentSummary, current_judgment_obse
 from mindroom.judgment.openai_decisions import OPENAI_DECISIONS
 from mindroom.judgment.typesafe import SYSTEM_ONE
 from mindroom.logging_config import get_logger
+from mindroom.usage.settlement import price_provider_calls
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable

@@ -35,8 +35,8 @@ from mindroom.delegation.cost import receipts_metadata, received_delegation_ids,
 from mindroom.history.types import HistoryScope, ScopeSummary, history_scope_state_from_metadata, owner_scope
 from mindroom.llm.message_meta import ModelProvenance
 from mindroom.llm.messages import Message
-from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution, provider_calls_from_dicts
-from mindroom.llm.usage import HelperUsage, RequestUsage, RunMetrics
+from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution, decode_provider_calls
+from mindroom.llm.usage import Decoded, HelperUsage, RequestUsage, RunMetrics
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY
 from mindroom.path_confinement import OS_NOISE_ENTRY_NAMES, read_regular_file_within_root
 from mindroom.postgres_utils import run_with_retry
@@ -786,6 +786,12 @@ class ConversationStore:
                 return next((run for run in runs if run.run_id == run_id), None)
             return next(iter(_read_runs(connection, self.names, "run.run_id = ?", (run_id,))), None)
 
+    def get_run_checkpoint(self, run_id: str) -> Decoded[AnyRunRecord | None]:
+        """Read the exact replay row and its billing integrity, without requiring a usage snapshot."""
+        with self._read_connection() as connection:
+            entries = _decoded_runs(connection, self.names, "run.run_id = ?", (run_id,))
+        return Decoded(entries[0].value.run, entries[0].complete) if entries else Decoded(None)
+
     def agent_run_with_predecessor(self, session_id: str, agent_id: str, run_id: str) -> list[RunRecord]:
         """Read a top-level agent run and at most one preceding non-paused run, newest first.
 
@@ -803,9 +809,9 @@ class ConversationStore:
                 "ORDER BY run.seq DESC LIMIT 2",
                 (session_id, agent_scope.key, RunStatus.paused.value, run_id),
             )
-        if not records or records[0].run.run_id != run_id:
+        if not records or records[0].value.run.run_id != run_id:
             return []
-        return [cast("RunRecord", entry.run) for entry in records]
+        return [cast("RunRecord", entry.value.run) for entry in records]
 
     def run_provider_calls(
         self,
@@ -813,11 +819,11 @@ class ConversationStore:
         run_ids: Sequence[str],
         *,
         include_members: bool,
-        require_all: bool = False,
-    ) -> tuple[ProviderCall, ...]:
-        """Read named runs' attempts from their usage snapshots; reject missing or corrupt rows in strict mode."""
+    ) -> Decoded[tuple[ProviderCall, ...]]:
+        """Read named runs' attempts and note any missing or malformed usage snapshots."""
         by_run: dict[str, list[ProviderCall]] = {run_id: [] for run_id in run_ids}
-        found: set[str] = set()
+        missing = set(run_ids)
+        complete = True
         with self._read_connection() as connection:
             owner = "run_id"
             if include_members:
@@ -834,29 +840,15 @@ class ConversationStore:
                 (session_id, array(connection, run_ids)),
             )
             for run_id, raw in rows:
-                if (data := decoded_mapping(raw)) is None:
-                    if require_all:
-                        msg = f"Invalid usage row for predecessor run: {run_id}"
-                        raise ValueError(msg)
-                    continue
-                raw_calls = data.get("provider_calls")
-                calls = provider_calls_from_dicts(raw_calls, strict_request_tokens=require_all) or ()
-                if (
-                    require_all
-                    and raw_calls is not None
-                    and (not isinstance(raw_calls, list) or len(calls) != len(raw_calls))
-                ):
-                    msg = f"Malformed provider calls for predecessor run: {run_id}"
-                    raise ValueError(msg)
-                found.add(run_id)
-                by_run[run_id].extend(calls)
-        if require_all and (missing := sorted(set(run_ids) - found)):
-            msg = f"Missing usage rows for predecessor runs: {', '.join(missing)}"
-            raise KeyError(msg)
+                missing.discard(run_id)
+                data = decoded_mapping(raw)
+                decoded = decode_provider_calls(data) if data is not None else Decoded((), False)
+                complete &= decoded.complete
+                by_run[run_id].extend(decoded.value)
         if include_members:
             for calls in by_run.values():
                 calls.sort(key=lambda call: call.started_at)
-        return tuple(call for calls in by_run.values() for call in calls)
+        return Decoded(tuple(call for calls in by_run.values() for call in calls), complete and not missing)
 
     def list_runs(self, session_id: str) -> list[AnyRunRecord]:
         """Return every stored run of the session, member runs included, in ``seq`` order, each in its replay view."""
@@ -1088,7 +1080,7 @@ def _decode_pg_log(header: _PgRows, entries: _PgRows) -> _Load | None:
     summary = (
         None if text is None else ScopeSummary(text=text, updated_at=datetime.fromtimestamp(at, UTC), row_id=row_id)
     )
-    records = _with_members(_decode_pg_runs(entries), [])
+    records = _with_members([entry.value for entry in _decode_pg_runs(entries)], [])
     return _Load(HistoryScope(kind=kind, scope_id=owner_id), row[:4], [entry.run for entry in records], summary)
 
 
@@ -1714,7 +1706,7 @@ def _commit_pg_save(
     tools, changed_tools, trim_tools = _encode_tools(raw_tools, known)
     messages, changed_messages, trim_messages = _encode_messages(run_id, data["messages"], data["status"], known)
     copied = _run_copy(session_id, data, columns, messages, tools, {row[0] for row in folded})
-    _with_members([LoggedRun(0, copied)], _decode_pg_runs(members))
+    _with_members([LoggedRun(0, copied)], [entry.value for entry in _decode_pg_runs(members)])
     run_args = (data.get("parent_run_id"), *astuple(columns), saved.updated_at, _digest(columns.record))
 
     with db.commit_pipeline():
@@ -1793,7 +1785,7 @@ def _run_copy(
     tools: list[tuple[str, bytes]],
     folded: set[str],
 ) -> AnyRunRecord:
-    record = run_record(data["run_id"], session_id, data.get("parent_run_id"), columns, [], [])
+    record = run_record(data["run_id"], session_id, data.get("parent_run_id"), columns, [], []).value
     record.messages = [
         Message.from_dict(json.loads(text)) for message_id, (_, text, _) in messages.items() if message_id not in folded
     ]
@@ -2111,9 +2103,9 @@ def _read_run_entries(
 ) -> list[LoggedRun]:
     entries = _decoded_runs(connection, names, f"{condition} ORDER BY run.seq", parameters)
     teams = [
-        entry.run.run_id
+        run.run_id
         for entry in entries
-        if isinstance(entry.run, TeamRunRecord) and entry.run.status is RunStatus.paused
+        if isinstance(run := entry.value.run, TeamRunRecord) and run.status is RunStatus.paused
     ]
     extra = []
     if teams and not members_in_result:
@@ -2124,7 +2116,7 @@ def _read_run_entries(
             f"{predicate} AND run.status = ? ORDER BY run.seq",
             (array(connection, teams), RunStatus.paused.value),
         )
-    return _with_members(entries, extra)
+    return _with_members([entry.value for entry in entries], [entry.value for entry in extra])
 
 
 def _with_members(entries: list[LoggedRun], extra: list[LoggedRun]) -> list[LoggedRun]:
@@ -2158,9 +2150,13 @@ def _select_pg_runs(
     )
 
 
-def _decode_pg_runs(rows: Iterable[tuple[Any, ...]]) -> list[LoggedRun]:
+def _logged_run(seq: int, decoded: Decoded[AnyRunRecord]) -> Decoded[LoggedRun]:
+    return Decoded(LoggedRun(seq, decoded.value), decoded.complete)
+
+
+def _decode_pg_runs(rows: Iterable[tuple[Any, ...]]) -> list[Decoded[LoggedRun]]:
     return [
-        LoggedRun(
+        _logged_run(
             seq,
             run_record(
                 run_id,
@@ -2180,7 +2176,7 @@ def _decoded_runs(
     names: TableNames,
     condition: str,
     parameters: tuple[object, ...],
-) -> list[LoggedRun]:
+) -> list[Decoded[LoggedRun]]:
     """Decode runs in their replay view; each call parses its own copy of the JSON."""
     if isinstance(connection, PostgresSession):
         return _decode_pg_runs(_select_pg_runs(connection, names, condition, parameters))
@@ -2193,7 +2189,7 @@ def _decoded_runs(
     messages = _rows_by_run(connection, names.log_messages, run_ids, "folded_by IS NULL")
     tools = _rows_by_run(connection, names.log_tools, run_ids)
     return [
-        LoggedRun(seq, run_record(run_id, session_id, parent, RunColumns(*columns), messages[run_id], tools[run_id]))
+        _logged_run(seq, run_record(run_id, session_id, parent, RunColumns(*columns), messages[run_id], tools[run_id]))
         for seq, run_id, session_id, parent, *columns in rows
     ]
 

@@ -18,7 +18,7 @@ import pytest_asyncio
 import mindroom.live_frames.subagents as subagents_module
 from mindroom.ai import TurnResult, ai_response, run_delegated_child_response
 from mindroom.approval import manager as approval_manager
-from mindroom.budgets.pricing import model_prices, price_run_usage
+from mindroom.budgets.pricing import model_prices
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.models import ModelConfig, ModelPricing
@@ -53,6 +53,7 @@ from mindroom.tool_jobs.runtime import register_background_runtime
 from mindroom.tool_system.events import ToolTraceEntry
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, serialize_tool_execution_identity
+from mindroom.usage.settlement import price_run_usage
 from tests.delegation_helpers import (
     ScriptedAgents,
     _delegate_runtime_context,

@@ -115,9 +115,13 @@ _RETIRED_USAGE_ROW_FIELDS = ("session_metrics", "session_model_metrics", "sessio
 def _recorded(name: str) -> dict[str, Any]:
     recorded = json.loads((_FIXTURES / f"{name}.json").read_text(encoding="utf-8"))
     for entry in recorded["usage_rows"]:
+        row = entry["row"]
         for field in _RETIRED_USAGE_ROW_FIELDS:
-            entry["row"].pop(field)
-        entry["row"]["totals_available"] = True
+            row.pop(field)
+        row["totals_available"] = True
+        # These recordings predate attempt integrity reporting; an absent attempt list is not damaged.
+        for run in row["runs"]:
+            run.setdefault("provider_calls_complete", True)
     return recorded
 
 

@@ -16,10 +16,10 @@ from structlog.testing import capture_logs
 from mindroom.budgets.pricing import (
     PricedModel,
     aggregate_cost_usd,
+    cache_savings_usd,
     cost_usd,
     format_cost_usd,
     model_prices,
-    price_run_usage,
 )
 from mindroom.budgets.run_budget import RunCostBudget
 from mindroom.config.main import Config
@@ -28,6 +28,8 @@ from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.llm.usage import ModelMetrics, ProviderCall, RunMetrics, TokenCounts
 from mindroom.memory._mem0_usage import counted_mem0_usage, install_mem0_usage_capture, mem0_usage
 from mindroom.providers.registry import build_model_provider
+from mindroom.usage.evidence import attempt_evidence
+from mindroom.usage.settlement import price_run_usage
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -613,3 +615,49 @@ def test_a_tiered_alias_is_not_lost_to_an_equally_weighted_flat_alias() -> None:
         },
     )
     assert next(iter(model_prices(config).values())).pricing == LONG_CONTEXT
+
+
+@pytest.mark.parametrize(
+    ("prompt", "tier_cache_rate", "boundary", "expected"),
+    [
+        (100_000, 0.20, "aggregate", 0.01),  # Cliff is exclusive.
+        (120_000, 0.20, "aggregate", None),  # Reachable tier discounts differ.
+        (120_000, 0.20, "request", 0.005),
+        (120_000, 0.10, "aggregate", 0.01),  # Same discount, despite different prices.
+    ],
+)
+def test_net_cache_discount_depends_on_proven_tariff(
+    prompt: int,
+    tier_cache_rate: float,
+    boundary: str,
+    expected: float | None,
+) -> None:
+    pricing = ModelPricing(
+        input=0.4,
+        output=1,
+        cache_read=0.2,
+        tiers=[ModelPricingTier(above_input_tokens=100_000, input=0.3, output=1, cache_read=tier_cache_rate)],
+    )
+    totals = TokenCounts(input_tokens=prompt, cache_read_tokens=50_000)
+    # Deliberately use an inclusive provider: the tier sees input alone, not input + cache.
+    savings = cache_savings_usd(totals, PricedModel(pricing, True), per_request=boundary == "request")
+    assert savings == (None if expected is None else pytest.approx(expected))
+
+
+def test_attempt_evidence_keeps_unreported_zero_and_partial_distinct() -> None:
+    call = ProviderCall(
+        provider_attempt_id="a",
+        provider="OpenAI",
+        model_id="long",
+        started_at=0,
+        duration_ms=0,
+        outcome="completed",
+    )
+    reported_zero = replace(call, provider_attempt_id="b", tokens=TokenCounts())
+    partial = replace(call, provider_attempt_id="c", outcome="interrupted", tokens=TokenCounts(input_tokens=1))
+    evidence = attempt_evidence((call, reported_zero, partial))
+    assert [(item.call.tokens, item.partial, len(item.pieces)) for item in evidence] == [
+        (None, True, 0),
+        (TokenCounts(), False, 0),
+        (partial.tokens, True, 1),
+    ]

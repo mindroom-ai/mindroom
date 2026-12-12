@@ -28,7 +28,7 @@ from structlog.testing import capture_logs
 
 from mindroom.agent_loop.tools import media_follow_up
 from mindroom.background_tasks import wait_for_background_tasks
-from mindroom.budgets.pricing import PricedModel, price_run_usage
+from mindroom.budgets.pricing import PricedModel
 from mindroom.claude_sdk_process import ClaudeProcess
 from mindroom.config.models import ModelPricing, ModelPricingTier
 from mindroom.llm.errors import (
@@ -63,6 +63,7 @@ from mindroom.providers.claude_code import session as session_module
 from mindroom.providers.claude_code.prompt import rebuild_input
 from mindroom.providers.claude_code.session import SESSIONS
 from mindroom.providers.names import ROUTE_PROVIDERS
+from mindroom.usage.settlement import price_run_usage
 from tests.fakes.scripted_model import tool_call
 from tests.providers.bare_adapter import completed as completed_turn
 from tests.providers.bare_adapter import drain, drain_into, turn_clock_origin
@@ -440,13 +441,28 @@ async def test_a_call_the_model_never_made_gets_no_result(tmp_path: Path, monkey
     assert all(entry["result"]["isError"] for entry in cli.events("tool_result")[1:])
 
 
-async def test_a_parked_process_with_a_call_the_model_never_made_is_rebuilt_at_once(tmp_path: Path) -> None:
+async def test_a_parked_process_with_a_call_the_model_never_made_is_rebuilt_at_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pending = asyncio.Event()
+    bridge_call = bridge_module.ToolBridge._call
+
+    def observe(bridge: bridge_module.ToolBridge, tool_use_id: str) -> bridge_module._Call:
+        state = bridge_call(bridge, tool_use_id)
+        if tool_use_id == "toolu_x":
+            pending.set()
+        return state
+
+    monkeypatch.setattr(bridge_module.ToolBridge, "_call", observe)
     # Claude Code brings a call the model did not write to the tool server before the model message ends.
     step = {"tools": [{**call("toolu_x", "b"), "hidden": True}, call("toolu_a", "a")], "call_before_stop": True}
     cli = fake_cli(tmp_path, {"turns": [[step, {"text": "never"}]]}, {"turns": [text_turn("Rebuilt.")]})
     provider = cli.provider()
     messages = [user("Look up a.")]
     asked = await complete(provider, ModelRequest(messages=messages, tools=[LOOKUP]))
+    # Stream completion can arrive before the SDK dispatches the pending MCP call to the bridge.
+    await asyncio.wait_for(pending.wait(), 10)
 
     messages += [asked.message, result("toolu_a", "LILAC-HERON")]
     # Both subprocess cleanup and replacement must finish, even on a loaded runner.

@@ -137,12 +137,13 @@ from mindroom.reply_turn.request import (
     response_typing_indicator,
 )
 from mindroom.response_turn import CompletedApprovalRun, PausedAnswer, PausedAttempt
-from mindroom.run_telemetry import TurnTelemetry, prior_approval_provider_calls, project_run_telemetry
+from mindroom.run_telemetry import TurnTelemetry, project_run_telemetry
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.teams.resume import continue_paused_team_run, hydrate_team_member_runs
 from mindroom.teams.spec import TeamMode
 from mindroom.tool_system.events import body_without_tool_markers
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.usage.turn_storage import prior_approval_provider_calls
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -1679,12 +1680,12 @@ class ApprovalContinuationRunner:
                 session_id=continuation.session_id,
             )
             if record is not None:
+                record.prior_provider_calls = await prior_approval_provider_calls(record, store)
                 return project_run_telemetry(
                     record,
                     config,
                     model_name=continuation.runtime_model_name,
                     budget_fallback_from=continuation.budget_fallback_from,
-                    earlier_calls=await prior_approval_provider_calls(record, store),
                 )
         except Exception:
             self.deps.logger.exception("approval_run_telemetry_unavailable", approval_id=continuation.approval_id)

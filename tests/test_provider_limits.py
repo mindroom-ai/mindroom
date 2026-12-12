@@ -987,6 +987,7 @@ async def test_7d_filtering_ambiguity_caching_stale_retention_and_budget_cap(
                     model="claude-haiku-4-5",
                     totals=TokenCounts(input_tokens=1000, output_tokens=500, total_tokens=1500),
                     run_count=1,
+                    cost_usd=0.0035,
                 ),
                 # Shared across two codex accounts -> unattributed, never double-counted.
                 UsageModelBreakdownRow(
@@ -1356,6 +1357,7 @@ async def test_payg_models_group_by_provider_route_without_leaking_secrets(
                     model="claude-haiku-4-5",
                     totals=TokenCounts(input_tokens=2000, output_tokens=500, total_tokens=2500),
                     run_count=1,
+                    cost_usd=0.0045,
                 ),
             ),
         ),
@@ -1852,7 +1854,9 @@ def _haiku_day_report(tokens: int) -> _DailyScan:
         date="2026-11-23",
         totals=totals,
         run_count=1,
-        model_breakdown=(UsageModelBreakdownRow("Anthropic", "claude-haiku-4-5", totals, 1),),
+        model_breakdown=(
+            UsageModelBreakdownRow("Anthropic", "claude-haiku-4-5", totals, 1, cost_usd=tokens * 2 / 1e6),
+        ),
     )
     return _empty_daily_usage((row,))
 
@@ -2332,6 +2336,7 @@ async def test_net_cache_savings_subtracts_cache_write_premium_and_omits_non_pos
                         total_tokens=150_000,
                     ),
                     1,
+                    cache_savings_usd=0.62,
                 ),
             ),
         ),
@@ -2369,6 +2374,7 @@ async def test_net_cache_savings_subtracts_cache_write_premium_and_omits_non_pos
                         total_tokens=120_000,
                     ),
                     1,
+                    cache_savings_usd=-0.11,
                 ),
             ),
         ),
@@ -2384,11 +2390,11 @@ async def test_net_cache_savings_subtracts_cache_write_premium_and_omits_non_pos
 
 
 @pytest.mark.asyncio
-async def test_rich_analytics_omission_rules_vertexai_legacy_provider_and_top_12_cap(
+async def test_rich_analytics_omission_rules_vertexai_and_top_12_cap(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Zero mixes/savings omit cleanly, vertexai_claude keeps input uncached, legacy names merge, and lists cap at 12."""
+    """Zero mixes/savings omit cleanly, vertexai_claude keeps input uncached, models roll up, and lists cap at 12."""
     model_rows = [
         UsageModelBreakdownRow(
             "VertexAI",
@@ -2397,16 +2403,11 @@ async def test_rich_analytics_omission_rules_vertexai_legacy_provider_and_top_12
             1,
         ),
         UsageModelBreakdownRow(
-            "OpenAI Chat",
-            "gpt-5.4",
-            TokenCounts(input_tokens=300, output_tokens=100, cache_read_tokens=200, total_tokens=400),
-            2,
-        ),
-        UsageModelBreakdownRow(
             "OpenAI",
             "gpt-5.4",
-            TokenCounts(input_tokens=500, output_tokens=100, cache_read_tokens=200, total_tokens=600),
-            3,
+            TokenCounts(input_tokens=800, output_tokens=200, cache_read_tokens=400, total_tokens=1000),
+            5,
+            cost_usd=0.0024,
         ),
         *[
             UsageModelBreakdownRow(
@@ -2430,9 +2431,9 @@ async def test_rich_analytics_omission_rules_vertexai_legacy_provider_and_top_12
         "agent-infra": (
             UsageDailyBreakdownRow(
                 "2026-11-23",
-                TokenCounts(total_tokens=sum(r.totals.total_tokens for r in model_rows[:3])),
-                sum(r.run_count for r in model_rows[:3]),
-                tuple(model_rows[:3]),
+                TokenCounts(total_tokens=sum(r.totals.total_tokens for r in model_rows[:2])),
+                sum(r.run_count for r in model_rows[:2]),
+                tuple(model_rows[:2]),
             ),
         ),
         **{
@@ -2441,7 +2442,7 @@ async def test_rich_analytics_omission_rules_vertexai_legacy_provider_and_top_12
                     "2026-11-23",
                     TokenCounts(input_tokens=100 + i, output_tokens=50, total_tokens=150 + i),
                     1,
-                    (model_rows[3 + i],),
+                    (model_rows[2 + i],),
                 ),
             )
             for i in range(15)
@@ -2667,55 +2668,30 @@ async def test_single_pass_clamped_cache_read_reconciles_accounts_models_and_age
 
 
 @pytest.mark.asyncio
-async def test_vertexai_claude_hyphenated_provider_matches_priced_and_unpriced_token_mix(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_vertexai_claude_hyphenated_provider_matches_priced_and_unpriced_token_mix(tmp_path: Path) -> None:
     """Hyphenated vertexai-claude produces identical uncached input counts with and without pricing configured."""
-    row = UsageDailyBreakdownRow(
-        "2026-11-23",
-        TokenCounts(input_tokens=400_000, output_tokens=100_000, cache_read_tokens=900_000, total_tokens=500_000),
-        1,
-        (
-            UsageModelBreakdownRow(
-                "VertexAI",
-                "custom-endpoint",
-                TokenCounts(
-                    input_tokens=400_000,
-                    output_tokens=100_000,
-                    cache_read_tokens=900_000,
-                    total_tokens=500_000,
-                ),
-                1,
-            ),
-        ),
-    )
-    monkeypatch.setattr(
-        provider_limits,
-        "collect_admin_daily_usage_with_entities",
-        lambda **_kw: _empty_daily_usage((row,), {"code": (row,)}),
-    )
     paths = test_runtime_paths(tmp_path)
     expected_mix = TokenMix(400_000, 100_000, 900_000, 0)
-
-    unpriced_cfg = Config(models={"vc": ModelConfig(provider="vertexai-claude", id="custom-endpoint")})
-    priced_cfg = Config(
-        models={
-            "vc": ModelConfig(
-                provider="vertexai-claude",
-                id="custom-endpoint",
-                pricing=ModelPricing(input=3.0, output=15.0, cache_read=0.3),
-            ),
-        },
+    model = ModelConfig(provider="vertexai-claude", id="custom-endpoint")
+    unpriced_cfg = Config(agents={"code": AgentConfig(display_name="Code")}, models={"vc": model})
+    pricing = ModelPricing(input=3.0, output=15.0, cache_read=0.3)
+    priced_cfg = unpriced_cfg.model_copy(update={"models": {"vc": model.model_copy(update={"pricing": pricing})}})
+    underscored_cfg = priced_cfg.model_copy(
+        update={"models": {"vc": model.model_copy(update={"provider": "vertexai_claude", "pricing": pricing})}},
     )
-    underscored_cfg = Config(
-        models={
-            "vc": ModelConfig(
-                provider="vertexai_claude",
-                id="custom-endpoint",
-                pricing=ModelPricing(input=3.0, output=15.0, cache_read=0.3),
-            ),
-        },
+    persist_runs(
+        create_session_storage("code", unpriced_cfg, paths, None),
+        ConversationSession(kind="agent", session_id="vs", owner_id="code"),
+        _usage_run(
+            "run-vc",
+            "VertexAI",
+            "custom-endpoint",
+            FIXED_NOW.timestamp(),
+            input_tokens=400_000,
+            output_tokens=100_000,
+            cache_read=900_000,
+            total_tokens=500_000,
+        ),
     )
 
     unpriced_snap = await get_provider_usage_snapshot(config=unpriced_cfg, runtime_paths=paths, now=FIXED_NOW)

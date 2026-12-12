@@ -29,7 +29,7 @@ from pydantic import ValidationError
 from structlog.testing import capture_logs
 
 from mindroom.ai_policy import AIPolicyScope, current_ai_policy_scope, rebind_ai_policy_scope
-from mindroom.budgets.pricing import model_prices, price_run_usage
+from mindroom.budgets.pricing import model_prices
 from mindroom.config.main import Config, iter_config_validation_messages
 from mindroom.config.models import DebugConfig, ModelConfig, ModelPricing
 from mindroom.constants import resolve_runtime_paths
@@ -62,6 +62,7 @@ from mindroom.providers.registry import (
 )
 from mindroom.providers.synthetic_adapter import SyntheticProvider
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from mindroom.usage.settlement import price_run_usage
 from tests.agno_parity.golden_files import render
 from tests.providers.bare_adapter import bare_adapter, drain_into
 from tests.providers.golden_support import (

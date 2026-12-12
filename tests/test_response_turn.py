@@ -1265,7 +1265,7 @@ def test_empty_run_grants_one_retry_then_notice() -> None:
         return CompletedAttempt(
             is_empty=True,
             run_id=f"run-{attempts}",
-            usage=RunMetrics(tokens=TokenCounts(output_tokens=attempts)),
+            record=RunRecord(run_id=f"run-{attempts}", metrics=RunMetrics(tokens=TokenCounts(output_tokens=attempts))),
         )
 
     with capture_logs() as logs:

@@ -1481,23 +1481,25 @@ async def test_a_run_save_keeps_the_state_in_its_column_and_its_usage_in_the_led
     ["{", '{"provider_calls": {}}', '{"provider_calls": [{}]}'],
     ids=["invalid-json", "not-a-list", "invalid-call"],
 )
-def test_strict_provider_call_read_rejects_corrupt_usage(store: ConversationStore, raw: str) -> None:
+def test_provider_call_read_marks_corrupt_usage_incomplete(store: ConversationStore, raw: str) -> None:
     """A corrupt usage row cannot establish the cost of a predecessor."""
     _save(store, _run("r1", metrics=_usage(10)), record_usage=True)
     _execute(store, "UPDATE code_sessions_usage SET usage_data = ? WHERE run_id = 'r1'", raw)
 
-    assert store.run_provider_calls("s1", ["r1"], include_members=False) == ()
-    with pytest.raises(ValueError, match="r1"):
-        store.run_provider_calls("s1", ["r1"], include_members=False, require_all=True)
+    evidence = store.run_provider_calls("s1", ["r1"], include_members=False)
+    assert evidence.value == ()
+    assert not evidence.complete
 
 
 @pytest.mark.parametrize("raw", ["{}", '{"provider_calls": null}', '{"provider_calls": []}'])
-def test_strict_provider_call_read_accepts_legacy_usage(store: ConversationStore, raw: str) -> None:
+def test_provider_call_read_accepts_legacy_usage(store: ConversationStore, raw: str) -> None:
     """A valid usage row need not contain any attempts."""
     _save(store, _run("r1", metrics=_usage(10)), record_usage=True)
     _execute(store, "UPDATE code_sessions_usage SET usage_data = ? WHERE run_id = 'r1'", raw)
 
-    assert store.run_provider_calls("s1", ["r1"], include_members=False, require_all=True) == ()
+    evidence = store.run_provider_calls("s1", ["r1"], include_members=False)
+    assert evidence.value == ()
+    assert evidence.complete
 
 
 @pytest.mark.asyncio

@@ -21,7 +21,7 @@ from mindroom.budgets.spend import collect_monthly_spend
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.database import ResolvedStoreDatabase, StoreDatabaseConfig
 from mindroom.config.main import Config
-from mindroom.config.models import ModelConfig, ModelPricing
+from mindroom.config.models import ModelConfig, ModelPricing, ModelPricingTier
 from mindroom.constants import resolve_runtime_paths
 from mindroom.database_runtime import clear_pinned_database_settings, pin_database_settings
 from mindroom.helper_usage import record_system_usage
@@ -50,6 +50,8 @@ from mindroom.session_storage.store import ConversationStore, delete_runs_in_tra
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from mindroom.usage import stats_storage
+from mindroom.usage.settlement import price_run_usage
+from mindroom.usage.stats import collect_admin_daily_usage_with_entities, collect_admin_usage
 from mindroom.usage.stats_storage import (
     UsageSessionRow,
     UsageStorageDiagnostic,
@@ -128,7 +130,7 @@ def test_full_conversation_round_trip(tmp_path: Path, conversation_database: Res
     assert [(seq, r.run_id) for seq, r in store.logged_runs("s")] == [(1, "first"), (3, "last"), (4, "paused")]
     assert [r.run_id for r in store.agent_run_with_predecessor("s", "code", "paused")] == ["paused", "last"]
     assert store.agent_run_with_predecessor("s", "another", "paused") == []
-    assert store.run_provider_calls("s", ["absent", "first"], include_members=False) == (call,)
+    assert store.run_provider_calls("s", ["absent", "first"], include_members=False).value == (call,)
     store.update_metadata(session, lambda meta: {**(meta or {}), "kept": True})
     assert store.read_session_metadata("s") == {"kept": True}
     assert store.has_session("s")
@@ -148,7 +150,7 @@ def test_full_conversation_round_trip(tmp_path: Path, conversation_database: Res
     assert loaded.runs[0].messages[0].content == "partial"
     assert store.get_run("first") == loaded.runs[0]
     assert store.log_end() == 4
-    assert store.run_provider_calls("s", ["first"], include_members=True) == (call,)
+    assert store.run_provider_calls("s", ["first"], include_members=True).value == (call,)
     store.save_independent_usage(
         session_id="s",
         usage_id="routing:one",
@@ -170,7 +172,7 @@ def test_full_conversation_round_trip(tmp_path: Path, conversation_database: Res
     )
     assert deleted == {"first"}
     assert store.get_run("first") is None
-    assert store.run_provider_calls("s", ["first"], include_members=False) == (call,)
+    assert store.run_provider_calls("s", ["first"], include_members=False).value == (call,)
     if store.is_postgres:
         assert not store.path.exists()
 
@@ -728,6 +730,65 @@ def test_postgres_usage_discovery_reports_unavailable_sources(
     for source in (*self_sources, *private, *admin):
         assert isinstance(source, UsageStorageDiagnostic)
         assert (source.status, source.detail) == ("partial", "source discovery unavailable")
+
+
+@pytest.mark.parametrize("malformed_split", [False, True], ids=["bounded-residual", "damaged-split"])
+def test_retained_reader_preserves_billable_attempt_evidence(
+    runtime: tuple[Config, RuntimePaths],
+    *,
+    malformed_split: bool,
+) -> None:
+    """Both retention backends share the live split and keep usable counters beside damage."""
+    config, paths = runtime
+    config.models["priced"].pricing = ModelPricing(
+        input=1,
+        output=0,
+        tiers=[ModelPricingTier(above_input_tokens=100_000, input=5, output=0)],
+    )
+    prices = model_prices(config)
+    [(provider, model)] = prices
+    now = datetime.now(UTC)
+    attempt = TokenCounts(input_tokens=120_000).with_totals()
+    metrics = RunMetrics(tokens=TokenCounts(input_tokens=200_000).with_totals())
+    call = ProviderCall(
+        provider_attempt_id="attempt",
+        provider=provider,
+        model_id=model,
+        outcome="completed",
+        started_at=now.timestamp(),
+        duration_ms=10,
+        tokens=attempt,
+        request_tokens=(attempt, attempt) if malformed_split else (attempt,),
+    )
+    storage = create_session_storage("public", config, paths, None)
+    storage.save_run(
+        ConversationSession(session_id="s", kind="agent", owner_id="public"),
+        _run(
+            "run",
+            agent_id="public",
+            user_id=_ALICE,
+            model_provider=provider,
+            model=model,
+            created_at=int(now.timestamp()),
+            metrics=metrics,
+            provider_calls=[call],
+        ),
+        record_usage=True,
+    )
+    [row] = _usage(discover_admin_usage_sources(config=config, runtime_paths=paths), now.timestamp() - 5)
+    [retained] = row.runs
+    assert retained.provider_calls_complete is not malformed_split
+    assert retained.provider_calls == (replace(call, request_tokens=()) if malformed_split else call,)
+
+    live, unknown, _ = price_run_usage(metrics, (call,), model_provider=provider, model_id=model, prices=prices)
+    assert (live, unknown) == (pytest.approx(0.20 if malformed_split else 0.68), malformed_split)
+    assert collect_monthly_spend(config, paths, now, prices).spend_usd == {_ALICE: pytest.approx(live)}
+    (day,), _ = collect_admin_daily_usage_with_entities(config=config, runtime_paths=paths)
+    assert day.model_breakdown[0].cost_usd == pytest.approx(live)
+    report = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True)
+    assert tuple(request.totals for request in report.request_breakdown) == (() if malformed_split else (attempt,))
+    assert report.request_coverage is not None
+    assert report.request_coverage.unavailable_sources == 1
 
 
 @pytest.mark.asyncio

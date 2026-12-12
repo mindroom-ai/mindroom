@@ -9,10 +9,10 @@ from mindroom.ai_run_metadata import (
     PROVISIONAL_METRIC_KEYS,
     ai_run_metrics_summary,
     prepared_context_tokens_from_metadata,
-    prior_usage_by_run,
 )
-from mindroom.budgets.pricing import format_cost_usd, model_prices
+from mindroom.budgets.pricing import format_cost_usd
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY, AI_RUN_METADATA_VERSION
+from mindroom.usage.turn import turn_members
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -22,7 +22,6 @@ if TYPE_CHECKING:
     from mindroom.history.types import PreparedHistoryState
     from mindroom.llm.messages import Message
     from mindroom.llm.runs import AnyRunRecord
-    from mindroom.llm.usage import ProviderCall, RunMetrics
 
 
 def _copy_provisional_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -80,17 +79,13 @@ class ReplyAiRunProgress:
         config: Config,
         model_name: str,
         prepared_history: PreparedHistoryState | None,
-        *,
-        prior_usage: Sequence[RunMetrics] = (),
-        prior_provider_calls: Sequence[ProviderCall] = (),
+        record: AnyRunRecord,
     ) -> None:
         """Seed pre-flight context and prior-attempt spend before an attempt's first request settles."""
         fields, self._own_cost_unknown = ai_run_metrics_summary(
             config=config,
             model_name=model_name,
-            prices=model_prices(config),
-            prior_usage=prior_usage,
-            provider_calls=prior_provider_calls,
+            record=record,
             prepared_history=prepared_history,
         )
         self._store_payload(_provisional_payload(fields))
@@ -102,27 +97,17 @@ class ReplyAiRunProgress:
         model_name: str,
         record: AnyRunRecord,
         messages: Sequence[Message],
-        prior_usage: Sequence[RunMetrics] = (),
         prepared_history: PreparedHistoryState | None = None,
-        metrics_override: RunMetrics | None = None,
-        member_provider_calls: Sequence[ProviderCall] = (),
-        tool_count_override: int | None = None,
     ) -> None:
         """Refresh provisional usage, cost, context, tools, and answering model from a live run."""
-        tool_count = len(record.tools or ()) if tool_count_override is None else tool_count_override
+        tool_count = len(record.tools or ()) + sum(len(member.tools or ()) for member in turn_members(record))
         prepared_context_tokens = (
             prepared_context_tokens_from_metadata(record.metadata) if prepared_history is None else None
         )
         fields, self._own_cost_unknown = ai_run_metrics_summary(
             config=config,
             model_name=model_name,
-            model=record.model,
-            model_provider=record.model_provider,
-            answering_model_name=record.model_name,
-            prices=model_prices(config),
-            metrics=record.metrics if metrics_override is None else metrics_override,
-            prior_usage=prior_usage,
-            provider_calls=(*record.prior_provider_calls, *record.provider_calls, *member_provider_calls),
+            record=record,
             messages=messages,
             prepared_history=prepared_history,
             prepared_context_tokens=prepared_context_tokens,
@@ -145,8 +130,6 @@ class ReplyAiRunProgress:
             model_name=model_name,
             record=persisted,
             messages=persisted.messages,
-            prior_usage=tuple(prior_usage_by_run(persisted.metadata).values()),
-            prepared_history=None,
         )
 
     def has_metrics(self) -> bool:

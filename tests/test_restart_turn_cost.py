@@ -13,7 +13,6 @@ from unittest.mock import AsyncMock
 import pytest
 
 from mindroom import reply_lifecycle as rl
-from mindroom.ai_run_metadata import merge_usage, prior_usage_by_run, with_prior_usage
 from mindroom.approval import manager as approval_manager
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.agent import AgentConfig
@@ -24,10 +23,9 @@ from mindroom.delegation import hooks as delegation_hooks
 from mindroom.delegation.background import _job_acknowledgers, delegation_child
 from mindroom.delegation.cost import (
     SubagentCost,
-    merge_by_key,
+    descendant_receipts,
     receipts_metadata,
     receive_subagent_cost,
-    received_subagent_cost_usd,
     receiving_subagent_cost,
     stored_receipts,
     subagent_cost_metadata,
@@ -68,6 +66,7 @@ from mindroom.tool_jobs.follow_ups import follow_up_event
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, register_background_runtime
 from mindroom.tool_system.tool_hooks import dispatch_external_tool_hooks
+from mindroom.usage.turn import merge_by_key, merge_usage, prior_usage_by_run, with_prior_usage
 from mindroom.workflow_constants import JOB_ACKNOWLEDGED_BY_KEY
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import make_test_agent_bot, unique_room_send_responses
@@ -1146,7 +1145,7 @@ def test_every_view_of_a_turn_s_receipts_merges_to_the_same_total() -> None:
     cost = SubagentCost(stored_receipts(second))
     with receiving_subagent_cost(cost):
         receive_subagent_cost("d3", 0.2)
-        assert received_subagent_cost_usd() == pytest.approx(0.9)
+        assert descendant_receipts(live=True).usd == pytest.approx(0.9)
         assert subagent_cost_metadata(first)[SUBAGENT_RECEIPTS_RUN_METADATA_KEY] == {"d1": 0.4, "d2": 0.3, "d3": 0.2}
     assert receipts_metadata(stored_receipts(first), stored_receipts(second)) == second
     # An older view of one id holds less, never more, whether views are merged or one is added to a turn's holder.
@@ -1952,7 +1951,7 @@ def test_a_sum_an_earlier_release_advanced_past_its_map_resumes_with_the_differe
 
     assert stored_receipts(row) == {"d1": 1.0, LEGACY_COST_ID: 2.0}
     with receiving_subagent_cost(SubagentCost(stored_receipts(row))):
-        assert received_subagent_cost_usd() == 3.0
+        assert descendant_receipts(live=True).usd == 3.0
         assert subagent_cost_metadata(row) == receipts_metadata({"d1": 1.0, LEGACY_COST_ID: 2.0})
     assert stored_receipts(_recovered(bot, _attempt("run-a", tokens=1, **row))) == {"d1": 1.0}
 

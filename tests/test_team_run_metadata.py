@@ -6,6 +6,7 @@ records the leader's and the member's runs stored.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -15,16 +16,19 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing, ModelPricingTier
 from mindroom.constants import TEAM_MEMBERS_CONTENT_KEY, resolve_runtime_paths
 from mindroom.llm.errors import ProviderError
-from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
+from mindroom.llm.runs import PROVIDER_CALLS_INCOMPLETE, RunRecord, RunStatus, TeamRunRecord
 from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics, TokenCounts
 from mindroom.mid_turn import MidTurnMode
 from mindroom.providers.registry import build_model_provider
+from mindroom.reply_ai_run_progress import ReplyAiRunProgress
 from mindroom.response_lifecycle import _Conversation
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
+from mindroom.run_telemetry import project_run_telemetry
 from mindroom.teams.attempt import TeamAttempt
 from mindroom.teams.envelope import detached_team_cost_usd
 from mindroom.teams.presentation import TeamStreamPresentation
 from mindroom.tool_system.events import FailedReply
+from mindroom.usage.turn import project_turn_usage
 from tests.fakes.scripted_model import Await, ScriptStep, answer, calls, tool_call, usage
 from tests.team_turn_helpers import (
     PROBE_TOOL,
@@ -346,6 +350,7 @@ def test_a_team_reply_on_priced_models_publishes_its_cost_at_each_model_s_prices
                     started_at=1,
                     duration_ms=1,
                     tokens=member_usage.tokens,
+                    request_tokens=(member_usage.tokens,),
                 ),
             ],
         ),
@@ -368,3 +373,131 @@ def test_a_team_reply_on_priced_models_publishes_its_cost_at_each_model_s_prices
     assert content[AI_RUN_METADATA_KEY]["cost"] == {"usd": "0.01708"}
     assert "cost_unknown" not in content[AI_RUN_METADATA_KEY]
     assert detached_team_cost_usd(leader, config) == pytest.approx(0.01708)
+
+    # While the same member run is still live, its cumulative snapshot overrides the paused one.
+    [member] = leader.ended_member_runs
+    live = replace(
+        leader,
+        ended_member_runs=[replace(member, metrics=None, provider_calls=[])],
+        active_member_runs={member.run_id: member},
+    )
+    progress = ReplyAiRunProgress()
+    progress.update_from_run(config, model_name="leader", record=live, messages=leader.messages)
+    assert progress.content()[AI_RUN_METADATA_KEY]["cost"] == content[AI_RUN_METADATA_KEY]["cost"]
+    assert project_turn_usage(live, config, scope="turn").cost_usd == pytest.approx(0.01708)
+    hook = project_run_telemetry(leader, config, model_name="leader", budget_fallback_from=None)
+    assert float(hook.cost_usd or 0) == pytest.approx(0.01708)
+    assert [call.provider_attempt_id for call in hook.provider_calls] == ["member-request"]
+    assert TeamRunRecord.from_dict(live.to_dict()).active_member_runs == {}
+
+
+@pytest.mark.parametrize(
+    ("leader_priced", "attempts_complete", "status", "expected"),
+    [
+        pytest.param(True, True, RunStatus.completed, 0.002, id="mixed-price"),
+        pytest.param(False, True, RunStatus.completed, 0.0, id="unpriced-only"),
+        pytest.param(True, False, RunStatus.completed, None, id="incomplete-member-accounting"),
+        pytest.param(True, True, RunStatus.cancelled, None, id="cancelled"),
+    ],
+)
+def test_detached_team_budget_counts_unpriced_models_as_zero_only_with_complete_evidence(
+    leader_priced: bool,
+    attempts_complete: bool,
+    status: RunStatus,
+    expected: float | None,
+) -> None:
+    """A missing tariff does not delay the budget increment; missing attempt evidence still does."""
+    config = Config(
+        models={
+            "leader": ModelConfig(
+                provider="openai",
+                id="leader",
+                pricing=ModelPricing(input=2, output=8) if leader_priced else None,
+            ),
+            "member": ModelConfig(provider="ollama", id="member"),
+        },
+    )
+    tokens = TokenCounts(input_tokens=1_000).with_totals()
+    leader_metrics, member_metrics = RunMetrics(), RunMetrics()
+    leader_metrics.add(MessageMetrics(tokens=tokens), model_id="leader", provider="OpenAI")
+    member_metrics.add(MessageMetrics(tokens=tokens), model_id="member", provider="Ollama")
+    member = RunRecord(
+        run_id="member",
+        status=RunStatus.completed,
+        model="member",
+        model_provider="Ollama",
+        metrics=member_metrics,
+        provider_calls=[
+            ProviderCall(
+                provider_attempt_id="member-request",
+                provider="Ollama",
+                model_id="member",
+                outcome="completed",
+                started_at=1,
+                duration_ms=1,
+                tokens=tokens,
+            ),
+        ],
+        metadata={PROVIDER_CALLS_INCOMPLETE: not attempts_complete},
+    )
+    record = TeamRunRecord(
+        run_id="leader",
+        team_id="team",
+        status=status,
+        model="leader",
+        model_provider="OpenAI",
+        metrics=leader_metrics,
+        ended_member_runs=[member],
+    )
+
+    assert detached_team_cost_usd(record, config) == (None if expected is None else pytest.approx(expected))
+    assert project_turn_usage(record, config, scope="turn").cost_unknown  # Reporting still marks unpriced usage.
+
+
+@pytest.mark.parametrize(
+    ("member_model", "cost_unknown", "settled_cost", "expected"),
+    [
+        pytest.param("unpriced", False, None, 0.002, id="unpriced"),
+        pytest.param("unpriced", True, None, 0.002, id="unpriced-cost-unknown"),
+        pytest.param("leader", False, None, None, id="priced"),
+        pytest.param(None, False, None, None, id="unidentified"),
+        pytest.param("unpriced", True, 0.001, None, id="unpriced-with-partial-settled-cost"),
+    ],
+)
+def test_detached_team_budget_when_member_reports_no_usage(
+    member_model: str | None,
+    cost_unknown: bool,
+    settled_cost: float | None,
+    expected: float | None,
+) -> None:
+    """Only an identified member without a tariff or settled spend can omit usage from the budget quote."""
+    config = Config(
+        models={"leader": ModelConfig(provider="openai", id="leader", pricing=ModelPricing(input=2, output=8))},
+    )
+    leader_metrics = RunMetrics()
+    leader_metrics.add(MessageMetrics(tokens=TokenCounts(input_tokens=1_000)), model_id="leader", provider="OpenAI")
+    call = ProviderCall(
+        provider_attempt_id="member-request",
+        provider="OpenAI",
+        model_id=member_model,
+        outcome="completed",
+        started_at=1,
+        duration_ms=1,
+        tokens=None,
+        cost_usd=settled_cost,
+        cost_unknown=cost_unknown,
+    )
+    record = TeamRunRecord(
+        run_id="leader",
+        team_id="team",
+        status=RunStatus.completed,
+        model="leader",
+        model_provider="OpenAI",
+        metrics=leader_metrics,
+        ended_member_runs=[RunRecord(run_id="member", status=RunStatus.completed, provider_calls=[call])],
+    )
+
+    assert detached_team_cost_usd(record, config) == (None if expected is None else pytest.approx(expected))
+    telemetry = project_run_telemetry(record, config, model_name="leader", budget_fallback_from=None)
+    assert telemetry.cost_unknown
+    assert telemetry.provider_calls == (replace(call, cost_unknown=True),)

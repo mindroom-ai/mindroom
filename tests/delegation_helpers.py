@@ -22,7 +22,6 @@ from mindroom.agent_loop.prompt import _MATRIX_MARKDOWN_OUTPUT_FORMAT, MARKDOWN_
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import RunContext, UnstoredSession
 from mindroom.ai import ai_response
-from mindroom.ai_run_metadata import with_prior_usage
 from mindroom.approval.execution import AgentApprovalExecution
 from mindroom.approval.resume import ResumeRunner
 from mindroom.config.main import Config
@@ -30,8 +29,8 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.delegation.cost import (
     SubagentCost,
     carried_subagent_cost,
+    descendant_receipts,
     receive_subagent_cost,
-    received_subagent_cost_usd,
 )
 from mindroom.delegation.execution import delegation_call_job
 from mindroom.delegation.state import DelegationExecutor
@@ -62,6 +61,7 @@ from mindroom.tool_system.context_scope import current_tool_call
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolOutcome
+from mindroom.usage.turn import with_prior_usage
 from tests.agent_tool_helpers import UnansweredCallTools
 from tests.ai_user_id_helpers import team_orchestrator
 from tests.approval_continuation_helpers import approval_continuation, decided_calls
@@ -669,7 +669,7 @@ class CostProbeTools(Toolkit):
 
     async def checked(self) -> str:
         """Do work that asks for an approval first."""
-        type(self).received_when_checked = received_subagent_cost_usd()
+        type(self).received_when_checked = descendant_receipts(live=True).usd
         return "checked"
 
     async def stall(self) -> str:

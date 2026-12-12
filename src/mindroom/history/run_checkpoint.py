@@ -16,12 +16,10 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 from mindroom.agent_loop.model_loop import SendRequest
 from mindroom.agent_loop.tools import tool_result_message
-from mindroom.ai_run_metadata import merge_usage, prior_usage_by_run
 from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.run_visibility import is_model_history_visible_run, run_in_scope
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution, joined_texts
-from mindroom.llm.usage import team_run_usage
 from mindroom.logging_config import get_logger
 from mindroom.owner_run_options import restore_owner_run
 from mindroom.run_metadata_keys import (
@@ -33,6 +31,7 @@ from mindroom.session_storage.codec import source_event_ids
 from mindroom.session_storage.store import write_with_session_state
 from mindroom.session_storage.summary_rows import folded_tool_call_ids, has_folded_wake
 from mindroom.usage.storage import carry_request_usage
+from mindroom.usage.turn import merge_usage, turn_metrics_by_run
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
@@ -377,10 +376,10 @@ def recover_interrupted_turn(
                 else:
                     model_calls = max(model_calls, run.model_calls)
             prompt_folded = prompt_folded or stored_turn_input(run.messages).prompt_folded
-            # A team run's stored member rows are the member runs its usage counts (``team_usage_runs``).
-            members = [member for member in runs if member.parent_run_id == run.run_id]
-            own = team_run_usage(run.metrics, (member.metrics for member in members))
-            usage += [prior_usage_by_run(run.metadata), {} if own is None else {run.run_id: own}]
+            members = [
+                member for member in runs if isinstance(member, RunRecord) and member.parent_run_id == run.run_id
+            ]
+            usage.append(turn_metrics_by_run(run, member_overrides=members))
             ran.update({record.run_id: record.metadata for record in (run, *members)})
     spent = {run_id: used for run_id, used in merge_usage(*usage).items() if run_id != LEGACY_COST_ID}
     return InterruptedTurn(attempts, spent, ran, prompt_folded, owner_run, model_calls)

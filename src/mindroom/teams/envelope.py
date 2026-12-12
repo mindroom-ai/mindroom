@@ -18,10 +18,9 @@ from uuid import uuid4
 from mindroom.agent_loop.model_loop import ModelCallBudget
 from mindroom.agent_run_context import append_knowledge_availability_enrichment
 from mindroom.ai_policy import team_ai_policy_scope, with_ai_policy_scope
-from mindroom.ai_run_metadata import build_prepared_history_metadata_content, model_payload, with_prior_usage
+from mindroom.ai_run_metadata import build_prepared_history_metadata_content, model_payload
 from mindroom.ai_runtime import reply_ended_for_follow_up
 from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
-from mindroom.budgets.pricing import model_prices, price_run_usage
 from mindroom.config.resolution import entity_timezone
 from mindroom.error_handling import describe_reply_error, log_reply_error, model_error_labels
 from mindroom.execution_preparation import (
@@ -93,7 +92,7 @@ from mindroom.teams.presentation import (
     format_team_header,
 )
 from mindroom.teams.resume import TeamResume, continued_team_pause, drive_team_delegations, settle_quiet_team_answer
-from mindroom.teams.runtime import leader_tool_specs, team_provider_calls, team_usage, team_usage_runs
+from mindroom.teams.runtime import leader_tool_specs
 from mindroom.teams.spec import TeamMode
 from mindroom.tool_jobs.notices import turn_start_job_context_messages
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled
@@ -102,6 +101,7 @@ from mindroom.tool_system.events import FailedReply, StructuredStreamChunk
 from mindroom.tool_system.runtime_context import detached_tool_scope, live_config_context
 from mindroom.tool_system.worker_routing import execution_channel
 from mindroom.turn_model import ModelScope, TurnModel, resolve_team_turn_models, resolve_turn_model
+from mindroom.usage.turn import project_turn_usage, turn_members, with_prior_usage
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping, Sequence
@@ -118,7 +118,6 @@ if TYPE_CHECKING:
     from mindroom.knowledge.utils import KnowledgeAvailabilityDetail
     from mindroom.llm.provider import ModelSelected
     from mindroom.llm.runs import AnyRunRecord
-    from mindroom.llm.usage import RunMetrics
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.owner_run_options import OwnerRun
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
@@ -530,8 +529,10 @@ async def detached_team_events(
 def detached_team_token_counts(record: TeamRunRecord) -> tuple[int, int]:
     """Return total input (including cached tokens) and output across the leader and member runs."""
     input_tokens = output_tokens = 0
-    for run, metrics in team_usage_runs(record):
-        tokens = metrics.tokens
+    for run in (record, *turn_members(record)):
+        if run.metrics is None:
+            continue
+        tokens = run.metrics.tokens
         input_tokens += (
             context_input_tokens_from_counts(
                 input_tokens=tokens.input_tokens,
@@ -548,20 +549,11 @@ def detached_team_token_counts(record: TeamRunRecord) -> tuple[int, int]:
 
 
 def detached_team_cost_usd(record: TeamRunRecord | None, config: Config) -> float | None:
-    """Return what a team completion's runs cost, priced as a team reply's run metadata prices them.
-
-    The record a team run hands over holds all its usage, so only a run that handed none over has an unknown cost.
-    """
+    """Report team-turn budget spend, treating unpriced models as free only for a completed turn."""
     if record is None:
         return None
-    cost, _, _ = price_run_usage(
-        team_usage(record),
-        team_provider_calls(record),
-        model_provider=record.model_provider,
-        model_id=record.model,
-        prices=model_prices(config),
-    )
-    return 0.0 if cost is None else cost
+    usage = project_turn_usage(record, config, scope="turn", unpriced_as_zero=record.status is RunStatus.completed)
+    return None if usage.cost_unknown else (usage.cost_usd or 0.0)
 
 
 # ---------------------------------------------------------------------------
@@ -729,14 +721,6 @@ class _TeamTurn:
             thread_history_render_limits=_MATRIX_TEAM_THREAD_HISTORY_RENDER_LIMITS,
             pipeline_timing=self.ctx.pipeline_timing,
         )
-        if live_ai_run is not None:
-            live_ai_run.set_prepared_context(
-                config,
-                prepared.runtime_model_name,
-                prepared.prepared_history,
-                prior_usage=tuple(run.prior_usage.values()),
-                prior_provider_calls=run.prior_provider_calls,
-            )
         run.run_metadata = prepared.run_metadata
         turn = prepared.turn
         run.turn_input = TurnInput(context=turn.context, prompt_runtime_event=wake_prompt_event(turn.prompt.meta))
@@ -756,6 +740,19 @@ class _TeamTurn:
             runtime_model_name=prepared.runtime_model_name,
             prepared_history=prepared.prepared_history,
         )
+        metadata = with_prior_usage(prepared.run_metadata, run.prior_usage)
+        if live_ai_run is not None:
+            live_ai_run.set_prepared_context(
+                config,
+                prepared.runtime_model_name,
+                prepared.prepared_history,
+                TeamRunRecord(
+                    run_id=attempt.run_id,
+                    team_id=self.configured_team_name,
+                    metadata=metadata,
+                    prior_provider_calls=run.prior_provider_calls,
+                ),
+            )
         run.attempt = attempt
         logger.info(
             "executing_team_response",
@@ -808,7 +805,7 @@ class _TeamTurn:
                 run_id=attempt.run_id,
                 user_id=self.ctx.requester_id,
                 # The team run's record keeps the usage of the attempts the turn spent before it.
-                metadata=with_prior_usage(prepared.run_metadata, run.prior_usage),
+                metadata=metadata,
                 prior_provider_calls=run.prior_provider_calls,
                 records=attempt.records,
             )
@@ -843,7 +840,6 @@ class _TeamTurn:
             on_model_resolved=on_model_resolved,
             live_ai_run=live_ai_run,
         )
-        prior_usage = tuple(run.prior_usage.values())
         shown: str | None = None
         try:
             async with closing_async_stream(events):
@@ -863,7 +859,6 @@ class _TeamTurn:
                     build_run_metadata=self.run_metadata_builder(
                         attempt,
                         RunStatus.error,
-                        prior_usage,
                         error_info=error_info,
                     ),
                     error_info=error_info,
@@ -907,7 +902,6 @@ class _TeamTurn:
             self.resolve_completed(
                 attempt,
                 record,
-                prior_usage,
                 shown=shown is not None,
                 silent_answer=silent_answer,
                 budget_stopped=run.model_call_budget is not None and run.model_call_budget.stops_response,
@@ -918,14 +912,10 @@ class _TeamTurn:
         self,
         attempt: TeamAttempt,
         status: RunStatus,
-        prior_usage: tuple[RunMetrics, ...],
         *,
         error_info: Mapping[str, Any] | None = None,
     ) -> Callable[[], dict[str, Any]] | None:
-        """Return how to build the attempt's run metadata, or None when the run stored no record.
-
-        ``prior_usage`` is the usage of the turn's attempts before this one, which it publishes if it ends the turn.
-        """
+        """Return how to build the attempt's run metadata, or None when the run stored no record."""
         if attempt.records.record is None:
             return None
         return partial(
@@ -933,7 +923,6 @@ class _TeamTurn:
             self.config,
             session_id=self.session_id,
             status=status,
-            prior_usage=prior_usage,
             error_info=error_info,
             ended_for_follow_up=reply_ended_for_follow_up(),
         )
@@ -956,7 +945,6 @@ class _TeamTurn:
         self,
         attempt: TeamAttempt,
         record: TeamRunRecord,
-        prior_usage: tuple[RunMetrics, ...],
         *,
         shown: bool,
         silent_answer: str | None,
@@ -995,15 +983,13 @@ class _TeamTurn:
             is_empty=is_empty,
             run_id=record.run_id,
             attempt_run_id=attempt.run_id,
-            usage=team_usage(record),
-            provider_calls=team_provider_calls(record),
+            record=record,
             tool_executions=tuple(tool_executions),
             owner_run=restore_owner_run(record),
             completed_tools=tuple(attempt.presentation.tool_tracker.completed_tools),
             build_run_metadata=self.run_metadata_builder(
                 attempt,
                 record.status,
-                prior_usage,
             ),
             login_fallback=attempt.login_fallback.notice,
         )

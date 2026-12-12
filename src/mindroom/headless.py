@@ -63,7 +63,7 @@ from mindroom.background_tasks import (
     wait_for_future_until_complete,
 )
 from mindroom.budgets.monitor import is_priced_model
-from mindroom.budgets.pricing import model_prices, price_run_usage
+from mindroom.budgets.pricing import model_prices
 from mindroom.budgets.run_budget import (
     DEFAULT_CHILD_BUDGET_FRACTION,
     RunCostBudget,
@@ -124,6 +124,7 @@ from mindroom.tool_system.runtime_context import (
 from mindroom.tool_system.worker_routing import is_headless_session_id
 from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
 from mindroom.usage.storage import carry_request_usage
+from mindroom.usage.turn import project_turn_usage
 from mindroom.workflow_runs.limits import run_usage, workflow_cost_limit
 from mindroom.workflow_runs.start import validate_max_concurrent
 from mindroom.workflow_runs.store import WorkflowRunStoreError
@@ -629,19 +630,13 @@ class _TurnControl:
         if budget is None or record is None:
             return False
         self.record = record
-        prices = model_prices(self.config)
-        cost, unknown, priced = price_run_usage(
-            record.metrics,
-            record.provider_calls,
-            model_provider=record.model_provider,
-            model_id=record.model,
-            prices=prices,
-        )
+        usage = project_turn_usage(record, self.config, scope="own_run")
+        cost, unknown = usage.ledger_cost_usd, usage.cost_unknown
         if (
             not cost
             and record.model_calls
-            and (record.model_provider, record.model) not in prices
-            and all(call.cost_usd is None for call in priced)
+            and (record.model_provider, record.model) not in model_prices(self.config)
+            and all(call.cost_usd is None for call in usage.provider_calls)
         ):
             cost, unknown = None, True
         budget.record_spend(record.run_id, cost, is_child=False, unknown=unknown)

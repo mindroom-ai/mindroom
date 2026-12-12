@@ -9,7 +9,7 @@ from mindroom.llm.usage import TokenCounts
 from mindroom.session_storage.legacy_agno2_runs import decode_session_json
 from mindroom.session_storage.schema import quote_identifier
 from mindroom.session_storage.store import database_owner
-from mindroom.usage.storage import stored_token_counts
+from mindroom.usage.evidence import stored_token_counts
 
 if TYPE_CHECKING:
     import sqlite3

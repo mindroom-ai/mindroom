@@ -34,7 +34,7 @@ from structlog.testing import capture_logs
 
 from mindroom.agent_loop.model_loop import LoopHooks
 from mindroom.agent_loop.output_limit import OutputLimitPolicy
-from mindroom.budgets.pricing import model_prices, price_provider_calls, price_run_usage
+from mindroom.budgets.pricing import model_prices
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.constants import resolve_runtime_paths
@@ -84,6 +84,7 @@ from mindroom.llm.provider import (
 )
 from mindroom.llm.request_context import bind_request_headers
 from mindroom.llm.request_identity import is_v2_stamp, request_prefixes, v2_digest, wire_context_key
+from mindroom.llm.runs import RunRecord
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.model_defaults import AZURE_OPENAI_API_VERSION_DEFAULT
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY, checkpoint_items, native_compaction_route
@@ -104,6 +105,8 @@ from mindroom.providers.prompt_cache_policy import configured_prompt_cache_polic
 from mindroom.providers.registry import check_extra_kwargs, configured_model
 from mindroom.redaction import redact_sensitive_data
 from mindroom.token_counting.counts import count
+from mindroom.usage.settlement import price_provider_calls
+from mindroom.usage.turn import project_turn_usage
 from tests.agent_loop.helpers import run_loop, spec
 from tests.history_helpers import stamp_request_identity
 from tests.providers.bare_adapter import completed, drain, patch_turn_clock
@@ -2725,16 +2728,15 @@ async def test_responses_failure_is_final_once_a_hosted_tool_started(
         (outcome, None, None, unmetered_work),
     }
     model = ModelConfig(**_OPENAI_RESPONSES, pricing=ModelPricing(input=1, output=2))
-    cost, unknown, priced = price_run_usage(
-        None,
-        attempts,
-        model_provider=built.provider.identity.provider,
-        model_id=model.id,
-        prices=model_prices(Config(models={"default": model})),
+    usage = project_turn_usage(
+        RunRecord(run_id="run", model_name="default", provider_calls=attempts),
+        Config(models={"default": model}),
+        scope="own_run",
     )
-    assert unknown is unmetered_work
-    assert cost == (None if unknown else 0.0)
-    assert all(call.cost_unknown is unknown for call in priced)
+    assert usage.cost_unknown is unmetered_work
+    assert usage.cost_usd is None
+    assert usage.ledger_cost_usd == (None if unmetered_work else 0.0)
+    assert all(call.cost_unknown is unmetered_work for call in usage.provider_calls)
 
 
 _IDLE_LIMIT_SECONDS = 0.5

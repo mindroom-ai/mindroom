@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.agent_loop.model_loop import ContinueText, PassText
 from mindroom.approval.tool_approval import resolve_tool_approval_approver
-from mindroom.budgets.pricing import model_prices, price_run_usage
 from mindroom.budgets.run_budget import (
     current_run_cost_budget,
     current_wall_time_budget,
@@ -18,6 +17,7 @@ from mindroom.budgets.run_budget import (
     format_usd,
     format_wall_time,
 )
+from mindroom.delegation.cost import descendant_receipts
 from mindroom.goal_mode import (
     GOAL_CONTINUATION_NOTICE_TEXT,
     GOAL_INSTRUCTIONS,
@@ -30,13 +30,13 @@ from mindroom.goal_mode import (
 from mindroom.hooks.enrichment import continuation_notice_message
 from mindroom.hooks.types import EnrichmentItem
 from mindroom.run_metadata_keys import MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY
-from mindroom.run_telemetry import project_turn_usage
 from mindroom.tool_jobs.control import job_owns_execution
 from mindroom.tool_jobs.conversation import current_conversation, current_ended_jobs
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.owner_tools import OwnerToolOffer
 from mindroom.tool_system.tool_function import AdaptedToolkit, BoundToolRun, ToolFunction, ToolOutcome
 from mindroom.tool_system.tool_schema import closed_parameters
+from mindroom.usage.turn import project_turn_usage
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -177,30 +177,18 @@ def _goal_receipt_facts(host: NestedToolHost) -> str:
     if (budget := current_run_cost_budget()) is not None:
         if runtime is not None:
             # Headless sends normally charge at ToolStarted; direct dispatch can supply a ledger without that hook.
-            cost, unknown, _ = price_run_usage(
-                record.metrics,
-                record.provider_calls,
-                model_provider=record.model_provider,
-                model_id=record.model,
-                prices=model_prices(runtime.config),
-                zero_when_known_empty=False,
-            )
-            budget.record_spend(record.run_id, cost, is_child=False, unknown=unknown)
+            usage = project_turn_usage(record, runtime.config, scope="own_run")
+            budget.record_spend(record.run_id, usage.cost_usd, is_child=False, unknown=usage.cost_unknown)
         meter = budget.meter_snapshot()
         spent = "?" if meter.spent_usd is None else format_usd(meter.spent_usd, partial=meter.partial)
         remaining = format_usd(meter.remaining_usd, upper_bound=meter.headroom_partial)
         facts.append(f"{spent}/{format_usd(meter.limit_usd)} ({remaining} left)")
     elif runtime is not None:
-        usage = project_turn_usage(
-            record,
-            runtime.config,
-            model_provider=record.model_provider,
-            model_id=record.model,
-            include_subagents=True,
-        )
-        if usage.cost_usd is not None or usage.subagents_usd is not None:
-            total = (usage.cost_usd or 0.0) + (usage.subagents_usd or 0.0)
-            facts.append(format_usd(total, partial=usage.cost_unknown or usage.subagents_cost_unknown))
+        usage = project_turn_usage(record, runtime.config, scope="turn")
+        receipts = descendant_receipts(record.metadata, live=True)
+        if usage.cost_usd is not None or receipts.usd is not None:
+            total = (usage.cost_usd or 0.0) + (receipts.usd or 0.0)
+            facts.append(format_usd(total, partial=usage.cost_unknown or receipts.unknown))
     return ", ".join(facts)
 
 

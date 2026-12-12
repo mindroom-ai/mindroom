@@ -854,7 +854,7 @@ async def test_empty_checkpoint_recovery_keeps_provider_calls_without_reported_t
     for _ in range(2):
         recovered = recover_interrupted_turn(store, _SESSION, _SCOPE, {_EVENT}, natively=True)
         assert (recovered.attempts, recovered.model_calls) == ([checkpoint.run_id], 1)
-        assert store.run_provider_calls(_SESSION, recovered.attempts, include_members=False) == (call,)
+        assert store.run_provider_calls(_SESSION, recovered.attempts, include_members=False).value == (call,)
         [ledger] = _usage_rows(tmp_path)
         assert (ledger["metrics"], ledger["requests"]) == ({}, [])
         [stored] = store.list_runs(_SESSION)

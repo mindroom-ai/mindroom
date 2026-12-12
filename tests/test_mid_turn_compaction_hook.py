@@ -3,29 +3,30 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from decimal import Decimal
 from html import unescape
 from time import monotonic, time
 from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom import run_telemetry
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks, LoopState, SendRequest
-from mindroom.agent_loop.run import run_agent
+from mindroom.agent_loop.run import resumed_record, run_agent
 from mindroom.agent_loop.tools import PreparedTools
 from mindroom.ai_policy import agent_ai_policy_scope
-from mindroom.ai_run_metadata import with_prior_usage
+from mindroom.ai_run_metadata import build_ai_run_metadata_content
 from mindroom.budgets.run_budget import RunCostBudget, WallTimeBudget, run_cost_budget_scope, wall_time_budget_scope
 from mindroom.config.models import CompactionConfig, ModelConfig, ModelPricing, ModelPricingTier
 from mindroom.delegation.cost import SubagentCost, receive_subagent_cost, receiving_subagent_cost
+from mindroom.delegation.lifecycle import child_own_usage
 from mindroom.history import context_gauge as gauge_module
 from mindroom.history import mid_turn_compaction
-from mindroom.history.context_gauge import context_gauge
+from mindroom.history.context_gauge import ContextMeterTelemetry, context_gauge
 from mindroom.history.conversation_text import own_thread_message
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.request_size import RequestSize, RequestSizer
-from mindroom.history.summary_message import is_compaction_summary
+from mindroom.history.summary_message import compaction_summary_message, is_compaction_summary
 from mindroom.history.types import (
     MID_TURN_COMPACTION_QUEUED_TEXT,
     HistoryScope,
@@ -36,19 +37,22 @@ from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.messages import CONTEXT_GAUGE_KEY, Message, is_compaction_status_message, is_context_gauge_message
 from mindroom.llm.provider import DeferredTools, ModelIdentity, ModelRequest, NativeCompactionReplay, TurnCompleted
-from mindroom.llm.runs import RunRecord, TeamRunRecord, ToolExecution
-from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics, TokenCounts
+from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
+from mindroom.llm.usage import Decoded, MessageMetrics, ProviderCall, RunMetrics, TokenCounts
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.identity import model_identity
 from mindroom.providers.openai.responses_wire import ResponsesWire, request_replay, responses_request_kwargs
 from mindroom.providers.openai.settings import ResponsesSettings
 from mindroom.providers.pipeline.wrapped import WrappedProvider
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.run_storage import RunStorage
 from mindroom.run_telemetry import project_run_telemetry
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.runtime_context import live_config_context
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
+from mindroom.usage.turn import project_turn_usage, with_prior_usage
+from mindroom.workflow_constants import WORKFLOW_RECEIPT_PREFIX
 from tests.agent_loop.helpers import collect, context, spec, toolkit
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
@@ -698,7 +702,7 @@ async def test_auto_disabled_meter_requires_an_anchor_and_reports_the_budget_cou
             state.record.nested_tool_calls = 4
         started = state.started_monotonic
         assert started is not None
-        monkeypatch.setattr(run_telemetry, "monotonic", lambda: started + 2)
+        monkeypatch.setattr(mid_turn_compaction, "monotonic", lambda: started + 2)
         return SendRequest()
 
     monkeypatch.setattr(RequestSizer, "size", full_size)
@@ -905,6 +909,119 @@ async def test_periodic_meter_clock_starts_before_a_long_metered_stream(
         1,
         2,
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupted", [False, True], ids=["fully-priced", "interrupted-dispatch"])
+async def test_own_turn_quote_agrees_after_retry_switch_resume_and_fold(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    interrupted: bool,
+) -> None:
+    """The live meter, Matrix, plugin hook and child quote own the same sends, not the received workflow."""
+    config, paths = _make_config(tmp_path, defaults_compaction=CompactionConfig(threshold_tokens=20_000))
+    config.models["default"] = ModelConfig(
+        provider="openai",
+        id="current",
+        context_window=25_000,
+        pricing=ModelPricing(input=20, output=0),
+    )
+    config.models["old"] = ModelConfig(provider="openai", id="old", pricing=ModelPricing(input=10, output=0))
+    model = ScriptedModel([], identity=model_identity(config.models["default"]))
+
+    def dispatch(attempt: str, model_id: str, tokens: int, at: int) -> ProviderCall:
+        return ProviderCall(
+            provider_attempt_id=attempt,
+            provider=model.identity.provider,
+            model_id=model_id,
+            started_at=at,
+            duration_ms=100,
+            outcome="completed",
+            tokens=TokenCounts(input_tokens=tokens),
+        )
+
+    def metrics(*calls: ProviderCall, duration: float) -> RunMetrics:
+        result = RunMetrics(duration=duration)
+        for call in calls:
+            assert call.tokens is not None
+            result.add(MessageMetrics(tokens=call.tokens), model_id=call.model_id, provider=call.provider)
+        return result
+
+    # The empty reply still billed input. The switched-away attempt can have partially billed an interrupted send.
+    empty = dispatch("empty", "old", 1_000, 1)
+    switched = dispatch("switch", "old", 2_000, 2)
+    if interrupted:
+        switched = replace(switched, outcome="interrupted")
+    paused_call = dispatch("paused", "current", 3_000, 3)
+    resumed_call = dispatch("resumed", "current", 4_000, 4)
+    receipts = SubagentCost({f"{WORKFLOW_RECEIPT_PREFIX}job": 0.25})
+    paused = RunRecord(
+        run_id="current-run",
+        status=RunStatus.paused,
+        model="current",
+        model_provider=model.identity.provider,
+        metrics=metrics(paused_call, duration=3.0),
+        provider_calls=[paused_call],
+        metadata=with_prior_usage(
+            receipts.to_metadata(),
+            {
+                "empty-run": metrics(empty, duration=1.0),
+                "switch-run": metrics(switched, duration=2.0),
+            },
+        ),
+        # A newer checkpoint repeats the same dispatch, not a second billed request.
+        prior_provider_calls=Decoded((replace(empty, cost_usd=0.01), switched, empty)),
+    )
+    record = resumed_record(paused)
+    record.metrics = metrics(paused_call, resumed_call, duration=7.0)
+    record.provider_calls.append(resumed_call)
+    record.messages = [compaction_summary_message("Prior requests were folded.", run_local=True)]
+
+    state = LoopState(
+        messages=record.messages.copy(),
+        offered=PreparedTools(functions={}),
+        tools=(),
+        run=context(),
+        record=record,
+        request_index=0,
+        request_template=EMPTY_REQUEST,
+    )
+    observed: list[ContextMeterTelemetry] = []
+    monkeypatch.setattr(RequestSizer, "size", lambda *_args: RequestSize(12_000, reported=False))
+    monkeypatch.setattr(
+        mid_turn_compaction,
+        "context_gauge",
+        lambda *_args, telemetry, **_kwargs: observed.append(telemetry()),
+    )
+    with receiving_subagent_cost(receipts):
+        await _run_local_hook(config, paths, model)(state)
+    [meter] = observed
+    matrix = build_ai_run_metadata_content(
+        config,
+        record,
+        model_name="default",
+        session_id="s",
+        status=RunStatus.completed,
+    )[AI_RUN_METADATA_KEY]
+    hook = project_run_telemetry(record, config, model_name="default", budget_fallback_from=None)
+    child_tokens, child_cost, child_unknown = child_own_usage(record, config)
+
+    assert meter.cost_usd == child_cost == 0.17
+    assert matrix["cost"] == {"usd": "0.17", "workflows_usd": "0.25"}
+    assert hook.cost_usd == Decimal(matrix["cost"]["usd"])
+    assert meter.subagents_usd == 0.25
+    assert hook.subagents_cost_usd == Decimal("0.25")
+    assert meter.cost_partial is child_unknown is hook.cost_unknown is interrupted
+    assert matrix.get("cost_unknown", False) is interrupted
+    assert hook.tokens == TokenCounts(input_tokens=10_000)
+    assert child_tokens == (10_000, 0)
+    assert hook.duration_ms == 10_000
+    assert [call.provider_attempt_id for call in hook.provider_calls] == ["empty", "switch", "paused", "resumed"]
+    # Headless's per-run ledger must not charge the carried legs to this run ID a second time.
+    own = project_turn_usage(record, config, scope="own_run")
+    assert own.cost_usd == 0.14
+    assert not own.cost_unknown
 
 
 @pytest.mark.asyncio
