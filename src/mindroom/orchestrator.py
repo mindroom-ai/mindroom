@@ -87,6 +87,7 @@ from mindroom.plugin_lifecycle import PluginLifespans
 from mindroom.providers.model_http_client import aclose_model_http_client
 from mindroom.response_activity import ActiveResponseIdentity
 from mindroom.response_admission import ResponseAdmissionGate
+from mindroom.room_files.maintenance import room_files_maintenance
 from mindroom.runtime_shutdown import (
     CONFIG_RELOAD_SHUTDOWN,
     ORDERLY_SHUTDOWN,
@@ -2396,7 +2397,7 @@ async def main(
         release_file_lock(runtime_lock)
 
 
-async def _run_runtime(  # noqa: C901, PLR0915
+async def _run_runtime(  # noqa: C901, PLR0912, PLR0915
     log_level: str,
     runtime_paths: RuntimePaths,
     *,
@@ -2522,11 +2523,14 @@ async def _run_runtime(  # noqa: C901, PLR0915
                 ),
                 name="api_server",
             )
-        elif egress_broker_enabled(runtime_paths):
-            logger.warning(
-                "egress_broker_not_started",
-                reason="the egress broker runs with the embedded API server, which is disabled",
-            )
+        else:
+            # Use the API lifespan's worker when enabled; otherwise bind it to the primary runtime.
+            await runtime_lifetime.enter_async_context(room_files_maintenance(lambda: runtime_paths))
+            if egress_broker_enabled(runtime_paths):
+                logger.warning(
+                    "egress_broker_not_started",
+                    reason="the egress broker runs with the embedded API server, which is disabled",
+                )
 
         orchestrator_task = asyncio.create_task(orchestrator.start(), name="orchestrator")
         shutdown_wait_task = asyncio.create_task(

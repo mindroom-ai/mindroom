@@ -50,6 +50,7 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.history_visibility import RoomHistory
 from mindroom.matrix.reserved_content import validate_plugin_content_keys
 from mindroom.matrix.room_power import ROOM_ADMIN_POWER_LEVEL, send_power_level, user_power_level
+from mindroom.matrix.room_reconciliation import room_state_snapshot_from_events
 from mindroom.matrix.room_thread_mode import reconcile_room_thread_mode
 from mindroom.matrix_content_keys import MEMBER_NOTIFICATION_CONTENT_KEY, is_member_notification
 from mindroom.oauth.credential_lifecycle import resolve_oauth_credential_context
@@ -89,6 +90,7 @@ from mindroom.tool_system.plugins import PLUGIN_NAME_SCOPE_KEY, PluginInactiveEr
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
     from types import EllipsisType
+    from typing import Self
 
     from fastapi import FastAPI
 
@@ -308,6 +310,20 @@ class RoomPower:
     encrypted: bool
     """Whether the room is encrypted, so that its messages go out as ``m.room.encrypted``."""
 
+    @classmethod
+    def from_state_events(cls, room_id: str, events: Sequence[Mapping[str, object]]) -> Self | None:
+        """Extract power from complete room state; callers must establish how much of that state they trust."""
+        snapshot = room_state_snapshot_from_events(room_id, events)
+        return None if snapshot is None else cls._from_snapshot(snapshot)
+
+    @classmethod
+    def _from_snapshot(cls, snapshot: RoomStateSnapshot) -> Self:
+        return cls(
+            snapshot.events.get(("m.room.power_levels", ""), {}),
+            snapshot.creators,
+            ("m.room.encryption", "") in snapshot.events,
+        )
+
     def level(self, user_id: str) -> float:
         """Return the user's power level: ``math.inf`` for a creator, else their listed level, else ``users_default``."""
         return user_power_level(self.power_levels, user_id, self.creators)
@@ -379,12 +395,7 @@ class RoomReader:
 
     async def power(self) -> RoomPower:
         """Read the room's power levels now, answering 503 when they cannot be read."""
-        state = await self._room_state()
-        return RoomPower(
-            state.events.get(("m.room.power_levels", ""), {}),
-            state.creators,
-            ("m.room.encryption", "") in state.events,
-        )
+        return RoomPower._from_snapshot(await self._room_state())
 
     async def is_direct(self) -> bool:
         """Return whether MindRoom's agents treat the room as a direct message; a hint for display, never a grant.
