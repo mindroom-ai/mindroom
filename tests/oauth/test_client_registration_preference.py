@@ -107,6 +107,22 @@ async def test_switch_registration_between_dcr_and_cimd(
 
 
 @pytest.mark.asyncio
+async def test_auto_reuses_stored_cimd_client_on_unchanged_token_endpoint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Returning to auto keeps the existing CIMD client even when DCR is available."""
+    paths = _runtime_paths(tmp_path, MINDROOM_PUBLIC_URL="https://acme.mindroom.chat")
+    _serve_movable_discovery(monkeypatch, supports_registration=True, supports_client_id_metadata_document=True)
+    assert await _authorized_client_id(_provider("cimd"), paths) == _ACME_DOCUMENT_URL
+    registration = _stored_mcp_client(paths)
+
+    assert await _authorized_client_id(_provider("auto"), paths) == _ACME_DOCUMENT_URL
+    assert _stored_mcp_client(paths) == registration
+    assert _MovableAuthorizationServerDiscoveryClient.posts == []
+
+
+@pytest.mark.asyncio
 async def test_expiring_dcr_grant_keeps_its_client_until_cimd_connection_setup(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

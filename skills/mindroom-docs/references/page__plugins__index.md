@@ -220,6 +220,7 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](https://docs.mindroom.chat/hooks/) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
+Plugin API 1.68 adds [`OAuthDiscoveryConfig.client_registration`](#oauth-providers), an opt-in registration preference of `"auto"`, `"dcr"`, or `"cimd"`.
 Plugin API 1.67 adds [memory backends](#memory-backends), [reply memory exposures](https://docs.mindroom.chat/hooks/#reply-memory-exposures), and [multi-type room state snapshots](https://docs.mindroom.chat/hooks/#room-state-and-recent-messages).
 Plugin API 1.66 adds optional `ProviderCall.request_tokens`, the known individual token counts when one dispatch combines multiple billable requests.
 Plugin API 1.65 adds [`RoomReader.human_members()`](#reading-a-room) to list joined people eligible for notifications.
@@ -961,6 +962,9 @@ provider = OAuthProvider(
 ```
 
 A provider whose authorization server offers no registration endpoint but accepts client ID metadata documents also gets a client under the conditions in [OAuth Client Registration](https://docs.mindroom.chat/mcp/#oauth-client-registration), which include a public client, dynamic registration left enabled, and an HTTPS `MINDROOM_PUBLIC_URL` on a public DNS hostname; a plugin that relies on this states `"mindroom_plugin_api": "1.29"` in its manifest.
+
+To opt into a specific registration method, set `OAuthDiscoveryConfig.client_registration` to `"dcr"` for Dynamic Client Registration or `"cimd"` for a client ID metadata document; `"auto"` is the default and prefers DCR for new clients.
+Plugins that set this field declare `"mindroom_plugin_api": "1.68"` in their manifest.
 
 An `access_verifier` is an async function that takes an `OAuthAccessVerificationContext` and returns an `OAuthAccessVerificationResult`, both available from `mindroom.plugin_api`.
 Use `context.access_token` to check the configured destination, and return `ok`, `reauth_required`, `destination_mismatch`, or `temporarily_unavailable`.

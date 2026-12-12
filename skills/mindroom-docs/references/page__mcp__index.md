@@ -235,7 +235,9 @@ mcp_servers:
 
 `cimd` requires `discovery: auto`, `token_endpoint_auth_method: none`, and `dynamic_client_registration: true` (the defaults). If the server does not advertise CIMD or you lack a public HTTPS URL, setup fails without attempting DCR.
 Use `client_registration: dcr` to require a registration endpoint and never fall back to CIMD.
-Switching methods replaces an automatically registered client on the next OAuth setup; users of the old client must reconnect. Operator-configured clients take precedence in every mode.
+Switching from `auto` to `cimd` or `dcr` replaces an incompatible automatically registered client on the next OAuth setup; users of the old client must reconnect.
+Switching back from `cimd` to `auto` keeps the stored CIMD client if the token endpoint is unchanged, even when the server offers DCR.
+Operator-configured clients take precedence in every mode.
 
 See [Built-In Providers](https://docs.mindroom.chat/oauth-framework/#built-in-providers) for when a dynamically registered client works from a hosted address.
 If discovery later resolves a different token endpoint, or `MINDROOM_PUBLIC_URL` or `MINDROOM_PORT` moves the callback to another `localhost` port or to an HTTPS address a dynamically registered client can serve, MindRoom registers a new client and logs `oauth_dynamic_client_reregistered`, and users connected through the old client must reconnect.

@@ -955,6 +955,8 @@ def retired_action_argument_approval_error(
     if not (check_matrix_user or check_matrix_room):
         return None
     for index, rule in enumerate(rules):
+        if rule.mcp_read_only is True:
+            continue
         if rule.arguments is None or "action" not in rule.arguments:
             continue
         if (

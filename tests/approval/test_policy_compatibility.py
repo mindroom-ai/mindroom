@@ -67,3 +67,40 @@ def test_read_only_wildcard_does_not_mask_retired_builtin_rule(tmp_path: Path) -
             },
             test_runtime_paths(tmp_path),
         )
+
+
+@pytest.mark.parametrize(
+    ("toolkit", "action", "pattern"),
+    [
+        ("matrix_room", "room-info", "*"),
+        ("matrix_user", "mark_read", "*"),
+        # A glob covering both Matrix user tools already permits the move to matrix_user_write.
+        ("matrix_user", "mark_read", "matrix_user_r*"),
+    ],
+)
+def test_read_only_wildcard_ignores_retired_matrix_action(
+    tmp_path: Path,
+    toolkit: str,
+    action: str,
+    pattern: str,
+) -> None:
+    """An MCP-only rule cannot target a retired action on a built-in Matrix tool."""
+    config = validate_config_with_runtime(
+        {
+            "models": {"default": {"provider": "openai", "id": "test-model"}},
+            "agents": {"helper": {"display_name": "Helper", "tools": [toolkit], "include_default_tools": False}},
+            "tool_approval": {
+                "rules": [
+                    {
+                        "match": [pattern],
+                        "mcp_read_only": True,
+                        "arguments": {"action": action},
+                        "action": "require_approval",
+                    },
+                ],
+            },
+        },
+        test_runtime_paths(tmp_path),
+    )
+    [rule] = config.tool_approval.rules
+    assert rule.mcp_read_only is True
