@@ -103,9 +103,10 @@ class MemoryDeliveryAuthorizationContext(MemoryReplyBinding):
 class MemoryDeliveryAuthorizer(Protocol):
     """Optional provider protocol required only when delivery authorization is enabled."""
 
+    @abstractmethod
     async def authorize_delivery(self, ctx: MemoryDeliveryAuthorizationContext) -> None:
         """Allow this attempt, or raise MemoryPolicyError to deny it permanently."""
-        ...
+        raise NotImplementedError
 
 
 MemoryOperation = Literal[

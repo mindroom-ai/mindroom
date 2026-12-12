@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import nio
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 
 from mindroom.attachments.storage import register_local_attachment
 from mindroom.coalescing.batch import (
@@ -51,6 +53,7 @@ from mindroom.final_delivery import Completed, FinalDeliveryOutcome
 from mindroom.hooks.context import MessageEnvelope
 from mindroom.inbound_turn_normalizer import DispatchPayload, InboundTurnNormalizer, _VoiceNormalizationResult
 from mindroom.interactive_models import InteractiveSelection
+from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.conversation_hydration import HYDRATED_PROMPT_WINDOW_MESSAGES, ConversationReadError
 from mindroom.matrix.conversation_reads import ConversationReader
@@ -60,12 +63,14 @@ from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix_content_keys import STREAM_STATUS_ERROR, STREAM_STATUS_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnMode, MidTurnOutcome, QueuedMessage
+from mindroom.reply_lifecycle import WriteStage
 from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.response_payload_preparation import DispatchPayloadInputs, ResponsePayloadPreparer
 from mindroom.response_runner import ResponseRunner
 from mindroom.response_sources import Owned, ResponseSources
 from mindroom.teams.formation import TeamIntent, TeamMemberStatus, TeamResolution, TeamResolutionMember
 from mindroom.teams.spec import TeamMode
+from mindroom.tool_system.plugins import publish_plugins
 from mindroom.turn_policy import DispatchPlan, PreparedDispatch, ResponseAction, TurnPolicy
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import UNRESTRICTED
@@ -91,12 +96,14 @@ from tests.bot_helpers import (
 )
 from tests.identity_helpers import entity_ids
 from tests.journal_membership_helpers import admit_room_membership
+from tests.memory_plugin_support import bound_memory_plugins, memory_provider, memory_turn
 from tests.response_runner_helpers import streamed_answer
 from tests.room_settings_helpers import set_room_thread_mode_override
 from tests.runtime_fixture_helpers import runtime_paths_for
 from tests.support.common import TEST_PASSWORD
 from tests.support.turn_deps import (
     install_runtime_journal_support,
+    replace_delivery_gateway_deps,
     replace_turn_deps,
     unwrap_extracted_collaborator,
     wrap_extracted_collaborators,
@@ -111,9 +118,11 @@ from tests.threading_helpers import seed_hydrated_conversation, seed_thread_hist
 from tests.turn_dispatch_helpers import dispatch_test_turn, nothing_else_queued
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Iterator, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Iterator, Sequence
     from pathlib import Path
 
+    from mindroom.bot import AgentBot
+    from mindroom.memory.contracts import MemoryDeliveryAuthorizationContext
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_lifecycle import QueuedHumanNoticeReservation, _Conversation
     from mindroom.response_runner import _LockedTurn
@@ -181,6 +190,47 @@ def _watched_notice_reservation(bot: Any) -> Iterator[MagicMock]:  # noqa: ANN40
 def _waiting_event_ids(conversation: _Conversation) -> set[str]:
     """Return the messages that wait for the reply running on one conversation."""
     return {message.event_id for message in conversation.pending_message_snapshot()}
+
+
+@asynccontextmanager
+async def _selection_reply_transport(
+    bot: AgentBot,
+    tmp_path: Path,
+    *,
+    protected: bool,
+) -> AsyncIterator[tuple[AsyncMock, list[MemoryDeliveryAuthorizationContext] | None]]:
+    if not protected:
+        bot.client = _make_matrix_client_mock()
+        unique_room_send_responses(bot.client)
+        yield bot.client.room_send, None
+        return
+
+    async def receive(_request: web.Request) -> web.Response:
+        return web.json_response({"event_id": "$sent1"})
+
+    async def no_encryption(_request: web.Request) -> web.Response:
+        return web.json_response({"errcode": "M_NOT_FOUND", "error": "no encryption"}, status=404)
+
+    app = web.Application()
+    app.router.add_put("/{path:.*}/send/{event_type}/{tx}", receive)
+    app.router.add_get("/{path:.*}/state/m.room.encryption", no_encryption)
+    async with (
+        memory_turn(tmp_path / "provider", requires_delivery_authorization=True) as installed,
+        TestServer(app) as server,
+        AsyncExitStack() as stack,
+    ):
+        config = bot.config
+        config.plugins = installed.config.plugins
+        config.agents[bot.agent_name].memory_backend = "plugin:notes"
+        serving = await stack.enter_async_context(bound_memory_plugins(config, runtime_paths_for(config)))
+        publish_plugins(serving.generation)
+        client = MindRoomAsyncClient(str(server.make_url("")), bot.matrix_id.full_id)
+        client.restore_login(bot.matrix_id.full_id, "TESTDEVICE", "test-token")
+        stack.push_async_callback(client.close)
+        bot.client = client
+        replace_delivery_gateway_deps(bot, sending_device_id=lambda: client.device_id)
+        with patch.object(client, "room_send", wraps=client.room_send) as send:
+            yield send, memory_provider(serving).authorizations
 
 
 class TestAgentBot(AgentBotTestBase):
@@ -2431,20 +2481,20 @@ class TestAgentBot(AgentBotTestBase):
                 evaluate.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_threaded_selection_retries_a_history_read_without_a_second_placeholder(
+    @pytest.mark.parametrize("protected", [False, True], ids=["ordinary", "protected"])
+    async def test_threaded_selection_retries_a_history_read_without_a_second_placeholder(  # noqa: PLR0915 - compare both durable reply paths
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
+        *,
+        protected: bool,
     ) -> None:
-        """A transient read leaves the selection pending; replay answers on the existing acknowledgement."""
+        """A transient history read leaves the selection pending until replay answers it."""
         config = self._config_for_storage(tmp_path)
         config.defaults.show_stop_button = False
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
-        bot.client = _make_matrix_client_mock()
-        unique_room_send_responses(bot.client)
         sender = "@user:localhost"
         room = _matrix_room("!test:localhost", bot.matrix_id.full_id, user_ids=(sender, bot.matrix_id.full_id))
-        bot.client.rooms = {room.room_id: room}
         selection = InteractiveSelection("$question", "Continue?", "1", "Yes", "Yes", "$thread")
         source = "$selection"
         journal = bot.journal_principal()
@@ -2461,18 +2511,6 @@ class TestAgentBot(AgentBotTestBase):
                 source={},
             ),
         )
-        choices = unwrap_extracted_collaborator(bot._interactive_selections)
-        target = choices._interactive_selection_target(room.room_id, selection)
-
-        async def dispatch() -> bool:
-            return await choices._handle_interactive_selection(
-                room,
-                selection=selection,
-                facts=make_ingress_facts(sender),
-                source_event_id=source,
-                response_target=target,
-            )
-
         root = _visible_message(sender=sender, body="Thread root", event_id="$thread")
         fetch = AsyncMock(
             side_effect=[
@@ -2481,22 +2519,43 @@ class TestAgentBot(AgentBotTestBase):
             ],
         )
         answer = AsyncMock(return_value="Selection answered")
-        with (
-            patch.object(ConversationResolver, "fetch_thread_history", fetch),
-            patch_response_runner_module(stream_agent_response=streamed_answer(answer)),
-        ):
-            with pytest.raises(ConversationReadError, match="history unavailable"):
-                await dispatch()
+        async with _selection_reply_transport(bot, tmp_path, protected=protected) as (send, authorizations):
+            assert bot.client is not None
+            bot.client.rooms = {room.room_id: room}
+            choices = unwrap_extracted_collaborator(bot._interactive_selections)
+            target = choices._interactive_selection_target(room.room_id, selection)
 
-            assert await journal.is_pending(source)
-            assert not await bot._turn_store.is_handled(room.room_id, source)
-            bot.client.room_send.assert_awaited_once()
-            released = await journal.replies.for_event("$sent1")
-            assert released is not None
-            assert not released.terminal
-            answer.assert_not_awaited()
+            async def dispatch() -> bool:
+                return await choices._handle_interactive_selection(
+                    room,
+                    selection=selection,
+                    facts=make_ingress_facts(sender),
+                    source_event_id=source,
+                    response_target=target,
+                )
 
-            assert await dispatch()
+            with (
+                patch.object(ConversationResolver, "fetch_thread_history", fetch),
+                patch_response_runner_module(stream_agent_response=streamed_answer(answer)),
+            ):
+                with pytest.raises(ConversationReadError, match="history unavailable"):
+                    await dispatch()
+
+                assert await journal.is_pending(source)
+                assert not await bot._turn_store.is_handled(room.room_id, source)
+                released = await journal.replies.for_event("$sent1")
+                if protected:
+                    send.assert_not_awaited()
+                    assert not authorizations
+                    assert released is None
+                    assert await journal.load_matrix_delivery(delivery_id=source, stage=WriteStage.FINAL) is None
+                else:
+                    send.assert_awaited_once()
+                    assert released is not None
+                    assert not released.terminal
+                answer.assert_not_awaited()
+
+                assert await dispatch()
 
         assert fetch.await_count == 2
         answer.assert_awaited_once()
@@ -2506,11 +2565,24 @@ class TestAgentBot(AgentBotTestBase):
         answered = await journal.replies.for_event("$sent1")
         assert answered is not None
         assert answered.terminal
-        assert answered.last_span_id != released.last_span_id
-        placeholder, edit = [call.kwargs["content"] for call in bot.client.room_send.await_args_list]
-        assert placeholder["body"] == "Thinking..."
-        assert edit["m.relates_to"]["event_id"] == "$sent1"
-        assert edit["m.new_content"]["body"] == "Selection answered"
+        sent = [call.kwargs["content"] for call in send.await_args_list]
+        if protected:
+            row = await journal.load_matrix_delivery(delivery_id=source, stage=WriteStage.FINAL)
+            assert row is not None
+            assert row.acknowledged_event_id == "$sent1"
+            [final] = sent
+            assert final["body"] == "Selection answered"
+            assert authorizations is not None
+            [authorization] = authorizations
+            assert authorization.exposures == ()
+            assert authorization.origin.requester_id == sender
+        else:
+            assert released is not None
+            assert answered.last_span_id != released.last_span_id
+            placeholder, edit = sent
+            assert placeholder["body"] == "Thinking..."
+            assert edit["m.relates_to"]["event_id"] == "$sent1"
+            assert edit["m.new_content"]["body"] == "Selection answered"
 
     @pytest.mark.asyncio
     async def test_finalize_dispatch_failure_sends_terminal_error_message(

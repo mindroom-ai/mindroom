@@ -161,6 +161,7 @@ from mindroom.response_turn import (
     stream_response_turn,
 )
 from mindroom.run_metadata_keys import (
+    AI_RUN_METADATA_KEY,
     AUTOMATION_ORIGIN_RUN_METADATA_KEY,
     CONTINUED_RUNS_METADATA_KEY,
     MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
@@ -187,6 +188,7 @@ from mindroom.tool_system.approval_exemptions import register_tool_approval_exem
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.events import (
+    FailedReply,
     StreamingPresentation,
     StructuredStreamChunk,
     ToolTraceEntry,
@@ -6585,6 +6587,51 @@ async def test_opt_in_reply_collects_before_any_matrix_write(tmp_path: Path, *, 
                 runner.deps.delivery_gateway.send_text.assert_not_awaited()
             assert typing == [target.room_id]
             assert final.await_args.args[0].response_text == "one two"
+
+
+@pytest.mark.asyncio
+async def test_buffered_reply_discards_a_handled_failure(tmp_path: Path) -> None:
+    """An interrupted stream's text, tools, and error stay local even when a provider would allow delivery."""
+    bot = _bot(tmp_path)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    trace = ToolTraceEntry("tool_call_completed", "lookup", result_preview="partial tool result")
+
+    async def fail_stream(*_args: object, sinks: TurnSinks, **_kwargs: object) -> AsyncIterator[object]:
+        yield TextDelta("partial draft")
+        yield StructuredStreamChunk("partial draft after tool", tool_trace=[trace])
+        assert sinks.turn_recorder is not None
+        sinks.turn_recorder.record_interrupted(
+            run_id="failed-run",
+            run_metadata={AI_RUN_METADATA_KEY: {"error": "provider error"}},
+            assistant_text="partial draft after tool",
+            completed_tools=[trace],
+            interrupted_tools=(),
+            original_status=RunStatus.error,
+        )
+        yield FailedReply("rendered provider error", RuntimeError("provider error"))
+
+    async with memory_turn(tmp_path / "provider", requires_delivery_authorization=True) as fixture:
+        _configure_memory_bot(bot, fixture)
+        async with bound_memory_plugins(bot.config, runner.deps.runtime_paths) as serving:
+            publish_plugins(serving.generation)
+            final = AsyncMock(return_value=completed_outcome("$final", body="unexpected"))
+            post = AsyncMock()
+            with (
+                _agent_turn(fail_stream, streaming=True),
+                patch.object(DeliveryGateway, "deliver_final", new=final),
+                patch_response_runner_module(apply_post_response_effects=post),
+            ):
+                assert await runner.generate_response(_plain_request(_target())) == Owned()
+                runner.deps.delivery_gateway.send_text.assert_not_awaited()
+
+    final.assert_not_awaited()
+    post.assert_awaited_once()
+    final_outcome, audit, _ = post.await_args.args
+    assert final_outcome.ending == Failed(FailureCause.ERROR)
+    assert not final_outcome.tool_trace
+    assert not final_outcome.extra_content
+    assert not audit.run_succeeded
+    assert audit.response_run_id == "failed-run"
 
 
 @pytest.mark.asyncio

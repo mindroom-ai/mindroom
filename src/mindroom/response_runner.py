@@ -160,7 +160,7 @@ from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_jobs.runtime import saved_jobs
 from mindroom.tool_system.agent_tools import room_turn_offers
 from mindroom.tool_system.context_bound_streams import closing_async_stream
-from mindroom.tool_system.events import CollectedStreamPresentation
+from mindroom.tool_system.events import CollectedStreamPresentation, FailedReply
 from mindroom.tool_system.runtime_context import live_config_context, tool_runtime_context
 from mindroom.turn_model import (
     ModelScope,
@@ -416,6 +416,13 @@ class _TerminalClaimedSource:
     source_deleted: bool
 
 
+def _retry_preparation(error: Exception, *, retry_selection_history: bool) -> bool:
+    return (retry_selection_history and isinstance(error, ConversationReadError)) or isinstance(
+        error,
+        (ReplyMembershipPendingError, RevisionSnapshotChangedError, ResponseAdmissionRefusedError),
+    )
+
+
 def _reraise_preparation_error(
     error: Exception,
     *,
@@ -425,16 +432,8 @@ def _reraise_preparation_error(
     """Wrap terminal preparation errors so the claimed reply shows and settles them."""
     if (
         not show_on_reply
-        or (retry_selection_history and isinstance(error, ConversationReadError))
-        or isinstance(
-            error,
-            (
-                ReplyMembershipPendingError,
-                RevisionSnapshotChangedError,
-                ResponseAdmissionRefusedError,
-                _PostLockRequestPreparationError,
-            ),
-        )
+        or _retry_preparation(error, retry_selection_history=retry_selection_history)
+        or isinstance(error, _PostLockRequestPreparationError)
     ):
         raise error
     raise _PostLockRequestPreparationError from error
@@ -2201,9 +2200,10 @@ class ResponseRunner:
                     binding=binding,
                 )
             except Exception as error:
-                if binding is not None and not isinstance(
+                retry_selection_history = request.selection_thread_id is not None
+                if binding is not None and not _retry_preparation(
                     error,
-                    (ReplyMembershipPendingError, RevisionSnapshotChangedError, ResponseAdmissionRefusedError),
+                    retry_selection_history=retry_selection_history,
                 ):
                     await self._end_unanswered(
                         request,
@@ -2214,7 +2214,7 @@ class ResponseRunner:
                     return Owned()
                 _reraise_preparation_error(
                     error,
-                    retry_selection_history=request.selection_thread_id is not None,
+                    retry_selection_history=retry_selection_history,
                     show_on_reply=new_placeholder_event_id is not None
                     or (
                         handle is not None
@@ -2821,6 +2821,12 @@ class ResponseRunner:
         runtime = turn.runtime
         label = "Non-streaming" if turn.response_kind == "ai" else "Team non-streaming"
         binding = runtime.tool_context._memory_reply_binding
+        failed = False
+
+        async def note_failure(chunk: StreamInputChunk) -> None:
+            nonlocal failed
+            if isinstance(chunk, FailedReply):
+                failed = True
 
         async def collect() -> str:
             # Hidden tool calls still separate the text around them, as a streamed reply shows it.
@@ -2836,10 +2842,12 @@ class ResponseRunner:
                 body, collected_trace = await collect_streamed_response_content(
                     response_stream(),
                     presentation=presentation,
+                    on_update=note_failure if binding is not None else None,
                 )
             finally:
                 compactions.unbind()
-            tool_trace.extend(collected_trace)
+            if not failed:
+                tool_trace.extend(collected_trace)
             return body
 
         try:
@@ -2869,6 +2877,9 @@ class ResponseRunner:
             )
             raise
 
+        if failed:
+            # The driver recorded the failed run; its partial presentation is not an answer.
+            return FinalDeliveryOutcome(ending=Failed(FailureCause.ERROR))
         if runtime.participation is not None and runtime.participation.is_silent:
             return participation_silence(runtime.participation)
         delivery = await self._deliver_generated_final(

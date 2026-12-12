@@ -874,10 +874,25 @@ class DeliveryGateway:
         )
 
     async def _authorize_memory_attempt(self, row: MatrixDelivery, ctx: MemoryDeliveryAuthorizationContext) -> None:
-        if row.membership_epoch != await self.deps.outbox.membership_epoch(row.room_id):
-            raise MatrixDeliveryAuthorizationError(denied=False)
+        outbox = self.deps.outbox
+        # The worker's snapshot reports *previous* attempts; the durable row marks this attempt too.
+        expected = replace(row, attempted=True)
+
+        async def require_current_owner() -> None:
+            if (
+                await outbox.load_matrix_delivery(delivery_id=row.delivery_id, stage=row.stage) != expected
+                or await outbox.active_membership_epoch(row.room_id) != row.membership_epoch
+            ):
+                raise MatrixDeliveryAuthorizationError(denied=False)
+
         try:
-            await authorize_memory_delivery(self.deps.runtime.config, self.deps.runtime_paths, ctx)
+            await require_current_owner()
+            await authorize_memory_delivery(
+                self.deps.runtime.config,
+                self.deps.runtime_paths,
+                ctx,
+                revalidate_delivery=require_current_owner,
+            )
         except MemoryPolicyError:
             raise MatrixDeliveryAuthorizationError(denied=True) from None
         except Exception:

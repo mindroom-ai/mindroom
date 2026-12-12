@@ -22,7 +22,7 @@ from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.tool_system.plugins import config_plugins, validate_memory_plugins
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Awaitable, Callable
 
     from mindroom.config.main import Config
     from mindroom.config.plugin import PluginEntryConfig
@@ -200,8 +200,10 @@ async def authorize_memory_delivery(
     config: Config,
     runtime_paths: RuntimePaths,
     ctx: MemoryDeliveryAuthorizationContext,
+    *,
+    revalidate_delivery: Callable[[], Awaitable[None]] | None = None,
 ) -> None:
-    """Authorize with the current compatible provider; even a denial from a superseded binding is stale."""
+    """Authorize with the current provider and revalidate delivery before accepting its decision."""
     view = config_plugins(config, runtime_paths)
     owner = view.generation.memory
     name = ctx.selector.removeprefix("plugin:")
@@ -221,6 +223,9 @@ async def authorize_memory_delivery(
         else:
             if result is not None:  # A wrong return type is not permission.
                 raise MemoryBackendUnavailableError
+    if revalidate_delivery is not None:
+        await revalidate_delivery()
+    # No suspension may separate this generation check from the caller's write fence.
     if owner.retired or owner.stopping or config_plugins(config, runtime_paths).generation is not view.generation:
         raise MemoryBackendUnavailableError
     if denied:

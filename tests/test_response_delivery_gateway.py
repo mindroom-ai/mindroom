@@ -543,6 +543,56 @@ async def test_protected_final_rechecks_before_the_http_retry(  # noqa: PLR0915 
         assert row.permanent_failure_reason is None
 
 
+@pytest.mark.parametrize("withdrawal", ["departure", "row"])
+async def test_protected_final_rechecks_ownership_after_authorization(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+    withdrawal: str,
+) -> None:
+    """A late allow is not permission to send a retired FINAL or use a departed membership."""
+    principal = journal_store.principal(f"agent@{_AGENT_USER_ID}")
+    await admit_room_membership(principal, _ROOM_ID, "join")
+    received: list[str] = []
+    authorizing, release = asyncio.Event(), asyncio.Event()
+
+    async def receive(http: web.Request) -> web.Response:
+        received.append(http.match_info["tx"])
+        return web.json_response({"event_id": "$unexpected"})
+
+    async def authorize(_ctx: MemoryDeliveryAuthorizationContext) -> None:
+        authorizing.set()
+        await release.wait()
+
+    app = web.Application()
+    app.router.add_put("/{path:.*}/send/{event_type}/{tx}", receive)
+    async with memory_turn(tmp_path / "memory", requires_delivery_authorization=True) as memory:
+        publish_plugins(memory.plugins.generation)
+        memory_provider(memory.plugins).authorize_delivery = authorize
+        async with _memory_gateway(tmp_path, principal, memory, app) as gateway:
+            send = asyncio.create_task(final_in_span(gateway, principal, _protected_final()))
+            try:
+                await asyncio.wait_for(authorizing.wait(), timeout=5)
+                row = await _turn_row(principal, DeliveryStage.FINAL)
+                if withdrawal == "departure":
+                    await admit_room_membership(principal, _ROOM_ID, "leave", source=DepartureSource.LOCAL)
+                    assert await principal.active_membership_epoch(_ROOM_ID) is None
+                else:
+                    await principal.retire_matrix_delivery(
+                        delivery_id=row.delivery_id,
+                        stage=DeliveryStage.FINAL,
+                        room_id=_ROOM_ID,
+                        membership_epoch=row.membership_epoch,
+                    )
+            finally:
+                release.set()
+                await send
+    assert not received
+    row = await _turn_row(principal, DeliveryStage.FINAL)
+    assert row.acknowledged_event_id is None
+    if withdrawal == "row":
+        assert row.retired
+
+
 @pytest.mark.parametrize("enable_via", ["recovery", "sync", "snapshot", "events"])
 async def test_protected_final_preserves_its_plaintext_endpoint(
     tmp_path: Path,

@@ -134,6 +134,24 @@ async def test_protected_provider_needs_an_async_authorizer(tmp_path: Path, meth
 
 
 @pytest.mark.asyncio
+async def test_protected_provider_cannot_inherit_the_protocol_stub(tmp_path: Path) -> None:
+    """A factory cannot activate a provider that declares but does not implement authorization."""
+    config = _two_providers(tmp_path)
+    paths = test_runtime_paths(tmp_path)
+    (tmp_path / "b" / "memory.py").write_text(
+        "from mindroom.plugin_api import MemoryDeliveryAuthorizer\n"
+        + LIFECYCLE_SOURCE.replace(
+            "class Backend(MemoryProvider):",
+            "class Backend(MemoryProvider, MemoryDeliveryAuthorizer):",
+        )
+        + "\nBackend.capabilities = MemoryCapabilities(requires_delivery_authorization=True)\n",
+    )
+    with pytest.raises(MemoryBackendUnavailableError, match="plugin:b"):
+        await bind_memory(config, loaded_plugins(config, paths))
+    assert memory_events(tmp_path)[-2:] == ["open:b", "close:a"]
+
+
+@pytest.mark.asyncio
 async def test_invalid_provider_is_closed_before_ready_siblings(tmp_path: Path) -> None:
     """A closable but incomplete provider is never published or leaked."""
     paths = test_runtime_paths(tmp_path)
@@ -409,7 +427,13 @@ async def test_cancelled_provider_shutdown_still_closes_journal(tmp_path: Path) 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stale_denial", [False, True], ids=["stale-allow", "stale-denial"])
-async def test_authorization_rejects_a_decision_from_a_replaced_provider(tmp_path: Path, *, stale_denial: bool) -> None:
+@pytest.mark.parametrize("replace_during", ["authorization", "delivery-check"])
+async def test_authorization_rejects_a_decision_from_a_replaced_provider(
+    tmp_path: Path,
+    replace_during: str,
+    *,
+    stale_denial: bool,
+) -> None:
     """Borrow the current provider and invalidate its decision if it is replaced mid-check."""
     async with memory_turn(tmp_path, requires_delivery_authorization=True) as turn:
         config, paths = turn.config, turn.runtime_paths
@@ -428,17 +452,26 @@ async def test_authorization_rejects_a_decision_from_a_replaced_provider(tmp_pat
         publish_plugins(turn.plugins.generation)
         async with bound_memory_plugins(config, paths) as replacement:
 
-            async def reload_authorizer(context: MemoryDeliveryAuthorizationContext) -> None:
-                assert context is ctx
+            async def replace_provider() -> None:
                 publish_plugins(replacement.generation)
                 await retire_memory(turn.plugins.generation)
-                assert not old.closed
+
+            async def reload_authorizer(context: MemoryDeliveryAuthorizationContext) -> None:
+                assert context is ctx
+                if replace_during == "authorization":
+                    await replace_provider()
+                    assert not old.closed
                 if stale_denial:
                     raise MemoryPolicyError
 
             old.authorize_delivery = reload_authorizer
             with pytest.raises(MemoryBackendUnavailableError):
-                await authorize_memory_delivery(config, paths, ctx)
+                await authorize_memory_delivery(
+                    config,
+                    paths,
+                    ctx,
+                    revalidate_delivery=replace_provider if replace_during == "delivery-check" else None,
+                )
             assert old.closed
             await authorize_memory_delivery(config, paths, ctx)
             assert memory_provider(replacement).authorizations == [ctx]
