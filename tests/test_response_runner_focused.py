@@ -4241,10 +4241,12 @@ async def _acknowledge_resume_final(store: PrincipalStore, claimed: ApprovalCont
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("recovered", [False, True])
+@pytest.mark.parametrize("removed", [False, True], ids=["mixed-backends", "deleted-member"])
 async def test_team_approval_keeps_reply_link_when_old_roster_loses_shared_memory(
     tmp_path: Path,
     *,
     recovered: bool,
+    removed: bool,
 ) -> None:
     """A valid roster edit can leave the paused members with no common memory destination."""
     bot = _bot(tmp_path)
@@ -4257,7 +4259,7 @@ async def test_team_approval_keeps_reply_link_when_old_roster_loses_shared_memor
         publish_plugins(turn.plugins.generation)
         config = bot.config
         config.plugins = turn.config.plugins
-        config.memory.backend = "plugin:notes"
+        config.memory.backend = "mem0" if removed else "plugin:notes"
         config.agents["helper"] = AgentConfig(display_name="Helper")
         config.agents["other"] = AgentConfig(display_name="Other")
         config.teams["crew"] = TeamConfig(display_name="Crew", role="Help", agents=["general", "helper"])
@@ -4272,9 +4274,13 @@ async def test_team_approval_keeps_reply_link_when_old_roster_loses_shared_memor
         )
         assert await paused_for_approval(store, continuation) is not None
         config.teams["crew"].agents = ["general", "other"]
-        config.agents["helper"].memory_backend = "file"
+        if removed:
+            del config.agents["helper"]
+        else:
+            config.agents["helper"].memory_backend = "file"
         with (
             tool_runtime_context(None),
+            patch("mindroom.reply_turn.locked_turn.store_conversation_memory") as save,
             patch.object(runner.deps.state_writer, "apersist_response_event_id_in_session_run") as link,
             patch.object(runner.approvals, "_continue_entity_call", return_value=CompletedApprovalRun("done", {})),
         ):
@@ -4288,7 +4294,7 @@ async def test_team_approval_keeps_reply_link_when_old_roster_loses_shared_memor
             assert link.await_args.kwargs["run_id"] == claimed.run_id
             assert link.await_args.kwargs["response_event_id"] == claimed.response_event_id
             assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS, owner=runner.deps.runtime)
-            assert not memory_provider(turn.plugins).calls
+            save.assert_not_awaited()
 
 
 @pytest.mark.asyncio

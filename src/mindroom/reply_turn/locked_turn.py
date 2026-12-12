@@ -279,11 +279,12 @@ class LockedTurns:
         if isinstance(agent_name, str):
             selector = memory_backend(config, agent_name)
         else:
+            # A paused turn keeps its original members, not the roster validated on reload.
             try:
+                config.assert_team_agents_supported(agent_name, team_name=team_name)
                 selector = team_memory_backend(config, agent_name, team_name=team_name)
             except ValueError:
-                # A paused turn keeps its original members, not the roster validated on reload.
-                self.deps.logger.warning("Skipping memory persistence for mixed team backends", team_name=team_name)
+                self.deps.logger.warning("Skipping memory write for incompatible team roster", team_name=team_name)
                 return None
         # Solo file memory uses auto-flush; teams write to their shared memory here.
         if selector == "none" or (selector == "file" and isinstance(agent_name, str)):
