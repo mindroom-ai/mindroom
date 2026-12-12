@@ -40,6 +40,7 @@ from mindroom.tool_system.plugins import (
     publish_plugins,
     refresh_plugins,
 )
+from mindroom.tool_system.registry import ToolMetadataValidationError
 from tests.matrix.http_receiver_support import EPOCH, make_bot
 from tests.matrix.http_wire_fixtures import GET_REQUEST
 from tests.memory_plugin_support import PROVIDER_SOURCE
@@ -864,6 +865,48 @@ def test_worker_refresh_adds_and_reloads_worker_plugin_alongside_primary(tmp_pat
         refreshed = refresh_plugins(worker_config, paths)
         assert [plugin.name for plugin in refreshed.loaded_plugins] == ["demo"]
         _assert_primary_routes_and_memory_preserved(before, refreshed, client)
+
+
+@pytest.mark.parametrize("edit", ["renamed", "broken"])
+@pytest.mark.parametrize("worker_name", ["demo", "worker"])
+def test_worker_refresh_rejects_collisions_with_the_live_primary(tmp_path: Path, edit: str, worker_name: str) -> None:
+    """The primary's published name and tools participate in worker validation even if its manifest changed."""
+    root = _write_plugin(tmp_path, ROUTES, tools_source=TOOLS)
+    config, paths = _config(tmp_path, "demo")
+    before = publish_test_plugins(config, paths)
+    manifest = root / "mindroom.plugin.json"
+    edited_manifest = manifest.read_text().replace('"demo"', '"renamed"') if edit == "renamed" else "{"
+    manifest.write_text(edited_manifest, encoding="utf-8")
+    _bump_mtime(manifest)
+
+    worker_root = _write_plugin(tmp_path / "other", None, name=worker_name, tools_source=TOOLS)
+    requested = Config(plugins=[str(root), str(worker_root)])
+    if worker_name == "demo":
+        with pytest.raises(PluginValidationError, match="Duplicate plugin manifest names configured: demo:"):
+            refresh_plugins(requested, paths)
+    else:
+        with pytest.raises(ToolMetadataValidationError, match="conflicts between plugins 'demo' and 'worker'"):
+            refresh_plugins(requested, paths)
+
+    assert config_plugins(config, paths).generation is before.generation
+    assert all(sys.modules.get(name) is module for name, module in before.generation.modules.items())
+    assert TestClient(_app(config, paths)).get("/api/plugins/demo/ping").status_code == 200
+
+
+def test_worker_refresh_ignores_a_live_primarys_new_manifest_name(tmp_path: Path) -> None:
+    """A name written to disk is not reserved by the primary until it is reloaded."""
+    root = _write_plugin(tmp_path, ROUTES)
+    config, paths = _config(tmp_path, "demo")
+    before = publish_test_plugins(config, paths)
+    manifest = root / "mindroom.plugin.json"
+    manifest.write_text(manifest.read_text().replace('"demo"', '"renamed"'), encoding="utf-8")
+    _bump_mtime(manifest)
+
+    worker_root = _write_plugin(tmp_path, None, name="renamed", tools_source=TOOLS)
+    refreshed = refresh_plugins(Config(plugins=[str(root), str(worker_root)]), paths)
+
+    assert [plugin.name for plugin in refreshed.loaded_plugins] == ["demo", "renamed"]
+    assert refreshed.loaded_plugins[0] is before.loaded_plugins[0]
 
 
 def test_worker_refresh_reads_a_changed_plugin_api_need(tmp_path: Path) -> None:

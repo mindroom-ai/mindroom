@@ -873,7 +873,7 @@ def candidate_tool_registry(
     import mindroom.tools  # noqa: F401, PLC0415 - built-ins register before any plugin may collide with them.
 
     with _PLUGIN_LOCK:
-        plugin_bases, skipped = plugin_imports.collect_plugin_bases(config.plugins, runtime_paths)
+        plugin_bases, skipped, _ = plugin_imports.collect_plugin_bases(config.plugins, runtime_paths)
         if not runner_mode:
             validate_memory_plugins(config, {base.name for base, _ in plugin_bases if base.memory_module_path})
         unresolved = {plugin.path for plugin in skipped}
@@ -1100,20 +1100,20 @@ def _load_each_plugin(
     primary_modules: bool,
     memory_modules: bool,
 ) -> tuple[dict[Path, _LoadedPlugin], tuple[SkippedPlugin, ...], dict[str, ModuleType]]:
-    plugin_bases, skipped = plugin_imports.collect_plugin_bases(config.plugins, runtime_paths)
-    plugins: dict[Path, _LoadedPlugin] = {}
+    retained = (
+        {root: plugin for root, plugin in previous.plugins.items() if plugin.primary_modules}
+        if not primary_modules and previous is not None and previous.primary_owned
+        else {}
+    )
+    plugin_bases, skipped, retained_roots = plugin_imports.collect_plugin_bases(
+        config.plugins,
+        runtime_paths,
+        retained_names={root: plugin.name for root, plugin in retained.items()},
+    )
+    plugins = {root: retained[root] for root in retained_roots}
     replaced: dict[str, ModuleType] = {}
     for collected, plugin_entry in plugin_bases:
         loaded = previous.plugins.get(collected.root) if previous is not None else None
-        if (
-            loaded is not None
-            and not primary_modules
-            and previous is not None
-            and previous.primary_owned
-            and loaded.primary_modules
-        ):
-            plugins[collected.root] = loaded
-            continue
         if (
             loaded is not None
             and _loaded_from_current_source(loaded, collected)
