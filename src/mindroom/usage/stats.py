@@ -548,7 +548,7 @@ class _RequestUsageAccumulator:
                 self.requests.append(
                     UsageRequestBreakdownRow(
                         entity=entity,
-                        user_id=evidence.owner_id,
+                        user_id=run.requester_id,
                         model_provider=request.model[0],
                         model=request.model[1],
                         kind=run.kind,
@@ -646,8 +646,6 @@ def _admitted_runs(
         logical = BillableEvidence(
             totals,
             tuple(models.items()),
-            owner_id=run.requester_id,
-            run_id=run.run_id,
             run_created_at=run.created_at,
             attempts_complete=run.provider_calls_complete,
         )
@@ -857,7 +855,7 @@ def collect_requester_daily_usage(
         canonical_requester=_canonical_requester_resolver(config, runtime_paths),
     ):
         for entry in entries:
-            requester_days.setdefault(entry[1].owner_id, _DailyUsageAccumulator(prices)).add_run(
+            requester_days.setdefault(entry[0].requester_id, _DailyUsageAccumulator(prices)).add_run(
                 entry,
                 source_path=row.source.path_label,
             )

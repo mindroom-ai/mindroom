@@ -89,8 +89,6 @@ class BillableEvidence:
 
     totals: TokenCounts | None
     models: tuple[tuple[ModelKey, TokenCounts], ...]
-    owner_id: str | None = None
-    run_id: str | None = None
     run_created_at: Timestamp | None = None
     attempts_complete: bool = True
     attempts: tuple[AttemptEvidence, ...] = ()
