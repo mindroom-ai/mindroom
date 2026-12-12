@@ -30,6 +30,7 @@ from mindroom.memory.file_backend import FileMemoryBackend
 from mindroom.memory_scope_ids import agent_scope_user_id
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
 from tests.knowledge_test_support import _FakeEmbedder
+from tests.memory_test_support import memory_context
 from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 
 if TYPE_CHECKING:
@@ -496,6 +497,6 @@ async def test_file_memory_write_reuses_trust_zone_refresh_gate(
         lambda **kwargs: refreshed.append((kwargs["scope_user_id"], kwargs["agent_name"])) or True,
     )
 
-    await FileMemoryBackend(runtime_paths=runtime_paths).add("Private note", "alpha", config)
+    await FileMemoryBackend().add(memory_context(config, "alpha", "add"), "Private note")
 
     assert refreshed == ([] if embedder_tags == ["remote"] else [(agent_scope_user_id("alpha"), "alpha")])

@@ -407,7 +407,8 @@ class AgentConfig(BaseModel):
     memory_backend: MemoryBackend | None = Field(
         default=None,
         description=(
-            "Memory backend override for this agent ('mem0', 'file', or 'none'); inherits memory.backend when omitted"
+            "Memory backend override for this agent ('mem0', 'file', 'none', or 'plugin:<name>'); "
+            "inherits memory.backend when omitted"
         ),
     )
     memory_search: AgentMemorySearchConfig | None = Field(

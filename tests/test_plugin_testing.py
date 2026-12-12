@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import json
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 
@@ -16,7 +18,7 @@ from mindroom.plugin_api import ROUTER_AGENT_NAME, MessageReceivedContext, confi
 from mindroom.plugin_testing import LoadedPlugin, TurnRefused, load_plugin
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import AsyncIterator, Iterator
 
 # Turn authorization stays as a deployment has it, without MindRoom's own test bypass.
 pytestmark = pytest.mark.usefixtures("enforce_turn_authorization")
@@ -275,10 +277,17 @@ async def test_hook_reads_room_state_event_senders(plugin: LoadedPlugin) -> None
     members = await ctx.query_room_state_events(ROOM, "m.room.member")
     assert members is not None
     assert members[ALICE].sender == ALICE
+    snapshot = await ctx.query_room_state_snapshot(
+        ROOM,
+        ["m.room.member", "m.room.power_levels", "m.room.history_visibility"],
+    )
+    assert snapshot is not None
+    assert snapshot["m.room.member"] == members
     for event_type in ("m.room.power_levels", "m.room.history_visibility"):
         events = await ctx.query_room_state_events(ROOM, event_type)
         assert events is not None
         assert events[""].sender == "@plugin-testing-state:localhost"
+        assert snapshot[event_type] == events
 
 
 @pytest.mark.asyncio
@@ -486,3 +495,159 @@ def rooms_probe_tools() -> type[RoomsProbeTools]:
         "resolved": None,
         "error": "Unknown room '#unknown:localhost'; pass a room ID, alias, or configured room name.",
     }
+
+
+@pytest.fixture
+def notes_plugin(tmp_path: Path) -> Path:
+    """A provider bound to the event loop that opened it."""
+    root = tmp_path / "notes"
+    root.mkdir()
+    (root / "mindroom.plugin.json").write_text(
+        '{"name": "notes", "memory_module": "memory.py", "hooks_module": "memory.py"}',
+    )
+    (root / "memory.py").write_text("""\
+import asyncio
+import pickle
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+from mindroom.plugin_api import MemoryAddResult, MemoryCapabilities, MemoryProvider, MemorySearchOutcome, hook
+
+hook_loops = {}
+
+@dataclass
+class Note:
+    content: str
+
+@hook("message:received")
+async def received(ctx):
+    pytest.skip("skip from hook")
+
+@hook("notes:added")
+async def added(ctx):
+    hook_loops[ctx.event_name] = asyncio.get_running_loop()
+
+@hook("message:enrich")
+async def enrich(ctx):
+    hook_loops[ctx.event_name] = asyncio.get_running_loop()
+
+async def create_memory_backend(settings, paths):
+    loop = asyncio.get_running_loop()
+    class Backend(MemoryProvider):
+        context_label = "notes"
+        capabilities = MemoryCapabilities()
+
+        async def _unexpected(self, *args, **kwargs):
+            raise AssertionError("Lifecycle test should not access memory")
+
+        async def add(self, ctx, content, *, metadata=None):
+            assert asyncio.get_running_loop() is loop
+            self.note = content
+            return MemoryAddResult("created")
+
+        async def search(self, ctx, query, **kwargs):
+            assert asyncio.get_running_loop() is loop
+            return MemorySearchOutcome([{"memory": self.note}])
+
+        list_all = get = update = delete = _unexpected
+        store_conversation = load_entrypoint_context = _unexpected
+
+        async def aclose(self):
+            assert asyncio.get_running_loop() is loop
+            if settings.get("pickle"):
+                Path(__file__).with_name("note.pkl").write_bytes(pickle.dumps(Note("tea")))
+            on_loop = [event for event, observed in hook_loops.items() if observed is loop]
+            Path(__file__).with_name(settings['name']).write_text(' '.join(on_loop))
+    return Backend()
+""")
+    return root
+
+
+@asynccontextmanager
+async def _with_note(tmp_path: Path, notes_plugin: Path) -> AsyncIterator[tuple[LoadedPlugin, dict[str, str]]]:
+    config = {
+        "agents": {"helper": {"display_name": "Helper", "tools": ["memory"], "access": {"users": [ALICE]}}},
+        "memory": {"backend": "plugin:notes"},
+    }
+    with load_plugin(notes_plugin, tmp_path / "runtime", config=config, settings={"name": "closed"}) as plugin:
+        plugin.add_room(ROOM, members={ALICE: "Alice"})
+        call = {"agent": "helper", "sender": ALICE, "room": ROOM}
+        added = await plugin.call_tool("memory", "memory", {"action": "add", "content": "tea"}, **call)
+        assert added.value == "Memorized: tea"
+        yield plugin, call
+
+
+@pytest.mark.asyncio
+async def test_memory_tool_runs_on_provider_loop(tmp_path: Path, notes_plugin: Path) -> None:
+    """Tool calls share loop-bound resources with the factory and closer."""
+    async with _with_note(tmp_path, notes_plugin) as (plugin, call):
+        found = await plugin.call_tool("memory", "memory", {"action": "search", "query": "tea"}, **call)
+        assert "tea" in found.value
+    assert (notes_plugin / "closed").exists()
+
+
+@pytest.mark.asyncio
+async def test_custom_and_turn_hooks_run_on_provider_loop(tmp_path: Path, notes_plugin: Path) -> None:
+    """Custom events and turn hooks share the loop that opens, uses and closes the memory provider."""
+    async with _with_note(tmp_path, notes_plugin) as (plugin, call):
+        await plugin.fire("notes:added", **call, source_plugin="notes", payload={})
+        await plugin.fire("message:enrich", **call, target_entity_name="helper", target_member_names=None)
+    assert (notes_plugin / "closed").read_text() == "notes:added message:enrich"
+
+
+def test_memory_close_can_pickle_plugin_types(tmp_path: Path, notes_plugin: Path) -> None:
+    """The provider's module remains published until its close finishes."""
+    config = {"memory": {"backend": "plugin:notes"}}
+    settings = {"name": "closed", "pickle": True}
+    with load_plugin(notes_plugin, tmp_path / "runtime", config=config, settings=settings):
+        assert not (notes_plugin / "note.pkl").exists()
+    assert (notes_plugin / "note.pkl").read_bytes()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_memory", [False, True])
+async def test_hook_skip_survives_portal_teardown(tmp_path: Path, notes_plugin: Path, with_memory: bool) -> None:
+    """A pytest skip reaches the caller without stopping the portal needed for cleanup."""
+    config: dict[str, object] = {"agents": {"helper": {"display_name": "Helper", "access": {"users": [ALICE]}}}}
+    if with_memory:
+        config["memory"] = {"backend": "plugin:notes"}
+
+    async def fire_hook() -> None:
+        with load_plugin(notes_plugin, tmp_path / "runtime", config=config, settings={"name": "closed"}) as plugin:
+            plugin.add_room(ROOM, members={ALICE: "Alice"})
+            await plugin.fire("message:received", agent="helper", sender=ALICE, room=ROOM, body="hi")
+
+    with pytest.raises(pytest.skip.Exception, match="skip from hook"):
+        await fire_hook()
+    assert (notes_plugin / "closed").exists() is with_memory
+
+
+def test_memory_runs_on_portal_and_restores_previous_publisher(tmp_path: Path, notes_plugin: Path) -> None:
+    """Nested loads own independent portal loops, even when the inner load fails."""
+    root = notes_plugin
+    config = {"memory": {"backend": "plugin:notes"}}
+    with load_plugin(root, tmp_path / "outer", config=config, settings={"name": "outer"}) as outer:
+        previous = config_plugins(outer.config, outer.runtime_paths).generation
+        assert previous.memory is not None
+        with (
+            patch("mindroom.plugin_testing.LoadedPlugin", side_effect=RuntimeError("setup")),
+            pytest.raises(RuntimeError, match="setup"),
+            load_plugin(root, tmp_path / "inner", config=config, settings={"name": "inner"}),
+        ):
+            pytest.fail("unreachable")
+        assert (root / "inner").exists()
+        assert not (root / "outer").exists()
+        assert config_plugins(outer.config, outer.runtime_paths).generation is previous
+        assert not previous.memory.retired
+        with (
+            patch("mindroom.plugin_testing.start_blocking_portal", side_effect=RuntimeError("portal")),
+            patch("mindroom.plugin_testing.dispose_plugins") as dispose,
+            pytest.raises(RuntimeError, match="portal"),
+            load_plugin(root, tmp_path / "failed", config=config),
+        ):
+            pytest.fail("unreachable")
+        dispose.assert_called_once()
+        assert config_plugins(outer.config, outer.runtime_paths).generation is previous
+    assert (root / "outer").exists()
+    assert previous.memory.retired

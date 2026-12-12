@@ -75,7 +75,12 @@ from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RunRecord, RunStatus
 from mindroom.logging_config import get_logger
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks, offered_tool_output_version
 from mindroom.memory.entrypoint_snapshots import ConversationRef, entrypoint_snapshot_path
-from mindroom.memory.functions import MemoryPromptParts, build_memory_prompt_parts, conversation_entrypoint_preamble
+from mindroom.memory.functions import (
+    MemoryPromptParts,
+    build_memory_prompt_parts,
+    conversation_entrypoint_preamble,
+    memory_capabilities,
+)
 from mindroom.memory.prompting import strip_user_turn_time_prefix
 from mindroom.metadata_merge import deep_merge_metadata
 from mindroom.owner_run_options import (
@@ -832,13 +837,14 @@ def _turn_system_messages(build: AgentBuild, ctx: ResponseTurnContext, session_p
 def _memory_conversation(
     ctx: ResponseTurnContext,
     config: Config,
+    runtime_paths: RuntimePaths,
     scope_context: ScopeSessionContext | None,
     *,
     provider: ModelProvider,
 ) -> ConversationRef | None:
     """Name the conversation whose cached system prompt the turn's inlined MEMORY.md should keep unchanged.
 
-    Only file memory inlines a MEMORY.md. An authored persona recalls no memory, a minimal agent reads its memory on
+    Only stable entrypoints can be kept. An authored persona recalls no memory, a minimal agent reads its memory on
     demand rather than in its system prompt, and a replay limit, configured or scheduled, moves the history after the
     system prompt every turn and can drop the agent's own memory writes, so none of them has a cache to keep.
     Without automatic compaction, fitting a long conversation into the context window is such a limit. Nor has a turn
@@ -862,7 +868,11 @@ def _memory_conversation(
         return None
     entity = config.resolve_scope(ctx.entity_label)
     settings = entity.history_settings
-    if entity.memory_backend != "file" or not settings.replays_whole_history or not settings.automatic_compaction:
+    if (
+        not settings.replays_whole_history
+        or not settings.automatic_compaction
+        or not memory_capabilities(ctx.entity_label, config, runtime_paths).supports_entrypoint_context
+    ):
         return None
     session = scope_context.session
     compaction = compaction_marker(session) if session is not None else (None, None)
@@ -931,7 +941,7 @@ async def _system_messages_after_compaction(
     That compaction already changes the request after the system prompt, so reloading here costs nothing, while
     waiting for the next turn would make it miss the cache on the whole compacted history.
     """
-    compacted = _memory_conversation(ctx, config, scope_context, provider=build.spec.model)
+    compacted = _memory_conversation(ctx, config, runtime_paths, scope_context, provider=build.spec.model)
     if compacted is None or compacted == conversation:
         return system_messages
     fresh = await conversation_entrypoint_preamble(
@@ -1057,7 +1067,7 @@ async def _prepare_agent_and_prompt(
         return runtime_model, _with_prompt_hold(ctx, build, scope_context)
 
     memory_backend = agent_memory_backend(config, agent_name)
-    memory_conversation = _memory_conversation(ctx, config, scope_context, provider=provider)
+    memory_conversation = _memory_conversation(ctx, config, runtime_paths, scope_context, provider=provider)
     parallel_branches = memory_backend == "mem0"
     serial_reason: str | None = None
     if memory_backend == "file":

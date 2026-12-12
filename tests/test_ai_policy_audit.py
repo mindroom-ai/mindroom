@@ -174,6 +174,21 @@ def mixed_trust() -> Config:
     )
 
 
+def test_offline_plugin_team_does_not_invent_mem0_destinations() -> None:
+    """A missing personal agent is not an inheriting Mem0 agent."""
+    config = Config.model_validate(
+        {
+            "agents": {"writer": {"display_name": "Writer", "memory_backend": "plugin:notes"}},
+            "personal_agents": {"pet": {"agent": {"display_name": "Pet", "memory_backend": "plugin:notes"}}},
+            "teams": {"research": {"display_name": "R", "role": "Help", "agents": ["writer", "pet_a"]}},
+        },
+        context={"allow_unexpanded_personal_agents": True},
+    )
+    assert not embedder_in_use(config)
+    sites = _primary_by_site(audit_ai_policy(config))
+    assert {"memory.embedder", "memory.llm", "memory.auto_flush.extractor.model"}.isdisjoint(sites)
+
+
 def test_audit_mixed_trust(mixed_trust: Config) -> None:
     """Inventory active sources, inherited references and transitive fallback trust without any SDK settings."""
     report = audit_ai_policy(mixed_trust)

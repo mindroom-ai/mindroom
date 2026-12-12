@@ -14,13 +14,14 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from mindroom import reply_lifecycle as rl
+from mindroom.ai_policy import entity_ai_policy_scope, is_mem0_extraction_allowed
 from mindroom.ai_run_metadata import model_payload
 from mindroom.ai_runtime import bind_mid_turn_conversation_context
 from mindroom.automations.steps import is_automation_hook_source
 from mindroom.background_tasks import create_background_task
 from mindroom.cancellation import classify_cancel_source, current_task_is_process_shutdown
 from mindroom.config.judgment_resolution import mid_turn
-from mindroom.config.resolution import memory_backend
+from mindroom.config.resolution import memory_backend, team_memory_backend
 from mindroom.contacts.turns import contact_room
 from mindroom.conversation_resolver import read_fresh_thread_history
 from mindroom.conversation_state_writer import session_started_on_creation
@@ -42,7 +43,8 @@ from mindroom.final_delivery import (
 )
 from mindroom.judgment.conversation import conversation_context_before_sources
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
-from mindroom.memory.functions import store_conversation_memory
+from mindroom.memory.contracts import MemoryBackendUnavailableError, MemoryPolicyError
+from mindroom.memory.functions import MemorySource, memory_capabilities, store_conversation_memory
 from mindroom.providers.login_notices import (
     connections_model_accounts_url,
     disconnected_notice_sent,
@@ -80,6 +82,7 @@ if TYPE_CHECKING:
     import structlog
 
     from mindroom.bot_runtime_view import BotRuntimeView
+    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.conversation_resolver import ConversationResolver
     from mindroom.conversation_state_writer import ConversationStateWriter, ReplySession
@@ -87,10 +90,12 @@ if TYPE_CHECKING:
     from mindroom.event_journal.approval_store import ApprovalStore
     from mindroom.final_delivery import TurnEnd
     from mindroom.history.types import HistoryScope
+    from mindroom.hooks.context import HookBindings
     from mindroom.judgment.state import JudgmentMessage
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.knowledge.utils import KnowledgeAccessSupport
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+    from mindroom.memory.contracts import MemoryExposure
     from mindroom.message_target import MessageTarget
     from mindroom.participation import ParticipationGate
     from mindroom.post_response_effects import PostResponseEffectsDeps, PostResponseEffectsSupport, ResponseOutcome
@@ -98,6 +103,7 @@ if TYPE_CHECKING:
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_payload_preparation import ResponsePayloadPreparer
     from mindroom.run_telemetry import TurnTelemetry
+    from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.runtime_context import ToolRuntimeSupport
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.turn_origin import TurnOrigin
@@ -264,19 +270,42 @@ class LockedTurns:
             trusted_sender_ids=current_internal_sender_ids(self.deps.runtime.config, self.deps.runtime_paths),
         )
 
-    def memory_persistence(
+    def _conversation_memory_selector(
+        self,
+        config: Config,
+        agent_name: str | list[str],
+        team_name: str | None,
+    ) -> str | None:
+        if isinstance(agent_name, str):
+            selector = memory_backend(config, agent_name)
+        else:
+            # A paused turn keeps its original members, not the roster validated on reload.
+            try:
+                config.assert_team_agents_supported(agent_name, team_name=team_name)
+                selector = team_memory_backend(config, agent_name, team_name=team_name)
+            except ValueError:
+                self.deps.logger.warning("Skipping memory write for incompatible team roster", team_name=team_name)
+                return None
+        # Solo file memory uses auto-flush; teams write to their shared memory here.
+        if selector == "none" or (selector == "file" and isinstance(agent_name, str)):
+            return None
+        return selector
+
+    def _report_memory_failure(self, selector: str) -> None:
+        self.deps.logger.warning("memory_persistence_failed", selector=selector, operation="store_conversation")
+
+    def conversation_memory_destination(
         self,
         *,
         agent_name: str | list[str],
-        session_id: str,
-        execution_identity: ToolExecutionIdentity,
-        prompt: str,
-        thread_history: Sequence[ResolvedVisibleMessage],
-        user_id: str | None,
+        team_name: str | None,
+        config: Config,
+        plugins: ConfigPlugins,
         hook_source: str | None,
         origin: TurnOrigin,
-    ) -> Callable[[], None] | None:
-        """Build the completed-turn Mem0 or team memory handoff, or None for a turn whose prompt is not memory."""
+        expected_destination: str | None = None,
+    ) -> str | None:
+        """Resolve the eligible write destination, never redirecting a checkpointed FINAL."""
         # Drafts and automated maintenance are not memory; a job follow-up prompt is an instruction to collect results.
         if (
             origin.restrictions.no_tools
@@ -284,23 +313,90 @@ class LockedTurns:
             or origin.intent is TurnIntent.JOB_FOLLOW_UP
         ):
             return None
-        # A file-memory agent's conversation is saved by auto-flush from stored sessions; a team's goes to its shared
-        # memory.
-        if isinstance(agent_name, str) and memory_backend(self.deps.runtime.config, agent_name) != "mem0":
+        selector = self._conversation_memory_selector(config, agent_name, team_name)
+        if selector is None or (expected_destination is not None and selector != expected_destination):
+            return None
+        if expected_destination is not None and team_name is not None:
+            # Recovery must agree with both the original members and the team's current roster.
+            team = config.teams.get(team_name)
+            if team is None or (
+                team.agents != agent_name
+                and self._conversation_memory_selector(config, team.agents, team_name) != selector
+            ):
+                return None
+
+        try:
+            capabilities = memory_capabilities(agent_name, config, self.deps.runtime_paths, plugins=plugins)
+        except (MemoryPolicyError, MemoryBackendUnavailableError):
+            self._report_memory_failure(selector)
+            return None
+        return selector if capabilities.stores_conversations else None
+
+    def memory_persistence(
+        self,
+        *,
+        agent_name: str | list[str],
+        config: Config,
+        plugins: ConfigPlugins,
+        hooks: HookBindings | None = None,
+        turn_id: str,
+        memory_exposures: list[MemoryExposure] | None,
+        team_name: str | None = None,
+        session_id: str,
+        execution_identity: ToolExecutionIdentity,
+        prompt: str,
+        thread_history: Sequence[ResolvedVisibleMessage],
+        user_id: str | None,
+        hook_source: str | None,
+        origin: TurnOrigin,
+        expected_destination: str | None = None,
+    ) -> Callable[[], None] | None:
+        """Build the completed-turn memory handoff, or None for a turn whose prompt is not memory."""
+        selector = self.conversation_memory_destination(
+            agent_name=agent_name,
+            team_name=team_name,
+            config=config,
+            plugins=plugins,
+            hook_source=hook_source,
+            origin=origin,
+            expected_destination=expected_destination,
+        )
+        if selector is None:
             return None
 
+        async def save(source: MemorySource) -> None:
+            # Pin the turn's destination, not permission to send data to it.
+            live = self.deps.runtime.config
+            with entity_ai_policy_scope(live, agent_name):
+                if selector == "mem0" and not is_mem0_extraction_allowed(config, live):
+                    return
+                try:
+                    await store_conversation_memory(
+                        prompt,
+                        agent_name,
+                        session_id,
+                        config,
+                        self.deps.runtime_paths,
+                        thread_history,
+                        user_id,
+                        execution_identity=execution_identity,
+                        team_name=team_name,
+                        source=source,
+                    )
+                except (MemoryPolicyError, MemoryBackendUnavailableError):
+                    self._report_memory_failure(selector)
+
         def queue() -> None:
+            # Preparation precedes recall and tools. Freeze only at completion, before the background task starts.
+            source = MemorySource(
+                plugins,
+                hooks.room_state_events_querier if hooks is not None else None,
+                hooks.room_state_snapshot_querier if hooks is not None else None,
+                turn_id=turn_id,
+                exposures=tuple(memory_exposures) if memory_exposures is not None else None,
+            )
             create_background_task(
-                store_conversation_memory(
-                    prompt,
-                    agent_name,
-                    session_id,
-                    self.deps.runtime.config,
-                    self.deps.runtime_paths,
-                    thread_history,
-                    user_id,
-                    execution_identity=execution_identity,
-                ),
+                save(source),
                 name=f"memory_save_{agent_name if isinstance(agent_name, str) else 'team'}_{session_id}",
                 owner=self.deps.runtime,
             )
@@ -703,6 +799,7 @@ class LockedTurns:
         *,
         response_kind: str,
         telemetry: TurnTelemetry | None = None,
+        memory_exposures: list[MemoryExposure] | None = None,
     ) -> ResponseLifecycle:
         """Build one request's response lifecycle, with the identity its hooks and delivery carry."""
         if (handle := current_span()) is not None:
@@ -722,6 +819,7 @@ class LockedTurns:
                 participating_agent_names=request.participating_agent_names or (self.deps.agent_name,),
                 contact_turn=request.contact is not None,
                 silent_schedule=request.silent_schedule,
+                _memory_exposures=[] if memory_exposures is None else memory_exposures,
             ),
             pipeline_timing=request.pipeline_timing,
             telemetry=telemetry,

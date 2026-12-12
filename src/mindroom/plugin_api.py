@@ -2,8 +2,8 @@
 
 Plugins import MindRoom's entry points and the types they annotate with from here; the modules that own them may
 change between releases.
-`GoogleCloudToolkit` and the `mindroom.memory` helpers stay in their documented modules, because those modules load
-heavier runtime dependencies at import and this one stays free of provider SDKs.
+`GoogleCloudToolkit` and the `mindroom.memory` helpers stay in their documented modules so importing this one
+does not load their heavier runtime dependencies.
 `tests/test_plugin_api.py` pins this surface's names, parameter names and kinds, and the other parts its docstring
 lists, and fails on a change to them until the change is pinned there with `PLUGIN_API_VERSION`, this surface's version.
 """
@@ -123,6 +123,8 @@ from mindroom.hooks.types import (
     EnrichmentItem,
     HookMatrixAdmin,
     HookMessageSender,
+    HookRoomStateEventsQuerier,
+    HookRoomStateSnapshotQuerier,
     ModelSelectionSource,
     RoomStateEvent,
     TurnAgentMode,
@@ -137,6 +139,16 @@ from mindroom.llm.media import Audio, File, Image, Video
 from mindroom.llm.provider import ModelProvider
 from mindroom.llm.usage import ProviderCall, TokenCounts
 from mindroom.logging_config import get_logger
+from mindroom.memory.contracts import (
+    MemoryAddResult,
+    MemoryBackendUnavailableError,
+    MemoryCallContext,
+    MemoryCapabilities,
+    MemoryExposure,
+    MemoryPolicyError,
+    MemoryProvider,
+)
+from mindroom.memory.shared import MemoryEntrypointContext, MemoryNotFoundError, MemoryResult, MemorySearchOutcome
 from mindroom.message_target import MessageTarget
 from mindroom.oauth.discovery import OAuthDiscoveryConfig, oauth_runtime_bootstrapper
 from mindroom.oauth.google import google_cloud_oauth_provider
@@ -202,7 +214,12 @@ from mindroom.tool_system.runtime_context import (
 )
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.toolkits import toolkit_functions
-from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, dump_worker_target, load_worker_target
+from mindroom.tool_system.worker_routing import (
+    ResolvedWorkerTarget,
+    ToolExecutionIdentity,
+    dump_worker_target,
+    load_worker_target,
+)
 from mindroom.turn_model import ModelScope, resolve_turn_model
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
 
@@ -294,10 +311,23 @@ __all__ = [
     "HookContext",
     "HookMatrixAdmin",
     "HookMessageSender",
+    "HookRoomStateEventsQuerier",
+    "HookRoomStateSnapshotQuerier",
     "Image",
     "JudgmentCompletedContext",
     "JudgmentSummary",
     "ManagedEntity",
+    "MemoryAddResult",
+    "MemoryBackendUnavailableError",
+    "MemoryCallContext",
+    "MemoryCapabilities",
+    "MemoryEntrypointContext",
+    "MemoryExposure",
+    "MemoryNotFoundError",
+    "MemoryPolicyError",
+    "MemoryProvider",
+    "MemoryResult",
+    "MemorySearchOutcome",
     "MessageEnrichContext",
     "MessageEnvelope",
     "MessageReceivedContext",
@@ -341,6 +371,7 @@ __all__ = [
     "ToolBeforeCallContext",
     "ToolCategory",
     "ToolEnvironmentContext",
+    "ToolExecutionIdentity",
     "ToolExecutionTarget",
     "ToolFileAccess",
     "ToolManagedInitArg",

@@ -9119,7 +9119,7 @@
     "functions": [
       {
         "name": "memory",
-        "description": "Store, search, list, fetch, update, or delete long-term facts and notes across conversations.\n- `add`: persist `content` (lists similar existing memories so you can refine with `update` instead of duplicating).\n- `search`: search by `query` (optional `limit`, default 5). File memory uses configured Markdown paths (default: memory/**/*.md) and falls back to keyword search over MEMORY.md and memory/**/*.md. Persisted and `file:*` IDs work with `get`, `update`, or `delete`; `semantic:*` IDs are read-only locators.\n- `list`: list stored memories (optional `limit`, default 50).\n- `get` / `delete`: fetch or delete one entry by `memory_id`.\n- `update`: replace an entry's `content` by `memory_id`.",
+        "description": "Store, search, list, fetch, update, or delete long-term facts and notes across conversations.\n- `add`: store `content`; check the result for duplicates or similar memories to refine with `update`.\n- `search`: search by `query` (optional `limit`, default 5). File memory uses configured Markdown paths (default: memory/**/*.md) and falls back to keyword search over MEMORY.md and memory/**/*.md. Persisted and `file:*` IDs work with `get`, `update`, or `delete`; `semantic:*` IDs are read-only locators.\n- `list`: list stored memories (optional `limit`, default 50).\n- `get` / `delete`: fetch or delete one entry by `memory_id`.\n- `update`: replace an entry's `content` by `memory_id`.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -9150,6 +9150,10 @@
             "limit": {
               "type": "integer",
               "description": "Max results (`search` default 5; `list` default 50)."
+            },
+            "scope": {
+              "type": "string",
+              "description": "Optional nonblank backend hint for `add`, `search`, or `list`; grants no access."
             },
             "mindroom_output_path": {
               "anyOf": [

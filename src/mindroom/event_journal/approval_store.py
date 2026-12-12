@@ -329,6 +329,20 @@ class ApprovalStore(PrincipalRows):
         """Return one principal-owned paused run by its stable identity."""
         return await self._read(approval_continuations.get, approval_id=approval_id)
 
+    async def checkpoint_memory_exposures(
+        self,
+        continuation: ApprovalContinuation,
+        exposures: tuple[tuple[str, str], ...],
+        destination: str,
+    ) -> bool:
+        """Checkpoint a resumed reply's memory only while its span still owns this generation."""
+        return await self._write(
+            approval_continuations.checkpoint_memory_exposures,
+            continuation,
+            exposures,
+            destination,
+        )
+
     async def claim_approval_resume(
         self,
         approval_id: str,

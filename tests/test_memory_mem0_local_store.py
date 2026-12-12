@@ -194,7 +194,9 @@ async def _remember(
 ) -> None:
     claude_reply[0] = _claude_reply(facts=facts, thinking_first=thinking_first)
     runtime_paths = runtime_paths_for(config)
-    await add_agent_memory("Remember my notes.", "general", config, runtime_paths)
+    added = await add_agent_memory("Remember my notes.", "general", config, runtime_paths)
+    assert added is not None
+    assert added.status == "created"
 
 
 async def _search(config: Config, *, limit: int = 5) -> list[tuple[str, float]]:

@@ -19,7 +19,9 @@ from mindroom.runtime_shutdown import CONFIG_RELOAD_SHUTDOWN
 from tests.access_schema_support import refresh_memberships
 from tests.identity_helpers import persist_entity_accounts
 from tests.matrix_state_helpers import save_matrix_state
+from tests.memory_plugin_support import LIFECYCLE_SOURCE, memory_events, write_memory_plugin
 from tests.support.config_reload import install_bots, orchestrator_runtime_paths, published_config_load
+from tests.test_plugin_lifecycle import _apply_config_change
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -675,3 +677,36 @@ class TestDynamicConfigUpdate:
         create_account.assert_awaited_once()
         assert create_account.await_args.args[1:] == ("user", "Alice Internal")
         mock_setup.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_plugin_publication_determines_which_owner_survives_failure(
+    tmp_path: Path,
+    orchestrator_factory: Callable[[Config], _MultiAgentOrchestrator],
+) -> None:
+    """Before publication discard the candidate; after it, never roll back a serving owner."""
+    write_memory_plugin(tmp_path / "a", LIFECYCLE_SOURCE)
+    config = Config.model_validate({"plugins": ["./a"], "memory": {"backend": "plugin:a"}})
+    orchestrator = orchestrator_factory(config)
+    await orchestrator.initialize()
+    old = orchestrator._plugin_generation
+    assert old is not None
+    changed = config.model_copy(deep=True)
+    changed.plugins[0].settings["name"] = "new"
+    with (
+        patch.object(orchestrator.fleet, "stop", side_effect=RuntimeError("stop")),
+        pytest.raises(RuntimeError, match="stop"),
+    ):
+        await _apply_config_change(orchestrator, config, changed)
+    assert orchestrator._plugin_generation is old
+    assert memory_events(tmp_path)[-2:] == ["open:new", "close:new"]
+    with (
+        patch.object(orchestrator._skill_reviews, "on_config_reload", side_effect=RuntimeError("later")),
+        pytest.raises(RuntimeError, match="later"),
+    ):
+        await _apply_config_change(orchestrator, config, changed)
+    assert memory_events(tmp_path)[-2:] == ["open:new", "close:a"]
+    serving = orchestrator._plugin_generation
+    assert serving is not None
+    assert serving.memory is not None
+    assert not serving.memory.retired

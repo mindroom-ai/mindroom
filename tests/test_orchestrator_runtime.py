@@ -127,6 +127,7 @@ def _mock_cfg(**attributes: object) -> MagicMock:
     """Keep the storage policy real when the test doubles the rest of the configuration."""
     defaults = Config()
     return MagicMock(
+        memory=defaults.memory,
         database=defaults.database,
         session_storage=defaults.session_storage,
         workflow_runs=defaults.workflow_runs,

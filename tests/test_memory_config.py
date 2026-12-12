@@ -34,7 +34,8 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config, config_validation_issues
 from mindroom.config.memory import MemoryConfig, _MemoryEmbedderConfig, _MemoryLLMConfig
 from mindroom.config.models import EmbedderConfig, ModelConfig, RouterConfig
-from mindroom.config.resolution import memory_search
+from mindroom.config.personal_agents import PersonalAgentRosterEntry, expand_personal_agents
+from mindroom.config.resolution import memory_plugin_selectors, memory_search
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.credentials.sync import _EMBEDDER_KEYLESS_PLACEHOLDER_API_KEY
@@ -91,6 +92,63 @@ def _runtime_paths(tmp_path: Path, process_env: dict[str, str] | None = None) ->
         storage_path=tmp_path / "mindroom_data",
         process_env=process_env,
     )
+
+
+@pytest.mark.parametrize("selector", ["plugin:notes-v2", "plugin:my_notes", "plugin:file"])
+def test_plugin_selectors_need_no_registration_for_pure_config(selector: str) -> None:
+    """Manifest names, including names shared with built-ins, are valid without loading plugins."""
+    assert MemoryConfig(backend=selector).backend == selector
+    assert AgentConfig(display_name="Writer", memory_backend=selector).memory_backend == selector
+
+
+@pytest.mark.parametrize(
+    "selector",
+    ["plugin:", "plugin:Bad", " plugin:x", "plugin: x", "plugin:x ", "plugin:x:y", "plugin:__headless__", "unknown"],
+)
+def test_plugin_selectors_reject_invalid_spelling(selector: str) -> None:
+    """Neither selector is trimmed, case folded or interpreted as an alias."""
+    with pytest.raises(ValidationError):
+        MemoryConfig.model_validate({"backend": selector})
+    with pytest.raises(ValidationError):
+        AgentConfig.model_validate({"display_name": "Writer", "memory_backend": selector})
+
+
+def test_personal_plugin_team_defers_missing_member_until_expansion() -> None:
+    """Expansion checks the actual user's choice, not the global or template default."""
+    entry = PersonalAgentRosterEntry(
+        template="pet",
+        user_id="@a:example.org",
+        username="a",
+        agent_name="pet_a",
+        matrix_username=None,
+        user_display_name="A",
+        source_room_id="!lobby:example.org",
+    )
+    overrides = {entry.user_id: {"memory_backend": "plugin:notes"}, "@b:example.org": {"memory_backend": None}}
+    data = {
+        "memory": {"backend": "plugin:global"},
+        "agents": {"writer": {"display_name": "Writer", "memory_backend": "plugin:notes"}},
+        "personal_agents": {
+            "pet": {"agent": {"display_name": "Pet", "memory_backend": "plugin:pet"}, "users": overrides},
+        },
+        "teams": {"research": {"display_name": "R", "role": "Help", "agents": ["writer", "pet_a"]}},
+    }
+    offline = Config.model_validate(data, context={"allow_unexpanded_personal_agents": True})
+    assert offline.team_has_unexpanded_members(offline.teams["research"])
+    expanded = Config.model_validate(expand_personal_agents(data, [entry]).data)
+    assert memory_plugin_selectors(expanded) == {
+        "memory.backend": "global",
+        "agents.writer.memory_backend": "notes",
+        "agents.pet_a.memory_backend": "notes",
+        "personal_agents.pet.agent.memory_backend": "pet",
+        "personal_agents.pet.users[@a:example.org].memory_backend": "notes",
+    }
+    overrides[entry.user_id]["memory_backend"] = "file"
+    with pytest.raises(ValidationError, match=r"research.*writer=plugin:notes.*pet_a=file"):
+        Config.model_validate(expand_personal_agents(data, [entry]).data)
+    overrides[entry.user_id]["memory_backend"] = "plugin:Bad"
+    with pytest.raises(ValidationError, match=r"personal_agents.pet.users.*memory_backend"):
+        Config.model_validate(data, context={"allow_unexpanded_personal_agents": True})
 
 
 class TestMemoryConfig:

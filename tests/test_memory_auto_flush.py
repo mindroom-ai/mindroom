@@ -1789,7 +1789,9 @@ async def test_existing_memories_reach_the_extractor(tmp_path: Path, extractor: 
         session_id="session-alice",
     )
     with detached_tool_scope(alice):
-        await add_agent_memory("Alice-authored shared memory", "general", config, runtime_paths_for(config))
+        added = await add_agent_memory("Alice-authored shared memory", "general", config, runtime_paths_for(config))
+        assert added is not None
+        assert added.status == "created"
     append_agent_daily_memory("Shared daily memory", "general", config, runtime_paths_for(config))
     worker = await _started(config)
     session = _thread("t1")

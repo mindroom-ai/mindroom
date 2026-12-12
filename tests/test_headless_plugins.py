@@ -8,7 +8,7 @@ import sys
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -17,8 +17,9 @@ from mindroom.ai import ai_response
 from mindroom.constants import resolve_runtime_paths
 from mindroom.headless import HeadlessConfigError, run_turn, run_workflow, validate_config
 from mindroom.hooks.decorators import hook
+from mindroom.memory.contracts import MemoryBackendUnavailableError
 from mindroom.orchestration.entity_fleet import _FleetShutdown
-from mindroom.orchestrator import _MultiAgentOrchestrator
+from mindroom.orchestrator import _MultiAgentOrchestrator, _StagedPlugins
 from mindroom.shell.supervisor import background_script_supervision_supported
 from mindroom.tool_system import plugin_imports, plugins
 from mindroom.tool_system.authoring import Toolkit
@@ -26,7 +27,10 @@ from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.tool_system.runtime_context import emit_custom_event
 from mindroom.workflow_runs.models import WorkflowRunState
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
+from tests.memory_plugin_support import LIFECYCLE_SOURCE, memory_events, write_memory_plugin
 from tests.minimal_agent_fixtures import ScriptedProvider, offered_tools
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.config_reload import initialize_from_config_file
 from tests.support.turn_mocks import install_model_providers
 from tests.test_headless import _last_tool_result
 from tests.test_headless_mcp_minimal import _cli, _config, _forbidden
@@ -558,7 +562,7 @@ async def test_orchestrator_shutdown_releases_plugin_ownership(
     config = validate_config(data, agent="coder", storage=tmp_path)
     daemon = _MultiAgentOrchestrator(paths, config=config)
     generation = plugins.prepare_plugins(config, paths)
-    daemon._commit_plugins(generation, config, daemon.plugin_watch.capture(config))
+    daemon._commit_plugins(_StagedPlugins(generation, daemon.plugin_watch.capture(config)), config)
     assert plugins._PUBLISHED is generation
 
     during_stop = []
@@ -669,7 +673,7 @@ async def test_required_live_load_rolls_back_modules_cache_and_tasks(
         broken.read_text() + "\nif __name__.startswith('mindroom_plugin_'): raise RuntimeError('live failure')\n",
     )
     data["plugins"].append({"path": str(broken.parent), "required": True})
-    with pytest.raises(PluginValidationError, match=r"Required plugin .* failed to load: .*live failure"):
+    with pytest.raises(HeadlessConfigError, match=r"Required plugin .* failed to load: .*live failure"):
         await run_turn(data, agent="coder", prompt="go", storage=tmp_path)
     assert plugins._PUBLISHED is before
     assert plugins._canonical_plugin_modules() == modules
@@ -695,3 +699,86 @@ async def test_daemon_modules_and_worker_services_do_not_run(tmp_path: Path, mon
     assert result.completed
     assert not marker.exists()
     assert "Worker services are unavailable in headless runs." in _last_tool_result(provider.requests[1])
+
+
+def _memory_config(root: Path, name: str, *tools: str) -> dict[str, Any]:
+    return {
+        **_config(*tools, memory_backend="plugin:notes"),
+        "plugins": [{"path": str(root), "settings": {"name": name}}],
+    }
+
+
+async def test_headless_memory_is_private_even_with_shared_module(tmp_path: Path) -> None:
+    """The additive process generation holds only code, not either invocation's connections."""
+    root = write_memory_plugin(tmp_path / "notes", LIFECYCLE_SOURCE)
+    async with headless.HeadlessSession(_memory_config(root, "right"), agent="coder", storage=tmp_path) as right:
+        async with headless.HeadlessSession(_memory_config(root, "left"), agent="coder", storage=tmp_path) as left:
+            left_view = left._require_open().authority.plugins
+            right_view = right._require_open().authority.plugins
+            assert left_view is not None
+            assert right_view is not None
+            assert left_view.generation.memory is not None
+            assert right_view.generation.memory is not None
+            assert left_view.generation.memory is not right_view.generation.memory
+            assert left_view.memory_factories()["notes"][1] is right_view.memory_factories()["notes"][1]
+            assert plugins._PUBLISHED.memory is None
+        assert left_view.generation.memory.retired
+        assert right_view.generation.memory.backend("notes", right_view)
+        assert memory_events(tmp_path) == ["import:notes", "open:right", "open:left", "close:left"]
+    assert memory_events(tmp_path)[-1] == "close:right"
+
+
+async def test_headless_memory_unwinds_failed_setup(tmp_path: Path) -> None:
+    """Later setup failures close storage; outages and invalid providers give distinct, safe diagnostics."""
+    root = write_memory_plugin(tmp_path / "notes", LIFECYCLE_SOURCE)
+    data = _memory_config(root, "failed")
+    with (
+        patch.object(headless, "_headless_http_connections", side_effect=RuntimeError("setup")),
+        pytest.raises(RuntimeError, match="setup"),
+    ):
+        async with headless.HeadlessSession(data, agent="coder", storage=tmp_path):
+            pytest.fail("unreachable")
+    assert memory_events(tmp_path)[-2:] == ["open:failed", "close:failed"]
+    for failure, error in (("fail", MemoryBackendUnavailableError), ("missing_return", HeadlessConfigError)):
+        data["plugins"][0]["settings"] = {failure: True}
+        with pytest.raises(error, match="plugin:notes") as exc:
+            async with headless.HeadlessSession(data, agent="coder", storage=tmp_path):
+                pytest.fail("unreachable")
+        assert "private-value" not in str(exc.value)
+
+
+async def test_no_plugin_headless_session_does_not_retire_primary_memory(tmp_path: Path) -> None:
+    """The no-enabled-plugins fast path can hand back a view of the primary publisher."""
+    paths = test_runtime_paths(tmp_path)
+    write_memory_plugin(tmp_path / "notes", LIFECYCLE_SOURCE)
+    paths.config_path.write_text("plugins: [./notes]\nmemory: {backend: 'plugin:notes'}\n")
+    daemon = await initialize_from_config_file(paths)
+    try:
+        primary = plugins.config_plugins(daemon.config, paths)
+        async with headless.HeadlessSession(_config(), agent="coder", storage=tmp_path / "private") as session:
+            view = session._require_open().authority.plugins
+            assert view is not None
+            assert view.generation.memory is None
+        assert primary.generation is plugins._PUBLISHED
+        assert primary.generation.memory is not None
+        assert primary.generation.memory.backend("notes", primary)
+        assert "close:notes" not in memory_events(tmp_path)
+    finally:
+        await daemon.stop()
+    assert memory_events(tmp_path).count("close:notes") == 1
+
+
+@pytest.mark.skipif(not background_script_supervision_supported(), reason="Requires process supervision.")
+async def test_workflow_owns_private_memory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Standalone workflow authority spans one activation, without publishing the owner."""
+    monkeypatch.setenv("MINDROOM_SANDBOX_EXECUTION_MODE", "local")
+    root = write_memory_plugin(tmp_path / "notes", LIFECYCLE_SOURCE)
+    result = await run_workflow(
+        _memory_config(root, "workflow", "workflow"),
+        agent="coder",
+        storage=tmp_path / "state",
+        source="def main(args): return 'done'",
+    )
+    assert result.state == WorkflowRunState.COMPLETED, result.error
+    assert memory_events(tmp_path) == ["import:notes", "open:workflow", "close:workflow"]
+    assert plugins._PUBLISHED.memory is None

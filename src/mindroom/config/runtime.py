@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import ValidationError
@@ -37,7 +38,7 @@ from mindroom.config.personal_agents import (
     personal_agent_roster_lock_path,
     read_personal_agent_roster_file,
 )
-from mindroom.config.resolution import agent_policy, agent_tool_facts
+from mindroom.config.resolution import agent_policy, agent_tool_facts, memory_plugin_selectors
 from mindroom.config.retired_tool_renames import RETIRED_CONSOLIDATED_FUNCTIONS
 from mindroom.config.yaml_includes import (
     attach_partial_source_files,
@@ -125,16 +126,21 @@ def validate_config_with_runtime_tools(
 
     # Created agents are expanded later, but their reserved names are never future template probes.
     created_agent_names = frozenset(entry.agent_name for entry in roster.created)
-    base_inputs: tuple[list[PluginEntryConfig], dict[str, MCPServerConfig]] | None = None
+    load_candidate = (
+        partial(plugins.candidate_tool_registry, runner_mode=True)
+        if runtime_paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"])
+        else plugins.candidate_tool_registry
+    )
+    base_inputs: tuple[list[PluginEntryConfig], dict[str, MCPServerConfig], dict[str, str]] | None = None
     base_registry: _CandidateRegistry | None = None
 
     def candidate_registry(config: Config) -> _CandidateRegistry:
         nonlocal base_inputs, base_registry
-        inputs = config.plugins, config.mcp_servers
+        inputs = config.plugins, config.mcp_servers, memory_plugin_selectors(config)
         if base_registry is None:
-            base_inputs, base_registry = inputs, plugins.candidate_tool_registry(config, runtime_paths)
+            base_inputs, base_registry = inputs, load_candidate(config, runtime_paths)
             return base_registry
-        return base_registry if inputs == base_inputs else plugins.candidate_tool_registry(config, runtime_paths)
+        return base_registry if inputs == base_inputs else load_candidate(config, runtime_paths)
 
     config, tools, skipped = _validate_runtime_data(
         expansion.data,

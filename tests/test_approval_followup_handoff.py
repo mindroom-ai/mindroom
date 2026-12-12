@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 import nio
 import pytest
 
+from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.projection import ProjectedEvent
@@ -19,9 +20,14 @@ from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import Owned
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
+from mindroom.tool_system.plugins import publish_plugins
+from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.approval_continuation_helpers import approval_continuation, dispatch_approval, resumed_approval
+from tests.identity_helpers import persist_entity_accounts
+from tests.memory_plugin_support import memory_provider, memory_turn
 from tests.reply_span_helpers import paused_for_approval
-from tests.response_runner_helpers import _bot, _plain_request, _target
+from tests.response_runner_helpers import _bot, _noop_typing, _plain_request, _target
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.turn_deps import unwrap_extracted_collaborator
 
 if TYPE_CHECKING:
@@ -34,6 +40,7 @@ if TYPE_CHECKING:
     from mindroom.response_sources import SourceFate
     from mindroom.streaming import ProgressPublisher
     from mindroom.tool_system.events import ToolTraceEntry
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 
 async def _runner_with_source(tmp_path: Path) -> tuple[AgentBot, ResponseRunner]:
@@ -147,6 +154,45 @@ async def test_final_approval_links_the_delivered_attempt(
     persist_event_id.assert_awaited_once_with(expected_run_id, "$original-response")
 
 
+@pytest.mark.asyncio
+async def test_approval_memory_keeps_resume_selector_across_reload(tmp_path: Path) -> None:
+    """Changing only the agent override mid-resume must not redirect the completed turn."""
+    bot, runner = await _runner_with_source(tmp_path)
+    target = _target(thread_id="$thread", reply_to_event_id="$source")
+    continuation = replace(
+        _ready_continuation(),
+        memory_prompt="Read the reports",
+        execution_identity=runner.deps.tool_runtime.build_execution_identity(target=target, user_id="@user:localhost"),
+    )
+    assert await paused_for_approval(runner.deps.replies.store, continuation) == continuation
+
+    async def resume(*_args: object, tool_context: ToolRuntimeContext, **_kwargs: object) -> CompletedApprovalRun:
+        assert tool_context.config is bot.config
+        reloaded = bot.config.model_copy(deep=True)
+        reloaded.agents["general"].memory_backend = "plugin:other"
+        bot.orchestrator.config = reloaded
+        return CompletedApprovalRun("Done", {})
+
+    async with memory_turn(tmp_path, stores_conversations=True) as turn:
+        publish_plugins(turn.plugins.generation)
+        bot.config.plugins = turn.config.plugins
+        bot.config.memory.backend = "plugin:notes"
+        bot.config.agents["other"] = turn.config.agents["other"]
+        persist_entity_accounts(bot.config, runner.deps.runtime_paths)
+        with (
+            tool_runtime_context(None),
+            patch("mindroom.reply_turn.request.typing_indicator", _noop_typing),
+            patch.object(type(runner.approvals._approval_execution), "continue_run", new=resume),
+        ):
+            async with resumed_approval(bot, continuation) as claimed:
+                await runner.approvals._run_claimed_approval_lifecycle(claimed, target=target)
+            assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS, owner=runner.deps.runtime)
+        assert bot.config.agents["general"].memory_backend == "plugin:other"
+        assert not memory_provider(turn.plugins, "other").calls
+        [(action, ctx, _)] = memory_provider(turn.plugins).calls
+        assert (action, ctx.backend) == ("store", "plugin:notes")
+
+
 async def _drain_tasks(*tasks: asyncio.Task[object] | None) -> None:
     """Keep a failed assertion from leaving blocked test tasks behind."""
     started = [task for task in tasks if task is not None]
@@ -200,10 +246,14 @@ async def test_automatic_checkpoint_keeps_foreground_until_handoff(  # noqa: PLR
         target: MessageTarget,
         tool_trace_collector: list[ToolTraceEntry],
         recorder: object,
+        memory_exposures: object,
+        on_tool_context: object,
         progress: ProgressPublisher | None,
         cli_approval_handler: object = None,
     ) -> CompletedApprovalRun | PausedAttempt:
         assert cli_approval_handler is None
+        assert callable(on_tool_context)
+        assert memory_exposures == []
         del request, tool_trace_collector, recorder, progress
         generations.append(continuation.generation)
         assert continuation.continuation_count == 2
@@ -292,10 +342,14 @@ async def test_human_approval_wait_releases_foreground_for_follow_up(tmp_path: P
         target: MessageTarget,
         tool_trace_collector: list[ToolTraceEntry],
         recorder: object,
+        memory_exposures: object,
+        on_tool_context: object,
         progress: ProgressPublisher | None,
         cli_approval_handler: object = None,
     ) -> PausedAttempt:
         assert cli_approval_handler is None
+        assert callable(on_tool_context)
+        assert memory_exposures == []
         del continuation, request, target, tool_trace_collector, recorder, progress
         order.append("first batch")
         batch_started.set()

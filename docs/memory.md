@@ -11,7 +11,8 @@ This page covers choosing a memory backend, configuring embeddings and extractio
 |---|---|---|
 | `mem0` (default) | Vector memory: relevant memories are retrieved before each standard-mode reply and new ones are extracted automatically after each turn | You want hands-off semantic memory |
 | `file` | Markdown files (`MEMORY.md` plus dated notes in `memory/`) that are the source of truth | You want memory you can read and edit, or an OpenClaw-style workspace |
-| `none` | No built-in memory | The agent should keep no memories |
+| `none` | No memory through MindRoom's memory system | The agent should keep no memories |
+| `plugin:<name>` | Recall, the `memory` tool, and optional conversation saves backed by an enabled [memory plugin](plugins.md#memory-backends) | You want the storage and access rules of a specific provider |
 
 In standard mode, before each reply, the `mem0` and `file` backends add the three memories most relevant to the message to the prompt (in minimal mode, agents read memory files or call the `memory` tool on demand instead).
 File memory in `semantic` [search mode](#searching-file-memory) adds up to five of the agent's own semantic matches instead: the closest match and any scored within 0.05 of it, at most 800 tokens together, so a closest match longer than that adds nothing; its teams' three best keyword matches follow, each only if it fits what is left of those 800 tokens, and until the semantic index is ready its own three best keyword matches are used.
@@ -25,7 +26,10 @@ With [`rerank`](#searching-file-memory), on by default with an `openai_decisions
 
 ## Choosing a Backend
 
-Set the global backend with `memory.backend` (`mem0`, `file`, or `none`; default `mem0`), and override it for one agent with `agents.<name>.memory_backend`.
+Set the global backend with `memory.backend` (default `mem0`), and override it for one agent with `agents.<name>.memory_backend`.
+Either field accepts `mem0`, `file`, `none`, or `plugin:<name>`; for example, `memory.backend: plugin:notes` selects `notes` by default, and `memory_backend: file` under one agent keeps that agent on file memory.
+A plugin selector is the exact name in the manifest of an enabled plugin that supplies a [memory backend](plugins.md#memory-backends).
+Switching backends does not move existing memories or make the new backend search the old one.
 `memory: none` is shorthand for `memory: {backend: none}`.
 Use `memory.embedder.tags` and `memory.llm.tags` to label the embedding and Mem0 extraction destinations for [AI Policy & Trust Zones](ai-policy.md#tagging-destinations).
 
@@ -45,13 +49,15 @@ agents:
 ```
 
 With `none`, the agent gets no memories in its prompt, stores none after its turns, and does not receive the `memory` tool.
-Credential-like values are removed on a best-effort basis before conversation text reaches memory automatically, through `mem0`, auto-flush, a team's `MEMORY.md`, or a voice-call transcript sent to `mem0`; the transcript file itself is kept as spoken.
+Credential-like values are removed on a best-effort basis before conversation text reaches memory automatically, through `mem0`, a plugin backend, auto-flush, a team's `MEMORY.md`, or a voice-call transcript sent to `mem0`; the transcript file itself is kept as spoken.
 What an agent writes itself, with the `memory` tool or in a [dreaming](#dreaming) run, is stored as written.
 Conversation history is separate and stays in the session; see [History & Compaction](configuration/history.md).
 Memories retrieved for a reply [stay in that conversation's history](configuration/history.md#history-settings), so its later replies can still see them after the memory is deleted.
 OpenClaw-compatible agents use this same backend selection.
 
 ## Memory Scopes
+
+The built-in backends use these scopes:
 
 | Scope | ID | Contents |
 |---|---|---|
@@ -60,16 +66,19 @@ OpenClaw-compatible agents use this same backend selection.
 
 Each team fact is kept once: a team fact one member changes or deletes with the `memory` tool changes for every member that reads it.
 An agent's memory reads cover its own scope and the scopes of the configured teams it belongs to, searched through the agent's own backend.
-A team's replies are not given recalled memories; the team scope is filled from the conversations the team answers, and its members recall it in their own replies.
+A team's replies do not get automatic recall; with built-in memory, its team scope is filled from the conversations it answers, and its members recall it in their own replies.
 
-Team memory picks one backend from the members' effective backends:
+A configured team picks one backend from the members' effective backends, including inherited values:
 
 - All members use `file`: the team uses file memory.
 - All members use `none`: team memory is disabled.
-- Any other combination, including `file` plus `none`, uses Mem0 with the configured `memory.embedder` and `memory.llm`.
+- Any other built-in combination, including `file` plus `none`, uses Mem0 with the configured `memory.embedder` and `memory.llm`.
+- If any member uses `plugin:<name>`, all members must resolve to that same selector; mixing it with any built-in (including `none`) or another plugin is invalid.
 
-A member's `none` setting disables only its own memory, so team conversations it takes part in can still be remembered in the team scope.
+With built-in backends, a member's `none` setting disables only its own memory, so team conversations it takes part in can still be remembered in the team scope.
 A `file` member of a team that uses Mem0 does not see that team's Mem0 memories in its own conversations.
+A plugin controls the visibility of its own records and whether it saves completed conversations.
+Ad hoc teams do not save shared team memory.
 
 ## Backend: `mem0`
 
@@ -81,7 +90,8 @@ The `mem0` and `chromadb` extras install on first use unless `MINDROOM_NO_AUTO_I
 
 `memory.embedder` sets the embedding model used by Mem0, semantic file-memory search, and [knowledge bases](knowledge.md#embedder-configuration).
 Mem0 supports the `openai` (default), `ollama`, `huggingface`, and `sentence_transformers` providers; semantic file memory and knowledge bases support [their own set](knowledge.md#embedder-configuration), which has `vertex_ai` instead of `huggingface`.
-Config load rejects `vertex_ai` while any memory would use Mem0, so with it set `memory.backend` and every agent's `memory_backend` to `file`, or all of them to `none`; a team whose members mix `file` and `none` uses Mem0.
+Config load rejects `vertex_ai` if the global backend or an effective agent backend is `mem0`, or if effective backends include both `file` and `none`, since a team mixing those backends uses Mem0.
+Selecting a plugin backend does not itself use MindRoom's configured embedder.
 
 | Field | Default | Description |
 |---|---|---|
@@ -401,11 +411,13 @@ memory(action="update", memory_id="abc123", content="The user prefers terse rele
 memory(action="delete", memory_id="abc123")
 ```
 
-The tool reaches every agent and team scope visible to the agent, as described in [Memory Scopes](#memory-scopes).
-Search and list results include an ID: Mem0 memory IDs and file-backed `file:<path>:<line>` IDs work with `get`, `update`, and `delete`.
+The tool searches scopes made visible by the selected backend, as described in [Memory Scopes](#memory-scopes).
+Mem0 memory IDs and file-backed `file:<path>:<line>` IDs work with `get`, `update`, and `delete`.
 Semantic file-memory matches use read-only `semantic:<source_file>:<rank>` locators that those actions do not accept.
-After storing, `memory(action="add", ...)` lists up to three similar existing memories with their IDs, so the agent can rewrite an entry the new memory corrects; file memory finds them by keyword even in `semantic` mode, because semantic matches cannot be edited.
-Result metadata includes `search_mode` (`keyword` or `semantic`), showing which search produced each result.
+After storing with a built-in backend, `memory(action="add", ...)` lists up to three similar existing memories with their IDs, so the agent can rewrite an entry the new memory corrects; file memory finds them by keyword even in `semantic` mode, because semantic matches cannot be edited.
+File-memory result metadata includes `search_mode` (`keyword` or `semantic`), showing which search produced each result.
+Plugins supply their own IDs and decide whether to offer similar matches instead of saving.
+If your provider supports `scope`, you can pass a nonblank hint on `add`, `search`, and `list`; it does not grant access.
 Failures are returned as readable error messages rather than raised into the conversation.
 
 A [listening agent](configuration/agents.md#listening) writes memory from a silent turn through this tool when `memory` is in its `listen.tools`, or through a listed tool that writes files (see [What listed tools can do](configuration/agents.md#what-listed-tools-can-do)).

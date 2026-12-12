@@ -5,7 +5,7 @@
 > A malicious plugin has full access to your credentials, Matrix sessions, file system, and network.
 > Only install plugins you trust and have reviewed.
 
-Plugins extend MindRoom with custom tools, [hooks](https://docs.mindroom.chat/hooks/), [automations](#automations), OAuth providers, and skills without changing MindRoom itself.
+Plugins extend MindRoom with custom tools, [hooks](https://docs.mindroom.chat/hooks/), [automations](#automations), OAuth providers, [memory backends](#memory-backends), and skills without changing MindRoom itself.
 Use one to add an integration MindRoom does not ship, react to or transform events, run agent maintenance on a schedule, or connect an additional Google or Atlassian account.
 A plugin is a directory with a `mindroom.plugin.json` manifest, loaded from the paths listed under `plugins:` in `config.yaml`.
 
@@ -99,7 +99,7 @@ plugins:
 | `path` | string | *required* | Plugin directory or Python package spec (see [Path resolution](#path-resolution)) |
 | `enabled` | bool | `true` | Set to `false` to disable the plugin without removing the entry |
 | `required` | bool | `false` | Set to `true` to make startup fail, and a reload be refused, when the plugin is skipped for any reason, instead of running without it; see [Broken plugins](#broken-plugins) |
-| `settings` | dict | `{}` | Free-form values passed to the plugin's hooks, automations, and OAuth module, and read by its routes and tools through its [plugin context](#plugin-context); masked as secret in the dashboard |
+| `settings` | dict | `{}` | Free-form values passed to the plugin's hooks, automations, OAuth module, and [memory factory](#memory-backends), and read by its routes and tools through its [plugin context](#plugin-context); masked as secret in the dashboard |
 | `hooks` | dict | `{}` | Per-hook overrides keyed by hook function name |
 
 Each hook override supports:
@@ -157,19 +157,20 @@ Keep in mind:
 - Only plugins already listed under `plugins:` are watched; a new plugin directory on disk is not loaded until you add it to `config.yaml`.
 - Callbacks already running finish on the old code; the new code applies to new events.
 - An editor that saves a file in two writes can briefly trigger an import error, followed by a successful reload on the second write.
-- Reload cancels `asyncio` tasks the plugin keeps in module-level variables, before its old [lifespan](#plugin-lifecycle)'s stop code runs; close connections and other resources in the lifespan, and keep tasks its stop code still needs in the lifespan's own variables or `process_state`.
+- A full module reload requests cancellation of unfinished `asyncio` tasks that replaced modules hold in globals or in containers one level deep, before the old [lifespan](#plugin-lifecycle) stops.
+  Keep tasks the stop code needs in the lifespan's own variables or `process_state`, which are exempt; MindRoom does not search all running coroutines by source file.
 
 ### Broken plugins
 
-`mindroom run` startup does not crash on a broken plugin unless its entry sets `required: true`, which stops startup with `Required plugin <path> failed to load: <reason>`.
-It logs `Failed to load plugin, skipping` (or `Plugin path does not exist, skipping`) and disables that plugin's tools.
+A broken plugin blocks `mindroom run` startup if selected for [memory](#memory-backends) or if its entry sets `required: true`; a required plugin reports `Required plugin <path> failed to load: <reason>`.
+Otherwise MindRoom logs `Failed to load plugin, skipping` (or `Plugin path does not exist, skipping`) and disables that plugin's tools.
 The primary process and headless runs enforce `required`; a worker that cannot load the plugin skips it like any other.
 If a broken tools module hides which tools it would have registered, unknown tool names in agent configs are also disabled with a warning.
 Agents keep a disabled tool in their config, including the tools a generated agent's owner chose, and offer it again once the plugin loads.
 Two plugins whose manifests share a `name` stop the whole configured plugin set from loading.
 `mindroom config validate` and `mindroom plugins check` report the same problems as errors instead.
 
-When a save breaks a plugin during hot reload, MindRoom skips that plugin the same way and keeps the other plugins active.
+When a save breaks an optional plugin that is not selected for memory during hot reload, MindRoom skips it and keeps the other plugins active.
 When the configured plugins cannot load together, such as two plugins sharing a `name`, or a required plugin would be skipped, MindRoom logs `Plugin reload failed; the previous plugins stay active` and keeps the previous plugins with their tools and hooks.
 A config change that would leave a required plugin skipped is refused, and the running config stays.
 The next valid save reloads normally.
@@ -205,7 +206,7 @@ mindroom plugins check pkg:my_skill_pack:plugins/demo
 ```
 
 The argument takes every form a `plugins:` entry takes, as listed in [Path resolution](#path-resolution) and [Python package plugins](#python-package-plugins), and relative paths resolve against the current directory instead of the config directory.
-The check strictly validates the manifest, imports declared modules, validates tool, hook, automation, and OAuth registrations, rejects automation names that are built-in or registered twice, and verifies that declared skill directories exist.
+The check strictly validates the manifest, imports declared modules, checks memory factories and tool, hook, automation, and OAuth registrations, rejects automation names that are built-in or registered twice, and verifies that declared skill directories exist.
 It prints the discovered tools, hooks, automations, and skill directories, and exits nonzero on failure.
 It also warns about each `import` statement of a `mindroom` module or name outside the [plugin API](#plugin-structure) in the plugin's Python files, with its file and line, even when the plugin fails to load.
 It leaves out the plugin's top-level `tests/` directory, the `conftest.py` and `test_*.py` files beside its manifest unless the manifest names one as a module, and any directory inside the plugin with its own manifest, which is a separate plugin.
@@ -219,6 +220,7 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](https://docs.mindroom.chat/hooks/) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
+Plugin API 1.67 adds [memory backends](#memory-backends), [reply memory exposures](https://docs.mindroom.chat/hooks/#reply-memory-exposures), and [multi-type room state snapshots](https://docs.mindroom.chat/hooks/#room-state-and-recent-messages).
 Plugin API 1.66 adds optional `ProviderCall.request_tokens`, the known individual token counts when one dispatch combines multiple billable requests.
 Plugin API 1.65 adds [`RoomReader.human_members()`](#reading-a-room) to list joined people eligible for notifications.
 Plugin API 1.64 adds [`RoomMessenger.notify_members()`](#http-routes) to notify joined people without waking agents.
@@ -243,6 +245,7 @@ my-plugin/
 ├── mindroom.plugin.json   # Required manifest
 ├── tools.py               # Tool factories (optional)
 ├── oauth.py               # OAuth providers (optional)
+├── memory.py              # Memory backend factory (optional)
 ├── routes.py              # HTTP routes (optional)
 ├── origin.py              # Pages on hosts of the plugin's own (optional)
 ├── hooks.py               # Event hooks and automations (optional)
@@ -252,7 +255,7 @@ my-plugin/
         └── SKILL.md
 ```
 
-Only the manifest `name` is required; a plugin may provide any combination of tools, hooks, automations, OAuth providers, HTTP routes, a lifespan, and skills.
+Only the manifest `name` is required; a plugin may provide any combination of tools, hooks, automations, OAuth providers, a memory backend, HTTP routes, a lifespan, and skills.
 Import MindRoom's plugin entry points from `mindroom.plugin_api`; only `GoogleCloudToolkit`, the memory helpers, the HTTP route helpers, and the [testing kit](#testing-plugins) stay in the modules their sections name.
 `mindroom.plugin_api` also exports the types to annotate with: `Config` and `RuntimePaths` for the `config` and `runtime_paths` that hooks, tools, and automations receive, `HookContext` for any hook's context, `HookMessageSender` and `HookMatrixAdmin` for `message_sender` and `matrix_admin`, and `ToolTraceEntry` for the entries of a response draft's `tool_trace`.
 Other `mindroom` modules can change in any release.
@@ -277,10 +280,11 @@ Other `mindroom` modules can change in any release.
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
-| `name` | string | **yes** | Plugin identifier using only lowercase ASCII letters, digits, `-`, and `_`; must be unique among configured plugins |
+| `name` | string | **yes** | Plugin identifier using only lowercase ASCII letters, digits, `-`, and `_`; must be unique among configured plugins; `__headless__` is reserved |
 | `mindroom_plugin_api` | string | no | Plugin API version the plugin needs, as `"MAJOR.MINOR"`; see [Plugin API versions](#plugin-api-versions) |
 | `tools_module` | string | no | Relative path to the module with `@register_tool_with_metadata` factories |
 | `oauth_module` | string | no | Relative path to the module defining `register_oauth_providers(settings, runtime_paths)` |
+| `memory_module` | string | no | Relative path to the module defining async `create_memory_backend(settings, runtime_paths)`; see [Memory backends](#memory-backends) |
 | `hooks_module` | string | no | Relative path to the module with `@hook` functions and `@automation` checks; when omitted, `tools_module` is scanned for them |
 | `routes_module` | string | no | Relative path to the module defining `router`, a FastAPI `APIRouter` served under `/api/plugins/<name>/`; see [HTTP routes](#http-routes) |
 | `lifecycle_module` | string | no | Relative path to the module defining `lifespan(lifecycle)`, the plugin's start and stop code; see [Plugin lifecycle](#plugin-lifecycle) |
@@ -1672,6 +1676,225 @@ A start or stop that raises or takes longer than 10 seconds logs `Plugin lifespa
 A lifecycle module that fails to import or defines no `lifespan` logs `Plugin lifecycle module failed to load; running no lifespan` with the reason, and `mindroom plugins check` fails on it.
 Either failure costs the plugin only its lifespan, and its tools, hooks, and routes keep working, except that a lifecycle module that fails to import also fails a module that imports it: MindRoom then skips the plugin when that is its tools or hooks module, and serves no routes when it is its routes module.
 A plugin with a lifecycle module states `"mindroom_plugin_api": "1.8"` in its manifest, so an older MindRoom skips it with a clear reason.
+
+## Memory backends
+
+A plugin can supply one provider for automatic recall, the existing `memory` tool, and eligible completed conversations.
+Select it as `plugin:<name>`, where `<name>` is the exact manifest name, not the path or module name.
+See [Choosing a backend](https://docs.mindroom.chat/memory/#choosing-a-backend) and [Memory scopes](https://docs.mindroom.chat/memory/#memory-scopes) for global, per-agent, and team selection.
+
+Declare `mindroom_plugin_api` and `memory_module` in `mindroom.plugin.json`:
+
+```json
+{
+  "name": "notes",
+  "mindroom_plugin_api": "1.67",
+  "memory_module": "memory.py"
+}
+```
+
+Enable and select it in `config.yaml`:
+
+```yaml
+plugins:
+  - path: ./plugins/notes
+    settings:
+      label: Notebook
+memory:
+  backend: plugin:notes
+```
+
+### Minimal provider
+
+This example keeps notes only in RAM and scopes them by agent name or configured team, so it shares an agent's notes across all its requesters and is not suitable for private agents.
+A team turn saves one note that either member can find through search.
+
+```python
+# memory.py
+from typing import Any
+from uuid import uuid4
+
+from mindroom.plugin_api import (
+    MemoryAddResult,
+    MemoryCallContext,
+    MemoryCapabilities,
+    MemoryEntrypointContext,
+    MemoryNotFoundError,
+    MemoryProvider,
+    MemoryResult,
+    MemorySearchOutcome,
+    RuntimePaths,
+)
+
+type Scope = tuple[str | tuple[str, ...], str | None]
+
+
+class Notes:
+    capabilities = MemoryCapabilities(stores_conversations=True)
+
+    def __init__(self, label: str) -> None:
+        self.context_label = label
+        self._notes: dict[str, tuple[Scope, str]] = {}
+
+    def _save(self, ctx: MemoryCallContext, content: str) -> None:
+        self._notes[uuid4().hex] = ((ctx.caller, ctx.team_name), content)
+
+    def _visible(self, ctx: MemoryCallContext, scope: Scope) -> bool:
+        if scope == (ctx.caller, ctx.team_name):
+            return True
+        caller, team_name = scope
+        team = ctx.config.teams.get(team_name) if team_name is not None else None
+        return team is not None and ctx.agent_name in team.agents and tuple(sorted(team.agents)) == caller
+
+    def _editable(self, ctx: MemoryCallContext, memory_id: str) -> tuple[Scope, str]:
+        note = self._notes.get(memory_id)
+        if note is None or not self._visible(ctx, note[0]):
+            raise MemoryNotFoundError(memory_id)
+        return note
+
+    async def add(self, ctx: MemoryCallContext, content: str, *, metadata: dict[str, Any] | None = None) -> MemoryAddResult:
+        self._save(ctx, content)
+        return MemoryAddResult("created")
+
+    async def search(
+        self, ctx: MemoryCallContext, query: str, *, limit: int, editable: bool = False, recall: bool = False
+    ) -> MemorySearchOutcome:
+        rows: list[MemoryResult] = [
+            {"id": memory_id, "memory": content}
+            for memory_id, (scope, content) in self._notes.items()
+            if self._visible(ctx, scope) and query.casefold() in content.casefold()
+        ][:limit]
+        for row in rows:
+            ctx.expose(row["id"])
+        return MemorySearchOutcome(rows)
+
+    async def list_all(self, ctx: MemoryCallContext, *, limit: int) -> list[MemoryResult]:
+        rows: list[MemoryResult] = [
+            {"id": memory_id, "memory": content}
+            for memory_id, (scope, content) in self._notes.items()
+            if scope == (ctx.caller, ctx.team_name)
+        ][:limit]
+        for row in rows:
+            ctx.expose(row["id"])
+        return rows
+
+    async def get(self, ctx: MemoryCallContext, memory_id: str) -> MemoryResult | None:
+        note = self._notes.get(memory_id)
+        if note is None or not self._visible(ctx, note[0]):
+            return None
+        ctx.expose(memory_id)
+        return {"id": memory_id, "memory": note[1]}
+
+    async def update(self, ctx: MemoryCallContext, memory_id: str, content: str) -> None:
+        scope, _ = self._editable(ctx, memory_id)
+        self._notes[memory_id] = (scope, content)
+
+    async def delete(self, ctx: MemoryCallContext, memory_id: str) -> None:
+        self._editable(ctx, memory_id)
+        del self._notes[memory_id]
+
+    async def store_conversation(self, ctx: MemoryCallContext, messages: list[dict[str, str]]) -> None:
+        if messages:
+            self._save(ctx, messages[-1]["content"])
+
+    async def load_entrypoint_context(self, ctx: MemoryCallContext) -> MemoryEntrypointContext:
+        return MemoryEntrypointContext()
+
+    async def aclose(self) -> None:
+        self._notes.clear()
+
+
+async def create_memory_backend(settings: dict[str, Any], runtime_paths: RuntimePaths) -> MemoryProvider:
+    return Notes(str(settings.get("label", "Notes")))
+```
+
+### Activation and reloads
+
+`create_memory_backend` receives the enabled entry's `plugins[].settings` and this runtime's `RuntimePaths`, in that order.
+Treat settings as read-only and never log or expose them as capabilities, errors, or tool output.
+Load dependencies, including sibling plugin modules, with module-level imports, and open connections in the async factory rather than at import time or in `lifespan`.
+Return a ready `MemoryProvider` instance safe for overlapping calls and clean up any partial initialization if the factory raises.
+A missing return or incomplete provider fails activation, even for an optional plugin selected as a backend.
+MindRoom opens each selected provider once for the serving runtime, even if multiple agents share it, and awaits `backend.aclose()` once no runtime or in-flight call uses it.
+
+`mindroom config validate` and `mindroom plugins check` import the declared module and check that the factory is async and accepts two positional arguments without calling it or checking connectivity.
+Every configured selector, including an overridden global choice, must name an enabled, compatible, loadable provider, even if its plugin is optional.
+MindRoom does not fall back to Mem0 or an empty store.
+If activation fails, MindRoom closes the providers already opened for the candidate, fails startup or rejects the reload, and leaves any running config and providers in place.
+Returning an invalid or incomplete provider signals a permanent contract error and stops startup retries.
+Factory exceptions, including `MemoryBackendUnavailableError`, are treated as transient and allow startup to retry.
+
+Changing just which providers are selected keeps the instances still selected, opens additions, and retires removals without re-importing plugin code or cancelling module tasks.
+A full plugin reload calls `create_memory_backend()` for the new generation before calling `aclose()` on the retiring instance.
+Allow both instances to be open briefly and avoid process-exclusive locks that would block the new instance.
+MindRoom [cancels tasks held by replaced modules](#live-development-hot-reload) at the switch; keep provider-owned resources on the instance and clean them up in `aclose()`.
+Calls already in flight finish on the old instance.
+A later operation pinned to a retired primary binding can use the same selector on the live primary for the same runtime paths, without changing the original caller or retrying work that already entered a provider.
+If that selector is no longer available, the operation fails rather than following a new default.
+Headless sessions, team runs, and workflows own and close separate provider instances even when they share imported code, without running plugin lifespans or borrowing a primary replacement.
+Workers do not activate memory providers.
+
+### Calls and results
+
+Each operation gets a fresh `MemoryCallContext`; `ctx.backend` is the full selector and `ctx.caller` is an agent name or, on a team save, a sorted tuple of member names.
+`ctx.operation` names the provider method being called, such as `search` (including automatic recall), `load_entrypoint_context`, or `store_conversation`.
+`ctx.team_name` is the configured team name supplied for a team save, not inferred from the roster, and is `None` for an agent's own operations, including member tools.
+Use `ctx.agent_name` for a solo caller and `ctx.identity`, `ctx.requester_id`, `ctx.room_id`, `ctx.thread_id`, and `ctx.session_id` for the supplied execution facts.
+The requester is not necessarily the calling agent, and absent facts are `None`, not values to infer from the session ID.
+Treat `ctx.config` and `ctx.runtime_paths` as read-only.
+
+`await ctx.query_room_state_events(room_id, event_type)` reads current Matrix state as a mapping of state keys to `RoomStateEvent` objects, with `{}` for a successful empty read, `None` if the read is unavailable, and a raised exception for transport failure.
+Use [`await ctx.query_room_state_snapshot(room_id, event_types)`](https://docs.mindroom.chat/hooks/#room-state-and-recent-messages) when several types must come from the same Matrix response.
+Headless calls have no Matrix reader, and other detached calls may lack one too.
+If your policy needs live state, deny the operation or report unavailability when you cannot establish that state rather than treating a missing reader as permission.
+
+All eight `MemoryProvider` operations are async, in addition to `aclose()`:
+
+| Operation | Contract |
+| --- | --- |
+| `add(ctx, content, *, metadata=None)` | Return `MemoryAddResult`; the provider owns duplicate and similarity checks |
+| `search(ctx, query, *, limit, editable=False, recall=False)` | Return `MemorySearchOutcome` with visible results in display order, filtered before `limit`; `editable=True` asks for results the caller can mutate and `recall=True` marks automatic recall |
+| `list_all(ctx, *, limit)` | Return up to `limit` visible `MemoryResult` rows |
+| `get(ctx, memory_id)` | Return a visible `MemoryResult` or `None` for a miss |
+| `update(ctx, memory_id, content)` | Replace the content of an editable record |
+| `delete(ctx, memory_id)` | Delete an editable record |
+| `store_conversation(ctx, messages)` | Process redacted `{"role": ..., "content": ...}` pairs for an eligible completed conversation, with the current prompt in the last user message; may return without storing anything |
+| `load_entrypoint_context(ctx)` | Return a reusable `MemoryEntrypointContext` for the session preamble |
+
+Supply `memory` in each display row and an `id` when the row is addressable.
+Core does not rerank or merge plugin results, and the provider must check mutation rights independently of read visibility.
+For `MemoryAddResult`, use `created` or `updated` when a write succeeds, `duplicate` when the memory was already present, and `similar` when no write occurred but there are possible matches.
+Return only safe, editable rows in `similar`; MindRoom does not run its own similarity search on a plugin add.
+
+Set `context_label` to label recalled notes in the prompt and declare capabilities with `MemoryCapabilities`, whose three flags default to `False`:
+
+| Flag | When enabled |
+| --- | --- |
+| `stores_conversations` | MindRoom hands eligible completed agent or configured team conversations to the provider |
+| `supports_entrypoint_context` | MindRoom loads reusable entrypoint context and can refresh it on compaction |
+| `supports_scope_hint` | The `memory` tool accepts a nonblank `scope` for `add`, `search`, and `list` and passes it as `ctx.scope` |
+
+`scope` is an advisory provider input, not an access grant, and the tool rejects it when unsupported.
+Implement unused optional methods as no-ops, returning `None` or `MemoryEntrypointContext()` as appropriate.
+
+An empty result or missing read is not a refusal; raise `MemoryNotFoundError(memory_id)` for a missing mutation target, `MemoryPolicyError()` to refuse access, and `MemoryBackendUnavailableError()` for an outage.
+The last two report `Memory access denied.` and `Memory backend unavailable.`, respectively; unexpected provider errors are reported as unavailable without their raw details.
+A refusal during automatic recall or entrypoint loading stops the reply before model dispatch, whereas a failed automatic save does not undo a delivered reply.
+Only put a safe partial-search notice in `MemorySearchOutcome.degraded_reason`, never a denial or a raw provider error.
+
+### Prompt reuse and reply references
+
+`search(..., recall=True)` supplies only turn-local context, including any degradation notice.
+Opt into `supports_entrypoint_context` only for stable, file-like text safe for every reuse of that conversation's cached preamble, and set a real `source_path` for nonempty text.
+Keep dynamic or audience-dependent material in recall, not the preamble.
+Turn-local placement does not erase replayed history, summaries, saved tool results, displayed progress, provider caches, or earlier replies, and a final transform cannot take back text already streamed or data already seen by the model.
+
+Call `ctx.expose(token)` for every contribution you return to a reply, including recall, search, list, get, and any similar rows returned by add.
+For an entrypoint, record a reference to the entire reusable source on each turn it is read, even if MindRoom keeps its previous copy in the preamble.
+`ctx.turn_id` matches the response hooks for the same turn, including team member calls and replies resumed after approval, and is `None` outside a turn.
+`ctx.exposures` returns an immutable tuple of contributions so far, `()` for an empty reply ledger, or `None` when there is no reply ledger.
+A deferred `store_conversation` receives the completed reply's frozen tuple, including contributions after approval, and `ctx.expose()` has no effect there or on detached calls.
+Use non-secret strings and see [Reply memory exposures](https://docs.mindroom.chat/hooks/#reply-memory-exposures) for the snapshots, approval retention, and delivered event ID.
 
 ## Event sources
 

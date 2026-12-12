@@ -151,6 +151,7 @@ if TYPE_CHECKING:
     )
     from mindroom.hooks.context import MessageEnvelope, ResponseDraft
     from mindroom.matrix.provenance import OutboundProvenance
+    from mindroom.memory.contracts import MemoryExposure
     from mindroom.response_lifecycle import ResponseHookService
     from mindroom.response_sources import ResponseSources
     from mindroom.streaming import (
@@ -470,6 +471,7 @@ class ResponseIdentity:
     # Set for a contact turn, whose answer is never shown.
     contact_turn: bool = False
     silent_schedule: dict[str, str] | None = None
+    _memory_exposures: list[MemoryExposure] = field(default_factory=list, compare=False, hash=False, repr=False)
 
 
 @dataclass(frozen=True)

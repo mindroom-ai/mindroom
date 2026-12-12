@@ -287,6 +287,14 @@ def test_slim_entry_point_import_contract(module: str) -> None:
     )
 
 
+def test_plugin_api_defers_memory_storage() -> None:
+    """Importing public memory contracts must not import the concrete adapters."""
+    _assert_probe_clean(
+        "mindroom.plugin_api",
+        ("mindroom.memory.file_backend", "mindroom.memory._mem0_backend", "mindroom.memory._backend"),
+    )
+
+
 def test_participation_state_has_no_framework_dependencies() -> None:
     """Using turn participation state must not load execution or provider integration."""
     _assert_probe_clean(

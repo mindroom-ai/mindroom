@@ -53,7 +53,7 @@ __all__ = [
 logger = get_logger(__name__)
 
 # The (major, minor) plugin API version `mindroom.plugin_api` exports; docs/plugins.md says when to bump it.
-PLUGIN_API_VERSION = (1, 66)
+PLUGIN_API_VERSION = (1, 67)
 _PLUGIN_API_PATTERN = re.compile(r"([0-9]+)\.([0-9]+)")
 PLUGIN_MANIFEST = "mindroom.plugin.json"
 # One DNS label, as a plugin origin's host takes its plugin's name and a label the plugin picks.
@@ -98,6 +98,7 @@ class _PluginManifest:
     tools_module: str | None
     hooks_module: str | None
     oauth_module: str | None
+    memory_module: str | None
     routes_module: str | None
     lifecycle_module: str | None
     origin_module: str | None
@@ -117,6 +118,7 @@ class PluginBase:
     tools_module_path: Path | None
     hooks_module_path: Path | None
     oauth_module_path: Path | None
+    memory_module_path: Path | None
     routes_module_path: Path | None
     lifecycle_module_path: Path | None
     origin_module_path: Path | None
@@ -390,6 +392,7 @@ def load_plugin_base(root: Path) -> PluginBase:
     tools_module_path = _resolve_module_path(root, manifest.tools_module, kind="tools")
     hooks_module_path = _resolve_module_path(root, manifest.hooks_module, kind="hooks")
     oauth_module_path = _resolve_module_path(root, manifest.oauth_module, kind="oauth")
+    memory_module_path = _resolve_module_path(root, manifest.memory_module, kind="memory")
     routes_module_path = _resolve_module_path(root, manifest.routes_module, kind="routes")
     lifecycle_module_path = _resolve_module_path(root, manifest.lifecycle_module, kind="lifecycle")
     origin_module_path = _resolve_module_path(root, manifest.origin_module, kind="origin")
@@ -403,6 +406,7 @@ def load_plugin_base(root: Path) -> PluginBase:
         tools_module_path=tools_module_path,
         hooks_module_path=hooks_module_path,
         oauth_module_path=oauth_module_path,
+        memory_module_path=memory_module_path,
         routes_module_path=routes_module_path,
         lifecycle_module_path=lifecycle_module_path,
         origin_module_path=origin_module_path,
@@ -448,6 +452,7 @@ def _parse_manifest(path: Path) -> _PluginManifest:
     tools_module = _manifest_module(data, "tools_module", path)
     hooks_module = _manifest_module(data, "hooks_module", path)
     oauth_module = _manifest_module(data, "oauth_module", path)
+    memory_module = _manifest_module(data, "memory_module", path)
     routes_module = _manifest_module(data, "routes_module", path)
     lifecycle_module = _manifest_module(data, "lifecycle_module", path)
     origin_module = _manifest_module(data, "origin_module", path)
@@ -486,6 +491,7 @@ def _parse_manifest(path: Path) -> _PluginManifest:
         tools_module=tools_module,
         hooks_module=hooks_module,
         oauth_module=oauth_module,
+        memory_module=memory_module,
         routes_module=routes_module,
         lifecycle_module=lifecycle_module,
         origin_module=origin_module,

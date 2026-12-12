@@ -9,6 +9,7 @@ import socket
 import sys
 import uuid
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from types import ModuleType
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, patch
@@ -32,6 +33,7 @@ from mindroom.tool_system.plugins import (
     config_plugins,
     dispose_plugins,
     prepare_plugins,
+    publish_plugins,
     refresh_plugins,
 )
 from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
@@ -790,3 +792,26 @@ async def test_a_websocket_that_cannot_close_holds_up_no_reload(
 
     assert sent == sent_by_reload
     assert ("stop", "demo", 1, "reload") in probe.events
+
+
+@pytest.mark.asyncio
+async def test_adopting_same_code_keeps_services_and_websockets(tmp_path: Path) -> None:
+    """A selector-only copy changes generation identity but replaces no module."""
+    probe = _probe()
+    _write(tmp_path, probe, "demo", routes=ROUTES)
+    _, lifespans = _lifespans(tmp_path, "demo")
+    await _publish(lifespans)
+    try:
+        copy = replace(lifespans._published)
+        publish_plugins(copy)
+        with (
+            patch.object(plugin_lifecycle, "stop_started_worker_services") as services,
+            patch.object(plugin_lifecycle, "_close_websockets") as sockets,
+        ):
+            await lifespans.apply_published()
+            services.assert_not_awaited()
+            sockets.assert_not_awaited()
+        assert lifespans._published is copy
+        assert len(probe.events) == 1
+    finally:
+        await lifespans.stop()

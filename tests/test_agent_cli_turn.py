@@ -58,6 +58,7 @@ from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message
+from mindroom.memory.contracts import MemoryExposure
 from mindroom.redaction import REDACTED
 from mindroom.run_metadata_keys import MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.run_storage import RunStorage
@@ -579,7 +580,12 @@ async def test_a_cli_approval_pause_records_its_run_and_that_run_s_model(tmp_pat
     catalog.store = create_agent_state_storage("helper", tmp_path)
     catalog.run = replace(catalog.run, model_name="run-model")
 
+    recall = MemoryExposure("plugin:notes", "recall")
+    exposures = [recall, recall]
+
     async def approve(paused):
+        exposures.clear()
+        assert paused.memory_exposures == (recall, recall)
         pauses.append((paused.session_id, paused.run_id, paused.runtime_model_name))
         requirement = paused.requirements[0]
         requirement.confirm()
@@ -590,6 +596,7 @@ async def test_a_cli_approval_pause_records_its_run_and_that_run_s_model(tmp_pat
         catalog.runtime_context,
         cli_approval_handler=approve,
         active_model_name="ambient-model",
+        _memory_exposures=exposures,
     )
     owner = live_turn_tools_for_test(
         CliTurnOwner(catalog.runtime_context.execution_identity, "turn", "run"),

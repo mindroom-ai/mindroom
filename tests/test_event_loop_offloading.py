@@ -33,6 +33,7 @@ from mindroom.memory.functions import MemoryPromptParts
 from mindroom.timing import DispatchPipelineTiming
 from tests.fakes.scripted_model import ScriptedModel
 from tests.history_helpers import replay_settings
+from tests.memory_test_support import memory_context
 from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 from tests.support.turn_mocks import install_model_providers, make_turn_context
 from tests.support.turn_preparation import prepare_agent_and_prompt_for_test
@@ -625,6 +626,37 @@ async def test_parallel_file_prompt_matches_sequential_output_and_bookkeeping(
 
 
 @pytest.mark.asyncio
+async def test_file_memory_entrypoint_cancellation_drains_the_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even a direct adapter call drains its scoped file read off the event loop."""
+    config = bind_runtime_paths(_prompt_preparation_config("file"), test_runtime_paths(tmp_path))
+    started, release = threading.Event(), threading.Event()
+    loop_thread = threading.get_ident()
+
+    def blocked_read(_scope: object) -> None:
+        assert threading.get_ident() != loop_thread
+        started.set()
+        assert release.wait(timeout=5)
+
+    monkeypatch.setattr(file_backend_module, "_load_scope_entrypoint_context", blocked_read)
+    task = asyncio.create_task(
+        FileMemoryBackend().load_entrypoint_context(memory_context(config, "general", "load_entrypoint_context")),
+    )
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        task.cancel()
+        await _assert_loop_heartbeats_while_pending(task)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_file_memory_keyword_search_runs_off_event_loop(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -650,9 +682,9 @@ async def test_file_memory_keyword_search_runs_off_event_loop(
         return []
 
     monkeypatch.setattr(file_backend_module, "_agent_keyword_results", gated_scan)
-    backend = FileMemoryBackend(runtime_paths)
+    backend = FileMemoryBackend()
     search_task = asyncio.get_running_loop().create_task(
-        backend.search("query", "general", config, limit=5),
+        backend.search(memory_context(config, "general", "search"), "query", limit=5),
     )
     await asyncio.to_thread(scan_started.wait, 5.0)
 

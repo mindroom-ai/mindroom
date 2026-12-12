@@ -963,6 +963,7 @@ class ResponseHookService:
         context = BeforeResponseContext(
             **self.hook_context.base_kwargs(EVENT_MESSAGE_BEFORE_RESPONSE, identity.correlation_id),
             turn_id=identity.turn_id,
+            memory_exposures=tuple(identity._memory_exposures),
             draft=draft,
         )
         return await emit_transform(self.hook_context.registry, EVENT_MESSAGE_BEFORE_RESPONSE, context)
@@ -986,6 +987,7 @@ class ResponseHookService:
         context = FinalResponseTransformContext(
             **self.hook_context.base_kwargs(EVENT_MESSAGE_FINAL_RESPONSE_TRANSFORM, identity.correlation_id),
             turn_id=identity.turn_id,
+            memory_exposures=tuple(identity._memory_exposures),
             draft=draft,
         )
         draft = await emit_final_response_transform(
@@ -1028,6 +1030,7 @@ class ResponseHookService:
         context = AfterResponseContext(
             **self.hook_context.base_kwargs(EVENT_MESSAGE_AFTER_RESPONSE, identity.correlation_id),
             turn_id=identity.turn_id,
+            memory_exposures=tuple(identity._memory_exposures),
             result=ResponseResult(
                 response_text=response_text,
                 response_event_id=response_event_id,

@@ -60,7 +60,7 @@ from mindroom.tool_system.worker_routing import (
 )
 from tests.fakes.knowledge import install_recording_refresh_scheduler
 from tests.knowledge_test_support import collection_meta
-from tests.memory_test_support import MockTeamConfig
+from tests.memory_test_support import MockTeamConfig, memory_context
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
 
 if TYPE_CHECKING:
@@ -2236,6 +2236,13 @@ async def test_file_backend_rejects_unstructured_entrypoint_path_ids(
 
 
 @pytest.mark.asyncio
+async def test_file_backend_ignores_empty_conversation(config: Config) -> None:
+    """A direct provider call with no messages stores nothing."""
+    await FileMemoryBackend().store_conversation(memory_context(config, "general", "store_conversation"), [])
+    assert await list_all_agent_memories("general", config) == []
+
+
+@pytest.mark.asyncio
 async def test_file_backend_store_conversation_memory_uses_agent_scope_only(
     config: Config,
 ) -> None:
@@ -2645,7 +2652,7 @@ async def test_agent_and_team_matches_rank_together_within_the_limit(config: Con
 async def test_file_backend_refuses_an_agent_without_file_memory(config: Config) -> None:
     """Only an agent on file memory gets a file-memory root, the one this backend reads and writes."""
     config.agents["general"].memory_backend = "mem0"
-    backend = FileMemoryBackend(runtime_paths=runtime_paths_for(config))
+    backend = FileMemoryBackend()
 
     with pytest.raises(ValueError, match="did not resolve a file-memory root"):
-        await backend.list_all("general", config, limit=5)
+        await backend.list_all(memory_context(config, "general", "list_all"), limit=5)

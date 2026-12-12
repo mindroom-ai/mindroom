@@ -789,10 +789,6 @@ exclude_also = [ '^\s*\.\.\.$' ]
   "emit",
   "hook",
 ]
-"mindroom.memory" = [
-  "refresh_agent_memory_search",
-  "write_scope_markdown_file",
-]
 "mindroom.plugin_api" = "*"
 "mindroom.plugin_http" = [
   "AgentWorkspace",

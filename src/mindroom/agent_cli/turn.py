@@ -940,6 +940,7 @@ class LiveTurnTools(TurnToolBridge):
                     },
                     runtime_model_name=self.catalog.run.model_name,
                     runtime_attachment_ids=retained_runtime_attachment_ids(runtime),
+                    memory_exposures=tuple(runtime._memory_exposures or ()),
                     response_text=presentation.final_text(),
                     tool_trace=tuple(presentation.tool_trace),
                     cli_call=CliApprovalCall(

@@ -137,7 +137,8 @@ from mindroom.providers.registry import build_model_provider
 from mindroom.response_admission import ResponseAdmissionGate, admitted_response_decision
 from mindroom.token_counting.counts import count
 from mindroom.token_counting.families import openai_model_counter
-from mindroom.tool_system.plugins import PluginGeneration, dispose_plugins
+from mindroom.tool_system.plugins import PluginGeneration, dispose_plugins, publish_plugins
+from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, build_tool_execution_identity
 from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.usage.stats import collect_admin_usage
@@ -145,6 +146,7 @@ from tests.access_schema_support import joined_members_response, refresh_members
 from tests.fakes.token_counter import fake_token_counter
 from tests.identity_helpers import entity_ids
 from tests.matrix_state_helpers import save_matrix_state
+from tests.memory_plugin_support import memory_provider, memory_turn, note_state
 from tests.providers.bare_adapter import bare_adapter
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.support.common import TEST_PASSWORD
@@ -4201,6 +4203,47 @@ async def test_call_stop_posts_transcript_to_validated_origin(
     else:
         retitle_thread.assert_not_called()
     await manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_plugin_call_memory_pins_before_origin_resolution_and_preserves_writeback(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Setup can straddle a publication; a refused reference must not suppress voice writeback."""
+    post, _ = _patch_call_writeback(monkeypatch)
+    async with memory_turn(tmp_path) as turn:
+        config = _config()
+        config.plugins = turn.config.plugins
+        config.agents["helper"].memory_backend = "plugin:notes"
+        publish_plugins(turn.plugins.generation)
+        client, bridge = _client(), FakeBridge()
+        client.room_get_state.return_value = _state_response(_remote_member_event(), _agent_call_state_event())
+        manager = _manager(client, bridge, tmp_path, config=config, tool_support=_origin_tool_support())
+
+        async def replace_config(*_args: object, **_kwargs: object) -> CallOriginContext:
+            manager._config = _config()
+            publish_plugins(PluginGeneration())
+            return _ORIGIN_CONTEXT
+
+        monkeypatch.setattr("mindroom.matrix_rtc.call_manager.resolve_call_origin_context", replace_config)
+        provider = memory_provider(turn.plugins)
+        provider.failure = RuntimeError("private detail")
+        with tool_runtime_context(None), capture_logs() as logs:
+            await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
+            await _talk_then_hang_up(manager, client, bridge)
+        await manager.shutdown()
+        post.assert_awaited_once()
+        [(action, ctx, _, _)] = provider.calls
+        assert action == "add"
+        assert ctx.config is config
+        client.room_get_state.return_value = note_state("at hangup")
+        state = await ctx.query_room_state_events(ctx.room_id, "notes")
+        assert state[""].content["note"] == "at hangup"
+        assert "private detail" not in str(logs)
+        [failure] = [entry for entry in logs if entry["event"] == "call_memory_reference_failed"]
+        assert failure["selector"] == "plugin:notes"
+        assert failure["operation"] == "add"
 
 
 @pytest.mark.asyncio

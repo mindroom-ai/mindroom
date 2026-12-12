@@ -20,11 +20,15 @@ from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState, chi
 from mindroom.event_journal.approval_calls import approval_arguments_digest
 from mindroom.llm.provider import TurnCompleted
 from mindroom.llm.runs import CHILD_CONTEXT_PEAK, RunRecord, RunStatus, ToolExecution
-from mindroom.response_turn import CompletedApprovalRun
+from mindroom.memory.contracts import MemoryExposure
+from mindroom.memory.functions import build_memory_prompt_parts
+from mindroom.response_turn import CompletedApprovalRun, paused_attempt_from_response
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY, RECEIVED_DELEGATIONS_KEY
 from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.approval_continuation_helpers import receipt_call_ids
 from tests.approval_resume_helpers import AGENT_RESUMES, AgentResume, CodeResume, resume_case, setup_case, setup_resume
+from tests.memory_plugin_support import memory_turn
 from tests.run_record_helpers import (
     PRODUCT,
     approved_call,
@@ -377,3 +381,19 @@ async def test_a_waiting_call_marked_confirmed_in_the_store_is_refused_even_when
     assert run.executed == []
     assert code.requests == []
     assert run.stored().status is RunStatus.paused
+
+
+async def test_native_pause_snapshots_memory_exposures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The native pause takes its own copy of this reply's contributions at suspension."""
+    run = await _setup_case(AGENT_RESUMES["run-approved"], tmp_path, monkeypatch)
+    async with memory_turn(tmp_path) as turn:
+        ledger: list[MemoryExposure] = []
+        with tool_runtime_context(replace(turn, _memory_exposures=ledger)):
+            await build_memory_prompt_parts("q", "general", turn.config, turn.runtime_paths)
+            paused = paused_attempt_from_response(run.paused, toolkit_owners={})
+            ledger.clear()
+        assert paused is not None
+        assert paused.memory_exposures == (MemoryExposure("plugin:notes", "recall"),)
+        standalone = paused_attempt_from_response(run.paused, toolkit_owners={})
+        assert standalone is not None
+        assert standalone.memory_exposures == ()

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -17,10 +17,12 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.memory import MemoryTools
 from mindroom.embeddings.errors import EmbedderRequestError, openai_embedder_error
 from mindroom.embeddings.ollama_embedder import OllamaEmbedder
-from mindroom.memory.functions import search_agent_memories
+from mindroom.memory.contracts import MemoryAddResult, MemoryBackendUnavailableError, MemoryPolicyError
+from mindroom.memory.functions import build_memory_prompt_parts, search_agent_memories
 from mindroom.memory.shared import MemoryNotFoundError, MemorySearchOutcome
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
+from tests.memory_plugin_support import memory_provider, memory_turn, note_state
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
 
 if TYPE_CHECKING:
@@ -87,7 +89,10 @@ class TestMemoryTools:
     @pytest.mark.usefixtures("similar_lookup")
     async def test_add_memory(self, tools: MemoryTools) -> None:
         """Test that add_memory stores content via add_agent_memory."""
-        with patch("mindroom.custom_tools.memory.add_agent_memory", new_callable=AsyncMock) as mock_add:
+        with patch(
+            "mindroom.custom_tools.memory.add_agent_memory",
+            return_value=MemoryAddResult("created"),
+        ) as mock_add:
             result = await tools.memory(action="add", content="The user prefers dark mode")
 
             mock_add.assert_called_once_with(
@@ -97,6 +102,7 @@ class TestMemoryTools:
                 tools._runtime_paths,
                 metadata={"source": "explicit_tool"},
                 execution_identity=None,
+                scope=None,
             )
             assert "Memorized" in result
             assert "dark mode" in result
@@ -271,6 +277,7 @@ class TestMemoryTools:
                 tools._runtime_paths,
                 limit=3,
                 execution_identity=None,
+                scope=None,
             )
             assert "Found 2 memory(ies)" in result
             assert "[id=abc-1]" in result
@@ -600,6 +607,10 @@ class TestMemoryTools:
             ({"action": "add", "content": "fact", "query": "q"}, "`query`"),
             ({"action": "add", "content": "fact", "memory_id": "m1"}, "`memory_id`"),
             ({"action": "add", "content": "fact", "limit": 5}, "`limit`"),
+            ({"action": "add", "content": "fact", "scope": "  "}, "`scope`"),
+            ({"action": "get", "memory_id": "m", "scope": "notes"}, "`scope` cannot be used"),
+            ({"action": "update", "memory_id": "m", "content": "x", "scope": "notes"}, "`scope` cannot be used"),
+            ({"action": "delete", "memory_id": "m", "scope": "notes"}, "`scope` cannot be used"),
             ({"action": "search"}, "`query` is required"),
             ({"action": "search", "query": "  "}, "`query` is required"),
             ({"action": "search", "query": "q", "content": "c"}, "`content`"),
@@ -654,6 +665,7 @@ class TestMemoryTools:
                 tools._runtime_paths,
                 limit=10,
                 execution_identity=None,
+                scope=None,
             )
             assert "All memories (3)" in result
             assert "[id=m1]" in result
@@ -852,3 +864,183 @@ class TestMemoryToolRegistration:
         assert meta.status.value == "available"
         assert meta.setup_type.value == "none"
         assert meta.category.value == "productivity"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        ("created", "Memorized: green tea"),
+        ("updated", "Updated memory: green tea"),
+        ("duplicate", "Memory already present."),
+        ("similar", "Similar memory found; nothing stored."),
+    ],
+)
+async def test_plugin_add_never_searches_and_reports_no_write_honestly(
+    tmp_path: Path,
+    status: Literal["created", "updated", "duplicate", "similar"],
+    expected: str,
+) -> None:
+    """The provider alone decides whether the requested write is safe or redundant."""
+    async with memory_turn(tmp_path, supports_scope_hint=True) as turn:
+        backend = memory_provider(turn.plugins)
+        backend.result = MemoryAddResult(status, ({"id": "s", "memory": "safe match"},) if status == "similar" else ())
+        tools = MemoryTools("general", turn.config, turn.runtime_paths)
+        result = await tools.memory("add", content="green tea", scope=" notes ")
+        [(operation, ctx, content, metadata)] = backend.calls
+        assert (operation, ctx.scope, content, metadata) == ("add", " notes ", "green tea", {"source": "explicit_tool"})
+        assert ctx.identity == turn.execution_identity
+        if status == "similar":
+            assert result.startswith(expected)
+            assert "[id=s] safe match" in result
+            assert "green tea" not in result
+        else:
+            assert result == expected
+
+
+@pytest.mark.asyncio
+async def test_plugin_add_limits_similar_matches(tmp_path: Path) -> None:
+    """A provider cannot flood the tool response with additional matches."""
+    async with memory_turn(tmp_path) as turn:
+        matches = tuple({"memory": f"match {i}"} for i in range(5))
+        memory_provider(turn.plugins).result = MemoryAddResult("similar", matches)
+        tools = MemoryTools("general", turn.config, turn.runtime_paths)
+        result = await tools.memory("add", content="green tea")
+        assert result.splitlines()[2:] == [
+            "Found 3 memory(ies):",
+            "1. [id=?] match 0",
+            "2. [id=?] match 1",
+            "3. [id=?] match 2",
+        ]
+
+
+@pytest.mark.asyncio
+async def test_plugin_matches_ignore_non_string_search_modes(tmp_path: Path) -> None:
+    """Unrecognized provider metadata must not hide otherwise usable matches."""
+    async with memory_turn(tmp_path) as turn:
+        backend = memory_provider(turn.plugins)
+        rows = [{"memory": "tea", "metadata": {"search_mode": mode}} for mode in ([], {})]
+        backend.result = MemoryAddResult("similar", tuple(rows))
+        backend.search = AsyncMock(return_value=MemorySearchOutcome(rows))
+        tools = MemoryTools("general", turn.config, turn.runtime_paths)
+        expected = ["1. [id=?] tea", "2. [id=?] tea"]
+        assert (await tools.memory("add", content="tea")).splitlines()[-2:] == expected
+        assert (await tools.memory("search", query="tea")).splitlines()[-2:] == expected
+
+
+@pytest.mark.asyncio
+async def test_malformed_plugin_add_result_reports_failure(tmp_path: Path) -> None:
+    """A missing add result is a provider failure, not a disabled-memory no-op."""
+    async with memory_turn(tmp_path) as turn:
+        memory_provider(turn.plugins).add = AsyncMock(return_value=None)
+        tools = MemoryTools("general", turn.config, turn.runtime_paths)
+        result = await tools.memory("add", content="green tea")
+        assert result == "Failed to store memory: Memory backend unavailable."
+
+
+@pytest.mark.asyncio
+async def test_memory_scope_rejected_before_lookup_and_disabled_add_is_not_a_write(tmp_path: Path) -> None:
+    """Neither a plugin without hints nor a built-in can silently broaden the requested scope."""
+    async with memory_turn(tmp_path) as turn:
+        backend = memory_provider(turn.plugins)
+        tools = MemoryTools("general", turn.config, turn.runtime_paths)
+        expected = "Error: this memory backend does not support scope."
+        assert await tools.memory("add", content="x", scope="local") == expected
+        assert await tools.memory("search", query="q", scope="local") == expected
+        assert await tools.memory("list", scope="local") == expected
+        assert not backend.calls
+        turn.config.memory.backend = "mem0"
+        with patch("mindroom.custom_tools.memory.search_agent_memories") as search:
+            assert await tools.memory("add", content="x", scope="local") == expected
+            search.assert_not_called()
+        turn.config.memory.backend = "none"
+        assert "nothing stored" in (await tools.memory("add", content="x")).lower()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("to_plugin", [True, False])
+async def test_scope_uses_the_dispatch_config_after_a_backend_change(tmp_path: Path, *, to_plugin: bool) -> None:
+    """Scope support follows the effective config, not the toolkit's original selection."""
+    async with memory_turn(tmp_path, supports_scope_hint=True) as turn:
+        file_config = turn.config.model_copy(deep=True)
+        file_config.agents["general"].memory_backend = "file"
+        original, live = (file_config, turn.config) if to_plugin else (turn.config, file_config)
+        tools = MemoryTools("general", original, turn.runtime_paths)
+        with patch.object(tools, "_live_policy_config", return_value=live) as policy:
+            results = [
+                await tools.memory("add", content="tea", scope="notes"),
+                await tools.memory("search", query="tea", scope="notes"),
+                await tools.memory("list", scope="notes"),
+            ]
+        assert policy.call_count == 3
+        calls = memory_provider(turn.plugins).calls
+        if to_plugin:
+            assert [op for op, *_ in calls] == ["add", "search", "list"]
+            assert all(ctx.config is live and ctx.scope == "notes" for _, ctx, *_ in calls)
+        else:
+            assert results == ["Error: this memory backend does not support scope."] * 3
+            assert not calls
+
+
+@pytest.mark.asyncio
+async def test_plugin_scope_rechecks_live_state_and_does_not_infer_credential_repairs(tmp_path: Path) -> None:
+    """Recall and explicit search read the same room independently."""
+    async with memory_turn(tmp_path, supports_scope_hint=True) as turn:
+        backend = memory_provider(turn.plugins)
+        backend.read_state = True
+        tools = MemoryTools("general", turn.config, turn.runtime_paths, turn.execution_identity)
+        with patch.object(turn.client, "room_get_state", side_effect=[note_state("old"), note_state("fresh")]):
+            await build_memory_prompt_parts("q", "general", turn.config, turn.runtime_paths)
+            backend.degraded = "embedder authentication failed (HTTP 401)"
+            result = await tools.memory("search", query="q", scope="notes", limit=2)
+        assert backend.degraded in result
+        assert "fresh" in result
+        assert "old" not in result
+        assert "credential" not in result
+        await tools.memory("list", scope="notes")
+        assert [(op, ctx.scope) for op, ctx, *_ in backend.calls] == [
+            ("recall", None),
+            ("search", "notes"),
+            ("list", "notes"),
+        ]
+        assert backend.calls[1][3:] == (2, False)
+        assert backend.calls[2][2] == 50
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kwargs", "prefix"),
+    [
+        ({"action": "add", "content": "private", "scope": "private"}, "store memory"),
+        ({"action": "search", "query": "private"}, "search memories"),
+        ({"action": "list"}, "list memories"),
+        ({"action": "get", "memory_id": "private"}, "get memory"),
+        ({"action": "update", "memory_id": "private", "content": "private"}, "update memory"),
+        ({"action": "delete", "memory_id": "private"}, "delete memory"),
+    ],
+)
+async def test_plugin_denial_and_outage_are_not_misses_or_credential_repairs(
+    tmp_path: Path,
+    kwargs: dict[str, str],
+    prefix: str,
+) -> None:
+    """Typed failures never pass through generic error classification or log arguments."""
+    async with memory_turn(tmp_path, supports_scope_hint=True) as turn:
+        backend = memory_provider(turn.plugins)
+        tools = MemoryTools("general", turn.config, turn.runtime_paths)
+        for failure in (MemoryPolicyError(), MemoryBackendUnavailableError(), RuntimeError("private")):
+            backend.failure = failure
+            with (
+                patch("mindroom.custom_tools.memory.logger") as log,
+                patch("mindroom.custom_tools.memory.classified_embedder_error") as classify,
+            ):
+                result = await tools.memory(**kwargs)  # type: ignore[arg-type]
+            detail = (
+                "Memory access denied." if isinstance(failure, MemoryPolicyError) else "Memory backend unavailable."
+            )
+            assert result == f"Failed to {prefix}: {detail}"
+            classify.assert_not_called()
+            log.warning.assert_called_once()
+            log.exception.assert_not_called()
+            assert "private" not in str(log.mock_calls)
+        assert [op for op, *_ in backend.calls] == [kwargs["action"]] * 3

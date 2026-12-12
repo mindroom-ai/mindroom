@@ -82,7 +82,7 @@ def team_scope(scope_user_id: str, runtime_paths: RuntimePaths) -> MemoryScope:
 
 
 def caller_memory_backend(config: Config, caller: str | Sequence[str]) -> MemoryBackend:
-    """Return an agent's memory backend, or a team's: file when all members use file, none when all use none, else mem0."""
+    """Resolve an agent or team's selector; only a mixture of built-ins defaults to Mem0."""
     if isinstance(caller, str):
         return memory_backend(config, caller)
     config.assert_team_agents_supported(list(caller))

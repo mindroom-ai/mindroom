@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import pytest
+from jsonschema import Draft202012Validator
 from pydantic import BaseModel, ValidationError
 
 from mindroom.config.main import Config, dashboard_config_schema
@@ -298,6 +299,16 @@ def test_every_authored_config_section_rejects_unknown_keys() -> None:
 
     assert schema["additionalProperties"] is False
     assert open_sections == []
+
+
+def test_dashboard_memory_selectors_publish_the_plugin_alternative() -> None:
+    """The global selector and agent override use the same plugin syntax."""
+    defs = dashboard_config_schema()["$defs"]
+    for model, field in (("MemoryConfig", "backend"), ("AgentConfig", "memory_backend")):
+        selector = Draft202012Validator(defs[model]["properties"][field])
+        assert selector.is_valid("plugin:demo")
+        assert not selector.is_valid("plugin:__headless__")
+        assert not selector.is_valid("plugin:demo!")
 
 
 def test_dashboard_schema_snapshot_is_current() -> None:

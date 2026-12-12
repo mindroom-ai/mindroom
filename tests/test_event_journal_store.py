@@ -6592,6 +6592,51 @@ class TestApprovalContinuations:
         assert saved is not None
         assert saved.continuation_count == advanced.continuation_count
 
+    async def test_memory_exposures_survive_reopen_and_chained_pause(
+        self,
+        journal_database: Callable[[], EventJournalStore],
+    ) -> None:
+        """Each pause replaces the complete prefix; an earlier span can never rewrite the next pause."""
+        alice = journal_database().principal("agent@alice")
+        await self.admit_sources(alice)
+        recall = ("plugin:notes", "recall")
+        read = ("plugin:notes", "read")
+        await paused_for_approval(alice, replace(self.continuation(), memory_exposures=(recall,)))
+        assert (await self.stored_context(alice))["memory_exposures"] == [["plugin:notes", "recall"]]
+        reopened = journal_database().principal("agent@alice")
+        claimed = await claim_continuation(reopened, "approval-1", runtime_generation="runtime-a")
+        assert claimed is not None
+        assert claimed.memory_exposures == (recall,)
+        checkpoint = reopened.approvals.checkpoint_memory_exposures
+        assert not await checkpoint(replace(claimed, claim_span_id="other"), (read,), "plugin:notes")
+        assert not await checkpoint(replace(claimed, generation=claimed.generation + 1), (read,), "plugin:notes")
+        bob = journal_database().principal("agent@bob")
+        assert not await bob.approvals.checkpoint_memory_exposures(claimed, (read,), "plugin:notes")
+        advanced = await advance_continuation(
+            reopened,
+            "approval-1",
+            claimant_generation=claimed.generation,
+            run_id="run-next",
+            session_id=claimed.session_id,
+            calls=claimed.calls,
+            memory_exposures=(recall, read, read),
+        )
+        assert advanced is not None
+        assert not await checkpoint(claimed, (read,), "plugin:notes")
+        saved = await journal_database().principal("agent@alice").approvals.approval_continuation("approval-1")
+        assert saved is not None
+        assert saved.memory_exposures == (recall, read, read)
+
+    async def test_legacy_continuation_has_no_memory_exposures(self, alice: PrincipalStore) -> None:
+        """No references are inferred from a legacy row's prompt or tool calls."""
+        await self.admit_sources(alice)
+        await paused_for_approval(alice, self.continuation())
+        assert "memory_exposures" not in await self.stored_context(alice)
+        loaded = await alice.approvals.approval_continuation("approval-1")
+        assert loaded is not None
+        assert loaded.memory_exposures == ()
+        assert loaded.memory_destination is None
+
     async def test_runtime_attachment_ids_survive_reopen_and_chained_pause(
         self,
         journal_database: Callable[[], EventJournalStore],

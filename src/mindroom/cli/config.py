@@ -986,14 +986,16 @@ def config_validate(
         raise typer.Exit(1)
 
     from mindroom.config.main import CONFIG_LOAD_USER_ERROR_TYPES  # noqa: PLC0415
+    from mindroom.tool_system.plugin_imports import PluginValidationError  # noqa: PLC0415
 
     try:
         config = load_config_quiet(runtime_paths=runtime_paths)
-    except CONFIG_LOAD_USER_ERROR_TYPES as exc:
+        automation_errors = automation_reference_issues(config, runtime_paths)
+    except (*CONFIG_LOAD_USER_ERROR_TYPES, PluginValidationError) as exc:
         format_validation_errors(exc, config_path)
         raise typer.Exit(1) from None
 
-    if automation_errors := automation_reference_issues(config, runtime_paths):
+    if automation_errors:
         console.print("[red]Issues found:[/red]")
         for error in automation_errors:
             print_literal("  ", error)

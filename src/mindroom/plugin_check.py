@@ -190,6 +190,7 @@ def _root_tests(plugin_root: Path) -> set[Path]:
         base.tools_module_path,
         base.hooks_module_path,
         base.oauth_module_path,
+        base.memory_module_path,
         base.routes_module_path,
         base.lifecycle_module_path,
         base.origin_module_path,

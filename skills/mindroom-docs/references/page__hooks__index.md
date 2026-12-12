@@ -622,8 +622,8 @@ All contexts include these fields:
 | --- | --- |
 | `MessageReceivedContext` | `envelope`, `suppress` |
 | `MessageEnrichContext`, `SystemEnrichContext` | `envelope`, `target_entity_name`, `target_member_names` (team members, or `None` for an agent) |
-| `BeforeResponseContext`, `FinalResponseTransformContext` | `draft` |
-| `AfterResponseContext` | `result`, `run` |
+| `BeforeResponseContext`, `FinalResponseTransformContext` | `draft`, `memory_exposures` |
+| `AfterResponseContext` | `result`, `run`, `memory_exposures` |
 | `CancelledResponseContext` | `info` with `envelope`, `visible_response_event_id`, `response_kind`, `failure_reason`; `run` |
 | `TurnPlanContext` | `envelope`, `agent_name`, `session_id`, `prompt`, `has_media`, `default_model_name`, `model_source`, `model_locked`, `default_agent_mode`, `mode_locked`, `available_models`, `available_tools`, `available_workflows`, `minimal_mode_available`, `prompt_cache_idle_estimate` (estimated from idle time, not an observed hit), `is_regeneration`, `is_rerun`, `rerun_of_event_id` |
 | `TurnLifecycleContext` | `envelope`, `outcome` (a `TurnOutcome` on `turn:ended`, otherwise `None`), `run`, `routing_metadata` (the winning plan's metadata keyed by plugin name, on `turn:ended` when available) |
@@ -652,6 +652,15 @@ Calls report false in [voice calls](https://docs.mindroom.chat/voice-calls/), [l
 The call a [pre-approved scheduled call](https://docs.mindroom.chat/scheduling/#pre-approved-tool-calls) stores also reports false, since its reply shows only `run_scheduled_call`.
 Direct workflow replies also report `shown=False` for their workflow start, since they show no tool trace.
 `chat_preview()` returns the call's arguments as that reply's tool trace previews them, with secrets redacted, each value and the whole preview capped by [`defaults.tool_trace_preview`](https://docs.mindroom.chat/configuration/agents/#defaults) (2,000 and 2,500 characters by default), or `None` when `shown` is false, so a plugin that mirrors tool activity elsewhere shows no more than the chat does.
+
+### Reply memory exposures
+
+In plugin API `1.67`, `BeforeResponseContext`, `FinalResponseTransformContext`, and `AfterResponseContext` expose `ctx.memory_exposures`, an immutable `tuple[MemoryExposure, ...]` captured at each hook dispatch, or `()` if none were recorded.
+Each `MemoryExposure` has a `backend` selector and an opaque `token` recorded by a [memory provider](https://docs.mindroom.chat/plugins/#prompt-reuse-and-reply-references).
+These are the contributions recorded for this reply, in recording order with repetitions preserved, not a deduplicated log of provenance for the reply text or its history.
+In `message:after_response`, `ctx.result.response_event_id` identifies the delivered message; for an edit it is the original visible event's ID, not the Matrix edit receipt.
+A reply that pauses for tool approval retains these references when it resumes, and MindRoom can store them in the approval continuation in plaintext until the continuation is deleted.
+Tokens must therefore be non-secret references, never memory text, credentials, or permission to read a record.
 
 ### Message objects
 
@@ -741,6 +750,10 @@ Without one, it returns a `{state_key: content}` dict for every event of that ty
 
 **`await ctx.query_room_state_events(room_id, event_type)`** returns `{state_key: RoomStateEvent}` for the current events of that type, `{}` if none match, or `None` if the state could not be read.
 Import `RoomStateEvent` from `mindroom.plugin_api`; its `sender` is the Matrix sender reported by the homeserver, not a value from `content`, and its `event_id` and `origin_server_ts` are optional.
+
+**`await ctx.query_room_state_snapshot(room_id, event_types)`** (plugin API `1.67`) reads several types from one Matrix state response and returns `{event_type: {state_key: RoomStateEvent}}`, including `{}` for each requested type with no events.
+Unlike the single-type reader, it rejects the entire response if any entry lacks a string type or a requested event has malformed fields or a duplicate `(type, state_key)`.
+An unavailable snapshot returns `None`; a steward retry reads the whole snapshot again, never combining two responses.
 
 **`await ctx.put_room_state(room_id, event_type, state_key, content)`** writes one room state event and returns `True` on success or `False` on a Matrix error.
 

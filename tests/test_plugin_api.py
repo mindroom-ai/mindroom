@@ -13,6 +13,7 @@ import hashlib
 import inspect
 import json
 import pkgutil
+from dataclasses import replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Literal, get_origin, get_type_hints
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -125,10 +126,23 @@ _EXPORTS = [
     "HookContext",
     "HookMatrixAdmin",
     "HookMessageSender",
+    "HookRoomStateEventsQuerier",
+    "HookRoomStateSnapshotQuerier",
     "Image",
     "JudgmentCompletedContext",
     "JudgmentSummary",
     "ManagedEntity",
+    "MemoryAddResult",
+    "MemoryBackendUnavailableError",
+    "MemoryCallContext",
+    "MemoryCapabilities",
+    "MemoryEntrypointContext",
+    "MemoryExposure",
+    "MemoryNotFoundError",
+    "MemoryPolicyError",
+    "MemoryProvider",
+    "MemoryResult",
+    "MemorySearchOutcome",
     "MessageEnrichContext",
     "MessageEnvelope",
     "MessageReceivedContext",
@@ -172,6 +186,7 @@ _EXPORTS = [
     "ToolBeforeCallContext",
     "ToolCategory",
     "ToolEnvironmentContext",
+    "ToolExecutionIdentity",
     "ToolExecutionTarget",
     "ToolFileAccess",
     "ToolManagedInitArg",
@@ -252,14 +267,15 @@ _EXPORTS = [
 _HOOK = "event_name, config, runtime_paths, correlation_id"
 _HOOK_HELPERS = (
     "plugin_name, settings, logger, runtime_started_at, message_sender, agent_message_snapshot_reader, matrix_admin, "
-    "room_state_querier, room_state_putter, turn_id, parent_turn_id, room_state_events_querier"
+    "room_state_querier, room_state_putter, turn_id, parent_turn_id, room_state_events_querier, "
+    "room_state_snapshot_querier"
 )
 _TOOL_HOOK = f"config, runtime_paths, correlation_id, *, event_name, {_HOOK_HELPERS}"
 
 # Each callable's parameter names and kinds, written as a signature without annotations or defaults.
 # A class lists its constructor parameters; underscore-prefixed ones are MindRoom's own wiring and are left out.
 _SIGNATURES = {
-    "AfterResponseContext": f"({_HOOK}, result, *, {_HOOK_HELPERS}, run)",
+    "AfterResponseContext": f"({_HOOK}, result, *, {_HOOK_HELPERS}, run, memory_exposures)",
     "AgentLifecycleContext": (
         f"({_HOOK}, entity_name, entity_type, rooms, matrix_user_id, joined_room_ids, stop_reason, *, {_HOOK_HELPERS})"
     ),
@@ -280,7 +296,7 @@ _SIGNATURES = {
     ),
     "AtlassianConnectionConfig": "(*, name, display_name, site_url, cloud_id, products, write, requester_scoped, client_config_service)",
     "Audio": "(*, id, url, filepath, content, format, mime_type, duration, sample_rate, channels, transcript, expires_at, metadata)",
-    "BeforeResponseContext": f"({_HOOK}, draft, *, {_HOOK_HELPERS})",
+    "BeforeResponseContext": f"({_HOOK}, draft, *, {_HOOK_HELPERS}, memory_exposures)",
     "CancelledResponseContext": f"({_HOOK}, info, *, {_HOOK_HELPERS}, run)",
     "CommandContext": (
         "(room_id, thread_id, sender_id, requester_id, event_id, command_name, args_text, raw_text, agent_name, "
@@ -326,13 +342,13 @@ _SIGNATURES = {
     "EventSourceNoticeReceipt": "(*, source_id, room_id, event_id, state, matrix_event_id, created_at, updated_at, retention_seconds)",
     "File": "(*, id, url, filepath, content, mime_type, file_type, filename, size, format, name, metadata)",
     "FinalResponseDraft": "(response_text, response_kind, envelope)",
-    "FinalResponseTransformContext": f"({_HOOK}, draft, *, {_HOOK_HELPERS})",
+    "FinalResponseTransformContext": f"({_HOOK}, draft, *, {_HOOK_HELPERS}, memory_exposures)",
     "FunctionDisableRule": "(setting, functions, when)",
     "GoogleWorkspaceConfig": "(*, name, display_name, client_config_service, allowed_hosted_domains, services)",
     "HelperResult": "(*, content, usage, stop_reason, fallback_model)",
     "HookBindings": (
         "(registry, registry_state, message_sender, matrix_admin, room_state_querier, room_state_putter, "
-        "agent_message_snapshot_reader, runtime_started_at, *, room_state_events_querier)"
+        "agent_message_snapshot_reader, runtime_started_at, *, room_state_events_querier, room_state_snapshot_querier)"
     ),
     "HookContext": f"({_HOOK}, *, {_HOOK_HELPERS})",
     "Image": "(*, id, url, filepath, content, format, mime_type, detail, original_prompt, revised_prompt, alt_text, metadata)",
@@ -343,6 +359,14 @@ _SIGNATURES = {
         "provider_calls)"
     ),
     "ManagedEntity": "(name, kind, display_name, tool_names)",
+    "MemoryAddResult": "(status, similar)",
+    "MemoryBackendUnavailableError": "()",
+    "MemoryCapabilities": "(stores_conversations, supports_entrypoint_context, supports_scope_hint)",
+    "MemoryEntrypointContext": "(source_path, text)",
+    "MemoryExposure": "(backend, token)",
+    "MemoryNotFoundError": "(memory_id)",
+    "MemoryPolicyError": "()",
+    "MemorySearchOutcome": "(results, degraded_reason)",
     "MessageEnrichContext": f"({_HOOK}, envelope, target_entity_name, target_member_names, *, {_HOOK_HELPERS})",
     "MessageEnvelope": (
         "(source_event_id, target, body, attachment_ids, mentioned_agents, agent_name, hook_source, "
@@ -530,10 +554,13 @@ _ANNOTATION_TYPES = [
     "Config",
     "EventSourceInactiveError",
     "EventSourceReceiptReadError",
+    "MemoryCallContext",
+    "MemoryResult",
     "OAuthConnectionRequired",
     "OAuthProviderError",
     "RuntimePaths",
     "ToolApprovalDecisionRefusedError",
+    "ToolExecutionIdentity",
     "ToolTraceEntry",
     "WorkerServiceError",
 ]
@@ -594,6 +621,28 @@ _SEND_MESSAGE = (
     "(self, room_id, text, *, thread_id, extra_content, trigger_dispatch, mentions, wake_mentioned, requester_id)"
 )
 _MEMBERS = {
+    "mindroom.plugin_api.MemoryProvider": {
+        "context_label": "property",
+        "capabilities": "property",
+        "add": "(self, ctx, content, *, metadata)",
+        "search": "(self, ctx, query, *, limit, editable, recall)",
+        "list_all": "(self, ctx, *, limit)",
+        "get": "(self, ctx, memory_id)",
+        "update": "(self, ctx, memory_id, content)",
+        "delete": "(self, ctx, memory_id)",
+        "store_conversation": "(self, ctx, messages)",
+        "load_entrypoint_context": "(self, ctx)",
+        "aclose": "(self)",
+    },
+    "mindroom.plugin_api.MemoryCallContext": {
+        "agent_name": "property",
+        "room_id": "property",
+        "thread_id": "property",
+        "query_room_state_events": "(self, room_id, event_type)",
+        "query_room_state_snapshot": "(self, room_id, event_types)",
+        "exposures": "property",
+        "expose": "(self, token)",
+    },
     "mindroom.plugin_api.ReactionReceivedContext": {"request_rerun": "(self, *, model_name)"},
     "mindroom.plugin_api.TurnRerunResult": {"accepted": "property"},
     "mindroom.plugin_api.HookContext": {
@@ -601,6 +650,7 @@ _MEMBERS = {
         "send_message": _SEND_MESSAGE,
         "query_room_state": "(self, room_id, event_type, state_key)",
         "query_room_state_events": "(self, room_id, event_type)",
+        "query_room_state_snapshot": "(self, room_id, event_types)",
         "get_latest_agent_message_snapshot": "(self, room_id, sender, *, thread_id)",
         "put_room_state": "(self, room_id, event_type, state_key, content)",
     },
@@ -788,6 +838,7 @@ _MANIFEST = {
     "mindroom_plugin_api": "1.0",
     "tools_module": "tools.py",
     "oauth_module": "oauth.py",
+    "memory_module": "memory.py",
     "hooks_module": "hooks.py",
     "routes_module": "routes.py",
     "lifecycle_module": "lifecycle.py",
@@ -866,7 +917,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 66), "9eaa6e24bec83509efea2cc08e10f8305078d763b6c41b10237792c686f970f5")
+_PINNED_VERSION = ((1, 67), "550576222cb69b798f58ad2ab20b1d08f2d6e1d5841b102cbc25b456d360939a")
 
 
 def _is_enum(obj: object) -> bool:
@@ -927,12 +978,82 @@ def test_report_tool_progress_only_forwards_to_an_active_reporter() -> None:
     assert reports == ["Processed 3 of 10 files"]
 
 
+@pytest.mark.asyncio
+async def test_memory_api_preserves_identity_and_records_opaque_tokens() -> None:
+    """Calls project only supplied facts, reread live state and record exposures in order when bound."""
+    identity = plugin_api.ToolExecutionIdentity("matrix", "writer", "@a:x", "!room:x", "$source", "$root", "session")
+    records: list[plugin_api.MemoryExposure] = []
+    reader = AsyncMock(side_effect=[{}, None, OSError("transport")])
+    ctx = plugin_api.MemoryCallContext(
+        backend="plugin:notes",
+        caller="writer",
+        config=MagicMock(),
+        runtime_paths=MagicMock(),
+        identity=identity,
+        operation="get",
+        session_id=identity.session_id,
+        requester_id=identity.requester_id,
+        scope=None,
+        room_state_events_querier=reader,
+        _exposures=records,
+    )
+    assert ctx.identity is identity
+    assert ctx.operation == "get"
+    assert (ctx.agent_name, ctx.team_name, ctx.room_id, ctx.thread_id) == ("writer", None, "!room:x", "$root")
+    assert replace(ctx, identity=replace(identity, resolved_thread_id=None)).thread_id == "$source"
+    assert await ctx.query_room_state_events("!room:x", "state") == {}
+    reader.assert_awaited_once_with("!room:x", "state")
+    assert await ctx.query_room_state_events("!room:x", "state") is None
+    with pytest.raises(OSError, match="transport"):
+        await ctx.query_room_state_events("!room:x", "state")
+    team = replace(ctx, caller=("editor", "writer"), team_name="research")
+    assert team.agent_name is None
+    assert team.team_name == "research"
+    assert ctx.exposures == ()
+    ctx.expose("ref-A")
+    first = ctx.exposures
+    team.expose("ref-A")
+    assert first == (plugin_api.MemoryExposure("plugin:notes", "ref-A"),)
+    assert ctx.exposures == team.exposures == first * 2
+    assert records == [plugin_api.MemoryExposure("plugin:notes", "ref-A")] * 2
+    assert "ref-A" not in repr(ctx)
+    assert ctx == replace(ctx, _exposures=None)
+    detached = replace(ctx, identity=None, room_state_events_querier=None, _exposures=None)
+    assert detached.room_id is detached.thread_id is detached.turn_id is detached.exposures is None
+    assert await detached.query_room_state_events("!room:x", "state") is None
+    detached.expose("ignored")
+    assert len(records) == 2
+
+
+def test_memory_api_safe_defaults() -> None:
+    """A provider opts into capabilities; typed failures disclose no provider details."""
+    assert plugin_api.MemoryCapabilities() == plugin_api.MemoryCapabilities(False, False, False)
+    assert plugin_api.MemoryAddResult("created").similar == ()
+    assert str(plugin_api.MemoryPolicyError()) == "Memory access denied."
+    assert str(plugin_api.MemoryBackendUnavailableError()) == "Memory backend unavailable."
+
+
 def test_observability_fields_preserve_positional_hook_construction() -> None:
     """Existing hook contexts accept the same positional arguments, without a telemetry value."""
     config, paths = MagicMock(), MagicMock()
     envelope = MagicMock(spec=plugin_api.MessageEnvelope)
     result = plugin_api.ResponseResult("Reply", "$reply", "sent", "ai", envelope)
     after = plugin_api.AfterResponseContext(plugin_api.EVENT_MESSAGE_AFTER_RESPONSE, config, paths, "corr", result)
+    before = plugin_api.BeforeResponseContext(
+        plugin_api.EVENT_MESSAGE_BEFORE_RESPONSE,
+        config,
+        paths,
+        "corr",
+        MagicMock(),
+    )
+    final = plugin_api.FinalResponseTransformContext(
+        plugin_api.EVENT_MESSAGE_FINAL_RESPONSE_TRANSFORM,
+        config,
+        paths,
+        "corr",
+        MagicMock(),
+    )
+    assert before.memory_exposures == final.memory_exposures == after.memory_exposures == ()
     cancelled = plugin_api.CancelledResponseContext(
         plugin_api.EVENT_MESSAGE_CANCELLED,
         config,
@@ -1029,6 +1150,7 @@ def test_each_documented_manifest_field_is_read(tmp_path: Path) -> None:
     modules = (
         plugin.tools_module_path,
         plugin.oauth_module_path,
+        plugin.memory_module_path,
         plugin.hooks_module_path,
         plugin.routes_module_path,
         plugin.lifecycle_module_path,
