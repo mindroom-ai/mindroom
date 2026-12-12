@@ -21,7 +21,14 @@ from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.custom_tools.polls import PollsTools
 from mindroom.custom_tools.room_read_history import read_room_history_window
 from mindroom.matrix.client_visible_messages import RawRoomEventResponse
-from mindroom.matrix.event_types import STABLE_POLL_START_TYPE, UNSTABLE_POLL_END_TYPE, UNSTABLE_POLL_RESPONSE_TYPE
+from mindroom.matrix.event_types import (
+    STABLE_POLL_END_TYPE,
+    STABLE_POLL_RESPONSE_TYPE,
+    STABLE_POLL_START_TYPE,
+    UNSTABLE_POLL_END_TYPE,
+    UNSTABLE_POLL_RESPONSE_TYPE,
+    UNSTABLE_POLL_START_TYPE,
+)
 from mindroom.matrix.polls import (
     PollKind,
     PollStart,
@@ -188,7 +195,7 @@ async def test_create_stamps_requester_and_thread_fallback(room: _Room) -> None:
         "m.in_reply_to": {"event_id": "$latest"},
     }
     assert [answer["id"] for answer in content[kind]["answers"]] == [answer["id"] for answer in result["answers"]]
-    assert room.reads == ["state", "m.room.encryption"]
+    assert room.reads == ["state", "m.room.power_levels", "m.room.create", "m.room.encryption"]
 
 
 @pytest.mark.parametrize("visibility", ["joined", "invited"])
@@ -284,11 +291,10 @@ async def test_get_paginates_and_decrypts_before_tally(room: _Room, draft: PollS
     assert "m.room.power_levels" not in room.reads  # Root sender's end needs no current powers.
 
 
-async def test_edit_keeps_exact_stable_namespace_and_ids(room: _Room, draft: PollStart) -> None:
+async def test_edit_keeps_exact_stable_namespace_and_ids(room: _Room, stable_content: dict[str, Any]) -> None:
     """Use the root's event type, not the default unstable start, when replacing a poll."""
-    stable = replace(draft, event_type=STABLE_POLL_START_TYPE)
-    content = {**build_poll_start_content(stable), ACTING_REQUESTER_KEY: _ALICE}
-    room.root = wire_event(_POLL, content, event_type=stable.event_type, sender=room.bot)
+    content = {**stable_content, ACTING_REQUESTER_KEY: _ALICE}
+    room.root = wire_event(_POLL, content, event_type=STABLE_POLL_START_TYPE, sender=room.bot)
     result = await room.run(
         "edit",
         question="Dinner?",
@@ -299,10 +305,45 @@ async def test_edit_keeps_exact_stable_namespace_and_ids(room: _Room, draft: Pol
     [(event_type, edit)] = room.sent
     assert event_type == STABLE_POLL_START_TYPE
     assert edit["m.relates_to"] == {"rel_type": "m.replace", "event_id": _POLL}
-    new = edit["m.new_content"][event_type]
-    assert new["kind"] == "m.poll.undisclosed"
-    assert [a["id"] for a in new["answers"]] == ["a", "b"]
-    assert "m.room.power_levels" not in room.reads
+    new = edit["m.new_content"]["m.poll"]
+    assert new["kind"] == "m.undisclosed"
+    assert new["question"] == {"m.text": [{"body": "Dinner?"}]}
+    assert new["answers"] == [
+        {"m.id": "a", "m.text": [{"body": "Pie"}]},
+        {"m.id": "b", "m.text": [{"body": "Tacos"}]},
+    ]
+    assert room.reads.count("m.room.power_levels") == 1
+
+
+async def test_get_and_close_standard_name_poll(room: _Room, stable_content: dict[str, Any]) -> None:
+    """Tally a literal MSC3381 ballot and emit the matching end format."""
+    room.root = wire_event(
+        _POLL,
+        {**stable_content, ACTING_REQUESTER_KEY: _ALICE},
+        event_type=STABLE_POLL_START_TYPE,
+        sender=room.bot,
+    )
+    relation = {"rel_type": "m.reference", "event_id": _POLL}
+    room.pages = [
+        [
+            wire_event(
+                "$vote",
+                {"m.relates_to": relation, "m.selections": ["b"]},
+                event_type=STABLE_POLL_RESPONSE_TYPE,
+                ts=14,
+            ),
+        ],
+    ]
+    result = await room.run("get")
+    assert result["counts"] == {"a": 0, "b": 1, "c": 0}
+    assert result["total_voters"] == 1
+    assert (await room.run("close"))["status"] == "ok"
+    [(event_type, content)] = room.sent
+    assert event_type == STABLE_POLL_END_TYPE
+    assert content["m.relates_to"] == relation
+    assert content["m.text"] == [{"body": "Poll closed."}]
+    assert UNSTABLE_POLL_END_TYPE not in content
+    assert STABLE_POLL_END_TYPE not in content
 
 
 @pytest.mark.parametrize("unreadable", [False, True], ids=["retraction", "undecryptable-edit"])
@@ -481,10 +522,64 @@ async def test_v12_creator_moderation_and_idempotent_refusal(room: _Room, draft:
     assert len(room.sent) == 1
 
 
-async def test_close_fails_when_power_is_unreadable_even_for_owner(room: _Room) -> None:
-    """The poll sender alone is not sufficient to bypass an unavailable state read."""
+@pytest.mark.parametrize("action", ["create", "edit", "close"])
+async def test_poll_write_fails_when_power_is_unreadable(
+    room: _Room,
+    action: Literal["create", "edit", "close"],
+) -> None:
+    """An unavailable power-level read never authorizes sending a poll event."""
     room.powers = None
-    assert "power levels" in (await room.run("close"))["message"]
+    kwargs = {"question": "Q?", "answers": ["A", "B"]} if action != "close" else {}
+    assert "power levels" in (await room.run(action, **kwargs))["message"]
+    assert not room.sent
+
+
+@pytest.mark.parametrize(
+    ("action", "event_type"),
+    [("create", UNSTABLE_POLL_START_TYPE), ("edit", STABLE_POLL_START_TYPE), ("close", STABLE_POLL_END_TYPE)],
+)
+async def test_poll_write_requires_both_actors_to_meet_event_send_level(
+    room: _Room,
+    stable_content: dict[str, Any],
+    action: Literal["create", "edit", "close"],
+    event_type: str,
+) -> None:
+    """Even the original requester needs send power, for the exact event type being written."""
+    room.root = wire_event(
+        _POLL,
+        {**stable_content, ACTING_REQUESTER_KEY: _ALICE},
+        event_type=STABLE_POLL_START_TYPE,
+        sender=room.bot,
+    )
+    kwargs = {"question": "Q?", "answers": ["A", "B"]} if action != "close" else {}
+    room.powers = {"events": {event_type: 50}, "users": {room.bot: 50}}
+    denied = await room.run(action, **kwargs)
+    assert denied["status"] == "error"
+    assert denied["message"] == f"Requester lacks permission to send {event_type} in this room."
+
+    room.powers["users"] = {_ALICE: 50}
+    denied = await room.run(action, **kwargs)
+    assert denied["status"] == "error"
+    assert denied["message"] == f"The sending account lacks permission to send {event_type} in this room."
+
+    room.powers["users"][room.bot] = 50
+    room.powers["events"][event_type] = None
+    assert "power levels" in (await room.run(action, **kwargs))["message"]
+    assert not room.sent
+
+    room.powers["events"][event_type] = 50
+    assert (await room.run(action, **kwargs))["status"] == "ok"
+    assert [wire_type for wire_type, _ in room.sent] == [event_type]
+
+
+async def test_encrypted_poll_requires_requester_power_for_encrypted_envelope(room: _Room) -> None:
+    """The logical start type being allowed does not let the requester bypass the encrypted send threshold."""
+    room.encrypted = True
+    room.context.client.rooms[room.context.room_id].encrypted = True
+    room.powers = {"events": {"m.room.encrypted": 50}, "users": {room.bot: 50}}
+    denied = await room.run("create", thread_id="room", question="Q?", answers=["A", "B"])
+    assert denied["status"] == "error"
+    assert denied["message"] == "Requester lacks permission to send m.room.encrypted in this room."
     assert not room.sent
 
 

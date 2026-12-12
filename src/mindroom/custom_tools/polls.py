@@ -34,6 +34,8 @@ from mindroom.matrix.conversation_hydration import readable_event
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.event_types import (
     POLL_EVENT_TYPES,
+    STABLE_POLL_END_TYPE,
+    STABLE_POLL_START_TYPE,
     UNSTABLE_POLL_END_TYPE,
     UNSTABLE_POLL_START_TYPE,
     is_poll_end_type,
@@ -84,16 +86,19 @@ class _PollToolError(Exception):
 
 
 @dataclass(frozen=True, slots=True)
-class _RedactionPower:
+class _PollPower:
     levels: Mapping[str, object]
     creators: frozenset[str]
-    required: int
+    redact_level: int | None
 
-    def allows(self, sender: str) -> bool:
-        return user_power_level(self.levels, sender, self.creators) >= self.required
+    def level(self, sender: str) -> float:
+        return user_power_level(self.levels, sender, self.creators)
+
+    def allows_redaction(self, sender: str) -> bool:
+        return self.redact_level is not None and self.level(sender) >= self.redact_level
 
 
-async def _read_redaction_power(client: nio.AsyncClient, room_id: str) -> _RedactionPower | None:
+async def _read_poll_power(client: nio.AsyncClient, room_id: str) -> _PollPower | None:
     try:
         response = await client.room_get_state_event(room_id, "m.room.power_levels")
         if not isinstance(response, nio.RoomGetStateEventResponse) or not isinstance(response.content, dict):
@@ -102,10 +107,9 @@ async def _read_redaction_power(client: nio.AsyncClient, room_id: str) -> _Redac
         send = send_power_level(levels, _REDACTION)
         # A missing redact threshold defaults to 50, not events_default. Parse it with the same Matrix level rules.
         redact = send_power_level({"events_default": levels.get("redact", 50)}, _REDACTION)
-        if send is None or redact is None:
-            return None
+        redact_level = max(send, redact) if send is not None and redact is not None else None
         creators = await read_room_creators(client, room_id)
-        return None if creators is None else _RedactionPower(levels, creators, max(send, redact))
+        return None if creators is None else _PollPower(levels, creators, redact_level)
     except _MATRIX_READ_ERRORS:
         return None
 
@@ -211,7 +215,7 @@ async def _read_relations(
 class _LoadedPoll:
     root: PollRelationEvent
     state: PollState
-    power: _RedactionPower | None
+    power: _PollPower | None
 
 
 async def _load_poll(
@@ -219,7 +223,7 @@ async def _load_poll(
     room_id: str,
     event_id: str,
     *,
-    closing: bool,
+    action: str,
 ) -> _LoadedPoll | str:
     client = context.client
     try:
@@ -246,8 +250,9 @@ async def _load_poll(
     if not await window.allows_raw_event(source):
         return "Poll is outside the requester's readable room history."
     relations = await _read_relations(client, room_id, root, window)
-    needs_power = closing or any(end.sender != root.sender for end in relations.ends)
-    power = await _read_redaction_power(client, room_id) if needs_power else None
+    needs_redaction = action == "close" or any(end.sender != root.sender for end in relations.ends)
+    power = await _read_poll_power(client, room_id) if action != "get" or needs_redaction else None
+    redaction_readable = power is not None and power.redact_level is not None
     return _LoadedPoll(
         root,
         derive_poll_state(
@@ -255,10 +260,10 @@ async def _load_poll(
             relations.edits,
             relations.responses,
             relations.ends,
-            may_close=lambda sender: sender == root.sender or (power is not None and power.allows(sender)),
+            may_close=lambda sender: sender == root.sender or (power is not None and power.allows_redaction(sender)),
             unreadable_count=relations.unreadable_count,
             unreadable_edit=relations.unreadable_edit,
-            complete=relations.complete and (not needs_power or power is not None),
+            complete=relations.complete and (not needs_redaction or redaction_readable),
         ),
         power,
     )
@@ -316,14 +321,28 @@ def _get_fields(poll: _LoadedPoll) -> dict[str, object]:
     return result
 
 
+def _require_send_power(context: ToolRuntimeContext, power: _PollPower | None, event_type: str) -> None:
+    if power is None or (required := send_power_level(power.levels, event_type)) is None:
+        msg = "Cannot safely send a poll: required room power levels are unavailable."
+        raise _PollToolError(msg)
+    if context.requester_id and power.level(context.requester_id) < required:
+        msg = f"Requester lacks permission to send {event_type} in this room."
+        raise _PollToolError(msg)
+    if power.level(context.client.user_id) < required:
+        msg = f"The sending account lacks permission to send {event_type} in this room."
+        raise _PollToolError(msg)
+
+
 async def _send_poll_event(
     context: ToolRuntimeContext,
     room_id: str,
     event_type: str,
     content: dict[str, object],
     *,
+    power: _PollPower | None,
     acting_requester: str | None = None,
 ) -> str:
+    _require_send_power(context, power, event_type)
     client = context.client
     provenance = TurnOutput(context.turn_restrictions, acting_requester=acting_requester)
     try:
@@ -335,6 +354,9 @@ async def _send_poll_event(
     if not isinstance(encrypted, bool) or (encrypted and (room is None or not room.encrypted)):
         msg = "Cannot safely send a poll: room encryption is unavailable or unverified."
         raise ValueError(msg)
+    if encrypted:
+        # Matrix checks the outer event type, so both actors must also be allowed to send the envelope.
+        _require_send_power(context, power, "m.room.encrypted")
     if not fits_one_event(
         client,
         room_id,
@@ -406,6 +428,7 @@ async def _create_poll(
         room_id,
         draft.event_type,
         content,
+        power=await _read_poll_power(context.client, room_id),
         acting_requester=context.requester_id or None,
     )
     return {"event_id": event_id, "thread_id": thread_id, "answers": [asdict(answer) for answer in draft.answers]}
@@ -418,7 +441,7 @@ def _is_acting_requester(context: ToolRuntimeContext, root: PollRelationEvent, r
     )
 
 
-async def _require_edit_allowed(context: ToolRuntimeContext, room_id: str, poll: _LoadedPoll) -> None:
+def _require_edit_allowed(context: ToolRuntimeContext, poll: _LoadedPoll) -> None:
     state = poll.state
     if (
         poll.root.sender != context.client.user_id
@@ -431,11 +454,14 @@ async def _require_edit_allowed(context: ToolRuntimeContext, room_id: str, poll:
         msg = "Only the poll sender can edit a fully readable, open poll with no responses."
         raise ValueError(msg)
     requester = context.requester_id
-    if requester and requester != context.client.user_id and not _is_acting_requester(context, poll.root, requester):
-        power = poll.power or await _read_redaction_power(context.client, room_id)
-        if power is None or not power.allows(requester):
-            msg = "Requester is not authorized to edit this poll."
-            raise ValueError(msg)
+    if (
+        requester
+        and requester != context.client.user_id
+        and not _is_acting_requester(context, poll.root, requester)
+        and (poll.power is None or not poll.power.allows_redaction(requester))
+    ):
+        msg = "Requester is not authorized to edit this poll."
+        raise ValueError(msg)
 
 
 def _require_close_allowed(context: ToolRuntimeContext, poll: _LoadedPoll) -> None:
@@ -447,14 +473,14 @@ def _require_close_allowed(context: ToolRuntimeContext, poll: _LoadedPoll) -> No
         msg = "Poll is already closed."
         raise ValueError(msg)
     client_id, requester = context.client.user_id, context.requester_id
-    if client_id != poll.root.sender and not power.allows(client_id):
+    if client_id != poll.root.sender and not power.allows_redaction(client_id):
         msg = "The sending account is not authorized to close this poll."
         raise ValueError(msg)
     if (
         requester
         and requester not in {client_id, poll.root.sender}
         and not _is_acting_requester(context, poll.root, requester)
-        and not power.allows(requester)
+        and not power.allows_redaction(requester)
     ):
         msg = "Requester is not authorized to close this poll."
         raise ValueError(msg)
@@ -564,16 +590,21 @@ class PollsTools(Toolkit):
         ):
             msg = "event_id must be a Matrix poll start event ID."
             raise _PollToolError(msg)
-        poll = await _load_poll(context, room_id, event_id, closing=action == "close")
+        poll = await _load_poll(context, room_id, event_id, action=action)
         if isinstance(poll, str):
             raise _PollToolError(poll)
         if action == "get":
             return _get_fields(poll)
         if action == "edit":
-            await _require_edit_allowed(context, room_id, poll)
+            _require_edit_allowed(context, poll)
             draft = _poll_draft(question, answers, kind, max_selections, original=poll.state.start)
-            sent = await _send_poll_event(context, room_id, draft.event_type, build_poll_edit_content(event_id, draft))
+            event_type = draft.event_type
+            content = build_poll_edit_content(event_id, draft)
         else:
             _require_close_allowed(context, poll)
-            sent = await _send_poll_event(context, room_id, UNSTABLE_POLL_END_TYPE, build_poll_end_content(event_id))
+            event_type = (
+                STABLE_POLL_END_TYPE if poll.root.event_type == STABLE_POLL_START_TYPE else UNSTABLE_POLL_END_TYPE
+            )
+            content = build_poll_end_content(event_id, event_type=event_type)
+        sent = await _send_poll_event(context, room_id, event_type, content, power=poll.power)
         return {"event_id": sent, "poll_event_id": event_id}

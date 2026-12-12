@@ -76,9 +76,10 @@ PAGE_CONTENT_BUDGET_BYTES = 16 * 1024 * 1024
 # walked before the Tuwunel fork served recursive relations whole and in order
 # (v1.9.4-mindroom.17) back the ordinary edits that older paging dropped.
 #
-# The room walk has been version 1 since walks had versions.
-_THREAD_WALK_VERSION = 2
-_ROOM_WALK_VERSION = 1
+# Native poll starts are visible history. Walk rooms and threads again once
+# so markers from walks that skipped polls cannot certify complete context.
+_THREAD_WALK_VERSION = 3
+_ROOM_WALK_VERSION = 2
 
 # What the loaded rows of one page may decode to, estimated before decoding.
 # Prose decodes to about its stored size, but every JSON value becomes a Python

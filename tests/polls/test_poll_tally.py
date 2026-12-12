@@ -79,11 +79,12 @@ def test_latest_same_sender_valid_edit_and_earliest_authorized_end(root: PollRel
         )
 
     end_content = build_poll_end_content(root.event_id)
+    stable_end_content = build_poll_end_content(root.event_id, event_type=STABLE_POLL_END_TYPE)
     ends = [
         PollRelationEvent("$late", root.sender, 20, UNSTABLE_POLL_END_TYPE, end_content),
-        PollRelationEvent("$ignored", "outsider", 11, STABLE_POLL_END_TYPE, end_content),
+        PollRelationEvent("$ignored", "outsider", 11, STABLE_POLL_END_TYPE, stable_end_content),
         PollRelationEvent("$z", root.sender, 14, UNSTABLE_POLL_END_TYPE, end_content),
-        PollRelationEvent("$a", "moderator", 14, STABLE_POLL_END_TYPE, end_content),
+        PollRelationEvent("$a", "moderator", 14, STABLE_POLL_END_TYPE, stable_end_content),
     ]
     edits = [
         editing("$b", "Winning edit"),
@@ -105,8 +106,8 @@ def test_latest_same_sender_valid_edit_and_earliest_authorized_end(root: PollRel
     assert tally.start.question == "Winning edit"
     assert tally.start.kind is PollKind.UNDISCLOSED
     assert (tally.ended, tally.end_ts, tally.end_event_id) == (True, 14, "$a")
-    assert tally.counts == {"a": 1, "b": 1, "c": 0}
-    assert tally.winner_ids == ("a", "b")
+    assert tally.counts == {"a": 1, "b": 0, "c": 0}
+    assert tally.winner_ids == ("a",)
     assert tally.total_voters == 1
     assert tally.show_results
     assert (tally.unreadable_count, tally.unreadable_edit, tally.complete) == (3, True, False)

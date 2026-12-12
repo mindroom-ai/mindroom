@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import nio
 import pytest
 
 from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.matrix.event_info import EventInfo
-from mindroom.matrix.event_types import POLL_EVENT_TYPES, POLL_START_EVENT_TYPES
+from mindroom.matrix.event_types import POLL_EVENT_TYPES, POLL_START_EVENT_TYPES, STABLE_POLL_START_TYPE
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.matrix.polls import PollStart, build_poll_start_content
 from tests.polls.conftest import wire_event
+
+if TYPE_CHECKING:
+    from typing import Any
 
 
 @pytest.mark.parametrize("provenance", list(nio.TimelineEventProvenance))
@@ -18,13 +23,14 @@ from tests.polls.conftest import wire_event
 @pytest.mark.parametrize("event_type", POLL_EVENT_TYPES)
 def test_only_start_events_admit_context(
     draft: PollStart,
+    stable_content: dict[str, Any],
     provenance: nio.TimelineEventProvenance,
     decrypted: bool,
     event_type: str,
 ) -> None:
     """A poll, even if addressed to this agent, is never a turn trigger."""
     bot = "@mindroom_general:example.org"
-    content = build_poll_start_content(draft)
+    content = stable_content if event_type == STABLE_POLL_START_TYPE else build_poll_start_content(draft)
     content["m.mentions"] = {"user_ids": [bot]}
     content["m.relates_to"] = {"rel_type": "m.thread", "event_id": "$parent"}
     raw = wire_event("$poll", content, event_type=event_type)

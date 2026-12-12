@@ -9,8 +9,8 @@ from secrets import token_hex
 from typing import TYPE_CHECKING
 
 from mindroom.matrix.event_types import (
-    POLL_RESPONSE_EVENT_TYPES,
-    POLL_START_EVENT_TYPES,
+    STABLE_POLL_END_TYPE,
+    STABLE_POLL_RESPONSE_TYPE,
     STABLE_POLL_START_TYPE,
     UNSTABLE_POLL_END_TYPE,
     UNSTABLE_POLL_RESPONSE_TYPE,
@@ -49,8 +49,8 @@ _MIN_ANSWERS = 2
 _MAX_AUTHOR_ANSWERS = 10
 _MAX_INCOMING_ANSWERS = 20
 _MAX_SAFE_INTEGER = (1 << 53) - 1
-_TEXT = ("org.matrix.msc1767.text", "m.text")
-_MESSAGE = ("org.matrix.msc1767.message", "m.message")
+_UNSTABLE_TEXT = ("org.matrix.msc1767.text", "m.text")
+_UNSTABLE_MESSAGE = ("org.matrix.msc1767.message", "m.message")
 
 
 class PollKind(StrEnum):
@@ -133,13 +133,14 @@ class PollState:
     complete: bool
 
 
-def _read_text(content: object) -> str:
+def _read_text(content: object, *, stable: bool) -> str:
     if not isinstance(content, Mapping):
         return ""
-    for key in _TEXT:
-        if isinstance(text := content.get(key), str) and text.strip():
-            return text.strip()
-    for key in _MESSAGE:
+    if not stable:
+        for key in _UNSTABLE_TEXT:
+            if isinstance(text := content.get(key), str) and text.strip():
+                return text.strip()
+    for key in ("m.text",) if stable else _UNSTABLE_MESSAGE:
         if not isinstance(messages := content.get(key), list):
             continue
         for message in messages:
@@ -155,12 +156,12 @@ def _read_text(content: object) -> str:
 
 def parse_poll_start_content(content: Mapping[str, object], event_type: str | None = None) -> PollStart | None:
     """Parse either wire namespace, reading at most twenty options."""
-    if event_type is not None and not is_poll_start_type(event_type):
+    if event_type is None:
+        event_type = STABLE_POLL_START_TYPE if "m.poll" in content else UNSTABLE_POLL_START_TYPE
+    if not is_poll_start_type(event_type):
         return None
-    for key in (event_type or UNSTABLE_POLL_START_TYPE, *POLL_START_EVENT_TYPES):
-        if isinstance(record := content.get(key), Mapping):
-            return _parse_start(record, event_type or key)
-    return None
+    record = content.get("m.poll" if event_type == STABLE_POLL_START_TYPE else UNSTABLE_POLL_START_TYPE)
+    return _parse_start(record, event_type) if isinstance(record, Mapping) else None
 
 
 def parse_poll_start_event_content(content: Mapping[str, object], event_type: str) -> PollStart | None:
@@ -177,40 +178,41 @@ def parse_poll_start_event_content(content: Mapping[str, object], event_type: st
 
 
 def _parse_start(record: Mapping[str, object], event_type: str) -> PollStart | None:
-    question = _read_text(record.get("question"))
+    stable = event_type == STABLE_POLL_START_TYPE
+    question = _read_text(record.get("question"), stable=stable)
     if not question or not isinstance(options := record.get("answers"), list) or not options:
         return None
     answers: list[PollAnswer] = []
     ids: set[str] = set()
+    id_key = "m.id" if stable else "id"
     for option in options[:_MAX_INCOMING_ANSWERS]:
         if (
             not isinstance(option, Mapping)
-            or not isinstance(answer_id := option.get("id"), str)
+            or not isinstance(answer_id := option.get(id_key), str)
             or not answer_id
             or answer_id in ids
-            or not (text := _read_text(option))
+            or not (text := _read_text(option, stable=stable))
         ):
             return None
         answers.append(PollAnswer(answer_id, text))
         ids.add(answer_id)
     maximum = record.get("max_selections")
     limit = min(maximum, len(answers)) if type(maximum) is int and 0 < maximum <= _MAX_SAFE_INTEGER else 1
-    kind = (
-        PollKind.DISCLOSED
-        if record.get("kind") in ("m.poll.disclosed", "org.matrix.msc3381.poll.disclosed")
-        else PollKind.UNDISCLOSED
-    )
+    disclosed = "m.disclosed" if stable else "org.matrix.msc3381.poll.disclosed"
+    kind = PollKind.DISCLOSED if record.get("kind") == disclosed else PollKind.UNDISCLOSED
     return PollStart(question, tuple(answers), kind, limit, event_type)
 
 
-def parse_poll_response_content(content: Mapping[str, object]) -> list[str] | None:
+def parse_poll_response_content(content: Mapping[str, object], event_type: str) -> list[str] | None:
     """Distinguish a string-array response (including retraction) from malformed content."""
-    for key in POLL_RESPONSE_EVENT_TYPES:
-        if isinstance(record := content.get(key), Mapping):
-            answers = record.get("answers")
-            if isinstance(answers, list) and all(isinstance(answer, str) for answer in answers):
-                return list(answers)
-            return None
+    if event_type == STABLE_POLL_RESPONSE_TYPE:
+        answers = content.get("m.selections")
+    elif event_type == UNSTABLE_POLL_RESPONSE_TYPE and isinstance(record := content.get(event_type), Mapping):
+        answers = record.get("answers")
+    else:
+        return None
+    if isinstance(answers, list) and all(isinstance(answer, str) for answer in answers):
+        return list(answers)
     return None
 
 
@@ -242,12 +244,12 @@ def new_answer_id() -> str:
     return token_hex(8)
 
 
-def _text_fields(text: str) -> dict[str, str]:
-    return dict.fromkeys(_TEXT, text)
+def _text_fields(text: str, *, stable: bool) -> dict[str, object]:
+    return {"m.text": [{"body": text}]} if stable else dict.fromkeys(_UNSTABLE_TEXT, text)
 
 
-def _fallback(body: str) -> dict[str, str]:
-    return {"body": body, **_text_fields(body)}
+def _fallback(body: str, *, stable: bool) -> dict[str, object]:
+    return {"body": body, **_text_fields(body, stable=stable)}
 
 
 def build_poll_start_content(
@@ -260,12 +262,14 @@ def build_poll_start_content(
     question = draft.question.strip()
     answers = tuple(PollAnswer(answer.id, answer.text.strip()) for answer in draft.answers)
     body = "\n".join([question, *(f"{i}. {answer.text}" for i, answer in enumerate(answers, 1))])
-    namespace = "m.poll" if draft.event_type == STABLE_POLL_START_TYPE else "org.matrix.msc3381.poll"
+    stable = draft.event_type == STABLE_POLL_START_TYPE
+    namespace = "m" if stable else "org.matrix.msc3381.poll"
+    id_key = "m.id" if stable else "id"
     content: dict[str, object] = {
-        **_fallback(body),
-        draft.event_type: {
-            "question": _text_fields(question),
-            "answers": [{"id": answer.id, **_text_fields(answer.text)} for answer in answers],
+        **_fallback(body, stable=stable),
+        ("m.poll" if stable else UNSTABLE_POLL_START_TYPE): {
+            "question": _text_fields(question, stable=stable),
+            "answers": [{id_key: answer.id, **_text_fields(answer.text, stable=stable)} for answer in answers],
             "kind": f"{namespace}.{draft.kind}",
             "max_selections": draft.max_selections,
         },
@@ -280,28 +284,42 @@ def build_poll_edit_content(poll_id: str, draft: PollStart) -> dict[str, object]
     content = build_poll_start_content(draft)
     return {
         **content,
-        **_fallback(f"* {content['body']}"),
+        **_fallback(f"* {content['body']}", stable=draft.event_type == STABLE_POLL_START_TYPE),
         "m.new_content": content,
         "m.relates_to": {"rel_type": "m.replace", "event_id": poll_id},
     }
 
 
-def build_poll_response_content(poll_id: str, answer_ids: Sequence[str]) -> dict[str, object]:
+def build_poll_response_content(
+    poll_id: str,
+    answer_ids: Sequence[str],
+    *,
+    event_type: str = UNSTABLE_POLL_RESPONSE_TYPE,
+) -> dict[str, object]:
     """Build a reference response, preserving an explicit empty retraction."""
-    return {
-        **_fallback("Poll response."),
-        UNSTABLE_POLL_RESPONSE_TYPE: {"answers": list(answer_ids)},
-        "m.relates_to": {"rel_type": "m.reference", "event_id": poll_id},
-    }
+    content: dict[str, object] = {"m.relates_to": {"rel_type": "m.reference", "event_id": poll_id}}
+    if event_type == STABLE_POLL_RESPONSE_TYPE:
+        content["m.selections"] = list(answer_ids)
+    else:
+        content[UNSTABLE_POLL_RESPONSE_TYPE] = {"answers": list(answer_ids)}
+    return content
 
 
-def build_poll_end_content(poll_id: str, body: str = "Poll closed.") -> dict[str, object]:
+def build_poll_end_content(
+    poll_id: str,
+    body: str = "Poll closed.",
+    *,
+    event_type: str = UNSTABLE_POLL_END_TYPE,
+) -> dict[str, object]:
     """Build a reference end with a text fallback for older clients."""
-    return {
-        **_fallback(body),
-        UNSTABLE_POLL_END_TYPE: {},
+    stable = event_type == STABLE_POLL_END_TYPE
+    content = {
+        **_fallback(body, stable=stable),
         "m.relates_to": {"rel_type": "m.reference", "event_id": poll_id},
     }
+    if not stable:
+        content[UNSTABLE_POLL_END_TYPE] = {}
+    return content
 
 
 def poll_relation_type(content: Mapping[str, object], poll_id: str) -> str | None:
@@ -373,10 +391,10 @@ def derive_poll_state(
     counts = dict.fromkeys((answer.id for answer in start.answers), 0)
     total = 0
     for response in latest.values():
-        ids = parse_poll_response_content(response.content)
+        ids = parse_poll_response_content(response.content, response.event_type)
         if ids and all(answer_id in counts for answer_id in ids):
             total += 1
-            for answer_id in list(dict.fromkeys(ids))[: start.max_selections]:
+            for answer_id in dict.fromkeys(ids[: start.max_selections]):
                 counts[answer_id] += 1
     highest = max(counts.values())
     return PollState(

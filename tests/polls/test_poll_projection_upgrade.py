@@ -6,6 +6,10 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from mindroom.matrix.conversation_reads import ConversationReader, projected_visible_messages
+from mindroom.matrix.polls import PollStart, build_poll_start_content, format_poll_context_summary
+from tests.polls.conftest import wire_event
+from tests.test_conversation_hydration import ROOM, FakeClient, hydrator
 from tests.test_journal_upgrade_boundary import legacy_database as _legacy_database
 
 if TYPE_CHECKING:
@@ -38,3 +42,36 @@ async def test_upgrade_backfills_projected_event_types(legacy_database: _LegacyD
         ("m.room.message", '{"body":"old edit"}'),
         ("m.poll.start", "{}"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_pre_poll_walk_markers_backfill_room_and_thread(
+    legacy_database: _LegacyDatabase,
+    draft: PollStart,
+) -> None:
+    """A complete pre-poll walk cannot certify history; the next strict read projects the old polls."""
+    await legacy_database.open().close()
+    legacy_database.execute("""
+        INSERT INTO conversation_hydration (
+            principal_id, room_id, thread_id, membership_epoch, complete, attempted_policy_rank, walk_version
+        ) VALUES
+            ('@bot:example.org', '!room:example.org', '', 0, 1, 0, 1),
+            ('@bot:example.org', '!room:example.org', '$thread', 0, 1, 0, 2);
+    """)
+    content = build_poll_start_content(draft)
+    client = FakeClient(
+        history=[wire_event("$room-poll", content)],
+        events={"$thread": wire_event("$thread", content)},
+    )
+    store = legacy_database.open()
+    try:
+        principal = store.principal("@bot:example.org")
+        reader = ConversationReader(store=principal, hydrator=hydrator(principal, client))
+        for thread_id, event_id in ((None, "$room-poll"), ("$thread", "$thread")):
+            page = await reader.read_strict(room_id=ROOM, thread_id=thread_id, limit=10)
+            [message] = projected_visible_messages(page)
+            assert message.event_id == event_id
+            assert message.body == format_poll_context_summary(draft, event_id)
+            assert await principal.conversation_is_complete(room_id=ROOM, thread_id=thread_id)
+    finally:
+        await store.close()

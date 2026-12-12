@@ -14,6 +14,7 @@ import pytest
 from aiohttp import ClientConnectionError
 
 from mindroom.matrix import room_thread_reads as reads
+from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
 from mindroom.matrix.room_thread_pages import RoomThreadsPageError, ThreadRootEvent
 from mindroom.matrix.room_thread_reads import enumerate_room_thread_root_ids
 from mindroom.matrix_content_keys import (
@@ -119,7 +120,9 @@ def _matrix(
         elif url.path.endswith("/messages"):
             assert query["dir"] == ["b"]
             assert query["limit"] == ["100"]
-            assert json.loads(query["filter"][0]) == {"types": ["m.room.message", "m.room.encrypted"]}
+            assert json.loads(query["filter"][0]) == {
+                "types": ["m.room.message", "m.room.encrypted", *POLL_START_EVENT_TYPES],
+            }
             body = messages[token]
         else:
             assert url.path.endswith("/threads")

@@ -40,6 +40,7 @@ from tests.test_matrix_message_tool import _make_context
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from typing import Any
 
     from mindroom.event_journal.store import EventJournalStore
 
@@ -50,15 +51,16 @@ pytestmark = pytest.mark.asyncio
 async def test_room_walk_matches_live_projection(
     journal_store: EventJournalStore,
     draft: PollStart,
+    stable_content: dict[str, Any],
     redact_edit: bool,
 ) -> None:
     """Specs without body and native replacements survive rebuilding without reading poll relations."""
     draft = replace(draft, event_type=STABLE_POLL_START_TYPE)
-    content = {draft.event_type: build_poll_start_content(draft)[draft.event_type]}
+    content = {"m.poll": stable_content["m.poll"]}
     root = wire_event("$poll", content, event_type=draft.event_type)
     changed = replace(draft, question="Dinner?")
     edit_content = build_poll_edit_content("$poll", changed)
-    edit_content["m.new_content"] = {draft.event_type: edit_content[draft.event_type]}
+    edit_content["m.new_content"] = {"m.poll": edit_content["m.poll"]}
     edit = wire_event("$edit", edit_content, event_type=draft.event_type, ts=12)
     vote = wire_event(
         "$vote",
