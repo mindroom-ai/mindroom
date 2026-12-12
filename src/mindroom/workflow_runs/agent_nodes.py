@@ -15,10 +15,9 @@ from typing import TYPE_CHECKING, cast
 
 from mindroom.ai import run_delegated_child_response
 from mindroom.ai_policy import entity_ai_policy_scope
-from mindroom.ai_run_metadata import merge_usage, prior_usage_by_run, turn_usage
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.budgets.limits import validate_max_cost_usd
-from mindroom.budgets.pricing import model_prices, price_provider_calls, price_run_usage
+from mindroom.budgets.pricing import model_prices
 from mindroom.budgets.run_budget import BudgetLimit, lookup_workflow_budget_binding, run_cost_budget_scope
 from mindroom.delegation.background import DELEGATION_VETOED_KEY, delegation_child
 from mindroom.delegation.cost import SubagentCost, received_delegation_ids, stored_direct_runs, stored_receipts
@@ -27,7 +26,6 @@ from mindroom.delegation.lifecycle import (
     DelegationPendingError,
     NodeAdmissionRefusal,
     authorize_delegation,
-    checkpoint_read_errors,
     child_own_usage,
     child_terminal_answer,
     delegation_cost_limit,
@@ -35,7 +33,7 @@ from mindroom.delegation.lifecycle import (
     reload_stopped_child_result,
     reported_context_peak,
 )
-from mindroom.delegation.recovery import predecessor_run_ids, read_child_checkpoint, read_child_run
+from mindroom.delegation.recovery import read_child_checkpoint, read_child_evidence
 from mindroom.delegation.state import (
     CONTINUE_SUBAGENT,
     RESTART_INTERRUPTION_REASON,
@@ -54,17 +52,27 @@ from mindroom.delegation.workers import (
 from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.llm.messages import is_own_model_message
 from mindroom.llm.runs import RunStatus, labeled_partial, relabel_partial
-from mindroom.llm.usage import TokenCounts
+from mindroom.llm.usage import Decoded, TokenCounts
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
 from mindroom.run_metadata_keys import LEGACY_COST_ID
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
+from mindroom.session_storage.checkpoint import checkpoint_read_errors
 from mindroom.tool_jobs.results import read_result_payload
 from mindroom.tool_jobs.runtime import JobAccessError, JobUnavailableError, waited_for_approval
 from mindroom.tool_system.runtime_context import DetachedToolRuntime, ToolRuntimeContext, tool_execution_scope
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT
 from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload
+from mindroom.usage.settlement import price_provider_calls
+from mindroom.usage.turn import (
+    TurnUsage,
+    carry_provider_calls,
+    merge_usage,
+    predecessor_run_ids,
+    project_turn_usage,
+    turn_metrics_by_run,
+)
 from mindroom.workflow_runs.graph import redacted_title
 from mindroom.workflow_runs.limits import budget_exceeded, run_usage
 from mindroom.workflow_runs.models import (
@@ -105,7 +113,6 @@ if TYPE_CHECKING:
     from mindroom.delegation.cost import DirectChildRun
     from mindroom.delegation.recovery import ChildToolEvidence
     from mindroom.llm.runs import RunRecord, ToolExecution
-    from mindroom.llm.usage import RunMetrics
     from mindroom.tool_jobs.runtime import BackgroundJob, JobClaim, JobSpec, ToolJobRuntime
     from mindroom.tool_system.runtime_context import ToolExecutionContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -245,12 +252,10 @@ class BudgetCheckpoint:
         if not self.own_posted:
             budget.record_spend(self.key, self.own_usd, is_child=True, unknown=self.unknown)
         if not self.receipts_posted:
-            budget.restore_child_receipts(
-                self.key,
-                self.receipts.receipts,
-                unknown=self.receipts.unknown,
-                retained_fallback_usd=self.retained_receipts_usd,
-            )
+            restore = partial(budget.restore_child_receipts, self.key, unknown=self.receipts.unknown)
+            restore(self.receipts.receipts)
+            if self.retained_receipts_usd is not None:
+                restore({}, retained_fallback_usd=self.retained_receipts_usd)
         if self.unreadable is not None:
             budget.set_unreadable(self.key, self.unreadable)
         budget.unregister_child(self.key)  # A retained checkpoint is not an active fair-share branch.
@@ -293,18 +298,22 @@ class AgentRuntime:
                 sub_key in posted or (node.key, node.generation, str(own_key)) in summary.inclusive_turn_keys
             ):
                 continue
-            turn, record, unreadable = await read_child_checkpoint(saved, self.config, self.paths, latest=final)
+            turn, evidence = await read_child_checkpoint(saved, self.config, self.paths, latest=final)
+            record, unreadable = evidence.value, not evidence.complete
             # Only an approval pause can keep spending under its delegation ID after restart.
             key = turn.delegation_id if final and (turn.status == "paused" or waited_for_approval(job)) else turn.run_id
             retained_receipts_usd = None
             if record is None:
                 unreadable = unreadable or not _never_started_without_record(turns, turn, job, final=final)
-                own, unknown = _snapshot_own_cost(turn), True
+                own, unknown = turn.retained_own_cost(), True
                 receipts = SubagentCost({}, unknown=True)
                 retained_receipts_usd = turn.subagents_cost_usd
             else:
                 _, own, unknown = child_own_usage(record, self.config)
                 receipts = _keyed_receipts(SubagentCost.from_metadata(record.metadata), key)
+                if unreadable:
+                    own, unknown = turn.retained_own_cost(own), True
+                    retained_receipts_usd = turn.subagents_cost_usd
             checkpoints.append(
                 BudgetCheckpoint(
                     key,
@@ -880,7 +889,7 @@ def unreadable_turn_usage(
 ) -> _TurnUsage:
     """Keep what is known about dispatched work, using the same own and receipt keys as a readable turn."""
     attempt = node.attempt if attempt is None else attempt
-    own = None if child is None else _snapshot_own_cost(child)
+    own = None if child is None else child.retained_own_cost()
     entry: dict[str, object] = {"cost_usd": own, "cost_unknown": True, "cost_unreadable": unreadable}
     if own is not None:
         entry["provider_calls"] = []  # Own spend only; the unavailable record supplies no call details.
@@ -889,10 +898,6 @@ def unreadable_turn_usage(
         _, sub_key = _usage_turn_keys(node, child, final=True)
         usage.append((sub_key, attempt, {"cost_usd": child.subagents_cost_usd}))
     return usage
-
-
-def _snapshot_own_cost(child: DelegationChild) -> float | None:
-    return None if child.cost_usd is None else max(0.0, child.cost_usd - (child.subagents_cost_usd or 0.0))
 
 
 async def write_turn_usage(store: WorkflowRunStore, node: WorkflowNode, epoch: int, usage: _TurnUsage) -> _PostedUsage:
@@ -990,24 +995,23 @@ async def _job_outcome(  # noqa: C901 - one settlement across current and cut-sh
     child = turns[-1]
     final_attempt = _final_attempt(job, reading, node)
     tool_evidence: ChildToolEvidence = {}
-    unreadable_runs: set[str] = set()
     vetoed = job.adapter.get(DELEGATION_VETOED_KEY) is True
     records = [
-        None
+        Decoded(None)
         if turn is child and vetoed
-        else await read_child_run(
+        else await read_child_evidence(
             turn,
             runtime.config,
             runtime.paths,
             tool_evidence=tool_evidence,
-            unreadable_runs=unreadable_runs,
         )
         for turn in turns
     ]
-    record = records[-1]
+    record = records[-1].value
     usage: _TurnUsage = []
     receipts: dict[str, SubagentCost] = {}
-    for turn, rec in zip(turns, records, strict=True):
+    for turn, evidence in zip(turns, records, strict=True):
+        rec = evidence.value
         is_final = turn is child
         # A continued job charges a cut-short turn to the preceding attempt.
         attempt = final_attempt if is_final else final_attempt - 1
@@ -1025,15 +1029,15 @@ async def _job_outcome(  # noqa: C901 - one settlement across current and cut-sh
                 never_started = _never_started_without_record(turns, child, job, final=True)
                 usage.extend(unreadable_turn_usage(node, child=child, attempt=attempt, unreadable=not never_started))
             continue
-        used = turn_usage(tuple(prior_usage_by_run(rec.metadata).values()), rec.metrics)
-        predecessors = predecessor_run_ids(rec)
-        usage_unreadable = rec.run_id in unreadable_runs
+        own = project_turn_usage(rec, runtime.config, scope="turn")
+        predecessors = predecessor_run_ids(rec.metadata)
+        usage_unreadable = not evidence.complete
         tools = {run_id: tool_evidence.get(run_id, []) for run_id in (rec.run_id, *predecessors)}
-        worked = any(tools.values()) or _did_model_work(rec, used)
+        worked = any(tools.values()) or _did_model_work(rec, own)
         if usage_unreadable or worked or (is_final and job.status == "completed"):
             entry = await _spent(
                 rec,
-                used,
+                own,
                 runtime,
                 reading.run_id,
                 node_name=redacted_title(node.name or node.key),
@@ -1042,8 +1046,8 @@ async def _job_outcome(  # noqa: C901 - one settlement across current and cut-sh
             )
             if usage_unreadable:
                 entry["cost_unreadable"] = True
-                if is_final and (retained := _snapshot_own_cost(child)) is not None:
-                    entry["cost_usd"] = max(cast("float | None", entry["cost_usd"]) or 0.0, retained)
+                if is_final:
+                    entry["cost_usd"] = child.retained_own_cost(cast("float | None", entry["cost_usd"]))
             # Approval resumes share a record; restart continuations have their own step counts.
             if rec.model_calls is not None:
                 entry["steps"] = rec.model_calls
@@ -1059,7 +1063,9 @@ async def _job_outcome(  # noqa: C901 - one settlement across current and cut-sh
             # A subagent turn it received whose cost nobody knows makes the sum a lower bound, as an unpriced turn
             # does. A delegation that was refused ran no turn, and changes nothing.
             usage.append((f"sub:{child.delegation_id}:unpriced", attempt, {"cost_usd": None, "cost_unknown": True}))
-    unread = None in records[:-1] or (record is None and job.status == "interrupted")
+    unread = any(evidence.value is None for evidence in records[:-1]) or (
+        record is None and job.status == "interrupted"
+    )
     result = await _job_result(job, runtime.jobs)
     outcome = _read_child_end(job, node, child, record, tool_evidence, unread=unread, result=result)
     if child.budget_stopped:
@@ -1134,9 +1140,9 @@ def _read_child_end(
     return _ChildOutcome("interrupted", _INTERRUPTED)
 
 
-def _did_model_work(run: RunRecord, used: RunMetrics | None) -> bool:
+def _did_model_work(run: RunRecord, own: TurnUsage) -> bool:
     """Return whether the run shows model work beyond its tool evidence."""
-    if (used is not None and (used.reported or used.details)) or run.content or run.provider_calls:
+    if (own.metrics is not None and (own.metrics.reported or own.metrics.details)) or run.content or own.provider_calls:
         return True
     return any(is_own_model_message(message) or message.meta.cut_off_text is not None for message in run.messages)
 
@@ -1161,7 +1167,13 @@ async def _received_runs(
             run_id = child.run_id if isinstance(child, DelegationChild) else child["run_id"]
             if run_id not in seen:
                 seen.add(run_id)
-                record = await read_child_run(child, runtime.config, runtime.paths, tool_evidence=tool_evidence)
+                evidence = await read_child_evidence(
+                    child,
+                    runtime.config,
+                    runtime.paths,
+                    tool_evidence=tool_evidence,
+                )
+                record = evidence.value
                 if record is not None:
                     records.append(record)
                     records.extend(await _received_runs(record, runtime, seen, tool_evidence))
@@ -1173,7 +1185,7 @@ async def _received_runs(
 
 async def _spent(
     run: RunRecord,
-    used: RunMetrics | None,
+    own: TurnUsage,
     runtime: AgentRuntime,
     workflow: str,
     *,
@@ -1182,7 +1194,7 @@ async def _spent(
     cost_unknown: bool = False,
 ) -> dict[str, object]:
     """Keep content-free evidence separately from the charges already attributed to the child turns."""
-    own_tokens = tokens = used.tokens if used is not None else TokenCounts()
+    own_tokens = tokens = own.metrics.tokens if own.metrics is not None else TokenCounts()
     tool_evidence = evidence.copy()
     # Evidence is keyed by run; each execution in a run counts even if its provider reused the call ID.
     own_tools = [tool for tools in tool_evidence.values() for tool in tools]
@@ -1193,28 +1205,22 @@ async def _spent(
         logger.exception("workflow_child_evidence_unavailable", parent_run_id=run.run_id)
     prior_views = []
     for child in children:
-        prior = prior_usage_by_run(child.metadata)
+        prior = turn_metrics_by_run(child)
         # Legacy sums have no attempt ID and cannot be matched to another child's usage.
         if legacy := prior.pop(LEGACY_COST_ID, None):
             tokens += legacy.tokens
         prior_views.append(prior)
-    own_views = {child.run_id: child.metrics for child in children if child.metrics is not None}
-    for metrics in merge_usage(*prior_views, own_views).values():
+    for metrics in merge_usage(*prior_views).values():
         tokens += metrics.tokens
     tools = [tool for tools in tool_evidence.values() for tool in tools]
-    prices = model_prices(runtime.config)
-    cost, own_unknown, own_calls = price_run_usage(
-        used,
-        run.provider_calls,
-        model_provider=run.model_provider,
-        model_id=run.model,
-        prices=prices,
-    )
+    child_evidence = tuple(map(carry_provider_calls, children))
     child_calls, children_unknown = price_provider_calls(
-        (call for child in children for call in child.provider_calls),
-        prices,
+        (call for decoded in child_evidence for call in decoded.value),
+        model_prices(runtime.config),
     )
-    unknown = (cost is None, cost_unknown, own_unknown, children_unknown)
+    children_unknown |= any(not decoded.complete for decoded in child_evidence)
+    cost = own.ledger_cost_usd
+    unknown = (cost is None, cost_unknown, own.cost_unknown, children_unknown)
     return {
         "input_tokens": own_tokens.input_tokens,
         "output_tokens": own_tokens.output_tokens,
@@ -1229,9 +1235,9 @@ async def _spent(
             replace(
                 call,
                 workflow_run_id=call.workflow_run_id or workflow,
-                node_name=node_name if own else call.node_name,
+                node_name=node_name if is_own else call.node_name,
             ).to_dict()
-            for own, calls in ((True, own_calls), (False, child_calls))
+            for is_own, calls in ((True, own.provider_calls), (False, child_calls))
             for call in calls
         ],
     }

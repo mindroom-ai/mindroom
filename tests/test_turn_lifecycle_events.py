@@ -10,7 +10,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from mindroom.ai_run_metadata import prior_usage_by_run
 from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.cancellation import request_task_cancel
@@ -42,6 +41,7 @@ from mindroom.reply_lifecycle import ReplyState
 from mindroom.response_turn import CompletedApprovalRun
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.usage.turn import prior_usage_by_run
 from tests.approval_continuation_helpers import approval_continuation, dispatch_approval
 from tests.bot_helpers import _hook_plugin
 from tests.fakes.scripted_model import Await, ScriptStep, answer, calls, tool_call, usage

@@ -31,11 +31,7 @@ from uuid import uuid4
 from mindroom import ai_runtime
 from mindroom.agent_cli.lifetime import CliTurnLifetime
 from mindroom.agent_cli.session import reload_stop_text
-from mindroom.ai_run_metadata import (
-    build_terminal_note_ai_run_metadata_content,
-    merge_usage,
-    prior_usage_by_run,
-)
+from mindroom.ai_run_metadata import build_terminal_note_ai_run_metadata_content
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.cancellation import current_task_is_process_shutdown
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
@@ -50,7 +46,7 @@ from mindroom.llm.errors import QUOTA_EXHAUSTED, ModelOutputLimitError, Provider
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.messages import wake_prompt_event
 from mindroom.llm.request_context import bind_llm_request_log_context
-from mindroom.llm.runs import RunRequirement, RunStatus, ToolExecution
+from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RunRequirement, RunStatus, ToolExecution
 from mindroom.logging_config import get_logger
 from mindroom.owner_run_options import owner_run_metadata
 from mindroom.run_metadata_keys import (
@@ -75,6 +71,7 @@ from mindroom.tool_system.events import (
 from mindroom.tool_system.runtime_context import retained_runtime_attachment_ids
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT, continuation_decision_from_tools, stopped_calls
 from mindroom.usage.storage import carry_request_usage
+from mindroom.usage.turn import attempt_metrics, carry_provider_calls, carry_usage, merge_usage, prior_usage_by_run
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
@@ -94,8 +91,8 @@ if TYPE_CHECKING:
     from mindroom.llm.events import ReportedCall
     from mindroom.llm.messages import Message
     from mindroom.llm.request_context import RequestAttribution
-    from mindroom.llm.runs import AnyRunRecord
-    from mindroom.llm.usage import ProviderCall, RunMetrics
+    from mindroom.llm.runs import AnyRunRecord, ProviderCalls
+    from mindroom.llm.usage import Decoded, RunMetrics
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.media_inputs import MediaInputs
     from mindroom.memory.contracts import MemoryExposure
@@ -529,7 +526,7 @@ class TurnSinks:
     subagent_cost: SubagentCost | None = None
     # Receives live provisional io.mindroom.ai_run updates for the reply owning this top-level turn.
     live_ai_run: ReplyAiRunProgress | None = None
-    prior_provider_calls: tuple[ProviderCall, ...] = ()
+    prior_provider_calls: Decoded[ProviderCalls] = EMPTY_PROVIDER_CALLS
     model_call_budget: ModelCallBudget | None = None
     loop_control: TurnLoopControl | None = None
     inline_tool_approval: InlineToolApproval | None = None
@@ -539,14 +536,13 @@ class TurnSinks:
 class TurnResume:
     """Where a resumed turn starts: the restored attempt to settle first, if any, and the same-turn attempts spent.
 
-    ``prior_usage`` is the usage of the turn's attempts before the first one the resume settles or runs, by the run
-    id of each, which the reply's usage adds (``TurnRunState.prior_usage``). ``model_calls`` restores the lead's
-    count across the completed attempts and the resumed run before another attempt can start.
+    ``predecessor`` is the saved run a fresh attempt replaces after a model switch or an external approval.
+    ``model_calls`` restores the lead's count before another attempt can start.
     """
 
     attempt: CompletedAttempt | None = None
     continuation_count: int = 0
-    prior_usage: Mapping[str, RunMetrics] = field(default_factory=dict)
+    predecessor: AnyRunRecord | None = None
     # Approval continuations must not read disk folds before pending redactions are applied.
     include_folded_tool_outputs: bool = True
     model_calls: int = 0
@@ -600,7 +596,7 @@ class TurnRunState:
     # another; a replay's holds the attempts a restart cut short too.
     prior_completed_tools: tuple[ToolTraceEntry, ...] = ()
     prior_usage: dict[str, RunMetrics] = field(default_factory=dict)
-    prior_provider_calls: tuple[ProviderCall, ...] = ()
+    prior_provider_calls: Decoded[ProviderCalls] = EMPTY_PROVIDER_CALLS
     model_call_budget: ModelCallBudget | None = None
     continuation_count: int = 0
     empty_response_retried: bool = False
@@ -647,8 +643,7 @@ class CompletedAttempt:
     run_id: str | None = None
     attempt_run_id: str | None = None
     # The usage the attempt's runs reported, which the turn's later attempts publish with their own once it is spent.
-    usage: RunMetrics | None = None
-    provider_calls: tuple[ProviderCall, ...] = ()
+    record: AnyRunRecord | None = None
     # The run's own calls, read from its record, and the control calls its hidden CLI calls made.
     tool_executions: tuple[ToolExecution, ...] = ()
     owner_run: OwnerRun | None = None
@@ -1077,12 +1072,13 @@ def _settle_empty_run(
     retry: bool,
 ) -> None:
     """Log the empty run and, if retrying, drop the spent attempt without losing its usage."""
+    metrics = attempt_metrics(resolution.record) if resolution.record is not None else None
     logger.warning(
         "model_returned_empty_response",
         entity=ctx.entity_label,
         session_id=ctx.session_id,
         run_id=resolution.run_id,
-        output_tokens=resolution.usage.tokens.output_tokens if resolution.usage is not None else None,
+        output_tokens=metrics.tokens.output_tokens if metrics is not None else None,
     )
     if retry:
         run.empty_response_retried = True
@@ -1096,16 +1092,14 @@ def _drop_spent_attempt(ctx: ResponseTurnContext, run: TurnRunState, resolution:
     interrupted record, except for the provenance of an unfolded wake. An empty run is no turn, so its retry still does.
     """
     run.prior_completed_tools = (*run.prior_completed_tools, *resolution.completed_tools)
-    run.prior_provider_calls = (*run.prior_provider_calls, *resolution.provider_calls)
     if resolution.login_fallback is not None:
         run.prior_login_fallback = resolution.login_fallback
     if not resolution.is_empty:
         event = None if run.record.prompt_folded else wake_prompt_event(ctx.prompt_meta)
         run.turn_input = TurnInput(prompt_runtime_event=event)
-    if resolution.usage is not None:
-        run_id = resolution.attempt_run_id or resolution.run_id
-        assert run_id is not None, "an attempt that reported usage ran a run"
-        run.prior_usage[run_id] = resolution.usage
+    if (record := resolution.record) is not None:
+        run.prior_provider_calls = carry_provider_calls(record)
+        run.prior_usage = merge_usage(run.prior_usage, carry_usage(record))
     run.attempt = None
 
 
@@ -1392,7 +1386,11 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
     earlier (a Stop that lands in the streamer, a delivery failure) leaves the turn recorded as stopped.
     """
     # A replay's run metadata holds what the attempts a restart cut short spent, as a resume names its paused run's.
-    prior_usage = merge_usage(prior_usage_by_run(ctx.matrix_run_metadata), resume.prior_usage)
+    prior_usage = prior_usage_by_run(ctx.matrix_run_metadata)
+    prior_calls = sinks.prior_provider_calls
+    if (predecessor := resume.predecessor) is not None:
+        prior_usage = merge_usage(prior_usage, carry_usage(predecessor))
+        prior_calls = carry_provider_calls(predecessor)
     if sinks.model_call_budget is not None:
         sinks.model_call_budget.started = max(
             sinks.model_call_budget.started,
@@ -1402,7 +1400,7 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
     run = TurnRunState(
         record=sinks.turn_recorder or TurnRecorder(),
         prior_usage=prior_usage,
-        prior_provider_calls=sinks.prior_provider_calls,
+        prior_provider_calls=prior_calls,
         model_call_budget=sinks.model_call_budget,
         turn_input=TurnInput(prompt_runtime_event=wake_prompt_event(ctx.prompt_meta)),
     )

@@ -17,7 +17,6 @@ from mindroom.agent_loop import run as agent_run
 from mindroom.agent_loop import tools as loop_tools
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks
 from mindroom.agent_loop.run import run_agent
-from mindroom.ai_run_metadata import with_prior_usage
 from mindroom.ai_runtime import queued_message_signal_context, reply_ended_for_follow_up
 from mindroom.budgets.run_budget import RunCostBudget, WallTimeBudget, run_cost_budget_scope, wall_time_budget_scope
 from mindroom.cancellation import request_task_cancel
@@ -45,6 +44,7 @@ from mindroom.participation_hook import _external_decision_messages
 from mindroom.providers.identity import model_identity
 from mindroom.response_lifecycle import QueuedHumanNoticeReservation, _Conversation
 from mindroom.run_metadata_keys import OWNER_RUN_METADATA_KEY
+from mindroom.usage.turn import with_prior_usage
 from tests.agent_loop.helpers import boom, collect, context, echo, spec, toolkit
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.history_helpers import replay_settings

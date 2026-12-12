@@ -239,7 +239,7 @@ class RunMetrics(_Counts):
     """Usage one run accumulated over all its requests, with a per-model breakdown in ``details``.
 
     ``duration`` covers the same work as the counters: every leg of a run that paused and resumed. A team turn's
-    usage keeps its leader's duration, since its members run inside the leader's run (``teams.runtime.team_usage``).
+    usage keeps its leader's duration, since its members run inside the leader's run (``usage.turn``).
     """
 
     time_to_first_token: float | None = None
@@ -324,6 +324,14 @@ class RequestUsage:
     model: ModelProvenance | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class Decoded[T]:
+    """Usable evidence and whether any required or present evidence was lost."""
+
+    value: T
+    complete: bool = True
+
+
 type ProviderCallOutcome = Literal["completed", "failed", "interrupted"]
 
 
@@ -365,9 +373,15 @@ class ProviderCall:
 
     @classmethod
     def from_dict(cls, data: object, *, strict_request_tokens: bool = False) -> Self | None:
-        """Read a stored attempt; strict checkpoint reads also reject a corrupt request breakdown."""
+        """Read the usable part of a stored attempt, or reject a damaged request breakdown in strict mode."""
+        decoded = cls.decode(data)
+        return decoded.value if decoded.complete or not strict_request_tokens else None
+
+    @classmethod
+    def decode(cls, data: object) -> Decoded[Self | None]:
+        """Keep aggregate usage if only the request breakdown was lost."""
         if not isinstance(data, dict):
-            return None
+            return Decoded(None, False)
         values = _known_fields(cls, data)
         if (
             values.get("outcome") not in ("completed", "failed", "interrupted")
@@ -381,19 +395,20 @@ class ProviderCall:
                 for name in ("model_name", "model_id", "run_id", "parent_run_id", "workflow_run_id", "node_name")
             )
         ):
-            return None
+            return Decoded(None, False)
         for name in ("started_at", "duration_ms", "time_to_first_token_ms", "cost_usd"):
             value = values.get(name)
             if name in ("time_to_first_token_ms", "cost_usd") and value is None:
                 continue
             minimum = -float_info.max if name == "started_at" else 0
             if isinstance(value, bool) or not isinstance(value, int | float) or not minimum <= value <= float_info.max:
-                return None
+                return Decoded(None, False)
             values[name] = float(value)
         if (tokens := values.get("tokens")) is not None:
             if (counts := _read_call_counts(tokens)) is None:
-                return None
+                return Decoded(None, False)
             values["tokens"] = counts
+        invalid = False
         if (requests := values.get("request_tokens")) is not None:
             decoded = tuple(map(_read_call_counts, requests)) if isinstance(requests, list | tuple) else (None,)
             known = tuple(counts for counts in decoded if counts is not None)
@@ -401,11 +416,9 @@ class ProviderCall:
                 isinstance(tokens := values.get("tokens"), TokenCounts)
                 and any(count < 0 for count in (tokens - sum(known, TokenCounts())).to_dict().values())
             )
-            if invalid and strict_request_tokens:
-                return None
             # Best-effort readers still keep the attempt's aggregate usage.
             values["request_tokens"] = () if invalid else known
-        return cls(**values)
+        return Decoded(cls(**values), not invalid)
 
 
 def _read_call_counts(value: object) -> TokenCounts | None:
@@ -462,6 +475,7 @@ def _count_model(totals: list[ModelMetrics], entry: ModelMetrics) -> None:
 
 __all__ = [
     "TOKEN_FIELDS",
+    "Decoded",
     "HelperUsage",
     "MessageMetrics",
     "ModelMetrics",

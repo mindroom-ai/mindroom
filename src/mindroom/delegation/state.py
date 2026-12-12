@@ -322,6 +322,12 @@ class DelegationChild:
         if retained.budget_status is not None:
             self.budget_status = retained.budget_status
 
+    def retained_own_cost(self, recovered: float | None = None) -> float | None:
+        """Floor incomplete own spend at the retained inclusive cost minus its separate receipts."""
+        if self.cost_usd is None and recovered is None:
+            return None
+        return max(recovered or 0.0, (self.cost_usd or 0.0) - (self.subagents_cost_usd or 0.0), 0.0)
+
     @property
     def cost_unknown(self) -> bool:
         """Whether this turn or one of its received children has incomplete spend."""

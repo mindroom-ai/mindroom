@@ -146,8 +146,10 @@ async def approval_stack(
         await stack.start()
         stack.cards = _Cards(stack)  # type: ignore[attr-defined]
         monkeypatch.setattr(approval_manager, "get_approval_store", lambda: stack.cards)  # type: ignore[attr-defined]
-        yield stack
-        await stack.close()
+        try:
+            yield stack
+        finally:
+            await stack.close()
 
 
 def _node(stack: WorkflowStack, key: str = "@0") -> WorkflowNode:

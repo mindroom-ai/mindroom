@@ -1104,6 +1104,30 @@ class WorkflowRunStore:
             ).fetchone()
         return None if row is None else (bytes(row["source"]), str(row["sha256"]))
 
+    def get_pinned_source(
+        self,
+        run_id: str,
+        name: str,
+        *,
+        up_to_attempt: int,
+        sha256: str | None = None,
+    ) -> tuple[bytes, str] | None:
+        """Return the latest snapshot matching *sha256*, or the latest through *up_to_attempt* if no hash is given."""
+        with self.read_connection() as connection:
+            if sha256 is not None:
+                row = connection.execute(
+                    "SELECT source, sha256 FROM workflow_sources WHERE run_id = ? AND name = ? AND sha256 = ? "
+                    "ORDER BY attempt DESC LIMIT 1",
+                    (run_id, name, sha256),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    "SELECT source, sha256 FROM workflow_sources WHERE run_id = ? AND name = ? AND attempt <= ? "
+                    "ORDER BY attempt DESC LIMIT 1",
+                    (run_id, name, up_to_attempt),
+                ).fetchone()
+        return None if row is None else (bytes(row["source"]), str(row["sha256"]))
+
     def put_source(
         self,
         run_id: str,

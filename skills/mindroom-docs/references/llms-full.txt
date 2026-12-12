@@ -8210,7 +8210,8 @@ Usage of models without prices, such as local models or subscription logins, cos
 Memory extraction with `memory.llm.provider: openai` is charged at the prices of an `openai` model entry with the same model ID.
 A realtime voice call's speech tokens are charged at the prices of an `openai` model entry with the same model ID, and a live call's billed duration is not charged.
 Long-context rates apply to each request, not to the combined tokens of a reply or day.
-When retained request detail is missing or does not reconcile, budgets and 7-day usage analytics estimate spend as a lower bound using the cheapest reachable rate for each token component.
+When retained request boundaries are unavailable, budgets and 7-day usage analytics estimate spend for the unsplit usage using the cheapest reachable rate for each recorded token component.
+In 7-day analytics, a retained row with only `total_tokens` has no cost estimate (`None`).
 This uses base rates when tiers only raise prices, and lower rates for components with reachable tier discounts.
 Live cost displays can mark such spend as partial if the combined prompt tokens could have crossed a pricing threshold.
 Reasoning and thinking tokens are charged at the output price.
@@ -11513,8 +11514,10 @@ Its description is the first non-empty line of its module docstring, and an opti
   If the script has no module docstring, MindRoom adds one from the explicit `description` or, when omitted, the run's description.
   Saving the exact same content again succeeds; if the file already exists with different content, it refuses with `workflows/<name>.py already exists with different content. Pick another name or edit the file.`
 - `workflow_write(action="start", name=...)` reads `workflows/<name>.py` through the same confined, no-follow path check as `path=` and snapshots the bytes at start, so later edits do not affect a running attempt.
-- Inside a script, `run(name, args=None)` fetches `workflows/<name>.py` from the workflow gateway, which snapshots the file's bytes and SHA-256 once per attempt.
-  Every `run(name)` call in the same attempt executes those same bytes inside a child lane under a `group` node whose digest includes that hash; editing the file before a resume changes the group's hash so calls after the group rerun, while unchanged calls before the first edit inside the child lane are still reused.
+- Inside a script, `run(name, args=None)` executes a saved workflow inside a child lane under a `group` node that records the source's SHA-256.
+  MindRoom snapshots the file on first use. Resume and restart replay use the group's recorded snapshot, even if the file was edited or deleted.
+  To pick up an edit, name the `run(name)` group's node ID in `workflow_write(action="resume", ..., rerun=["n4"])`.
+  This refreshes the targeted group's source without changing the source pinned by other groups that call the same workflow. Rerunning an upstream or inner call does not refresh the group's source.
   `run(name, args)` is an inline call inside the current run and adds no delegation depth.
 - `!workflows` (or `/workflows`) lists the caller's recent workflow runs in the current conversation and the saved workflows of workflow-enabled agents in the room.
 - Saved workflows are workspace code, like skills: anyone who can make that agent write workspace files can create or edit them, and agents that share a workspace share its `workflows/` directory.

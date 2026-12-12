@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING, cast
 
 from mindroom.ai import run_delegated_child_response
 from mindroom.ai_policy import team_ai_policy_scope, with_ai_policy_scope
-from mindroom.ai_run_metadata import prior_usage_by_run
 from mindroom.ai_runtime import reply_ended_for_follow_up
 from mindroom.approval.receipt_readers import add_approval_receipt_reader
 from mindroom.approval.resume import approval_decisions, with_resumed_turn_log_context
@@ -38,7 +37,6 @@ from mindroom.matrix_content_keys import is_silent_schedule_no_report_response, 
 from mindroom.owner_run_options import resolve_owner_run
 from mindroom.response_turn import CompletedApprovalRun, pause_without_approval_error, paused_attempt_from_response
 from mindroom.run_storage import scope_run_storage
-from mindroom.run_telemetry import prior_approval_provider_calls
 from mindroom.teams.attempt import TeamAttempt
 from mindroom.teams.leader import LeaderRun, seed_team_resume_ai_run
 from mindroom.teams.members import (
@@ -59,6 +57,7 @@ from mindroom.tool_jobs.settings import background_tool_jobs_enabled
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.runtime_context import current_plugins
 from mindroom.turn_model import ModelScope, resolve_team_turn_models
+from mindroom.usage.turn_storage import prior_approval_provider_calls
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
@@ -607,8 +606,6 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
                     config,
                     session_id=session_id,
                     status=continued.status,
-                    # The usage of the turn's attempts before the paused run, which its record carries across the pause.
-                    prior_usage=tuple(prior_usage_by_run(persisted.metadata).values()),
                     ended_for_follow_up=ended_for_follow_up,
                 ),
             )

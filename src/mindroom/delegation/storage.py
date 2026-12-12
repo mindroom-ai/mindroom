@@ -2,22 +2,35 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 from mindroom.config.agent import AgentConfig
 from mindroom.history.session_context import create_scope_session_storage
 from mindroom.history.types import HistoryScope
+from mindroom.llm.runs import RunRecord
+from mindroom.llm.usage import Decoded
 from mindroom.session_storage.agent_storage import probe_agent_storage
+from mindroom.session_storage.checkpoint import checkpoint_read_errors, retry_checkpoint_read
+from mindroom.usage.turn import predecessor_run_ids
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.llm.runs import ProviderCalls
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
-__all__ = ["delegation_storage_config", "freeze_delegation_storage", "open_child_storage", "probe_child_storage"]
+__all__ = [
+    "delegation_storage_config",
+    "freeze_delegation_storage",
+    "open_child_storage",
+    "probe_child_storage",
+    "read_child_predecessor_calls",
+    "read_child_record",
+]
 
 
 def freeze_delegation_storage(config: Config, agent_names: Iterable[str]) -> dict[str, dict[str, object]]:
@@ -56,3 +69,35 @@ def probe_child_storage(
 ) -> ConversationStore | None:
     """Locate a child's existing session storage without materializing its scope."""
     return probe_agent_storage(identity.agent_name, config, paths, identity)
+
+
+def read_child_record(
+    storage: ConversationStore,
+    run_id: str,
+    identity: ToolExecutionIdentity,
+) -> Decoded[RunRecord | None]:
+    """Verify the exact replay row's identity without discarding its decode integrity."""
+    result = storage.get_run_checkpoint(run_id)
+    if not isinstance(run := result.value, RunRecord):
+        return Decoded(None)
+    if not run.run_id or run.session_id != identity.session_id or run.user_id != identity.requester_id:
+        msg = "Delegation session contains an outcome outside its requester identity"
+        raise RuntimeError(msg)
+    return Decoded(run, result.complete)
+
+
+def read_child_predecessor_calls(
+    storage: ConversationStore,
+    run: RunRecord,
+    *,
+    retry_as: type[Exception] | None = None,
+) -> Decoded[ProviderCalls]:
+    """Read named predecessors; only admission callers defer on contention rather than using a floor."""
+    if not (prior := predecessor_run_ids(run.metadata)):
+        return Decoded(())
+    assert run.session_id is not None
+    try:
+        with retry_checkpoint_read(retry_as) if retry_as is not None else nullcontext():
+            return storage.run_provider_calls(run.session_id, tuple(prior), include_members=False)
+    except checkpoint_read_errors():
+        return Decoded((), False)

@@ -12,7 +12,7 @@ from structlog.testing import capture_logs
 
 from mindroom.agent_loop.helper import complete_prompt
 from mindroom.agent_loop.structured import output_format_prompt
-from mindroom.llm.errors import QUOTA_EXHAUSTED, ProviderError, ProviderUnavailable
+from mindroom.llm.errors import QUOTA_EXHAUSTED, ModelSafeguardRefusal, ProviderError, ProviderUnavailable
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
@@ -240,6 +240,34 @@ async def test_a_stream_that_never_finishes_its_turn_raises() -> None:
 
     with pytest.raises(ProviderUnavailable, match="without completing the turn"):
         await complete_prompt(provider, "Thread: ...", instructions=["Summarize."])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("run_id", [None, "helper-1"])
+async def test_a_refusal_preserves_its_error_and_carries_helper_usage(run_id: str | None) -> None:
+    """Direct adapter refusals use the helper's run ID and answering route even without dispatch telemetry."""
+    raw = MessageMetrics(tokens=TokenCounts(input_tokens=12).with_totals())
+    error = ModelSafeguardRefusal(provider=LUNA.provider, usage=raw, provider_code="safety")
+    provider = ScriptedModel([[raising(error)]], identity=LUNA)
+
+    with pytest.raises(ModelSafeguardRefusal, match="blocked the response") as refused:
+        await complete_prompt(provider, "Edit this draft", run_id=run_id)
+
+    assert refused.value is error
+    assert (error.usage, error.provider_code, error.model_id, error.provider_calls) == (raw, "safety", None, ())
+    [request] = provider.requests
+    sink, usage = request.provider_call_sink, error.helper_usage
+    assert sink is not None
+    assert usage is not None
+    assert usage.run_id
+    assert usage.run_id == sink.run_id
+    if run_id is not None:
+        assert usage.run_id == run_id
+    assert (usage.model, usage.provider, usage.metrics.tokens) == (LUNA.id, LUNA.provider, raw.tokens)
+    [snapshot] = usage.requests
+    assert snapshot.metrics is raw
+    assert snapshot.model == ModelProvenance(LUNA.id, LUNA.provider)
+    assert snapshot.created_at == usage.created_at
 
 
 @pytest.mark.asyncio

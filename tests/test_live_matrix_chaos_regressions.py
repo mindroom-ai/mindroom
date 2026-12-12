@@ -27,7 +27,7 @@ from mindroom.event_journal import journal, turn_rows
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.journal_dispatch import JournalCallbacks, JournalDispatcher
-from mindroom.llm.runs import RunStatus
+from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.message_builder import build_matrix_edit_content
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
@@ -549,15 +549,11 @@ def _blocking_supersession_final(case: _SupersessionCase) -> dict[str, Any]:
         "msgtype": "m.text",
         "body": "LIVE-FUZZ call=2 END call=2",
         **build_ai_run_metadata_content(
-            prices={},
+            record=RunRecord(run_id="run-new", model=live_fuzz.MODEL_ID, model_provider="openai"),
             config=Config(models={}),
             model_name="default",
-            run_id="run-new",
             session_id="!room:example_$root",
             status=RunStatus.completed,
-            model=live_fuzz.MODEL_ID,
-            model_provider="openai",
-            tool_count=0,
         ),
     }
     final = {

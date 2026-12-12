@@ -11,27 +11,25 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from mindroom.ai_run_metadata import build_ai_run_metadata_content
-from mindroom.budgets.pricing import model_prices
 from mindroom.constants import TEAM_MEMBERS_CONTENT_KEY
 from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.llm.events import ToolCompleted, ToolStarted
 from mindroom.llm.provider import TextDelta
-from mindroom.llm.runs import RunStatus, TeamRunRecord, run_tool_executions
+from mindroom.llm.runs import RunStatus, TeamRunRecord
 from mindroom.providers.login_notices import FallbackLoginCapture
 from mindroom.response_turn import TurnPartialSnapshot
 from mindroom.run_storage import TerminalRecord
 from mindroom.teams.presentation import apply_team_event
-from mindroom.teams.runtime import MemberEvent, team_provider_calls, team_usage
+from mindroom.teams.runtime import MemberEvent
 from mindroom.timing import emit_timing_event
 from mindroom.tool_system.events import StructuredStreamChunk
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Mapping
 
     from mindroom.config.main import Config
     from mindroom.history.types import PreparedHistoryState
     from mindroom.llm.runs import AnyRunRecord
-    from mindroom.llm.usage import RunMetrics
     from mindroom.teams.members import ResolvedExactTeamMembers
     from mindroom.teams.presentation import TeamStreamPresentation
     from mindroom.teams.runtime import TeamRunEvent
@@ -175,24 +173,21 @@ class TeamAttempt:
         *,
         session_id: str,
         status: RunStatus,
-        prior_usage: Sequence[RunMetrics] = (),
         error_info: Mapping[str, Any] | None = None,
         ended_for_follow_up: bool = False,
     ) -> dict[str, Any]:
         """Return the stored run's metadata payload: the leader's identity, the team's usage, and the prepared history.
 
-        The usage adds ``prior_usage``, the usage of the turn's attempts before this one. The context reported is the
-        leader's last request's, since each member's requests held a context of their own.
+        The context covers the leader's last request, not the members'.
         """
         record = self.terminal_record()
-        content = team_run_metadata_content(
+        content = build_ai_run_metadata_content(
             config,
             record,
             session_id=session_id,
             status=status,
             model_name=self.runtime_model_name,
             prepared_history=self.prepared_history,
-            prior_usage=prior_usage,
             error_info=error_info,
             ended_for_follow_up=ended_for_follow_up,
         )
@@ -201,38 +196,4 @@ class TeamAttempt:
         return content
 
 
-def team_run_metadata_content(
-    config: Config,
-    record: TeamRunRecord,
-    *,
-    session_id: str,
-    status: RunStatus,
-    model_name: str,
-    prepared_history: PreparedHistoryState | None = None,
-    prior_usage: Sequence[RunMetrics] = (),
-    error_info: Mapping[str, Any] | None = None,
-    ended_for_follow_up: bool = False,
-) -> dict[str, Any]:
-    """Report the leader's context and all of the team's usage under their recorded billing identities."""
-    return build_ai_run_metadata_content(
-        config=config,
-        prices=model_prices(config),
-        model_name=model_name,
-        run_id=record.run_id,
-        session_id=session_id,
-        status=status,
-        model=record.model,
-        model_provider=record.model_provider,
-        answering_model_name=record.model_name,
-        metrics=team_usage(record),
-        prior_usage=prior_usage,
-        provider_calls=(*record.prior_provider_calls, *team_provider_calls(record)),
-        context_run=record,
-        tool_count=len(run_tool_executions(record)),
-        prepared_history=prepared_history,
-        error_info=error_info,
-        ended_for_follow_up=ended_for_follow_up,
-    )
-
-
-__all__ = ["TeamAttempt", "team_run_metadata_content"]
+__all__ = ["TeamAttempt"]

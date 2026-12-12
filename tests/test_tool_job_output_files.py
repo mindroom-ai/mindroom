@@ -22,7 +22,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig
 from mindroom.custom_tools import job as job_module
 from mindroom.delegation.background import delegation_outcome
-from mindroom.delegation.cost import SubagentCost, received_subagent_cost_usd, receiving_subagent_cost
+from mindroom.delegation.cost import SubagentCost, descendant_receipts, receiving_subagent_cost
 from mindroom.delegation.lifecycle import prepare_child_turn
 from mindroom.llm.events import RunFinished
 from mindroom.llm.media import Image
@@ -192,7 +192,7 @@ class _OutputAgent:
 
         with receiving_subagent_cost(cost):
             record = await run()
-            return record, session.session_state, received_subagent_cost_usd()
+            return record, session.session_state, descendant_receipts(live=True).usd
 
 
 @asynccontextmanager

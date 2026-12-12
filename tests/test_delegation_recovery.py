@@ -40,7 +40,7 @@ from mindroom.history.storage import new_scope_session
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import CHILD_BUDGET_STOP, RunRecord, RunStatus, ToolExecution
-from mindroom.llm.usage import ProviderCall, RunMetrics, TokenCounts
+from mindroom.llm.usage import Decoded, ProviderCall, RunMetrics, TokenCounts
 from mindroom.redaction import redact_sensitive_text
 from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
 from mindroom.runtime_resolution import resolve_agent_storage
@@ -269,7 +269,7 @@ async def test_read_child_never_creates_a_missing_link_target(tmp_path: Path, en
             await read_child_run(child, config, paths)
     else:
         assert await read_child_run(child, config, paths) is None
-        assert await read_child_checkpoint(child, config, paths, latest=False) == (child, None, False)
+        assert await read_child_checkpoint(child, config, paths, latest=False) == (child, Decoded(None))
     assert not (tmp_path / "missing").exists()
 
 
@@ -328,7 +328,7 @@ async def test_interrupting_an_empty_child_checkpoint_records_settled_usage(tmp_
 
     [ledger] = usage_rows(storage, child.run_id)
     assert ledger["metrics"]["total_tokens"] == 18
-    assert storage.run_provider_calls(child.session_id, [child.run_id], include_members=False) == (call,)
+    assert storage.run_provider_calls(child.session_id, [child.run_id], include_members=False).value == (call,)
     assert (child.status, child.result) == ("failed", "Restarted")
     [stored] = storage.list_runs(child.session_id)
     assert (stored.status, stored.error) == (RunStatus.error, "Restarted")

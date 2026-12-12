@@ -142,11 +142,15 @@ async def run_info(authenticated: _Attempt) -> dict[str, object]:
 
 
 @router.get("/sources/{name}")
-async def saved_source(name: str, authenticated: _Attempt) -> dict[str, str]:
-    """Return a saved workflow's snapshotted bytes and SHA-256 for this attempt."""
+async def saved_source(
+    name: str,
+    authenticated: _Attempt,
+    key: Annotated[str | None, Query(pattern=r"^[^@]*@\d+$", max_length=4096)] = None,
+) -> dict[str, str]:
+    """Return a saved workflow's snapshotted bytes and SHA-256 for the planned call."""
     engine, attempt = authenticated
     with _refusals():
-        raw, sha256 = await nodes.saved_source(engine, attempt, name)
+        raw, sha256 = await nodes.saved_source(engine, attempt, name, key=key)
     return {"name": name, "source_b64": base64.b64encode(raw).decode("ascii"), "sha256": sha256}
 
 

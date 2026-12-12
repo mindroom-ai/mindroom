@@ -19,7 +19,7 @@ from mindroom.agent_loop.model_loop import EMPTY_REQUEST
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import AgentSpec, RunContext, UnstoredSession
 from mindroom.ai_run_metadata import build_ai_run_metadata_content
-from mindroom.budgets.pricing import model_prices, price_run_usage
+from mindroom.budgets.pricing import model_prices
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing, ReasoningConfig
@@ -80,6 +80,7 @@ from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.providers.registry import _fallback_chain, build_model_provider
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
+from mindroom.usage.settlement import price_run_usage
 from tests.fakes.request_sizing import PlainRequestSizing
 from tests.fakes.token_counter import fake_token_counter
 from tests.providers.bare_adapter import drain, drain_into
@@ -714,16 +715,16 @@ async def test_the_run_records_and_publishes_the_model_that_answered() -> None:
         ("bedrock-id", "Anthropic"),
     ]
     metadata = build_ai_run_metadata_content(
+        record=RunRecord(
+            run_id="run",
+            model=record.model,
+            model_provider=record.model_provider,
+            model_name=record.model_name,
+        ),
         config=config,
         model_name="merlin",
-        run_id="run",
         session_id="session",
         status=RunStatus.completed,
-        model=record.model,
-        model_provider=record.model_provider,
-        answering_model_name=record.model_name,
-        prices={},
-        tool_count=0,
     )[AI_RUN_METADATA_KEY]
     assert metadata["model"] == {
         "config": "bedrock",
@@ -1227,16 +1228,16 @@ async def test_same_id_backup_account_and_level_metadata() -> None:
     record = await _persisted_run(_with_fallbacks(primary, backup), run_id="r1", session_id="s1")
     assert record.model_name == "gpt-backup"
     metadata = build_ai_run_metadata_content(
+        record=RunRecord(
+            run_id="r1",
+            model=record.model,
+            model_provider=record.model_provider,
+            model_name=record.model_name,
+        ),
         config=config,
         model_name="gpt",
-        run_id="r1",
         session_id="s1",
         status=RunStatus.completed,
-        model=record.model,
-        model_provider=record.model_provider,
-        answering_model_name=record.model_name,
-        prices={},
-        tool_count=0,
     )[AI_RUN_METADATA_KEY]
     assert metadata["model"] == {
         "config": "gpt-backup",
@@ -1248,16 +1249,11 @@ async def test_same_id_backup_account_and_level_metadata() -> None:
 
     # 2. @level preserved on fallback metadata.
     level_meta = build_ai_run_metadata_content(
+        record=RunRecord(run_id="r2", model="claude-opus-5-5", model_provider="Anthropic", model_name="backup@xhigh"),
         config=config,
         model_name="opus@xhigh",
-        run_id="r2",
         session_id="s1",
         status=RunStatus.completed,
-        model="claude-opus-5-5",
-        model_provider="Anthropic",
-        answering_model_name="backup@xhigh",
-        prices={},
-        tool_count=0,
     )[AI_RUN_METADATA_KEY]
     assert level_meta["model"] == {
         "config": "backup@xhigh",

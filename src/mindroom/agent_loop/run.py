@@ -27,7 +27,7 @@ from mindroom.failure_text import failure_text
 from mindroom.goal_mode import persist_goal_outcome
 from mindroom.llm.events import RunFinished
 from mindroom.llm.messages import is_own_model_message, is_point_in_time_notice
-from mindroom.llm.runs import RUN_LOOP_STOP_REASON, RunRecord, RunStatus, run_tool_executions
+from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RUN_LOOP_STOP_REASON, RunRecord, RunStatus, run_tool_executions
 from mindroom.llm.usage import RunMetrics
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
@@ -42,8 +42,8 @@ if TYPE_CHECKING:
     from mindroom.llm.events import RunEvent
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest
-    from mindroom.llm.runs import AnyRunRecord, RunRequirement
-    from mindroom.llm.usage import ProviderCall
+    from mindroom.llm.runs import AnyRunRecord, ProviderCalls, RunRequirement
+    from mindroom.llm.usage import Decoded
     from mindroom.tool_system.tool_function import ToolFunction, ToolkitClose, ToolRunBind
 
 logger = get_logger(__name__)
@@ -111,7 +111,7 @@ def run_agent(
     request_template: ModelRequest,
     hooks: LoopHooks = NO_HOOKS,
     metadata: dict[str, Any] | None = None,
-    prior_provider_calls: tuple[ProviderCall, ...] = (),
+    prior_provider_calls: Decoded[ProviderCalls] = EMPTY_PROVIDER_CALLS,
 ) -> AsyncIterator[RunEvent]:
     """Run one agent turn: the spec's system messages, stable then turn, then ``run_input`` as history built it.
 

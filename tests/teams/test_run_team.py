@@ -34,11 +34,12 @@ from mindroom.shell.background_scope import current_shell_background_scope
 from mindroom.teams import envelope as team_envelope
 from mindroom.teams.delegate_tools import _MEMBER_PAUSED_RESULT, _NO_MEMBER_RESPONSE
 from mindroom.teams.prompt import TEAM_MEMBER_NOT_FOUND_TEMPLATE, render_members_roster
-from mindroom.teams.runtime import MemberEvent, leader_tool_specs, team_usage
+from mindroom.teams.runtime import MemberEvent, leader_tool_specs
 from mindroom.teams.spec import MemberBuild, TeamMember, TeamMode
 from mindroom.tool_system.context_scope import current_tool_call
 from mindroom.tool_system.runtime_context import current_execution_identity
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
+from mindroom.usage.turn import attempt_metrics
 from tests.agent_loop.helpers import add, echo, external, gated, toolkit
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.providers.gemini_ollama_support import build_adapter, ollama_ndjson
@@ -474,7 +475,7 @@ async def test_a_collaborate_run_stores_labeled_member_results_in_member_order()
     assert sorted(store.statuses[:2]) == [("checker", "COMPLETED"), ("writer", "COMPLETED")]
     assert store.statuses[2:] == [("panel", "COMPLETED")]
     # The turn's usage is the leader's plus each member's, counted once, within the leader's duration.
-    total = team_usage(record)
+    total = attempt_metrics(record)
     assert total is not None
     assert (total.tokens.input_tokens, total.tokens.output_tokens, total.tokens.total_tokens) == (911, 23, 934)
     assert total.duration == record.metrics.duration  # type: ignore[union-attr]

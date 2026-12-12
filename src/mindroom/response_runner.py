@@ -21,7 +21,6 @@ from mindroom.ai_run_metadata import (
     build_streaming_ai_run_metadata_content,
     model_payload,
     streaming_ai_run_content,
-    with_prior_usage,
 )
 from mindroom.ai_runtime import reply_ended_for_follow_up
 from mindroom.approval.response import continuation_response_kind, continuation_target
@@ -138,7 +137,7 @@ from mindroom.run_metadata_keys import (
     MATRIX_SOURCE_EVENT_IDS_METADATA_KEY,
     TURN_INTENT_RUN_METADATA_KEY,
 )
-from mindroom.run_telemetry import TurnTelemetry, prior_provider_calls
+from mindroom.run_telemetry import TurnTelemetry
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.scheduling.scheduled_run_records import record_silent_schedule_started_if_needed
 from mindroom.teams.envelope import TeamTurnSpec, team_response_stream
@@ -172,6 +171,8 @@ from mindroom.turn_origin import SenderKind, TurnIntent
 from mindroom.turn_plan import has_turn_planners, resolve_turn_plan
 from mindroom.turn_record import FixedReply, RevisionSnapshotChangedError
 from mindroom.turn_restrictions import TurnRestrictions, restamp_derived_turn_restrictions
+from mindroom.usage.turn import with_prior_usage
+from mindroom.usage.turn_storage import prior_provider_calls
 
 from .delivery_gateway import (
     FinalDeliveryRequest,
@@ -2387,12 +2388,6 @@ class ResponseRunner:
             turn.runtime.active_model_name,
             turn.runtime.budget_fallback_from,
             routing_metadata=turn.runtime.routing_metadata,
-            earlier_calls=await prior_provider_calls(
-                partial(self.deps.state_writer.create_storage, turn.execution_identity, scope=turn.history_scope),
-                request.response_envelope.target.session_id,
-                request.matrix_run_metadata,
-                include_members=turn.response_kind == "team",
-            ),
         )
         recorder = TurnRecorder(telemetry=telemetry)
         progress = TurnProgress()
@@ -2529,7 +2524,12 @@ class ResponseRunner:
             response_event_id=current_reply_event_id,
             stopped_by_user=current_span_stopped,
             live_ai_run=handle.ai_run_progress,
-            prior_provider_calls=recorder.telemetry.earlier_calls if recorder.telemetry is not None else (),
+            prior_provider_calls=await prior_provider_calls(
+                partial(self.deps.state_writer.create_storage, turn.execution_identity, scope=turn.history_scope),
+                request.response_envelope.target.session_id,
+                request.matrix_run_metadata,
+                include_members=turn.response_kind == "team",
+            ),
         )
 
         def response_stream() -> AsyncIterator[StreamInputChunk]:

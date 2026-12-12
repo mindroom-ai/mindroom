@@ -506,10 +506,10 @@ def parse_claude_usage(usage: Usage | BetaUsage) -> MessageMetrics:
     return MessageMetrics(tokens=counts.with_totals(), context=context)
 
 
-def parse_claude_iteration_tokens(usage: Usage | BetaUsage) -> tuple[TokenCounts, ...] | None:
-    """Keep the billable requests separate when Claude ran more than one sampling iteration."""
+def parse_claude_iteration_tokens(usage: Usage | BetaUsage, totals: TokenCounts) -> tuple[TokenCounts, ...]:
+    """Record the request boundary even when Claude billed only one sampling iteration."""
     if not isinstance(usage, BetaUsage) or not usage.iterations or len(usage.iterations) == 1:
-        return None
+        return (totals,)
     return tuple(
         TokenCounts(
             input_tokens=iteration.input_tokens,

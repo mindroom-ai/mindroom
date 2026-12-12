@@ -347,8 +347,9 @@ class _Gateway:
     def run_info(self, *, fresh_attempt: bool = False) -> dict[str, object]:
         return cast("dict[str, object]", self._request("GET", "run", initial_handshake=fresh_attempt))
 
-    def source(self, name: str) -> tuple[bytes, str]:
-        payload = cast("dict[str, object]", self._request("GET", f"sources/{urllib.parse.quote(name, safe='')}"))
+    def source(self, name: str, *, key: str) -> tuple[bytes, str]:
+        route = f"sources/{urllib.parse.quote(name, safe='')}?{urllib.parse.urlencode({'key': key})}"
+        payload = cast("dict[str, object]", self._request("GET", route))
         raw = base64.b64decode(str(payload["source_b64"]))
         sha256 = str(payload["sha256"])
         if hashlib.sha256(raw).hexdigest() != sha256:
@@ -1234,7 +1235,8 @@ def run(name: str, args: object = None) -> object:
     if lane.path.count(":run") >= _MAX_RUN_DEPTH:
         msg = f"Nested run() depth limit ({_MAX_RUN_DEPTH}) exceeded."
         raise WorkflowError(msg)
-    raw, sha256 = _gateway().source(name)
+    planned_key = f"{lane.path}@{lane.next_index}"
+    raw, sha256 = _gateway().source(name, key=planned_key)
     key = _next_key()
     child_path = f"{lane.path}/{key.rpartition('@')[2]}:run"
     _submit_group(key, {"op": "run", "name": name, "source_sha256": sha256}, lane, [child_path])

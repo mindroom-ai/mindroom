@@ -23,7 +23,6 @@ from mindroom.ai_run_metadata import (
     model_payload,
 )
 from mindroom.approval.tool_approval import shutdown_approval_runtime
-from mindroom.budgets.pricing import model_prices
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.models import ModelPricing, ModelPricingTier
 from mindroom.delegation.cost import SubagentCost, receive_subagent_cost, receiving_subagent_cost
@@ -58,6 +57,7 @@ from mindroom.session_storage.types import ConversationSession
 from mindroom.streaming import _StreamingResponse
 from mindroom.teams.leader import seed_team_resume_ai_run
 from mindroom.tool_system.authoring import Toolkit
+from mindroom.usage.turn import with_prior_usage
 from mindroom.workflow_constants import WORKFLOW_RECEIPT_PREFIX
 from tests.approval_continuation_helpers import approval_continuation, dispatch_approval
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
@@ -138,10 +138,9 @@ def test_provisional_ai_run_metadata_and_progress_unit(tmp_path: Path) -> None:
     priced.update_from_run(
         config,
         model_name="default",
-        record=record,
+        record=replace(record, tools=[]),
         messages=live_messages,
         prepared_history=prepared,
-        tool_count_override=0,
     )
     built = assert_provisional_contract(priced.payload())
     assert built["usage"] == {
@@ -163,7 +162,7 @@ def test_provisional_ai_run_metadata_and_progress_unit(tmp_path: Path) -> None:
     assert not progress.has_metrics()
     assert progress.payload() == {"version": 1, "model": model_payload(config, "default")}
 
-    progress.set_prepared_context(config, "default", prepared)
+    progress.set_prepared_context(config, "default", prepared, RunRecord(run_id="r1"))
     assert progress.has_metrics()
     assert (progress.payload() or {})["context"] == {"input_tokens": 12_345, "window_tokens": 100_000}
     v_prepared = progress.snapshot_version()
@@ -218,7 +217,8 @@ def test_unpriced_model_progress_keeps_tools_without_cost(tmp_path: Path) -> Non
         metrics=RunMetrics(tokens=TokenCounts(input_tokens=1_000)),
     )
     progress = ReplyAiRunProgress()
-    progress.update_from_run(config, model_name="default", record=record, messages=(), tool_count_override=2)
+    record.tools = [ToolExecution(tool_call_id=str(i), tool_name="echo") for i in range(2)]
+    progress.update_from_run(config, model_name="default", record=record, messages=())
     payload = assert_provisional_contract(progress.payload())
     assert "cost" not in payload
     assert "cost_unknown" not in payload
@@ -265,16 +265,17 @@ def test_mixed_reply_publishes_three_costs_and_preserves_unknown_on_stop(tmp_pat
     with receiving_subagent_cost(receipts):
         receive_subagent_cost(f"{WORKFLOW_RECEIPT_PREFIX}mixed", 0.025, unknown=True)
         completed = build_ai_run_metadata_content(
+            record=RunRecord(
+                run_id="r1",
+                model="gpt-primary",
+                model_provider="OpenAI",
+                metrics=metrics,
+                tools=[ToolExecution(tool_call_id="c1", tool_name="echo")],
+            ),
             config=config,
             model_name="default",
-            run_id="r1",
             session_id="s1",
             status=RunStatus.completed,
-            model="gpt-primary",
-            model_provider="OpenAI",
-            prices=model_prices(config),
-            tool_count=1,
-            metrics=metrics,
         )[AI_RUN_METADATA_KEY]
     assert progress.snapshot_version() != previous
     provisional = assert_provisional_contract(progress.payload())
@@ -303,7 +304,12 @@ def test_unpriced_own_usage_marks_known_cost_as_a_lower_bound(
     progress = ReplyAiRunProgress()
     receipts = SubagentCost()
     progress.bind_subagent_cost(receipts)
-    progress.set_prepared_context(config, "default", None, prior_usage=(usage,))
+    progress.set_prepared_context(
+        config,
+        "default",
+        None,
+        RunRecord(run_id="r1", metadata=with_prior_usage(None, {"prior": usage})),
+    )
     with receiving_subagent_cost(receipts):
         if receipt_field is not None:
             key = f"{WORKFLOW_RECEIPT_PREFIX}job" if receipt_field == "workflows_usd" else "child"
@@ -316,16 +322,16 @@ def test_unpriced_own_usage_marks_known_cost_as_a_lower_bound(
         else:
             progress.set_workflow_progress({"workflow_run_id": "no-model"})
         terminal = build_ai_run_metadata_content(
+            record=RunRecord(
+                run_id="r1",
+                model="gpt-primary" if unpriced_model else None,
+                model_provider="OpenAI" if unpriced_model else None,
+                metrics=metrics,
+            ),
             config=config,
             model_name="default",
-            run_id="r1",
             session_id="s1",
             status=RunStatus.completed,
-            model="gpt-primary" if unpriced_model else None,
-            model_provider="OpenAI" if unpriced_model else None,
-            prices=model_prices(config),
-            tool_count=0,
-            metrics=metrics,
         )[AI_RUN_METADATA_KEY]
     live = progress.payload()
     assert live is not None

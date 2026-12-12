@@ -28,13 +28,14 @@ from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.delegation import lifecycle
 from mindroom.delegation.background import DELEGATION_VETOED_KEY, delegation_child
 from mindroom.delegation.lifecycle import running_child_run
-from mindroom.delegation.recovery import read_child_run
+from mindroom.delegation.recovery import read_child_evidence, read_child_run
 from mindroom.delegation.state import SPENT_RUNS_KEY
 from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.live_frames import subagents as subagent_frames
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.provider import TextDelta, TurnCompleted
+from mindroom.llm.usage import Decoded
 from mindroom.orchestration import workflow_runtime
 from mindroom.orchestration.workflow_runtime import WorkflowRuntimeLifecycle
 from mindroom.script_runs import manager as script_manager
@@ -716,11 +717,12 @@ async def test_agent_whose_record_cannot_be_read_after_it_wrote_is_not_run_again
     if read == "postgres":
         errors[read] = pytest.importorskip("psycopg").OperationalError
 
-    async def unreadable(*_args: object, **_options: object) -> None:
+    async def unreadable(*_args: object, **_options: object) -> Decoded[RunRecord | None]:
         if read in errors:
             raise errors[read](diagnostic)
+        return Decoded(None)
 
-    monkeypatch.setattr(agent_nodes, "read_child_run", unreadable)
+    monkeypatch.setattr(agent_nodes, "read_child_evidence", unreadable)
     stack.context.config.models["default"].pricing = ModelPricing(input=1, output=1)
     stack.child_script(calls(tool_call("append", "c1", line="a")), answer("appended it", usage(11, 3)))
 
@@ -778,13 +780,12 @@ async def test_continued_agent_with_missing_spent_run_is_not_safe_to_replay(
         paths: RuntimePaths,
         *,
         tool_evidence: ChildToolEvidence | None = None,
-        unreadable_runs: set[str] | None = None,
-    ) -> RunRecord | None:
+    ) -> Decoded[RunRecord | None]:
         if turn.run_id == spent:
-            return None
-        return await read_child_run(turn, config, paths, tool_evidence=tool_evidence, unreadable_runs=unreadable_runs)
+            return Decoded(None)
+        return await read_child_evidence(turn, config, paths, tool_evidence=tool_evidence)
 
-    monkeypatch.setattr(agent_nodes, "read_child_run", read)
+    monkeypatch.setattr(agent_nodes, "read_child_evidence", read)
     await stack.continue_agents()
     (job,) = _node_jobs(stack)
     assert (job.job_id, job.adapter[SPENT_RUNS_KEY]) == (before.job_id, [spent])
@@ -1455,7 +1456,7 @@ async def test_unreadable_deadline_job_keeps_timeout_cause_only_after_cancellati
     async def cleanup(_entry: tool_job_runtime._Entry) -> BackgroundOutcome:
         return tool_job_runtime.BackgroundOutcome(status, cleanup_error if status == "failed" else "The job ended.")
 
-    monkeypatch.setattr(agent_nodes, "read_child_run", unreadable)
+    monkeypatch.setattr(agent_nodes, "read_child_evidence", unreadable)
     monkeypatch.setattr(stack.jobs, "_cleanup", cleanup)
     _hanging(stack)
     with pytest.raises(NodeFailed) as failed:

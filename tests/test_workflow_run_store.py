@@ -2054,6 +2054,23 @@ def test_shared_state_rejects_invalid_versions(open_store: OpenStore, tmp_path: 
         assert conn.execute("SELECT COUNT(*) FROM workflow_peer_calls").fetchone()[0] == 0
 
 
+def test_get_pinned_source(open_backend_store: OpenStore, tmp_path: Path) -> None:
+    """Find an earlier snapshot by attempt or hash, scoped to the run and saved name."""
+    store = open_backend_store(tmp_path / "workflow.sqlite3")
+    store.reserve_run(_run())
+    v1, v2 = (b"# \xe9\x00", "sha1"), (b"# newer", "sha2")
+    store.put_source(_RUN_A, 1, 0, "sub", *v1)
+    store.put_source(_RUN_A, 3, 0, "sub", *v2)
+
+    assert store.get_pinned_source(_RUN_A, "sub", up_to_attempt=0) is None
+    assert store.get_pinned_source(_RUN_A, "sub", up_to_attempt=2) == v1
+    assert store.get_pinned_source(_RUN_A, "sub", up_to_attempt=4) == v2
+    assert store.get_pinned_source(_RUN_A, "sub", up_to_attempt=4, sha256="sha1") == v1
+    assert store.get_pinned_source(_RUN_A, "sub", up_to_attempt=4, sha256="missing") is None
+    assert store.get_pinned_source(_RUN_A, "other", up_to_attempt=4, sha256="sha1") is None
+    assert store.get_pinned_source(_RUN_B, "sub", up_to_attempt=4) is None
+
+
 def test_worker_sources_questions_and_nested_usage(open_backend_store: OpenStore, tmp_path: Path) -> None:
     """Snapshots, lookup projections and large counters round-trip through the real store."""
     store = open_backend_store(tmp_path / "workflow.sqlite3")

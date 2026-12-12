@@ -28,7 +28,6 @@ from mindroom.delegation.lifecycle import (
     bot_in_room,
     caller_grants_child,
     delegation_grant,
-    retry_checkpoint_read,
     workflow_runs_agent,
 )
 from mindroom.delegation.parent_updates import latest_blocker_seq
@@ -45,6 +44,7 @@ from mindroom.matrix_content_keys import CONVERSATION_CONTENT_KEY
 from mindroom.matrix_identifiers import is_concrete_matrix_user_id
 from mindroom.message_target import MessageTarget
 from mindroom.requester_identity import is_human_requester_id
+from mindroom.session_storage.checkpoint import retry_checkpoint_read
 from mindroom.tool_jobs.approvals import end_tool_call_approval, prune_job_approvals
 from mindroom.tool_jobs.authorization import locally_allowed, toolkit_offered
 from mindroom.tool_jobs.conversation import current_source_turn, restored_job_context, unheld_jobs

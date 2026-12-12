@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from copilot.session_events import (
@@ -251,8 +251,7 @@ async def read_step(session: LiveSession, identity: ModelIdentity, timer: TurnTi
         if calls
         else _STOP_REASONS.get(turn.finish_reason or "", "incomplete" if turn.finish_reason else "end")
     )
-    request_tokens = tuple(turn.request_tokens)
-    for output in finished_turn(
+    for event in finished_turn(
         identity,
         timer,
         content=content,
@@ -261,5 +260,6 @@ async def read_step(session: LiveSession, identity: ModelIdentity, timer: TurnTi
         usage=turn.usage,
         stop_reason=stop,
         raw_stop_reason=turn.finish_reason,
+        request_tokens=tuple(turn.request_tokens),
     ):
-        yield replace(output, request_tokens=request_tokens) if isinstance(output, UsageReported) else output
+        yield event

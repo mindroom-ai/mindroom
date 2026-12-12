@@ -108,6 +108,7 @@ if TYPE_CHECKING:
     from mindroom.workflow_runs.agent_nodes import AgentRuntime
     from mindroom.workflow_runs.engine import WorkflowEngine
     from mindroom.workflow_runs.models import NodeRequest
+    from mindroom.workflow_runs.store import WorkflowRunStore
 
 __all__ = [
     "admit",
@@ -281,14 +282,45 @@ async def resolve_source(engine: WorkflowEngine, context: ToolExecutionContext, 
     return await engine.scripts.resolve_source(context, source=source, path=path, create_workspace=name is None)
 
 
-async def saved_source(engine: WorkflowEngine, attempt: ScriptRunRecord, name: str) -> tuple[bytes, str]:
-    """Return the saved workflow bytes and SHA-256 for *name*, snapshotted once per attempt."""
+def _pinned_saved_source(
+    store: WorkflowRunStore,
+    run: WorkflowRun,
+    name: str,
+    key: str | None,
+) -> tuple[bytes, str] | None:
+    saved = store.get_node(run.run_id, key) if key is not None else None
+    if (
+        saved is not None
+        and saved.kind == "group"
+        and saved.request.get("op") == "run"
+        and saved.request.get("name") == name
+    ):
+        # Only a group explicitly named in rerun refreshes from disk, not one dirtied by an earlier call.
+        if saved.digest == "":
+            return store.get_source(run.run_id, run.attempt, name)
+        # A different group calling the same workflow may have refreshed the latest snapshot.
+        sha256 = saved.request.get("source_sha256")
+        if isinstance(sha256, str):
+            pinned = store.get_pinned_source(run.run_id, name, up_to_attempt=run.attempt, sha256=sha256)
+            if pinned is not None:
+                return pinned
+    return store.get_pinned_source(run.run_id, name, up_to_attempt=run.attempt)
+
+
+async def saved_source(
+    engine: WorkflowEngine,
+    attempt: ScriptRunRecord,
+    name: str,
+    *,
+    key: str | None = None,
+) -> tuple[bytes, str]:
+    """Return the pinned bytes and SHA-256 for a saved workflow call, snapshotting from disk if needed."""
     run = await _current_run(engine, attempt)
     try:
         validate_workflow_name(name)
     except ValueError as exc:
         raise WorkflowRunStoreError(str(exc)) from exc
-    if (existing := await asyncio.to_thread(engine.store.get_source, run.run_id, run.attempt, name)) is not None:
+    if (existing := await asyncio.to_thread(_pinned_saved_source, engine.store, run, name, key)) is not None:
         return existing
     context = engine.authorize(run)
     if context is None:

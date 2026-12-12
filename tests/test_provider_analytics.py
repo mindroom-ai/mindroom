@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import pytest
@@ -11,7 +11,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing, ModelPricingTier
 from mindroom.llm.runs import RunRecord, RunStatus
-from mindroom.llm.usage import RunMetrics, TokenCounts
+from mindroom.llm.usage import ProviderCall, RunMetrics, TokenCounts
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.usage.provider_analytics import attribute_7d_usage
@@ -24,8 +24,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-def test_analytics_use_precomputed_tier_costs_and_base_rates_for_aggregate_fallback() -> None:
-    """An old daily row is never priced as if all its tokens belonged to one request."""
+def test_analytics_attribute_precomputed_costs_without_repricing_report_buckets() -> None:
+    """An unvalued report row is not new evidence for tariff settlement."""
     pricing = ModelPricing(
         input=1,
         output=1,
@@ -44,12 +44,75 @@ def test_analytics_use_precomputed_tier_costs_and_base_rates_for_aggregate_fallb
     )
     result = attribute_7d_usage([], (days, {"agent": days}), config, datetime(2026, 12, 10, tzinfo=UTC))
 
-    assert result.top_models_7d[0].cost_usd_7d == pytest.approx(0.50)
-    assert result.top_agents_7d[0].cost_usd_7d == pytest.approx(0.50)
-    assert result.cache_savings_usd_7d == pytest.approx(0.30)
+    assert result.top_models_7d[0].cost_usd_7d == pytest.approx(0.39)
+    assert result.top_agents_7d[0].cost_usd_7d == pytest.approx(0.39)
+    assert result.cache_savings_usd_7d == pytest.approx(0.21)
     before = _usage_sources_signature(config)
     config.models["long"].pricing = pricing.model_copy(update={"tiers": []})
     assert _usage_sources_signature(config) != before
+
+
+@pytest.mark.parametrize("same_bucket", [True, False], ids=["same-model-day", "different-models-days"])
+def test_analytics_omit_cache_savings_when_a_priced_dispatch_has_an_unknown_discount(
+    tmp_path: Path,
+    same_bucket: bool,
+) -> None:
+    """A $0.09 read saving cannot offset an unknown write penalty that is at least $0.12."""
+    now = datetime(2026, 12, 10, tzinfo=UTC)
+    pricing = ModelPricing(
+        input=1,
+        output=1,
+        cache_read=0.1,
+        cache_write=2,
+        tiers=[ModelPricingTier(above_input_tokens=100_000, input=2, output=2, cache_read=0.2, cache_write=4)],
+    )
+    config = Config(
+        agents={"agent": AgentConfig(display_name="Agent")},
+        models={model: ModelConfig(provider="anthropic", id=model, pricing=pricing) for model in ("tiered", "other")},
+    )
+    read_model, read_at = ("tiered", now) if same_bucket else ("other", now - timedelta(days=1))
+    paths = test_runtime_paths(tmp_path)
+    storage = create_session_storage("agent", config, paths, None)
+    runs = []
+    for run_id, model, at, tokens, known_request in (
+        ("read", read_model, read_at, TokenCounts(cache_read_tokens=100_000), True),
+        ("write", "tiered", now, TokenCounts(cache_write_tokens=120_000), False),
+    ):
+        runs.append(
+            RunRecord(
+                run_id=run_id,
+                status=RunStatus.completed,
+                model_provider="Anthropic",
+                model=model,
+                created_at=int(at.timestamp()),
+                metrics=RunMetrics(tokens=tokens),
+                provider_calls=[
+                    ProviderCall(
+                        provider_attempt_id=run_id,
+                        provider="Anthropic",
+                        model_id=model,
+                        outcome="completed",
+                        started_at=at.timestamp(),
+                        duration_ms=1,
+                        tokens=tokens,
+                        request_tokens=(tokens,) if known_request else None,
+                    ),
+                ],
+            ),
+        )
+    persist_runs(storage, ConversationSession(kind="agent", session_id="session", owner_id="agent"), *runs)
+
+    usage = collect_admin_daily_usage_with_entities(config=config, runtime_paths=paths)
+    assert attribute_7d_usage([], usage, config, now).cache_savings_usd_7d is None
+    days, _ = usage
+    (write_row,) = days[-1].model_breakdown
+    assert write_row.cost_usd == pytest.approx(0.25 if same_bucket else 0.24)
+    assert write_row.cache_savings_usd is None
+    assert write_row.cache_savings_incomplete
+    if not same_bucket:
+        (read_row,) = days[0].model_breakdown
+        assert read_row.cache_savings_usd == pytest.approx(0.09)
+        assert not read_row.cache_savings_incomplete
 
 
 def test_analytics_leave_cost_unknown_for_retained_total_only_usage(tmp_path: Path) -> None:

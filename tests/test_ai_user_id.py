@@ -26,13 +26,11 @@ from mindroom.ai import (
     _prepare_agent_and_prompt,
     _stream_completed_without_visible_output,
     _StreamingAttemptState,
-    agent_run_metadata_content,
     ai_response,
     stream_agent_response,
 )
 from mindroom.ai_run_metadata import ReplyUsage, build_ai_run_metadata_content
 from mindroom.ai_runtime import queued_message_signal_context
-from mindroom.budgets.pricing import PricedModel
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
@@ -58,8 +56,8 @@ from mindroom.llm.media import File
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import TextDelta, TurnCompleted, UsageReported
-from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, ToolExecution
-from mindroom.llm.usage import MessageMetrics, ModelMetrics, RunMetrics, TokenCounts, team_run_usage
+from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution
+from mindroom.llm.usage import MessageMetrics, ModelMetrics, RunMetrics, TokenCounts
 from mindroom.media_inputs import MediaInputs
 from mindroom.memory.functions import MemoryPromptParts
 from mindroom.message_target import MessageTarget
@@ -103,6 +101,7 @@ from mindroom.tool_system.worker_routing import (
     build_tool_execution_identity,
 )
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT
+from mindroom.usage.turn import with_prior_usage
 from tests.ai_user_id_helpers import (
     _config,
     _config_with_team,
@@ -367,22 +366,21 @@ def test_reply_usage_leaves_out_zero_counters() -> None:
 def test_ai_run_metadata_prefers_provider_counters_over_estimate_for_cache_token_providers() -> None:
     """Cache-token providers report context as raw input plus cache read/write, not the estimate."""
     metadata = build_ai_run_metadata_content(
-        prices={},
+        record=replace(
+            _answered(
+                "claude-sonnet-5",
+                "google",
+                input_tokens=1_200,
+                cache_read_tokens=45_000,
+                cache_write_tokens=5_000,
+            ),
+            model="claude-sonnet-5",
+            model_provider="google",
+        ),
         config=_metadata_config("vertexai_claude", "claude-sonnet-5"),
         model_name="default",
-        run_id="run-1",
         session_id="session-1",
         status=RunStatus.completed,
-        model="claude-sonnet-5",
-        model_provider="google",
-        tool_count=0,
-        context_run=_answered(
-            "claude-sonnet-5",
-            "google",
-            input_tokens=1_200,
-            cache_read_tokens=45_000,
-            cache_write_tokens=5_000,
-        ),
         prepared_history=PreparedHistoryState(prepared_context_tokens=30_210, native_history=None),
     )
 
@@ -397,16 +395,15 @@ def test_ai_run_metadata_prefers_provider_counters_over_estimate_for_cache_token
 def test_ai_run_metadata_context_uses_raw_input_for_non_cache_token_providers() -> None:
     """Providers whose input counter already includes cached tokens report raw input as the context."""
     metadata = build_ai_run_metadata_content(
-        prices={},
+        record=replace(
+            _answered("test-model", "openai", input_tokens=700, cache_read_tokens=512),
+            model="test-model",
+            model_provider="openai",
+        ),
         config=_metadata_config("openai", "test-model"),
         model_name="default",
-        run_id="run-1",
         session_id="session-1",
         status=RunStatus.completed,
-        model="test-model",
-        model_provider="openai",
-        tool_count=0,
-        context_run=_answered("test-model", "openai", input_tokens=700, cache_read_tokens=512),
         prepared_history=PreparedHistoryState(prepared_context_tokens=30_210, native_history=None),
     )
 
@@ -420,16 +417,15 @@ def test_ai_run_metadata_context_uses_raw_input_for_non_cache_token_providers() 
 def test_ai_run_metadata_context_of_a_request_that_only_wrote_the_cache_shows_its_split() -> None:
     """A Claude request that wrote the prompt cache and read none of it shows its whole context as uncached input."""
     metadata = build_ai_run_metadata_content(
-        prices={},
+        record=replace(
+            _answered("claude-sonnet-5", "Anthropic", input_tokens=200, cache_write_tokens=1_000),
+            model="claude-sonnet-5",
+            model_provider="Anthropic",
+        ),
         config=_metadata_config("anthropic", "claude-sonnet-5"),
         model_name="default",
-        run_id="run-1",
         session_id="session-1",
         status=RunStatus.completed,
-        model="claude-sonnet-5",
-        model_provider="Anthropic",
-        tool_count=0,
-        context_run=_answered("claude-sonnet-5", "Anthropic", input_tokens=200, cache_write_tokens=1_000),
         prepared_history=PreparedHistoryState(prepared_context_tokens=30_210, native_history=None),
     )
 
@@ -444,15 +440,11 @@ def test_ai_run_metadata_context_of_a_request_that_only_wrote_the_cache_shows_it
 def test_ai_run_metadata_context_falls_back_to_estimate_without_provider_counters() -> None:
     """Without any provider usage counters, the pre-flight estimate still populates the context block."""
     metadata = build_ai_run_metadata_content(
-        prices={},
+        record=RunRecord(run_id="run-1", model="claude-sonnet-5", model_provider="Anthropic"),
         config=_metadata_config("anthropic", "claude-sonnet-5"),
         model_name="default",
-        run_id="run-1",
         session_id="session-1",
         status=RunStatus.completed,
-        model="claude-sonnet-5",
-        model_provider="Anthropic",
-        tool_count=0,
         prepared_history=PreparedHistoryState(prepared_context_tokens=30_210, native_history=None),
     )
 
@@ -479,16 +471,11 @@ def test_ai_run_metadata_context_of_a_run_that_failed_before_its_model_answered_
     )
 
     metadata = build_ai_run_metadata_content(
-        prices={},
+        record=replace(failed, model="claude-sonnet-5", model_provider="Anthropic"),
         config=_metadata_config("anthropic", "claude-sonnet-5"),
         model_name="default",
-        run_id="run-2",
         session_id="session-1",
         status=RunStatus.error,
-        model="claude-sonnet-5",
-        model_provider="Anthropic",
-        tool_count=0,
-        context_run=failed,
         prepared_history=PreparedHistoryState(prepared_context_tokens=30_210, native_history=None),
     )
 
@@ -498,17 +485,18 @@ def test_ai_run_metadata_context_of_a_run_that_failed_before_its_model_answered_
 def test_ai_run_metadata_context_regression_cached_prefix_sample() -> None:
     """Regression: a 49,886-token cached prefix must not be reported as a 30,210-token context."""
     metadata = build_ai_run_metadata_content(
-        prices={},
+        record=replace(
+            _answered("claude-sonnet-5", "google", input_tokens=1_777, cache_read_tokens=49_886),
+            model="claude-sonnet-5",
+            model_provider="google",
+            metrics=RunMetrics(
+                tokens=TokenCounts(input_tokens=3_277, cache_read_tokens=99_772, cache_write_tokens=49_886),
+            ),
+        ),
         config=_metadata_config("vertexai_claude", "claude-sonnet-5"),
         model_name="default",
-        run_id="run-1",
         session_id="session-1",
         status=RunStatus.completed,
-        model="claude-sonnet-5",
-        model_provider="google",
-        tool_count=0,
-        metrics=RunMetrics(tokens=TokenCounts(input_tokens=3_277, cache_read_tokens=99_772, cache_write_tokens=49_886)),
-        context_run=_answered("claude-sonnet-5", "google", input_tokens=1_777, cache_read_tokens=49_886),
         prepared_history=PreparedHistoryState(prepared_context_tokens=30_210, native_history=None),
     )
 
@@ -522,17 +510,18 @@ def test_ai_run_metadata_context_regression_cached_prefix_sample() -> None:
 
 def test_ai_run_metadata_records_reply_cost_as_a_decimal_string() -> None:
     """Matrix event JSON forbids floats, so the reply's cost travels as a decimal string."""
+    model = ModelConfig(provider="openai", id="test-model", pricing=ModelPricing(input=2, output=8))
     metadata = build_ai_run_metadata_content(
-        config=_metadata_config("openai", "test-model"),
+        record=RunRecord(
+            run_id="run-1",
+            model="test-model",
+            model_provider="OpenAI",
+            metrics=RunMetrics(tokens=TokenCounts(input_tokens=1_000, output_tokens=10)),
+        ),
+        config=Config(models={"default": model}),
         model_name="default",
-        run_id="run-1",
         session_id="session-1",
         status=RunStatus.completed,
-        model="test-model",
-        model_provider="OpenAI",
-        tool_count=0,
-        metrics=RunMetrics(tokens=TokenCounts(input_tokens=1_000, output_tokens=10)),
-        prices={("OpenAI", "test-model"): PricedModel(ModelPricing(input=2, output=8), input_includes_cache=True)},
     )
 
     assert metadata[AI_RUN_METADATA_KEY]["cost"] == {"usd": "0.00208"}
@@ -571,11 +560,10 @@ def test_an_agent_reply_on_a_priced_model_publishes_its_cost(tmp_path: Path) -> 
         metrics=metrics,
     )
 
-    content = agent_run_metadata_content(
+    content = build_ai_run_metadata_content(
         config,
         record,
         model_name="default",
-        run_id="run-1",
         session_id="session-1",
         status=RunStatus.completed,
         prepared_history=None,
@@ -594,11 +582,10 @@ def test_an_agent_reply_publishes_how_many_tool_calls_its_run_made() -> None:
         tools=[ToolExecution(tool_call_id=call_id, tool_name="search") for call_id in ("call-1", "call-2")],
     )
 
-    content = agent_run_metadata_content(
+    content = build_ai_run_metadata_content(
         config,
         record,
         model_name="default",
-        run_id="run-1",
         session_id="session-1",
         status=RunStatus.completed,
         prepared_history=None,
@@ -610,16 +597,16 @@ def test_an_agent_reply_publishes_how_many_tool_calls_its_run_made() -> None:
 def test_ai_run_metadata_omits_cost_without_prices() -> None:
     """A reply on a model without prices carries no cost."""
     metadata = build_ai_run_metadata_content(
+        record=RunRecord(
+            run_id="run-1",
+            model="test-model",
+            model_provider="OpenAI",
+            metrics=RunMetrics(tokens=TokenCounts(input_tokens=1_000, output_tokens=10)),
+        ),
         config=_metadata_config("openai", "test-model"),
         model_name="default",
-        run_id="run-1",
         session_id="session-1",
         status=RunStatus.completed,
-        model="test-model",
-        model_provider="OpenAI",
-        tool_count=0,
-        metrics=RunMetrics(tokens=TokenCounts(input_tokens=1_000, output_tokens=10)),
-        prices={},
     )
 
     assert "cost" not in metadata[AI_RUN_METADATA_KEY]
@@ -645,16 +632,11 @@ def test_ai_run_metadata_splits_uncached_input_per_model() -> None:
         },
     )
     metadata = build_ai_run_metadata_content(
-        prices={},
+        record=RunRecord(run_id="run-1", model="gpt-6-luna", model_provider="OpenAI", metrics=metrics),
         config=_metadata_config("openai", "gpt-6-luna"),
         model_name="default",
-        run_id="run-1",
         session_id="session-1",
         status=RunStatus.completed,
-        model="gpt-6-luna",
-        model_provider="OpenAI",
-        tool_count=0,
-        metrics=metrics,
     )
 
     assert metadata[AI_RUN_METADATA_KEY]["usage"]["uncached_input_tokens"] == 600 + 110
@@ -665,20 +647,21 @@ def test_ai_run_metadata_publishes_throughput_for_timed_legs_only() -> None:
     leader = RunMetrics(tokens=TokenCounts(output_tokens=100), duration=3.0)
     member = RunMetrics(tokens=TokenCounts(output_tokens=10), decode_duration=0.25, decode_output_tokens=10)
     prior = RunMetrics(tokens=TokenCounts(output_tokens=21), decode_duration=0.5, decode_output_tokens=21)
-    team = team_run_usage(leader, [member])
 
     metadata = build_ai_run_metadata_content(
-        prices={},
+        record=TeamRunRecord(
+            run_id="run-1",
+            team_id="team",
+            model="test-model",
+            model_provider="OpenAI",
+            metrics=leader,
+            ended_member_runs=[RunRecord(run_id="member", metrics=member)],
+            metadata=with_prior_usage(None, {"earlier": prior}),
+        ),
         config=_metadata_config("openai", "test-model"),
         model_name="default",
-        run_id="run-1",
         session_id="session-1",
         status=RunStatus.completed,
-        model="test-model",
-        model_provider="OpenAI",
-        tool_count=0,
-        metrics=team,
-        prior_usage=[prior],
     )
 
     usage = metadata[AI_RUN_METADATA_KEY]["usage"]
@@ -689,16 +672,16 @@ def test_ai_run_metadata_publishes_throughput_for_timed_legs_only() -> None:
 def test_ai_run_metadata_splits_uncached_input_from_streamed_counters() -> None:
     """Without per-model details the run's own model decides how cache reads are counted."""
     metadata = build_ai_run_metadata_content(
-        prices={},
+        record=RunRecord(
+            run_id="run-1",
+            model="gpt-6-luna",
+            model_provider="OpenAI",
+            metrics=RunMetrics(tokens=TokenCounts(input_tokens=1_674, cache_read_tokens=1_408, output_tokens=31)),
+        ),
         config=_metadata_config("openai", "gpt-6-luna"),
         model_name="default",
-        run_id="run-1",
         session_id="session-1",
         status=RunStatus.completed,
-        model="gpt-6-luna",
-        model_provider="OpenAI",
-        tool_count=0,
-        metrics=RunMetrics(tokens=TokenCounts(input_tokens=1_674, cache_read_tokens=1_408, output_tokens=31)),
     )
 
     usage = metadata[AI_RUN_METADATA_KEY]["usage"]
@@ -709,16 +692,16 @@ def test_ai_run_metadata_splits_uncached_input_from_streamed_counters() -> None:
 def test_ai_run_metadata_counts_a_configured_vertex_claude_models_cache_writes_as_new_input() -> None:
     """A model configured as Claude on Vertex AI counts its cache tokens outside its input, whatever its ID says."""
     metadata = build_ai_run_metadata_content(
-        prices={},
+        record=RunRecord(
+            run_id="run-1",
+            model="custom-sonnet",
+            model_provider="VertexAI",
+            metrics=RunMetrics(tokens=TokenCounts(input_tokens=8, cache_read_tokens=100, cache_write_tokens=20)),
+        ),
         config=_metadata_config("vertexai_claude", "custom-sonnet"),
         model_name="default",
-        run_id="run-1",
         session_id="session-1",
         status=RunStatus.completed,
-        model="custom-sonnet",
-        model_provider="VertexAI",
-        tool_count=0,
-        metrics=RunMetrics(tokens=TokenCounts(input_tokens=8, cache_read_tokens=100, cache_write_tokens=20)),
     )
 
     assert metadata[AI_RUN_METADATA_KEY]["usage"]["uncached_input_tokens"] == 28
@@ -1317,7 +1300,7 @@ class TestUserIdPassthrough:
         _install(monkeypatch, *turns)
         completed: list[CompletedAttempt] = []
         built: list[object] = []
-        monkeypatch.setattr("mindroom.ai.agent_run_metadata_content", lambda *args, **_kwargs: built.append(args))
+        monkeypatch.setattr("mindroom.ai.build_ai_run_metadata_content", lambda *args, **_kwargs: built.append(args))
 
         await collect_streamed_response_content(
             stream_agent_response(

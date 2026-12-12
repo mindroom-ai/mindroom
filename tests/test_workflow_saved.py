@@ -26,9 +26,11 @@ from mindroom.commands.parsing import (
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.script_runs import manager as manager_module
 from mindroom.script_runs.models import ScriptRunState
+from mindroom.script_runs.reasons import RUNTIME_RESTARTED
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.workflow_runs import nodes as nodes_module
 from mindroom.workflow_runs.models import WorkflowNode, WorkflowNodeState, WorkflowRunState
+from mindroom.workflow_runs.replay import DIRTY_DIGEST
 from mindroom.workflow_runs.saved import (
     SavedWorkflow,
     list_saved,
@@ -51,6 +53,8 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
     from pathlib import Path
     from types import ModuleType
+
+    from mindroom.workflow_runs.models import WorkflowRun
 
 
 @pytest_asyncio.fixture
@@ -307,6 +311,24 @@ def test_sdk_run_stops_at_depth_limit(gateway: FakeWorkflowGateway, sdk: ModuleT
     gateway.sources["loop"] = b"from mindroom.workflow import run\ndef main(args):\n    return run('loop')\n"
     with pytest.raises(sdk.WorkflowError, match="depth"):
         sdk.run("loop")
+    assert gateway.requests[2][1].endswith("/sources/loop?key=%2F0%3Arun%400")
+
+
+@pytest.mark.usefixtures("in_main")
+def test_sdk_run_source_failure_keeps_call_key(gateway: FakeWorkflowGateway, sdk: ModuleType) -> None:
+    """A script can catch a source error without shifting the keys of subsequent calls."""
+    gateway.refuse = (404, {"detail": "Missing source."})
+    with pytest.raises(sdk.WorkflowError, match="Missing source"):
+        sdk.run("missing")
+    gateway.refuse = None
+    gateway.sources["sub"] = b"def main(args):\n    return 'ok'\n"
+
+    assert sdk.run("sub") == "ok"
+    assert [path.rsplit("/", 1)[-1] for method, path in gateway.requests if method == "GET"] == [
+        "missing?key=%400",
+        "sub?key=%400",
+    ]
+    assert gateway.nodes[0]["key"] == "@0"
 
 
 @pytest.mark.asyncio
@@ -325,9 +347,11 @@ async def test_run_executes_the_bytes_snapshotted_for_the_attempt(stack: Workflo
         (workspace / "workflows" / "sub.py").write_bytes(v2)
         second = await client.get("sources/sub")
         missing = await client.get("sources/missing")
+        invalid_key = await client.get("sources/sub", params={"key": "@bad"})
 
     assert second.status_code == 200
     assert missing.status_code == 404
+    assert invalid_key.status_code == 422
     expected_sha = hashlib.sha256(v1).hexdigest()
     assert first.json()["sha256"] == expected_sha
     assert second.json()["sha256"] == expected_sha
@@ -342,66 +366,132 @@ async def test_run_executes_the_bytes_snapshotted_for_the_attempt(stack: Workflo
     assert stored.request["source_sha256"] == expected_sha
 
 
+async def _saved_snapshot(stack: WorkflowStack, key: str | None = None) -> tuple[bytes, str]:
+    async with stack.http() as client:
+        response = await client.get("sources/sub", params=None if key is None else {"key": key})
+    assert response.status_code == 200, response.text
+    snap = response.json()
+    return base64.b64decode(snap["source_b64"]), snap["sha256"]
+
+
+async def _submit_saved_group(stack: WorkflowStack, key: str) -> tuple[bytes, str, bool]:
+    raw, sha256 = await _saved_snapshot(stack, key)
+    receipt = await stack.submit(
+        key,
+        "group",
+        {"op": "run", "name": "sub", "source_sha256": sha256},
+        {"members": [f"/{key.removeprefix('@')}:run"]},
+    )
+    return raw, sha256, receipt.cached
+
+
+async def _restart_attempt(stack: WorkflowStack) -> WorkflowRun:
+    await stack.scripts.end(stack.attempt.run_id, ScriptRunState.INTERRUPTED, reason=RUNTIME_RESTARTED)
+    run = stack.store.get_run(stack.run_id)
+    assert (await stack.engine.settle(run, replay=True)).state is WorkflowRunState.STARTING
+    return await stack.engine.launch(stack.run_id, stack.context, recovering=True)
+
+
 @pytest.mark.asyncio
-async def test_edited_saved_file_reruns_its_group_on_resume(stack: WorkflowStack) -> None:
-    """Editing a saved workflow file changes its snapshot hash on resume and reruns the group and what follows."""
+@pytest.mark.parametrize("recovery", [True, False], ids=["restart", "resume"])
+@pytest.mark.parametrize("deleted", [False, True], ids=["edited", "deleted"])
+async def test_replay_pins_saved_source(stack: WorkflowStack, recovery: bool, deleted: bool) -> None:
+    """A saved source edit or deletion does not invalidate the run group or its dependent calls on replay."""
+    workspace = stack.context.agent_workspace_root(create=True)
+    v1 = b"def main(args):\n    return 'v1'\n"
+    sha1 = hashlib.sha256(v1).hexdigest()
+    save_source(workspace, "sub", v1)
+    assert (await stack.start(source="def main(args):\n    return 1\n")).attempt == 1
+    inner = tool_args("counter", "append", line="inside")
+    after = tool_args("counter", "append", line="after")
+    assert await _submit_saved_group(stack, "@0") == (v1, sha1, False)
+    await stack.result("/0:run@0", "tool", inner)
+    await stack.result("@1", "tool", after)
+
+    path = workspace / "workflows" / "sub.py"
+    if deleted:
+        path.unlink()
+    else:
+        path.write_bytes(b"def main(args):\n    return 'v2'\n")
+    if recovery:
+        run = await _restart_attempt(stack)
+    else:
+        await stack.finish_attempt(result="done")
+        await stack.end_attempt(ScriptRunState.EXITED)
+        run = await stack.resume(stack.run_id)
+    assert run.attempt == 2
+    assert run.previous_source_digest == run.source_digest
+
+    snapshot = await _submit_saved_group(stack, "@0")
+    inner_receipt = await stack.settled(await stack.submit("/0:run@0", "tool", inner))
+    after_receipt = await stack.settled(await stack.submit("@1", "tool", after))
+    generations = [node.generation for node in stack.store.nodes(stack.run_id)]
+    changed = [
+        line for line in stack.store.log(stack.run_id) if "changed between attempts without a script edit" in line
+    ]
+    assert (snapshot, inner_receipt.cached, after_receipt.cached, generations, changed) == (
+        (v1, sha1, True),
+        True,
+        True,
+        [1, 1, 1],
+        [],
+    )
+
+
+@pytest.mark.asyncio
+async def test_explicit_group_rerun_refreshes_only_its_snapshot(stack: WorkflowStack) -> None:
+    """Same-name sibling groups can pin different revisions and keep them after another restart."""
     workspace = stack.context.agent_workspace_root(create=True)
     v1 = b"def main(args):\n    return 'v1'\n"
     v2 = b"def main(args):\n    return 'v2'\n"
+    old = (v1, hashlib.sha256(v1).hexdigest())
+    new = (v2, hashlib.sha256(v2).hexdigest())
     save_source(workspace, "sub", v1)
-    await stack.start(source="def main(args):\n    return 1\n")
+    await stack.start()
+    assert await _submit_saved_group(stack, "@0") == (*old, False)
+    assert await _submit_saved_group(stack, "@1") == (*old, False)
+    target, _ = stack.store.nodes(stack.run_id)
+    await stack.end_attempt(ScriptRunState.FAILED)
 
-    async with stack.http() as client:
-        snap1 = (await client.get("sources/sub")).json()
-    await stack.submit(
-        "@0",
-        "group",
-        {"op": "run", "name": "sub", "source_sha256": snap1["sha256"]},
-        {"members": ["/0:run"]},
-    )
-    await stack.result("/0:run@0", "tool", tool_args("counter", "append", line="inside"))
-    await stack.result("@1", "tool", tool_args("counter", "append", line="after"))
-    await stack.finish_attempt(result="done")
-    await stack.end_attempt(ScriptRunState.EXITED)
+    path = workspace / "workflows" / "sub.py"
+    path.write_bytes(v2)
+    await stack.resume(stack.run_id, rerun=[f"n{target.seq}"])
+    assert await _saved_snapshot(stack, "@0") == new
+    path.unlink()
+    assert await _submit_saved_group(stack, "@0") == (*new, False)
+    # Though dirtied by @0, @1 still executes its own snapshot, not the current attempt's v2.
+    assert await _submit_saved_group(stack, "@1") == (*old, False)
 
-    # Resume without editing: group, inner call, and after call all hit cache.
-    await stack.resume(stack.run_id)
-    async with stack.http() as client:
-        snap_same = (await client.get("sources/sub")).json()
-    same_group = await stack.submit(
-        "@0",
-        "group",
-        {"op": "run", "name": "sub", "source_sha256": snap_same["sha256"]},
-        {"members": ["/0:run"]},
-    )
-    same_inner = await stack.submit("/0:run@0", "tool", tool_args("counter", "append", line="inside"))
-    same_after = await stack.submit("@1", "tool", tool_args("counter", "append", line="after"))
-    assert (same_group.cached, same_inner.cached, same_after.cached) == (True, True, True)
-    await stack.finish_attempt(result="done")
-    await stack.end_attempt(ScriptRunState.EXITED)
+    assert (await _restart_attempt(stack)).attempt == 3
+    assert await _submit_saved_group(stack, "@0") == (*new, True)
+    assert await _submit_saved_group(stack, "@1") == (*old, True)
+    assert await _saved_snapshot(stack) == new  # Unkeyed callers get the latest pin.
+    assert not stack.store.log(stack.run_id)
 
-    # Edit the saved workflow file and resume: new hash -> group reruns and what follows reruns.
-    (workspace / "workflows" / "sub.py").write_bytes(v2)
-    await stack.resume(stack.run_id)
-    async with stack.http() as client:
-        snap2 = (await client.get("sources/sub")).json()
-    assert snap2["sha256"] == hashlib.sha256(v2).hexdigest()
-    assert snap2["sha256"] != snap1["sha256"]
 
-    edited_group = await stack.submit(
-        "@0",
-        "group",
-        {"op": "run", "name": "sub", "source_sha256": snap2["sha256"]},
-        {"members": ["/0:run"]},
-    )
-    edited_after = await stack.submit("@1", "tool", tool_args("counter", "append", line="after"))
-    assert (edited_group.cached, edited_after.cached) == (False, False)
-    group_node = stack.store.get_node(stack.run_id, "@0")
-    after_node = stack.store.get_node(stack.run_id, "@1")
-    assert group_node is not None
-    assert group_node.generation == 2
-    assert after_node is not None
-    assert after_node.generation == 2
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rerun_inner", [False, True], ids=["upstream", "inner"])
+async def test_rerunning_a_tool_keeps_the_saved_source_pinned(stack: WorkflowStack, rerun_inner: bool) -> None:
+    """Replaying an inner tool or dirtying a group via an upstream tool must not reread its file."""
+    workspace = stack.context.agent_workspace_root(create=True)
+    save_source(workspace, "sub", b"def main(args):\n    return 'v1'\n")
+    await stack.start()
+    tool = tool_args("counter", "append", line="effect")
+    await stack.result("@0", "tool", tool)
+    raw, sha256, _ = await _submit_saved_group(stack, "@1")
+    await stack.result("/1:run@0", "tool", tool)
+    upstream, _, inner = stack.store.nodes(stack.run_id)
+    await stack.end_attempt(ScriptRunState.FAILED)
+    (workspace / "workflows" / "sub.py").unlink()
+
+    await stack.resume(stack.run_id, rerun=[f"n{(inner if rerun_inner else upstream).seq}"])
+    await stack.result("@0", "tool", tool)
+    group = stack.store.get_node(stack.run_id, "@1")
+    assert group is not None
+    assert (group.digest == DIRTY_DIGEST) == (not rerun_inner)
+    assert await _submit_saved_group(stack, "@1") == (raw, sha256, rerun_inner)
+    await stack.result("/1:run@0", "tool", tool)
+    assert not stack.store.log(stack.run_id)
 
 
 @pytest.mark.asyncio

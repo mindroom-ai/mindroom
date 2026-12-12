@@ -61,14 +61,14 @@ from mindroom.llm.messages import (
     is_queued_notice_message,
     is_standing_turn_context,
 )
-from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
+from mindroom.llm.runs import PROVIDER_CALLS_INCOMPLETE, RunRecord, RunStatus, TeamRunRecord
 from mindroom.logging_config import get_logger
 from mindroom.run_metadata_keys import (
     AI_RUN_METADATA_KEY,
     PRIOR_USAGE_BY_RUN_METADATA_KEY,
     PRIOR_USAGE_RUN_METADATA_KEY,
 )
-from mindroom.run_telemetry import project_turn_usage
+from mindroom.run_telemetry import meter_turn_usage
 from mindroom.session_storage.summary_rows import Fold, summarized_tool_call_ids
 from mindroom.token_counting.counts import count, fit_text, utf8_byte_bound
 from mindroom.tool_system.runtime_context import live_runtime_config
@@ -110,7 +110,7 @@ logger = get_logger(__name__)
 
 # Run metadata keys holding usage that belongs to the run whose record holds them, which a run seeded from it drops.
 _PRIOR_USAGE_KEYS = (PRIOR_USAGE_RUN_METADATA_KEY, PRIOR_USAGE_BY_RUN_METADATA_KEY)
-_RUN_USAGE_METADATA_KEYS = frozenset({COMPACTED_REQUESTS_METADATA_KEY, *_PRIOR_USAGE_KEYS})
+_RUN_USAGE_METADATA_KEYS = frozenset({COMPACTED_REQUESTS_METADATA_KEY, PROVIDER_CALLS_INCOMPLETE, *_PRIOR_USAGE_KEYS})
 
 
 @dataclass
@@ -204,16 +204,16 @@ class _MidTurnCompaction:
         return inputs, policy
 
     def _meter_telemetry(self, state: LoopState) -> ContextMeterTelemetry:
-        record, identity = state.record, self.model.identity
-        owns_turn = state.run.history_scope in (None, self.scope)
+        record = state.record
+        owns_turn = record.parent_run_id is None and state.run.history_scope in (None, self.scope)
+        start = state.started_monotonic
         # Match terminal telemetry: only the context budget, not pricing, follows reloads.
-        usage = project_turn_usage(
+        usage, receipts = meter_turn_usage(
             record,
             self.config,
-            model_provider=identity.provider,
-            model_id=identity.id,
-            started_monotonic=state.started_monotonic,
-            include_subagents=owns_turn,
+            owns_turn=owns_turn,
+            model_name=self.model_name,
+            live_elapsed_seconds=max(0.0, monotonic() - start) if start is not None else None,
         )
         wall = current_wall_time_budget()
         budget = current_run_cost_budget()
@@ -227,8 +227,8 @@ class _MidTurnCompaction:
             elapsed_seconds=usage.elapsed_seconds,
             cost_usd=usage.cost_usd,
             cost_partial=usage.cost_unknown,
-            subagents_usd=usage.subagents_usd,
-            subagents_partial=usage.subagents_cost_unknown,
+            subagents_usd=receipts.usd,
+            subagents_partial=receipts.unknown,
             wall_elapsed_seconds=wall.elapsed_seconds() if wall is not None else None,
             wall_limit_seconds=wall.seconds if wall is not None else None,
             budget=budget.meter_snapshot(scope_key=scope_key) if budget is not None else None,
@@ -377,7 +377,7 @@ def without_run_usage(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
     """Return a run's metadata for seeding a new run, without the usage and prepared context that belong to that run.
 
     That is the usage of the requests its mid-turn folds carried out of its messages, the usage its turn spent before
-    it (``with_prior_usage``), and the prepared context it published, which the new run publishes for its own request.
+    it (``with_prior_usage``), its provider-call integrity marker, and the prepared context it published.
     """
     if metadata is None:
         return None

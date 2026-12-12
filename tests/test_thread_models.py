@@ -30,7 +30,7 @@ from mindroom.constants import FORK_CONTENT_KEY, ROUTER_AGENT_NAME
 from mindroom.custom_tools.thread_model import ThreadModelTools
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.journal_dispatch import _route_as_message
-from mindroom.llm.runs import RunStatus
+from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE
 from mindroom.message_target import MessageTarget
@@ -1927,15 +1927,11 @@ def test_ai_run_metadata_uses_preparation_time_model(tmp_path: Path, display_nam
     )
 
     metadata = build_ai_run_metadata_content(
-        prices={},
+        record=RunRecord(run_id="run-1", model="default-model", model_provider="openai"),
         config=config,
         model_name=prepared_model_name,
-        run_id="run-1",
         session_id="session-1",
         status=RunStatus.completed,
-        model="default-model",
-        model_provider="openai",
-        tool_count=0,
     )
 
     assert metadata[AI_RUN_METADATA_KEY]["model"] == {
@@ -1967,15 +1963,11 @@ def test_ai_run_metadata_optional_model_display_name(
     config.models["default"] = ModelConfig(provider="openai", id="default-model", display_name=display_name)
 
     metadata = build_ai_run_metadata_content(
-        prices={},
+        record=RunRecord(run_id="run-1", model="default-model", model_provider="openai"),
         config=config,
         model_name=model_name,
-        run_id="run-1",
         session_id="session-1",
         status=RunStatus.completed,
-        model="default-model",
-        model_provider="openai",
-        tool_count=0,
     )
 
     model = metadata[AI_RUN_METADATA_KEY]["model"]

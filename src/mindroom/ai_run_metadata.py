@@ -6,10 +6,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
-from mindroom.budgets.pricing import format_cost_usd, price_run_usage
-from mindroom.delegation.cost import merge_by_key, received_cost_breakdown, received_reply_cost_unknown, stored_by_id
+from mindroom.budgets.pricing import format_cost_usd
+from mindroom.delegation.cost import descendant_receipts
 from mindroom.llm.messages import is_own_model_message
-from mindroom.llm.usage import RunMetrics
+from mindroom.llm.runs import run_tool_executions
 from mindroom.model_usage import (
     ContextTokens,
     context_input_tokens_from_counts,
@@ -18,23 +18,18 @@ from mindroom.model_usage import (
 )
 from mindroom.providers.identity import model_identity
 from mindroom.providers.names import provider_route
-from mindroom.run_metadata_keys import (
-    AI_RUN_METADATA_KEY,
-    AI_RUN_METADATA_VERSION,
-    PRIOR_USAGE_BY_RUN_METADATA_KEY,
-    PRIOR_USAGE_RUN_METADATA_KEY,
-)
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY, AI_RUN_METADATA_VERSION
+from mindroom.usage.turn import project_turn_usage
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from mindroom.budgets.pricing import PricedModel
     from mindroom.config.main import Config
     from mindroom.config.models import ModelConfig
     from mindroom.history.types import PreparedHistoryState
     from mindroom.llm.messages import Message
     from mindroom.llm.runs import AnyRunRecord, RunStatus
-    from mindroom.llm.usage import ProviderCall, TokenCounts
+    from mindroom.llm.usage import RunMetrics, TokenCounts
 
 __all__ = [
     "PROVISIONAL_METRIC_KEYS",
@@ -46,15 +41,11 @@ __all__ = [
     "build_prepared_history_metadata_content",
     "build_streaming_ai_run_metadata_content",
     "build_terminal_note_ai_run_metadata_content",
-    "merge_usage",
     "model_payload",
     "prepared_context_tokens_from_metadata",
-    "prior_usage_by_run",
     "prompt_input_tokens",
     "reply_cost_usd",
     "streaming_ai_run_content",
-    "turn_usage",
-    "with_prior_usage",
 ]
 
 # The ``usage`` object lists the counters first, in this order; a counter it omits follows them. It equals the stored
@@ -324,59 +315,6 @@ def prompt_input_tokens(metrics: RunMetrics, *, provider: str | None, model_id: 
     )
 
 
-def turn_usage(prior_usage: Sequence[RunMetrics], metrics: RunMetrics | None) -> RunMetrics | None:
-    """Return the usage of a turn: its spent attempts' ``prior_usage``, then ``metrics``, the final attempt's.
-
-    A reply and a delegated child's record both report their turn's usage so. A turn of one attempt reports that
-    attempt's usage as it is. Otherwise counters, durations, and per-model details add up, and the turn's first
-    token is its first attempt's that reported one, as a run's is its first request's.
-    """
-    if not prior_usage:
-        return metrics
-    attempts = [*prior_usage, *(() if metrics is None else (metrics,))]
-    total = sum(attempts, RunMetrics())
-    total.time_to_first_token = next(
-        (usage.time_to_first_token for usage in attempts if usage.time_to_first_token is not None),
-        None,
-    )
-    return total
-
-
-def with_prior_usage(metadata: dict[str, Any] | None, prior_usage: Mapping[str, RunMetrics]) -> dict[str, Any] | None:
-    """Return the metadata a run's record stores: ``metadata``, with ``prior_usage``, what its turn spent before it.
-
-    The record keeps that usage summed (``turn_usage``), so whichever resume continues the run after a pause, even
-    after a restart, reports it with the run's own (``prior_usage_by_run``), and by the run id of each attempt, so a replay
-    that reads several of the turn's runs counts each attempt once. A turn's first run keeps none. ``metadata`` is
-    the turn's, which holds no other run's usage (``without_run_usage``).
-    """
-    usage = turn_usage(tuple(prior_usage.values()), None)
-    if usage is None:
-        return metadata
-    by_run = {run_id: attempt.to_dict() for run_id, attempt in prior_usage.items()}
-    return {**(metadata or {}), PRIOR_USAGE_RUN_METADATA_KEY: usage.to_dict(), PRIOR_USAGE_BY_RUN_METADATA_KEY: by_run}
-
-
-def prior_usage_by_run(metadata: Mapping[str, Any] | None) -> dict[str, RunMetrics]:
-    """Return the usage the turn of a run with ``metadata`` spent before it, by the run id of each attempt, in order."""
-    # LEGACY_COMPAT: a run stored without the usage its turn spent before it.
-    # Legacy format: a run record whose metadata has no ``mindroom_prior_usage`` key though its turn spent attempts
-    # before it, such as an empty answer the turn retried or a run a model switch continued; it matters for a run that
-    # is still paused.
-    # Last legacy release: v2026.10.733 stored every run without the key; the next release stores it on each run whose
-    # turn spent earlier attempts.
-    # Handling: such a run reads as its turn's first, so its resume reports the paused run and what follows, as those
-    # releases did; the usage ledger counts the earlier attempts either way.
-    # Coverage: tests/test_approval_turn_continuation.py::test_a_pause_stored_without_its_turn_s_earlier_usage_resumes_publishing_the_paused_run_s.
-    stored = stored_by_id(metadata, PRIOR_USAGE_BY_RUN_METADATA_KEY, PRIOR_USAGE_RUN_METADATA_KEY)
-    return {run_id: RunMetrics.from_dict(usage) for run_id, usage in stored.items() if isinstance(usage, dict)}
-
-
-def merge_usage(*views: Mapping[str, RunMetrics]) -> dict[str, RunMetrics]:
-    """Merge views of one turn's attempts by run id, keeping the record of an attempt that counted more tokens."""
-    return merge_by_key(views, lambda usage: sum(usage.tokens.to_dict().values()))
-
-
 def model_payload(
     config: Config,
     model_name: str,
@@ -419,13 +357,7 @@ def ai_run_metrics_summary(
     *,
     config: Config,
     model_name: str,
-    model: str | None = None,
-    model_provider: str | None = None,
-    answering_model_name: str | None = None,
-    prices: Mapping[tuple[str, str], PricedModel],
-    metrics: RunMetrics | None = None,
-    prior_usage: Sequence[RunMetrics] = (),
-    provider_calls: Sequence[ProviderCall] = (),
+    record: AnyRunRecord,
     messages: Sequence[Message] | None = None,
     prepared_history: PreparedHistoryState | None = None,
     prepared_context_tokens: int | None = None,
@@ -434,11 +366,11 @@ def ai_run_metrics_summary(
     workflows_usd: float | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Build shared reply metrics and report whether any of the reply's own spend is unpriced."""
-    total_metrics = turn_usage(prior_usage, metrics)
-    resolved_model_name = answering_model_name or model_name
+    turn = project_turn_usage(record, config, scope="turn", model_name=model_name)
+    resolved_model_name = record.model_name or model_name
     model_config = config.models.get(resolved_model_name)
-    model_id = model or (model_config.id if model_config is not None else None)
-    provider = model_provider or (model_config.provider if model_config is not None else None)
+    model_id = record.model or (model_config.id if model_config else None)
+    provider = record.model_provider or (model_config.provider if model_config else None)
     configured_provider = model_config.provider if model_config is not None else None
 
     fields: dict[str, Any] = {
@@ -446,27 +378,18 @@ def ai_run_metrics_summary(
     }
     if resolved_model_name != model_name:
         fields["model"]["fallback_from"] = model_name
-    if total_metrics is not None and (
+    if turn.metrics is not None and (
         usage := ReplyUsage.of(
-            total_metrics,
+            turn.metrics,
             provider=provider,
             configured_provider=configured_provider,
             model_id=model_id,
         ).to_wire(include_duration=include_duration)
     ):
         fields["usage"] = usage
-    identity = model_identity(model_config) if model_config is not None else None
-    cost, own_cost_unknown, _ = price_run_usage(
-        total_metrics,
-        provider_calls,
-        model_provider=model_provider or (identity.provider if identity is not None else None),
-        model_id=model or (identity.id if identity is not None else None),
-        prices=prices,
-        zero_when_known_empty=False,
-    )
     cost_payload: dict[str, str] = {}
-    if cost is not None:
-        cost_payload["usd"] = format_cost_usd(cost)
+    if turn.cost_usd is not None:
+        cost_payload["usd"] = format_cost_usd(turn.cost_usd)
     if subagents_usd is not None:
         cost_payload["subagents_usd"] = format_cost_usd(subagents_usd)
     if workflows_usd is not None:
@@ -483,7 +406,7 @@ def ai_run_metrics_summary(
     )
     if context_payload := _build_context_payload(context, model_config):
         fields["context"] = context_payload
-    return fields, own_cost_unknown
+    return fields, turn.cost_unknown
 
 
 def build_terminal_note_ai_run_metadata_content(
@@ -521,70 +444,45 @@ def build_terminal_note_ai_run_metadata_content(
 
 
 def build_ai_run_metadata_content(
-    *,
     config: Config,
+    record: AnyRunRecord,
+    *,
     model_name: str,
-    run_id: str,
     session_id: str,
     status: RunStatus,
-    model: str | None,
-    model_provider: str | None,
-    prices: Mapping[tuple[str, str], PricedModel],
-    tool_count: int,
-    answering_model_name: str | None = None,
-    metrics: RunMetrics | None = None,
-    prior_usage: Sequence[RunMetrics] = (),
-    provider_calls: Sequence[ProviderCall] = (),
-    context_run: AnyRunRecord | None = None,
     prepared_history: PreparedHistoryState | None = None,
     error_info: Mapping[str, Any] | None = None,
     ended_for_follow_up: bool = False,
 ) -> dict[str, Any]:
-    """Build the Matrix event content fragment for a reply whose turn ended with one AI run.
+    """Render the terminal turn's own usage, with descendant receipts and leader-only context beside it.
 
-    `model_name` is the configured model name resolved at run preparation time.
-    It must not be re-resolved here: the per-thread override store can change
-    mid-run (for example via `thread_model(action="switch")`), and this metadata must
-    describe the model that actually produced the response.
-    `metrics` is the final run's usage and `prior_usage` that of the turn's spent attempts, such as an empty reply that
-    was retried or a run a model switch continued; the reply's usage and cost cover them all. Everything else
-    describes the final run: its model, run id, status, tool count, and context.
-    `context_run` is the run whose last own model request's context the reply reports: the reply's run, or a team's
-    leader run, whose members' requests each held a context of their own.
-    `prices` maps recorded (provider, model ID) identities to prices for the reply's cost, which covers the reply's own
-    model requests. Subagent and workflow spend is published beside it, read from the turn running in this context
-    when this builds: an approval resume makes its builder before its calls run.
+    ``model_name`` is pinned at preparation. ``status`` may override the record's status (e.g. an empty reply).
+    Receipt spend is read at render time: an approval resume can make its builder before its calls run.
     """
-    subagents_usd, workflows_usd = received_cost_breakdown()
+    receipts = descendant_receipts(record.metadata, live=True)
     metrics_payload, own_cost_unknown = ai_run_metrics_summary(
         config=config,
         model_name=model_name,
-        model=model,
-        model_provider=model_provider,
-        answering_model_name=answering_model_name,
-        prices=prices,
-        metrics=metrics,
-        prior_usage=prior_usage,
-        provider_calls=provider_calls,
-        messages=context_run.messages if context_run is not None else None,
+        record=record,
+        messages=record.messages,
         prepared_history=prepared_history,
-        subagents_usd=subagents_usd,
-        workflows_usd=workflows_usd,
+        subagents_usd=receipts.subagents_usd,
+        workflows_usd=receipts.workflows_usd,
         include_duration=True,
     )
     payload: dict[str, Any] = {
         "version": AI_RUN_METADATA_VERSION,
-        "run_id": run_id,
+        "run_id": record.run_id,
         "session_id": session_id,
         "status": status.value.lower(),
         **metrics_payload,
     }
     has_cost = "cost" in payload
-    if (own_cost_unknown and has_cost) or received_reply_cost_unknown(has_cost=has_cost):
+    if (own_cost_unknown and has_cost) or receipts.reply_cost_unknown(has_cost=has_cost):
         payload["cost_unknown"] = True
     if prepared_history is not None:
         payload.update(_prepared_history_payload(prepared_history))
-    payload["tools"] = {"count": tool_count}
+    payload["tools"] = {"count": len(run_tool_executions(record))}
     if error_info is not None:
         payload["error"] = dict(error_info)
     if ended_for_follow_up and payload["status"] == "completed":

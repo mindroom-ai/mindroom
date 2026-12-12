@@ -36,7 +36,7 @@ from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.interactive_models import InteractiveSelection
 from mindroom.llm.errors import STREAM_STALLED, ProviderUnavailable
 from mindroom.llm.provider import TextDelta
-from mindroom.llm.runs import RunStatus
+from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix_content_keys import (
@@ -224,15 +224,11 @@ def test_streaming_and_terminal_note_ai_run_metadata_helpers(tmp_path: Path) -> 
         AI_RUN_METADATA_KEY: {"version": 1, "status": "error", "model": expected_model, "error": sample_error},
     }
     full_error = build_ai_run_metadata_content(
+        record=RunRecord(run_id="run-1", model="gpt-primary", model_provider="OpenAI"),
         config=config,
         model_name="default",
-        run_id="run-1",
         session_id="sess-1",
         status=RunStatus.error,
-        model="gpt-primary",
-        model_provider="OpenAI",
-        prices={},
-        tool_count=0,
         error_info=sample_error,
     )
     assert full_error[AI_RUN_METADATA_KEY]["error"] == sample_error

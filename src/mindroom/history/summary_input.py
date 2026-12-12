@@ -10,7 +10,13 @@ from mindroom.history.conversation_text import spoken_message
 from mindroom.history.message_content import media_payload_snapshot, message_media_entries, render_message_content
 from mindroom.history.request_messages import filter_tool_calls, replayable_messages
 from mindroom.llm.messages import included_in_summary_input, stable_serialize
-from mindroom.llm.runs import CHILD_BUDGET_STOP, CHILD_CONTEXT_PEAK, RUN_LOOP_STOP_DETAIL, RUN_LOOP_STOP_REASON
+from mindroom.llm.runs import (
+    CHILD_BUDGET_STOP,
+    CHILD_CONTEXT_PEAK,
+    PROVIDER_CALLS_INCOMPLETE,
+    RUN_LOOP_STOP_DETAIL,
+    RUN_LOOP_STOP_REASON,
+)
 from mindroom.run_metadata_keys import (
     AI_RUN_METADATA_KEY,
     CONTINUED_RUNS_METADATA_KEY,
@@ -57,6 +63,7 @@ _SUMMARY_METADATA_OMIT_KEYS = frozenset(
         GOAL_START_INVOCATION_METADATA_KEY,
         CONTINUED_RUNS_METADATA_KEY,
         COMPACTED_REQUESTS_METADATA_KEY,
+        PROVIDER_CALLS_INCOMPLETE,
         PRIOR_USAGE_BY_RUN_METADATA_KEY,
         PRIOR_USAGE_RUN_METADATA_KEY,
         SUBAGENT_COST_RUN_METADATA_KEY,

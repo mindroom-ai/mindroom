@@ -12,7 +12,6 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 import pytest_asyncio
 
-from mindroom.ai_run_metadata import prior_usage_by_run
 from mindroom.budgets.run_budget import current_run_cost_budget, lookup_workflow_budget_binding
 from mindroom.config.models import ModelConfig, ModelPricing, ModelPricingTier
 from mindroom.delegation import execution, lifecycle, recovery
@@ -31,7 +30,7 @@ from mindroom.delegation.storage import open_child_storage, probe_child_storage
 from mindroom.history.storage import new_scope_session
 from mindroom.llm.provider import UsageReported
 from mindroom.llm.runs import RunRecord, RunStatus
-from mindroom.llm.usage import ProviderCall, RunMetrics
+from mindroom.llm.usage import Decoded, ProviderCall, RunMetrics
 from mindroom.providers.identity import model_identity
 from mindroom.run_metadata_keys import (
     CONTINUED_RUNS_METADATA_KEY,
@@ -40,6 +39,7 @@ from mindroom.run_metadata_keys import (
 )
 from mindroom.session_storage.store import ConversationStore
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.usage.turn import predecessor_run_ids, prior_usage_by_run
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs.agent_nodes import settle_agent
 from mindroom.workflow_runs.limits import run_usage
@@ -138,26 +138,28 @@ async def _pause_with_billed_predecessor(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("busy", [True, False], ids=["busy", "storage-loss"])
-async def test_approval_budget_stop_does_not_drop_retained_spend_on_a_predecessor_read_error(
+@pytest.mark.parametrize("site", ["get_run_checkpoint", "run_provider_calls"])
+async def test_approval_budget_stop_does_not_drop_retained_spend_on_a_read_error(
     gated: WorkflowStack,
     billed_predecessor: tuple[DelegationChild, RunRecord],
     monkeypatch: pytest.MonkeyPatch,
     *,
     busy: bool,
+    site: str,
 ) -> None:
     """Contention defers admission; other storage loss charges the known floor as partial spend."""
     child, paused = billed_predecessor
     config, paths = gated.context.config, gated.context.runtime_paths
-    read = ConversationStore.run_provider_calls
     error = sqlite3.OperationalError("database is locked") if busy else sqlite3.DatabaseError("unreadable")
     with monkeypatch.context() as patch:
-        patch.setattr(ConversationStore, "run_provider_calls", Mock(side_effect=error))
+        read = Mock(side_effect=error)
+        patch.setattr(ConversationStore, site, read)
         async with child_run_context(child, config=config, runtime_paths=paths, resume=True) as observation:
             if busy:
                 with pytest.raises(DelegationPendingError, match="checkpoint is temporarily unavailable"):
                     await observation.approval_budget_stop(paused, config, paths)
                 assert child.cost_usd == pytest.approx(1.05)
-                patch.setattr(ConversationStore, "run_provider_calls", read)
+                patch.undo()
             stop = await observation.approval_budget_stop(paused, config, paths)
             assert stop is not None
             limit, workflow_scope = stop
@@ -185,7 +187,8 @@ async def test_node_approval_preserves_spend_through_predecessor_read_faults(
     child, _ = billed_predecessor
     cards: _Cards = gated.cards  # type: ignore[attr-defined]
     read = ConversationStore.run_provider_calls
-    blocked = False
+    blocked = 0
+    holding = True
 
     def read_with_fault(
         store: ConversationStore,
@@ -193,11 +196,10 @@ async def test_node_approval_preserves_spend_through_predecessor_read_faults(
         run_ids: Sequence[str],
         *,
         include_members: bool,
-        require_all: bool = False,
-    ) -> tuple[ProviderCall, ...]:
+    ) -> Decoded[tuple[ProviderCall, ...]]:
         nonlocal blocked
-        if session_id == child.session_id and (fault != "transient-busy" or not blocked):
-            blocked = True
+        if holding and session_id == child.session_id and (fault != "transient-busy" or not blocked):
+            blocked += 1
             if fault == "storage-loss":
                 msg = "unreadable"
                 raise sqlite3.DatabaseError(msg)
@@ -205,11 +207,16 @@ async def test_node_approval_preserves_spend_through_predecessor_read_faults(
             error = sqlite3.OperationalError(msg)
             error.sqlite_errorcode = sqlite3.SQLITE_BUSY
             raise error
-        return read(store, session_id, run_ids, include_members=include_members, require_all=require_all)
+        return read(store, session_id, run_ids, include_members=include_members)
 
     with monkeypatch.context() as patch:
         patch.setattr(ConversationStore, "run_provider_calls", read_with_fault)
         await cards.decide("held")
+        if fault == "persistent-busy":
+            await gated.until(lambda: blocked > 5)
+            assert _node(gated).state in LIVE_NODE_STATES
+            assert not gated.counting_tool.lines
+            holding = False
         # A terminal job is not enough: wait until the node has posted its usage row with the fault active.
         await gated.until(lambda: _node(gated).state not in LIVE_NODE_STATES)
         [entry] = gated.tree_usage_entries()
@@ -217,24 +224,22 @@ async def test_node_approval_preserves_spend_through_predecessor_read_faults(
 
     job = gated.node_job("@0")
     settled = delegation_child(job)
-    persistent_busy = fault == "persistent-busy"
-    assert job.status == ("failed" if persistent_busy else "cancelled")
+    assert job.status == "cancelled"
     stopped = await _paused_run(gated)
     assert stopped is not None
-    assert stopped.status is (RunStatus.error if persistent_busy else RunStatus.cancelled)
+    assert stopped.status is RunStatus.cancelled
     assert [tool.tool_call_id for tool in stopped.tools or () if tool.never_started] == ["held"]
     assert blocked
     assert gated.counting_tool.calls == 0
     assert len(gated.models["watcher"].requests) == 2
     assert (settled.cost_usd, entry["cost_usd"], totals["cost_usd"]) == pytest.approx((1.05, 1.05, 1.05))
-    if fault != "transient-busy":
+    if fault == "storage-loss":
         assert settled.own_cost_unknown
         assert entry["cost_unknown"] is True
         assert totals["cost_unknown"] is True
-    if not persistent_busy:
-        facts = settled.budget_status
-        assert facts is not None
-        assert (facts["binding_spend_usd"], facts["binding_cap_usd"]) == pytest.approx((1.05, 1.0))
+    facts = settled.budget_status
+    assert facts is not None
+    assert (facts["binding_spend_usd"], facts["binding_cap_usd"]) == pytest.approx((1.05, 1.0))
 
 
 @pytest.mark.asyncio
@@ -251,7 +256,7 @@ async def test_missing_predecessor_usage_keeps_approval_over_cap(
     child, paused = await _pause_with_billed_predecessor(gated, monkeypatch, (600_000, 450_000), node_cap=True)
     config, paths = gated.context.config, gated.context.runtime_paths
     storage = open_child_storage(config, paths, child_execution_identity(child))
-    [prior_id] = recovery.predecessor_run_ids(paused)
+    [prior_id] = predecessor_run_ids(paused.metadata)
     with storage.transaction(write=True) as connection:
         connection.execute(
             f"DELETE FROM {storage.names.usage} WHERE session_id = ? AND run_id = ?",  # noqa: S608 - storage table name
@@ -264,8 +269,10 @@ async def test_missing_predecessor_usage_keeps_approval_over_cap(
         await gated.continue_agents()
         assert cards.asked == ["held"]
         assert await cards.decision("held") == "denied"
-        retained, record, unreadable = await recovery.read_child_checkpoint(child, config, paths, latest=False)
-        assert (retained.cost_usd, record, unreadable) == (pytest.approx(1.05), None, True)
+        retained, evidence = await recovery.read_child_checkpoint(child, config, paths, latest=False)
+        assert retained.cost_usd == pytest.approx(1.05)
+        assert evidence.value is not None
+        assert not evidence.complete
         await settle_agent(gated.engine, run, _node(gated), run.epoch, block=False)
     else:
         await cards.decide("held")
@@ -348,23 +355,30 @@ async def test_approval_spend_floor_does_not_prove_headroom(
     assert entry["cost_unknown"] is True
 
 
-def _corrupt_predecessor_provider_calls(
+def _corrupt_provider_calls(
     storage: ConversationStore,
     run: RunRecord,
     *,
+    predecessor: bool,
     request_tokens: list[dict[str, int]] | None = None,
 ) -> None:
-    [prior_id] = recovery.predecessor_run_ids(run)
-    calls = [{}]
-    if request_tokens is not None:
-        assert run.session_id is not None
-        [predecessor] = storage.run_provider_calls(run.session_id, [prior_id], include_members=False, require_all=True)
-        calls = [predecessor.to_dict() | {"request_tokens": request_tokens}]
+    assert run.session_id is not None
+    if predecessor:
+        [run_id] = predecessor_run_ids(run.metadata)
+        original = storage.run_provider_calls(run.session_id, [run_id], include_members=False)
+        assert original.complete
+        table, column = storage.names.usage, "usage_data"
+        provider_calls = original.value
+    else:
+        run_id, table, column = run.run_id, storage.names.log_runs, "record"
+        provider_calls = tuple(run.provider_calls)
+    [call] = provider_calls
+    calls = [{}] if request_tokens is None else [call.to_dict() | {"request_tokens": request_tokens}]
     with storage.transaction(write=True) as connection:
         updated = connection.execute(
-            f"UPDATE {storage.names.usage} SET usage_data = json_set(usage_data, '$.provider_calls', json(?)) "  # noqa: S608 - storage table name
+            f"UPDATE {table} SET {column} = json_set({column}, '$.provider_calls', json(?)) "  # noqa: S608 - storage table name
             "WHERE session_id = ? AND run_id = ?",
-            (json.dumps(calls), run.session_id, prior_id),
+            (json.dumps(calls), run.session_id, run_id),
         )
         assert updated.rowcount == 1
 
@@ -375,19 +389,19 @@ def _corrupt_predecessor_provider_calls(
     [None, [{"input_tokens": -1}], [{"input_tokens": 25_000}, {"input_tokens": 26_000}]],
     ids=["attempt", "negative-request-counter", "request-sum-exceeds-aggregate"],
 )
-async def test_approval_refuses_malformed_predecessor_provider_calls(
+@pytest.mark.parametrize("predecessor", [True, False], ids=["predecessor", "current-only"])
+@pytest.mark.parametrize("restart", [False, True], ids=["before-execution", "before-card-reopens"])
+async def test_approval_refuses_malformed_checkpoint_provider_calls(
     gated: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
     *,
     request_tokens: list[dict[str, int]] | None,
+    predecessor: bool,
+    restart: bool,
 ) -> None:
-    """Malformed provider calls must not let a capped approval spend against an unverified floor."""
-    # The billed empty retry produced no tool effects, so a refused approval should settle as a known failure.
-    predecessor_usage = usage(50_000, 0)
-    gated.child_script(
-        answer("", predecessor_usage),
-        calls(tool_call("append", "held", line="never written"), metrics=usage(400_000, 0)),
-    )
+    """The same billing corruption refuses a capped approval in either of the stored shapes."""
+    prior = [answer("", usage(50_000, 0))] if predecessor else []
+    gated.child_script(*prior, calls(tool_call("append", "held", line="never written"), metrics=usage(50_000, 0)))
     gated.script_agents(monkeypatch, provider=pipeline_provider)
     cards: _Cards = gated.cards  # type: ignore[attr-defined]
     await gated.submit("@0", "agent", _PROMPT | {"max_cost_usd": 1.0})
@@ -396,38 +410,47 @@ async def test_approval_refuses_malformed_predecessor_provider_calls(
     config, paths = gated.context.config, gated.context.runtime_paths
     paused = await recovery.paused_for_approval(child, config, paths)
     assert paused is not None
+    assert bool(predecessor_run_ids(paused.metadata)) == predecessor
     storage = open_child_storage(config, paths, child_execution_identity(child))
-    _corrupt_predecessor_provider_calls(storage, paused, request_tokens=request_tokens)
-    [prior_id] = recovery.predecessor_run_ids(paused)
-    session_id = child.session_id
-    with pytest.raises(ValueError, match=f"Malformed provider calls for predecessor run: {prior_id}"):
-        storage.run_provider_calls(session_id, [prior_id], include_members=False, require_all=True)
+    _corrupt_provider_calls(storage, paused, predecessor=predecessor, request_tokens=request_tokens)
+
+    _, evidence = await recovery.read_child_checkpoint(child, config, paths, latest=True)
+    assert evidence.value is not None
+    assert not evidence.complete
     if request_tokens is not None:
-        [predecessor] = storage.run_provider_calls(session_id, [prior_id], include_members=False, require_all=False)
-        assert predecessor.tokens == predecessor_usage.tokens
-        assert predecessor.request_tokens == ()
+        owned_calls = evidence.value.prior_provider_calls.value if predecessor else evidence.value.provider_calls
+        [call] = [call for call in owned_calls if call.request_tokens == ()]
+        assert call.tokens == usage(50_000, 0).tokens
 
-    _, record, unreadable = await recovery.read_child_checkpoint(child, config, paths, latest=True)
-    assert record is None
-    assert unreadable
-
-    await cards.decide("held")
-    await gated.until(lambda: _node(gated).state not in LIVE_NODE_STATES)
+    if restart:
+        await gated.kill()
+        await gated.continue_agents()
+        assert await cards.decision("held") == "denied"
+        assert cards.asked == ["held"]
+        run = gated.store.get_run(gated.run_id)
+        await settle_agent(gated.engine, run, _node(gated), run.epoch, block=False)
+    else:
+        await cards.decide("held")
+        await gated.until(lambda: _node(gated).state not in LIVE_NODE_STATES)
     assert gated.node_job("@0").status == "failed"
     assert gated.counting_tool.lines == []
     stopped = storage.get_run(paused.run_id)
     assert stopped is not None
     assert stopped.status is RunStatus.error
+    assert "Could not verify child spend" in (stopped.error or "")
     assert [tool.tool_call_id for tool in stopped.tools or () if tool.never_started] == ["held"]
     node = _node(gated)
     assert node.state is WorkflowNodeState.FAILED
     assert node.error is not None
     assert node.error["kind"] == "failed"
+    [entry] = gated.tree_usage_entries()
+    assert entry["cost_unreadable"] is entry["cost_unknown"] is True
+    assert entry["cost_usd"] == pytest.approx(0.10 if predecessor else 0.05)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fault", ["malformed", "sqlite-error"])
-async def test_completed_node_preserves_answer_when_predecessor_cost_is_unreadable(
+@pytest.mark.parametrize("fault", ["malformed-predecessor", "malformed-current", "sqlite-error"])
+async def test_completed_node_preserves_answer_when_cost_is_unreadable(
     gated: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
     fault: str,
@@ -435,15 +458,21 @@ async def test_completed_node_preserves_answer_when_predecessor_cost_is_unreadab
     """Without a cap, bad cost data must not discard a completed node's saved outcome."""
     child, paused = await _pause_with_billed_predecessor(gated, monkeypatch, (50_000, 400_000), node_cap=False)
     config, paths = gated.context.config, gated.context.runtime_paths
-    if fault == "malformed":
-        _corrupt_predecessor_provider_calls(open_child_storage(config, paths, child_execution_identity(child)), paused)
+    if fault != "sqlite-error":
+        _corrupt_provider_calls(
+            open_child_storage(config, paths, child_execution_identity(child)),
+            paused,
+            predecessor=fault == "malformed-predecessor",
+        )
     else:
         read = Mock(side_effect=sqlite3.OperationalError("database is locked"))
         monkeypatch.setattr(ConversationStore, "run_provider_calls", read)
         with pytest.raises(DelegationPendingError, match="checkpoint is temporarily unavailable"):
             await recovery.read_child_checkpoint(child, config, paths, latest=False)
         read.side_effect = sqlite3.OperationalError("disk I/O error")
-        assert (await recovery.read_child_checkpoint(child, config, paths, latest=False))[1:] == (None, True)
+        _, evidence = await recovery.read_child_checkpoint(child, config, paths, latest=False)
+        assert evidence.value is not None
+        assert not evidence.complete
 
     cards: _Cards = gated.cards  # type: ignore[attr-defined]
     await cards.decide("held")
@@ -457,7 +486,57 @@ async def test_completed_node_preserves_answer_when_predecessor_cost_is_unreadab
     assert entry["tool_calls"] == 2  # Both the predecessor's model switch and the approved append.
 
 
-@pytest.mark.parametrize("case", ["workflow", "node", "earlier-write", "unstarted-only", "within-budget"])
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True], ids=["attempts-on-replay-row", "no-attempt-field"])
+async def test_restarted_approval_needs_no_current_usage_snapshot(
+    gated: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    legacy: bool,
+) -> None:
+    """A readable current replay checkpoint alone suffices for a first attempt under its cap."""
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    gated.child_script(
+        calls(tool_call("append", "held", line="approved"), metrics=usage(100_000, 0)),
+        answer("sent"),
+    )
+    gated.script_agents(monkeypatch, provider=pipeline_provider)
+    args = _PROMPT | {"max_cost_usd": 1.0}
+    await gated.submit("@0", "agent", args)
+    await gated.until(lambda: cards.asked == ["held"] and _node(gated).waiting_on == "approval")
+    child = delegation_child(gated.node_job("@0"))
+    config, paths = gated.context.config, gated.context.runtime_paths
+    storage = open_child_storage(config, paths, child_execution_identity(child))
+    await gated.kill()
+    with storage.transaction(write=True) as connection:
+        connection.execute(
+            f"DELETE FROM {storage.names.usage} WHERE run_id = ?",  # noqa: S608 - storage table name
+            (child.run_id,),
+        )
+        if legacy:
+            connection.execute(
+                f"UPDATE {storage.names.log_runs} SET record = json_remove(record, '$.provider_calls') WHERE run_id = ?",  # noqa: S608 - storage table name
+                (child.run_id,),
+            )
+    assert not storage.run_provider_calls(child.session_id, [child.run_id], include_members=False).complete
+    _, evidence = await recovery.read_child_checkpoint(child, config, paths, latest=True)
+    assert evidence.complete
+    assert evidence.value is not None
+    assert not predecessor_run_ids(evidence.value.metadata)
+    assert bool(evidence.value.provider_calls) is not legacy
+
+    await gated.continue_agents()
+    await gated.until(lambda: cards.asked == ["held", "held"])
+    await cards.decide("held")
+    assert await gated.recover() == [gated.run_id]
+    assert await gated.result("@0", "agent", args) == "sent"
+    assert gated.counting_tool.lines == ["approved"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["workflow", "node", "earlier-write", "unstarted-only", "within-budget", "corrupt-own"],
+)
 @pytest.mark.asyncio
 async def test_restarted_approval_accounts_for_own_and_received_spend(  # noqa: PLR0915 - assert both sides of restart
     gated: WorkflowStack,
@@ -470,7 +549,7 @@ async def test_restarted_approval_accounts_for_own_and_received_spend(  # noqa: 
     args = _PROMPT | ({"max_cost_usd": 1.0} if case == "node" else {})
     cards: _Cards = gated.cards  # type: ignore[attr-defined]
     earlier = case == "earlier-write"
-    received = case in ("workflow", "node", "within-budget")
+    received = case in ("workflow", "node", "within-budget", "corrupt-own")
     prior = [calls(tool_call("append", "first", line="earlier"))] if earlier else []
     if received:
         gated.child_script(answer("helped", usage(350_000, 0)), agent="helper")
@@ -484,6 +563,18 @@ async def test_restarted_approval_accounts_for_own_and_received_spend(  # noqa: 
         await gated.until(lambda: cards.asked == ["first"])
         await cards.decide("first")
     await gated.until(lambda: "last" in cards.asked and _node(gated).state is WorkflowNodeState.WAITING)
+    if case == "corrupt-own":
+        child = delegation_child(gated.node_job("@0"))
+        config, paths = gated.context.config, gated.context.runtime_paths
+        storage = open_child_storage(config, paths, child_execution_identity(child))
+        # The handle still knows $0.70 own and $0.35 received, but the replay row lost its billable evidence.
+        with storage.transaction(write=True) as connection:
+            connection.execute(
+                f"UPDATE {storage.names.log_runs} "  # noqa: S608 - storage table name
+                "SET record = json_set(json_remove(record, '$.metrics'), '$.provider_calls', json('[{}]')) "
+                "WHERE run_id = ?",
+                (child.run_id,),
+            )
     await gated.restart()
     assert await cards.decision("last") is None  # Shutdown itself must preserve the pause.
     before = cards.asked.copy()
@@ -526,6 +617,10 @@ async def test_restarted_approval_accounts_for_own_and_received_spend(  # noqa: 
             gated.child_script(answer("healthy sibling"))
             assert await gated.result("@1", "agent", _PROMPT) == "healthy sibling"
     assert run_usage(gated.store, gated.run_id)["cost_usd"] == pytest.approx(0.65 if case == "within-budget" else 1.05)
+    if case == "corrupt-own":
+        own, descendants = sorted(gated.tree_usage_entries(), key=lambda entry: -entry["cost_usd"])
+        assert (own["cost_usd"], descendants["cost_usd"]) == pytest.approx((0.70, 0.35))
+        assert own["cost_unreadable"] is True
 
 
 @pytest.mark.asyncio
@@ -670,9 +765,11 @@ async def test_empty_response_retry_spend_does_not_block_sibling_approval(
     storage = open_child_storage(gated.context.config, gated.context.runtime_paths, child_execution_identity(child))
     completed = storage.get_run(child.run_id)
     assert isinstance(completed, RunRecord)
-    [empty_run_id] = recovery.predecessor_run_ids(completed)
+    [empty_run_id] = predecessor_run_ids(completed.metadata)
     assert storage.get_run(empty_run_id) is None
-    assert storage.run_provider_calls(child.session_id, [empty_run_id], include_members=False, require_all=True)
+    evidence = storage.run_provider_calls(child.session_id, [empty_run_id], include_members=False)
+    assert evidence.complete
+    assert evidence.value
 
     summary = gated.store.usage_summary(run.run_id)
     assert summary.totals["cost_usd"] == pytest.approx(0.30)
@@ -710,10 +807,12 @@ async def test_billed_empty_response_retry_settles_approval_at_workflow_cap(
     config, paths = gated.context.config, gated.context.runtime_paths
     paused = await recovery.paused_for_approval(child, config, paths)
     assert paused is not None
-    [empty_run_id] = recovery.predecessor_run_ids(paused)
+    [empty_run_id] = predecessor_run_ids(paused.metadata)
     storage = open_child_storage(config, paths, child_execution_identity(child))
     assert storage.get_run(empty_run_id) is None
-    assert storage.run_provider_calls(child.session_id, [empty_run_id], include_members=False, require_all=True)
+    evidence = storage.run_provider_calls(child.session_id, [empty_run_id], include_members=False)
+    assert evidence.complete
+    assert evidence.value
 
     assert await gated.result("@1", "agent", _PROMPT) == "sibling used the remainder"
     await cards.decide("held")
