@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
+    from mindroom.constants import RuntimePaths
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 
@@ -77,8 +78,11 @@ async def create_memory_backend(settings, runtime_paths: RuntimePaths) -> Memory
 
 
 PROVIDER_SOURCE = """\
+from uuid import uuid4
+
 from mindroom.plugin_api import (
-    MemoryAddResult, MemoryCapabilities, MemoryEntrypointContext, MemorySearchOutcome,
+    MemoryAddResult, MemoryBackend, MemoryCapabilities, MemoryEntrypointContext,
+    MemoryNotFoundError, MemorySearchOutcome, RuntimePaths,
 )
 
 class Backend:
@@ -86,13 +90,14 @@ class Backend:
     failure = degraded = None
     read_state = closed = False
     entrypoint = MemoryEntrypointContext()
-    result = MemoryAddResult('created')
+    result = None
 
     def __init__(self, settings):
         self.settings = settings
         self.capabilities = MemoryCapabilities(**settings.get('capabilities', {}))
         self.calls = []
         self.states = []
+        self.notes = {}
 
     def record(self, action, ctx, *data):
         assert not self.closed
@@ -101,34 +106,69 @@ class Backend:
             raise self.failure
         if action in ('recall', 'entrypoint', 'search', 'list', 'get'):
             ctx.expose(action)
-        if action == 'add' and self.result.status == 'similar':
+        if action == 'add' and self.result is not None and self.result.status == 'similar':
             ctx.expose('similar')
+
+    def save(self, ctx, content):
+        self.notes[uuid4().hex] = (ctx.caller, ctx.team_name, content)
+
+    def visible(self, ctx, caller, team_name):
+        if (caller, team_name) == (ctx.caller, ctx.team_name):
+            return True
+        team = ctx.config.teams.get(team_name) if team_name is not None else None
+        return team is not None and ctx.agent_name in team.agents and tuple(sorted(team.agents)) == caller
 
     async def search(self, ctx, query, *, limit, editable=False, recall=False):
         self.record('recall' if recall else 'search', ctx, query, limit, editable)
-        rows = [{'id': 'm', 'memory': 'safe note'}]
         if self.read_state:
             state = await ctx.query_room_state_events(ctx.room_id, 'notes')
             rows = [{'memory': event.content['note']} for event in state.values()] if state is not None else []
             self.states.append(state)
+        else:
+            rows = [
+                {'id': memory_id, 'memory': content}
+                for memory_id, (caller, team_name, content) in self.notes.items()
+                if self.visible(ctx, caller, team_name) and query.casefold() in content.casefold()
+            ]
         return MemorySearchOutcome(rows[:limit], self.degraded)
 
     async def add(self, ctx, content, *, metadata=None):
         self.record('add', ctx, content, metadata)
-        return self.result
+        if self.result is not None:
+            return self.result
+        self.save(ctx, content)
+        return MemoryAddResult('created')
 
     async def list_all(self, ctx, *, limit):
         self.record('list', ctx, limit)
-        return []
+        return [
+            {'id': memory_id, 'memory': content}
+            for memory_id, (caller, team_name, content) in self.notes.items()
+            if (caller, team_name) == (ctx.caller, ctx.team_name)
+        ][:limit]
 
     async def get(self, ctx, memory_id):
         self.record('get', ctx, memory_id)
+        note = self.notes.get(memory_id)
+        if note is not None and self.visible(ctx, *note[:2]):
+            return {'id': memory_id, 'memory': note[2]}
+        return None
+
+    def editable_note(self, ctx, memory_id):
+        note = self.notes.get(memory_id)
+        if note is None or not self.visible(ctx, *note[:2]):
+            raise MemoryNotFoundError(memory_id)
+        return note
 
     async def update(self, ctx, memory_id, content):
         self.record('update', ctx, memory_id, content)
+        caller, team_name, _ = self.editable_note(ctx, memory_id)
+        self.notes[memory_id] = (caller, team_name, content)
 
     async def delete(self, ctx, memory_id):
         self.record('delete', ctx, memory_id)
+        self.editable_note(ctx, memory_id)
+        del self.notes[memory_id]
 
     async def load_entrypoint_context(self, ctx):
         self.record('entrypoint', ctx)
@@ -136,11 +176,15 @@ class Backend:
 
     async def store_conversation(self, ctx, messages):
         self.record('store', ctx, messages)
+        if messages and self.capabilities.stores_conversations:
+            if isinstance(ctx.caller, tuple):
+                assert tuple(sorted(ctx.caller)) == ctx.caller
+            self.save(ctx, messages[-1]['content'])
 
     async def aclose(self):
         self.closed = True
 
-async def create_memory_backend(settings, runtime_paths):
+async def create_memory_backend(settings, runtime_paths: RuntimePaths) -> MemoryBackend:
     return Backend(settings)
 """
 
@@ -155,6 +199,16 @@ def memory_provider(plugins: ConfigPlugins, name: str = "notes") -> Any:  # noqa
     """Inspect the instance of the temporary plugin, not the module or its factory."""
     assert plugins.generation.memory is not None
     return plugins.generation.memory.backend(name, plugins)
+
+
+@asynccontextmanager
+async def bound_memory_plugins(config: Config, paths: RuntimePaths) -> AsyncIterator[ConfigPlugins]:
+    """Load real modules and own their selected provider instances for the test."""
+    plugins = await bind_memory(config, ConfigPlugins.of(prepare_plugins(config, paths), config, paths))
+    try:
+        yield plugins
+    finally:
+        await retire_memory(plugins.generation)
 
 
 @asynccontextmanager
@@ -179,25 +233,22 @@ async def memory_turn(tmp_path: Path, **capabilities: bool) -> AsyncIterator[Too
             "memory": {"backend": "plugin:notes"},
         },
     )
-    plugins = await bind_memory(config, ConfigPlugins.of(prepare_plugins(config, paths), config, paths))
-    client = AsyncMock(spec=nio.AsyncClient)
-    turn = make_test_tool_runtime_context(
-        agent_name="general",
-        config=config,
-        runtime_paths=paths,
-        plugins=plugins,
-        client=client,
-        target=MessageTarget("!room:test", "$src", "$resolved", None, "session"),
-        requester_id="@user:test",
-        conversation_reader=MagicMock(),
-        relations=MagicMock(),
-        hooks=HookBindings(room_state_events_querier=build_hook_room_state_events_querier(client)),
-    )
-    try:
+    async with bound_memory_plugins(config, paths) as plugins:
+        client = AsyncMock(spec=nio.AsyncClient)
+        turn = make_test_tool_runtime_context(
+            agent_name="general",
+            config=config,
+            runtime_paths=paths,
+            plugins=plugins,
+            client=client,
+            target=MessageTarget("!room:test", "$src", "$resolved", None, "session"),
+            requester_id="@user:test",
+            conversation_reader=MagicMock(),
+            relations=MagicMock(),
+            hooks=HookBindings(room_state_events_querier=build_hook_room_state_events_querier(client)),
+        )
         with tool_runtime_context(turn):
             yield turn
-    finally:
-        await retire_memory(plugins.generation)
 
 
 def memory_events(tmp_path: Path) -> list[str]:

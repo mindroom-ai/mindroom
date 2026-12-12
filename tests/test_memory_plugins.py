@@ -13,19 +13,29 @@ import pytest
 from typer.testing import CliRunner
 
 from mindroom import logging_config
+from mindroom.agents import ensure_default_agent_workspaces
+from mindroom.automations.registry import AutomationDefinition
+from mindroom.automations.runner import _Chain, _check
 from mindroom.cli.main import app
+from mindroom.config.automations import PluginAutomation
 from mindroom.config.main import Config, ConfigRuntimeValidationError
+from mindroom.config.resolution import agent_automations
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.config.worker_projection import worker_config_data
+from mindroom.embeddings import embedder_health
 from mindroom.headless import HeadlessConfigError, run_turn
+from mindroom.headless import validate_config as validate_headless_config
 from mindroom.hooks.state import chain_hook_room_state_events_queriers
+from mindroom.knowledge.file_memory_knowledge import resolve_agent_file_memory_knowledge
 from mindroom.memory import functions as memory
+from mindroom.memory.auto_flush import _FlushPlan
 from mindroom.memory.contracts import MemoryAccessDeniedError, MemoryBackendUnavailableError, MemoryExposure
 from mindroom.memory.entrypoint_snapshots import ConversationRef
 from mindroom.memory.runtime import bind_memory, retire_memory
 from mindroom.memory.shared import MemoryEntrypointContext
 from mindroom.plugin_check import check_plugin
 from mindroom.reply_turn.locked_turn import LockedTurns
+from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.tool_system import plugins as plugins_module
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.context_scope import detached_requester_context
@@ -41,6 +51,7 @@ from mindroom.tool_system.plugins import (
     refresh_plugins,
 )
 from mindroom.tool_system.runtime_context import DetachedRequesterContext, detached_tool_scope, tool_runtime_context
+from mindroom.workspaces import MIND_TEMPLATE_CONTEXT_FILES
 from tests.authorization_helpers import isolated_membership_index
 from tests.memory_plugin_support import (
     LIFECYCLE_SOURCE,
@@ -194,6 +205,53 @@ def test_worker_catalog_does_not_load_memory(tmp_path: Path) -> None:
     assert (root / "imported").exists()
     assert not (root / "opened").exists()
     assert not refresh_plugins(config, paths).memory_factories()
+
+
+@pytest.mark.asyncio
+async def test_plugin_memory_keeps_the_tool_without_enabling_file_or_embedder_features(tmp_path: Path) -> None:
+    """A plugin is neither file memory nor a consumer of MindRoom's shared embedder."""
+    root = write_memory_plugin(tmp_path / "notes")
+    paths = test_runtime_paths(tmp_path)
+    config = validate_headless_config(
+        {
+            "administrators": ["@owner:localhost"],
+            "plugins": [str(root)],
+            "models": {"default": {"provider": "ollama", "id": "local"}},
+            "defaults": {"automations": [{"name": "dreaming"}, {"name": "prompt_curation"}]},
+            "agents": {
+                "mind": {
+                    "display_name": "Mind",
+                    "tools": ["memory"],
+                    "context_files": MIND_TEMPLATE_CONTEXT_FILES,
+                },
+            },
+            "memory": {"backend": "plugin:notes", "search": {"mode": "semantic"}, "auto_flush": {"enabled": True}},
+        },
+        agent="mind",
+        storage=paths.storage_root,
+    )
+    assert "memory" in resolve_agent_tools(config, "mind", load_headless_plugins(config, paths).tools).tool_names
+    ensure_default_agent_workspaces(config, paths)
+    workspace = resolve_agent_runtime("mind", config, paths, None, create=True).workspace
+    assert not (workspace.root / "MEMORY.md").exists()
+    assert not any((workspace.root / name).exists() for name in MIND_TEMPLATE_CONTEXT_FILES)
+    assert workspace.file_memory_path is None
+    assert resolve_agent_file_memory_knowledge("mind", config, paths, None) is None
+    flush = _FlushPlan.build(config)
+    assert not flush.enabled
+    assert not flush.agents
+
+    assert agent_automations(config, "mind") == ()
+    entry = PluginAutomation(name="digest", cron="0 12 * * *")
+    chain = _Chain("mind:digest", ("mind", None), None, entry, "!room:test")
+    check = MagicMock()
+    assert _check(config, paths, chain, AutomationDefinition(entry.name, check, requires_file_memory=True)) is None
+    check.assert_not_called()
+
+    assert not embedder_health.semantic_embedder_configured(config)
+    with patch.object(embedder_health, "probe_embedder", side_effect=AssertionError("unexpected core probe")) as probe:
+        await embedder_health.check_embedder_health(config, paths, reason="startup")
+    probe.assert_not_called()
 
 
 def test_headless_memory_source_is_independent_of_tools(tmp_path: Path) -> None:
@@ -557,8 +615,10 @@ async def test_plugin_static_snapshot_tracks_selector_and_compaction(tmp_path: P
         backend.entrypoint = MemoryEntrypointContext(path, path.read_text())
         ref = ConversationRef((None, None), tmp_path / "snapshots" / "copy.json")
         args = (turn.config, turn.runtime_paths)
-        first = await memory.build_memory_prompt_parts("q", "general", *args, conversation=ref)
+        assert (await memory.add_agent_memory("safe note", "general", *args)).status == "created"
+        first = await memory.build_memory_prompt_parts("safe note", "general", *args, conversation=ref)
         assert "old" in first.session_preamble
+        assert "safe note" in first.transient_turn_context
         assert "safe note" not in first.session_preamble
         path.write_text("old\nnew")
         backend.entrypoint = MemoryEntrypointContext(path, path.read_text())
