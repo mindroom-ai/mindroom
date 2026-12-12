@@ -190,7 +190,7 @@ def test_auth_cors_and_storage_errors(client_for: Callable[[str], TestClient], s
         )
         assert preflight.status_code == 200
         assert preflight.headers["access-control-allow-origin"] == _ORIGIN
-    store.path.parent.mkdir(mode=0o700, exist_ok=True)
+    store.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     store.path.write_bytes(b"not a valid SQLite file")
     response = client_for(ALICE).get(_PREFIX)
     assert response.status_code == 503

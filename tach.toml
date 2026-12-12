@@ -15941,6 +15941,7 @@ depends_on = [
     "mindroom.oauth.spotify",
     "mindroom.orchestration.agent_state_migration",
     "mindroom.private_storage.legacy_private_storage",
+    "mindroom.reminders.legacy_migration",
     "mindroom.session_storage.agent_storage",
     "mindroom.session_storage.legacy_agno3_conversion",
     "mindroom.slack.legacy_watch_migration",
@@ -22271,6 +22272,10 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.reminders.legacy_migration"
+depends_on = ["mindroom.durable_write"]
+
+[[modules]]
 path = "mindroom.reminders.models"
 depends_on = ["mindroom.matrix_identifiers"]
 
@@ -22288,6 +22293,7 @@ depends_on = [
 path = "mindroom.reminders.store"
 depends_on = [
     "mindroom.background_tasks",
+    "mindroom.reminders.legacy_migration",
     "mindroom.reminders.models",
     "mindroom.sqlite_utils",
 ]

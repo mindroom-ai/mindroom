@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 from mindroom.background_tasks import run_blocking_until_complete
+from mindroom.reminders.legacy_migration import migrate_legacy_reminders_database
 from mindroom.reminders.models import DeliveryError, ReminderRecord, due_at_ms, room_id, user_id, utc_now_ms
 from mindroom.sqlite_utils import begun, enter_wal
 
@@ -73,22 +74,30 @@ def _record(row: sqlite3.Row | None) -> ReminderRecord:
     return ReminderRecord.model_validate(dict(row))
 
 
+def _require_regular(mode: int, kind: Literal["path", "sidecar"]) -> None:
+    if not stat.S_ISREG(mode):
+        msg = f"Reminder database {kind} must be a regular file."
+        raise OSError(msg)
+
+
 def _secure_sidecars(path: Path) -> None:
     for suffix in ("-wal", "-shm", "-journal"):
         sidecar = path.with_name(path.name + suffix)
         # Another connection may finish and remove the sidecar while we check it.
         with suppress(FileNotFoundError):
             mode = sidecar.lstat().st_mode
-            if not stat.S_ISREG(mode):
-                msg = "Reminder database sidecar must be a regular file."
-                raise OSError(msg)
+            _require_regular(mode, "sidecar")
             if stat.S_IMODE(mode) != 0o600:
                 sidecar.chmod(0o600)
 
 
-def _open(path: Path) -> sqlite3.Connection:
-    # The existing storage root may be a shared mount writable via fsGroup, not owned by this process.
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+def _open(path: Path, storage_root: Path) -> sqlite3.Connection:
+    migrate_legacy_reminders_database(storage_root)
+    tracking_dir = path.parent
+    if not tracking_dir.is_dir():
+        # Apply the private mode to both new directories without changing existing mounts.
+        tracking_dir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tracking_dir.mkdir(mode=0o700, exist_ok=True)
     # Closing a raw fd on an existing database can release another connection's POSIX locks.
     try:
         st = os.lstat(path)
@@ -103,9 +112,7 @@ def _open(path: Path) -> sqlite3.Connection:
             finally:
                 os.close(fd)
         st = os.lstat(path)
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        msg = "Reminder database path must be a regular file."
-        raise OSError(msg)
+    _require_regular(st.st_mode, "path")
     # SQLite uses the database's permissions when creating its journal/WAL sidecars.
     if stat.S_IMODE(st.st_mode) != 0o600:
         path.chmod(0o600)
@@ -148,12 +155,13 @@ class ReminderStore:
     """Use a private database shared by the scheduler, client routes and agent tools."""
 
     def __init__(self, runtime_paths: RuntimePaths, *, clock: Callable[[], int] = utc_now_ms) -> None:
-        self.path = runtime_paths.storage_root / "reminders.sqlite3"
+        self._storage_root = runtime_paths.storage_root
+        self.path = self._storage_root / "tracking" / "reminders.sqlite3"
         self.clock = clock
 
     async def _run[T](self, op: Callable[[sqlite3.Connection], T], *, write: bool = False) -> T:
         def run() -> T:
-            with closing(_open(self.path)) as db, begun(db, write=True) if write else nullcontext():
+            with closing(_open(self.path, self._storage_root)) as db, begun(db, write=True) if write else nullcontext():
                 return op(db)
 
         return await run_blocking_until_complete(run)
@@ -412,16 +420,15 @@ class ReminderStore:
         )
 
     async def dm_room_ids(self) -> set[str]:
-        """Read the recorded DM room IDs without creating or migrating a database."""
+        """Read recorded DM room IDs, relocating a legacy database if needed."""
 
         def read() -> set[str]:
+            migrate_legacy_reminders_database(self._storage_root)
             try:
-                mode = self.path.lstat().st_mode
+                entry = self.path.lstat()
             except FileNotFoundError:
                 return set()
-            if not stat.S_ISREG(mode):
-                msg = "Reminder database path must be a regular file."
-                raise OSError(msg)
+            _require_regular(entry.st_mode, "path")
             # Read-only mode cannot recreate a DB that disappears after the path check.
             uri = f"{self.path.as_uri()}?mode=ro"
             with closing(sqlite3.connect(uri, uri=True, timeout=_BUSY_TIMEOUT_MS / 1000)) as db:

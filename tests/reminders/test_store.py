@@ -16,7 +16,7 @@ from pydantic import ValidationError
 
 from mindroom.reminders.models import DeliveryError, ReminderUpdateRequest
 from mindroom.reminders.store import RETENTION_MS, QuotaExceededError, ReminderConflictError, ReminderStore
-from tests.reminders.conftest import ALICE, BOB, BOT, LEASE_MS, request_body
+from tests.reminders.conftest import ALICE, BOB, BOT, LEASE_MS, mkdir_group_writable, request_body
 
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
@@ -35,8 +35,7 @@ async def test_store_upgrade_and_reopen(
     """A v0 database migrates in place on a group-writable mount without changing its permissions."""
     root = store.path.parent
     mode = 0o2770
-    root.mkdir()
-    root.chmod(mode)
+    mkdir_group_writable(root, mode)
     store.path.touch(mode=0o644)
 
     chmod = Path.chmod
@@ -68,12 +67,43 @@ async def test_store_upgrade_and_reopen(
         await reopened.create(ALICE, request_body(clock))
 
 
-async def test_new_storage_is_private(store: ReminderStore, clock: Clock) -> None:
-    """Create the database and a missing storage root with private permissions."""
+@pytest.mark.parametrize("existing_root_mode", [None, 0o770], ids=["fresh-root", "existing-root"])
+async def test_new_storage_is_private(
+    store: ReminderStore,
+    paths: RuntimePaths,
+    clock: Clock,
+    existing_root_mode: int | None,
+) -> None:
+    """Create private storage without changing an existing storage root's mode."""
+    assert store.path == paths.storage_root / "tracking" / "reminders.sqlite3"
+    if existing_root_mode is None:
+        assert not paths.storage_root.exists()
+    else:
+        mkdir_group_writable(paths.storage_root, existing_root_mode)
     assert not store.path.parent.exists()
-    await store.create(ALICE, request_body(clock))
+    previous_umask = os.umask(0o022)
+    try:
+        await store.create(ALICE, request_body(clock))
+    finally:
+        os.umask(previous_umask)
+    assert stat.S_IMODE(paths.storage_root.stat().st_mode) == (existing_root_mode or 0o700)
     assert stat.S_IMODE(store.path.parent.stat().st_mode) == 0o700
     assert stat.S_IMODE(store.path.stat().st_mode) == 0o600
+    with closing(sqlite3.connect(store.path)) as connection:
+        assert connection.execute("SELECT count(*) FROM reminders").fetchone() == (1,)
+        for suffix in ("-wal", "-shm"):
+            assert stat.S_IMODE(Path(f"{store.path}{suffix}").stat().st_mode) == 0o600
+
+
+async def test_dm_room_ids_without_database_does_not_create_tracking(
+    store: ReminderStore,
+    paths: RuntimePaths,
+) -> None:
+    """A fresh read returns no rooms without creating the tracking directory or database."""
+    assert await store.dm_room_ids() == set()
+    assert not paths.storage_root.exists()
+    assert not (paths.storage_root / "tracking").exists()
+    assert not store.path.exists()
 
 
 async def test_existing_database_is_secured_without_raw_open(
@@ -134,7 +164,7 @@ async def test_database_sidecars_must_be_regular_files(
 
 async def test_database_path_rejects_symlink(store: ReminderStore, clock: Clock) -> None:
     """Do not open a database through a symlink, even to a regular file."""
-    store.path.parent.mkdir()
+    store.path.parent.mkdir(parents=True)
     target = store.path.with_name("other.sqlite3")
     target.touch()
     store.path.symlink_to(target)
