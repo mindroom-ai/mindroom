@@ -161,7 +161,7 @@ async def _find_direct_dm(
     *,
     source_room: str,
     stored: str | None,
-) -> str | Literal[False] | None:
+) -> tuple[str, Literal["join", "invite"]] | Literal[False] | None:
     """Prefer a verified join; return False for no match or None when discovery is inconclusive."""
     direct_rooms = await _direct_rooms(client)
     if direct_rooms is None:
@@ -173,14 +173,14 @@ async def _find_direct_dm(
             continue
         membership = await _dm_owner_membership(client, candidate, sender, owner)
         if membership == "join":
-            return candidate
+            return candidate, membership
         if membership == "invite" and invited is None:
             invited = candidate
         elif membership is None:
             unreadable = True
     if unreadable:
         return None
-    return invited if invited is not None else False
+    return (invited, "invite") if invited is not None else False
 
 
 async def _mark_direct(client: nio.AsyncClient, sender: str, owner: str, room: str) -> bool:
@@ -281,20 +281,25 @@ class ReminderDelivery:
 
     async def _dm(self, client: nio.AsyncClient, sender: str, owner: str, source_room: str) -> str | None:
         room = await self._store.dm_room(sender, owner)
-        private = room is not None and room != source_room and await is_private_dm(client, room, sender, owner)
-        if private is None:
+        membership = (
+            room is not None and room != source_room and await _dm_owner_membership(client, room, sender, owner)
+        )
+        if membership is None:
             return None
-        if not private:
+        if membership != "join":
             existing = await _find_direct_dm(client, sender, owner, source_room=source_room, stored=room)
             if existing is None:
                 return None
             if existing is not False:
-                await self._store.remember_dm(sender, owner, existing)
-                return existing
-            room = await _create_dm(client, owner)
-            if room is None or room == source_room:
-                return None
-            await self._store.remember_dm(sender, owner, room)
+                existing_room, existing_membership = existing
+                if existing_membership == "join" or membership is False:
+                    await self._store.remember_dm(sender, owner, existing_room)
+                    return existing_room
+            if membership is False:
+                room = await _create_dm(client, owner)
+                if room is None or room == source_room:
+                    return None
+                await self._store.remember_dm(sender, owner, room)
         assert room is not None
         # m.direct is one read-modify-write per sender, even for different reminder owners.
         async with self._account_locks.setdefault(sender, asyncio.Lock()):

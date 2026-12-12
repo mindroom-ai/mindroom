@@ -324,6 +324,29 @@ async def test_send_reuses_existing_direct_room(
     assert put[:2] == (expected, "m.room.encrypted")
 
 
+async def test_send_prefers_joined_direct_room_over_stored_invite(
+    homeserver: _Homeserver,
+    store: ReminderStore,
+    clock: Clock,
+) -> None:
+    """A project-room reminder prefers the owner's joined DM over a stored pending invite."""
+    joined_dm = "!joined:localhost"
+    homeserver.direct[ALICE] = [_INVITED_DM, joined_dm]
+    homeserver.state[_INVITED_DM] = _private_dm_state("invite")
+    homeserver.state[joined_dm] = _private_dm_state("join")
+    homeserver.sync_dm(_INVITED_DM, ALICE)
+    room = homeserver.client.rooms[joined_dm] = nio.MatrixRoom(joined_dm, BOT, encrypted=True)
+    room.add_member(BOT, None, None)
+    room.add_member(ALICE, None, None)
+    await store.remember_dm(BOT, ALICE, _INVITED_DM)
+
+    assert await ReminderDelivery(store).send(await _claim(store, clock), {"helper": homeserver.bot}) is None
+    [put] = homeserver.puts
+    assert put[:2] == (joined_dm, "m.room.encrypted")
+    assert await store.dm_room(BOT, ALICE) == joined_dm
+    assert homeserver.create_requests == []
+
+
 @pytest.mark.parametrize("account_data_failed", [True, False], ids=["account-data", "candidate-state"])
 async def test_send_does_not_create_dm_when_discovery_is_unavailable(
     homeserver: _Homeserver,
