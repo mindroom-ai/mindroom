@@ -9,15 +9,12 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from mindroom.credentials.manager import get_runtime_credentials_manager
+from mindroom.credentials.policy import OAUTH_DYNAMIC_CLIENT_REGISTERED_TOKEN_URL_KEY
 from mindroom.mcp.config import MCPOAuthConfig, MCPServerConfig
 from mindroom.mcp.oauth import mcp_oauth_provider
 from mindroom.oauth.credential_lifecycle import refresh_oauth_credentials, resolve_oauth_credential_context
 from mindroom.oauth.discovery import client_id_metadata_document
-from mindroom.oauth.providers import (
-    OAUTH_DYNAMIC_CLIENT_REGISTERED_TOKEN_URL_KEY,
-    OAuthProviderError,
-    OAuthRuntimeBootstrapper,
-)
+from mindroom.oauth.providers import OAuthProviderError, OAuthRuntimeBootstrapper
 from tests.api.test_oauth_api import _make_test_app, _mcp_oauth_config_payload, login_with_api_key
 from tests.api.test_oauth_api import _runtime_paths as _api_runtime_paths
 from tests.oauth_test_utils import publish_oauth_credentials
