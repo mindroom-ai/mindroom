@@ -188,7 +188,8 @@ class LoopState:
         """Return the request the loop sends with ``messages``, the live messages unless given."""
         sent = self.messages if messages is None else messages
         request = replace(self.request_template, messages=tuple(sent), tools=self.tools)
-        return request.without_tools() if self.no_tools or self._finalizing_goal else request
+        # Goal receipts block further dispatch, not provider capabilities or schemas needed by the tool history.
+        return request.without_tools() if self.no_tools else request
 
 
 @dataclass(frozen=True, slots=True)

@@ -180,7 +180,7 @@ async def test_clean_steer_then_empty_replies(journal_store: EventJournalStore) 
 
 
 async def test_native_wait_must_be_solo_and_is_not_replayed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A rejected batch cannot park a goal, and a successful wait closes its tools and volatile instructions."""
+    """A solo wait preserves the live request schemas but keeps the volatile objective out of history."""
     wait = tool_call("wait_goal", "wait", reason="watch check")
     turn = await _turn(
         tmp_path,
@@ -204,7 +204,10 @@ async def test_native_wait_must_be_solo_and_is_not_replayed(tmp_path: Path, monk
     names = {tool.name for tool in first.tools}
     assert {"wait_goal", "pause_goal", "complete_goal"} <= names
     assert "start_goal" not in names
-    assert not any(tool.name.endswith("_goal") for tool in final.tools)
+    assert final.tools == first.tools
+    assert final.tool_choice == first.tool_choice
+    assert final.prompt_hold == first.prompt_hold
+    assert final.deferred_tools == first.deferred_tools
     [run] = turn.agent_runs()
     assert GOAL_INSTRUCTIONS not in goal_context(run.messages or [])
     owner = restore_owner_run(run)

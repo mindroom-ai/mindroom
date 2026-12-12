@@ -88,6 +88,7 @@ from mindroom.llm.runs import RunRecord
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.model_defaults import AZURE_OPENAI_API_VERSION_DEFAULT
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY, checkpoint_items, native_compaction_route
+from mindroom.owner_run_options import OwnerRun, OwnerRunOption, owner_run_metadata
 from mindroom.prompts import INLINE_MEDIA_FALLBACK_PROMPT
 from mindroom.providers.openai import build as openai_build
 from mindroom.providers.openai.build import ProviderRuntime, accepted_extra_kwargs, build_provider
@@ -107,7 +108,8 @@ from mindroom.redaction import redact_sensitive_data
 from mindroom.token_counting.counts import count
 from mindroom.usage.settlement import price_provider_calls
 from mindroom.usage.turn import project_turn_usage
-from tests.agent_loop.helpers import run_loop, spec
+from tests.agent_loop.helpers import echo, run_loop, run_record, spec, toolkit
+from tests.fakes.scripted_model import tool_call
 from tests.history_helpers import stamp_request_identity
 from tests.providers.bare_adapter import completed, drain, patch_turn_clock
 from tests.providers.golden_support import (
@@ -335,6 +337,29 @@ async def test_chat_omits_decode_for_hosted_search(
     assert metrics.tokens.output_tokens == 12
     expected = (0.25, 12) if source == "usage" and commits is None else (None, 0)
     assert (metrics.decode_duration, metrics.decode_output_tokens) == expected
+
+
+@pytest.mark.asyncio
+async def test_goal_checkpoint_preserves_native_search_route(tmp_path: Path) -> None:
+    """Final prose after a goal receipt is not a request to disable provider-native search."""
+    config = {**_OPENAI_CHAT, "extra_kwargs": {"request_params": {"web_search_options": {}}}}
+    built = _Built(tmp_path, config, _chat_reply(_chunk({"content": "Waiting."}, finish_reason="stop")))
+    owner = OwnerRun(OwnerRunOption.GOAL, "turn", goal_id="goal", fulfilled=True, goal_action="wait")
+    record = run_record()
+    record.metadata = owner_run_metadata(None, owner)
+    messages = [
+        _user("Watch the deployment."),
+        Message(role="assistant", tool_calls=[tool_call("wait_goal", _CALL_ID, reason="Pending")]),
+        Message(role="tool", tool_call_id=_CALL_ID, tool_name="wait_goal", content="Goal waiting."),
+    ]
+
+    _, finished = await run_loop(spec(built.adapter, toolkit(echo)), messages, record=record)
+
+    assert finished.content == "Waiting."
+    body = built.body()
+    assert body["web_search_options"] == {}
+    assert body["messages"][-1]["tool_call_id"] == _CALL_ID
+    assert [tool["function"]["name"] for tool in body["tools"]] == ["echo"]
 
 
 @pytest.mark.asyncio

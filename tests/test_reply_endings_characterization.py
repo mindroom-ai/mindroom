@@ -2714,7 +2714,7 @@ async def test_an_authored_goal_restarts_with_only_its_unfinished_work(  # noqa:
     checkpoint = "Done." if transition == "complete" else "Awaiting review."
     script = [
         calls(tool_call(f"{transition}_goal", "finish", **arguments)),
-        # Even if the provider ignores the text-only request, preserve the prose without executing the batch.
+        # A receipt permits final prose, not further dispatch, even with the ordinary tool still on the wire.
         [Await(check_recovered_policy), *calls(tool_call("echo", "extra", text="unexpected"), content=checkpoint)],
     ]
     if fulfilled:
@@ -2774,11 +2774,12 @@ async def test_an_authored_goal_restarts_with_only_its_unfinished_work(  # noqa:
     resumed = model.requests[2 if fulfilled else 0 :]
     assert len(resumed) == (1 if fulfilled else 2)
     assert "echo" in {tool.name for tool in model.requests[0].tools}
-    assert resumed[-1].tools == ()
-    assert resumed[-1].tool_choice == "none"
+    assert "echo" in {tool.name for tool in resumed[-1].tools}
+    assert resumed[-1].tool_choice != "none"
     assert not echo_tool.calls
     first = resumed[0]
     if fulfilled:
+        assert not any(tool.name.endswith("_goal") for tool in first.tools)
         assert await goals.get(_ROOM, _SOURCE) == (goal if status else None)
     else:
         assert "complete_goal" in {tool.name for tool in first.tools}
