@@ -425,6 +425,7 @@ serper = [
   "httpx>=0.27",
 ]
 shared_directories = []
+sharing = []
 shell = []
 shopify = [
   "httpx>=0.27",

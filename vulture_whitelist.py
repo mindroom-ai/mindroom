@@ -37,7 +37,6 @@ _.validate_agent_automations  # Pydantic model validator (src/mindroom/config/ma
 _.refuse_control_tools  # Pydantic field validator (src/mindroom/config/contacts.py)
 _.require_origin  # Pydantic field validator (src/mindroom/config/email_invites.py)
 _.require_user_ids  # Pydantic field validator (src/mindroom/config/email_invites.py)
-_.claimed_at  # store column kept on the row (src/mindroom/email_invites/store.py)
 _.unique_services  # Pydantic field validator (src/mindroom/tool_system/google_workspaces.py)
 _.normalize_domains  # Pydantic field validator (src/mindroom/tool_system/google_workspaces.py)
 _.canonical_site_url  # Pydantic field validator (src/mindroom/tool_system/atlassian_connections.py)
@@ -479,3 +478,10 @@ _._validate_attachment  # Pydantic model validator.
 _._only_one_body  # Pydantic model validator.
 _._validate_error  # Pydantic model validator.
 _._validate_response  # Pydantic model validator.
+_.CALL_EXCERPT  # Sharing source kind accepted by Pydantic (src/mindroom/sharing/models.py)
+_.NOTE  # Sharing source kind accepted by Pydantic (src/mindroom/sharing/models.py)
+_.AGENT_DRAFT  # Sharing source kind accepted by Pydantic (src/mindroom/sharing/models.py)
+_.normalize_keywords  # Pydantic field validator (src/mindroom/sharing/models.py)
+_.validate_content  # Pydantic model validator (src/mindroom/sharing/models.py)
+_.validate_source  # Pydantic model validator (src/mindroom/sharing/models.py)
+_.validate_edit  # Pydantic model validator (src/mindroom/sharing/models.py)

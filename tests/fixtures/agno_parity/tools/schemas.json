@@ -12449,6 +12449,148 @@
       }
     ]
   },
+  "sharing": {
+    "instructions": null,
+    "guidance": null,
+    "functions": [
+      {
+        "name": "sharing_read",
+        "description": "List compact share items, read a draft by ID, or list standing rules. Draft content and rules require a private DM.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": [
+                "list_items",
+                "get_item",
+                "list_rules"
+              ],
+              "description": "list_items, get_item, or list_rules."
+            },
+            "item_id": {
+              "type": "string",
+              "description": "Item ID for get_item."
+            },
+            "cursor": {
+              "type": "string",
+              "description": "Optional next_cursor from a previous listing."
+            },
+            "limit": {
+              "type": "integer",
+              "description": "Page size from 1 to 100; defaults to 50."
+            }
+          },
+          "required": [
+            "action"
+          ]
+        },
+        "strict": false,
+        "gate": null,
+        "stop_after_tool_call": false
+      },
+      {
+        "name": "sharing_write",
+        "description": "Stage, edit or dismiss private share drafts, or create and toggle review-only rules. Cannot approve delivery.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": [
+                "stage_item",
+                "update_item",
+                "dismiss_item",
+                "create_rule",
+                "toggle_rule"
+              ],
+              "description": "stage_item, update_item, dismiss_item, create_rule, or toggle_rule."
+            },
+            "item_id": {
+              "type": "string",
+              "description": "Owned draft ID for update_item or dismiss_item."
+            },
+            "title": {
+              "type": "string",
+              "description": "Draft title (up to 200 characters)."
+            },
+            "content_markdown": {
+              "type": "string",
+              "description": "Draft Markdown (up to 32 KiB)."
+            },
+            "source_kind": {
+              "type": "string",
+              "enum": [
+                "call_excerpt",
+                "note",
+                "agent_draft",
+                "external"
+              ],
+              "description": "call_excerpt, note, agent_draft, or external; for staging or creating a rule."
+            },
+            "source_room_id": {
+              "type": "string",
+              "description": "Optional joined source room for staging; defaults to the current room."
+            },
+            "source_ref": {
+              "type": "string",
+              "description": "Optional source reference for staging."
+            },
+            "expires_in_days": {
+              "type": "integer",
+              "description": "Draft lifetime between 1 and 30 days; defaults to 14."
+            },
+            "rule_id": {
+              "type": "string",
+              "description": "Owned rule ID for toggle_rule."
+            },
+            "name": {
+              "type": "string",
+              "description": "Display name of a new review-only rule."
+            },
+            "source_match": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                ]
+              },
+              "description": "Optional exact source_room_id, source_ref_prefix, and/or literal keywords for a new rule."
+            },
+            "target_room_id": {
+              "type": "string",
+              "description": "Matrix room ID suggested by a new review-only rule."
+            },
+            "target_thread_id": {
+              "type": "string",
+              "description": "Optional Matrix thread root for the new rule."
+            },
+            "enabled": {
+              "type": "boolean",
+              "description": "Enable a review-only rule, or disable any owned rule."
+            }
+          },
+          "required": [
+            "action"
+          ]
+        },
+        "strict": false,
+        "gate": null,
+        "stop_after_tool_call": false
+      }
+    ]
+  },
   "shell": {
     "instructions": null,
     "guidance": null,
