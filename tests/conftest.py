@@ -397,12 +397,30 @@ def _isolate_structlog_configuration(
     # render and capture each debug record, which took team turns past the timeout.
     root_logger = logging.getLogger()
     root_handlers, root_level = root_logger.handlers[:], root_logger.level
+    manager = root_logger.manager
+    saved_disable = manager.disable
+    logger_states = {
+        name: (logger.level, logger.disabled, logger.propagate)
+        for name, logger in list(manager.loggerDict.items())
+        if isinstance(logger, logging.Logger)
+    }
     yield
     for handler in set(root_logger.handlers).difference(root_handlers):
         # Stops the writer threads of the handlers `setup_logging` added.
         if handler.name in {"console", "file"}:
             handler.close()
     root_logger.handlers[:] = root_handlers
+    # Keep named filters and handlers, which modules can install once at import time.
+    for name, logger in list(manager.loggerDict.items()):
+        if not isinstance(logger, logging.Logger):
+            continue
+        level, disabled, propagate = logger_states.get(name, (logging.NOTSET, False, True))
+        if logger.level != level:
+            logger.setLevel(level)
+        logger.disabled, logger.propagate = disabled, propagate
+    if manager.disable != saved_disable:
+        logging.disable(saved_disable)
+    # This also clears every logger's isEnabledFor cache after restoring the flags.
     root_logger.setLevel(root_level)
     _STRUCTLOG_CONFIGURE(**structlog_config)
     if (logging_config := _loaded_module_for_isolation("mindroom.logging_config")) is not None:
