@@ -7,9 +7,9 @@ import hashlib
 import json
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from contextvars import Context
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from time import monotonic
-from typing import TYPE_CHECKING, Any, NoReturn
+from typing import TYPE_CHECKING, Annotated, Any, NoReturn, cast
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
@@ -17,6 +17,7 @@ import mcp.types as mcp_types
 from httpx2 import HTTPStatusError
 from mcp import ClientSession
 from mcp import MCPError as SdkMCPError
+from pydantic import BaseModel, BeforeValidator, TypeAdapter
 
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.credentials.manager import get_runtime_credentials_manager
@@ -55,8 +56,13 @@ from mindroom.oauth.credential_lifecycle import (
     refresh_oauth_credentials_with_result,
     resolve_oauth_credential_context,
 )
-from mindroom.oauth.credential_store import OAuthCredentialUnreadableError
-from mindroom.oauth.providers import OAuthConnectionRequired, OAuthProviderError, OAuthRefreshRejectedError
+from mindroom.oauth.credential_store import OAuthCredentialUnreadableError, oauth_credentials_may_exist
+from mindroom.oauth.providers import (
+    OAuthConnectionRequired,
+    OAuthProviderError,
+    OAuthRefreshRejectedError,
+    oauth_access_token_expires_soon,
+)
 from mindroom.oauth.service import (
     OAUTH_ACCESS_REJECTED_REASON,
     OAUTH_REFRESH_REJECTED_REASON,
@@ -70,6 +76,7 @@ if TYPE_CHECKING:
 
     from mcp.client.session import IncomingMessage, MessageHandlerFnT
     from mcp.shared.dispatcher import ProgressFnT
+    from mcp.shared.message import ClientMessageMetadata
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -94,6 +101,58 @@ _MAX_REQUEST_STATE_RETRIES = 8
 _MAX_CLOSE_CANCEL_DRAIN_SECONDS = 0.1
 
 
+def _bool_annotation(value: object) -> bool | None:
+    return value if type(value) is bool else None
+
+
+def _sanitize_tool_annotations(raw: object) -> object:
+    """Discard non-boolean wire hints before the SDK's models can coerce them."""
+    if not isinstance(raw, dict) or not isinstance(tools := raw.get("tools"), list):
+        return raw
+    for tool in tools:
+        if not isinstance(tool, dict) or not isinstance(annotations := tool.get("annotations"), dict):
+            continue
+        for key in (
+            "readOnlyHint",
+            "read_only_hint",
+            "destructiveHint",
+            "destructive_hint",
+            "idempotentHint",
+            "idempotent_hint",
+            "openWorldHint",
+            "open_world_hint",
+        ):
+            if key in annotations:
+                annotations[key] = _bool_annotation(annotations[key])
+    return raw
+
+
+_STRICT_TOOL_LIST = TypeAdapter(Annotated[mcp_types.ListToolsResult, BeforeValidator(_sanitize_tool_annotations)])
+
+
+class _AnnotationSafeClientSession(ClientSession):
+    """Keep SDK tool listing and schema caching, but do not coerce authorization hints."""
+
+    async def send_request[ResultT: BaseModel](
+        self,
+        request: mcp_types.ClientRequest | mcp_types.Request[Any, Any],
+        result_type: type[ResultT] | TypeAdapter[ResultT],
+        request_read_timeout_seconds: float | None = None,
+        metadata: ClientMessageMetadata | None = None,
+        progress_callback: ProgressFnT | None = None,
+    ) -> ResultT:
+        """Use strict annotation parsing for tools/list without changing other requests."""
+        if result_type is mcp_types.ListToolsResult:
+            result_type = cast("TypeAdapter[ResultT]", _STRICT_TOOL_LIST)
+        return await super().send_request(
+            request,
+            result_type,
+            request_read_timeout_seconds,
+            metadata,
+            progress_callback,
+        )
+
+
 def _discovery_retry_delay_seconds(consecutive_failures: int) -> float:
     """Return the exponential-backoff delay before the next discovery retry."""
     # Clamp the exponent so a long outage cannot overflow float conversion.
@@ -111,9 +170,27 @@ def _refresh_wait_seconds(state: MCPServerState, retry_delay_seconds: float) -> 
     return max(0.0, state.stale_refresh_not_before - monotonic())
 
 
+def _healthy_approval_catalog(state: MCPServerState) -> MCPServerCatalog | None:
+    # A refresh can consume the stale flag under this lock before publishing its new catalog.
+    if (
+        state.retired
+        or state.stale
+        or state.last_error is not None
+        or state.lock.locked()
+        or not _session_is_alive(state)
+    ):
+        return None
+    return state.catalog
+
+
 def _session_is_alive(state: MCPServerState) -> bool:
     owner_task = state.session_owner_task
     return state.connected and state.session is not None and (owner_task is None or not owner_task.done())
+
+
+def _oauth_lease_version(access_token: str, credential_generation: str) -> MCPOAuthLeaseVersion:
+    token_hash = hashlib.sha256(access_token.encode("utf-8")).hexdigest()
+    return MCPOAuthLeaseVersion(token_hash=token_hash, credential_generation=credential_generation)
 
 
 def _request_session_needs_refresh(state: MCPServerState, *, refresh_stale: bool) -> bool:
@@ -589,22 +666,99 @@ class MCPServerManager:
         if base_state is None or base_state.config.auth is None:
             return None
         try:
-            credential_context = self._oauth_credential_context(
-                base_state,
-                worker_target=worker_target,
-            )
-            self._require_configured_oauth_target(server_id, credential_context.worker_target)
-            key = self._scope_session_key(
-                base_state,
-                credential_context.worker_target,
-                provider_id=credential_context.provider.id,
-            )
-        except (MCPConnectionError, OAuthConnectionRequired):
+            worker_target = self._oauth_credential_context(base_state, worker_target=worker_target).worker_target
+        except OAuthConnectionRequired:
             return None
-        state = self._scoped_states.get(key)
-        if state is None or state.retired or state.catalog is None or state.stale or state.last_error is not None:
+        provider_id = base_state.oauth_provider_id
+        if base_state.retired or base_state.last_error is not None or provider_id is None:
+            return None
+        try:
+            self._require_configured_oauth_target(base_state.server_id, worker_target)
+            key = self._scope_session_key(base_state, worker_target, provider_id=provider_id)
+        except (MCPConnectionError, OAuthProviderError):
+            return None
+        state = None if key.oauth_scope_key in self._retired_scope_keys else self._scoped_states.get(key)
+        if state is None or state.retired or state.stale or state.last_error is not None:
             return None
         return state.catalog
+
+    async def trusted_catalog_for_approval(
+        self,
+        server_id: str,
+        *,
+        expected_config: Config,
+        worker_target: ResolvedWorkerTarget | None = None,
+    ) -> MCPServerCatalog | None:
+        """Read a current catalog for this server and OAuth lease, without connecting or refreshing."""
+        if (
+            self._shutdown
+            or self._config is None
+            or (expected_server := expected_config.mcp_servers.get(server_id)) is None
+            or not expected_server.enabled
+            or (base_state := self._states.get(server_id)) is None
+            or base_state.retired
+            or base_state.config != expected_server
+            or base_state.last_error is not None
+        ):
+            return None
+        if expected_server.auth is None:
+            return _healthy_approval_catalog(base_state)
+
+        return await self._oauth_catalog_for_approval(base_state, worker_target)
+
+    async def _oauth_catalog_for_approval(
+        self,
+        base_state: MCPServerState,
+        worker_target: ResolvedWorkerTarget | None,
+    ) -> MCPServerCatalog | None:
+        server_id = base_state.server_id
+        try:
+            context = self._oauth_credential_context(base_state, worker_target=worker_target)
+            self._require_configured_oauth_target(server_id, context.worker_target)
+            key = self._scope_session_key(base_state, context.worker_target, provider_id=context.provider.id)
+        except (MCPConnectionError, OAuthProviderError, ValueError):
+            return None
+        scope_key = key.oauth_scope_key
+        state = self._scoped_states.get(key)
+        if (
+            scope_key in self._retired_scope_keys
+            or state is None
+            or state.oauth_lease_version is None
+            or _healthy_approval_catalog(state) is None
+        ):
+            return None
+
+        try:
+            if not await asyncio.to_thread(oauth_credentials_may_exist, context):
+                return None
+            snapshot = await load_oauth_credentials_snapshot(context)
+            credentials = snapshot.credentials or {}
+            token = credentials.get("token") or credentials.get("access_token")
+            if (
+                not isinstance(token, str)
+                or not token
+                or oauth_access_token_expires_soon(credentials)
+                or not await asyncio.to_thread(
+                    oauth_credentials_usable,
+                    context.provider,
+                    self.runtime_paths,
+                    credentials,
+                )
+            ):
+                return None
+        except OAuthProviderError:
+            return None
+        current_lease = _oauth_lease_version(token, snapshot.generation)
+        still_current = (
+            not self._shutdown
+            and self._states.get(server_id) is base_state
+            and not base_state.retired
+            and base_state.last_error is None
+            and scope_key not in self._retired_scope_keys
+            and self._scoped_states.get(key) is state
+            and state.oauth_lease_version == current_lease
+        )
+        return _healthy_approval_catalog(state) if still_current else None
 
     @asynccontextmanager
     async def retire_oauth_scope_session(
@@ -880,10 +1034,7 @@ class MCPServerManager:
                     state,
                     credential_context=credential_context,
                 )
-                lease_version = MCPOAuthLeaseVersion(
-                    token_hash=hashlib.sha256(access_token.encode("utf-8")).hexdigest(),
-                    credential_generation=credential_generation,
-                )
+                lease_version = _oauth_lease_version(access_token, credential_generation)
                 if state.oauth_lease_version != lease_version:
                     async with state.call_lock.write():
                         await self._disconnect_state(state)
@@ -1458,7 +1609,7 @@ class MCPServerManager:
             try:
                 read_stream, write_stream = await exit_stack.enter_async_context(handle.opener())
                 session = await exit_stack.enter_async_context(
-                    ClientSession(
+                    _AnnotationSafeClientSession(
                         read_stream,
                         write_stream,
                         read_timeout_seconds=state.config.call_timeout_seconds,
@@ -1573,6 +1724,7 @@ class MCPServerManager:
                 msg = f"MCP server '{server_id}' exposes duplicate function name '{function_name}'"
                 raise MCPProtocolError(server_id, msg)
             function_names.add(function_name)
+            annotations = tool.annotations
             filtered_tools.append(
                 MCPDiscoveredTool(
                     remote_name=tool.name,
@@ -1580,20 +1732,17 @@ class MCPServerManager:
                     description=tool.description,
                     input_schema=tool.input_schema,
                     output_schema=tool.output_schema,
-                    title=(tool.annotations.title if tool.annotations is not None else tool.title),
+                    title=tool.title or (annotations.title if annotations is not None else None),
+                    read_only_hint=_bool_annotation(annotations.read_only_hint if annotations is not None else None),
+                    destructive_hint=_bool_annotation(
+                        annotations.destructive_hint if annotations is not None else None,
+                    ),
+                    idempotent_hint=_bool_annotation(annotations.idempotent_hint if annotations is not None else None),
+                    open_world_hint=_bool_annotation(annotations.open_world_hint if annotations is not None else None),
                 ),
             )
 
-        catalog_payload = [
-            {
-                "remote_name": tool.remote_name,
-                "function_name": tool.function_name,
-                "description": tool.description,
-                "input_schema": tool.input_schema,
-                "output_schema": tool.output_schema,
-            }
-            for tool in filtered_tools
-        ]
+        catalog_payload = [asdict(tool) for tool in filtered_tools]
         catalog_hash = hashlib.sha256(json.dumps(catalog_payload, sort_keys=True).encode("utf-8")).hexdigest()
         return MCPServerCatalog(
             server_id=server_id,
@@ -1930,10 +2079,7 @@ class MCPServerManager:
         access_token = credentials.get("token") or credentials.get("access_token")
         if not isinstance(access_token, str):
             raise _MCPAuthorizationChangedError
-        authoritative_version = MCPOAuthLeaseVersion(
-            token_hash=hashlib.sha256(access_token.encode("utf-8")).hexdigest(),
-            credential_generation=snapshot.generation,
-        )
+        authoritative_version = _oauth_lease_version(access_token, snapshot.generation)
         if authoritative_version != authorization_lease.version:
             raise _MCPAuthorizationChangedError
 

@@ -1164,6 +1164,8 @@ async def _checked_scheduled_call(
             arguments,
             agent_name,
             toolkit_approval_alias(config, config_plugins(config, runtime_paths).tools, call.toolkit_name, tool_name),
+            requester_id=scheduled_by,
+            toolkit_name=call.toolkit_name,
         )
     except ToolApprovalScriptError as exc:
         msg = f"Could not evaluate the approval policy for `{tool_name}`: {exc}"

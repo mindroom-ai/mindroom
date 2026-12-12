@@ -74,6 +74,10 @@ class MCPDiscoveredTool:
     input_schema: dict[str, Any]
     output_schema: dict[str, Any] | None
     title: str | None = None
+    read_only_hint: bool | None = None
+    destructive_hint: bool | None = None
+    idempotent_hint: bool | None = None
+    open_world_hint: bool | None = None
 
 
 @dataclass(frozen=True)

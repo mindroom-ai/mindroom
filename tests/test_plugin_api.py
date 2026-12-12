@@ -381,7 +381,7 @@ _SIGNATURES = {
     "OAuthDiscoveryConfig": (
         "(resource, discovery, authorization_server, authorization_url, token_url, registration_url, "
         "dynamic_client_registration, token_endpoint_auth_method, pkce_code_challenge_method, allow_insecure_env, "
-        "allow_private_env, error_label)"
+        "allow_private_env, error_label, client_registration)"
     ),
     "OAuthProvider": (
         "(id, display_name, authorization_url, token_url, scopes, credential_service, tool_config_service, "
@@ -917,7 +917,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 67), "550576222cb69b798f58ad2ab20b1d08f2d6e1d5841b102cbc25b456d360939a")
+_PINNED_VERSION = ((1, 68), "cfa3f08783a8b72cbfc386962da5d012de24de96168c04513a2d2ec4100daeb3")
 
 
 def _is_enum(obj: object) -> bool:
