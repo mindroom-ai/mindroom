@@ -359,7 +359,11 @@ def acknowledged_response_outcomes(
     principal_id: str,
     source_event_ids: tuple[str, ...],
 ) -> dict[str, bool]:
-    """Read confirmed final run outcomes for the logical sources they actually answer."""
+    """Read final run outcomes for the logical sources they actually answer.
+
+    The stored flag only describes generation. The ACK and completed span prove that
+    the answer reached delivery, as the live response path also requires.
+    """
     outcomes: dict[str, bool] = {}
     for event_id in source_event_ids:
         for row in transaction.fetchall(

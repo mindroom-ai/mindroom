@@ -273,25 +273,6 @@ async def test_wal_writer_never_blocks_producers_or_readers_and_drains(
 
 
 @pytest.mark.asyncio
-async def test_delivered_automation_does_not_rewrite_a_runner_outcome(tmp_path: Path) -> None:
-    """Delivery can disprove passive expiry, not a failure the live runner handled itself."""
-    store = ActivityStore(tmp_path / "actions.sqlite")
-    await asyncio.to_thread(store.initialize)
-    timed_out = action(
-        "handled-timeout",
-        source_kind="automation",
-        event_id="$prompt",
-        status="failed",
-        duration_ms=1000,
-        metadata={"raw_status": "expired"},
-    )
-    await asyncio.to_thread(store.write, [timed_out])
-    assert await asyncio.to_thread(store.initialize) == {}
-    await asyncio.to_thread(store.settle_delivered_automations, now_ms(), {timed_out.detail.action_id: True})
-    assert await store.read("1", (), 2) == [timed_out]
-
-
-@pytest.mark.asyncio
 async def test_initialize_clears_legacy_approval_argument_previews(tmp_path: Path) -> None:
     """Restarting a preview-writing build's index must not leave the old previews queryable."""
     store = ActivityStore(tmp_path / "actions.sqlite")

@@ -20,8 +20,11 @@ from mindroom.delivery_gateway import DeliveryGateway
 from mindroom.event_journal.views import MatrixDeliveryView
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.reply_lifecycle import WriteStage
+from mindroom.response_turn import CompletedApprovalRun
 from tests.agent_activity.helpers import ROOM
+from tests.approval_continuation_helpers import admit_approval_source, approval_continuation
 from tests.bot_helpers import make_test_agent_bot
+from tests.reply_span_helpers import paused_for_approval
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import _config, _noop_typing, _plain_request, _target, failed_answer, streamed_answer
 from tests.runtime_fakes import ready_runtime
@@ -63,7 +66,7 @@ def _bot(runtime: ReadyRuntime) -> AgentBot:
 async def _restart_delivery(
     config: Config,
     paths: RuntimePaths,
-    source: str,
+    delivery_id: str,
     monkeypatch: pytest.MonkeyPatch,
     *,
     interrupt_audit: bool = False,
@@ -96,7 +99,10 @@ async def _restart_delivery(
                     await recovery
             else:
                 await asyncio.wait_for(recovery, timeout=SETTLE_TIMEOUT_SECONDS)
-            row = await recovered.journal_principal().load_matrix_delivery(delivery_id=source, stage=WriteStage.FINAL)
+            row = await recovered.journal_principal().load_matrix_delivery(
+                delivery_id=delivery_id,
+                stage=WriteStage.FINAL,
+            )
             assert row is not None
             assert row.acknowledged_event_id == "$answer"
             assert send.await_count == int(expect_send)
@@ -104,21 +110,32 @@ async def _restart_delivery(
         await restarted.stop()
 
 
-async def _wait_for_final(recorded: asyncio.Event, task: asyncio.Task[None]) -> None:
-    prepared = asyncio.create_task(recorded.wait())
-    try:
-        reached, _ = await asyncio.wait(
-            (prepared, task),
-            timeout=SETTLE_TIMEOUT_SECONDS,
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        assert prepared in reached, task.result() if task in reached else "final preparation was not reached"
-    finally:
-        prepared.cancel()
+async def _wait_for_final(recorded: asyncio.Future[str], task: asyncio.Task[None]) -> str:
+    reached, _ = await asyncio.wait(
+        (recorded, task),
+        timeout=SETTLE_TIMEOUT_SECONDS,
+        return_when=asyncio.FIRST_COMPLETED,
+    )
+    assert recorded in reached, task.result() if task in reached else "final preparation was not reached"
+    return recorded.result()
+
+
+async def _resume_approval(bot: AgentBot, monkeypatch: pytest.MonkeyPatch) -> None:
+    principal = bot.journal_principal()
+    await admit_approval_source(principal)
+    assert await paused_for_approval(principal, approval_continuation()) is not None
+    await bot._take_over_replies()
+    runner = bot._response_runner
+    model = AsyncMock(return_value=CompletedApprovalRun("The approved answer", {}))
+    monkeypatch.setattr(runner.approvals, "_continue_entity_call", model)
+    await runner._resume_approval_source("$source")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["answer", "failed-model", "ack-before-restart", "long-downtime"])
+@pytest.mark.parametrize(
+    "scenario",
+    ["answer", "failed-model", "ack-before-restart", "long-downtime", "approval-resumed"],
+)
 async def test_shutdown_answer_settles_automation_through_startup_outbox(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -127,7 +144,7 @@ async def test_shutdown_answer_settles_automation_through_startup_outbox(
     """Shutdown interrupts preparation after commit; a fresh bot owes the answer, not another model run."""
     config = _config(tmp_path)
     paths = runtime_paths_for(config)
-    source = "$automation-prompt"
+    source = "$source"
     target = _target(reply_to_event_id=source)
     request = _plain_request(target, source_event_id=source)
     original = ready_runtime(config, paths)
@@ -144,7 +161,7 @@ async def test_shutdown_answer_settles_automation_through_startup_outbox(
         PluginAutomation(name="check", cron="0 0 * * *"),
         ROOM,
     )
-    recorded = asyncio.Event()
+    recorded: asyncio.Future[str] = asyncio.get_running_loop().create_future()
     stream = Mock(
         side_effect=(
             failed_answer("The model failed")
@@ -163,7 +180,7 @@ async def test_shutdown_answer_settles_automation_through_startup_outbox(
         on_failure: Callable[[MatrixDeliveryFailure], None] | None = None,
     ) -> bool:
         if pending.stage is WriteStage.FINAL:
-            recorded.set()
+            recorded.set_result(pending.delivery_id)
             await asyncio.Future()
         return await prepare(
             gateway,
@@ -193,33 +210,36 @@ async def test_shutdown_answer_settles_automation_through_startup_outbox(
             fault.setattr(DeliveryGateway, "_prepare_unattempted_delivery", hold_final)
             runner = bot._response_runner
             task = runner.inbox.track_inbox_response(
-                runner.generate_response(request),
+                _resume_approval(bot, fault) if scenario == "approval-resumed" else runner.generate_response(request),
                 name="automation_reply",
                 room_id=ROOM,
                 recovery_proof_ready=lambda: True,
             )
-            await _wait_for_final(recorded, task)
-            pending = await bot.journal_principal().load_matrix_delivery(delivery_id=source, stage=WriteStage.FINAL)
+            delivery_id = await _wait_for_final(recorded, task)
+            pending = await bot.journal_principal().load_matrix_delivery(
+                delivery_id=delivery_id,
+                stage=WriteStage.FINAL,
+            )
             assert pending is not None
             assert not pending.resolved
             await original.stop()
-            assert task.cancelled()
+            assert (task.done(), task.cancelled()) == (True, scenario != "approval-resumed")
     finally:
         if original._activity is not None:
             await original.stop()
 
     [before] = await audit.read("event_id = ?", (source,), 2)
     assert before.detail.status == "running"
-    if scenario == "long-downtime":
+    if scenario in ("long-downtime", "approval-resumed"):
         # Startup's fallback expiry can already be due before Matrix recovery even begins.
         monkeypatch.setattr(activity_store, "now_ms", lambda: before.timestamp_ms + AUTOMATION_RUN_FALLBACK_MS + 1)
     if scenario == "ack-before-restart":
-        await _restart_delivery(config, paths, source, monkeypatch, interrupt_audit=True)
+        await _restart_delivery(config, paths, delivery_id, monkeypatch, interrupt_audit=True)
         assert await audit.read("event_id = ?", (source,), 2) == [before]
-    await _restart_delivery(config, paths, source, monkeypatch, expect_send=scenario != "ack-before-restart")
+    await _restart_delivery(config, paths, delivery_id, monkeypatch, expect_send=scenario != "ack-before-restart")
 
     [after] = await audit.read("event_id = ?", (source,), 2)
     status = "failed" if scenario == "failed-model" else "completed"
     assert after.detail == before.detail.model_copy(update={"status": status})
-    stream.assert_called_once()
+    assert stream.call_count == int(scenario != "approval-resumed")
     then.assert_not_called()

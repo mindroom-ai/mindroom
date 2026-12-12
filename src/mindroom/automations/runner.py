@@ -320,11 +320,21 @@ class AutomationRunner:
                     task.add_done_callback(self._firings.discard)
         for key in set(self._next_due) - enabled:
             del self._next_due[key]
+        timestamp_ms = int(now.timestamp() * 1000)
         for event_id, pending in list(self._pending.items()):
             if pending.deadline <= now:
                 del self._pending[event_id]
+                # A timeout is terminal before its asynchronous follow-up runs.
+                settle_activity(
+                    self.runtime_paths,
+                    "automation",
+                    (event_id,),
+                    "failed",
+                    "Automation run",
+                    raw_status="expired",
+                    duration_ms=max(0, timestamp_ms - pending.started_ms),
+                )
                 self._continue(pending, succeeded=False, timed_out=True)
-        timestamp_ms = int(now.timestamp() * 1000)
         expire_automation_activity(
             self.runtime_paths,
             updated_at_ms=timestamp_ms,
@@ -473,8 +483,8 @@ class AutomationRunner:
             if isinstance(step, Done):
                 if step.on_loop is not None:
                     step.on_loop()
-                if await self._notify(bot, chain, pending.thread_id, step.notice) is None:
-                    failed = True
+                notice_event = await self._notify(bot, chain, pending.thread_id, step.notice)
+                failed = failed or notice_event is None
                 for thread_id in step.resolve:
                     await self._tag_thread(bot, chain, thread_id, RESOLVED_THREAD_TAG)
                 return
@@ -484,15 +494,15 @@ class AutomationRunner:
             failed = True
             raise
         finally:
-            settle_activity(
-                self.runtime_paths,
-                "automation",
-                (pending.event_id,),
-                "failed" if failed else "completed",
-                "Automation run",
-                raw_status="expired" if timed_out else None,
-                duration_ms=max(0, now_ms() - pending.started_ms),
-            )
+            if not timed_out:
+                settle_activity(
+                    self.runtime_paths,
+                    "automation",
+                    (pending.event_id,),
+                    "failed" if failed else "completed",
+                    "Automation run",
+                    duration_ms=max(0, now_ms() - pending.started_ms),
+                )
             if not posted:
                 self._release(chain.instance)
 

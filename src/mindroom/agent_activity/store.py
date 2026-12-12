@@ -64,15 +64,15 @@ ON CONFLICT (action_id) DO UPDATE SET updated_at_ms = max(agent_actions.updated_
     status = excluded.status, summary = excluded.summary, metadata_json = excluded.metadata_json
 WHERE agent_actions.source_kind = excluded.source_kind AND agent_actions.status = 'running'
 """
-_UPDATE_ACTIVITY = """
+_EXPIRED_AUTOMATION_METADATA = json.dumps({"raw_status": "expired"})
+# Only unattended expiry lacks a measured duration. Delivery or a measured live timeout
+# can refine that provisional result, but neither may overwrite a real terminal outcome.
+_AUTOMATION_UNCONFIRMED = "(status = 'running' OR (status = 'failed' AND metadata_json = ? AND duration_ms IS NULL))"
+_UPDATE_ACTIVITY = f"""
 UPDATE agent_actions SET updated_at_ms = max(updated_at_ms, ?), status = ?, summary = ?, metadata_json = ?,
     duration_ms = COALESCE(?, duration_ms)
-WHERE action_id = ? AND source_kind = ? AND status = 'running'
-"""
-_EXPIRED_AUTOMATION_METADATA = json.dumps({"raw_status": "expired"})
-# The unattended expiry has no measured duration. A runner that handled its own timeout may have
-# continued the chain; do not replace that result (or any other terminal outcome) during replay.
-_AUTOMATION_UNCONFIRMED = "(status = 'running' OR (status = 'failed' AND metadata_json = ? AND duration_ms IS NULL))"
+WHERE action_id = ? AND source_kind = ? AND {_AUTOMATION_UNCONFIRMED}
+"""  # noqa: S608 - fixed SQL predicate and bound values
 _EXPIRE_AUTOMATIONS = """
 UPDATE agent_actions SET updated_at_ms = max(updated_at_ms, ?), status = 'failed', metadata_json = ?
 WHERE source_kind = 'automation' AND status = 'running' AND timestamp_ms <= ?
@@ -92,14 +92,22 @@ def _write_statement(record: ActivityRecord | ActivitySettlement) -> str:
 
 def _values(record: ActivityRecord | ActivitySettlement) -> tuple[object, ...]:
     if isinstance(record, ActivitySettlement):
+        metadata = json.dumps(record.metadata)
+        measured_timeout = (
+            record.source_kind == "automation"
+            and record.status == "failed"
+            and record.duration_ms is not None
+            and metadata == _EXPIRED_AUTOMATION_METADATA
+        )
         return (
             record.updated_at_ms,
             record.status,
             record.summary,
-            json.dumps(record.metadata),
+            metadata,
             record.duration_ms,
             record.action_id,
             record.source_kind,
+            _EXPIRED_AUTOMATION_METADATA if measured_timeout else None,
         )
     action = record.detail
     return (

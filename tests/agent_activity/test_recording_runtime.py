@@ -12,6 +12,7 @@ import pytest
 
 from mindroom.agent_activity import store as activity_store
 from mindroom.agent_activity.classify import action_id
+from mindroom.agent_activity.recorder import expire_automation_activity
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.automations.registry import AutomationDefinition
 from mindroom.automations.runner import AutomationRunner, _Chain
@@ -460,6 +461,39 @@ async def test_automation_restart_settles_the_posted_prompt(
         assert settled.updated_at_ms == later_ms
     assert (settled.agent_scope, settled.personal_agents) == (running.agent_scope, running.personal_agents)
     assert after["$complete"] == before["$complete"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("passive_first", [False, True])
+async def test_delivered_automation_does_not_rewrite_a_live_timeout(tmp_path: Path, *, passive_first: bool) -> None:
+    """A real tick measures a live timeout despite expiry; subsequent delivery cannot change it."""
+    paths, config = runtime_paths_for(tmp_path), activity_config()
+    bot = Mock(client=None, hook_context=Mock(send_message=AsyncMock(return_value="$prompt")))
+    runner = AutomationRunner(paths, lambda: config, lambda _name: bot, lambda _name: None, AgentReplyMembershipIndex())
+    chain = _Chain("helper:check", ("helper", None), None, PluginAutomation(name="check", cron="0 0 * * *"), ROOM)
+    then = Mock(return_value=Done("Timed out"))
+    async with recording(paths.storage_root) as recorder:
+        ask = Ask("Review notes", new_thread=False, then=then)
+        assert await runner._post(config, bot, chain, "$thread", ask, timedelta(0))
+        pending = runner._pending["$prompt"]
+        later = pending.deadline + timedelta(seconds=1)
+        stamp = int(later.timestamp() * 1000)
+        if passive_first:
+            # Model a retention pass a moment before the scheduler observes the timeout.
+            expire_automation_activity(paths, updated_at_ms=stamp, cutoff_ms=pending.started_ms)
+        await runner._tick(later)
+        assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS)
+    then.assert_called_once_with(config, "$thread", True)
+    [timed_out] = await recorder.store.read("1", (), 2)
+    assert timed_out.detail.status == "failed"
+    assert timed_out.detail.metadata == {"raw_status": "expired"}
+    assert timed_out.detail.duration_ms == stamp - pending.started_ms
+
+    async with recording(paths.storage_root):
+        observed = AsyncMock(return_value={"$prompt": True})
+        await runner.reconcile_delivered_responses("helper", observed)
+        observed.assert_not_awaited()
+    assert await recorder.store.read("1", (), 2) == [timed_out]
 
 
 @pytest.mark.asyncio

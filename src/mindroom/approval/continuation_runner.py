@@ -1034,6 +1034,7 @@ class ApprovalContinuationRunner:
                     extra_content=merge_response_extra_content(result.metadata_content, claimed.attachment_ids),
                     live_checkpoint=progress.live_checkpoint if progress is not None else None,
                     empty_reply_text=model_call_limit_notice(recorder, quiet=request.quiet),
+                    run_succeeded=True,
                 ),
             )
             return replace(outcome, login_fallback=result.login_fallback), current
