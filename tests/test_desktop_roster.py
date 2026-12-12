@@ -56,7 +56,10 @@ _TOMBSTONE = {"v": 2, "legacy_untargeted_ok": False, "devices": []}
     [
         {"api_key": "unexpected"},
         {"timeout_seconds": True},
-        {"device_id": "ONE"},
+        {"device_user_id": _USER, "timeout_seconds": 30, "api_key": "unexpected"},
+        {"device_id": "ONE", "timeout_seconds": True},
+        {**_FLAT, "api_key": "unexpected"},
+        {**_FLAT, "device_ed25519": "  "},
         {**_TOMBSTONE, "v": 3},
         {**_TOMBSTONE, "v": 2.0},
         {**_TOMBSTONE, **_FLAT},
@@ -97,14 +100,28 @@ def test_legacy_pin_has_a_stable_case_sensitive_reference() -> None:
     assert desktop_configuration_state(_TOMBSTONE).status is DesktopConfigurationStatus.SETUP_REQUIRED
 
 
-@pytest.mark.parametrize("timeout", [None, 42])
-def test_first_pairing_upgrades_legacy_settings_only_document(tmp_path: Path, timeout: int | None) -> None:
+@pytest.mark.parametrize(
+    ("document", "timeout"),
+    [
+        pytest.param({}, None, id="empty"),
+        pytest.param({"timeout_seconds": 42, "_source": "ui"}, 42, id="settings-only"),
+        pytest.param({"device_user_id": _USER, "timeout_seconds": 30}, 30, id="missing-pin"),
+        pytest.param({**_FLAT, "device_ed25519": "", "timeout_seconds": 30}, 30, id="blank-key"),
+    ],
+)
+def test_first_pairing_upgrades_incomplete_legacy_document(
+    tmp_path: Path,
+    document: dict[str, object],
+    timeout: int | None,
+) -> None:
     """Old dashboard setup documents are not pairings, but do not prevent the first pairing."""
     paths = test_runtime_paths(tmp_path)
     manager = get_runtime_credentials_manager(paths)
-    document = {} if timeout is None else {"timeout_seconds": timeout, "_source": "ui"}
     seed_desktop_document(manager, document, **_SCOPE)
-    assert desktop_configuration_state(document).status is DesktopConfigurationStatus.SETUP_REQUIRED
+    state = desktop_configuration_state(document)
+    assert state.status is DesktopConfigurationStatus.SETUP_REQUIRED
+    assert state.never_paired
+    assert state.legacy_timeout_seconds == timeout
     token, verification = _claim(paths, "ONE", "one-key")
     row = pair_desktop_computer(paths, **_SCOPE, token=token, verification=verification)
     assert row.timeout_seconds == timeout
@@ -150,7 +167,7 @@ def test_duplicate_desktop_json_keys_refuse_reads_and_mutations(
     assert path.read_bytes() == payload
 
 
-def test_resolver_uses_exact_precedence_and_never_falls_back() -> None:
+def test_resolver_matches_all_bare_fields_and_never_falls_back() -> None:
     """Labels and DNS names match whole names only; canonical selectors disambiguate across Matrix accounts."""
     state = desktop_configuration_state(
         {
@@ -174,7 +191,7 @@ def test_resolver_uses_exact_precedence_and_never_falls_back() -> None:
         assert resolve_desktop_computer(state, selector) == row
     for selector, code, expected_choices in (
         (None, "computer_required", [first, second, third]),
-        ("ONE", "computer_ambiguous", [first, third]),
+        ("ONE", "computer_ambiguous", [first, second, third]),
         ("Lab", "computer_ambiguous", [first, second]),
         ("pair:SECOND", "computer_not_found", [first, second, third]),
         ("lap", "computer_not_found", [first, second, third]),
@@ -188,6 +205,16 @@ def test_resolver_uses_exact_precedence_and_never_falls_back() -> None:
     assert resolve_desktop_computer(single, None) == single.devices[0]
     with pytest.raises(DesktopComputerError, match="No paired computer matches"):
         resolve_desktop_computer(single, "missing")
+
+
+def test_rename_rejects_reserved_pair_selector_prefix(tmp_path: Path) -> None:
+    """A user-chosen label cannot masquerade as an exact selector."""
+    manager = get_runtime_credentials_manager(test_runtime_paths(tmp_path))
+    document = {**_TOMBSTONE, "devices": [_ROW]}
+    seed_desktop_document(manager, document, **_SCOPE)
+    with pytest.raises(ValueError, match=r"Desktop label cannot start with 'pair:'\."):
+        mutate_desktop_computer(manager, **_SCOPE, target=("ONE", "first"), update_label=True, label=" PaIr:desk ")
+    assert load_desktop_credentials(manager, **_SCOPE) == document
 
 
 def _claim(
@@ -261,9 +288,9 @@ def test_roster_mutations_preserve_identity_metadata_and_restore_legacy_disconne
     assert load_desktop_credentials(manager, **_SCOPE) == _TOMBSTONE
 
 
-@pytest.mark.parametrize("replace_device", [False, True], ids=["add", "replace"])
+@pytest.mark.parametrize("replace_device", [False, True], ids=["add", "multi-computer-rotation"])
 def test_changing_desktop_roster_identity_revokes_legacy_disconnect(tmp_path: Path, replace_device: bool) -> None:
-    """Neither adding a device nor replacing the only device allows an untargeted disconnect again."""
+    """Adding a device or opting in to multi-computer mode keeps untargeted disconnect disabled."""
     paths = test_runtime_paths(tmp_path)
     manager = get_runtime_credentials_manager(paths)
     seed_desktop_document(manager, _FLAT, **_SCOPE)
@@ -274,7 +301,7 @@ def test_changing_desktop_roster_identity_revokes_legacy_disconnect(tmp_path: Pa
         "two-key",
         rotate_pairing_ref=original.summary.pairing_ref if replace_device else None,
     )
-    pair_desktop_computer(paths, **_SCOPE, token=token, verification=verification)
+    pair_desktop_computer(paths, **_SCOPE, token=token, verification=verification, multi_computer=replace_device)
     if not replace_device:
         mutate_desktop_computer(manager, **_SCOPE, target=("ONE", original.summary.pairing_ref))
     token, verification = _claim(paths, "TWO", "new-key")
@@ -283,6 +310,25 @@ def test_changing_desktop_roster_identity_revokes_legacy_disconnect(tmp_path: Pa
     assert [row.pin.device_id for row in state.devices] == ["TWO"]
     with pytest.raises(DesktopComputerError, match="targeted disconnect"):
         mutate_desktop_computer(manager, **_SCOPE, target=None)
+
+
+@pytest.mark.parametrize("legacy", [True, False], ids=["legacy", "modern"])
+def test_single_computer_rotation_preserves_disconnect_mode(tmp_path: Path, *, legacy: bool) -> None:
+    """Rotating a sole row without opting in preserves, but never enables, legacy disconnect."""
+    paths = test_runtime_paths(tmp_path)
+    manager = get_runtime_credentials_manager(paths)
+    seed_desktop_document(manager, {**_TOMBSTONE, "legacy_untargeted_ok": legacy, "devices": [_ROW]}, **_SCOPE)
+    token, verification = _claim(paths, "TWO", "two-key", rotate_pairing_ref="first")
+
+    row = pair_desktop_computer(paths, **_SCOPE, token=token, verification=verification)
+
+    state = desktop_configuration_state(load_desktop_credentials(manager, **_SCOPE))
+    assert state.devices == (row,)
+    assert row.pin.device_id == "TWO"
+    assert state.legacy_untargeted_ok is legacy
+    if legacy:
+        mutate_desktop_computer(manager, **_SCOPE, target=None)
+        assert load_desktop_credentials(manager, **_SCOPE) == _TOMBSTONE
 
 
 def test_concurrent_confirms_and_targeted_disconnect_do_not_lose_updates(tmp_path: Path) -> None:

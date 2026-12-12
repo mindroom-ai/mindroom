@@ -24,6 +24,7 @@ from mindroom.desktop.configuration import (
     resolve_desktop_computer,
 )
 from mindroom.desktop.credentials import (
+    DesktopPairingPostConsumeError,
     load_desktop_credentials,
     mutate_desktop_computer,
     pair_desktop_computer,
@@ -431,6 +432,8 @@ def handle_desktop_command(args_text: str, *, scope: DesktopCommandScope) -> str
         )
         guidance = f" Use `--computer <selector>`: {choices}." if choices else ""
         response = f"❌ Desktop command failed ({exc.code}): {exc}{guidance}"
+    except DesktopPairingPostConsumeError as exc:
+        response = f"❌ {exc} To continue, start setup or rotation again."
     except (CredentialsUnreadableError, OSError, sqlite3.Error):
         response = "❌ Desktop setup is temporarily unavailable. Please try again."
     except (DesktopIdentityError, DesktopPairingError, ValueError) as exc:

@@ -9398,6 +9398,7 @@ depends_on = [
     "mindroom.desktop.native_config",
     "mindroom.desktop.native_messaging_framing",
     "mindroom.desktop.pairing_client",
+    "mindroom.desktop.protocol",
     "mindroom.desktop.provider",
     "mindroom.desktop.session",
     "mindroom.desktop.shell_prompt",
@@ -13211,6 +13212,7 @@ from = ["mindroom.mcp.toolkit"]
 
 [[interfaces]]
 expose = [
+    "DesktopPairingPostConsumeError",
     "load_desktop_credentials",
     "mutate_desktop_computer",
     "pair_desktop_computer",

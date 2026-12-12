@@ -36,6 +36,10 @@ if TYPE_CHECKING:
 _DESKTOP_SERVICE = "desktop"
 
 
+class DesktopPairingPostConsumeError(RuntimeError):
+    """The pairing code was consumed, but the roster could not be published."""
+
+
 def _desktop_credentials_manager(
     credentials_manager: CredentialsManager,
     *,
@@ -134,13 +138,18 @@ def pair_desktop_computer(
                         state.legacy_untargeted_ok
                         and (
                             state.devices[0].identity == row.identity
-                            or (replace_legacy_single and pending.rotate_pairing_ref is None)
+                            or replace_legacy_single
+                            or pending.rotate_pairing_ref is not None
                         )
                     )
                 )
             )
         # The token is now consumed. If file publication fails, a new setup code is required.
-        _write_roster(store, devices, legacy=legacy)
+        try:
+            _write_roster(store, devices, legacy=legacy)
+        except (CredentialsUnreadableError, OSError) as exc:
+            msg = "The Desktop pairing code was consumed, but the pairing could not be saved."
+            raise DesktopPairingPostConsumeError(msg) from exc
         return row
 
 
@@ -279,6 +288,7 @@ def _paired_computers(
 
 
 __all__ = [
+    "DesktopPairingPostConsumeError",
     "has_desktop_pairing",
     "has_ready_self_service_desktop",
     "load_desktop_credentials",

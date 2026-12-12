@@ -864,7 +864,11 @@ def desktop_metadata_text(raw: object, field_name: str) -> str | None:
     if not isinstance(raw, str) or not raw.isprintable() or not raw.strip() or len(raw) > 255:
         msg = f"Desktop {field_name} must be non-blank, printable text up to 255 characters."
         raise DesktopProtocolError(msg)
-    return raw.strip()
+    text = raw.strip()
+    if field_name == "label" and text.casefold().startswith("pair:"):
+        msg = "Desktop label cannot start with 'pair:'."
+        raise DesktopProtocolError(msg)
+    return text
 
 
 def _desktop_pairing_ref(raw: object) -> str:

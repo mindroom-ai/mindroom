@@ -22,7 +22,12 @@ from mindroom.desktop.configuration import (
     desktop_pairing_error,
     desktop_pairing_owners,
 )
-from mindroom.desktop.credentials import load_desktop_credentials, mutate_desktop_computer, pair_desktop_computer
+from mindroom.desktop.credentials import (
+    DesktopPairingPostConsumeError,
+    load_desktop_credentials,
+    mutate_desktop_computer,
+    pair_desktop_computer,
+)
 from mindroom.desktop.pairing import (
     DesktopPairingError,
     claim_desktop_pairing,
@@ -364,6 +369,11 @@ class _DesktopPairingReceiver:
         except ValueError as exc:
             logger.warning("desktop_pairing_confirm_rejected", agent=self.agent_name, reason=str(exc))
             await self._reply_pairing_confirmed(target, confirm.nonce, ok=False, error=str(exc))
+            return
+        except DesktopPairingPostConsumeError as exc:
+            logger.exception("desktop_pairing_confirm_post_consume_error", agent=self.agent_name)
+            error = f"{exc} To continue, start setup again."
+            await self._reply_pairing_confirmed(target, confirm.nonce, ok=False, error=error)
             return
         except (CredentialsUnreadableError, OSError, sqlite3.Error):
             logger.exception("desktop_pairing_confirm_save_error", agent=self.agent_name)

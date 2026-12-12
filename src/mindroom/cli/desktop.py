@@ -27,6 +27,7 @@ from mindroom.desktop.command_journal import (
 from mindroom.desktop.login_method import DesktopLoginMethod
 from mindroom.desktop.native_config import MAX_JPEG_QUALITY, MIN_JPEG_QUALITY
 from mindroom.desktop.native_messaging_framing import MINDROOM_CHROME_WEB_STORE_URL
+from mindroom.desktop.protocol import DesktopProtocolError, desktop_metadata_text
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -513,6 +514,11 @@ def desktop_setup(
     )
     from mindroom.matrix.device_identity import PinnedMatrixDevice  # noqa: PLC0415
 
+    try:
+        label = desktop_metadata_text(label, "label")
+    except DesktopProtocolError as exc:
+        print_literal("[red]Desktop setup failed:[/red] ", exc, console=_error_console)
+        raise typer.Exit(1) from None
     if allow_agent is None:
         allow_agent = [typer.prompt("Agent name from the setup message").strip()]
     runtime_paths = _activate_desktop_runtime(config_path, storage_path=storage_path)

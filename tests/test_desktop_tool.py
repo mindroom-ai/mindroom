@@ -234,7 +234,7 @@ async def test_live_requester_and_tool_owner_select_desktop_identity(monkeypatch
 
 
 def test_desktop_configuration_distinguishes_partial_and_invalid_state() -> None:
-    """Partial and malformed scoped records fail closed with actionable state."""
+    """An incomplete legacy pin needs setup, whereas a malformed complete pin is invalid."""
     partial = desktop_configuration_state({"device_user_id": "@desktop:example.org"})
     invalid = desktop_configuration_state(
         {
@@ -244,7 +244,7 @@ def test_desktop_configuration_distinguishes_partial_and_invalid_state() -> None
         },
     )
 
-    assert partial.status is DesktopConfigurationStatus.INVALID
+    assert partial.status is DesktopConfigurationStatus.SETUP_REQUIRED
     assert partial.devices == ()
     assert invalid.status is DesktopConfigurationStatus.INVALID
     assert "@user:server" in (invalid.error or "")

@@ -270,7 +270,7 @@ def _agent_browser_targets_computer(
             ),
         ).load("browser", fail_on_unreadable=True)
         return not _is_host_browser_target((settings or {}).get("default_target", "host"))
-    except (CredentialsUnreadableError, ValueError):
+    except (CredentialsUnreadableError, OSError, ValueError):
         return True  # Unknown routing or unreadable settings cannot establish a host-only default.
 
 
@@ -285,7 +285,7 @@ def _browser_targets_computer(
 ) -> bool:
     if arguments.get("computer") is not None:
         return True
-    if (target := arguments.get("target")) is not None:
+    if (target := arguments.get("target")) is not None and target != "":
         return not _is_host_browser_target(target)
     # Host-only Browser offers hide `target`. Use the invoking agent's effective default when known.
     if agent_name is not None:

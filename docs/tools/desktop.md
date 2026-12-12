@@ -288,6 +288,8 @@ Restricted pages, such as browser settings and the Chrome Web Store, cannot be a
   Then click **Reload** when the update banner appears in the popup. If the running unpacked version predates this check and shows no banner, reload it once from the browser's extensions page. Later updates can be detected directly from the unpacked files, whether Chat or the CLI staged them.
 
 See [`browser`](web-scraping-and-browser.md#browser) for desktop target configuration and supported actions, and the [Privacy Policy](../privacy.md#browser-extension) for what data the extension handles.
+A standalone Browser pin applies only before you pair Desktop for that agent.
+If you disconnect the last paired computer, Browser returns `setup_required` instead of falling back to the static pin.
 To allow loopback destinations (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`) in the [desktop browser network checks](#security-model) without also allowing other private destinations, turn on **Allow localhost and loopback sites** in **Settings → This Mac → Browser Control** or set `browser.allow_loopback: true` in the desktop native config and restart the desktop bridge.
 For app-level control of the browser window, or for Safari and other browsers, allowlist the browser as an application.
 
@@ -476,9 +478,10 @@ MindRoom's normal [tool output files](execution-and-coding.md#workspace-and-tool
 ## Uncertain Outcomes
 
 A timeout returns the original `request_id` and an unknown outcome; the action may still be queued or may have run (and `run_desktop_shell` automatically recovers uncertain transport replies via `request_status` without replaying commands).
-Call `desktop_read(action="request_status", request_id="...")` to read `queued`, `running`, `completed`, `unknown`, or `not_found`, including after the bridge restarts.
-For Desktop or desktop Browser recovery, pass the original result's canonical `pair:<ref>` as `computer` so recovery goes back to the same pairing even if a label changed.
+For paired computers, call `desktop_read(action="request_status", request_id="...")` to read `queued`, `running`, `completed`, `unknown`, or `not_found`, including after the bridge restarts.
+Pass the original result's canonical `pair:<ref>` as `computer` so Desktop or Browser recovery goes back to the same pairing even if a label changed.
 If that pairing has been removed or replaced, do not retry the original action on another computer.
+For a standalone Browser pin without a Desktop pairing, inspect the same computer with a Browser read instead of polling or repeating the uncertain action.
 Only the requester and agent that sent the action can read its outcome; other callers get `not_found`, and `not_found` does not prove that the action never ran.
 Do not repeat an uncertain action automatically; observe current state first, because some apps change their UI and still report an error.
 Work interrupted by a bridge restart is never replayed and can report `unknown`.
@@ -523,9 +526,10 @@ Local per-controller shell approvals on each paired Mac are unchanged.
 
 ## Operations
 
-- **Rotate the local device**: Run `mindroom desktop login --replace`, revoke the old device in your Matrix account settings, then run `!desktop rotate --computer <selector>` in the agent chat and follow its pairing command.
+- **Rotate the local device**: Run `mindroom desktop login --replace` and revoke the old device in your Matrix account settings.
   `--replace` does not revoke the old device by itself.
-  If the `browser` tool uses a standalone Desktop pin instead of your paired computers, update its `device_id` and `device_ed25519` settings to the new device.
+  For a paired computer, then run `!desktop rotate --computer <selector>` in the agent chat and follow its pairing command.
+  For a standalone Browser pin without a Desktop pairing, update the Browser pin's `device_id` and `device_ed25519` to the new device directly instead of running `!desktop rotate`.
 - **Add or change cloud controllers**: The v2 command journal (`commands.sqlite3`) and `v: 2` native config isolate command history and allowlists per controller inside one storage directory, so a single bridge can serve multiple paired cloud controllers or rotate an existing controller device without switching `--storage-path`.
   In MindRoom Chat, use **Give Mac Access** in the new agent's room to add another pairing without removing existing access.
   Run `mindroom desktop setup` to re-pair or rotate an existing terminal controller in place, or to replace a single-controller terminal setup.
@@ -559,6 +563,7 @@ Complete each setup with the confirmation command that local setup prints.
 Use `--computer <selector>` to rotate, rename, or disconnect a specific computer by its label, hostname, device ID, or canonical selector.
 Rotation replaces only the selected pairing and leaves it active until confirmation.
 Give each computer a distinct name with a command such as `!desktop rename --computer pair:<ref> --label "Office Mac"`.
+Custom labels cannot start with `pair:` (case-insensitive).
 For tool calls, use `desktop_read(action="list_computers")` to see the choices, then pass the selector as `computer` to Desktop tools, shell, or Browser with `target="desktop"`.
 A selector is required when more than one computer is paired; if a name is ambiguous, use the canonical selector from the list.
 In MindRoom Chat for macOS, bare `/desktop` opens the access sheet instead of reporting status. Subcommands such as `/desktop status` still go to the agent.

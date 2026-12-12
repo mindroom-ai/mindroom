@@ -384,6 +384,19 @@ def test_desktop_setup_logs_in_only_when_needed(
 
 
 @pytest.mark.usefixtures("cli_runtime")
+def test_desktop_setup_rejects_invalid_label_before_login(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An invalid label must not start SSO or claim a pairing code."""
+    login = MagicMock()
+    monkeypatch.setattr(desktop_cli, "desktop_login", login)
+
+    result = runner.invoke(desktop_app, [*_SETUP_ARGS, "--label", " PaIr:desk "])
+
+    assert result.exit_code != 0
+    assert "Desktop label cannot start with 'pair:'." in result.stderr
+    login.assert_not_called()
+
+
+@pytest.mark.usefixtures("cli_runtime")
 def test_desktop_setup_rotates_pairing_id_and_access_preserves_it(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

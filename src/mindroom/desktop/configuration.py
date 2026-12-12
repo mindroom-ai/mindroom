@@ -147,12 +147,15 @@ def desktop_configuration_state(credentials: object) -> DesktopConfigurationStat
 
 def _parse_roster(credentials: dict[str, object]) -> DesktopConfigurationState:
     if not {"v", "devices", "legacy_untargeted_ok"} & credentials.keys():
-        # LEGACY_COMPAT: The dashboard could save Desktop settings before there was a device pin.
-        # Legacy format: a flat, empty or timeout-only document, optionally marked with the dashboard source.
-        # Last legacy release: v2026.12.384 used flat documents; the replacement v2 roster is unreleased.
+        if credentials.keys() - (_IDENTITY_FIELDS | {"timeout_seconds", "_source"}):
+            msg = "Unexpected fields in the flat Desktop configuration."
+            raise ValueError(msg)
+        # LEGACY_COMPAT: The dashboard could save Desktop settings without a complete device pin.
+        # Legacy format: a flat document with missing or empty pin fields, optionally with a timeout and source.
+        # Last legacy release: v2026.12.390 used flat documents; the replacement v2 roster is unreleased.
         # Handling: leave it unpaired and carry the validated timeout into the first v2 row.
-        # Coverage: tests/test_desktop_roster.py::test_first_pairing_upgrades_legacy_settings_only_document.
-        if credentials.keys() <= {"timeout_seconds", "_source"}:
+        # Coverage: tests/test_desktop_roster.py::test_first_pairing_upgrades_incomplete_legacy_document.
+        if any(not credentials.get(field) for field in _IDENTITY_FIELDS):
             return DesktopConfigurationState(
                 DesktopConfigurationStatus.SETUP_REQUIRED,
                 legacy_timeout_seconds=desktop_timeout_seconds(credentials.get("timeout_seconds")),
@@ -198,19 +201,18 @@ def resolve_desktop_computer(state: DesktopConfigurationState, computer: str | N
     if selector.startswith("pair:"):
         matches = tuple(row for row in devices if row.summary.selector == selector)
     elif selector:
-        matches = tuple(row for row in devices if row.pin.device_id == selector)
-        if not matches:
-            folded = selector.casefold()
-            matches = tuple(
-                row
-                for row in devices
-                if folded
-                in {
-                    (row.summary.label or "").casefold(),
-                    (row.summary.hostname or "").casefold(),
-                    (row.summary.hostname or "").partition(".")[0].casefold(),
-                }
-            )
+        folded = selector.casefold()
+        matches = tuple(
+            row
+            for row in devices
+            if row.pin.device_id == selector
+            or folded
+            in {
+                (row.summary.label or "").casefold(),
+                (row.summary.hostname or "").casefold(),
+                (row.summary.hostname or "").partition(".")[0].casefold(),
+            }
+        )
     if len(matches) == 1:
         return matches[0]
     if computer is None:

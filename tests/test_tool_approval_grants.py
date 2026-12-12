@@ -1010,7 +1010,9 @@ def test_browser_timed_grants_use_host_default(tmp_path: Path, tool_name: str, a
     host = operation(target="host")
     assert isinstance(host, ApprovalOperation)
     assert (host.mcp_server_id, host.mcp_tool_name) == ("browser", action)
-    assert operation() == operation(target=None) == operation(target=" HOST ", computer=None) == host
+    assert operation() == operation(target=None) == operation(target="") == host
+    assert operation(target=" HOST ", computer=None) == host
+    assert operation(target=" ") is None
     assert operation(target="host", computer="Office") is None
 
 
@@ -1193,7 +1195,20 @@ def test_browser_timed_grants_check_dashboard_default(
     if placement == "shared":
         assert manager.read_saved_credentials("browser") is None
     assert operation() is None
+    assert operation(target="") is None
     assert operation(target="host") == host
+
+
+def test_browser_timed_grant_fails_closed_when_store_cannot_open(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unavailable settings store still permits exact-call approval, not a timed grant."""
+    paths = test_runtime_paths(tmp_path)
+    config = Config.model_validate({"agents": {"computer": {"display_name": "Computer", "tools": ["browser"]}}})
+    monkeypatch.setattr("mindroom.tool_approval_grants.get_runtime_credentials_manager", MagicMock(side_effect=OSError))
+
+    assert _browser_tabs_grant(config, "computer", runtime_paths=paths) is None
 
 
 @pytest.mark.parametrize(

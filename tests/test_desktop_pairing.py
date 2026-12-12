@@ -31,7 +31,7 @@ from mindroom.config.personal_agents import (
     personal_agent_roster_path,
 )
 from mindroom.config.runtime import validate_config_with_runtime
-from mindroom.credentials.manager import get_runtime_credentials_manager
+from mindroom.credentials.manager import CredentialsManager, CredentialsUnreadableError, get_runtime_credentials_manager
 from mindroom.desktop.configuration import desktop_configuration_state
 from mindroom.desktop.credentials import load_desktop_credentials, pair_desktop_computer
 from mindroom.desktop.identity import DesktopControllerIdentity, DesktopIdentityError
@@ -636,6 +636,38 @@ def test_confirmation_keeps_claim_retryable_when_controller_lookup_fails(
     assert "Desktop paired" in handle_desktop_command(f"confirm {token} {verification}", scope=scope)
 
 
+def test_chat_confirmation_reports_consumed_code_when_roster_write_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed publication needs a new code, not a retry of the same confirmation."""
+    paths = test_runtime_paths(tmp_path)
+    scope = DesktopCommandScope(
+        _desktop_config(paths),
+        paths,
+        "computer",
+        "@alice:example.org",
+        lambda name: DesktopControllerIdentity(name, "@computer:example.org", "CLOUD", "cloud-key"),
+    )
+    code = create_desktop_pairing(paths, requester_id=scope.requester_id, agent_name=scope.agent_name).token
+    claim_desktop_pairing(
+        paths,
+        token=code,
+        agent_name=scope.agent_name,
+        device_user_id=scope.requester_id,
+        device_id="HELPER1",
+        device_ed25519="helper1-key",
+    )
+    confirm = f"confirm {code} {desktop_pairing_verification(code, 'helper1-key')}"
+    monkeypatch.setattr(CredentialsManager, "save_credentials", Mock(side_effect=OSError))
+
+    response = handle_desktop_command(confirm, scope=scope)
+
+    assert "pairing code was consumed" in response
+    assert "start setup or rotation again" in response
+    assert "invalid or expired" in handle_desktop_command(confirm, scope=scope)
+
+
 def test_chat_confirmation_saves_only_the_initiating_requester_agent_scope(
     tmp_path: Path,
 ) -> None:
@@ -1097,6 +1129,41 @@ async def test_olm_pairing_happy_path_setup_claim_confirm(
     assert denied.eligible is False
     assert denied.code is None
     assert denied.error is not None
+
+
+@pytest.mark.asyncio
+async def test_olm_confirmation_reports_consumed_code_when_roster_write_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Chat must start setup again when confirmation consumes the token but cannot publish the roster."""
+    paths = test_runtime_paths(tmp_path)
+    devices = {"@alice:example.org": {"CHAT1": _olm_device("chat1-key"), "HELPER1": _olm_device("helper1-key")}}
+    receiver, sent = _olm_receiver(paths, monkeypatch, devices=devices)
+    offer, verification = await _start_and_claim_olm_pairing(receiver, sent)
+    assert offer.code is not None
+    confirm = DesktopPairingConfirm("confirm-nonce-012345", offer.code, verification, "HELPER1", "helper1-key")
+    event = _olm_event(
+        sender="@alice:example.org",
+        device_id="CHAT1",
+        ed25519="chat1-key",
+        event_type=DESKTOP_PAIRING_CONFIRM_EVENT_TYPE,
+        content=confirm.to_content(),
+    )
+    monkeypatch.setattr(CredentialsManager, "save_credentials", Mock(side_effect=CredentialsUnreadableError))
+
+    await receiver.on_event(event)
+
+    _, event_type, content = sent.pop()
+    assert event_type == DESKTOP_PAIRING_CONFIRMED_EVENT_TYPE
+    reply = DesktopPairingConfirmed.from_content(content)
+    assert reply.nonce == confirm.nonce
+    assert not reply.ok
+    assert reply.error is not None
+    assert "pairing code was consumed" in reply.error
+    assert "start setup again" in reply.error
+    await receiver.on_event(event)
+    assert "invalid or expired" in (DesktopPairingConfirmed.from_content(sent.pop()[2]).error or "")
 
 
 @pytest.mark.asyncio
