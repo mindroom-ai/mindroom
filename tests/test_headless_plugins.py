@@ -565,6 +565,13 @@ async def test_orchestrator_shutdown_releases_plugin_ownership(
     daemon._commit_plugins(_StagedPlugins(generation, daemon.plugin_watch.capture(config)), config)
     assert plugins._PUBLISHED is generation
 
+    worker_data = _config_for(_plugin(tmp_path / "chime"))
+    worker_config = validate_config(worker_data, agent="coder", storage=tmp_path)
+    refreshed = plugins.refresh_plugins(worker_config, paths).generation
+    assert refreshed is not generation
+    assert refreshed.primary_owned
+    assert {tmp_path / "greet", tmp_path / "chime"} == refreshed.plugins.keys()
+
     during_stop = []
     stop = daemon._tool_job_runtime.stop
 
@@ -579,18 +586,35 @@ async def test_orchestrator_shutdown_releases_plugin_ownership(
     await daemon.stop()
     if owns_resources:
         assert during_stop == []
-        assert plugins._PUBLISHED is generation
+        assert plugins._PUBLISHED is refreshed
         return
 
-    assert during_stop == [generation]
+    assert during_stop == [refreshed]
     assert not plugins._PUBLISHED.primary_owned
-    assert not generation.modules.keys() & plugins._canonical_plugin_modules().keys()
+    assert not refreshed.modules.keys() & plugins._canonical_plugin_modules().keys()
 
     provider = ScriptedProvider([[("chime", {})]])
     provider.install(monkeypatch)
-    result = await run_turn(_config_for(_plugin(tmp_path / "chime")), agent="coder", prompt="go", storage=tmp_path)
+    result = await run_turn(worker_data, agent="coder", prompt="go", storage=tmp_path)
     assert result.completed
     assert _last_tool_result(provider.requests[1]) == "chime:hello"
+
+
+async def test_releasing_previous_primary_keeps_new_primary_after_worker_refresh(tmp_path: Path) -> None:
+    """A newer primary publication can reuse the same modules but supersedes the old owner."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
+    config = validate_config(_config_for(_plugin(tmp_path / "greet")), agent="coder", storage=tmp_path)
+    previous = plugins.prepare_plugins(config, paths)
+    plugins.publish_plugins(previous)
+    current = replace(previous)
+    plugins.publish_plugins(current)
+    worker_config = validate_config(_config_for(_plugin(tmp_path / "chime")), agent="coder", storage=tmp_path)
+    refreshed = plugins.refresh_plugins(worker_config, paths).generation
+    assert refreshed is not current
+
+    plugins.release_plugins(previous)
+    assert plugins._PUBLISHED is refreshed
+    assert refreshed.primary_owned
 
 
 async def test_broken_optional_stays_unavailable_until_repaired(

@@ -39,6 +39,7 @@ from mindroom.tool_system.plugins import (
 from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 from tests.support.plugins import _TEST_PROBE_PREFIX, cached_plugin_module, publish_test_plugins
 from tests.test_plugin_routes import _app, _write_plugin
+from tests.test_plugins import _bump_mtime
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -172,7 +173,7 @@ async def _publish(lifespans: PluginLifespans) -> None:
 
 
 async def _apply_config_change(orchestrator: _MultiAgentOrchestrator, current: Config, new: Config) -> None:
-    """Apply a config reload from ``current`` to ``new`` that changes nothing but plugin entries, if those."""
+    """Apply a config reload from ``current`` to ``new`` that needs no entity changes."""
     plan = ConfigUpdatePlan(new_config=new, plugin_changes=plugin_change_paths(current, new))
     with (
         patch.object(orchestrator, "_sync_mcp_manager", new=AsyncMock(return_value=set())),
@@ -792,6 +793,55 @@ async def test_a_websocket_that_cannot_close_holds_up_no_reload(
 
     assert sent == sent_by_reload
     assert ("stop", "demo", 1, "reload") in probe.events
+
+
+@pytest.mark.asyncio
+async def test_worker_refresh_keeps_primary_lifespans_services_and_websockets(tmp_path: Path) -> None:
+    """Unrelated config reloads ignore worker-side plugin changes; a primary reload still replaces resources."""
+    probe = _probe()
+    _write(tmp_path, probe, "demo", routes=ROUTES)
+    worker_root = _write_plugin(tmp_path, None, name="worker", tools_source=TOOLS)
+    tools_path = worker_root / "tools.py"
+    runtime_paths = test_runtime_paths(tmp_path)
+    config = _config(runtime_paths, "demo")
+    worker_config = _config(runtime_paths, "worker")
+    orchestrator = _MultiAgentOrchestrator(runtime_paths, config=config)
+    orchestrator.running = True
+
+    try:
+        await orchestrator.reload_plugins_now(source="test")
+        [primary] = config_plugins(config, runtime_paths).loaded_plugins
+        assert primary.routes_app is not None
+        with (
+            patch.object(plugin_lifecycle, "stop_started_worker_services") as services,
+            patch.object(primary.routes_app, "close_websockets") as sockets,
+        ):
+            for source, expected_tools in (
+                (TOOLS, {"demo_lifecycle_tool"}),
+                (TOOLS.replace("demo_lifecycle_tool", "worker_tool_v2"), {"worker_tool_v2"}),
+                ("raise RuntimeError('broken worker plugin')\n", set()),
+            ):
+                tools_path.write_text(source, encoding="utf-8")
+                _bump_mtime(tools_path)
+                refreshed = refresh_plugins(worker_config, runtime_paths)
+                assert {name for plugin in refreshed.loaded_plugins for name in plugin.tools} == expected_tools
+
+                updated = config.model_copy(
+                    update={"scheduler_catch_up_grace_seconds": config.scheduler_catch_up_grace_seconds + 1},
+                )
+                await _apply_config_change(orchestrator, config, updated)
+                config = updated
+                assert probe.events == [("start", "demo", 1, None, {})]
+                services.assert_not_awaited()
+                sockets.assert_not_awaited()
+
+            _write(tmp_path, probe, "demo", 2, routes=ROUTES)
+            await orchestrator.reload_plugins_now(source="test")
+            assert probe.events[1:] == [("start", "demo", 2, 1, {}), ("stop", "demo", 1, "reload")]
+            services.assert_awaited_once()
+            sockets.assert_awaited_once()
+    finally:
+        await orchestrator.stop()
 
 
 @pytest.mark.asyncio
