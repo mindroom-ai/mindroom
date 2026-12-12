@@ -107,6 +107,7 @@ from mindroom.matrix_content_keys import (
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
 )
+from mindroom.memory.contracts import MemoryExposure
 from mindroom.post_response_effects import ResponseOutcome
 from mindroom.reply_lifecycle import ApprovalFailureKind, NoteKind
 from mindroom.reply_presentation import (
@@ -146,7 +147,7 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
     from contextlib import AbstractAsyncContextManager
 
     from mindroom.active_runs import ActiveRunPublisher
@@ -154,7 +155,6 @@ if TYPE_CHECKING:
     from mindroom.event_journal.approval_signals import EndedApproval
     from mindroom.event_journal.models import MatrixDelivery
     from mindroom.llm.runs import AnyRunRecord, RunRequirement
-    from mindroom.memory.contracts import MemoryExposure
     from mindroom.message_target import MessageTarget
     from mindroom.post_response_effects import PostResponseEffectsDeps
     from mindroom.reply_turn.locked_turn import LockedTurns, ReplyTurnDeps
@@ -191,6 +191,14 @@ def _ending_of_span(span: rl.Span) -> TurnEnding:
     if span.outcome is rl.SpanOutcome.COMPLETED:
         return Completed()
     return Cancelled("user_stop") if span.outcome is rl.SpanOutcome.CANCELLED else Failed(FailureCause.ERROR)
+
+
+def _exposure_pairs(exposures: Iterable[MemoryExposure]) -> tuple[tuple[str, str], ...]:
+    return tuple((item.backend, item.token) for item in exposures)
+
+
+def _restore_exposures(continuation: ApprovalContinuation) -> list[MemoryExposure]:
+    return [MemoryExposure(backend, token) for backend, token in continuation.memory_exposures]
 
 
 def _paused_answer() -> PausedAnswer:
@@ -465,7 +473,7 @@ class ApprovalContinuationRunner:
                 request_body=request.response_envelope.body,
                 attachment_ids=tuple(request.attachment_ids or ()),
                 runtime_attachment_ids=paused.runtime_attachment_ids,
-                memory_exposures=paused.memory_exposures,
+                memory_exposures=_exposure_pairs(paused.memory_exposures),
                 mentioned_agents=request.response_envelope.mentioned_agents,
                 hook_source=request.response_envelope.hook_source,
                 message_received_depth=request.response_envelope.message_received_depth,
@@ -811,7 +819,7 @@ class ApprovalContinuationRunner:
             delegation_storage_bindings=paused.delegation_storage_bindings,
             cli_call=paused.cli_call,
             runtime_attachment_ids=paused.runtime_attachment_ids,
-            memory_exposures=paused.memory_exposures,
+            memory_exposures=_exposure_pairs(paused.memory_exposures),
         )
         publishing, shown_with_pause = await self._advance_reply_pause(
             target,
@@ -910,7 +918,7 @@ class ApprovalContinuationRunner:
         current = await self.deps.approval_store.approval_continuation(approval_id)
         if current is None or current.state != "claimed" or current.claim_span_id != claim_span_id:
             return None
-        exposures = tuple(identity._memory_exposures)
+        exposures = _exposure_pairs(identity._memory_exposures)
         if exposures == current.memory_exposures:
             return current
         if not await self.deps.approval_store.checkpoint_memory_exposures(current, exposures):
@@ -1046,7 +1054,7 @@ class ApprovalContinuationRunner:
                 request,
                 response_kind=continuation_response_kind(claimed),
                 telemetry=telemetry,
-                memory_exposures=list(claimed.memory_exposures),
+                memory_exposures=_restore_exposures(claimed),
             )
             recorder = TurnRecorder(telemetry=telemetry)
             post_effect_continuation = claimed
@@ -1184,7 +1192,7 @@ class ApprovalContinuationRunner:
         lifecycle = self.locked.build_lifecycle(
             request,
             response_kind=continuation_response_kind(continuation),
-            memory_exposures=list(continuation.memory_exposures),
+            memory_exposures=_restore_exposures(continuation),
         )
         settled = self.locked.pending_turn_end(continuation.turn_id)
         run = settled.run if settled is not None else None

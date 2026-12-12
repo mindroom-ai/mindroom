@@ -91,7 +91,6 @@ from mindroom.event_journal.schema import (
 from mindroom.event_journal.sqlite_backend import SqliteBackend
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.interactive_models import InteractivePrompt, InteractiveSelection
-from mindroom.memory.contracts import MemoryExposure
 from mindroom.reply_lifecycle import ApprovalFailureKind, ReplyState
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.response_sources import ResponseSources
@@ -6600,8 +6599,8 @@ class TestApprovalContinuations:
         """Each pause replaces the complete prefix; an earlier span can never rewrite the next pause."""
         alice = journal_database().principal("agent@alice")
         await self.admit_sources(alice)
-        recall = MemoryExposure("plugin:notes", "recall")
-        read = MemoryExposure("plugin:notes", "read")
+        recall = ("plugin:notes", "recall")
+        read = ("plugin:notes", "read")
         await paused_for_approval(alice, replace(self.continuation(), memory_exposures=(recall,)))
         assert (await self.stored_context(alice))["memory_exposures"] == [["plugin:notes", "recall"]]
         reopened = journal_database().principal("agent@alice")

@@ -24,7 +24,6 @@ from .principal_rows import PrincipalRows
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
-    from mindroom.memory.contracts import MemoryExposure
     from mindroom.tool_approval_grants import (
         ApprovalGrant,
         ApprovalGrantRevocation,
@@ -333,7 +332,7 @@ class ApprovalStore(PrincipalRows):
     async def checkpoint_memory_exposures(
         self,
         continuation: ApprovalContinuation,
-        exposures: tuple[MemoryExposure, ...],
+        exposures: tuple[tuple[str, str], ...],
     ) -> bool:
         """Checkpoint a resumed reply's contributions only while its span still owns this generation."""
         return await self._write(approval_continuations.checkpoint_memory_exposures, continuation, exposures)

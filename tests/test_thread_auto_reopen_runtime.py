@@ -542,6 +542,7 @@ async def test_response_runner_and_approval_continuation_stamp_resolved_in_turn(
     runner = MagicMock(active_runs=None, _active_response_event_ids=AsyncMock(return_value=set()))
     runner._deliver_collected = ResponseRunner._deliver_collected.__get__(runner, ResponseRunner)
     runner._deliver_streamed = ResponseRunner._deliver_streamed.__get__(runner, ResponseRunner)
+    runner._deliver_generated_final = ResponseRunner._deliver_generated_final.__get__(runner, ResponseRunner)
     runner.locked.client.return_value = client
     done = FinalDeliveryOutcome(ending=Completed())
     runner.deps.delivery_gateway = MagicMock(
@@ -579,7 +580,7 @@ async def test_response_runner_and_approval_continuation_stamp_resolved_in_turn(
     with (
         patch(
             "mindroom.response_runner.current_span",
-            return_value=MagicMock(compactions=ReplyCompactions(), reply_model=None),
+            return_value=MagicMock(compactions=ReplyCompactions(), reply_model=None, reply=MagicMock(approval_id=None)),
         ),
         patch("mindroom.response_runner.existing_event_id", return_value=None),
         patch("mindroom.response_runner.response_typing_indicator", return_value=typing_cm),

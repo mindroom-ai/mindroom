@@ -14,7 +14,6 @@ from mindroom.dispatch_source import (
     is_automation_source_kind,
 )
 from mindroom.history.types import HistoryScope
-from mindroom.memory.contracts import MemoryExposure
 from mindroom.redaction import redact_sensitive_text
 from mindroom.reply_lifecycle import ApprovalFailureKind, ReplyState
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
@@ -302,7 +301,7 @@ class ApprovalContinuation:
     attachment_ids: tuple[str, ...] = ()
     # Files registered by tools this turn, not incoming attachments or Matrix reply metadata.
     runtime_attachment_ids: tuple[str, ...] = ()
-    memory_exposures: tuple[MemoryExposure, ...] = ()
+    memory_exposures: tuple[tuple[str, str], ...] = ()
     mentioned_agents: tuple[str, ...] = ()
     hook_source: str | None = None
     message_received_depth: int = 0
@@ -350,10 +349,6 @@ class ApprovalContinuation:
         return self.sources.pending_event_ids
 
 
-def _exposure_pairs(exposures: tuple[MemoryExposure, ...]) -> list[list[str]]:
-    return [[item.backend, item.token] for item in exposures]
-
-
 def _context(continuation: ApprovalContinuation) -> dict[str, object]:
     """Return the opaque response snapshot stored beside normalized routing facts."""
     return {
@@ -378,11 +373,7 @@ def _context(continuation: ApprovalContinuation) -> dict[str, object]:
         "request_body": continuation.request_body,
         "attachment_ids": list(continuation.attachment_ids),
         "runtime_attachment_ids": list(continuation.runtime_attachment_ids),
-        **(
-            {"memory_exposures": _exposure_pairs(continuation.memory_exposures)}
-            if continuation.memory_exposures
-            else {}
-        ),
+        **({"memory_exposures": continuation.memory_exposures} if continuation.memory_exposures else {}),
         "mentioned_agents": list(continuation.mentioned_agents),
         "hook_source": continuation.hook_source,
         "message_received_depth": continuation.message_received_depth,
@@ -537,7 +528,7 @@ def _from_rows(
         #   nonempty snapshots as ordered selector/token pairs.
         # Handling: absence reads as empty, never inferring contributions from history or tool traces.
         # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_legacy_continuation_has_no_memory_exposures.
-        memory_exposures=tuple(MemoryExposure(backend, token) for backend, token in stored.get("memory_exposures", ())),
+        memory_exposures=tuple((str(backend), str(token)) for backend, token in stored.get("memory_exposures", ())),
         mentioned_agents=tuple(cast("list[str]", stored["mentioned_agents"])),
         hook_source=cast("str | None", stored["hook_source"]),
         message_received_depth=int(stored["message_received_depth"]),
@@ -741,7 +732,7 @@ def checkpoint_memory_exposures(
     transaction: Transaction,
     principal_id: str,
     continuation: ApprovalContinuation,
-    exposures: tuple[MemoryExposure, ...],
+    exposures: tuple[tuple[str, str], ...],
 ) -> bool:
     """Save the last reads before FINAL without rewriting any other part of the paused context."""
     row = transaction.fetchone(
@@ -751,7 +742,7 @@ def checkpoint_memory_exposures(
     if row is None:
         return False
     context = json.loads(str(row["context_json"]))
-    context["memory_exposures"] = _exposure_pairs(exposures)
+    context["memory_exposures"] = exposures
     updated = transaction.fetchone(
         """
         UPDATE approval_continuations SET context_json = ?
@@ -777,7 +768,7 @@ class ApprovalAdvance:
     cli_call: dict[str, object] | None = None
     continuation_count: int | None = None
     runtime_attachment_ids: tuple[str, ...] = ()
-    memory_exposures: tuple[MemoryExposure, ...] = ()
+    memory_exposures: tuple[tuple[str, str], ...] = ()
 
     def apply(self, transaction: Transaction, principal_id: str) -> ApprovalContinuation | None:
         """Replace the claimed generation with this next exact pause."""

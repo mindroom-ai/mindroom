@@ -625,7 +625,6 @@ expose = [
 [[modules]]
 path = "mindroom.event_journal"
 depends_on = [
-    "mindroom.memory.contracts",
     "mindroom.postgres_utils",
     "mindroom.dispatch_source",
     "mindroom.constants",
@@ -1940,6 +1939,7 @@ visibility = [
 [[modules]]
 path = "mindroom.approval.continuation_runner"
 depends_on = [
+    "mindroom.memory.contracts",
     "mindroom.tool_system.plugins",
     "mindroom.ai_policy",
     "mindroom.agent_cli.cli_approval_waits",
@@ -7075,7 +7075,7 @@ visibility = []
 path = "mindroom.memory.contracts"
 depends_on = []
 visibility = [
-    "mindroom.event_journal",
+    "mindroom.approval.continuation_runner",
     "mindroom.reply_turn.locked_turn",
     "mindroom.custom_tools.memory",
     "mindroom.memory._backend",

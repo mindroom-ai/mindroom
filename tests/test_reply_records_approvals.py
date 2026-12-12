@@ -791,7 +791,7 @@ async def test_a_turn_approved_in_place_settles_through_its_approval(tmp_path: P
         assert not await bot._reply_runtime.store.is_pending("$event")
         if answers:
             save.assert_awaited_once()
-            assert save.await_args.args[1] == (read,)
+            assert save.await_args.args[1] == (("plugin:notes", "read"),)
             assert _sent_bodies(bot)[-1] == "Done reading."
         else:
             assert "model down" in _sent_bodies(bot)[-1]

@@ -3144,7 +3144,7 @@ async def test_approval_pause_keeps_the_reply_correlation_when_the_request_names
     continuation = await runner.deps.approval_store.approval_continuation("approval-reply-correlation")
     assert continuation is not None
     assert continuation.correlation_id == "$question"
-    assert continuation.memory_exposures == paused.memory_exposures
+    assert continuation.memory_exposures == (("plugin:notes", "recall"),)
 
 
 @pytest.mark.asyncio
@@ -4044,7 +4044,7 @@ async def _resumed_streamable_approval(
     bot: AgentBot,
     *,
     requester_online: bool,
-    memory_exposures: tuple[MemoryExposure, ...] = (),
+    memory_exposures: tuple[tuple[str, str], ...] = (),
     entity_kind: Literal["agent", "team"] = "agent",
 ) -> AsyncIterator[ApprovalContinuation]:
     """Claim one ready agent or team continuation, whose requester is online or away, with its resume span."""
@@ -4136,8 +4136,8 @@ async def test_frozen_final_recovery_pairs_resumed_exposures_with_acknowledged_i
     runner = unwrap_extracted_collaborator(bot._response_runner)
     store = runner.deps.replies.store
     target = _target(thread_id="$thread", reply_to_event_id="$source")
-    prefix = (MemoryExposure("plugin:notes", "recall"), MemoryExposure("plugin:notes", "get"))
-    expected = (*prefix, MemoryExposure("plugin:notes", "get"))
+    prefix = (("plugin:notes", "recall"), ("plugin:notes", "get"))
+    expected = (*prefix, ("plugin:notes", "get"))
     async with memory_turn(tmp_path) as provider:
         publish_plugins(provider.plugins.generation)
         bot.config.plugins = provider.config.plugins
@@ -4196,7 +4196,8 @@ async def test_frozen_final_recovery_pairs_resumed_exposures_with_acknowledged_i
         assert context.turn_id == claimed.turn_id
         # FINAL edited the paused reply. The visible event is its target, not the edit receipt.
         assert context.result.delivery_kind == "edited"
-        assert (context.result.response_event_id, context.memory_exposures) == (claimed.response_event_id, expected)
+        assert context.result.response_event_id == claimed.response_event_id
+        assert context.memory_exposures == tuple(MemoryExposure(*pair) for pair in expected)
 
 
 @pytest.mark.asyncio
@@ -4208,10 +4209,12 @@ async def test_resume_checkpoints_only_changed_exposures_and_never_delivers_afte
     """An unchanged prefix needs no write; a refused checkpoint leaves the reply to its current owner."""
     bot = _bot(tmp_path)
     runner = unwrap_extracted_collaborator(bot._response_runner)
-    async with _resumed_streamable_approval(bot, requester_online=False) as claimed:
+    prefix = (("plugin:notes", "recall"),)
+    async with _resumed_streamable_approval(bot, requester_online=False, memory_exposures=prefix) as claimed:
         target = continuation_target(claimed)
         request = runner.approvals.approval_response_request(claimed, target=target)
         identity = runner.locked.build_lifecycle(request, response_kind="ai").identity
+        identity._memory_exposures.append(MemoryExposure("plugin:notes", "recall"))
         if changed:
             identity._memory_exposures.append(MemoryExposure("plugin:notes", "get"))
         with (
@@ -4363,7 +4366,7 @@ async def test_streamed_approval_continuation_that_pauses_again_ends_on_its_new_
 
     saved = await runner.deps.approval_store.approval_continuation(claimed.approval_id)
     assert saved is not None
-    assert saved.memory_exposures == paused.memory_exposures
+    assert saved.memory_exposures == (("plugin:notes", "recall"), ("plugin:notes", "get"))
     assert ending == AwaitingApproval()
     assert _approval_reply_edits(runner.locked.client()) == [
         (STREAM_STATUS_STREAMING, "Checked the report."),
