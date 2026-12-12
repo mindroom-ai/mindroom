@@ -9790,20 +9790,55 @@ async def test_a_finished_response_tells_automations_its_source_events(
     assert "The scripted answer to the request." in bot.client.room_send.await_args.kwargs["content"]["body"]
 
 
+async def _approve_cli_call_in_place(request: ResponseRequest) -> None:
+    """Pause a live CLI call and consume its exact decision from the existing approval window."""
+    context = get_tool_runtime_context()
+    assert context is not None
+    assert context.cli_approval_handler is not None
+    paused = _ordered_pause(
+        PausedAttempt(
+            session_id=request.response_envelope.target.session_id,
+            run_id="run-1",
+            requirements=(
+                RunRequirement(ToolExecution(tool_call_id="inner", tool_name="inspect", requires_confirmation=True)),
+            ),
+            toolkit_owners={("general", "inspect"): "test_toolkit"},
+            cli_call={"kind": "agent_cli", "call_id": "inner", "parent_bash_call_id": "bash"},
+        ),
+    )
+    with patch("mindroom.approval.response.resolve_tool_approval_approver", return_value=request.user_id):
+        [approved] = await context.cli_approval_handler(paused)
+    assert approved.confirmation is True
+
+
 @pytest.mark.asyncio
-async def test_protected_reply_finishes_run_before_projection_recovery(  # noqa: PLR0915
+@pytest.mark.parametrize("cli_approval", [False, True], ids=["standalone", "cli-approved"])
+async def test_protected_reply_projection_recovery_preserves_completed_run_effects(  # noqa: PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    cli_approval: bool,
 ) -> None:
     """An accepted FINAL with a failed event read still runs completed-turn effects exactly once."""
     bot = _bot(tmp_path)
     runner = unwrap_extracted_collaborator(bot._response_runner)
-    request = _plain_request(_target())
+    request = _plain_request(_target(thread_id="$thread", reply_to_event_id="$source"), source_event_id="$source")
     store = runner.deps.replies.store
+    await _admit_approval_source(store)
     automations = _RecordedAutomations()
     monkeypatch.setattr(bot.orchestrator, "_automations", automations)
     question = '```interactive\n{"question":"Choose","options":[{"emoji":"✅","label":"Yes","value":"yes"}]}\n```'
-    model = ScriptedModel([answer(question)])
+    steps = answer(question)
+    if cli_approval:
+        start_auto_approve(
+            runner.deps.runtime_paths,
+            room_id=request.room_id,
+            thread_id="$thread",
+            requester_id="@user:localhost",
+            duration=timedelta(minutes=5),
+        )
+        steps.insert(0, Await(partial(_approve_cli_call_in_place, request)))
+    model = ScriptedModel([steps])
     install_model_providers(monkeypatch, {"default": model})
     sent: list[dict[str, object]] = []
     reads = 0
@@ -9855,18 +9890,30 @@ async def test_protected_reply_finishes_run_before_projection_recovery(  # noqa:
                     assert await runner.generate_response(request) == Owned()
                 assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS, owner=runner.deps.runtime)
                 assert len(sent) == reads == len(provider.authorizations) == 1
-                assert await store.acknowledged_response_outcomes(("$event",)) == {}
-                assert automations.finished == [(("$event",), True)]
-                assert [call[0] for call in provider.calls].count("store") == 1
+                source_ids = ("$source",)
+                assert await store.acknowledged_response_outcomes(source_ids) == {}
+                notices_before_recovery = len(automations.finished)
+                writes_before_recovery = [call[0] for call in provider.calls].count("store")
 
                 gateway = runner.deps.delivery_gateway
-                assert (await gateway.recover_deliveries()).recovered == 1
-                assert await store.acknowledged_response_outcomes(("$event",)) == {"$event": True}
+                claimed = await store.approvals.approval_continuation_for_source("$source")
+                if cli_approval:
+                    assert claimed is not None
+                    assert claimed.state == "claimed"
+                    # Dispatch finds the approval, recovers its FINAL, and finishes it without replaying the model.
+                    assert await runner.generate_response(request) == Owned()
+                    assert await store.approvals.approval_continuation_for_source("$source") is None
+                    assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS, owner=runner.deps.runtime)
+                else:
+                    assert claimed is None
+                    assert (await gateway.recover_deliveries()).recovered == 1
+                assert await store.acknowledged_response_outcomes(source_ids) == {"$source": True}
                 assert (await gateway.recover_deliveries()).recovered == 0
                 assert reads == 2
                 assert len(model.requests) == len(sent) == len(provider.authorizations) == 1
-                assert automations.finished == [(("$event",), True)]
+                assert automations.finished == [(source_ids, True)]
                 assert [call[0] for call in provider.calls].count("store") == 1
+                assert notices_before_recovery == writes_before_recovery == (0 if cli_approval else 1)
             finally:
                 await client.close()
 
