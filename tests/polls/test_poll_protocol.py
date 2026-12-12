@@ -203,3 +203,20 @@ def test_retraction_is_distinct_from_malformed_response(
         **ballot,
         "m.relates_to": {"rel_type": "m.reference", "event_id": "$root"},
     }
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ({"m.poll.response": {"answers": []}}, []),
+        ({"m.poll.response": {"answers": [42]}}, None),
+        ({"m.selections": [], "m.poll.response": {"answers": ["a"]}}, []),
+        ({"m.selections": None, "m.poll.response": {"answers": ["a"]}}, None),
+    ],
+)
+def test_stable_response_alias_preserves_canonical_precedence(
+    content: dict[str, object],
+    expected: list[str] | None,
+) -> None:
+    """Use the SDK alias only when canonical selections are absent, retaining ballot validation."""
+    assert parse_poll_response_content(content, STABLE_POLL_RESPONSE_TYPE) == expected

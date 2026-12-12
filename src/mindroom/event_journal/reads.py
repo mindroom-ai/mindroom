@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
 from mindroom.matrix_identifiers import has_agent_username
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.tool_system.events import tool_markers_in_text
@@ -603,7 +604,7 @@ def later_message_exists(
     excluded_senders: frozenset[str],
     whole_room: bool = False,
 ) -> bool:
-    """Return whether a message from someone outside ``excluded_senders`` came after these sources in one conversation.
+    """Return whether a non-poll message from someone outside ``excluded_senders`` came after these sources.
 
     A source no longer visible counts as nothing coming after it. With
     ``whole_room``, the room is one conversation, so a message in any of its
@@ -613,12 +614,13 @@ def later_message_exists(
     excluded = ", ".join("?" for _ in excluded_senders) or "NULL"
     thread_clause = "" if whole_room else "AND later.thread_id = ?"
     thread_params = () if whole_room else (encode_thread_id(thread_id),)
+    non_poll_clause = _excluded_event_types_clause(POLL_START_EVENT_TYPES)
     row = transaction.fetchone(
         f"""
         SELECT 1 AS present FROM visible_messages AS later
         WHERE later.principal_id = ? AND later.room_id = ? {thread_clause}
           AND later.logical_event_id NOT IN ({placeholders})
-          AND later.sender NOT IN ({excluded})
+          AND later.sender NOT IN ({excluded}){non_poll_clause}
           AND later.created_ts > (
             SELECT MAX(source.created_ts) FROM visible_messages AS source
             WHERE source.principal_id = later.principal_id AND source.room_id = later.room_id
@@ -632,6 +634,7 @@ def later_message_exists(
             *thread_params,
             *source_event_ids,
             *excluded_senders,
+            *POLL_START_EVENT_TYPES,
             *source_event_ids,
         ),
     )

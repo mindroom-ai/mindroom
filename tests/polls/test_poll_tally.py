@@ -39,6 +39,65 @@ def vote(event_id: str, sender: str, ts: int, *ids: str) -> PollRelationEvent:
     )
 
 
+def test_chat_stable_wire_interop() -> None:
+    """Chat's wire-interop.spec.ts fixture closes on the first vote, ignoring the late change."""
+    sender = "@alice:example.org"
+    root = PollRelationEvent(
+        "$stable",
+        sender,
+        10,
+        "m.poll.start",
+        {
+            "m.poll.start": {
+                "question": {"m.text": "Unstable poll test"},
+                "kind": "m.poll.disclosed",
+                "max_selections": 1,
+                "answers": [
+                    {"id": "first", "m.text": "First response"},
+                    {"id": "second", "m.text": "Second response"},
+                ],
+            },
+        },
+    )
+    reference = {"rel_type": "m.reference", "event_id": "$stable"}
+    response = PollRelationEvent(
+        "$vote",
+        sender,
+        11,
+        "m.poll.response",
+        {"m.poll.response": {"answers": ["first"]}, "m.relates_to": reference},
+    )
+    end = PollRelationEvent(
+        "$end",
+        sender,
+        12,
+        "m.poll.end",
+        {"m.poll.end": {}, "m.text": "Poll closed", "m.relates_to": reference},
+    )
+    late = PollRelationEvent(
+        "$late",
+        sender,
+        13,
+        "m.poll.response",
+        {"m.poll.response": {"answers": ["second"]}, "m.relates_to": reference},
+    )
+
+    opened = derive_poll_state(root, [], [response], [], may_close=lambda user: user == sender)
+    assert not opened.ended
+    assert opened.show_results
+    assert opened.counts == {"first": 1, "second": 0}
+
+    state = derive_poll_state(root, [], [response, late], [end], may_close=lambda user: user == sender)
+
+    assert state.start.question == "Unstable poll test"
+    assert state.start.answers == (PollAnswer("first", "First response"), PollAnswer("second", "Second response"))
+    assert state.ended
+    assert state.end_event_id == "$end"
+    assert state.total_voters == 1
+    assert state.counts == {"first": 1, "second": 0}
+    assert state.winner_ids == ("first",)
+
+
 def test_latest_response_wins_before_answer_validation(root: PollRelationEvent) -> None:
     """Duplicate and over-cap picks are trimmed, but even an out-of-cap unknown pick spoils the ballot."""
     responses = [
@@ -145,6 +204,8 @@ def test_redacted_and_contentless_wire_events_do_not_vote_or_end() -> None:
     [
         (STABLE_POLL_END_TYPE, {}, {"m.text": [{"body": "Closed"}]}),
         (STABLE_POLL_END_TYPE, {"m.text": "Closed"}, {"m.text": [{"body": "Closed"}]}),
+        (STABLE_POLL_END_TYPE, {STABLE_POLL_END_TYPE: [], "m.text": "Closed"}, {"m.text": [{"body": "Closed"}]}),
+        (STABLE_POLL_END_TYPE, {STABLE_POLL_END_TYPE: {}, "m.text": "  "}, {"m.text": [{"body": "Closed"}]}),
         (
             UNSTABLE_POLL_END_TYPE,
             {"org.matrix.msc1767.text": "Closed"},

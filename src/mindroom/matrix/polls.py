@@ -15,7 +15,6 @@ from mindroom.matrix.event_types import (
     STABLE_POLL_RESPONSE_TYPE,
     STABLE_POLL_START_TYPE,
     UNSTABLE_POLL_END_TYPE,
-    UNSTABLE_POLL_RESPONSE_TYPE,
     UNSTABLE_POLL_START_TYPE,
     is_timeline_event,
 )
@@ -205,9 +204,9 @@ def _parse_start(record: Mapping[str, object], event_type: str, *, stable_blocks
 
 def parse_poll_response_content(content: Mapping[str, object], event_type: str) -> list[str] | None:
     """Distinguish a string-array response (including retraction) from malformed content."""
-    if event_type == STABLE_POLL_RESPONSE_TYPE:
-        answers = content.get("m.selections")
-    elif event_type == UNSTABLE_POLL_RESPONSE_TYPE and isinstance(record := content.get(event_type), Mapping):
+    if event_type == STABLE_POLL_RESPONSE_TYPE and "m.selections" in content:
+        answers = content["m.selections"]
+    elif event_type in POLL_RESPONSE_EVENT_TYPES and isinstance(record := content.get(event_type), Mapping):
         answers = record.get("answers")
     else:
         return None
@@ -319,7 +318,13 @@ def is_poll_end_for(event: PollRelationEvent, poll_id: str) -> bool:
     if poll_relation_type(event.content, poll_id) != "m.reference":
         return False
     if event.event_type == STABLE_POLL_END_TYPE:
-        return bool(_read_text(event.content, stable=True))
+        # The Matrix JS SDK alias pairs scalar text with an explicit end marker.
+        text = event.content.get("m.text")
+        return bool(_read_text(event.content, stable=True)) or (
+            isinstance(event.content.get(STABLE_POLL_END_TYPE), Mapping)
+            and isinstance(text, str)
+            and bool(text.strip())
+        )
     return (
         event.event_type == UNSTABLE_POLL_END_TYPE
         and isinstance(event.content.get(UNSTABLE_POLL_END_TYPE), Mapping)

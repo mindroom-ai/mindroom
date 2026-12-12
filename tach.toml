@@ -634,6 +634,7 @@ depends_on = [
     "mindroom.response_sources",
     "mindroom.history.types",
     "mindroom.interactive_models",
+    "mindroom.matrix.event_types",
     "mindroom.matrix.sidecar_content",
     "mindroom.model_selection",
     "mindroom.reply_lifecycle",
