@@ -6572,6 +6572,7 @@ _MIND_EXECUTION_IDENTITY = ToolExecutionIdentity(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("redirect", [False, True], ids=["inline", "redirected"])
 @pytest.mark.parametrize(
     ("path", "output", "status"),
     [
@@ -6585,6 +6586,8 @@ async def test_worker_filesystem_read_outcomes_in_audit(
     path: str,
     output: str,
     status: str,
+    *,
+    redirect: bool,
 ) -> None:
     """The worker's JSON response preserves the distinction between an error and an error-like read."""
     paths, workspace, sent = _forward_proxy_to_seeded_runner(
@@ -6606,19 +6609,31 @@ async def test_worker_filesystem_read_outcomes_in_audit(
     function = toolkit_function(toolkit, "read_file", registered="filesystem")
     assert function is not None
     context = _mind_tool_runtime_context(paths, config)
+    arguments = {"path": path}
+    if redirect:
+        arguments[OUTPUT_PATH_ARGUMENT] = "results.txt"
     async with recording(paths.storage_root) as recorder:
         with tool_runtime_context(context):
             result = await run_tool_call(
                 function,
-                {"path": path},
+                arguments,
                 ToolCallContext(run_id="run", session_id="session", call_id="read", user_id=context.requester_id),
                 middleware=[build_tool_hook_middleware(context.hooks, config, paths)],
             )
     assert result.status == "ok", result.failure_text
-    assert result.value == output
+    if redirect:
+        receipt = result.value["mindroom_tool_output"]
+        assert (receipt["status"], receipt["path"]) == ("saved_to_file", "results.txt")
+        assert (workspace / "results.txt").read_text(encoding="utf-8") == output
+        [payload] = sent
+        assert payload["kwargs"][OUTPUT_PATH_ARGUMENT] == "results.txt"
+    else:
+        assert result.value == output
     assert [payload["function_name"] for payload in sent] == ["read_file"]
     [row] = await recorder.store.read("1", (), 2)
     assert row.detail.status == status
+    assert row.detail.redacted_error_preview == ("Tool reported an error" if status == "failed" else None)
+    assert b"Error: File not found: missing" not in recorder.store.path.read_bytes()
 
 
 @pytest.mark.asyncio

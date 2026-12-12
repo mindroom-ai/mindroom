@@ -20,12 +20,12 @@ from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from mindroom.agent_activity.classify import native_tool_reported_error
 from mindroom.agent_activity.models import now_ms
 from mindroom.agent_activity.recorder import (
     ActivityContext,
     activity_enabled,
     current_tool_activity_key,
-    native_tool_reported_error,
     record_activity,
     tool_activity_scope,
 )
@@ -85,6 +85,7 @@ from mindroom.tool_system.tool_environment import (
     collected_tool_environment,
 )
 from mindroom.tool_system.tool_function import (
+    NATIVE_TOOL_FAILURE,
     ToolOutcome,
     ToolValue,
     check_turn_restrictions,
@@ -727,7 +728,7 @@ def _answered_activity_diagnostic(result: object) -> str | None:
     with suppress(RecursionError):
         if is_oauth_connection_required_result(observed):
             return "OAuth connection required"
-    if _answered_failure(result):
+    if result is NATIVE_TOOL_FAILURE or _answered_failure(result):
         return "Tool reported an error"
     if is_output_error_receipt(observed):
         return "Tool output file error"
@@ -736,17 +737,12 @@ def _answered_activity_diagnostic(result: object) -> str | None:
 
 def _native_activity_failure(function: ToolFunction, result: object) -> bool:
     tool = function.builtin_origin or (function.registered_toolkit, function.name)
-    if tool[0] is None or tool[0] not in builtin_tool_registry().entries:
-        return False
-    if function.audit_failure_type is not None:
-        return isinstance(result, function.audit_failure_type) or (
-            isinstance(result, ToolValue) and isinstance(result.content, function.audit_failure_type)
-        )
     return native_tool_reported_error(
         tool,
         result.content if isinstance(result, ToolValue) else result,
-        is_builtin=True,
+        is_builtin=tool[0] is not None and tool[0] in builtin_tool_registry().entries,
         registered_toolkit=function.registered_toolkit,
+        failure_type=function.audit_failure_type,
     )
 
 

@@ -16,7 +16,6 @@ from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.logging_config import get_logger
 from mindroom.requester_identity import resolve_human_requester_alias
 
-from . import classify
 from .classify import action_id, agent_scope, category_for
 from .models import ActivityRecord, ActivitySettlement, AgentActionDetail, now_ms
 from .redaction import metadata_preview, text
@@ -40,7 +39,6 @@ __all__ = [
     "current_tool_activity_key",
     "expire_automation_activity",
     "is_configured_activity_agent",
-    "native_tool_reported_error",
     "reconcile_delivered_automation_activity",
     "record_activity",
     "settle_activity",
@@ -217,22 +215,6 @@ class ActivityContext:
 def activity_enabled(runtime_paths: RuntimePaths) -> bool:
     """Whether this process owns activity recording for the given runtime."""
     return runtime_paths.storage_root in _ACTIVE
-
-
-def native_tool_reported_error(
-    tool: tuple[str | None, str],
-    result: object,
-    *,
-    is_builtin: bool,
-    registered_toolkit: str | None = None,
-) -> bool:
-    """Classify a tool's native result for the activity recorder."""
-    return classify.native_tool_reported_error(
-        tool,
-        result,
-        is_builtin=is_builtin,
-        registered_toolkit=registered_toolkit,
-    )
 
 
 def is_configured_activity_agent(config: Config, name: str) -> bool:

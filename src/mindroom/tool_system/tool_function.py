@@ -29,6 +29,8 @@ if TYPE_CHECKING:
 __all__ = [
     "CONFIRMATION_GATES",
     "EXPLICIT_CONFIRMATION_APPROVAL_TYPE",
+    "NATIVE_TOOL_FAILURE",
+    "NATIVE_TOOL_FAILURE_METADATA",
     "OUTPUT_PATH_ARGUMENT",
     "POLICY_CONFIRMATION_APPROVAL_TYPE",
     "SERVICE_ARGUMENT",
@@ -48,6 +50,7 @@ __all__ = [
     "is_output_error_receipt",
     "media_reference",
     "normalize_output_path_argument",
+    "note_native_tool_failure",
     "observe_raw_tool_result",
     "read_service",
     "read_shell_service",
@@ -64,6 +67,11 @@ OUTPUT_PATH_ARGUMENT = "mindroom_output_path"
 SERVICE_ARGUMENT = "service"
 SERVICE_REQUIRES_MANAGED_CALL = "service=True requires a managed top-level run_shell_command call"
 
+# Internal worker metadata, never part of a tool's model-visible response.
+NATIVE_TOOL_FAILURE_METADATA = "native_tool_failure"
+NATIVE_TOOL_FAILURE = object()
+
+
 _RAW_RESULT_OBSERVER: ContextVar[Callable[[object], None] | None] = ContextVar("raw_tool_result_observer", default=None)
 
 
@@ -76,6 +84,12 @@ def observe_raw_tool_result(observer: Callable[[object], None] | None) -> Iterat
         yield previous
     finally:
         _RAW_RESULT_OBSERVER.reset(token)
+
+
+def note_native_tool_failure() -> None:
+    """Notify the audit observer when a worker saved a native failure instead of returning it."""
+    if (observe := _RAW_RESULT_OBSERVER.get()) is not None:
+        observe(NATIVE_TOOL_FAILURE)
 
 
 def is_output_error_receipt(result: object) -> bool:

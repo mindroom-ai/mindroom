@@ -421,11 +421,14 @@ def native_tool_reported_error(
     *,
     is_builtin: bool,
     registered_toolkit: str | None = None,
+    failure_type: type[str] | None = None,
 ) -> bool:
     """Recognize native failure contracts without interpreting arbitrary plugin output."""
     toolkit, name = tool
     if not is_builtin or toolkit is None:
         return False
+    if failure_type is not None:
+        return isinstance(result, failure_type)
     if isinstance(result, str):
         if _native_text_error((toolkit, name), result):
             return True

@@ -37,7 +37,13 @@ from mindroom.tool_system.progress import (
     report_tool_progress,
     structured_result_requested,
 )
-from mindroom.tool_system.tool_function import ToolOutcome, ToolValue, tool_outcome
+from mindroom.tool_system.tool_function import (
+    NATIVE_TOOL_FAILURE_METADATA,
+    ToolOutcome,
+    ToolValue,
+    note_native_tool_failure,
+    tool_outcome,
+)
 from mindroom.workers.in_flight import acquire_worker_in_flight
 from mindroom.workers.models import WorkerHandle, normalize_sandbox_runner_api_root, worker_api_endpoint
 from mindroom.workers.protocol import (
@@ -811,6 +817,8 @@ def _checked_execute_answer(
     if metadata.pop(OUTPUT_WRITE_STARTED, None) is not False:
         # An older worker reports no proof; treat its output as a possible write.
         note_tool_output_write()
+    if metadata.pop(NATIVE_TOOL_FAILURE_METADATA, None) is True:
+        note_native_tool_failure()
     report_tool_metadata(**metadata)
     return answer
 
