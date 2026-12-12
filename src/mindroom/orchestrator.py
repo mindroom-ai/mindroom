@@ -1171,7 +1171,7 @@ class _MultiAgentOrchestrator:
         try:
             generation = await self._prepare_serving_plugins(config)
         except PluginValidationError as exc:
-            # A refused plugin set, such as one missing a required plugin, fails until it or the config changes.
+            # Only invalid contracts or configuration are permanent; provider outages must allow retries.
             raise PermanentStartupError(str(exc)) from exc
         async with self._plugin_publication(_StagedPlugins(generation, watch)):
             entity_names = configured_entity_names(config)

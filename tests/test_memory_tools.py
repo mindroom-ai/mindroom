@@ -918,6 +918,31 @@ async def test_memory_scope_rejected_before_lookup_and_disabled_add_is_not_a_wri
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("to_plugin", [True, False])
+async def test_scope_uses_the_dispatch_config_after_a_backend_change(tmp_path: Path, *, to_plugin: bool) -> None:
+    """Scope support follows the effective config, not the toolkit's original selection."""
+    async with memory_turn(tmp_path, supports_scope_hint=True) as turn:
+        file_config = turn.config.model_copy(deep=True)
+        file_config.agents["general"].memory_backend = "file"
+        original, live = (file_config, turn.config) if to_plugin else (turn.config, file_config)
+        tools = MemoryTools("general", original, turn.runtime_paths)
+        with patch.object(tools, "_live_policy_config", return_value=live) as policy:
+            results = [
+                await tools.memory("add", content="tea", scope="notes"),
+                await tools.memory("search", query="tea", scope="notes"),
+                await tools.memory("list", scope="notes"),
+            ]
+        assert policy.call_count == 3
+        calls = memory_provider(turn.plugins).calls
+        if to_plugin:
+            assert [op for op, *_ in calls] == ["add", "search", "list"]
+            assert all(ctx.config is live and ctx.scope == "notes" for _, ctx, *_ in calls)
+        else:
+            assert results == ["Error: this memory backend does not support scope."] * 3
+            assert not calls
+
+
+@pytest.mark.asyncio
 async def test_plugin_scope_rechecks_live_state_and_does_not_infer_credential_repairs(tmp_path: Path) -> None:
     """Recall and explicit search read the same room independently."""
     async with memory_turn(tmp_path, supports_scope_hint=True) as turn:

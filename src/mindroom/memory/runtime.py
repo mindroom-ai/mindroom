@@ -29,10 +29,24 @@ logger = get_logger(__name__)
 
 @dataclass(slots=True, repr=False)
 class _Instance:
+    plugin_name: str
     backend: MemoryProvider
     factory: MemoryFactory
     entry_state: tuple[str, bool, bool, object]
     references: int = 0
+
+    def register(self, stack: AsyncExitStack) -> None:
+        backend = self.backend
+        if backend is None or isinstance(backend, type) or not callable(backend.aclose):
+            raise TypeError
+        # Own a closable result before checking the rest of its contract.
+        self.acquire(stack)
+        if (
+            not isinstance(backend.capabilities, MemoryCapabilities)
+            or not isinstance(backend.context_label, str)
+            or not all(callable(getattr(backend, method)) for method in get_args(MemoryOperation))
+        ):
+            raise TypeError
 
     def acquire(self, stack: AsyncExitStack) -> None:
         self.references += 1
@@ -46,7 +60,11 @@ class _Instance:
             close = asyncio.gather(self._close(), return_exceptions=True)
             (result,) = await wait_for_future_until_complete(close)
             if isinstance(result, BaseException):
-                logger.warning("Memory provider close failed")
+                logger.warning(
+                    "Memory provider close failed",
+                    plugin=self.plugin_name,
+                    error_type=type(result).__name__,
+                )
 
     async def _close(self) -> None:
         await self.backend.aclose()
@@ -88,21 +106,24 @@ class MemoryRuntime:
         finally:
             await instance.release()
 
-    async def _open(self, entry: PluginEntryConfig, factory: MemoryFactory) -> _Instance:
+    async def _open(self, name: str, entry: PluginEntryConfig, factory: MemoryFactory) -> _Instance:
         state = entry.reload_state()
-        backend = await factory(entry.settings, self.runtime_paths)
-        if backend is None or isinstance(backend, type) or not callable(backend.aclose):
-            raise TypeError
-        # Own the result before inspecting the remaining provider attributes so a
-        # malformed but closable instance is released on activation failure too.
-        instance = _Instance(backend, factory, state)
-        instance.acquire(self._stack)
-        if (
-            not isinstance(backend.capabilities, MemoryCapabilities)
-            or not isinstance(backend.context_label, str)
-            or not all(callable(getattr(backend, method)) for method in get_args(MemoryOperation))
-        ):
-            raise TypeError
+        msg = f"Could not activate memory backend plugin:{name}"
+        try:
+            backend = await factory(entry.settings, self.runtime_paths)
+        except PluginValidationError:
+            raise PluginValidationError(msg) from None
+        except Exception:
+            # The public exception takes no provider-supplied detail; only name the plugin here.
+            error = MemoryBackendUnavailableError()
+            error.args = (msg,)
+            raise error from None
+
+        instance = _Instance(name, backend, factory, state)
+        try:
+            instance.register(self._stack)
+        except Exception:
+            raise PluginValidationError(msg) from None
         return instance
 
     async def activate(
@@ -121,11 +142,7 @@ class MemoryRuntime:
                 instance = retain._instances[name]
                 instance.acquire(self._stack)
             else:
-                try:
-                    instance = await self._open(entry, factory)
-                except Exception:
-                    msg = f"Could not activate memory backend plugin:{name}"
-                    raise PluginValidationError(msg) from None
+                instance = await self._open(name, entry, factory)
             self._instances[name] = instance
 
     async def retire(self) -> None:

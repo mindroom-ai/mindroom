@@ -296,6 +296,22 @@ async def test_plugin_rtc_receives_reference_and_live_reader_not_full_transcript
 
 
 @pytest.mark.asyncio
+async def test_finalize_logs_reference_failure_without_exception_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Failure diagnostics name the backend and exception type, never its private details."""
+    monkeypatch.setattr(transcript_module, "add_agent_memory", AsyncMock(side_effect=OSError("private-value")))
+    transcript = _transcript(tmp_path)
+    transcript.record("user", "Ping", time.time())
+    with capture_logs() as logs:
+        await transcript.finalize(config=_config(), runtime_paths=test_runtime_paths(tmp_path))
+    [failure] = [log for log in logs if log["event"] == "call_memory_reference_failed"]
+    assert (failure["selector"], failure["operation"], failure["error_type"]) == ("mem0", "add", "OSError")
+    assert "private-value" not in str(failure)
+
+
+@pytest.mark.asyncio
 async def test_finalize_stores_relative_transcript_memory_reference(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

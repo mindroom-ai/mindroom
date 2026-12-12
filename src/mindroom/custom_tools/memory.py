@@ -296,29 +296,32 @@ class MemoryTools(Toolkit):
             assert memory_id is not None
             return await self._delete_memory(memory_id)
 
-    def _unsupported_scope(self, scope: str | None) -> bool:
+    def _unsupported_scope(self, scope: str | None, config: Config) -> bool:
         if scope is None:
             return False
-        return not memory_capabilities(self._agent_name, self._config, self._runtime_paths).supports_scope_hint
+        return not memory_capabilities(self._agent_name, config, self._runtime_paths).supports_scope_hint
 
     async def _add_memory(self, content: str, scope: str | None) -> str:
         try:
-            if self._unsupported_scope(scope):
-                return _UNSUPPORTED_SCOPE
             config = self._live_policy_config()
+            if self._unsupported_scope(scope, config):
+                return _UNSUPPORTED_SCOPE
             backend = memory_backend(config, self._agent_name)
             if backend == "mem0":
                 # A rejected add must not send its content in the similar-memory lookup either.
                 require_embedder_allowed(config)
                 require_mem0_llm_allowed(config)
             # A plugin's duplicate check belongs inside its write, never in a broader search.
-            similar = await self._similar_memories(content, config) if backend in {"file", "mem0"} else []
-            # The live zone or destination tags may have tightened during the lookup.
+            lookup = backend in {"file", "mem0"}
+            similar = await self._similar_memories(content, config) if lookup else []
             with self._live_scope():
+                if lookup:
+                    # The live zone or destination tags may have tightened during the lookup.
+                    config = self._live_policy_config()
                 result = await add_agent_memory(
                     content,
                     self._agent_name,
-                    self._live_policy_config(),
+                    config,
                     self._runtime_paths,
                     metadata={"source": "explicit_tool"},
                     execution_identity=self._execution_identity,
@@ -367,9 +370,9 @@ class MemoryTools(Toolkit):
 
     async def _search_memories(self, query: str, *, limit: int, scope: str | None) -> str:
         try:
-            if self._unsupported_scope(scope):
-                return _UNSUPPORTED_SCOPE
             config = self._live_policy_config()
+            if self._unsupported_scope(scope, config):
+                return _UNSUPPORTED_SCOPE
             outcome = await search_agent_memories(
                 query,
                 self._agent_name,
@@ -392,11 +395,12 @@ class MemoryTools(Toolkit):
 
     async def _list_memories(self, *, limit: int, scope: str | None) -> str:
         try:
-            if self._unsupported_scope(scope):
+            config = self._live_policy_config()
+            if self._unsupported_scope(scope, config):
                 return _UNSUPPORTED_SCOPE
             results = await list_all_agent_memories(
                 self._agent_name,
-                self._live_policy_config(),
+                config,
                 self._runtime_paths,
                 limit=limit,
                 execution_identity=self._execution_identity,

@@ -1014,6 +1014,8 @@ class FileMemoryBackend:
 
     async def store_conversation(self, ctx: MemoryCallContext, messages: list[dict[str, str]]) -> None:
         """Append only the condensed current prompt to the agent's scope or the team's."""
+        if not messages:
+            return
         condensed_prompt = " ".join(messages[-1]["content"].split())
         if not condensed_prompt:
             return

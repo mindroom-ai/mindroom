@@ -346,5 +346,10 @@ class CallTranscript:
                         room_state_snapshot_querier,
                     ),
                 )
-        except Exception:
-            logger.warning("call_memory_reference_failed", selector=memory_backend, operation="add")
+        except Exception as exc:
+            logger.warning(
+                "call_memory_reference_failed",
+                selector=memory_backend,
+                operation="add",
+                error_type=type(exc).__name__,
+            )

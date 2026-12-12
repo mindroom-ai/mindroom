@@ -36,6 +36,7 @@ from mindroom.memory.shared import MemoryEntrypointContext
 from mindroom.plugin_check import check_plugin
 from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.runtime_resolution import resolve_agent_runtime
+from mindroom.startup_errors import PermanentStartupError
 from mindroom.tool_system import plugins as plugins_module
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.context_scope import detached_requester_context
@@ -286,13 +287,16 @@ def _two_providers(tmp_path: Path, **settings: bool) -> Config:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["fail", "missing_return"])
-async def test_failed_binding_unwinds_ready_siblings(tmp_path: Path, failure: str) -> None:
+@pytest.mark.parametrize(
+    ("failure", "error"),
+    [("fail", MemoryBackendUnavailableError), ("missing_return", PluginValidationError)],
+)
+async def test_failed_binding_unwinds_ready_siblings(tmp_path: Path, failure: str, error: type[Exception]) -> None:
     """Only the candidate releases its references, whether its first instance was fresh or retained."""
     paths = test_runtime_paths(tmp_path)
     config = _two_providers(tmp_path, **{failure: True})
     raw = ConfigPlugins.of(prepare_plugins(config, paths), config, paths)
-    with pytest.raises(PluginValidationError, match="plugin:b") as exc:
+    with pytest.raises(error, match="plugin:b") as exc:
         await bind_memory(config, raw)
     assert "private-value" not in str(exc.value)
     assert memory_events(tmp_path)[-3:] == ["open:a", "open:b", "close:a"]
@@ -301,7 +305,7 @@ async def test_failed_binding_unwinds_ready_siblings(tmp_path: Path, failure: st
     owner = first.generation.memory
     assert owner is not None
     config.memory.backend = "plugin:b"
-    with pytest.raises(PluginValidationError, match="plugin:b"):
+    with pytest.raises(error, match="plugin:b"):
         await bind_memory(config, first, retain=owner)
     assert owner.backend("a", first)
     assert memory_events(tmp_path)[-2:] == ["open:a", "open:b"]
@@ -316,7 +320,8 @@ async def test_required_provider_cannot_inherit_a_mutation_stub(tmp_path: Path, 
     config = _two_providers(tmp_path)
     (tmp_path / "b" / "memory.py").write_text(LIFECYCLE_SOURCE.replace(f"{method} = ", ""))
     raw = ConfigPlugins.of(prepare_plugins(config, paths), config, paths)
-    with pytest.raises(PluginValidationError, match="plugin:b"):
+    # The abstract class fails construction inside the factory, before it can return a provider.
+    with pytest.raises(MemoryBackendUnavailableError, match="plugin:b"):
         await bind_memory(config, raw)
     assert memory_events(tmp_path)[-3:] == ["open:a", "open:b", "close:a"]
 
@@ -384,7 +389,7 @@ async def test_retirement_survives_provider_cancellation(tmp_path: Path, cancell
     bound = await bind_memory(config, ConfigPlugins.of(prepare_plugins(config, paths), config, paths))
     with patch("mindroom.memory.runtime.logger.warning") as warning:
         await retire_memory(bound.generation)
-    warning.assert_called_once_with("Memory provider close failed")
+    warning.assert_called_once_with("Memory provider close failed", plugin="b", error_type="CancelledError")
     assert memory_events(tmp_path)[-2:] == ["close:b", "close:a"]
 
 
@@ -497,25 +502,61 @@ async def test_code_reload_and_shutdown_replace_the_exact_serving_owner(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_failed_reload_keeps_published_owner(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("failure", "error"),
+    [("fail", MemoryBackendUnavailableError), ("missing_return", PluginValidationError)],
+)
+async def test_failed_reload_keeps_published_owner(tmp_path: Path, failure: str, error: type[Exception]) -> None:
     """A failed addition leaves the old view and every bot in place."""
     paths = test_runtime_paths(tmp_path)
     for name in ("a", "b"):
         write_memory_plugin(tmp_path / name, LIFECYCLE_SOURCE)
-    paths.config_path.write_text("plugins: [./a, {path: ./b, settings: {fail: true}}]\nmemory: {backend: 'plugin:a'}\n")
+    paths.config_path.write_text(
+        f"plugins:\n  - ./a\n  - path: ./b\n    settings:\n      {failure}: true\nmemory:\n  backend: plugin:a\n",
+    )
     orchestrator = await initialize_from_config_file(paths)
     try:
         initial = orchestrator.config
         old = config_plugins(initial, paths).generation
         new = initial.model_copy(deep=True)
         new.memory.backend = "plugin:b"
-        with patch.object(orchestrator.fleet, "stop") as stop, pytest.raises(PluginValidationError, match="plugin:b"):
+        with patch.object(orchestrator.fleet, "stop") as stop, pytest.raises(error, match="plugin:b"):
             await _apply_config_change(orchestrator, initial, new)
         stop.assert_not_called()
         assert config_plugins(initial, paths).generation is old is orchestrator._plugin_generation
         assert "close:a" not in memory_events(tmp_path)
     finally:
         await orchestrator.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("factory_body", "error"),
+    [
+        ("return None", PermanentStartupError),
+        ("raise PluginValidationError('private-value')", PermanentStartupError),
+        ("raise OSError('private-value')", MemoryBackendUnavailableError),
+        ("raise MemoryBackendUnavailableError()", MemoryBackendUnavailableError),
+    ],
+)
+async def test_startup_retries_only_operational_memory_failures(
+    tmp_path: Path,
+    factory_body: str,
+    error: type[Exception],
+) -> None:
+    """Only invalid contracts or explicit validation failures stop boot retries."""
+    paths = test_runtime_paths(tmp_path)
+    write_memory_plugin(
+        tmp_path / "notes",
+        "from mindroom.plugin_api import MemoryBackendUnavailableError\n"
+        "from mindroom.tool_system.plugin_imports import PluginValidationError\n"
+        f"async def create_memory_backend(settings, runtime_paths):\n    {factory_body}\n",
+    )
+    paths.config_path.write_text("plugins: [./notes]\nmemory: {backend: 'plugin:notes'}\n")
+    with pytest.raises(error, match=r"^Could not activate memory backend plugin:notes$") as exc:
+        await initialize_from_config_file(paths)
+    if error is PermanentStartupError:
+        assert isinstance(exc.value.__cause__, PluginValidationError)
 
 
 @pytest.mark.asyncio

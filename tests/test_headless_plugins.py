@@ -17,6 +17,7 @@ from mindroom.ai import ai_response
 from mindroom.constants import resolve_runtime_paths
 from mindroom.headless import HeadlessConfigError, run_turn, run_workflow, validate_config
 from mindroom.hooks.decorators import hook
+from mindroom.memory.contracts import MemoryBackendUnavailableError
 from mindroom.orchestration.entity_fleet import _FleetShutdown
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.shell.supervisor import background_script_supervision_supported
@@ -728,7 +729,7 @@ async def test_headless_memory_is_private_even_with_shared_module(tmp_path: Path
 
 
 async def test_headless_memory_unwinds_failed_setup(tmp_path: Path) -> None:
-    """Later session setup failures close storage; failed factories give sanitized config diagnostics."""
+    """Later setup failures close storage; outages and invalid providers give distinct, safe diagnostics."""
     root = write_memory_plugin(tmp_path / "notes", LIFECYCLE_SOURCE)
     data = _memory_config(root, "failed")
     with (
@@ -738,11 +739,12 @@ async def test_headless_memory_unwinds_failed_setup(tmp_path: Path) -> None:
         async with headless.HeadlessSession(data, agent="coder", storage=tmp_path):
             pytest.fail("unreachable")
     assert memory_events(tmp_path)[-2:] == ["open:failed", "close:failed"]
-    data["plugins"][0]["settings"]["fail"] = True
-    with pytest.raises(HeadlessConfigError, match="plugin:notes") as exc:
-        async with headless.HeadlessSession(data, agent="coder", storage=tmp_path):
-            pytest.fail("unreachable")
-    assert "private-value" not in str(exc.value)
+    for failure, error in (("fail", MemoryBackendUnavailableError), ("missing_return", HeadlessConfigError)):
+        data["plugins"][0]["settings"] = {failure: True}
+        with pytest.raises(error, match="plugin:notes") as exc:
+            async with headless.HeadlessSession(data, agent="coder", storage=tmp_path):
+                pytest.fail("unreachable")
+        assert "private-value" not in str(exc.value)
 
 
 async def test_no_plugin_headless_session_does_not_retire_primary_memory(tmp_path: Path) -> None:

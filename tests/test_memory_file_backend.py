@@ -2236,6 +2236,13 @@ async def test_file_backend_rejects_unstructured_entrypoint_path_ids(
 
 
 @pytest.mark.asyncio
+async def test_file_backend_ignores_empty_conversation(config: Config) -> None:
+    """A direct provider call with no messages stores nothing."""
+    await FileMemoryBackend().store_conversation(memory_context(config, "general", "store_conversation"), [])
+    assert await list_all_agent_memories("general", config) == []
+
+
+@pytest.mark.asyncio
 async def test_file_backend_store_conversation_memory_uses_agent_scope_only(
     config: Config,
 ) -> None:
