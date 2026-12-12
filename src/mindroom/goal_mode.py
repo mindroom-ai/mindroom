@@ -5,9 +5,9 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MethodType
-from typing import TYPE_CHECKING, Any, Literal, cast, get_args
+from typing import TYPE_CHECKING, Any, cast
 
-from mindroom.goals.state import MAX_OBJECTIVE
+from mindroom.goals.state import MAX_OBJECTIVE, OUTCOMES, Outcome
 from mindroom.run_metadata_keys import OWNER_RUN_METADATA_KEY
 from mindroom.tool_system.owner_tools import OwnerToolOffer
 from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction, ToolGate, ToolOutcome
@@ -22,9 +22,7 @@ if TYPE_CHECKING:
 __all__ = [
     "GOAL_CONTINUATION_NOTICE_TEXT",
     "GOAL_INSTRUCTIONS",
-    "GOAL_STATUSES",
     "START_GOAL_TOOL_OFFER",
-    "GoalStatus",
     "GoalTools",
     "is_goal_action",
     "is_goal_start",
@@ -35,8 +33,6 @@ __all__ = [
     "stateless_completion",
 ]
 
-GoalStatus = Literal["achieved", "partial", "blocked"]
-GOAL_STATUSES = get_args(GoalStatus)
 GOAL_INSTRUCTIONS = (
     "Goal mode is active. Keep working while you can make progress. Before your final response, call "
     "`complete_goal` with the honest status: `achieved`, `partial`, or `blocked`."
@@ -46,9 +42,9 @@ GOAL_CONTINUATION_NOTICE_TEXT = (
 )
 
 
-def recorded_goal_status(value: object) -> GoalStatus | None:
+def recorded_goal_status(value: object) -> Outcome | None:
     """Read only recognized agent-reported outcomes from durable metadata or tool arguments."""
-    return cast("GoalStatus", value) if isinstance(value, str) and value in GOAL_STATUSES else None
+    return cast("Outcome", value) if isinstance(value, str) and value in OUTCOMES else None
 
 
 def observed_goal_owner(record: AnyRunRecord) -> Mapping[str, Any] | None:
@@ -94,8 +90,10 @@ def _start_goal(goal: str) -> ToolOutcome:
     Do not use for simple questions or quick replies. Call start_goal alone, not in a batch. The user must approve it.
     """
     normalized = goal.strip() if isinstance(goal, str) else ""
-    if not normalized or len(normalized) > MAX_OBJECTIVE:
-        return ToolOutcome(content="Provide a non-blank goal.", is_error=True, stop_after_call=False)
+    if len(normalized) > MAX_OBJECTIVE:
+        return ToolOutcome(content=f"Keep the goal within {MAX_OBJECTIVE} characters.", is_error=True)
+    if not normalized:
+        return ToolOutcome(content="Provide a non-blank goal.", is_error=True)
     return ToolOutcome(content="Goal mode approved and activated.", stop_after_call=True)
 
 
@@ -135,7 +133,7 @@ def is_goal_start(function: ToolFunction | None) -> bool:
     return function is not None and function.entrypoint is _start_goal
 
 
-async def stateless_completion(status: GoalStatus | None = None) -> str | ToolOutcome:
+async def stateless_completion(status: Outcome | None = None) -> str | ToolOutcome:
     """Close the current goal with its outcome before the final response."""
     if status is not None and recorded_goal_status(status) is None:
         return ToolOutcome(content="status must be achieved, partial, or blocked, or omitted.", is_error=True)
@@ -146,9 +144,9 @@ async def stateless_completion(status: GoalStatus | None = None) -> str | ToolOu
 class GoalTools:
     """Native entrypoints with the conversation, reply and goal bound outside their schemas."""
 
-    change: Callable[[Action, str, GoalStatus | None], Awaitable[bool]]
+    change: Callable[[Action, str, Outcome | None], Awaitable[bool]]
 
-    async def complete_goal(self, status: GoalStatus, summary: str = "") -> str | ToolOutcome:
+    async def complete_goal(self, status: Outcome, summary: str = "") -> str | ToolOutcome:
         """Close this goal with its honest outcome and an optional summary."""
         if recorded_goal_status(status) and await self.change("complete", summary, status):
             return f"Goal closed as {status}"

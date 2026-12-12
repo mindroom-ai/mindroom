@@ -82,7 +82,7 @@ from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a py
     settled_receipt,
     shell_cli_owner,
 )
-from tests.reply_span_helpers import response_span
+from tests.reply_span_helpers import response_span, seed_finished_reply
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import _plain_request
 from tests.runtime_fixture_helpers import make_matrix_client_mock
@@ -247,6 +247,7 @@ async def _publish_goal_proposal(
     card_publication: Callable[[AgentBot], asyncio.Queue[tuple[int, dict[str, object]]]],
     *,
     approved: bool = True,
+    regenerated: bool = False,
     before_decision: Callable[[], None] | None = None,
     resume_restrictions: TurnRestrictions | None = None,
 ) -> tuple[AgentBot, ApprovalContinuation, ResponseTurnContext, asyncio.Queue[tuple[int, dict[str, object]]]]:
@@ -264,6 +265,18 @@ async def _publish_goal_proposal(
             request,
             response_envelope=replace(envelope, origin=replace(envelope.origin, restrictions=resume_restrictions)),
         )
+    if regenerated:
+        principal = bot.journal_principal()
+        previous = await seed_finished_reply(
+            principal,
+            "$goal-reply",
+            sources=request.sources,
+            room_id=request.room_id,
+            thread_id=request.thread_id,
+            entity_name="helper",
+        )
+        await principal.replies.stop(previous.reply_id, receipt_order=1, now_ns=time.time_ns())
+        request = replace(request, edit_regeneration=True, existing_event_id="$goal-reply")
     async with response_span(runner, request, placeholder_event_id="$goal-reply", show_tool_calls=False):
         await runner.approvals.suspend_for_approval(
             paused,
@@ -789,10 +802,13 @@ async def test_goal_proposal_requires_budget_for_a_followup(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("check_delivery", [True, False])
 async def test_goal_approval_reports_model_budget_lowered_while_waiting(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     card_publication: Callable[[AgentBot], asyncio.Queue[tuple[int, dict[str, object]]]],
+    *,
+    check_delivery: bool,
 ) -> None:
     """A pending proposal can be accepted after a reload, even if no follow-up request is now allowed."""
     runtime = _helper_runtime(tmp_path, tools=["calculator"], max_model_calls_per_turn=2)
@@ -809,8 +825,17 @@ async def test_goal_approval_reports_model_budget_lowered_while_waiting(
         card_publication,
         before_decision=lower_budget,
     )
-    result = await _resume_claimed(bot, ready, runtime)
-    assert result.final_visible_body == "Goal mode was approved, but this turn reached its model-call limit."
+    if check_delivery:
+        result = await _resume_claimed(bot, ready, runtime)
+        assert result.final_visible_body == "Goal mode was approved, but this turn reached its model-call limit."
+    else:
+        runner = unwrap_extracted_collaborator(bot._response_runner)
+        async with resumed_approval(bot, ready) as claimed:
+            ending = await runner.approvals._run_claimed_approval_lifecycle(claimed, target=runtime.target)
+        assert isinstance(ending, Completed)
+        goal = await bot.journal_principal().goals.get(ready.room_id, ready.thread_id)
+        assert goal
+        assert (goal.status, goal.reason) == ("paused", "budget_limit")
     assert len(model.requests) == 1
 
 
@@ -1161,7 +1186,14 @@ async def test_approved_start_is_bound_to_a_conversation_slot(
             answer("Waiting."),
         ],
     )
-    bot, ready, _, _ = await _publish_goal_proposal(runtime, model, "standard", monkeypatch, card_publication)
+    bot, ready, _, _ = await _publish_goal_proposal(
+        runtime,
+        model,
+        "standard",
+        monkeypatch,
+        card_publication,
+        regenerated=not conflict,
+    )
     goals = bot.journal_principal().goals
     assert await goals.get(ready.room_id, ready.thread_id) is None
     if conflict:

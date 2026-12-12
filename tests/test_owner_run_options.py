@@ -13,8 +13,10 @@ from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.code_mode import code_mode_callable
 from mindroom.goal_mode import GOAL_INSTRUCTIONS
+from mindroom.history.request_messages import TurnMessages
 from mindroom.history.run_checkpoint import recover_interrupted_turn
 from mindroom.history.types import HistoryScope
+from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.owner_run_options import (
     OwnerRun,
@@ -23,6 +25,7 @@ from mindroom.owner_run_options import (
     owner_run_metadata,
     resolve_owner_run,
     restore_owner_run,
+    resume_owner_run,
 )
 from mindroom.run_metadata_keys import MATRIX_EVENT_ID_METADATA_KEY, OWNER_RUN_METADATA_KEY
 from mindroom.session_storage.types import ConversationSession
@@ -189,7 +192,7 @@ def test_only_a_successful_native_owner_call_discharges_the_obligation() -> None
     )
     assert restore_owner_run(member) is None
     assert restore_owner_run(record) == _OWNER
-    assert resolve_owner_run(record=record).owner_tool_offers
+    assert resolve_owner_run(restore_owner_run(record)).owner_tool_offers
     latest = replace(receipt, tool_call_id="latest", tool_args={"status": "blocked"})
     record = replace(record, tools=[receipt, latest, plain, failed, pending])
     restored = restore_owner_run(TeamRunRecord.from_dict(record.to_dict()))
@@ -278,3 +281,26 @@ async def test_model_switch_carries_fulfillment_to_a_fresh_attempt(
     assert [restore_owner_run(record) for record in records] == [
         replace(_OWNER, fulfilled=True, goal_action="complete"),
     ] * 2
+
+
+@pytest.mark.asyncio
+async def test_resume_preserves_unseen_context_before_goal_instructions() -> None:
+    """An approval must reproduce the original request prefix up to its tool call."""
+    turn = TurnMessages(
+        context=(Message(role="user", content="Unseen thread message"),),
+        prompt=Message(role="user", content="Request approval"),
+        transient=(
+            *resolve_owner_run(_OWNER).context_messages(),
+            Message(role="user", content="Memory", is_turn_context=True),
+        ),
+    )
+    prefix = [Message(role="system", content="system"), *turn.in_request_order()]
+    paused = RunRecord(
+        run_id="paused",
+        status=RunStatus.paused,
+        metadata=owner_run_metadata({}, _OWNER),
+        messages=[m for m in prefix if not m.ephemeral],
+    )
+    paused.messages.append(Message(role="assistant", tool_calls=[tool_call("calculate", "pending")]))
+    await resume_owner_run(paused)
+    assert [m.content for m in paused.messages[:-1]] == [m.content for m in prefix]

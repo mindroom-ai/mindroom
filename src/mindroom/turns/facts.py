@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from mindroom.commands.parsing import CommandType, command_input, command_parser, goal_has_task
+from mindroom.commands.parsing import CommandType, command_input, command_parser, parse_goal_text
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.dispatch_source import (
     EDIT_SOURCE_KIND,
@@ -220,18 +220,6 @@ def command_for(facts: IngressFacts, command_text: str, source_count: int = 1) -
     return parsed
 
 
-def _recognize_source_disposition(text: str) -> SourceDisposition | None:
-    """Recognize a normalized modifier candidate without rewriting the source prompt."""
-    has_task = goal_has_task(text)
-    if has_task is None:
-        return None
-    if not has_task:
-        return SourceDisposition.GOAL_USAGE
-    if text.split(maxsplit=1)[1].lower() == "resume":
-        return SourceDisposition.GOAL_RESUME
-    return SourceDisposition.GOAL if command_parser.parse(text) is None else None
-
-
 def source_disposition_for(facts: IngressFacts, text: str) -> SourceDisposition | None:
     """Classify only a conversational revision the physical human sender authored."""
     if (
@@ -243,4 +231,10 @@ def source_disposition_for(facts: IngressFacts, text: str) -> SourceDisposition 
         or facts.origin.intent is not TurnIntent.USER_MESSAGE
     ):
         return None
-    return _recognize_source_disposition(command_input(text, facts.mention_names))
+    if goal := parse_goal_text(command_input(text, facts.mention_names)):
+        return {
+            "status": SourceDisposition.GOAL_USAGE,
+            "resume": SourceDisposition.GOAL_RESUME,
+            "start": SourceDisposition.GOAL,
+        }.get(goal[0])
+    return None

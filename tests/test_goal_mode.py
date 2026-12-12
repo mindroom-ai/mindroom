@@ -22,7 +22,7 @@ from mindroom.budgets.run_budget import RunCostBudget, WallTimeBudget, run_cost_
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.models import ModelPricing
 from mindroom.delegation.cost import SubagentCost, receive_subagent_cost
-from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT, START_GOAL_TOOL_OFFER, persist_goal_outcome
+from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT, START_GOAL_TOOL_OFFER, _start_goal, persist_goal_outcome
 from mindroom.history.conversation_text import utterances
 from mindroom.history.mid_turn_compaction import _layout
 from mindroom.history.request_messages import build_resume_request
@@ -520,3 +520,11 @@ async def test_a_goal_notice_replays_to_the_model_but_not_as_conversation_text()
     assert "Checking." in summary
     assert GOAL_CONTINUATION_NOTICE_TEXT not in summary
     assert OWNER_RUN_METADATA_KEY not in summary
+
+
+def test_proposal_explains_the_objective_bounds() -> None:
+    """Blank and oversized goals need different corrections."""
+    assert _start_goal("  ").content == "Provide a non-blank goal."
+    oversized = _start_goal("x" * 4001)
+    assert oversized.is_error
+    assert oversized.content == "Keep the goal within 4000 characters."

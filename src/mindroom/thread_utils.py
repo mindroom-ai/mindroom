@@ -8,7 +8,7 @@ from functools import cache
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from mindroom import authorization
-from mindroom.commands.parsing import command_input, command_parser, goal_has_task
+from mindroom.commands.parsing import command_parser
 from mindroom.constants import (
     COPIED_MENTIONS_KEY,
     EXACT_MENTIONS_KEY,
@@ -464,10 +464,7 @@ def _is_command_message(msg: ResolvedVisibleMessage, config: Config, runtime_pat
     body = visible_body if isinstance(visible_body, str) else msg.body
     mention_names = command_mention_names(msg.content, config, runtime_paths)
     # Historical plugin commands are identified by their saved event claims, not today's registry.
-    is_command = (
-        command_parser.parse(body, mention_names) is not None
-        or goal_has_task(command_input(body, mention_names)) is False
-    )
+    is_command = command_parser.parse(body, mention_names) is not None
     return is_command and not mentions_owner_alone(msg.content, config, runtime_paths)
 
 

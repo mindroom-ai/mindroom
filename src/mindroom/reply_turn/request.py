@@ -203,7 +203,7 @@ class ResponseRequest:
 
     @property
     def owner_run(self) -> OwnerRun | None:
-        """Start a new obligation for the selected authored revision or reuse this invocation's fulfillment."""
+        """Return the authorized projection only when it matches this invocation."""
         if self.recovered_owner_run is not None and self.recovered_owner_run.invocation == self.owner_run_invocation:
             return self.recovered_owner_run
         return None

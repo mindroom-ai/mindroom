@@ -419,6 +419,8 @@ async def test_recovered_model_switch_call_retains_response_lifecycle(
             system_enrichment_items=(instruction,),
         )
     if continuation_count == 4:
+        assert isinstance(result, CompletedApprovalRun)
+        assert result.goal_limit == "step_limit"
         assert "Model switching did not produce a final answer" in result.response_text
         assert model.requests == []
         assert run_ids == []
@@ -1723,7 +1725,7 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
     provider = ScriptedProvider(steps=[*steps, "finished"])
     provider.install(monkeypatch)
     build = _with_toolkit(
-        _minimal_build(runtime, owner_tool_offers=resolve_owner_run(record=persisted).owner_tool_offers),
+        _minimal_build(runtime, owner_tool_offers=resolve_owner_run(restore_owner_run(persisted)).owner_tool_offers),
         media_toolkit,
     )
 

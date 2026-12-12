@@ -9650,18 +9650,11 @@ async def test_a_route_exactly_at_the_read_limit_is_sent_whole(tmp_path: Path, m
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("bodies", "expected"),
-    [
-        (("/goal inspect the report",), SourceDisposition.GOAL),
-        (("!goal pause the staging deployment",), SourceDisposition.GOAL),
-    ],
-)
+@pytest.mark.parametrize("bodies", [("/goal inspect the report",), ("!goal pause the staging deployment",)])
 async def test_goal_follows_an_authenticated_steward_handoff(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     bodies: tuple[str, ...],
-    expected: SourceDisposition,
 ) -> None:
     """Route natural task text normally even if its first word resembles a goal control."""
     config = _two_agent_config(tmp_path)
@@ -9684,13 +9677,13 @@ async def test_goal_follows_an_authenticated_steward_handoff(
     assert batch.handled_turn.source_event_prompts == {event.event_id: event.body for event in events}
     assert route["body"] == batch.event.body
     assert all(body in route["body"] for body in bodies)
-    assert route[content_keys.ROUTE_DISPOSITION_KEY] == expected.value
+    assert route[content_keys.ROUTE_DISPOSITION_KEY] == SourceDisposition.GOAL.value
     assert route[content_keys.ROUTE_EVENT_TYPE]["entity"] == _entity_user_id(config, "general")
-    assert select.await_count == (0 if expected is SourceDisposition.GOAL_USAGE else 1)
+    select.assert_awaited_once()
     await responder.deliver(room, _route_as_delivered(config, route, steward=ROUTER_AGENT_NAME))
     [request] = responder.runner.requests
     assert request.prompt == route["body"]
-    assert request.disposition is expected
+    assert request.disposition is SourceDisposition.GOAL
     assert request.reply_to_event_id == events[-1].event_id
 
 

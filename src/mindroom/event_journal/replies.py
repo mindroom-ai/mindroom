@@ -164,7 +164,7 @@ def apply(transaction: Transaction, principal_id: str, transition: Transition) -
             transition.applied
             and transition.reply.state is rl.ReplyState.FAILED
             and transition.reply.owed_write is not None
-            and transition.reply.owed_write.note is rl.NoteKind.ERROR
+            and transition.reply.owed_write.note in {rl.NoteKind.ERROR, rl.NoteKind.DELIVERY_FAILED}
         ):
             goals.pause_bound(transaction, transition.reply, "turn_error")
         held = reply_messages.held_by(transaction, principal_id, transition.reply.reply_id)
@@ -357,12 +357,12 @@ def approval_finished(
     reply = lock_paused_reply(transaction, principal_id, continuation)
     assert reply is not None, "a continuation's paused reply exists while the continuation does"
     assert continuation.span_id is not None
-    if continuation.failure is not None:
-        # A recorded Stop already settled the goal (or superseded the reply for an edit).
-        if continuation.failure.kind is rl.ApprovalFailureKind.USER_STOP and reply.stop_receipt_order is None:
-            goals.pause_bound(transaction, reply, "stopped_by_user")
-        elif continuation.failure.kind in {rl.ApprovalFailureKind.ERROR, rl.ApprovalFailureKind.INTERRUPTED}:
-            goals.pause_bound(transaction, reply, "turn_error")
+    failure_kind = None if continuation.failure is None else continuation.failure.kind
+    # A pending Stop already settled the goal (or superseded the reply for an edit).
+    if failure_kind is rl.ApprovalFailureKind.USER_STOP and not reply.unapplied_stop:
+        goals.pause_bound(transaction, reply, "stopped_by_user")
+    elif failure_kind in {rl.ApprovalFailureKind.ERROR, rl.ApprovalFailureKind.INTERRUPTED}:
+        goals.pause_bound(transaction, reply, "turn_error")
     return apply(
         transaction,
         principal_id,
@@ -371,7 +371,7 @@ def approval_finished(
             reply_spans.load(transaction, principal_id, reply.last_span_id),
             approval_id=continuation.approval_id,
             paused_span_id=continuation.span_id,
-            failure_kind=None if continuation.failure is None else continuation.failure.kind,
+            failure_kind=failure_kind,
             answers_turn=owner_available,
             now_ns=time.time_ns(),
         ),

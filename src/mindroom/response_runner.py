@@ -50,7 +50,7 @@ from mindroom.final_delivery import (
     TurnProgress,
     model_call_limit_notice,
 )
-from mindroom.goals.admission import admit_goal, finish_goal_turn, goal_start_refusal
+from mindroom.goals.admission import admit_goal, goal_start_refusal
 from mindroom.history.manual import resolve_manual_compaction_plan
 from mindroom.history.reply_compactions import ReplyCompactionLifecycle, ReplyCompactions
 from mindroom.history.runtime import compact_scope_now
@@ -2485,16 +2485,8 @@ class ResponseRunner:
                 ),
                 participation=dispatched.runtime.participation,
                 reply_session=ReplySession(dispatched.history_scope, dispatched.runtime.tool_context),
+                goal_recorder=recorder if request.owner_run is not None else None,
             )
-            if request.owner_run is not None and (handle := current_span()) is not None:
-                await finish_goal_turn(
-                    self.deps.replies.store.goals,
-                    request,
-                    handle.reply_id,
-                    recorder,
-                    outcome.ending,
-                    steered=reply_ended_for_follow_up(),
-                )
         self.locked.queue_fallback_login_notice(request, outcome)
 
     @asynccontextmanager

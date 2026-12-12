@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from enum import Enum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.constants import VOICE_PREFIX
 from mindroom.logging_config import get_logger
@@ -25,8 +25,8 @@ __all__ = [
     "format_command_entry",
     "get_command_help",
     "get_compact_command_entries",
-    "goal_has_task",
     "is_goal_cancellation",
+    "parse_goal_text",
 ]
 
 logger = get_logger(__name__)
@@ -132,7 +132,6 @@ _COMMAND_ALIASES = {
     CommandType.REPLY_MODE: ("reply-mode", "replymode"),
     CommandType.AUTO_APPROVE: ("auto-approve", "autoapprove"),
 }
-_GOAL_NAME = "goal"
 _WELCOME_COMMAND_TYPES = (CommandType.HI, CommandType.LIST_SCHEDULES, CommandType.HELP)
 _MAX_LEADING_MENTIONS = 16
 _COMPACT_COMMAND_DOC_OVERRIDES = {
@@ -183,7 +182,6 @@ def get_compact_command_entries(command_types: tuple[CommandType, ...] | None = 
 
 COMMAND_TYPES_WITH_SIDE_EFFECTS = frozenset(
     {
-        CommandType.GOAL,
         CommandType.RELOAD_PLUGINS,
         CommandType.CANCEL_SCHEDULE,
         CommandType.CANCEL_JOB,
@@ -224,7 +222,7 @@ def _without_leading_mentions(text: str, names: tuple[str, ...]) -> str:
 
 def is_goal_cancellation(text: str, mention_names: tuple[str, ...] = ()) -> bool:
     """Only whole, unambiguous cancellation messages, never substrings or task edits."""
-    return _without_leading_mentions(text.strip(), mention_names).casefold().rstrip(".!") in {
+    return command_input(text, mention_names).casefold().rstrip(".!") in {
         "stop",
         "cancel goal",
         "cancel the goal",
@@ -238,12 +236,18 @@ def command_input(message: str, mention_names: tuple[str, ...]) -> str:
     return _without_leading_mentions(message.strip().removeprefix(VOICE_PREFIX).lstrip(), mention_names)
 
 
-def goal_has_task(text: str) -> bool | None:
-    """Return whether a normalized `/goal` or `!goal` has a task, or None for other text."""
+def parse_goal_text(text: str) -> tuple[Literal["status", "pause", "clear", "edit", "resume", "start"], str] | None:
+    """Classify normalized goal text, preserving the authored objective."""
     parts = text.split(maxsplit=1)
-    if not parts or parts[0].lower() not in {f"/{_GOAL_NAME}", f"!{_GOAL_NAME}"}:
+    if not parts or parts[0].lower() not in {f"/{CommandType.GOAL.value}", f"!{CommandType.GOAL.value}"}:
         return None
-    return len(parts) == 2
+    if len(parts) == 1:
+        return "status", ""
+    body = parts[1]
+    if (action := body.lower()) in ("pause", "clear", "resume"):
+        return action, ""
+    parts = body.split(maxsplit=1)
+    return ("edit", parts[1]) if len(parts) == 2 and parts[0].lower() == "edit" else ("start", body)
 
 
 def _builtin_pattern(
@@ -313,16 +317,12 @@ class _CommandParser:
 
         """
         raw_text = command_input(message, mention_names)
-        if (task := goal_has_task(raw_text)) is not None:
-            if not task:
-                return Command(CommandType.GOAL, {"action": "status"}, raw_text)
-            body = raw_text.split(maxsplit=1)[1]
-            if body.lower() in {"pause", "clear"}:
-                return Command(CommandType.GOAL, {"action": body.lower()}, raw_text)
-            parts = body.split(maxsplit=1)
-            if len(parts) == 2 and parts[0].lower() == "edit":
-                return Command(CommandType.GOAL, {"action": "edit", "objective": parts[1]}, raw_text)
-            return None  # Start and resume are authored, model-bearing dispositions.
+        if goal := parse_goal_text(raw_text):
+            action, objective = goal
+            if action in {"resume", "start"}:
+                return None  # Authored, model-bearing dispositions.
+            args = {"action": action, **({"objective": objective} if objective else {})}
+            return Command(CommandType.GOAL, args, raw_text)
         # `/cmd` parses like `!cmd`, but only a known command: other `/` text (paths, `/s`) is conversation.
         is_slash = raw_text.startswith("/")
         message = f"!{raw_text[1:]}" if is_slash else raw_text
@@ -585,7 +585,7 @@ How it works:
 - Approval cards already waiting for you in this thread are approved when you turn it on
 - Other people in the thread still approve their own calls
 - `/auto_approve off` does not stop auto-approval started from an approval card; stop that on the card""",
-    (_GOAL_NAME,): """**Conversation goals**
+    (CommandType.GOAL.value,): """**Conversation goals**
 
 Use `/goal <task>` to start a persistent goal, or `/goal` for status. `!goal` works too.
 The owner works until `complete_goal`, or parks for an event with `wait_goal`.

@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 from mindroom import reply_lifecycle as rl
 from mindroom.ai_policy import entity_ai_policy_scope, is_mem0_extraction_allowed
 from mindroom.ai_run_metadata import model_payload
-from mindroom.ai_runtime import bind_mid_turn_conversation_context
+from mindroom.ai_runtime import bind_mid_turn_conversation_context, reply_ended_for_follow_up
 from mindroom.automations.steps import is_automation_hook_source
 from mindroom.background_tasks import create_background_task
 from mindroom.cancellation import classify_cancel_source, current_task_is_process_shutdown
@@ -41,6 +41,7 @@ from mindroom.final_delivery import (
     Suppression,
     TurnProgress,
 )
+from mindroom.goals.admission import finish_goal_turn
 from mindroom.judgment.conversation import conversation_context_before_sources
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.memory.contracts import MemoryBackendUnavailableError, MemoryPolicyError
@@ -89,6 +90,7 @@ if TYPE_CHECKING:
     from mindroom.delivery_gateway import DeliveryGateway
     from mindroom.event_journal.approval_store import ApprovalStore
     from mindroom.final_delivery import TurnEnd
+    from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.history.types import HistoryScope
     from mindroom.hooks.context import HookBindings
     from mindroom.judgment.state import JudgmentMessage
@@ -632,6 +634,7 @@ class LockedTurns:
         | None = None,
         participation: ParticipationGate | None = None,
         reply_session: ReplySession | None = None,
+        goal_recorder: TurnRecorder | None = None,
     ) -> FinalDeliveryOutcome:
         """Run generation and settle its terminal lifecycle exactly once: the one place a locked turn's ending is decided.
 
@@ -684,6 +687,15 @@ class LockedTurns:
             )
             if cancelled is not None:
                 raise cancelled
+        if goal_recorder is not None and (handle := current_span()) is not None:
+            await finish_goal_turn(
+                handle.runtime.store.goals,
+                request,
+                handle.reply_id,
+                goal_recorder,
+                outcome.ending,
+                steered=reply_ended_for_follow_up(),
+            )
         return outcome
 
     def queue_fallback_login_notice(self, request: ResponseRequest, outcome: FinalDeliveryOutcome) -> None:

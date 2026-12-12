@@ -89,7 +89,9 @@ class GoalStore:
         def write(tx: Transaction) -> Goal | None:
             # A stop can commit between the reply claim/approval and activation.
             if tx.fetchone(
-                "SELECT 1 FROM reply_messages WHERE reply_id=? AND stop_receipt_order IS NOT NULL",
+                """SELECT 1 FROM reply_messages WHERE reply_id=? AND (state<>'active' OR
+                (stop_receipt_order IS NOT NULL AND
+                (stop_applied_receipt_order IS NULL OR stop_applied_receipt_order < stop_receipt_order)))""",
                 (reply_id,),
             ):
                 return None
@@ -100,12 +102,8 @@ class GoalStore:
                 astuple(goal),
             )
             saved = _read(tx, room_id, goal.thread_id)
-            if saved and (saved.origin_invocation, saved.owner_entity, saved.requester_id, saved.status) == (
-                invocation,
-                owner_entity,
-                requester_id,
-                "active",
-            ):
+            expected = (invocation, owner_entity, requester_id, "active")
+            if saved and (saved.origin_invocation, saved.owner_entity, saved.requester_id, saved.status) == expected:
                 return saved
             return None
 

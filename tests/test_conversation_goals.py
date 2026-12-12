@@ -13,8 +13,9 @@ from mindroom.event_journal.approval_continuations import ApprovalFailure
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.reply_lifecycle import ApprovalFailureKind
 from tests import test_event_journal_store as journal_tests
-from tests.reply_span_helpers import paused_for_approval
-from tests.test_reply_store import PRINCIPAL, ROOM, _claimed
+from tests.approval_continuation_helpers import continuation_claim
+from tests.reply_span_helpers import pause_shown_reply, reply_shown_for_approval, seed_finished_reply
+from tests.test_reply_store import PRINCIPAL, ROOM, _claimed, _delete
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -195,14 +196,12 @@ async def test_approval_failure_settles_bound_goal(
     principal = journal_store.principal("agent@alice")
     approvals = journal_tests.TestApprovalContinuations
     await approvals.admit_sources(principal)
-    paused = await paused_for_approval(principal, approvals.continuation(state="waiting"))
-    assert paused
-    assert paused.span_id
-    span = await principal.replies.span(paused.span_id)
+    continuation = approvals.continuation(state="waiting")
+    span = await reply_shown_for_approval(principal, continuation)
     assert span
     goal = await principal.goals.start(
-        paused.room_id,
-        paused.thread_id,
+        continuation.room_id,
+        continuation.thread_id,
         owner_entity="agent",
         owner_entity_kind="agent",
         requester_id="@human:test",
@@ -211,6 +210,8 @@ async def test_approval_failure_settles_bound_goal(
         reply_id=span.reply_id,
     )
     assert goal
+    paused = await pause_shown_reply(principal, continuation, span)
+    assert paused
     if edit:
         await principal.replies.stop(span.reply_id, receipt_order=10, now_ns=100, superseded_by_edit=True)
     await journal_store.backend.write(
@@ -225,3 +226,45 @@ async def test_approval_failure_settles_bound_goal(
     assert saved
     assert saved.reason == reason
     assert saved.status == ("paused" if reason else "active")
+
+
+async def test_deleted_sources_stop_a_regenerated_approval(journal_store: EventJournalStore) -> None:
+    """A satisfied earlier Stop is not the cause of the new approval failure."""
+    principal = journal_store.principal("agent@alice")
+    approvals = journal_tests.TestApprovalContinuations
+    await approvals.admit_sources(principal)
+    continuation = approvals.continuation(state="waiting")
+    reply = await seed_finished_reply(
+        principal,
+        continuation.response_event_id,
+        sources=continuation.sources,
+        room_id=continuation.room_id,
+        thread_id=continuation.thread_id,
+    )
+    await principal.replies.stop(reply.reply_id, receipt_order=9, now_ns=100)
+    await principal.replies.write_generation("gen-test")
+    request = await continuation_claim(principal, continuation, generation="gen-test")
+    claimed = await principal.replies.claim(
+        replace(request, driving_edit_id=request.delivery_id),
+        existing_event_id=reply.event_id,
+    )
+    span = claimed.transition.claimed
+    assert span
+    assert span.reply_id == reply.reply_id
+    assert await principal.goals.start(
+        reply.room_id,
+        reply.thread_id,
+        owner_entity="agent",
+        owner_entity_kind="agent",
+        requester_id="@human:test",
+        objective="work",
+        invocation="edited",
+        reply_id=reply.reply_id,
+    )
+    assert await pause_shown_reply(principal, continuation, span)
+    for source in continuation.sources.logical_source_event_ids:
+        await _delete(principal, source)
+    assert await principal.approvals.finish_approval_continuation(continuation.approval_id)
+    saved = await principal.goals.get(reply.room_id, reply.thread_id)
+    assert saved
+    assert saved.reason == "stopped_by_user"

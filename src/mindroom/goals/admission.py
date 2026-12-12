@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 
-from mindroom.commands.parsing import is_goal_cancellation
-from mindroom.final_delivery import Completed, Failed, FailureCause, Suppressed, Suppression
+from mindroom.commands.parsing import command_input, is_goal_cancellation, parse_goal_text
+from mindroom.final_delivery import Completed, Failed, FailureCause, Owed, Suppressed, Suppression
 from mindroom.goals.state import MAX_OBJECTIVE
 from mindroom.owner_run_options import OwnerRun
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnTrust
@@ -91,8 +90,8 @@ async def admit_goal(  # noqa: C901, PLR0911, PLR0912 - start, replay, resume an
         if not goal or goal.goal_id != recovered.goal_id or goal.status != "active" or goal.bound_reply_id != reply_id:
             return request, FixedReply("Goal no longer active for this reply. Check /goal.")
     elif start:
-        match = re.search(r"(?:^|\s)[/!]goal\s+(.+)", request.prompt, re.IGNORECASE | re.DOTALL)
-        objective = match[1].strip() if match else ""
+        parsed = parse_goal_text(command_input(request.prompt, request.mention_names))
+        objective = parsed[1] if parsed and parsed[0] == "start" else ""
         if not objective or len(objective) > MAX_OBJECTIVE:
             return request, FixedReply(f"Provide a goal of 1-{MAX_OBJECTIVE} characters.")
         goal = await store.start(
@@ -146,7 +145,7 @@ async def finish_goal_turn(
     steered: bool,
 ) -> None:
     """Only settle the active slot still bound to this exact reply. A clean steer or shutdown is not failure."""
-    if steered or not isinstance(ending, Completed | Failed | Suppressed):
+    if steered or not isinstance(ending, Completed | Failed | Owed | Suppressed):
         return
     goal = await store.get(request.room_id, request.thread_id)
     if not goal or goal.bound_reply_id != reply_id or goal.status != "active":
@@ -154,7 +153,7 @@ async def finish_goal_turn(
     if recorder.model_call_limit_reached or recorder.goal_limit:
         await store.change(goal, "pause", recorder.goal_limit or "budget_limit")
     elif ending in (Failed(FailureCause.NOTHING_TO_SHOW), Suppressed(Suppression.SILENT_NO_REPORT)) or (
-        isinstance(ending, Completed) and not recorder.assistant_text.strip() and not recorder.completed_tools
+        isinstance(ending, Completed | Owed) and not recorder.assistant_text.strip() and not recorder.completed_tools
     ):
         if not request.response_envelope.origin.may_answer_interactive_prompt:
             await store.change(goal, "pause", "empty_replies")

@@ -14,7 +14,8 @@ from mindroom.commands.parsing import CommandType, is_goal_cancellation
 from mindroom.config.agent import RoomConfig
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
 from mindroom.history.summary_message import is_compaction_summary
-from mindroom.llm.messages import system_text
+from mindroom.llm.messages import Message, system_text
+from mindroom.llm.provider import TextDelta, TurnCompleted
 from mindroom.turn_record import SourceDisposition
 from mindroom.turns.facts import IngressFacts, command_for, source_disposition_for
 from tests.authorization_helpers import make_test_command_handler_context
@@ -66,6 +67,11 @@ def test_natural_objectives_are_not_controls(objective: str) -> None:
         text = f"{prefix} {objective}"
         assert command_for(_HUMAN, text) is None
         assert source_disposition_for(_HUMAN, text) is SourceDisposition.GOAL
+
+
+def test_exact_resume_is_a_control() -> None:
+    """Only the exact keyword resumes a goal."""
+    for prefix in ("/goal", "!goal"):
         assert source_disposition_for(_HUMAN, f"{prefix} resume") is SourceDisposition.GOAL_RESUME
 
 
@@ -159,6 +165,7 @@ async def test_goal_lifecycle_from_chat(tmp_path: Path, monkeypatch: pytest.Monk
     "text",
     [
         "stop",
+        "🎤 stop",
         "cancel goal",
         "stop the goal",
         "never mind",
@@ -232,7 +239,13 @@ async def test_wait_wakes_on_requester_then_pause_requires_resume(
 
 
 @pytest.mark.asyncio
-async def test_last_request_pauses_the_edited_goal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("output_limit", [False, True])
+async def test_last_request_pauses_the_edited_goal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    output_limit: bool,
+) -> None:
     """A concurrent edit changes the objective, not the running turn's exhausted budget."""
 
     async def edit() -> None:
@@ -245,13 +258,25 @@ async def test_last_request_pauses_the_edited_goal(tmp_path: Path, monkeypatch: 
         monkeypatch,
         streaming=False,
         seed_source=False,
-        scripts={"default": [[Await(edit), *answer("Checking.")]]},
+        scripts={
+            "default": [
+                [
+                    Await(edit),
+                    TextDelta("Checking."),
+                    TurnCompleted(
+                        message=Message(role="assistant", content="Checking."),
+                        stop_reason="output_limit" if output_limit else "end",
+                    ),
+                ],
+            ],
+        },
     )
-    turn.bot.config.agents["general"].max_model_calls_per_turn = 1
+    turn.bot.config.agents["general"].max_model_calls_per_turn = 3 if output_limit else 1
     goals = turn.bot.journal_principal().goals
     await _send(turn, 0, "/goal old objective")
     goal = await goals.get(_ROOM, _SOURCE)
     assert goal
+    assert len(turn.models["default"].requests) == 1
     assert (goal.objective, goal.status, goal.reason) == ("new objective", "paused", "budget_limit")
 
 

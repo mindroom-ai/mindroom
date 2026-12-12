@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Literal, get_args
 
-__all__ = ["MAX_OBJECTIVE", "Action", "Change", "Goal", "Outcome", "goal_limit_for_stop_reason"]
+__all__ = ["MAX_OBJECTIVE", "OUTCOMES", "Action", "Change", "Goal", "Outcome", "goal_limit_for_stop_reason"]
 
 MAX_OBJECTIVE = 4000
 
-type Outcome = Literal["achieved", "partial", "blocked"]
+Outcome = Literal["achieved", "partial", "blocked"]
+OUTCOMES = get_args(Outcome)
 type Action = Literal["complete", "wait", "pause"]
 type Change = Action | Literal["edit", "resume", "bind", "wake", "empty", "progress"]
 
@@ -42,11 +43,11 @@ class Goal:
     def transition(  # noqa: C901, PLR0911 - one arm per legal edge
         self,
         action: Change,
-        text: str = "",
+        text: str,
         *,
-        outcome: Outcome | None = None,
-        reply_id: str | None = None,
-        max_wakes: int = 10,
+        outcome: Outcome | None,
+        reply_id: str | None,
+        max_wakes: int,
     ) -> Goal | None:
         """Compute the next revision, rejecting invalid edges rather than silently reviving a goal."""
         if self.status == "completed":
@@ -69,7 +70,7 @@ class Goal:
                 return replace(new, status="active", reason=None)
             case "wait" if self.status == "active" and text:
                 return replace(new, status="waiting", reason=text, consecutive_empty_replies=0)
-            case "complete" if self.status == "active" and outcome in {"achieved", "partial", "blocked"}:
+            case "complete" if self.status == "active" and outcome in OUTCOMES:
                 return replace(new, status="completed", outcome=outcome, completed_at=now, reason=text or None)
             case "empty" | "progress" if self.status == "active":
                 count = self.consecutive_empty_replies + 1 if action == "empty" else 0

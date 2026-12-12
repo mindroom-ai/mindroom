@@ -776,7 +776,7 @@ _TABLES = (
 
 
 _INDEXES = (
-    "CREATE INDEX IF NOT EXISTS reply_stop_by_id ON reply_messages (reply_id) WHERE stop_receipt_order IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS reply_messages_by_id ON reply_messages (reply_id)",
     """
     CREATE INDEX IF NOT EXISTS approval_card_scopes_scope ON approval_card_scopes (principal_id, scope_key)
     """,

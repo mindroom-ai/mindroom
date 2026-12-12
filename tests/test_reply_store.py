@@ -592,6 +592,16 @@ async def test_permanent_failure_of_a_terminal_row_applies_its_rule(journal_stor
     """A terminal row Matrix refuses for good leaves the reply failed, with the span's outcome kept."""
     principal = journal_store.principal(PRINCIPAL)
     reply, span = await _claimed(principal)
+    assert await principal.goals.start(
+        reply.room_id,
+        reply.thread_id,
+        owner_entity="agent",
+        owner_entity_kind="agent",
+        requester_id="@human:test",
+        objective="deliver answer",
+        invocation="first",
+        reply_id=reply.reply_id,
+    )
     await _apply(journal_store, rl.Transition(outcome=rl.Outcome.APPLIED, reply=replace(reply, event_id="$reply")))
     enqueued = await principal.enqueue_reply_row(
         ReplyRowRequest(
@@ -616,6 +626,9 @@ async def test_permanent_failure_of_a_terminal_row_applies_its_rule(journal_stor
     stored = await principal.replies.load("reply-1")
     assert stored is not None
     assert stored.state is ReplyState.FAILED
+    goal = await principal.goals.get(reply.room_id, reply.thread_id)
+    assert goal
+    assert (goal.status, goal.reason) == ("paused", "turn_error")
     span_after = await principal.replies.span("span-1")
     assert span_after is not None
     assert span_after.outcome is SpanOutcome.COMPLETED

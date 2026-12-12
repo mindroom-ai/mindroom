@@ -1537,3 +1537,42 @@ async def test_desktop_command_mentions_take_precedence_over_its_private_room(
         assert await journal_store.room_event_owner(room.room_id, event_id, "command") == (
             None if names == ["research"] else policy.deps.matrix_id.full_id
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("waiting", [False, True])
+async def test_unmentioned_stop_addresses_goal_owner_not_thread_responder(
+    config: Config,
+    journal_store: EventJournalStore,
+    *,
+    waiting: bool,
+) -> None:
+    """Research owns the goal even though only General has answered in the thread."""
+    general = _entity_id(config, "general").full_id
+    room = _room_with_members(_SENDER, general, _entity_id(config, "research").full_id)
+    context = _context(
+        thread_id="$thread:localhost",
+        thread_history=[
+            make_visible_message(sender=_SENDER, body="hello"),
+            make_visible_message(sender=general, body="hi"),
+        ],
+    )
+    goal = await journal_store.goals.start(
+        room.room_id,
+        context.thread_id,
+        owner_entity="research",
+        owner_entity_kind="agent",
+        requester_id=_SENDER,
+        objective="watch",
+        invocation="original",
+        reply_id="original",
+    )
+    assert goal
+    if waiting:
+        assert await journal_store.goals.change(goal, "wait", "pending")
+    for name in ("general", "research", ROUTER_AGENT_NAME):
+        policy = _policy_for(config, name, journal_store=journal_store)
+        ordinary = await _plan(policy, room, _dispatch(context, agent_name=name))
+        assert ordinary.kind == ("respond" if name == "general" else "ignore")
+        stop = await _plan(policy, room, _dispatch(context, agent_name=name, prompt="stop"))
+        assert stop.kind == ("respond" if name == "research" else "ignore")

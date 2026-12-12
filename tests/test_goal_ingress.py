@@ -1,4 +1,4 @@
-"""The goal modifier is recognized without rewriting a human source or becoming a command."""
+"""Recognize goal commands and model-bearing tasks without rewriting human sources."""
 
 from __future__ import annotations
 
@@ -61,8 +61,8 @@ def test_goal_invocation(message: str, expected: SourceDisposition | None) -> No
         assert command_parser.parse(message, _NAMES) is None
 
 
-def test_goal_is_documented_without_being_a_command() -> None:
-    """Help advertises the modifier without registering a command."""
+def test_builtin_goal_command_is_documented() -> None:
+    """Help advertises the built-in command and its completion tool."""
     assert "/goal <task>" in get_command_help()
     assert "complete_goal" in get_command_help("goal")
 

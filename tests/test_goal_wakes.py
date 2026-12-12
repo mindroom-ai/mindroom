@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from mindroom.dispatch_source import ScheduledHistoryBudget
-from mindroom.final_delivery import Cancelled, Completed, Failed, FailureCause
+from mindroom.final_delivery import Cancelled, Completed, Failed, FailureCause, Owed
 from mindroom.goal_mode import GOAL_INSTRUCTIONS
 from mindroom.goals.admission import admit_goal, finish_goal_turn
 from mindroom.history.turn_recorder import TurnRecorder
@@ -19,6 +19,7 @@ from mindroom.turn_record import SourceDisposition
 from mindroom.turn_restrictions import DENY_ALL
 from tests.fakes.scripted_model import answer, calls, tool_call
 from tests.goal_helpers import goal_context
+from tests.reply_span_helpers import reply_span, seed_finished_reply
 from tests.response_runner_helpers import _plain_request, _target
 from tests.test_reply_endings_characterization import _team_reply, _turn
 
@@ -251,3 +252,63 @@ async def test_ad_hoc_team_goal_refused_before_selection(
     assert ("existing goal" if conflict else "configured team") in turn.homeserver.bodies[-1]
     assert await goals.get(request.room_id, None) == before
     assert not turn.models["default"].requests
+
+
+@pytest.mark.parametrize("racing_stop", [False, True])
+async def test_edited_goal_only_fenced_by_new_stop(journal_store: EventJournalStore, *, racing_stop: bool) -> None:
+    """A regenerated reply can start its authored task until a new Stop beats admission."""
+    request = replace(
+        _request(TurnIntent.USER_MESSAGE),
+        prompt="Ops /goal Helper /goal review the draft",
+        mention_names=("Ops /goal Helper",),
+        disposition=SourceDisposition.GOAL,
+    )
+    principal = journal_store.principal("agent@alice")
+    reply = await seed_finished_reply(
+        principal,
+        "$answer",
+        sources=request.sources,
+        room_id=request.room_id,
+        thread_id=request.thread_id,
+    )
+    await principal.replies.stop(reply.reply_id, receipt_order=1, now_ns=100)
+    async with reply_span(
+        principal,
+        source_event_id="$edit",
+        room_id=request.room_id,
+        thread_id=request.thread_id,
+        logical_source_event_ids=request.sources.logical_source_event_ids,
+        regenerated_event_id="$answer",
+    ) as handle:
+        assert handle.reply_id == reply.reply_id
+        assert handle.reply.stop_applied_receipt_order == 1
+        if racing_stop:
+            await principal.replies.stop(reply.reply_id, receipt_order=2, now_ns=200)
+        admitted, refusal = await _admit(journal_store, request, reply.reply_id)
+        goal = await principal.goals.get(request.room_id, request.thread_id)
+        if racing_stop:
+            assert refusal
+            assert not goal
+            assert not admitted.owner_run
+        else:
+            assert not refusal
+            assert admitted.owner_run
+            assert goal
+            assert goal.objective == "review the draft"
+
+
+async def test_owed_turn_settles_limits_and_empty_replies(journal_store: EventJournalStore) -> None:
+    """Deferring Matrix delivery does not undo model work or refill a budget."""
+    request = _request(TurnIntent.USER_MESSAGE)
+    await _wait(journal_store, request)
+    store = journal_store.goals
+    active, _ = await _admit(journal_store, request, "first")
+    await finish_goal_turn(store, active, "first", TurnRecorder(), Owed(), steered=False)
+    goal = await store.get(request.room_id, request.thread_id)
+    assert goal
+    assert goal.consecutive_empty_replies == 1
+    active, _ = await _admit(journal_store, request, "second")
+    await finish_goal_turn(store, active, "second", TurnRecorder(goal_limit="step_limit"), Owed(), steered=False)
+    goal = await store.get(request.room_id, request.thread_id)
+    assert goal
+    assert (goal.status, goal.reason) == ("paused", "step_limit")

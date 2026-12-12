@@ -14,6 +14,7 @@ from structlog.testing import capture_logs
 from mindroom import reply_lifecycle as rl
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.coalescing.batch import tagged_coalesced_prompt
+from mindroom.commands.parsing import is_goal_cancellation
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
@@ -1512,3 +1513,15 @@ async def test_an_empty_edit_finalizes_its_reply_before_any_team_decision(tmp_pa
     harness.runner.rejection_entry.assert_not_awaited()
     harness.runner.team_entry.assert_not_awaited()
     harness.generate_response.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_direct_edit_preserves_verified_cancellation_address(tmp_path: Path) -> None:
+    """The same verified pill must be stripped at ingress and when admitting the regenerated request."""
+    harness = _harness(tmp_path, turn_record=_turn_record())
+    event, info = _edit_event(new_body="@Agent stop")
+    facts = replace(make_ingress_facts(USER_ID, source_kind=EDIT_SOURCE_KIND), mention_names=("Agent",))
+    assert await harness.regenerator.handle_message_edit(harness.room, event, info, facts)
+    await asyncio.gather(*harness.regenerations)
+    request = harness.generate_response.await_args.args[0]
+    assert is_goal_cancellation(request.prompt, request.mention_names)
