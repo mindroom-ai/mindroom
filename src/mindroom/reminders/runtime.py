@@ -51,7 +51,7 @@ class ReminderRuntimeService:
         await self._loop.stop()
 
     def notify_work(self) -> None:
-        """Wake the scheduler after a client adds or reschedules work."""
+        """Wake the scheduler after a reminder is added or rescheduled."""
         self._wake.set()
 
     async def _run(self) -> None:
@@ -98,5 +98,5 @@ class ReminderRuntimeService:
             logger.warning("reminder_replay_refused", reminder_id=record.reminder_id)
             await self._store.mark_failed(record.reminder_id, record.lease_token, failure)
         else:
-            delay_ms = int(1000 * retry_delay_seconds(record.attempts, initial_delay_seconds=5, max_delay_seconds=60))
+            delay_ms = int(1000 * retry_delay_seconds(record.attempts, initial_delay_seconds=5, max_delay_seconds=300))
             await self._store.mark_retry(record.reminder_id, record.lease_token, failure, delay_ms)

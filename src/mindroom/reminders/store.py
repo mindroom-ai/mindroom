@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
+import stat
 from contextlib import closing, nullcontext
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
@@ -28,7 +29,7 @@ __all__ = [
     "ReminderStore",
 ]
 
-_MAX_ATTEMPTS = 5
+_MAX_ATTEMPTS = 12
 _LEASE_MS = 120_000
 RETENTION_MS = 90 * 86_400_000
 _ACTIVE_LIMIT = 100
@@ -75,9 +76,26 @@ def _record(row: sqlite3.Row | None) -> ReminderRecord:
 def _open(path: Path) -> sqlite3.Connection:
     # The existing storage root may be a shared mount writable via fsGroup, not owned by this process.
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Closing a raw fd on an existing database can release another connection's POSIX locks.
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            pass  # Another opener created the file; validate it below.
+        else:
+            try:
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
+        st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        msg = "Reminder database path must be a regular file."
+        raise OSError(msg)
     # SQLite uses the database's permissions when creating its journal/WAL sidecars.
-    with os.fdopen(os.open(path, os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW, 0o600), "rb") as db_file:
-        os.fchmod(db_file.fileno(), 0o600)
+    if stat.S_IMODE(st.st_mode) != 0o600:
+        path.chmod(0o600)
     connection = sqlite3.connect(path, isolation_level=None, timeout=_BUSY_TIMEOUT_MS / 1000)
     try:
         connection.row_factory = sqlite3.Row

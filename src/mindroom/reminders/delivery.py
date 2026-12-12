@@ -162,8 +162,10 @@ async def _mark_direct(client: nio.AsyncClient, sender: str, owner: str, room: s
     return result.status == 200
 
 
-def _content(record: ReminderRecord) -> dict[str, Any]:
+def _content(record: ReminderRecord, *, via: str) -> dict[str, Any]:
     permalink = f"https://matrix.to/#/{quote(record.room_id, safe='!:')}/{quote(record.event_id, safe='$:')}"
+    if via:
+        permalink += f"?via={quote(via, safe='')}"
     note = record.note
     return {
         "msgtype": "m.text",
@@ -320,7 +322,7 @@ class ReminderDelivery:
             result = await send_message_result(
                 client,
                 room,
-                _content(record),
+                _content(record, via=sender.partition(":")[2]),
                 provenance=TurnOutput(DENY_ALL),
                 operation="reminder_delivery",
                 transaction_id=tx,

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sqlite3
 import stat
 from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import pytest
 from pydantic import ValidationError
@@ -66,11 +68,39 @@ async def test_store_upgrade_and_reopen(
         await reopened.create(ALICE, request_body(clock))
 
 
-async def test_new_storage_root_is_private(store: ReminderStore, clock: Clock) -> None:
-    """Only a newly created storage root gets private directory permissions."""
+async def test_new_storage_is_private(store: ReminderStore, clock: Clock) -> None:
+    """Create the database and a missing storage root with private permissions."""
     assert not store.path.parent.exists()
     await store.create(ALICE, request_body(clock))
     assert stat.S_IMODE(store.path.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(store.path.stat().st_mode) == 0o600
+
+
+async def test_existing_database_is_secured_without_raw_open(
+    store: ReminderStore,
+    clock: Clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tighten permissions without opening a raw descriptor that could drop SQLite locks."""
+    reminder = await store.create(ALICE, request_body(clock))
+    store.path.chmod(0o644)
+    raw_open = Mock(wraps=os.open)
+    monkeypatch.setattr(os, "open", raw_open)
+
+    assert await store.get(ALICE, reminder.reminder_id) == reminder
+    assert stat.S_IMODE(store.path.stat().st_mode) == 0o600
+    assert not any(call.args[0] == store.path for call in raw_open.call_args_list)
+
+
+async def test_database_path_rejects_symlink(store: ReminderStore, clock: Clock) -> None:
+    """Do not open a database through a symlink, even to a regular file."""
+    store.path.parent.mkdir()
+    target = store.path.with_name("other.sqlite3")
+    target.touch()
+    store.path.symlink_to(target)
+
+    with pytest.raises(OSError, match="Reminder database path must be a regular file"):
+        await store.create(ALICE, request_body(clock))
 
 
 async def test_active_quota_is_atomic_across_connections(store: ReminderStore, clock: Clock) -> None:

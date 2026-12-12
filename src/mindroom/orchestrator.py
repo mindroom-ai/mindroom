@@ -678,6 +678,11 @@ class _MultiAgentOrchestrator:
         """Return the orchestrator-owned monitor of per-user spending budgets."""
         return self._budgets
 
+    @property
+    def reminders(self) -> ReminderRuntimeService:
+        """Return the orchestrator-owned reminder scheduler."""
+        return self._reminders
+
     def running_entity_names(self) -> frozenset[str]:
         """Return the entities whose current bot generation is running."""
         return frozenset(entity_name for entity_name, bot in self.agent_bots.items() if bot.running)

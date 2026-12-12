@@ -155,6 +155,8 @@ async def _create(
     if not await _joined(context, body.room_id):
         return _payload("error", message="You must be joined to the target room.")
     record = await store.create(owner, body)
+    if context.orchestrator is not None:
+        context.orchestrator.reminders.notify_work()
     return _payload("ok", reminder=record.public().model_dump(mode="json", exclude={"note"}))
 
 
@@ -166,13 +168,12 @@ async def _change(
     reminder_id: str,
     params: dict[str, str | bool | None],
 ) -> str:
-    record = await store.get(owner, reminder_id)
-    if not await _joined(context, record.room_id):
-        return _payload("error", message="You must be joined to the target room.")
     if action == "cancel":
         await store.cancel(owner, reminder_id)
         return _payload("ok", reminder_id=reminder_id, cancelled=True)
     record = await store.update(owner, reminder_id, _update_body(params))
+    if context.orchestrator is not None:
+        context.orchestrator.reminders.notify_work()
     return _payload("ok", reminder=record.public().model_dump(mode="json", exclude={"note"}))
 
 

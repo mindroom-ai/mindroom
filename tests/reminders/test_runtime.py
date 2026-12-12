@@ -24,11 +24,12 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.asyncio
 
 
-async def test_exponential_backoff_stops_after_five_attempts(store: ReminderStore, clock: Clock) -> None:
+async def test_exponential_backoff_stops_after_twelve_attempts(store: ReminderStore, clock: Clock) -> None:
     """An unavailable sender is retried on the durable schedule, then leaves the active queue."""
     record = await store.create(ALICE, request_body(clock))
     service = ReminderRuntimeService(store, dict)
-    for attempt, delay in enumerate((5_000, 10_000, 20_000, 40_000, None), start=1):
+    delays = (5_000, 10_000, 20_000, 40_000, 80_000, 160_000, *((300_000,) * 5), None)
+    for attempt, delay in enumerate(delays, start=1):
         assert await service._deliver_due(clock())
         settled = await store.get(ALICE, record.reminder_id)
         assert settled.attempts == attempt
@@ -105,6 +106,7 @@ async def test_orchestrator_starts_reloads_and_stops_the_same_service(
     orch = _MultiAgentOrchestrator(config=config, runtime_paths=paths, api_enabled=api_enabled)
     [service] = [candidate for candidate in orch._services if candidate.name == "reminders"]
     assert isinstance(service, ReminderRuntimeService)
+    assert orch.reminders is service
     if api_enabled:
         assert orch.embedded_runtime().reminders is service
     orch._services = (service,)

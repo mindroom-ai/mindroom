@@ -74,6 +74,7 @@ class _Homeserver:
         self.key_shares: list[dict[str, Any]] = []
         self.puts: list[tuple[str, str, str, dict[str, Any]]] = []
         self.accepted: dict[tuple[str, str], str] = {}
+        self.sync_created_rooms = True
         self.client: MindRoomAsyncClient
         self.bot: SimpleNamespace
 
@@ -97,11 +98,15 @@ class _Homeserver:
             _state("m.room.member", {"membership": "invite", "is_direct": body["is_direct"]}, invited),
             *[_state(event["type"], event["content"]) for event in body["initial_state"]],
         ]
-        # Model the bot's sync of the newly created room and its pending invite.
+        if self.sync_created_rooms:
+            self.sync_dm(room_id, invited)
+        return web.json_response({"room_id": room_id})
+
+    def sync_dm(self, room_id: str, invited: str) -> None:
+        """Model the bot's sync of the newly created room and its pending invite."""
         room = self.client.rooms[room_id] = nio.MatrixRoom(room_id, BOT, encrypted=True)
         room.add_member(BOT, None, None)
         room.add_member(invited, None, None, invited=True)
-        return web.json_response({"room_id": room_id})
 
     async def read_state(self, request: web.Request) -> web.Response:
         room = request.match_info["room"]
@@ -175,18 +180,21 @@ async def _claim(store: ReminderStore, clock: Clock, **props: object) -> Reminde
     return claimed
 
 
+@pytest.mark.parametrize("source", [ROOM, "!" + "a" * 43], ids=["legacy", "v12"])
 async def test_send_replays_the_same_encrypted_transaction_after_crash(
     homeserver: _Homeserver,
     store: ReminderStore,
     clock: Clock,
+    source: str,
 ) -> None:
     """A crash after acceptance never produces a second event, and reminder content cannot dispatch an agent."""
     note = "<b>My note & nothing from the source</b>"
-    first = await _claim(store, clock, note=note, event_id="$with/slash", thread_root_id=EVENT)
+    homeserver.client.rooms[source] = nio.MatrixRoom(source, BOT)
+    first = await _claim(store, clock, room_id=source, note=note, event_id="$with/slash", thread_root_id=EVENT)
     bots = {"helper": homeserver.bot}
     assert await ReminderDelivery(store).send(first, bots) is None
     dm, wire_type, txn, ciphertext = homeserver.puts[0]
-    assert dm != ROOM
+    assert dm != source
     assert wire_type == "m.room.encrypted"
     assert ciphertext["algorithm"] == _ENCRYPTION
     assert "body" not in ciphertext
@@ -206,9 +214,10 @@ async def test_send_replays_the_same_encrypted_transaction_after_crash(
     assert isinstance(decrypted, nio.RoomMessageText)
     content = decrypted.source["content"]
     assert content["msgtype"] == "m.text"
-    assert content["body"].endswith(note)
+    permalink = f"https://matrix.to/#/{source}/$with%2Fslash?via=localhost"
+    assert content["body"] == f"Reminder: {permalink}\n\n{note}"
     assert content["formatted_body"] == (
-        '<p>Reminder: <a href="https://matrix.to/#/!source:localhost/$with%2Fslash">Open message</a></p>'
+        f'<p>Reminder: <a href="{permalink}">Open message</a></p>'
         "<p>&lt;b&gt;My note &amp; nothing from the source&lt;/b&gt;</p>"
     )
     assert content["m.mentions"] == {"user_ids": [ALICE]}
@@ -217,7 +226,7 @@ async def test_send_replays_the_same_encrypted_transaction_after_crash(
     assert content[WAKE_MENTIONED_KEY] is False
     assert content["io.mindroom.reminder"] == {
         "reminder_id": first.reminder_id,
-        "room_id": ROOM,
+        "room_id": source,
         "event_id": "$with/slash",
         "thread_root_id": EVENT,
         "due_at": first.public().model_dump(mode="json")["due_at"],
@@ -232,7 +241,7 @@ async def test_send_replays_the_same_encrypted_transaction_after_crash(
         is EventClass.CONTEXT_ONLY
     )
     assert txn == f"mindroom-reminder-{first.reminder_id}-r{first.revision}"
-    assert ROOM not in homeserver.state_reads
+    assert source not in homeserver.state_reads
     clock.now += LEASE_MS
     retry = await store.claim_due(clock(), "restarted")
     assert retry is not None
@@ -240,6 +249,31 @@ async def test_send_replays_the_same_encrypted_transaction_after_crash(
     assert await ReminderDelivery(store).send(retry, bots) is None
     assert [put[:3] for put in homeserver.puts] == [(dm, wire_type, txn)] * 2
     assert len(homeserver.accepted) == 1
+
+
+async def test_retry_reuses_dm_created_before_sync(homeserver: _Homeserver, store: ReminderStore, clock: Clock) -> None:
+    """A successful createRoom is remembered, but delivery is unpinned until the DM reaches sync."""
+    homeserver.sync_created_rooms = False
+    delivery = ReminderDelivery(store)
+    bots = {"helper": homeserver.bot}
+    claim = await _claim(store, clock)
+    assert claim.lease_token is not None
+    assert await delivery.send(claim, bots) is DeliveryError.DM_UNAVAILABLE
+    dm = await store.dm_room(BOT, ALICE)
+    assert dm is not None
+    assert dm not in homeserver.client.rooms
+    assert (await store.get(ALICE, claim.reminder_id)).delivery_room_id is None
+    assert homeserver.puts == []
+
+    assert await store.mark_retry(claim.reminder_id, claim.lease_token, DeliveryError.DM_UNAVAILABLE, 5_000)
+    homeserver.sync_dm(dm, ALICE)
+    clock.now += 5_000
+    retry = await store.claim_due(clock(), "worker")
+    assert retry is not None
+    assert await delivery.send(retry, bots) is None
+    assert len(homeserver.create_requests) == 1
+    [put] = homeserver.puts
+    assert put[:2] == (dm, "m.room.encrypted")
 
 
 @pytest.mark.parametrize("membership", ["join", "invite"])
