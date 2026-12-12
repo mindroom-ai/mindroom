@@ -106,6 +106,20 @@ def test_room_file_content_is_not_a_reported_error() -> None:
 
 
 @pytest.mark.parametrize(
+    ("name", "writes", "read"),
+    [
+        ("polls", ("create", "edit", "close"), "get"),
+        ("reminders", ("create", "update", "cancel"), "list"),
+    ],
+)
+def test_poll_and_reminder_mutations_are_external_writes(name: str, writes: tuple[str, ...], read: str) -> None:
+    """Only the mutating actions of these mixed dispatchers are external writes."""
+    assert category_for("tool", name, read) == "tool_call"
+    for action in writes:
+        assert category_for("tool", name, action) == "external_write"
+
+
+@pytest.mark.parametrize(
     ("name", "writes", "reads"),
     [
         ("boxd_files", ("create_file", "delete_file"), (None,)),

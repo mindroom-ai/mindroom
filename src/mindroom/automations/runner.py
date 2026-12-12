@@ -464,7 +464,8 @@ class AutomationRunner:
             if isinstance(step, Done):
                 if step.on_loop is not None:
                     step.on_loop()
-                await self._notify(bot, chain, pending.thread_id, step.notice)
+                if await self._notify(bot, chain, pending.thread_id, step.notice) is None:
+                    failed = True
                 for thread_id in step.resolve:
                     await self._tag_thread(bot, chain, thread_id, RESOLVED_THREAD_TAG)
                 return
@@ -540,9 +541,9 @@ class AutomationRunner:
         )
         return room_id == chain.room_id and await self._requester_can_run(config, bot, chain)
 
-    async def _notify(self, bot: AgentBot, chain: _Chain, thread_id: str | None, text: str) -> None:
-        """Post ``text`` as a notice whose mentions no agent acts on, so it starts no run."""
-        await bot.hook_context.send_message(
+    async def _notify(self, bot: AgentBot, chain: _Chain, thread_id: str | None, text: str) -> str | None:
+        """Post a notice without starting a run, and return its event ID if delivered."""
+        return await bot.hook_context.send_message(
             chain.room_id,
             text,
             thread_id,

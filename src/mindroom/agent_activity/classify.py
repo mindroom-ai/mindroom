@@ -119,6 +119,8 @@ _EXTERNAL_WRITE_ACTIONS = {
     "daytona_files": frozenset({"create_file", "delete_file"}),
     "e2b_files": frozenset({"write", "upload"}),
     "matrix_message": frozenset({"send", "edit", "react"}),
+    "polls": frozenset({"create", "edit", "close"}),
+    "reminders": frozenset({"create", "update", "cancel"}),
     "thread_tags": frozenset({"tag", "untag"}),
 }
 # Parse only reserved envelopes from known producers. Raw files, commands, database rows, web content,
@@ -182,7 +184,9 @@ _TAGGED_STATUS_TOOLKITS = frozenset(
         "microsoft_todo",
         "outlook_calendar",
         "outlook_mail",
+        "polls",
         "react",
+        "reminders",
         "report_publishing",
         "room_files",
         "script",

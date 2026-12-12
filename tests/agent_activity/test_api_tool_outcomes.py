@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from base64 import b64decode
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, PropertyMock
@@ -17,7 +17,7 @@ from googleapiclient.errors import HttpError
 from httplib2 import Response
 
 from mindroom.agent_activity.models import now_ms
-from mindroom.custom_tools import matrix_api, matrix_message
+from mindroom.custom_tools import matrix_api, matrix_message, polls
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.custom_tools.filesystem import FilesystemTools
 from mindroom.custom_tools.github import GithubTools
@@ -25,6 +25,10 @@ from mindroom.custom_tools.gmail import GmailTools
 from mindroom.custom_tools.google_calendar import GoogleCalendarTools
 from mindroom.custom_tools.google_docs import GoogleDocsTools
 from mindroom.custom_tools.google_drive import GoogleDriveTools
+from mindroom.custom_tools.poll_snapshot import LoadedPoll
+from mindroom.custom_tools.poll_write import PollPower
+from mindroom.custom_tools.reminders import RemindersTools
+from mindroom.matrix.polls import PollAnswer, PollRelationEvent, PollStart, build_poll_start_content, derive_poll_state
 from mindroom.oauth.providers import OAuthConnectionRequired, oauth_connection_required_payload
 from mindroom.tool_system.google_workspaces import (
     GoogleWorkspaceConfig,
@@ -333,6 +337,77 @@ async def test_rejected_telegram_and_linear_writes_are_filterable_without_provid
         assert detail.json()["redacted_result_preview"] is None
     assert audit.get(q=marker).json()["items"] == []
     assert marker.encode() not in audit.store.path.read_bytes()
+
+
+@pytest.mark.asyncio
+async def test_native_poll_read_write_and_returned_error_in_audit(
+    audit: AuditAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A poll read remains a tool call; a close receipt and a refusal are both writes."""
+    client = AsyncMock(spec=nio.AsyncClient, user_id="@test_polls:localhost")
+    draft = PollStart("Lunch?", (PollAnswer("a", "Soup"), PollAnswer("b", "Salad")))
+    root = PollRelationEvent("$poll", client.user_id, 1, draft.event_type, build_poll_start_content(draft))
+    state = derive_poll_state(root, (), (), (), may_close=lambda _sender: False)
+    snapshot = LoadedPoll(root, state, PollPower({}, frozenset(), 50), closure_complete=True)
+    monkeypatch.setattr(polls, "load_poll", AsyncMock(return_value=snapshot))
+    monkeypatch.setattr(polls, "send_poll_event", AsyncMock(return_value="$closed"))
+    function = toolkit_function(polls.PollsTools(), "polls", registered="polls")
+    assert function is not None
+
+    read, closed, refused = await _run_audited_calls(
+        audit,
+        (function, {"action": "get", "event_id": "$poll"}),
+        (function, {"action": "close", "event_id": "$poll"}),
+        (function, {"action": "close"}),
+        client=client,
+    )
+    assert json.loads(str(read.value))["question"] == "Lunch?"
+    assert json.loads(str(closed.value))["event_id"] == "$closed"
+    assert json.loads(str(refused.value)) == {
+        "tool": "polls",
+        "status": "error",
+        "action": "close",
+        "room_id": ROOM,
+        "message": "event_id must be a Matrix poll start event ID.",
+    }
+    assert [item["tool_name"] for item in audit.get(status="failed").json()["items"]] == ["polls"]
+    [item] = audit.get(category="tool_call").json()["items"]
+    assert (item["tool_name"], item["status"]) == ("polls", "completed")
+    assert {(item["tool_name"], item["status"]) for item in audit.get(category="external_write").json()["items"]} == {
+        ("polls", "completed"),
+        ("polls", "failed"),
+    }
+
+
+@pytest.mark.asyncio
+async def test_native_reminder_read_write_and_returned_error_in_audit(audit: AuditAPI) -> None:
+    """A reminder list remains a tool call; creation and its validation errors are writes."""
+    client = AsyncMock(spec=nio.AsyncClient, user_id="@test_reminders:localhost", rooms={})
+    client.list_direct_rooms.return_value = nio.DirectRoomsErrorResponse("Missing", "M_NOT_FOUND")
+    client.room_get_state.return_value = nio.RoomGetStateResponse([], ROOM)
+    function = toolkit_function(RemindersTools(), "reminders", registered="reminders")
+    assert function is not None
+    due = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+
+    created, read, refused = await _run_audited_calls(
+        audit,
+        (function, {"action": "create", "event_id": "$source", "due_at": due}),
+        (function, {"action": "list"}),
+        (function, {"action": "create"}),
+        client=client,
+    )
+    reminder = json.loads(str(created.value))["reminder"]
+    assert json.loads(str(read.value))["items"] == [reminder]
+    error = json.loads(str(refused.value))
+    assert (error["tool"], error["status"]) == ("reminders", "error")
+    assert [item["tool_name"] for item in audit.get(status="failed").json()["items"]] == ["reminders"]
+    [item] = audit.get(category="tool_call").json()["items"]
+    assert (item["tool_name"], item["status"]) == ("reminders", "completed")
+    assert {(item["tool_name"], item["status"]) for item in audit.get(category="external_write").json()["items"]} == {
+        ("reminders", "completed"),
+        ("reminders", "failed"),
+    }
 
 
 @pytest.mark.asyncio

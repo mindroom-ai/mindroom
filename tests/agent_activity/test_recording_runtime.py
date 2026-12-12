@@ -265,6 +265,29 @@ async def test_automation_records_agent_outcome_and_follow_up_post_failure(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("notice_event_id", "expected"), [(None, "failed"), ("$notice", "completed")])
+async def test_automation_audit_records_final_notice_delivery(
+    tmp_path: Path,
+    notice_event_id: str | None,
+    expected: str,
+) -> None:
+    """A successful response still fails the audit run if its final notice cannot post."""
+    paths, config = runtime_paths_for(tmp_path), activity_config()
+    sender = AsyncMock(side_effect=["$prompt", notice_event_id])
+    bot = Mock(client=None, hook_context=Mock(send_message=sender))
+    runner = AutomationRunner(paths, lambda: config, lambda _name: bot, lambda _name: None, AgentReplyMembershipIndex())
+    chain = _Chain("helper:check", ("helper", None), None, PluginAutomation(name="check", cron="0 0 * * *"), ROOM)
+    ask = Ask("Review notes", new_thread=False, then=lambda *_args: Done("Finished"))
+    async with recording(paths.storage_root) as recorder:
+        assert await runner._post(config, bot, chain, "$thread", ask, timedelta(0))
+        runner.response_finished(["$prompt"], succeeded=True)
+        assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS)
+    assert sender.await_count == 2
+    [row] = await recorder.store.read("1", (), 2)
+    assert (row.detail.event_id, row.detail.status) == ("$prompt", expected)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("delivered", [False, True], ids=["during-send", "after-send"])
 async def test_automation_shutdown_joins_initial_firing(
     tmp_path: Path,
