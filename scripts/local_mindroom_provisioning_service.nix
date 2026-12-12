@@ -43,6 +43,12 @@ in
       description = "Optional local Matrix room ID (!...) or local room alias (#local:server) required for OpenID provisioning access.";
     };
 
+    desktopPairingGrantsFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Absolute path outside the Nix store to a private operator-managed JSON file of desktop pairing grants; null grants none.";
+    };
+
     matrixRegistrationTokenFile = lib.mkOption {
       type = lib.types.str;
       description = "File containing the Matrix registration token.";
@@ -143,6 +149,8 @@ in
         MATRIX_SERVER_NAME = cfg.matrixServerName;
       } // lib.optionalAttrs (cfg.requiredRoom != null) {
         MINDROOM_PROVISIONING_REQUIRED_ROOM = cfg.requiredRoom;
+      } // lib.optionalAttrs (cfg.desktopPairingGrantsFile != null) {
+        MINDROOM_PROVISIONING_DESKTOP_PAIRING_GRANTS_FILE = cfg.desktopPairingGrantsFile;
       } // lib.optionalAttrs (cfg.approveUrl != null) {
         MINDROOM_PROVISIONING_APPROVE_URL = cfg.approveUrl;
       } // lib.optionalAttrs (cfg.googleOAuthClientId != null) {

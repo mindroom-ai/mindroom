@@ -100,6 +100,17 @@ connection to register anywhere in the ``mindroom_*`` username space, so exempt
 only installs you fully control. The OpenID-authenticated ownership check is
 narrower: only an active namespaced connection confers ownership of names in
 its claimed namespace, and the bare ``mindroom_router`` is never reported.
+
+Desktop pairing grants: optionally set ``MINDROOM_PROVISIONING_DESKTOP_PAIRING_GRANTS_FILE``
+(``desktopPairingGrantsFile`` on NixOS) to a private JSON file such as
+``{"@alice:example.org": ["@mindroom_lark:example.org"]}``.
+Keep the file in an operator-controlled directory outside the Nix store, readable only by the service and trusted operators.
+List only same-server human accounts and exact plain agent accounts you control and approve for them.
+The grants are visible only to the named human in ``GET /v1/local-mindroom/connections``, even without a paired install.
+Names ending in claimed or generated-looking namespace suffixes are not offered.
+They do not confer agent ownership or change registration or runtime access policy.
+An unset path grants nothing; an invalid file prevents startup.
+Remove an entry and restart the service to stop offering that pairing; this does not unpair an already paired desktop.
 """
 
 from __future__ import annotations
@@ -116,7 +127,7 @@ import secrets
 import sqlite3
 import time
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
@@ -150,6 +161,8 @@ NAMESPACE_LENGTH = 8
 _PROVISIONED_NAMESPACE_RE = re.compile(rf"(?:[{re.escape(NAMESPACE_ALPHABET)}]{{{NAMESPACE_LENGTH}}}|[0-9a-f]{{8}})")
 MANAGED_AGENT_USERNAME_PREFIX = "mindroom_"
 MATRIX_LOCALPART_RE = re.compile(r"\A[-a-z0-9._=/+]+\Z")
+_DESKTOP_PAIRING_GRANTS_FILE_ENV = "MINDROOM_PROVISIONING_DESKTOP_PAIRING_GRANTS_FILE"
+_DESKTOP_PAIRING_AGENT_RE = re.compile(rf"{MANAGED_AGENT_USERNAME_PREFIX}[a-z0-9_]{{1,128}}")
 # The local MindRoom client (src/mindroom/matrix/provisioning.py) classifies
 # register-agent and heartbeat errors by these exact strings; a contract test keeps the two sides in sync.
 CONNECTION_REVOKED_DETAIL = "Connection revoked"
@@ -228,6 +241,7 @@ class ServiceConfig:
     forwarded_allow_ips: tuple[str, ...] = DEFAULT_FORWARDED_ALLOW_IPS
     required_room: str | None = None
     matrix_homeserver_api_url: str | None = None
+    desktop_pairing_grants: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     @property
     def homeserver_api_url(self) -> str:
@@ -298,9 +312,10 @@ class LocalConnectionOut(BaseModel):
 
 
 class ConnectionsResponse(BaseModel):
-    """List of user-owned local connections."""
+    """User-owned local connections and operator-approved desktop pairing grants."""
 
     connections: list[LocalConnectionOut]
+    desktop_pairing_grants: list[str] = Field(default_factory=list)
 
 
 class CheckAgentsRequest(BaseModel):
@@ -538,6 +553,45 @@ def _parse_required_room(raw: str | None, *, matrix_server_name: str) -> str | N
     raise ValueError(msg)
 
 
+def _grant_localpart(user_id: object, matrix_server_name: str) -> str:
+    """Read an exact canonical MXID on the configured server, without normalizing it."""
+    if isinstance(user_id, str) and user_id.startswith("@"):
+        localpart, sep, server = user_id[1:].partition(":")
+        if sep and server == matrix_server_name and MATRIX_LOCALPART_RE.fullmatch(localpart) and len(user_id) <= 255:
+            return localpart
+    msg = f"{_DESKTOP_PAIRING_GRANTS_FILE_ENV} requires canonical Matrix user IDs on the configured server"
+    raise ValueError(msg)
+
+
+def _read_desktop_pairing_grants(raw: str | None, *, matrix_server_name: str) -> dict[str, tuple[str, ...]]:
+    """Load and validate the operator's private mapping of human to agent MXIDs."""
+    if not raw or not raw.strip():
+        return {}
+    try:
+        data = json.loads(Path(raw.strip()).expanduser().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        msg = f"{_DESKTOP_PAIRING_GRANTS_FILE_ENV} must point to a readable JSON file"
+        raise ValueError(msg) from None
+
+    human_mapping_error = f"{_DESKTOP_PAIRING_GRANTS_FILE_ENV} must map human MXIDs to arrays of agent MXIDs"
+    if not isinstance(data, dict):
+        raise ValueError(human_mapping_error)  # noqa: TRY004 - malformed file contents, not an argument type error
+    grants: dict[str, tuple[str, ...]] = {}
+    for human_id, agent_ids in data.items():
+        human = _grant_localpart(human_id, matrix_server_name)
+        if human.startswith(MANAGED_AGENT_USERNAME_PREFIX) or not isinstance(agent_ids, list):
+            raise ValueError(human_mapping_error)
+        for agent_id in agent_ids:
+            localpart = _grant_localpart(agent_id, matrix_server_name)
+            if localpart == f"{MANAGED_AGENT_USERNAME_PREFIX}router" or not _DESKTOP_PAIRING_AGENT_RE.fullmatch(
+                localpart,
+            ):
+                msg = f"{_DESKTOP_PAIRING_GRANTS_FILE_ENV} requires managed agent MXIDs other than the router"
+                raise ValueError(msg)
+        grants[human_id] = tuple(dict.fromkeys(agent_ids))
+    return grants
+
+
 def _load_service_config_from_env() -> ServiceConfig:
     raw_matrix_homeserver = os.getenv("MATRIX_HOMESERVER", "https://mindroom.chat").strip()
     if not raw_matrix_homeserver:
@@ -617,6 +671,10 @@ def _load_service_config_from_env() -> ServiceConfig:
         forwarded_allow_ips=forwarded_allow_ips,
         required_room=required_room,
         matrix_homeserver_api_url=matrix_homeserver_api_url,
+        desktop_pairing_grants=_read_desktop_pairing_grants(
+            os.getenv(_DESKTOP_PAIRING_GRANTS_FILE_ENV),
+            matrix_server_name=matrix_server_name,
+        ),
     )
 
 
@@ -868,6 +926,13 @@ def _is_managed_agent_username_for_namespace(username: str, namespace: str) -> b
         and username.endswith(suffix)
         and len(username) > len(MANAGED_AGENT_USERNAME_PREFIX) + len(suffix)
     )
+
+
+def _has_provisioned_namespace_suffix(username: str, claimed_namespaces: set[str]) -> bool:
+    """Exclude claimed and generated-looking suffixes when treating a managed username as plain."""
+    _, separator, tail = username.removeprefix(MANAGED_AGENT_USERNAME_PREFIX).rpartition("_")
+    # Connections evicted before the ledger was added left no claims to backfill.
+    return bool(separator) and (tail in claimed_namespaces or _PROVISIONED_NAMESPACE_RE.fullmatch(tail) is not None)
 
 
 def _is_username_permitted_for_connection(username: str, namespace: str) -> bool:
@@ -1347,14 +1412,20 @@ async def poll_device_pair(
 async def list_connections(
     response: Response,
     user_id: Annotated[str, Depends(_verify_openid_user)],
+    config: Annotated[ServiceConfig, Depends(_service_config_from_request)],
     state: Annotated[ProvisioningState, Depends(_runtime_state_from_request)],
 ) -> ConnectionsResponse:
-    """List local client connections owned by the authenticated Matrix user."""
+    """List local connections and desktop pairing grants for the authenticated Matrix user."""
     async with state.lock:
         _enforce_rate_limit_unlocked(state, key=f"connections:list:{user_id}", limit=60, window_seconds=60)
         connections = [_serialize_connection(c) for c in state.connections.values() if c.user_id == user_id]
+        grants = [
+            agent_id
+            for agent_id in config.desktop_pairing_grants.get(user_id, ())
+            if not _has_provisioned_namespace_suffix(agent_id[1:].partition(":")[0], state.claimed_namespaces)
+        ]
     response.headers["Cache-Control"] = "private, no-store"
-    return ConnectionsResponse(connections=connections)
+    return ConnectionsResponse(connections=connections, desktop_pairing_grants=grants)
 
 
 @router.post("/v1/local-mindroom/check-agents", response_model=CheckAgentsResponse)
@@ -1383,15 +1454,9 @@ async def check_agents(
             rest = lower[len(MANAGED_AGENT_USERNAME_PREFIX) :]
             if not rest or rest == "router":
                 continue
-            if any(_is_managed_agent_username_for_namespace(lower, ns) for ns in namespaces):
-                owned_usernames.append(lower)
-            elif exempt:
-                _, separator, tail = rest.rpartition("_")
-                # Connections evicted before the ledger was added left no claims to backfill.
-                if separator and (
-                    tail in state.claimed_namespaces or _PROVISIONED_NAMESPACE_RE.fullmatch(tail) is not None
-                ):
-                    continue
+            if any(_is_managed_agent_username_for_namespace(lower, ns) for ns in namespaces) or (
+                exempt and not _has_provisioned_namespace_suffix(lower, state.claimed_namespaces)
+            ):
                 owned_usernames.append(lower)
 
     response.headers["Cache-Control"] = "private, no-store"
