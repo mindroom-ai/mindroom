@@ -10608,7 +10608,6 @@ path = "mindroom.tool_system.tool_hooks"
 depends_on = [
     "mindroom.agent_activity.models",
     "mindroom.agent_activity.recorder",
-    "mindroom.tool_system.events",
     "mindroom.ai_policy",
     "mindroom.config.resolution",
     "mindroom.tool_system.declarations",
@@ -10619,6 +10618,7 @@ depends_on = [
     "mindroom.tool_jobs.execution_authority",
     "mindroom.tool_system.call_record",
     "mindroom.tool_system.plugins",
+    "mindroom.tool_system.registry",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.tool_calls",
     "mindroom.tool_system.tool_environment",
@@ -17946,7 +17946,6 @@ depends_on = [
 [[modules]]
 path = "mindroom.reactive_triggers.dispatch"
 depends_on = [
-    "mindroom.agent_activity.recorder",
     "mindroom.config.triggers",
     "mindroom.constants",
     "mindroom.matrix_content_keys",
@@ -18067,6 +18066,7 @@ visibility = ["mindroom.reactive_triggers.service"]
 [[modules]]
 path = "mindroom.reactive_triggers.service"
 depends_on = [
+    "mindroom.agent_activity.recorder",
     "mindroom.event_journal",
     "mindroom.matrix.agent_authored",
     "mindroom.matrix.conversation_reads",

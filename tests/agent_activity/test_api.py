@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
+from unittest.mock import AsyncMock, MagicMock, PropertyMock
 
+import nio
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
 
@@ -16,31 +21,44 @@ from mindroom.agent_activity.recorder import ActivityContext, AgentActivityRecor
 from mindroom.agent_activity.store import ActivityStore
 from mindroom.api import main
 from mindroom.api.app_state import app_state
-from mindroom.api.client_api import create_client_api_app
+from mindroom.api.client_api import create_client_api_app, install_client_api_routes
 from mindroom.api.client_sessions import client_session_store
 from mindroom.config.generated_agents import GeneratedAgentInfo
 from mindroom.config.main import Config
 from mindroom.config.personal_agents import PersonalAgentRoster, PersonalAgentRosterEntry
 from mindroom.constants import ROUTER_AGENT_NAME, resolve_runtime_paths
+from mindroom.custom_tools import matrix_api, matrix_message
+from mindroom.custom_tools.github import GithubTools
 from mindroom.entity_resolution import current_entity_id, persist_offline_entity_accounts
 from mindroom.event_journal.store import EventJournalStore
-from mindroom.matrix.history_visibility import RoomHistory
+from mindroom.matrix.history_visibility import RoomHistory, read_room_history
+from mindroom.message_target import MessageTarget
+from mindroom.oauth.providers import OAuthConnectionRequired, oauth_connection_required_payload
 from mindroom.personal_agents import _write_personal_agent_roster
 from mindroom.tool_system.events import tool_args_chat_preview
+from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
+from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.tool_function import ToolValue
+from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
+from mindroom.tool_system.toolkits import adapt_callable, toolkit_function
 from tests.agent_activity.helpers import ALIAS, ALICE, BOB, ROOM, action
 from tests.api.conftest import publish_api_config
+from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.runtime_fakes import bind_test_embedded_runtime
+from tests.runtime_fixture_helpers import make_relation_lookup
 from tests.support.matrix_http import matrix_http_client, matrix_identity
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
 
-    from fastapi import FastAPI
     from httpx import Response
 
     from mindroom.bot import AgentBot
     from mindroom.constants import RuntimePaths
+    from mindroom.tool_system.invocation import CallResult
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.tool_system.tool_function import ToolFunction
 
 _PATH = "/api/audit/agent-actions"
 _ORIGIN = "https://chat.example.org"
@@ -57,6 +75,7 @@ class AuditAPI:
     paths: RuntimePaths
     store: ActivityStore
     config: Config
+    https_app: FastAPI
     olm_app: FastAPI
     member_rooms: dict[str, set[str]]
     history: dict[str, RoomHistory | Exception | None]
@@ -69,9 +88,8 @@ class AuditAPI:
 
 
 @pytest.fixture
-def audit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AuditAPI:
+def audit(tmp_path: Path) -> AuditAPI:
     """Bind the real router and client auth to independent test runtime state."""
-    monkeypatch.setattr(main.app.state, "mindroom_app_state", None, raising=False)
     paths = resolve_runtime_paths(
         config_path=tmp_path / "config.yaml",
         storage_path=tmp_path / "storage",
@@ -81,7 +99,10 @@ def audit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AuditAPI:
             "MINDROOM_COMPUTER_ALLOWED_ORIGINS": f'["{_ORIGIN}"]',
         },
     )
-    main.initialize_api_app(main.app, paths)
+    https_app = FastAPI()
+    main.initialize_api_app(https_app, paths)
+    main._add_dashboard_cors_middleware(https_app, paths)
+    install_client_api_routes(https_app, include_websockets=True)
     config = Config.model_validate(
         {
             "agents": {
@@ -99,15 +120,16 @@ def audit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AuditAPI:
         added_agents_section=False,
     )
     persist_offline_entity_accounts(config, paths)
-    publish_api_config(main.app, config)
+    publish_api_config(https_app, config)
     store = ActivityStore(paths.storage_root / "tracking" / "agent_activity.sqlite")
     store.initialize()
-    bind_test_embedded_runtime(main.app, activity_store=store)
+    bind_test_embedded_runtime(https_app, activity_store=store)
     api = AuditAPI(
         paths,
         store,
         config,
-        create_client_api_app(main.app),
+        https_app,
+        create_client_api_app(https_app),
         {ROOM: {ALICE, ALIAS, BOB}, _OTHER: {ALICE, BOB}, _NONMEMBER: {BOB}},
         {},
         [],
@@ -124,7 +146,7 @@ def audit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AuditAPI:
             raise answer
         return answer
 
-    state = app_state(main.app)
+    state = app_state(https_app)
     state.room_bots = {
         "helper": cast(
             "AgentBot",
@@ -139,12 +161,193 @@ def audit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AuditAPI:
     return api
 
 
+async def _run_audited_calls(
+    audit: AuditAPI,
+    *calls: tuple[ToolFunction, dict[str, object]],
+    client: nio.AsyncClient | None = None,
+) -> list[CallResult]:
+    bind_test_embedded_runtime(
+        audit.https_app,
+        activity_store=audit.store,
+        redacted_event_ids=AsyncMock(return_value=set()),
+    )
+    context = make_test_tool_runtime_context(
+        agent_name="helper",
+        target=MessageTarget(ROOM, None, None, "$request", "session"),
+        requester_id=ALICE,
+        client=AsyncMock() if client is None else client,
+        config=audit.config,
+        runtime_paths=audit.paths,
+        conversation_reader=AsyncMock(),
+        relations=make_relation_lookup(),
+    )
+    recorder = AgentActivityRecorder(audit.paths.storage_root)
+    await recorder.start()
+    try:
+        with tool_runtime_context(context):
+            return [
+                await run_tool_call(
+                    function,
+                    arguments,
+                    ToolCallContext(run_id="run", session_id="session", call_id=str(index), user_id=ALICE),
+                    middleware=[build_tool_hook_middleware(context.hooks, audit.config, audit.paths)],
+                )
+                for index, (function, arguments) in enumerate(calls)
+            ]
+    finally:
+        await recorder.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("form", ["exception", "mapping", "json", "tool_value"])
+async def test_oauth_connection_prompt_is_not_persisted_or_returned_by_audit(audit: AuditAPI, form: str) -> None:
+    """Even shared-agent rows can show only a fixed diagnostic, never the connection link."""
+    marker = "fixture-link-marker"
+    link = f"https://example.org/connect?example={marker}"
+
+    async def connect_service() -> object:
+        prompt = OAuthConnectionRequired(f"Open {link}", connect_url=link)
+        if form == "exception":
+            raise prompt
+        payload = oauth_connection_required_payload(prompt)
+        if form == "mapping":
+            return payload
+        encoded = json.dumps(payload)
+        return ToolValue(content=encoded) if form == "tool_value" else encoded
+
+    [result] = await _run_audited_calls(audit, (adapt_callable(connect_service), {}))
+    assert result.status == "connection_required"
+    assert marker in str(result.value)
+    [item] = audit.get(user=BOB).json()["items"]
+    detail = audit.get(f"/{item['action_id']}", user=BOB)
+    assert detail.status_code == 200
+    assert detail.json()["status"] == "failed"
+    assert detail.json()["redacted_error_preview"] == "OAuth connection required"
+    assert marker not in detail.text
+    assert marker.encode() not in audit.store.path.read_bytes()
+
+
+@pytest.mark.asyncio
+async def test_cross_room_tool_previews_do_not_follow_invocation_room_acl(
+    audit: AuditAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The requester can fetch the other room's event; a peer in the invocation room cannot see it in audit."""
+    marker = "fixture-other-room-content"
+    event_id = "$target"
+
+    async def room_access(context: ToolRuntimeContext, room_id: str) -> bool:
+        assert context.requester_id == ALICE
+        return ALICE in audit.member_rooms[room_id]
+
+    audit.member_rooms[_OTHER].remove(BOB)
+    monkeypatch.setattr(matrix_api, "room_access_allowed", room_access)
+    client = AsyncMock()
+    client.room_get_state.return_value = nio.RoomGetStateResponse(
+        [{"type": "m.room.create", "state_key": "", "content": {}}],
+        _OTHER,
+    )
+    client.room_get_event.return_value = nio.RoomGetEventResponse.from_dict(
+        {
+            "type": "m.room.message",
+            "room_id": _OTHER,
+            "event_id": event_id,
+            "sender": ALICE,
+            "origin_server_ts": now_ms(),
+            "content": {"msgtype": "m.text", "body": marker},
+        },
+    )
+    function = toolkit_function(matrix_api.MatrixApiTools(), "matrix_api_read", registered="matrix_api")
+    assert function is not None
+    [result] = await _run_audited_calls(
+        audit,
+        (function, {"action": "get_event", "room_id": _OTHER, "event_id": event_id}),
+        client=client,
+    )
+    client.room_get_event.assert_awaited_once_with(_OTHER, event_id)
+    assert result.status == "ok"
+    assert marker in str(result.value)
+    [item] = audit.get(user=BOB, room_id=ROOM).json()["items"]
+    assert item["redacted_args_preview"] is None
+    detail = audit.get(f"/{item['action_id']}", user=BOB)
+    assert detail.status_code == 200
+    assert detail.json()["redacted_result_preview"] is None
+    assert all(value not in detail.text for value in (_OTHER, event_id, marker))
+    assert audit.get(user=BOB, q=event_id).json()["items"] == []
+    assert marker.encode() not in audit.store.path.read_bytes()
+
+
+@pytest.mark.asyncio
+async def test_native_tool_categories_and_refused_write_in_audit(
+    audit: AuditAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The category filter separates reads and writes; native errors do not reinterpret plugin results."""
+    github = GithubTools(runtime_paths=audit.paths, credentials_manager=MagicMock(), worker_target=None)
+    monkeypatch.setattr(github, "_ensure_authenticated", MagicMock())
+    github_client = MagicMock()
+    monkeypatch.setattr(GithubTools, "g", PropertyMock(return_value=github_client))
+    create_issue = github_client.get_repo.return_value.create_issue
+    create_issue.return_value = SimpleNamespace(
+        id=1,
+        number=2,
+        title="Notes",
+        body=None,
+        html_url="https://example.org/2",
+        state="open",
+        created_at=datetime.now(UTC),
+        user=SimpleNamespace(login="alice"),
+    )
+    native_write = toolkit_function(github, "github_write_issues", registered="github")
+    messages = matrix_message.MatrixMessageTools()
+    monkeypatch.setattr(messages, "_dispatch_action", AsyncMock(return_value='{"status":"ok","tool":"matrix_message"}'))
+    monkeypatch.setattr(matrix_message, "room_access_allowed", AsyncMock(return_value=True))
+    mixed = toolkit_function(messages, "matrix_message", registered="matrix_message")
+    monkeypatch.setattr(matrix_api, "room_access_allowed", AsyncMock(return_value=False))
+    refused = toolkit_function(matrix_api.MatrixApiTools(), "matrix_api_write", registered="matrix_api")
+
+    async def plugin() -> str:
+        return '{"status":"error","tool":"matrix_api"}'
+
+    assert native_write is not None
+    assert mixed is not None
+    assert refused is not None
+    results = await _run_audited_calls(
+        audit,
+        (native_write, {"action": "create_issue", "repo_name": "example/repo", "title": "Notes"}),
+        (mixed, {"action": "read"}),
+        (mixed, {"action": "send", "message": "test"}),
+        (refused, {"action": "send_event", "room_id": _NONMEMBER, "event_type": "m.room.message", "content": {}}),
+        (replace(adapt_callable(plugin), registered_toolkit="example_plugin"), {}),
+    )
+    create_issue.assert_called_once_with(title="Notes")
+    assert json.loads(str(results[3].value))["status"] == "error"
+    writes = audit.get(category="external_write").json()["items"]
+    assert {item["tool_name"]: item["status"] for item in writes} == {
+        "github_write_issues": "completed",
+        "matrix_message": "completed",
+        "matrix_api_write": "failed",
+    }
+    reads = audit.get(category="tool_call").json()["items"]
+    assert {item["tool_name"]: item["status"] for item in reads} == {
+        "matrix_message": "completed",
+        "plugin": "completed",
+    }
+    failed = next(item for item in writes if item["tool_name"] == "matrix_api_write")
+    detail = audit.get(f"/{failed['action_id']}").json()
+    assert detail["redacted_error_preview"] == "Tool reported an error"
+    assert detail["redacted_result_preview"] is None
+
+
 def test_both_transports_admit_only_client_sessions_and_never_cache(audit: AuditAPI) -> None:
     """Browser origins and server-verified Matrix identities both use the two-route client API."""
     record = action("visible")
     audit.store.write([record])
-    https = TestClient(main.app, base_url="https://mindroom.example.org")
-    headers = {"Origin": _ORIGIN, "Authorization": f"Bearer {client_session_store(main.app).create(ALICE).token}"}
+    https = TestClient(audit.https_app, base_url="https://mindroom.example.org")
+    headers = {
+        "Origin": _ORIGIN,
+        "Authorization": f"Bearer {client_session_store(audit.https_app).create(ALICE).token}",
+    }
     for suffix in ("", f"/{record.detail.action_id}"):
         direct = https.get(_PATH + suffix, headers=headers)
         matrix = audit.get(suffix)
@@ -280,12 +483,44 @@ def test_membership_history_and_missing_details_fail_closed(audit: AuditAPI) -> 
         audit.history[ROOM] = unavailable
         assert not audit.get().json()["items"]
         assert audit.get(f"/{fresh.detail.action_id}").status_code == 404
-    state = app_state(main.app)
+    state = app_state(audit.https_app)
     state.room_history = None
     assert not audit.get().json()["items"]
     state.room_members = None
     for resp in (audit.get(), audit.get(room_id=_NONMEMBER), audit.get(f"/{fresh.detail.action_id}")):
         assert resp.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_policy_relaxation_does_not_reveal_actions_at_or_before_the_change(audit: AuditAPI) -> None:
+    """A viewer who joined after the switch to shared history sees only actions after the policy event."""
+    change = now_ms() - 2000
+    client = AsyncMock()
+    client.room_get_state.return_value = nio.RoomGetStateResponse(
+        [
+            {
+                "type": "m.room.history_visibility",
+                "state_key": "",
+                "origin_server_ts": change,
+                "content": {"history_visibility": "shared"},
+            },
+            {
+                "type": "m.room.member",
+                "state_key": ALICE,
+                "origin_server_ts": change + 1000,
+                "content": {"membership": "join"},
+            },
+        ],
+        ROOM,
+    )
+    audit.history[ROOM] = await read_room_history(client, ROOM, ALICE)
+    old, tie, new = [action(str(stamp), timestamp=stamp) for stamp in (change - 1, change, change + 1)]
+    audit.store.write([old, tie, new])
+    for params in ({}, {"room_id": ROOM}):
+        assert [item["action_id"] for item in audit.get(**params).json()["items"]] == [new.detail.action_id]
+    for row in (old, tie):
+        assert audit.get(f"/{row.detail.action_id}").status_code == 404
+    assert audit.get(f"/{new.detail.action_id}").status_code == 200
 
 
 def test_live_owner_and_private_scope_prefilters_hide_rows_before_membership_probes(audit: AuditAPI) -> None:
@@ -377,12 +612,12 @@ async def test_journal_redaction_masks_event_and_thread_without_a_search_oracle(
                 ("helper", _OTHER, "$public"),
             ),
         )
-        state = app_state(main.app)
+        state = app_state(audit.https_app)
         assert state.embedded is not None
         state.embedded = replace(state.embedded, redacted_event_ids=redactions)
-        headers = {"Authorization": f"Bearer {client_session_store(main.app).create(ALICE).token}"}
+        headers = {"Authorization": f"Bearer {client_session_store(audit.https_app).create(ALICE).token}"}
         async with AsyncClient(
-            transport=ASGITransport(app=main.app),
+            transport=ASGITransport(app=audit.https_app),
             base_url="https://mindroom.example.org",
             headers=headers,
         ) as client:

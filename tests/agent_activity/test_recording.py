@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import time
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from mindroom.agent_activity.classify import action_id
 from mindroom.agent_activity.recorder import AgentActivityRecorder
+from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.config.generated_agents import GeneratedAgentInfo
 from mindroom.config.main import Config
 from mindroom.custom_tools import matrix_user_writes
@@ -21,6 +23,15 @@ from mindroom.event_journal.approval_calls import CallKey
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.message_target import MessageTarget
 from mindroom.orchestrator import _MultiAgentOrchestrator
+from mindroom.reactive_triggers import dispatch
+from mindroom.reactive_triggers.models import (
+    ReactiveTriggerRecord,
+    RoomMessageSourceSpec,
+    TriggerEvent,
+    TriggerTargetSpec,
+)
+from mindroom.reactive_triggers.service import ReactiveTriggerService
+from mindroom.reactive_triggers.store import ReactiveTriggerStore
 from mindroom.scheduling import executor as scheduling_executor
 from mindroom.scheduling.executor import ScheduledWorkflowOutcome
 from mindroom.scheduling.tasks import ScheduledWorkflow
@@ -183,7 +194,8 @@ async def test_tool_bridge_records_actual_outcomes_and_deduplicates_matrix_user_
     assert len(records) == 3
     actions = {record.detail.tool_name: record.detail for record in records}
     assert actions["read_notes"].status == "completed"
-    assert "fixture-auth" not in actions["read_notes"].model_dump_json()
+    assert actions["read_notes"].redacted_args_preview is None
+    assert actions["read_notes"].redacted_result_preview is None
     assert actions["fail"].status == "failed"
     assert actions["fail"].redacted_error_preview == "ValueError"
     sent = actions["matrix_user_write"]
@@ -265,3 +277,76 @@ async def test_record_schedules_on_settlement_and_not_on_retry(tmp_path: Path, m
     assert all(row.category == "schedule" and row.agent_name == "helper" for row in rows)
     assert next(row.event_id for row in rows if row.status == "completed") == "$trigger"
     assert all("Fixture" not in row.model_dump_json() for row in rows)
+
+
+@pytest.mark.asyncio
+async def test_reactive_trigger_records_only_after_delivery_retries_are_exhausted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The audit follows the firing ledger, not a single Matrix send attempt."""
+    paths, config = runtime_paths_for(tmp_path), _config()
+    persist_offline_entity_accounts(config, paths)
+    store = ReactiveTriggerStore(paths)
+    now = time.time()
+    rule = store.create_trigger(
+        ReactiveTriggerRecord(
+            trigger_id="test_retry",
+            owner_user_id=ALICE,
+            source=RoomMessageSourceSpec(room_id=ROOM),
+            target=TriggerTargetSpec(agent="helper", room_id=ROOM, thread_id="origin", prompt="A room message"),
+            created_at=now,
+            updated_at=now,
+        ),
+    )
+    event = TriggerEvent(
+        source_type="room_message",
+        source_id=ROOM,
+        event_id="$source",
+        thread_id="$thread",
+        room_id=ROOM,
+        kind="message",
+        timestamp=now,
+    )
+    assert store.enqueue_firing(rule.trigger_id, event.event_id, event)
+    [pending] = store.list_due_firings()
+    assert store.claim_firing(pending.id) == "claimed"
+    bot = Mock(client=AsyncMock())
+    service = ReactiveTriggerService(
+        runtime_paths=paths,
+        config_provider=lambda: config,
+        bots=lambda: {"helper": bot},
+        memberships=AgentReplyMembershipIndex(),
+        store=store,
+    )
+    monkeypatch.setattr(dispatch, "_check_dispatch_preconditions", AsyncMock(return_value=None))
+    monkeypatch.setattr(dispatch, "_latest_thread_event_id", AsyncMock(return_value="$thread"))
+    send = AsyncMock(return_value=None)
+    monkeypatch.setattr(dispatch, "send_matrix_message", send)
+    recorder = AgentActivityRecorder(paths.storage_root)
+    enqueue = Mock(wraps=recorder.enqueue)
+    monkeypatch.setattr(recorder, "enqueue", enqueue)
+    await recorder.start()
+    try:
+        for attempt in range(1, 6):
+            firing = store._get_firing(pending.id)
+            assert firing is not None
+            assert firing.status == "claimed"
+            await service._process_firing(firing)
+            settled = store._get_firing(pending.id)
+            assert settled is not None
+            assert settled.error_message == "matrix_send_failed"
+            assert settled.attempt_count == attempt
+            if attempt < 5:
+                assert settled.status == "claimed"
+                enqueue.assert_not_called()
+        assert settled.status == "failed"
+        enqueue.assert_called_once()
+    finally:
+        await recorder.stop()
+    [row] = await recorder.store.read("1", (), 5)
+    transactions = {call.kwargs["transaction_id"] for call in send.await_args_list}
+    assert send.await_count == 5
+    [transaction] = transactions
+    assert row.detail.action_id == action_id("reactive_trigger", transaction)
+    assert (row.detail.status, row.detail.room_id, row.detail.thread_id) == ("failed", ROOM, "$thread")

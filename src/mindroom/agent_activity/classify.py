@@ -36,17 +36,33 @@ _NAMESPACES = {
 # Do not infer a write from a plugin's choice of suffix, or treat an entire read/write toolkit as writes.
 _EXTERNAL_WRITES = frozenset(
     {
+        "matrix_api_write",
         "matrix_user_write",
-        "matrix_message",
-        "slack_write",
-        "gmail_write",
+        "matrix_voice_message",
+        "slack_send",
+        "slack_manage",
+        "gmail_draft",
+        "gmail_send",
+        "gmail_send_to_self",
+        "gmail_manage",
+        "gmail_filters",
         "google_drive_write",
+        "google_docs_write",
+        "google_sheets_write",
+        "google_tasks_write",
         "microsoft_files_write",
-        "outlook_mail_write",
-        "github_write",
+        "microsoft_onenote_write",
+        "microsoft_sharepoint_write",
+        "microsoft_teams_send",
+        "microsoft_todo_write",
+        "outlook_mail_create_draft",
+        "outlook_mail_send_message",
+        "outlook_mail_manage",
+        "github_write_issues",
+        "github_write_pr",
+        "github_write_repo",
         "jira_write",
         "confluence_write",
-        "matrix_api_write",
         "email_invite_write",
         "google_calendar_write",
         "outlook_calendar_write",
@@ -54,10 +70,12 @@ _EXTERNAL_WRITES = frozenset(
 )
 
 
-def category_for(source: SourceKind, tool_name: str | None) -> ActionCategory:
+def category_for(source: SourceKind, tool_name: str | None, tool_action: str | None = None) -> ActionCategory:
     """Classify a primary execution boundary into one of the five public categories."""
     match source:
         case "tool":
+            if tool_name == "matrix_message" and tool_action in ("send", "edit", "react"):
+                return "external_write"
             return "external_write" if tool_name in _EXTERNAL_WRITES else "tool_call"
         case "matrix_user_write":
             return "external_write"

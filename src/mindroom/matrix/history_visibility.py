@@ -172,6 +172,7 @@ class RoomHistory:
     """The room's ``m.room.history_visibility``, ``shared`` when it has none."""
     _joined_at: int
     _invited_at: int
+    policy_timestamp_ms: int | None = None
 
     def since(self, recorded_under: str | None = None) -> int | None:
         """Return where the member's view begins, in milliseconds since the epoch, or None for the whole history.
@@ -186,6 +187,12 @@ class RoomHistory:
         if strictness <= _STRICTNESS["shared"]:
             return None
         return self._invited_at if strictness == _STRICTNESS["invited"] else self._joined_at
+
+    def allows_timestamp(self, timestamp_ms: int) -> bool:
+        """Conservatively apply joined-only history at or before the current policy event."""
+        policy = self.policy_timestamp_ms
+        floor = self.since("joined" if policy is not None and timestamp_ms <= policy else None)
+        return floor is None or timestamp_ms >= floor
 
 
 def _strictness(visibility: str) -> int:
@@ -254,7 +261,8 @@ class RoomHistoryState:
         if member is None:
             return None
         joined_at, invited_at = await _membership_start(client, room_id, member)
-        return RoomHistory(self.visibility, joined_at, invited_at)
+        policy_timestamp = None if self.visibility_event is None else self.visibility_event["origin_server_ts"]
+        return RoomHistory(self.visibility, joined_at, invited_at, policy_timestamp)
 
 
 async def read_room_history(client: nio.AsyncClient, room_id: str, user_id: str) -> RoomHistory | None:

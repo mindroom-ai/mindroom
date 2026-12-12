@@ -17,8 +17,9 @@ from weakref import WeakValueDictionary
 import nio
 from pydantic import ValidationError
 
+from mindroom.agent_activity.recorder import ActivityContext, record_activity
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_agent_reply_in_room
-from mindroom.background_tasks import SupervisedLoop, run_blocking_until_complete
+from mindroom.background_tasks import SupervisedLoop, run_blocking_until_complete, run_coroutine_until_complete
 from mindroom.event_journal.models import ConversationCursor
 from mindroom.event_sources import EventSourceDeliveryReceipts, EventSourceReceiptReadError, EventSourceRegistry
 from mindroom.hooks.execution import judgment_observation
@@ -35,6 +36,7 @@ from mindroom.reactive_triggers.dispatch import (
     check_room_source_owner_authorization,
     dispatch_reactive_trigger,
     dispatch_reactive_trigger_health_notice,
+    reactive_trigger_transaction_id,
 )
 from mindroom.reactive_triggers.github_pr import GitHubPRPoller
 from mindroom.reactive_triggers.matching import (
@@ -1494,6 +1496,7 @@ class ReactiveTriggerService:
         """Run pre-checks, triage, atomic claim, and Matrix dispatch for one due firing."""
         assert self._store is not None
         store = self._store
+        rule = None
         try:
             config = self.config_provider()
             rule = await self._load_firing_rule(store, firing)
@@ -1521,7 +1524,7 @@ class ReactiveTriggerService:
                 await self._run_store_update_safe(store.mark_skipped, firing.id, "disabled_or_expired")
                 return
 
-            dispatch_config = self.config_provider()
+            config = self.config_provider()
             result = await dispatch_reactive_trigger(
                 rule=rule,
                 firing=firing,
@@ -1529,13 +1532,14 @@ class ReactiveTriggerService:
                 store=store,
                 target_bot=self.bots().get(rule.target.agent),
                 source_bot=self._pick_bot_for_source(rule),
-                config=dispatch_config,
+                config=config,
                 config_provider=self.config_provider,
                 runtime_paths=self.runtime_paths,
                 memberships=self.memberships,
                 event_sources=self.event_sources,
             )
-            await self._record_dispatch_result(firing.id, result)
+            # Let the commit and its projection finish together if the drainer is stopped during settlement.
+            await run_coroutine_until_complete(self._record_dispatch_result(firing, rule, config, result))
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -1546,20 +1550,12 @@ class ReactiveTriggerService:
             )
             reason = f"unexpected_error:{type(exc).__name__}"
             max_attempts = 1 if isinstance(exc, (ValidationError, json.JSONDecodeError)) else 5
-            if firing.status == "claimed":
-                await self._run_store_update_safe(
-                    store.mark_delivery_retry,
-                    firing.id,
-                    reason,
-                    max_attempts=max_attempts,
-                )
-            elif firing.status == "pending":
-                await self._run_store_update_safe(
-                    store.defer_pending_firing,
-                    firing.id,
-                    reason,
-                    max_attempts=max_attempts,
-                )
+            if firing.status == "claimed" and rule is not None:
+                result = DispatchResult("failed" if max_attempts == 1 else "retry", reason=reason)
+                await run_coroutine_until_complete(self._record_dispatch_result(firing, rule, config, result))
+            elif firing.status in ("claimed", "pending"):
+                update = store.mark_delivery_retry if firing.status == "claimed" else store.defer_pending_firing
+                await self._run_store_update_safe(update, firing.id, reason, max_attempts=max_attempts)
 
     async def _apply_pending_rejection(
         self,
@@ -1698,26 +1694,51 @@ class ReactiveTriggerService:
         )
         return claim_status == "claimed", triage_reason
 
-    async def _record_dispatch_result(self, firing_id: int, result: DispatchResult) -> None:
-        """Persist the outcome of one Matrix dispatch attempt without letting SQLite errors crash the drain loop."""
+    async def _record_dispatch_result(
+        self,
+        firing: FiringRecord,
+        rule: ReactiveTriggerRecord,
+        config: Config,
+        result: DispatchResult,
+    ) -> None:
+        """Persist a dispatch attempt and project only a committed terminal state."""
         assert self._store is not None
         store = self._store
-        if result.status == "delivered":
-            if result.matrix_event_id is not None:
-                await self._run_store_update_safe(store.mark_delivered, firing_id, result.matrix_event_id, shield=True)
-            else:
-                await self._run_store_update_safe(store.mark_delivery_retry, firing_id, "missing_matrix_event_id")
+        if result.status == "delivered" and result.matrix_event_id is not None:
+            if not await self._run_store_update_safe(store.mark_delivered, firing.id, result.matrix_event_id):
+                return
+            settled = "delivered"
         elif result.status == "skipped":
-            await self._run_store_update_safe(store.mark_skipped, firing_id, result.reason or "skipped")
-        elif result.status == "failed":
-            await self._run_store_update_safe(
-                store.mark_delivery_retry,
-                firing_id,
-                result.reason or "failed",
-                max_attempts=1,
-            )
+            if not await self._run_store_update_safe(store.mark_skipped, firing.id, result.reason or "skipped"):
+                return
+            settled = "skipped"
         else:
-            await self._run_store_update_safe(store.mark_delivery_retry, firing_id, result.reason or "retry")
+            reason = "missing_matrix_event_id" if result.status == "delivered" else result.reason or result.status
+            retry = await self._run_store_update_safe(
+                store.mark_delivery_retry,
+                firing.id,
+                reason,
+                max_attempts=1 if result.status == "failed" else 5,
+            )
+            if retry != "failed":
+                return
+            settled = "failed"
+        record_activity(
+            config,
+            self.runtime_paths,
+            ActivityContext(
+                rule.target.agent,
+                rule.owner_user_id,
+                rule.target.room_id,
+                result.thread_id or (None if rule.target.thread_id == "origin" else rule.target.thread_id),
+                result.matrix_event_id if settled == "delivered" else None,
+            ),
+            "reactive_trigger",
+            (reactive_trigger_transaction_id(firing),),
+            "completed" if settled == "delivered" else "failed",
+            "Reactive trigger delivery",
+            raw_status=settled,
+        )
 
     async def _run_store_update_safe[Result](
         self,

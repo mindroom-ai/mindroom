@@ -7,10 +7,9 @@ import hashlib
 import json
 import sqlite3
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
-from mindroom.agent_activity.recorder import ActivityContext, record_activity
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_agent_reply_in_room
 from mindroom.config.triggers import GitHubEventSourceConfig
 from mindroom.constants import (
@@ -107,6 +106,7 @@ __all__ = [
     "check_room_source_owner_authorization",
     "dispatch_reactive_trigger",
     "dispatch_reactive_trigger_health_notice",
+    "reactive_trigger_transaction_id",
 ]
 
 logger = get_logger(__name__)
@@ -127,9 +127,11 @@ class DispatchResult:
     status: Literal["delivered", "retry", "skipped", "failed"]
     matrix_event_id: str | None = None
     reason: str | None = None
+    # Only for attribution after a firing is settled; it does not change the delivery outcome.
+    thread_id: str | None = field(default=None, compare=False, kw_only=True)
 
 
-def _build_reactive_trigger_transaction_id(firing: FiringRecord) -> str:
+def reactive_trigger_transaction_id(firing: FiringRecord) -> str:
     """Build a deterministic Matrix transaction ID for crash-safe firing delivery deduplication."""
     digest = hashlib.sha256(f"{firing.id}:{firing.rule_uid}:{firing.dedupe_key}".encode()).hexdigest()[:32]
     return f"rt_{digest}"
@@ -509,7 +511,7 @@ def _wake_disallows_tools(rule: ReactiveTriggerRecord, firing: FiringRecord) -> 
     return rule.target.draft_only or firing.event.no_tools
 
 
-async def dispatch_reactive_trigger(  # noqa: C901 - ordered admission and delivery boundaries
+async def dispatch_reactive_trigger(
     *,
     rule: ReactiveTriggerRecord,
     firing: FiringRecord,
@@ -524,27 +526,6 @@ async def dispatch_reactive_trigger(  # noqa: C901 - ordered admission and deliv
     config_provider: Callable[[], Config] | None = None,
 ) -> DispatchResult:
     """Verify owner-scoped policy/auth/membership/source access and post one Matrix wake-agent message."""
-
-    def settled(result: DispatchResult, thread: str | None) -> DispatchResult:
-        if result.status != "retry":
-            record_activity(
-                config,
-                runtime_paths,
-                ActivityContext(
-                    rule.target.agent,
-                    rule.owner_user_id,
-                    rule.target.room_id,
-                    thread,
-                    result.matrix_event_id,
-                ),
-                "reactive_trigger",
-                (_build_reactive_trigger_transaction_id(firing),),
-                "completed" if result.status == "delivered" else "failed",
-                "Reactive trigger delivery",
-                raw_status=result.status,
-            )
-        return result
-
     rejection = await _check_dispatch_preconditions(
         rule=rule,
         firing=firing,
@@ -556,7 +537,7 @@ async def dispatch_reactive_trigger(  # noqa: C901 - ordered admission and deliv
         event_sources=event_sources,
     )
     if rejection is not None:
-        return settled(rejection, rule.target.thread_id)
+        return rejection
     assert target_bot is not None
     assert target_bot.client is not None
 
@@ -567,7 +548,7 @@ async def dispatch_reactive_trigger(  # noqa: C901 - ordered admission and deliv
         store=store,
     )
     if isinstance(resolved_thread, DispatchResult):
-        return settled(resolved_thread, rule.target.thread_id)
+        return resolved_thread
     thread_event_id, thread_key = resolved_thread
     per_fire_root = rule.target.new_thread and thread_event_id is None
     visible_thread_id = None if rule.target.silent else thread_event_id
@@ -592,11 +573,12 @@ async def dispatch_reactive_trigger(  # noqa: C901 - ordered admission and deliv
             )
             if rule.target.draft_only:
                 if isinstance(exc, ThreadTagsPermissionError):
-                    return settled(
-                        DispatchResult(status="failed", reason="reopen_thread_permission_denied"),
-                        thread_event_id,
+                    return DispatchResult(
+                        status="failed",
+                        reason="reopen_thread_permission_denied",
+                        thread_id=thread_event_id,
                     )
-                return DispatchResult(status="retry", reason="reopen_thread_failed")
+                return DispatchResult(status="retry", reason="reopen_thread_failed", thread_id=thread_event_id)
 
     content, provenance = _build_dispatch_content(
         rule=rule,
@@ -610,7 +592,7 @@ async def dispatch_reactive_trigger(  # noqa: C901 - ordered admission and deliv
         event_sources=event_sources,
     )
 
-    transaction_id = _build_reactive_trigger_transaction_id(firing)
+    transaction_id = reactive_trigger_transaction_id(firing)
     delivered = await send_matrix_message(
         target_bot.client,
         rule.target.room_id,
@@ -620,7 +602,7 @@ async def dispatch_reactive_trigger(  # noqa: C901 - ordered admission and deliv
         message_type=message_builder.wake_event_type(silent=rule.target.silent),
     )
     if delivered is None:
-        return DispatchResult(status="retry", reason="matrix_send_failed")
+        return DispatchResult(status="retry", reason="matrix_send_failed", thread_id=thread_event_id)
 
     if thread_key is not None:
         await asyncio.to_thread(
@@ -632,7 +614,7 @@ async def dispatch_reactive_trigger(  # noqa: C901 - ordered admission and deliv
             matrix_event_id=thread_event_id or delivered.event_id,
         )
 
-    return settled(DispatchResult(status="delivered", matrix_event_id=delivered.event_id), thread_event_id)
+    return DispatchResult(status="delivered", matrix_event_id=delivered.event_id, thread_id=thread_event_id)
 
 
 async def dispatch_reactive_trigger_health_notice(  # noqa: PLR0911

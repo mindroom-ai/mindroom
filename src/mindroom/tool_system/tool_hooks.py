@@ -8,6 +8,7 @@ script runs, and the MCP gateway run it as a ``ToolMiddleware`` (``build_tool_ho
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 import time
 from contextlib import asynccontextmanager, contextmanager, nullcontext
@@ -67,9 +68,9 @@ from mindroom.tool_jobs.execution_authority import check_current_execution_autho
 from mindroom.tool_system.call_record import record_call, tool_call_summary, tool_call_summary_only
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.declarations import is_ai_service_tool
-from mindroom.tool_system.events import tool_args_chat_preview
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.progress import tool_progress_through
+from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import (
     current_execution_identity,
     current_plugins,
@@ -718,24 +719,51 @@ class _ToolBridgeTiming:
         )
 
 
+def _native_tool_reported_error(function: ToolFunction, result: object) -> bool:
+    """Recognize the native tool/status JSON envelope, not arbitrary plugin output."""
+    if function.registered_toolkit is None:
+        return False
+    if isinstance(result, str):
+        if '"status"' not in result or '"error"' not in result:
+            return False
+        try:
+            result = json.loads(result)
+        except (ValueError, RecursionError):
+            return False
+    return (
+        isinstance(result, dict)
+        and result.get("status") == "error"
+        and isinstance(result.get("tool"), str)
+        and function.registered_toolkit in builtin_tool_registry().entries
+    )
+
+
 def _record_activity_answer(
     resolved: _ResolvedToolContext,
-    tool_name: str,
+    function: ToolFunction,
     args: dict[str, Any],
     timing: ToolCallTiming,
     timestamp_ms: int,
     *,
     result: _ToolHookResult = None,
     error: BaseException | None = None,
-    withhold_previews: bool,
     connection_required: bool = False,
 ) -> None:
     identity, key = resolved.execution_identity, current_tool_activity_key.get()
     if identity is None or key is None:
         return
-    failed = error is not None or _answered_failure(result) or connection_required
-    hide = withhold_previews or tool_call_summary_only()
-    observed = None if hide else result.content if isinstance(result, ToolValue) else result
+    diagnostic = None
+    if error is not None:
+        diagnostic = type(error).__name__
+    else:
+        observed = result.content if isinstance(result, ToolValue) else result
+        if connection_required or is_oauth_connection_required_result(observed):
+            diagnostic = "OAuth connection required"
+        elif _answered_failure(result) or _native_tool_reported_error(function, observed):
+            diagnostic = "Tool reported an error"
+    # A call's room and event identify the invocation, not what the tool accessed. None of its arguments or
+    # returned text can be assumed visible to that room's members, even after redaction.
+    action = args.get("action")
     record_activity(
         resolved.config,
         resolved.runtime_paths,
@@ -749,13 +777,11 @@ def _record_activity_answer(
         ),
         "tool",
         key,
-        "failed" if failed else "completed",
-        "Tool call failed" if failed else "Tool call completed",
-        tool_name=tool_name,
-        arguments=None if hide else args,
-        render_arguments=tool_args_chat_preview,
-        result=None if failed else observed,
-        error=type(error).__name__ if error is not None else observed if failed else None,
+        "failed" if diagnostic is not None else "completed",
+        "Tool call failed" if diagnostic is not None else "Tool call completed",
+        tool_name=function.name,
+        tool_action=action if isinstance(action, str) else None,
+        error=diagnostic,
         duration_ms=round(timing.result_ready_ms),
         timestamp_ms=timestamp_ms,
         raw_status="interrupted" if isinstance(error, asyncio.CancelledError) else None,
@@ -959,18 +985,16 @@ async def _execute_bridge(  # noqa: C901, PLR0915
         timing.emit_finish(ready, tool_name=tool_name, agent_name=resolved_context.agent_name, outcome=outcome)
 
     started_ms = now_ms()
-    withhold_previews = False
 
     async def answer(result: _ToolHookResult, outcome: str) -> _ToolHookResult:
         ready = timing.result_ready()
         _record_activity_answer(
             resolved_context,
-            tool_name,
+            function,
             args,
             ready,
             started_ms,
             result=result,
-            withhold_previews=withhold_previews,
             connection_required=outcome == "oauth_connection_required",
         )
         _record_answer(tool_name, args, result, ready, resolved_context)
@@ -1020,8 +1044,6 @@ async def _execute_bridge(  # noqa: C901, PLR0915
     # Only a shell command gets it. A terminal started with it would keep it past its lifetime, for everyone who
     # types there.
     given = await _given_secrets(resolved_context.execution_identity, resolved_context.runtime_paths)
-    # Exact temporary secrets can be arbitrary text, including portions of large preview values.
-    withhold_previews = bool(given)
     if given and (registered_toolkit, tool_name) in _SHELL_COMMANDS:
         environment = environment.then(ToolEnvironment(values=given))
     # The egress broker's env goes over everything else, as the sandbox proxy puts it over a worker call's own.
@@ -1076,12 +1098,11 @@ async def _execute_bridge(  # noqa: C901, PLR0915
         ready = timing.result_ready()
         _record_activity_answer(
             resolved_context,
-            tool_name,
+            function,
             args,
             ready,
             started_ms,
             error=error,
-            withhold_previews=withhold_previews,
         )
         _record_failure(tool_name, args, error, ready, resolved_context, text_mask=masked_text)
         await finish("error", ready, error=error)

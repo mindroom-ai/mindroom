@@ -108,10 +108,8 @@ class RoomVisibility:
 
     def allows(self, room_id: str | None, timestamp_ms: int) -> bool:
         """Require live membership and a resolved history window."""
-        if room_id is None or (window := self._windows.get(room_id)) is None:
-            return False
-        floor = window.since()
-        return floor is None or timestamp_ms >= floor
+        window = None if room_id is None else self._windows.get(room_id)
+        return window is not None and window.allows_timestamp(timestamp_ms)
 
 
 def _refs(record: ActivityRecord) -> set[tuple[str, str]]:
