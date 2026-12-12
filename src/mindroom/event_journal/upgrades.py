@@ -22,7 +22,7 @@ from .legacy_schema import (
     upgrade_outbox_response_intent,
 )
 from .legacy_turn_rows import drop_replaced_indexes, upgrade_turn_records_to_rows
-from .schema import schema_statements
+from .schema import UNRESOLVED_EDITS_TABLE, create_statement, schema_statements
 from .tool_jobs import upgrade_tool_jobs_metadata
 
 if TYPE_CHECKING:
@@ -78,6 +78,30 @@ def _upgrade_source_disposition(transaction: Transaction, inspector: SchemaInspe
         transaction.execute("ALTER TABLE turn_sources ADD COLUMN disposition TEXT")
 
 
+# LEGACY_COMPAT: projected messages and held edits without a wire event type.
+# Legacy format: before native polls, projection stored only m.room.message bodies and did not record their type.
+# Last legacy release: v2026.12.391 at the native polls branch point; native polls record their exact wire type.
+# Handling: default old rows to m.room.message; rebuild held edits to include the event type in their primary key.
+# Coverage: tests/polls/test_poll_projection_upgrade.py::test_upgrade_backfills_projected_event_types.
+def _upgrade_projected_event_type(transaction: Transaction, inspector: SchemaInspector) -> None:
+    visible = inspector.columns("visible_messages")
+    if visible and "event_type" not in visible:
+        transaction.execute("ALTER TABLE visible_messages ADD COLUMN event_type TEXT NOT NULL DEFAULT 'm.room.message'")
+    held = inspector.columns("unresolved_edits")
+    if not held or "event_type" in held:
+        return
+    ddl = create_statement(UNRESOLVED_EDITS_TABLE, inspector.dialect)
+    transaction.execute(ddl.replace("unresolved_edits", "unresolved_edits_with_type", 1))
+    transaction.execute("""
+        INSERT INTO unresolved_edits_with_type (
+            principal_id, room_id, target_event_id, sender, edit_event_id, edit_ts, content_json
+        ) SELECT principal_id, room_id, target_event_id, sender, edit_event_id, edit_ts, content_json
+        FROM unresolved_edits
+        """)
+    transaction.execute("DROP TABLE unresolved_edits")
+    transaction.execute("ALTER TABLE unresolved_edits_with_type RENAME TO unresolved_edits")
+
+
 type _JournalUpgrade = Callable[[Transaction, SchemaInspector], None]
 
 _JOURNAL_UPGRADES: tuple[_JournalUpgrade, ...] = (
@@ -92,6 +116,7 @@ _JOURNAL_UPGRADES: tuple[_JournalUpgrade, ...] = (
     upgrade_tool_jobs_metadata,
     _upgrade_turn_media_provenance,
     _upgrade_source_disposition,
+    _upgrade_projected_event_type,
 )
 
 

@@ -378,6 +378,7 @@ oxylabs = [
 pandas = [
   "pandas>=2.2",
 ]
+polls = []
 postgres = [
   "psycopg[binary]",
   "psycopg-pool",

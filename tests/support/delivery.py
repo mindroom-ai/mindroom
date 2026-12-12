@@ -195,6 +195,7 @@ def serve_conversation_reader(
                 revision_event_id=message.latest_event_id,
                 revision_ts=message.edited_timestamp if message.edited_timestamp is not None else message.timestamp,
                 content=dict(message.content),
+                event_type=message.event_type,
             )
             for message in messages
         ),

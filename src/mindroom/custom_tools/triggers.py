@@ -51,6 +51,7 @@ from mindroom.external_triggers.store import (
     ExternalTriggerTarget,
 )
 from mindroom.logging_config import get_logger
+from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
 from mindroom.matrix.room_reconciliation import read_room_state
 from mindroom.matrix.state import resolve_room_id
 from mindroom.oauth.providers import OAuthConnectionRequired, oauth_connection_required_payload
@@ -3350,7 +3351,7 @@ async def _read_initial_room_cursor(
     started = RoomCursor(created_ts=int(now * 1000), logical_event_id="")
     if reader is not None and hasattr(reader, "latest_room_cursor"):
         try:
-            latest = await reader.latest_room_cursor(room_id)
+            latest = await reader.latest_room_cursor(room_id, exclude_event_types=POLL_START_EVENT_TYPES)
         except Exception:
             logger.warning(
                 "Failed to read latest room cursor for reactive trigger; falling back to current timestamp",

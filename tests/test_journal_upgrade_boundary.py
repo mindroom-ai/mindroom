@@ -449,8 +449,8 @@ async def test_outbox_response_intent_upgrade(legacy_database: _LegacyDatabase) 
 
 
 @pytest.mark.asyncio
-async def test_thread_markers_from_before_walk_versions_are_walked_again(legacy_database: _LegacyDatabase) -> None:
-    """A thread marker without a walk version no longer stands, and a room marker still does."""
+async def test_unversioned_hydration_markers_no_longer_stand(legacy_database: _LegacyDatabase) -> None:
+    """Neither room nor thread markers without a walk version can certify current coverage."""
     room_id = "!room:example.org"
     store = legacy_database.open()
     try:
@@ -473,6 +473,6 @@ async def test_thread_markers_from_before_walk_versions_are_walked_again(legacy_
         try:
             principal = store.principal("agent@alice")
             assert not await principal.conversation_is_hydrated(room_id=room_id, thread_id="$thread")
-            assert await principal.conversation_is_hydrated(room_id=room_id, thread_id=None)
+            assert not await principal.conversation_is_hydrated(room_id=room_id, thread_id=None)
         finally:
             await store.close()

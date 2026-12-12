@@ -91,6 +91,8 @@ from mindroom.event_journal.schema import (
 from mindroom.event_journal.sqlite_backend import SqliteBackend
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.interactive_models import InteractivePrompt, InteractiveSelection
+from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
+from mindroom.matrix.polls import PollAnswer, PollStart, build_poll_start_content
 from mindroom.reply_lifecycle import ApprovalFailureKind, ReplyState
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.response_sources import ResponseSources
@@ -2668,6 +2670,36 @@ class TestLaterMessage:
         await admit(alice, "$room-message", ts=5_000)
 
         assert not await self._later(alice, "$asked")
+
+    @pytest.mark.parametrize("event_type", POLL_START_EVENT_TYPES)
+    @pytest.mark.parametrize("whole_room", [False, True])
+    async def test_passive_polls_do_not_make_a_turn_stale(
+        self,
+        alice: PrincipalStore,
+        event_type: str,
+        whole_room: bool,
+    ) -> None:
+        """The latest-turn guard for edit regeneration and reruns ignores visible poll starts."""
+        thread_id = None if whole_room else "$root"
+        await admit(alice, "$root", ts=1_000)
+        await admit(alice, "$asked", ts=2_000, thread_id=thread_id)
+        await admit(alice, "$answer", ts=3_000, thread_id=thread_id, sender=BOB)
+        poll = PollStart("Lunch?", (PollAnswer("a", "Pizza"), PollAnswer("b", "Soup")), event_type=event_type)
+        inbound, projected = message(
+            "$poll",
+            ts=4_000,
+            thread_id="$root",
+            event_class=EventClass.CONTEXT_ONLY,
+            content=build_poll_start_content(poll),
+        )
+        await alice.admit(inbound, replace(projected, event_type=event_type))
+        history = await alice.read_conversation(room_id=ROOM, thread_id="$root", limit=1)
+        assert history.messages[-1].logical_event_id == "$poll"
+
+        assert not await self._later(alice, "$asked", thread_id=thread_id, whole_room=whole_room)
+
+        await admit(alice, "$next", ts=5_000, thread_id="$root")
+        assert await self._later(alice, "$asked", thread_id=thread_id, whole_room=whole_room)
 
     async def test_a_thread_root_counts_the_replies_in_its_thread(self, alice: PrincipalStore) -> None:
         """A root is stored in the room conversation, but its turn continues in its thread."""

@@ -9572,6 +9572,7 @@ The built-in usage instructions that `daytona`, `gmail`, `google_calendar`, and 
 - [Media & Content](https://docs.mindroom.chat/tools/media-and-content/) - Media processing, brand/media retrieval, and Spotify.
 - [Matrix & Attachments](https://docs.mindroom.chat/tools/matrix-and-attachments/) - Matrix-native messaging and voice messages, thread tags, resolution, snoozing, moves, summaries, stopping other agents' replies, model overrides, low-level Matrix API access, a personal agent reading Matrix as its owner, and attachment-aware workflows.
 - [Matrix Message Tool](https://docs.mindroom.chat/tools/matrix-message/) - Send, read, edit, and react to messages with `matrix_message`.
+- [Matrix Polls](https://docs.mindroom.chat/tools/polls/) - Create, read, edit, and close native Matrix polls.
 - [Agent Chat UI Actions](https://docs.mindroom.chat/tools/chat-ui/) - Bounded requests to reveal an agent computer, open Settings, open Members, or show an [interactive canvas](https://docs.mindroom.chat/canvases/) in MindRoom Chat.
 - [Messaging & Social](https://docs.mindroom.chat/tools/messaging-and-social/) - Email, chat, and social/community integrations.
 - [Project Management](https://docs.mindroom.chat/tools/project-management/) - Git hosting, issue trackers, docs platforms, per-thread work plans, and task managers.
@@ -15544,6 +15545,7 @@ The tool also takes the standard [`mindroom_output_path`](https://docs.mindroom.
 
 `send` requires text, attachments, or both.
 `edit` requires non-empty text and can only edit messages the agent's own account sent.
+Edit a native Matrix poll through [`polls(action="edit")`](https://docs.mindroom.chat/tools/polls/) instead.
 [Interactive prompts](https://docs.mindroom.chat/interactive/) cannot be sent or edited through this tool and return `Interactive prompts are only supported in normal agent responses.`; put them in the agent's normal reply instead.
 `read` returns recent messages with their event IDs, and thread reads also list which messages can be edited.
 Room-timeline reads skip encrypted messages the agent cannot decrypt, and `limit` counts fetched events, so edits and unreadable messages can leave fewer visible messages than `limit`.
@@ -15592,6 +15594,27 @@ Each requester, agent, and room keeps at most 10,000 remembered sends, 1,024 of 
 A subagent cannot send into its caller's inherited Matrix thread or room timeline, even by naming a reply in that thread or sending only attachments.
 Use [private subagent updates](https://docs.mindroom.chat/tools/agent-orchestration/#private-subagent-updates), `workflow_peers` in a workflow, or the final answer to report back to the caller.
 Subagents can still read the conversation and, if otherwise authorized, send to a new thread or a different conversation.
+
+# Matrix polls
+
+Add `polls` to an agent's `tools` to create, read, edit, and close native Matrix polls.
+The tool defaults to the current room; selecting another room follows the [room access rules](https://docs.mindroom.chat/tools/matrix-and-attachments/#tool-runtime-context).
+
+- `create` takes a question and 2–10 answers and returns the poll's `event_id` and answer IDs.
+  It defaults to a disclosed poll with `max_selections=1` in the current thread; pass `thread_id="room"` for the room timeline.
+- `get` returns the definition and status of a poll the requester can read.
+- `edit` replaces the question and answers of a fully readable, open poll the agent sent, before any responses.
+  Omit `kind` or `max_selections` to keep the poll's current value; use `{id, text}` answer objects to rename options without changing their IDs.
+- `close` ends a readable, open poll when the agent and requester have authority to close it.
+
+`get`, `edit`, and `close` take the original poll start's `event_id`.
+For an open undisclosed poll, `get` can report whether there have been responses, but hides counts and total turnout until close.
+If the poll cannot be read in full, `get` omits both response presence and tally rather than returning potentially stale results.
+
+```python
+polls(action="create", question="Where should we have lunch?", answers=["Pizza", "Tacos"])
+polls(action="get", event_id="$poll-start")
+```
 
 # Agent Chat UI Actions
 

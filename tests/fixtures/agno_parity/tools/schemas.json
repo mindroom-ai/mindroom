@@ -10977,6 +10977,85 @@
       }
     ]
   },
+  "polls": {
+    "instructions": null,
+    "guidance": null,
+    "functions": [
+      {
+        "name": "polls",
+        "description": "Create, read, replace, or close a native Matrix poll. Undisclosed counts stay hidden until close.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": [
+                "create",
+                "get",
+                "edit",
+                "close"
+              ],
+              "description": "Poll operation."
+            },
+            "room_id": {
+              "type": "string",
+              "description": "Target room; defaults to the current room."
+            },
+            "thread_id": {
+              "type": "string",
+              "description": "For create only; defaults to the current thread. Use \"room\" for the timeline."
+            },
+            "event_id": {
+              "type": "string",
+              "description": "Poll start event ID, required for get, edit, and close."
+            },
+            "question": {
+              "type": "string",
+              "description": "Full question for create or edit."
+            },
+            "answers": {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "object",
+                    "propertyNames": {
+                      "type": "string"
+                    },
+                    "additionalProperties": {
+                      "type": "string"
+                    }
+                  }
+                ]
+              },
+              "description": "2-10 options for create or edit. Use strings, or {id, text} objects to retain IDs on edit."
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "disclosed",
+                "undisclosed"
+              ],
+              "description": "Whether votes are visible before close. Defaults to disclosed on create; unchanged on edit if omitted."
+            },
+            "max_selections": {
+              "type": "integer",
+              "description": "Maximum choices per voter. Defaults to 1 on create; unchanged on edit if omitted."
+            }
+          },
+          "required": [
+            "action"
+          ]
+        },
+        "strict": false,
+        "gate": null,
+        "stop_after_tool_call": false
+      }
+    ]
+  },
   "postgres": {
     "instructions": null,
     "guidance": null,
