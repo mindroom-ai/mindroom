@@ -1243,7 +1243,7 @@ async def _prepare_agent_run_context(
     )
     proposal = (
         ctx.goal_start_invocation
-        if owner is None and continuation_count < TURN_CONTINUATION_LIMIT and can_continue
+        if ctx.delegation_depth == 0 and owner is None and continuation_count < TURN_CONTINUATION_LIMIT and can_continue
         else None
     )
     if reusable is not None and (proposal is not None) != is_goal_start(

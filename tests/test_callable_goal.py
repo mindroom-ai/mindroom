@@ -1125,3 +1125,52 @@ async def test_native_goal_proposal_resume(  # noqa: C901 - follow one reply acr
         assert await remove_history_of_redacted_events(store, session, redacted) == [deleted]
         assert store.get_run(paused.run_id) is None
         assert store.get_run(final_run.run_id) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conflict", [False, True])
+async def test_approved_start_is_bound_to_a_conversation_slot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    card_publication: Callable[[AgentBot], asyncio.Queue[tuple[int, dict[str, object]]]],
+    *,
+    conflict: bool,
+) -> None:
+    """An accepted card starts exactly its approved task, unless another start won the conversation."""
+    runtime = _helper_runtime(tmp_path, cli_registry=TurnToolRegistry(), tools=["calculator"])
+    model = ScriptedModel(
+        [
+            calls(tool_call("start_goal", "proposal", goal="Watch deployment")),
+            calls(tool_call("wait_goal", "wait", reason="pending")),
+            answer("Waiting."),
+        ],
+    )
+    bot, ready, _, _ = await _publish_goal_proposal(runtime, model, "standard", monkeypatch, card_publication)
+    goals = bot.journal_principal().goals
+    assert await goals.get(ready.room_id, ready.thread_id) is None
+    if conflict:
+        winner = await goals.start(
+            ready.room_id,
+            ready.thread_id,
+            owner_entity="other",
+            owner_entity_kind="agent",
+            requester_id="@other:test",
+            objective="another task",
+            invocation="another",
+            reply_id="other",
+        )
+        assert winner
+        with pytest.raises(RuntimeError, match="another goal is already open"):
+            await _resume_claimed(bot, ready, runtime)
+        assert await goals.get(ready.room_id, ready.thread_id) == winner
+        assert len(model.requests) == 1
+        return
+    result = await _resume_claimed(bot, ready, runtime)
+    assert isinstance(result.ending, Completed)
+    goal = await goals.get(ready.room_id, ready.thread_id)
+    assert goal
+    assert goal.status == "waiting"
+    assert goal.owner_entity == ready.entity_name
+    assert goal.requester_id == ready.requester_id
+    assert goal.objective == "Watch deployment"
+    assert goal.reason == "pending"

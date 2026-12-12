@@ -7975,6 +7975,7 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
+    "mindroom.commands.goal_commands",
     "mindroom.sharing.matrix_access",
     "mindroom.api.schedules",
     "mindroom.custom_tools.thread_move",
@@ -9931,6 +9932,7 @@ depends_on = ["mindroom.commands.parsing", "mindroom.tool_system.plugin_imports"
 [[modules]]
 path = "mindroom.commands.handler"
 depends_on = [
+    "mindroom.commands.goal_commands",
     "mindroom.command_registry",
     "mindroom.matrix.guarded_rooms",
     "mindroom.plugin_context",
@@ -11476,6 +11478,8 @@ depends_on = ["mindroom.coalescing.batch", "mindroom.coalescing.cleanup", "mindr
 [[modules]]
 path = "mindroom.coalescing.policy"
 depends_on = [
+    "mindroom.goals.state",
+    "mindroom.commands.parsing",
     "mindroom.constants",
     "mindroom.timestamp_formatting",
     "mindroom.dispatch_handoff",
@@ -11769,6 +11773,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.turn_policy"
 depends_on = [
+    "mindroom.turn_record",
     "mindroom.config.judgment_resolution",
     "mindroom.commands.desktop_commands",
     "mindroom.commands.parsing",
@@ -22478,3 +22483,8 @@ depends_on = [
     "mindroom.turn_record",
     "mindroom.final_delivery",
 ]
+
+[[modules]]
+path = "mindroom.commands.goal_commands"
+depends_on = ["mindroom.goals.state", "mindroom.matrix.client_room_admin", "mindroom.requester_identity"]
+visibility = ["mindroom.commands.handler"]

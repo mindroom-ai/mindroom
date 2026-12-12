@@ -386,6 +386,11 @@ async def test_unlisted_room_mention_stays_a_policy_refusal(
         {"msgtype": "m.text", "body": body, "m.mentions": {"user_ids": [bot.matrix_id.full_id]}},
     )
     await drain_coalescing(bot)
+    if follow_up == "bare-goal":
+        # An unlisted agent cannot claim a command, even one explicitly aimed at it.
+        assert turn.models["default"].requests == []
+        assert not turn.homeserver.bodies
+        return
     refusal = await turn.reply()
     assert refusal.event_id is not None
     [notice] = turn.homeserver.bodies

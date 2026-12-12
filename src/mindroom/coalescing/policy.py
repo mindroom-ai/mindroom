@@ -6,6 +6,7 @@ import enum
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from mindroom.commands.parsing import command_input, goal_has_task
 from mindroom.constants import SUBMISSION_CONTENT_KEY
 from mindroom.dispatch_handoff import DispatchEvent, is_media_dispatch_event
 from mindroom.dispatch_source import (
@@ -14,6 +15,7 @@ from mindroom.dispatch_source import (
     VOICE_SOURCE_KIND,
     source_kind_bypasses_coalescing,
 )
+from mindroom.goals.state import is_goal_cancellation
 from mindroom.timestamp_formatting import normalize_timestamp_ms
 
 if TYPE_CHECKING:
@@ -117,5 +119,8 @@ def queue_kind(pending_event: PendingEvent) -> QueueKind:
     """Return the dispatch behavior for one resolved pending event."""
     # A route is a whole turn its steward selected, whatever its kind: it shares a turn with nothing.
     if source_kind_bypasses_coalescing(pending_event.facts.source_kind) or pending_event.facts.routed_event_ids:
+        return QueueKind.BYPASS
+    text = command_input(pending_event.event.body, pending_event.facts.mention_names)
+    if goal_has_task(text) is not None or text.lower() in {"/stop", "!stop"} or is_goal_cancellation(text):
         return QueueKind.BYPASS
     return QueueKind.NORMAL

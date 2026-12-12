@@ -50,6 +50,7 @@ from mindroom.thread_utils import (
     thread_requires_explicit_agent_targeting,
 )
 from mindroom.timing import timed
+from mindroom.turn_record import SourceDisposition
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -67,7 +68,6 @@ if TYPE_CHECKING:
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.identity import MatrixID
     from mindroom.message_target import MessageTarget
-    from mindroom.turn_record import SourceDisposition
 
 __all__ = ["DispatchPlan", "PreparedDispatch", "ResponseAction", "TurnPolicy", "TurnPolicyDeps"]
 
@@ -765,6 +765,8 @@ class TurnPolicy:
         A bot answers by its own rules first; a turn they leave unanswered is routed by the room's steward alone.
         """
         is_router = self.deps.agent_name == ROUTER_AGENT_NAME
+        if dispatch.source_disposition is SourceDisposition.GOAL_RESUME:
+            return await self._plan_goal_resume(room, dispatch)
         if await self._reply_mode_awaits_mention(
             dispatch,
             has_active_response_for_target=has_active_response_for_target,
@@ -791,6 +793,28 @@ class TurnPolicy:
             if action.kind != "skip":
                 return DispatchPlan(kind="respond", response_action=action)
         return await self._plan_routing(room, dispatch, has_explicit_team_request=explicit_members is not None)
+
+    async def _plan_goal_resume(self, room: nio.MatrixRoom, dispatch: PreparedDispatch) -> DispatchPlan:
+        """Address the saved owner without falling through mention inference or a model router."""
+        goal = await self.deps.runtime.orchestrator.event_journal_store().goals.get(
+            room.room_id,
+            dispatch.target.resolved_thread_id,
+        )
+        if goal and goal.owner_entity != self.deps.agent_name:
+            return DispatchPlan(kind="ignore")
+        if not goal and not self.is_room_steward(room.room_id):
+            return DispatchPlan(kind="ignore")
+        if not goal or goal.requester_id != dispatch.requester_user_id:
+            return DispatchPlan(
+                kind="respond",
+                response_action=ResponseAction(kind="reject", rejection_message="No goal you can resume here."),
+            )
+        if self.deps.agent_name == ROUTER_AGENT_NAME or not self.can_reply_to_sender_in_room(
+            dispatch.requester_user_id,
+            room.room_id,
+        ):
+            return DispatchPlan(kind="ignore")
+        return DispatchPlan(kind="respond", response_action=ResponseAction(kind="individual"))
 
     async def _reply_mode_awaits_mention(
         self,

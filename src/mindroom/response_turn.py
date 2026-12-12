@@ -1317,6 +1317,7 @@ def _settle_completed_attempt(
             continuation=continuation.advance(next_attempt),
         )
     if followup.limit_message is not None:
+        run.record.goal_limit = "step_limit"
         if not resolution.has_visible_content:
             settled = replace(settled, recorded_text=followup.limit_message, response_text=followup.limit_message)
     elif ctx.allow_no_report_response and not resolution.replayable_text.strip():

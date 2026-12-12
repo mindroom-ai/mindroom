@@ -1692,7 +1692,7 @@ async def test_script_health_wake_is_scoped_and_rechecked(  # noqa: PLR0915 - ve
     agent = entity_ids(config, paths)["research"]
     assert content["m.mentions"] == {"user_ids": [agent.full_id]}
     assert content[SOURCE_KIND_KEY] == REACTIVE_TRIGGER_SOURCE_KIND
-    assert TRIGGER_HEALTH_KEY not in content
+    assert content[TRIGGER_HEALTH_KEY]["status"] == "failed"  # Diagnostic wakes must not advance a goal.
     assert "exception_type=NameError" in content["body"]
     assert content["body"].count("</untrusted_error_data>") == 1
     assert content["body"].count("```") == 2

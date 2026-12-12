@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from mindroom.commands.parsing import command_input, command_parser, goal_has_task
+from mindroom.commands.parsing import CommandType, command_input, command_parser, goal_has_task
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.dispatch_source import (
     EDIT_SOURCE_KIND,
@@ -205,12 +205,19 @@ def command_for(facts: IngressFacts, command_text: str, source_count: int = 1) -
     if source_count != 1 or facts.source_kind != MESSAGE_SOURCE_KIND or facts.aimed_at_owner:
         return None
     resolver = facts.command_plugins.commands.canonical_plugin_name if facts.command_plugins is not None else None
-    return command_parser.parse(
+    parsed = command_parser.parse(
         command_text,
         facts.mention_names,
         # The journal has a command claim even if reload removed the spelling. Never route it to a model on replay.
         resolve_plugin_name=(lambda token: token.lower()) if facts.recovering_command else resolver,
     )
+    if (
+        parsed
+        and parsed.type in {CommandType.GOAL, CommandType.STOP}
+        and (not facts.physical_sender_is_human or facts.sender_is_managed or facts.acts_for_requester)
+    ):
+        return None
+    return parsed
 
 
 def _recognize_source_disposition(text: str) -> SourceDisposition | None:
@@ -218,7 +225,11 @@ def _recognize_source_disposition(text: str) -> SourceDisposition | None:
     has_task = goal_has_task(text)
     if has_task is None:
         return None
-    return SourceDisposition.GOAL if has_task else SourceDisposition.GOAL_USAGE
+    if not has_task:
+        return SourceDisposition.GOAL_USAGE
+    if text.split(maxsplit=1)[1].lower() == "resume":
+        return SourceDisposition.GOAL_RESUME
+    return SourceDisposition.GOAL if command_parser.parse(text) is None else None
 
 
 def source_disposition_for(facts: IngressFacts, text: str) -> SourceDisposition | None:

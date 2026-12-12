@@ -2551,13 +2551,13 @@ async def test_a_replay_pauses_below_one_copy_of_the_stopped_work(  # noqa: PLR0
 
 
 @pytest.mark.parametrize("adaptive", [False, True], ids=["solo", "adaptive-multi-human"])
-async def test_editing_the_original_bare_goal_regenerates_its_usage_reply(
+async def test_editing_a_goal_status_command_does_not_authorize_a_task(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     adaptive: bool,
 ) -> None:
-    """Only one agent answers a bare goal, without a model, and only its reply regenerates on edit."""
+    """Only one agent answers status and editing its command does not run a model."""
     turn = await _turn(
         tmp_path,
         monkeypatch,
@@ -2601,20 +2601,17 @@ async def test_editing_the_original_bare_goal_regenerates_its_usage_reply(
                     sender=sender,
                     event_class=EventClass.CONTEXT_ONLY,
                 )
+    else:
+        room = turn.bot.client.rooms[_ROOM]
+        for member in (_REQUESTER, turn.bot.matrix_id.full_id):
+            room.add_member(member, member, None)
     observers = (turn,) if other is None else (turn, other)
     for observer in observers:
         await _dispatch_room_message(observer, _SOURCE, 4, {"msgtype": "m.text", "body": "/goal", **thread})
         await drain_coalescing(observer.bot)
-    assert [body for observer in observers for body in observer.homeserver.bodies] == ["Usage: /goal <task>."]
-
-    original = await turn.reply()
-    assert original.event_id is not None
-    assert original.state is rl.ReplyState.COMPLETED
-    assert "Usage: /goal <task>." in turn.homeserver.bodies
+    [notice] = [body for observer in observers for body in observer.homeserver.bodies]
+    assert "No goal here" in notice
     assert turn.models["default"].requests == []
-    record = await turn.bot._turn_store.get_turn_record(_SOURCE)
-    assert record is not None
-    assert record.disposition_for() is SourceDisposition.GOAL_USAGE
 
     task = "/goal summarize the report"
     for observer in observers:
@@ -2632,15 +2629,8 @@ async def test_editing_the_original_bare_goal_regenerates_its_usage_reply(
         await drain_coalescing(observer.bot)
         assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=observer.bot._runtime_view)
 
-    edited = await turn.reply()
-    assert edited.event_id == original.event_id
-    assert edited.state is rl.ReplyState.COMPLETED
-    assert "Report summarized." in turn.homeserver.bodies[-1]
-    assert turn.homeserver.writes[-1]["m.relates_to"]["event_id"] == original.event_id
-    assert "complete_goal" in {tool.name for tool in turn.models["default"].requests[0].tools}
-    revision = await turn.bot._turn_store.get_turn_record(_SOURCE)
-    assert revision is not None
-    assert revision.disposition_for() is SourceDisposition.GOAL
+    assert turn.models["default"].requests == []
+    assert await turn.bot.journal_principal().goals.get(_ROOM, "$root" if adaptive else _SOURCE) is None
     if other is not None:
         assert other.homeserver.writes == []
         assert other.models["writer-model"].requests == []

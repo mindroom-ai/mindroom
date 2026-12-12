@@ -2451,4 +2451,9 @@ async def test_delegated_child_does_not_inherit_its_parents_goal(
     assert restore_owner_run(record) is None
     assert "complete_goal" in {tool.name for tool in reply.model.requests[0].tools}
     assert "complete_goal" not in {tool.name for tool in child.requests[0].tools}
-    assert restore_owner_run(_stored(reply)) == OwnerRun(OwnerRunOption.GOAL, "$goal", fulfilled=True)
+    assert restore_owner_run(_stored(reply)) == OwnerRun(
+        OwnerRunOption.GOAL,
+        "$goal",
+        fulfilled=True,
+        goal_action="complete",
+    )

@@ -57,7 +57,7 @@ _NAMES = ("Research Expert", "Research", "Code")
 def test_goal_invocation(message: str, expected: SourceDisposition | None) -> None:
     """Recognize a full modifier token after any known mentions and the voice prefix."""
     assert source_disposition_for(replace(_HUMAN, mention_names=_NAMES), message) is expected
-    if expected is not None:
+    if expected is SourceDisposition.GOAL:
         assert command_parser.parse(message, _NAMES) is None
 
 

@@ -257,6 +257,8 @@ class CommandRegistry:
 
 def command_has_side_effects(parsed: Command, registry: CommandRegistry) -> bool:
     """Whether a command must be checkpointed before execution and again before delivering its result."""
+    if parsed.type is CommandType.GOAL and parsed.args.get("action") == "status":
+        return False
     if parsed.type is CommandType.PLUGIN:
         item = registry.match_plugin_command(parsed.args["name"])
         return item is not None and item.metadata.side_effects

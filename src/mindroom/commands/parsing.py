@@ -53,7 +53,9 @@ class CommandType(Enum):
     AUTO_APPROVE = "auto_approve"  # Per-thread window that skips tool approval
     ENCRYPT = "encrypt"  # Room encryption enablement command
     E2EE = "e2ee"  # Encryption diagnostics command
+    STOP = "stop"
     HI = "hi"  # Welcome message command
+    GOAL = "goal"
     PLUGIN = "plugin"
     UNKNOWN = "unknown"  # Special type for unrecognized commands
 
@@ -105,6 +107,8 @@ _COMMAND_DOCS = {
     ),
     CommandType.E2EE: ("/e2ee", "Show encryption diagnostics for this room"),
     CommandType.HI: ("/hi", "Show welcome message"),
+    CommandType.STOP: ("/stop", "Stop and pause the conversation goal"),
+    CommandType.GOAL: ("/goal <task>", "Start a persistent goal, or use /goal to inspect it"),
 }
 # Every noncanonical spelling the parser accepts; the first word of each syntax is the canonical spelling.
 _COMMAND_ALIASES = {
@@ -130,7 +134,6 @@ _COMMAND_ALIASES = {
     CommandType.AUTO_APPROVE: ("auto-approve", "autoapprove"),
 }
 _GOAL_NAME = "goal"
-_GOAL_DOC = (f"/{_GOAL_NAME} <task>", "Keep working on this task until the goal is complete")
 _WELCOME_COMMAND_TYPES = (CommandType.HI, CommandType.LIST_SCHEDULES, CommandType.HELP)
 _MAX_LEADING_MENTIONS = 16
 _COMPACT_COMMAND_DOC_OVERRIDES = {
@@ -147,9 +150,9 @@ def format_command_entry(syntax: str, description: str, *, bullet: str = "") -> 
 
 @dataclass(frozen=True, slots=True)
 class BuiltinCommandSpec:
-    """A documented built-in, including the goal modifier (which has no command type)."""
+    """A documented built-in."""
 
-    type: CommandType | None
+    type: CommandType
     name: str
     syntax: str
     description: str
@@ -161,12 +164,11 @@ def _builtin_name(syntax: str) -> str:
 
 
 def builtin_command_specs() -> Iterator[BuiltinCommandSpec]:
-    """Yield built-ins in help order, followed by the goal modifier."""
+    """Yield built-ins in help order."""
     for kind in CommandType:
         if (doc := _COMMAND_DOCS.get(kind)) is not None:
             syntax, description = doc
             yield BuiltinCommandSpec(kind, _builtin_name(syntax), syntax, description, _COMMAND_ALIASES.get(kind, ()))
-    yield BuiltinCommandSpec(None, _GOAL_NAME, *_GOAL_DOC)
 
 
 def get_compact_command_entries(command_types: tuple[CommandType, ...] | None = None) -> list[str]:
@@ -182,6 +184,8 @@ def get_compact_command_entries(command_types: tuple[CommandType, ...] | None = 
 
 COMMAND_TYPES_WITH_SIDE_EFFECTS = frozenset(
     {
+        CommandType.GOAL,
+        CommandType.STOP,
         CommandType.RELOAD_PLUGINS,
         CommandType.CANCEL_SCHEDULE,
         CommandType.CANCEL_JOB,
@@ -300,8 +304,18 @@ class _CommandParser:
 
         """
         raw_text = command_input(message, mention_names)
-        if goal_has_task(raw_text) is not None:
-            return None  # A turn modifier, not a command.
+        if raw_text.lower() in {"!stop", "/stop"}:
+            return Command(CommandType.STOP, {"action": "stop"}, raw_text)
+        if (task := goal_has_task(raw_text)) is not None:
+            if not task:
+                return Command(CommandType.GOAL, {"action": "status"}, raw_text)
+            body = raw_text.split(maxsplit=1)[1]
+            if body.lower() in {"pause", "clear"}:
+                return Command(CommandType.GOAL, {"action": body.lower()}, raw_text)
+            parts = body.split(maxsplit=1)
+            if len(parts) == 2 and parts[0].lower() == "edit":
+                return Command(CommandType.GOAL, {"action": "edit", "objective": parts[1]}, raw_text)
+            return None  # Start and resume are authored, model-bearing dispositions.
         # `/cmd` parses like `!cmd`, but only a known command: other `/` text (paths, `/s`) is conversation.
         is_slash = raw_text.startswith("/")
         message = f"!{raw_text[1:]}" if is_slash else raw_text
@@ -564,14 +578,13 @@ How it works:
 - Approval cards already waiting for you in this thread are approved when you turn it on
 - Other people in the thread still approve their own calls
 - `/auto_approve off` does not stop auto-approval started from an approval card; stop that on the card""",
-    (_GOAL_NAME,): """**Goal Mode**
+    ("stop",): "Stop the current goal and its running reply with `/stop` or `!stop`.",
+    (_GOAL_NAME,): """**Conversation goals**
 
-Usage: `/goal <task>` or `!goal <task>`
-
-The agent sees your message with `/goal` or `!goal` intact. It keeps working until it calls `complete_goal`,
-you interrupt it, or a normal run limit stops it. Normal tool approvals still apply.
-Use a mention as you would for any other message. Only messages you write can start a goal.
-Send `/goal` alone for usage guidance, then edit it to add your task.""",
+Use `/goal <task>` to start a persistent goal, or `/goal` for status. `!goal` works too.
+The owner works until `complete_goal`, or parks for an event with `wait_goal`.
+Use `/goal pause`, `/goal resume`, `/goal edit <text>` or `/goal clear`.
+Only the requester can resume or edit. Admins can also pause or clear.""",
 }
 _BUILTIN_HELP_BY_TOPIC = {topic: text for topics, text in _BUILTIN_HELP_SECTIONS.items() for topic in topics}
 BUILTIN_HELP_TOPICS = frozenset(_BUILTIN_HELP_BY_TOPIC)
@@ -582,17 +595,13 @@ def get_command_help(topic: str | None = None, *, plugin_entries: Sequence[str] 
     if topic is not None and (help_text := _BUILTIN_HELP_BY_TOPIC.get(topic.lower())) is not None:
         return help_text
 
-    *commands, goal = builtin_command_specs()
+    commands = builtin_command_specs()
     commands_text = "\n".join(format_command_entry(cmd.syntax, cmd.description, bullet="-") for cmd in commands)
-    goal_text = format_command_entry(goal.syntax, goal.description, bullet="-")
     plugin_section = "\n\n**Plugin commands**\n" + "\n".join(plugin_entries) if plugin_entries else ""
 
     return f"""**Available Commands**
 
 {commands_text}{plugin_section}
-
-**Turn modifier:**
-{goal_text}
 
 **Scheduling:**
 - Ask any agent in natural language to create or edit one-time or recurring schedules (via the `scheduler` tool)

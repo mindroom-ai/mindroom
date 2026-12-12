@@ -33,6 +33,7 @@ from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.matrix_content_keys import REASONING_CONTENT_KEY, STREAM_STATUS_KEY
 from mindroom.mid_turn import MidTurnMode
+from mindroom.owner_run_options import restore_owner_run
 from mindroom.prompts import QUEUED_MESSAGE_NOTICE_TEXT
 from mindroom.response_payload_preparation import _STEER_CONTINUATION_LINE, _steered_follow_up_prompt
 from mindroom.teams.presentation import NO_TEAM_RESPONSE
@@ -40,7 +41,7 @@ from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import follow_up_envelope
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
-from mindroom.turn_record import TurnRecord
+from mindroom.turn_record import SourceDisposition, TurnRecord
 from mindroom.usage.storage import run_usage_snapshot
 from tests.fakes.scripted_model import SYNTHETIC, Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.response_runner_helpers import _envelope, _plain_request, _target
@@ -1018,3 +1019,46 @@ async def test_job_follow_up_turn_steers_for_its_requester_only(
         assert len(model.requests) == 2
         assert any(QUEUED_MESSAGE_NOTICE_TEXT in str(m.content) for m in model.requests[-1].messages)
     notice.release()
+
+
+async def test_steer_carries_a_persistent_goal_into_the_next_invocation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tools: type[_Tools],
+) -> None:
+    """A real mid-batch steer yields without completion and the new reply owns the same goal."""
+    turn = await _flow(
+        tmp_path,
+        monkeypatch,
+        scripts={
+            "default": [
+                calls(tool_call("echo", "first", text="checking")),
+                calls(tool_call("wait_goal", "park", reason="awaiting an external event")),
+                answer("Standing by."),
+            ],
+        },
+    )
+    notices = _queue_while_tool_runs(turn, tools, mode=MidTurnMode.STEER)
+    first = replace(_first_request(), prompt="/goal check deployment", disposition=SourceDisposition.GOAL)
+    await turn.runner.generate_response(first)
+    [notice] = notices
+    assert notice.stopped_reply
+    store = turn.bot.journal_principal().goals
+    active = await store.get(first.room_id, first.thread_id)
+    assert active
+    assert active.status == "active"
+    await _dispatch(turn, notice, mode=MidTurnMode.STEER)
+    waiting = await store.get(first.room_id, first.thread_id)
+    assert waiting
+    assert waiting.goal_id == active.goal_id
+    assert waiting.status == "waiting"
+    assert waiting.objective == "check deployment"
+    before, after = map(restore_owner_run, turn.agent_runs())
+    assert before
+    assert after
+    assert before.invocation != after.invocation
+    assert not before.fulfilled
+    assert after.goal_action == "wait"
+    names = {spec.name for spec in turn.models["default"].requests[1].tools}
+    assert {"wait_goal", "complete_goal", "pause_goal"} <= names
+    assert "start_goal" not in names

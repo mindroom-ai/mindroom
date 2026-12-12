@@ -415,6 +415,11 @@ class AgentBot:
         )
         self._init_runtime_components(on_response_finished=on_response_finished)
 
+    async def _stop_goal_reply(self, reply_id: str, event_id: str) -> None:
+        event = await self.journal_principal().load_event(event_id)
+        if event is not None:
+            await self._delivery_gateway.stop_reply_by_id(reply_id, event.receipt_order)
+
     def journal_principal(self) -> PrincipalStore:
         """Return this bot's principal-bound projection view, once the journal is open."""
         return self._journal_principal
@@ -743,6 +748,7 @@ class AgentBot:
         )
         self._command_turn_executor = CommandTurnExecutor(
             CommandTurnExecutorDeps(
+                stop_goal_reply=self._stop_goal_reply,
                 runtime=self._runtime_view,
                 logger=self.logger,
                 runtime_paths=self.runtime_paths,

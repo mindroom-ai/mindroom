@@ -9619,8 +9619,7 @@ async def test_a_route_exactly_at_the_read_limit_is_sent_whole(tmp_path: Path, m
     ("bodies", "expected"),
     [
         (("/goal inspect the report",), SourceDisposition.GOAL),
-        (("/goal",), SourceDisposition.GOAL_USAGE),
-        (("inspect the report", "!goal"), SourceDisposition.GOAL),
+        (("!goal pause the staging deployment",), SourceDisposition.GOAL),
     ],
 )
 async def test_goal_follows_an_authenticated_steward_handoff(
@@ -9629,7 +9628,7 @@ async def test_goal_follows_an_authenticated_steward_handoff(
     bodies: tuple[str, ...],
     expected: SourceDisposition,
 ) -> None:
-    """Route real tasks normally, but choose a bare goal's responder without a routing model."""
+    """Route natural task text normally even if its first word resembles a goal control."""
     config = _two_agent_config(tmp_path)
     room = _room_with_members(config, ROUTER_AGENT_NAME, "general", "research")
     steward = _build_harness(config, tmp_path / "steward", agent_name=ROUTER_AGENT_NAME)
@@ -9661,11 +9660,11 @@ async def test_goal_follows_an_authenticated_steward_handoff(
 
 
 @pytest.mark.asyncio
-async def test_bare_goal_routes_deterministically_within_the_threads_eligible_agents(
+async def test_bare_goal_is_a_command_not_a_steward_route(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The lowest room ID is irrelevant when an existing thread restricts the routing pool."""
+    """The steward must never send status requests to a model or create a hidden relay."""
     config = _two_agent_config(tmp_path)
     config.agents["editor"] = AgentConfig(display_name="Editor")
     persist_entity_accounts(config, runtime_paths_for(config))
@@ -9685,8 +9684,7 @@ async def test_bare_goal_routes_deterministically_within_the_threads_eligible_ag
 
     await steward.deliver(room, _text_event("/goal", thread_id=_THREAD_ROOT))
 
-    [route] = steward.gateway.routes
-    assert route[content_keys.ROUTE_EVENT_TYPE]["entity"] == _entity_user_id(config, "general")
+    assert not steward.gateway.routes
     select.assert_not_called()
 
 
