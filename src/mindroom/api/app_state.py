@@ -9,12 +9,13 @@ from typing import TYPE_CHECKING
 from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
 
     import httpx
     import nio
     from fastapi import FastAPI
 
+    from mindroom.agent_activity.store import ActivityStore
     from mindroom.agent_cli.session import TurnToolRegistry
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
     from mindroom.api.auth import ApiAuthState
@@ -89,6 +90,8 @@ class EmbeddedRuntime:
     agent_call_room: Callable[[str], AgentCallRoom | None]
     reactive_triggers: ReactiveTriggerService
     owner_client: Callable[[], nio.AsyncClient | None] | None = None
+    activity_store: ActivityStore | None = None
+    redacted_event_ids: Callable[[Sequence[tuple[str, str]]], Awaitable[set[tuple[str, str]]]] | None = None
 
 
 @dataclass(frozen=True)

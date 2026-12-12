@@ -252,6 +252,29 @@ class EventJournalStore:
             ),
         )
 
+    async def redacted_event_ids(self, refs: Sequence[tuple[str, str]]) -> set[tuple[str, str]]:
+        """Look up a page's Matrix event references across journal principals in one short read."""
+        if not refs:
+            return set()
+        pairs = ", ".join("(?, ?)" for _ in refs)
+        params = tuple(part for ref in refs for part in ref)
+
+        def read(transaction: Transaction) -> set[tuple[str, str]]:
+            return {
+                (str(row["room_id"]), str(row["event_id"]))
+                for row in transaction.fetchall(
+                    f"""WITH refs(room_id, event_id) AS (VALUES {pairs})
+                    SELECT refs.room_id, refs.event_id FROM refs
+                    WHERE EXISTS (
+                        SELECT 1 FROM event_redactions AS redaction
+                        WHERE redaction.room_id = refs.room_id AND redaction.event_id = refs.event_id
+                    )""",  # noqa: S608 - only placeholder tuples are interpolated
+                    params,
+                )
+            }
+
+        return await self.backend.read(read)
+
     async def load_approval_signals(self) -> None:
         """Load every principal's paused replies into the approval signals, before any bot follows them."""
         await self.backend.write(approval_signals.load)

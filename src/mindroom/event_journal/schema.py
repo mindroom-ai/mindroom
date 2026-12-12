@@ -906,6 +906,7 @@ _INDEXES = (
     ON matrix_delivery_outbox (principal_id, reply_id, reply_sequence)
     WHERE reply_id IS NOT NULL
     """,
+    "CREATE INDEX IF NOT EXISTS event_redactions_room_event ON event_redactions (room_id, event_id)",
     """
     CREATE INDEX IF NOT EXISTS turns_response ON turns (agent_name, response_event_id)
     """,

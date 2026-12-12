@@ -1,0 +1,185 @@
+"""Activity durability, writer isolation, and the payload that may reach SQLite."""
+
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+import stat
+import threading
+from contextlib import closing
+from typing import TYPE_CHECKING
+
+import pytest
+
+from mindroom.agent_activity import store as store_module
+from mindroom.agent_activity.classify import action_id
+from mindroom.agent_activity.models import RETENTION_MS, now_ms
+from mindroom.agent_activity.recorder import ActivityContext, AgentActivityRecorder, record_activity
+from mindroom.agent_activity.store import ActivityStore
+from mindroom.config.main import Config
+from mindroom.tool_system.events import tool_args_chat_preview
+from tests.agent_activity.helpers import ALIAS, ALICE, ROOM, action
+from tests.runtime_fixture_helpers import test_runtime_paths as runtime_paths_for
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+    from pathlib import Path
+
+    from mindroom.agent_activity.models import ActivityRecord
+
+
+@pytest.mark.asyncio
+async def test_upsert_keeps_initial_timestamp_identity_and_first_terminal_outcome(tmp_path: Path) -> None:
+    """A replay, stale update, or unrelated room cannot rewrite who did what and when."""
+    store = ActivityStore(tmp_path / "actions.sqlite")
+    await asyncio.to_thread(store.initialize)
+    start = now_ms() - 10_000
+    initial = action("id", timestamp=start, status="running", summary="started")
+    await asyncio.to_thread(store.write, [initial])
+    await asyncio.to_thread(
+        store.write,
+        [
+            action("id", timestamp=start + 10, room_id="!other:localhost"),
+            action("id", timestamp=start - 1, status="running", summary="outdated"),
+        ],
+    )
+    assert await store.read("1", (), 10) == [initial]
+    await asyncio.to_thread(
+        store.write,
+        [
+            action("id", timestamp=start + 50, status="approved", summary="finished"),
+            action("id", timestamp=start + 100, status="running"),
+            action("id", timestamp=start + 101, status="denied"),
+        ],
+    )
+    [saved] = await store.read("1", (), 10)
+    assert (saved.timestamp_ms, saved.updated_at_ms, saved.detail.status, saved.detail.summary) == (
+        start,
+        start + 50,
+        "approved",
+        "finished",
+    )
+    assert action_id("approval", "a:b", "c") != action_id("approval", "a", "b:c")
+    assert action_id("approval", "a") != action_id("tool", "a")
+    assert action_id("tool", " /ü?%").split(":")[1].isalnum()
+
+
+@pytest.mark.asyncio
+async def test_retention_clamps_reads_before_pruning_and_prunes_in_transactions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Expired actions are hidden immediately, and maintenance never deletes more than a chunk per commit."""
+    store = ActivityStore(tmp_path / "actions.sqlite", prune_batch=2, max_rows=3)
+    clock = now_ms()
+    monkeypatch.setattr(store_module, "now_ms", lambda: clock)
+    await asyncio.to_thread(store.initialize)
+    for index in range(3):
+        await asyncio.to_thread(store.write, [action(str(index), timestamp=clock - RETENTION_MS + index)])
+    clock += 100
+    assert not await store.read("1", (), 10)
+    with closing(sqlite3.connect(store.path)) as db:
+        assert db.execute("SELECT count(*) FROM agent_actions").fetchone()[0] == 3
+    statements: list[str] = []
+    writer = ActivityStore._writer
+
+    def traced(self: ActivityStore) -> sqlite3.Connection:
+        db = writer(self)
+        db.set_trace_callback(statements.append)
+        return db
+
+    monkeypatch.setattr(ActivityStore, "_writer", traced)
+    fresh = [action(f"fresh-{index}", timestamp=clock + index) for index in range(8)]
+    await asyncio.to_thread(store.write, fresh)
+    assert await store.read("1", (), 10) == fresh[-1:-4:-1]
+    deletes = [sql for sql in statements if sql.startswith("DELETE")]
+    assert len(deletes) == 5  # 3 expired and 5 over cap, at most two per transaction.
+    assert all("LIMIT 2" in sql or "LIMIT 1" in sql for sql in deletes)
+    assert statements.count("COMMIT") == len(deletes) + 1
+
+
+@pytest.mark.asyncio
+async def test_wal_writer_never_blocks_producers_or_readers_and_drains(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lock the database writer while exercising both the independent read snapshot and bounded queue."""
+    recorder = AgentActivityRecorder(tmp_path, max_pending=2)
+    await recorder.start()
+    store = recorder.store
+    started = threading.Event()
+    write = ActivityStore.write
+
+    def observed(self: ActivityStore, records: Sequence[ActivityRecord]) -> None:
+        started.set()
+        write(self, records)
+
+    initial = action("before")
+    await asyncio.to_thread(store.write, [initial])
+    monkeypatch.setattr(ActivityStore, "write", observed)
+    try:
+        with closing(sqlite3.connect(store.path)) as db:
+            assert stat.S_IMODE(store.path.stat().st_mode) == 0o600
+            assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+            assert db.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+            db.execute("BEGIN IMMEDIATE")
+            recorder.enqueue(action("waiting-for-lock"))
+            assert await asyncio.to_thread(started.wait, 2)
+            recorder.enqueue(action("queued-1"))
+            recorder.enqueue(action("queued-2"))
+            recorder.enqueue(action("dropped"))
+            assert recorder.dropped == 1
+            assert await asyncio.wait_for(store.read("1", (), 10), 2) == [initial]
+            db.rollback()
+    finally:
+        await recorder.stop()
+    assert len(await store.read("1", (), 10)) == 4
+    assert await store.read("action_id = ?", (action_id("tool", "dropped"),), 1) == []
+
+
+@pytest.mark.asyncio
+async def test_persist_only_bounded_redacted_previews_and_canonical_requester(tmp_path: Path) -> None:
+    """Tool credentials, oversized strings, and arbitrary metadata never enter the index."""
+    paths = runtime_paths_for(tmp_path)
+    config = Config.model_validate(
+        {
+            "agents": {"helper": {"display_name": "Helper", "private": {"per": "user"}}},
+            "authorization": {"aliases": {ALICE: [ALIAS]}},
+        },
+    )
+    recorder = AgentActivityRecorder(paths.storage_root)
+    await recorder.start()
+    try:
+        record_activity(
+            config,
+            paths,
+            ActivityContext("helper", ALIAS, ROOM),
+            "tool",
+            ("sample",),
+            "failed",
+            "Authorization: Bearer fixture-token " + "x" * 200_000,
+            tool_name="run",
+            render_arguments=tool_args_chat_preview,
+            arguments={"nested": [{"password": "fixture-password"}], "text": "z" * 200_000},
+            result={"client_secret": "fixture-client", "data": "z" * 200_000},
+            error="api_key=fixture-error\n" + "y" * 200_000,
+            raw_status="arbitrary-" + "z" * 200_000,
+        )
+    finally:
+        await recorder.stop()
+    [saved] = await recorder.store.read("1", (), 2)
+    detail = saved.detail
+    assert saved.agent_scope == "private"
+    assert detail.requester_user_id == ALICE
+    assert detail.metadata == {}
+    assert len(detail.summary) <= 240
+    assert detail.redacted_args_preview
+    assert len(detail.redacted_args_preview) <= 512
+    assert detail.redacted_result_preview
+    assert len(detail.redacted_result_preview) <= 2048
+    assert detail.redacted_error_preview
+    assert len(detail.redacted_error_preview) <= 2048
+    serialized = detail.model_dump_json()
+    for secret in ("fixture-token", "fixture-password", "fixture-client", "fixture-error"):
+        assert secret not in serialized
+        assert secret.encode() not in recorder.store.path.read_bytes()

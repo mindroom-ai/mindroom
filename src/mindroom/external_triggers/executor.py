@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any, Literal
 
+from mindroom.agent_activity.recorder import ActivityContext, record_activity
 from mindroom.constants import ORIGINAL_SENDER_KEY, PER_FIRE_THREAD_ROOT_KEY, SKIP_MENTIONS_KEY, SOURCE_KIND_KEY
 from mindroom.dispatch_source import EXTERNAL_TRIGGER_SOURCE_KIND
 from mindroom.external_triggers.models import HEARTBEAT_TRIGGER_KIND
@@ -121,6 +122,26 @@ async def execute_external_trigger(
         latest_thread_event_id=latest_event_id,
         extra_content=extra_content,
     )
+
+    def record(matrix_event_id: str | None) -> None:
+        key = payload.event_id or matrix_event_id
+        if key is not None:
+            record_activity(
+                config,
+                runtime_paths,
+                ActivityContext(
+                    snapshot.target.agent,
+                    snapshot.owner_user_id,
+                    room_id,
+                    thread_event_id,
+                    matrix_event_id,
+                ),
+                "external_trigger",
+                (snapshot.uid, key, "delivered" if matrix_event_id else "failed"),
+                "completed" if matrix_event_id else "failed",
+                "External trigger delivery",
+            )
+
     if snapshot.target.reopen_on_fire and visible_thread_id is not None:
         try:
             await reopen_thread_if_resolved(
@@ -139,6 +160,7 @@ async def execute_external_trigger(
                 exc_info=True,
             )
             if snapshot.target.draft_only:
+                record(None)
                 if isinstance(exc, ThreadTagsPermissionError):
                     msg = "External trigger cannot reopen resolved thread due to insufficient permissions"
                     raise ExternalTriggerReopenPermissionError(msg) from exc
@@ -153,9 +175,9 @@ async def execute_external_trigger(
         ),
         message_type=message_builder.wake_event_type(silent=snapshot.target.silent),
     )
-    if delivered is None:
-        return None
-    return delivered.event_id
+    event_id = None if delivered is None else delivered.event_id
+    record(event_id)
+    return event_id
 
 
 async def post_external_trigger_notice(

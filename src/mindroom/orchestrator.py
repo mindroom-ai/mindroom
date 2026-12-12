@@ -16,12 +16,14 @@ from contextlib import (
 )
 from contextvars import Context
 from dataclasses import dataclass, field
+from datetime import datetime
 from functools import partial
 from typing import TYPE_CHECKING, NoReturn, cast, overload
 from uuid import uuid4
 
 import uvicorn
 
+from mindroom.agent_activity.recorder import ActivityContext, AgentActivityRecorder, record_activity
 from mindroom.agent_cli.session import TurnToolRegistry
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex, RefreshOutcome
 from mindroom.agent_reply_membership_sync import AgentReplyMembershipSync
@@ -53,6 +55,8 @@ from mindroom.delegation.recovery import cancel_approval_delegations
 from mindroom.desktop.identity import controller_identity_for_live_bot
 from mindroom.egress_broker.env import egress_broker_enabled
 from mindroom.embeddings.embedder_health import check_embedder_health, handle_embedder_config_reload
+from mindroom.event_journal.approval_signals import ShownCard
+from mindroom.event_journal.identity import agent_of_principal
 from mindroom.event_journal.legacy_ledger import import_all_legacy_ledger_files
 from mindroom.event_loop_stall import (
     EventLoopStallDetector,
@@ -107,6 +111,7 @@ from mindroom.startup_errors import EventJournalLostError, MatrixSessionPoisoned
 from mindroom.startup_maintenance import StartupMaintenanceController
 from mindroom.storage_format import check_storage_format, finalize_storage_format
 from mindroom.token_counting.families import start_loading_o200k
+from mindroom.tool_system.events import tool_args_chat_preview
 from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.tool_system.plugins import (
     ConfigPlugins,
@@ -184,7 +189,7 @@ if TYPE_CHECKING:
 
     from mindroom.desktop.identity import DesktopControllerIdentity
     from mindroom.event_journal.approval_continuations import ApprovalContinuation
-    from mindroom.event_journal.approval_signals import EndedApproval
+    from mindroom.event_journal.approval_signals import DecidedCard, EndedApproval
     from mindroom.event_journal.store import EventJournalStore
     from mindroom.event_journal.views import ApprovalDeliveryView
     from mindroom.matrix.users import AgentMatrixUser
@@ -340,6 +345,8 @@ class _MultiAgentOrchestrator:
     # The one journal every bot in this process borrows a store from, opened on
     # first use and closed after the last bot stops.
     _open_journal: OpenEventJournal | None = field(default=None, init=False, repr=False)
+    _activity: AgentActivityRecorder | None = field(default=None, init=False, repr=False)
+    _stop_activity_signals: tuple[Callable[[], None], ...] = field(default=(), init=False, repr=False)
     _journal_held: bool = field(default=False, init=False, repr=False)
     running: bool = field(default=False, init=False)
     _idle_compaction: IdleCompactionService = field(init=False, repr=False)
@@ -1760,6 +1767,53 @@ class _MultiAgentOrchestrator:
         await store.load_approval_signals()
         # Each paused turn ends as its approval does: the approval's end is the one place every paused turn ends.
         store.approval_signals.follow_ended_approvals(self._end_paused_turn)
+        activity = AgentActivityRecorder(self.runtime_paths.storage_root)
+        await activity.start()
+        self._activity = activity
+        self._stop_activity_signals = (
+            store.approval_signals.follow_shown_cards(self._record_approval_activity),
+            store.approval_signals.follow_decided_cards(self._record_approval_activity),
+        )
+
+    def _record_approval_activity(self, card: ShownCard | DecidedCard) -> None:
+        payload = card.payload
+        agent = payload.get("agent_name")
+        requester = payload.get("requester_id")
+        requested = payload.get("requested_at")
+        tool = payload.get("tool_name")
+        if not isinstance(agent, str) or not isinstance(tool, str) or not isinstance(requested, str):
+            return
+        try:
+            timestamp = datetime.fromisoformat(requested)
+            if timestamp.tzinfo is None:
+                return
+        except ValueError:
+            return
+        pending = isinstance(card, ShownCard)
+        thread = payload.get("thread_id")
+        arguments = payload.get("arguments")
+        sender = (agent_of_principal(card.sender_principal_id),) if card.sender_principal_id else ()
+        record_activity(
+            self.config,
+            self.runtime_paths,
+            ActivityContext(
+                agent,
+                requester if isinstance(requester, str) else None,
+                card.room_id,
+                thread if isinstance(thread, str) else None,
+                card.card_event_id,
+                sender,
+            ),
+            "approval",
+            (card.principal_id, card.delivery_id),
+            "running" if pending else "approved" if card.status == "approved" else "denied",
+            "Tool approval requested" if pending else "Tool approval decided",
+            tool_name=tool,
+            timestamp_ms=int(timestamp.timestamp() * 1000),
+            arguments=arguments if isinstance(arguments, dict) else None,
+            render_arguments=tool_args_chat_preview,
+            raw_status="pending_approval" if pending else card.status,
+        )
 
     def _end_paused_turn(self, ended: EndedApproval) -> None:
         """End a paused turn through the bot of its entity, or through any running bot for an entity now gone."""
@@ -1797,6 +1851,8 @@ class _MultiAgentOrchestrator:
             agent_call_room=self._call_transcripts_runtime.agent_call_room,
             reactive_triggers=self.reactive_triggers,
             owner_client=lambda: self.running_entity_client(ROUTER_AGENT_NAME),
+            activity_store=None if self._activity is None else self._activity.store,
+            redacted_event_ids=None if self._open_journal is None else self._open_journal.store.redacted_event_ids,
         )
 
     async def _reply_delivery_open(self, entity_name: str, reply_id: str, delivery_id: str) -> bool:
@@ -1827,7 +1883,7 @@ class _MultiAgentOrchestrator:
                 release_plugins(self._plugin_generation)
                 self._plugin_generation = None
 
-    async def stop(self) -> None:  # noqa: C901, PLR0915 - one ordered shutdown sequence
+    async def stop(self) -> None:  # noqa: C901, PLR0912, PLR0915 - one ordered shutdown sequence
         """Stop all agent bots."""
         self.running = False
         self._stopping = True
@@ -1909,6 +1965,12 @@ class _MultiAgentOrchestrator:
                 failures.append(cancellation)
             failures.extend(result for result in results if isinstance(result, BaseException))
 
+        if self._activity is not None:
+            for unsubscribe in self._stop_activity_signals:
+                unsubscribe()
+            self._stop_activity_signals = ()
+            activity, self._activity = self._activity, None
+            await release("agent_activity", activity.stop())
         if not fleet_shutdown.owns_resources:
             try:
                 await run_shutdown_step("tool_job_runtime", self._tool_job_runtime.stop())

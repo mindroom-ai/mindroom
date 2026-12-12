@@ -16,12 +16,13 @@ from collections import defaultdict, deque
 from dataclasses import dataclass
 from http import HTTPStatus
 from threading import Lock
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import quote, urlencode
 from uuid import uuid4
 
 import nio
 
+from mindroom.agent_activity.recorder import ActivityContext, current_tool_activity_key, record_activity
 from mindroom.attachments.storage import filter_attachments_for_context, load_attachment
 from mindroom.constants import AGENT_AUTHORED_KEY
 from mindroom.custom_tools.attachments import resolve_context_attachment_record
@@ -182,16 +183,41 @@ async def write_as_person(
     failure's type alone, and raised again.
     """
     written = _Written(room_id=write.room_id)
+    status: Literal["completed", "failed"] = "failed"
+    raw_status = None
     try:
         fields = await _write(client, actor, turn, write, written)
     except REQUEST_FAILURES as error:
         _audit(actor, write, written, "error", request_failure(error))
         raise
     except BaseException as error:
+        raw_status = "interrupted"
         _audit(actor, write, written, "interrupted", type(error).__name__)
         raise
-    _audit(actor, write, written, "ok")
-    return fields
+    else:
+        status = "completed"
+        _audit(actor, write, written, "ok")
+        return fields
+    finally:
+        key = current_tool_activity_key.get()
+        record_activity(
+            turn.config,
+            turn.runtime_paths,
+            ActivityContext(
+                actor.agent_name,
+                actor.person_user_id,
+                written.room_id,
+                turn.target.resolved_thread_id if turn.target.room_id == written.room_id else None,
+                written.event_id or write.event_id,
+                (turn.transport_agent_name,) if turn.transport_agent_name else (),
+            ),
+            "matrix_user_write" if key is None else "tool",
+            key or (written.room_id or "", written.event_id or uuid4().hex),
+            status,
+            "Matrix user write",
+            tool_name="matrix_user_write",
+            raw_status=raw_status,
+        )
 
 
 def _audit(

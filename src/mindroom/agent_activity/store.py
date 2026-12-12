@@ -1,0 +1,168 @@
+"""A separate, primary-only WAL index; no connections survive a read or batch."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sqlite3
+from contextlib import closing
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from .models import RETENTION_MS, ActivityRecord, AgentActionDetail, now_ms
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+    from pathlib import Path
+
+__all__ = ["ActivityStore"]
+
+_COLUMNS = """action_id, timestamp_ms, updated_at_ms, agent_scope, personal_agents_json, agent_name, room_id,
+thread_id, event_id, requester_user_id, category, tool_name, status, summary, redacted_args_preview,
+source_kind, redacted_result_preview, redacted_error_preview, duration_ms, metadata_json"""
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS agent_actions (
+    action_id TEXT PRIMARY KEY, timestamp_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL,
+    agent_scope TEXT NOT NULL, personal_agents_json TEXT NOT NULL, agent_name TEXT NOT NULL,
+    room_id TEXT, thread_id TEXT, event_id TEXT, requester_user_id TEXT, category TEXT NOT NULL, tool_name TEXT,
+    status TEXT NOT NULL, summary TEXT NOT NULL, redacted_args_preview TEXT, source_kind TEXT NOT NULL,
+    redacted_result_preview TEXT, redacted_error_preview TEXT, duration_ms INTEGER, metadata_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS actions_time ON agent_actions (timestamp_ms DESC, action_id DESC);
+CREATE INDEX IF NOT EXISTS actions_room ON agent_actions (room_id, timestamp_ms DESC, action_id DESC);
+CREATE INDEX IF NOT EXISTS actions_agent ON agent_actions (agent_name, timestamp_ms DESC, action_id DESC);
+CREATE INDEX IF NOT EXISTS actions_event ON agent_actions (event_id);
+"""
+_UPSERT = f"""
+INSERT INTO agent_actions ({_COLUMNS}) VALUES ({", ".join("?" for _ in _COLUMNS.split(","))})
+ON CONFLICT (action_id) DO UPDATE SET updated_at_ms = max(agent_actions.updated_at_ms, excluded.updated_at_ms),
+    status = excluded.status, summary = excluded.summary, redacted_args_preview = excluded.redacted_args_preview,
+    redacted_result_preview = excluded.redacted_result_preview, redacted_error_preview = excluded.redacted_error_preview,
+    duration_ms = excluded.duration_ms, metadata_json = excluded.metadata_json
+WHERE agent_actions.status = 'running'
+    AND (excluded.status != 'running' OR excluded.updated_at_ms > agent_actions.updated_at_ms)
+    AND agent_actions.agent_name = excluded.agent_name AND agent_actions.room_id IS excluded.room_id
+    AND agent_actions.requester_user_id IS excluded.requester_user_id
+    AND agent_actions.agent_scope = excluded.agent_scope
+    AND agent_actions.personal_agents_json = excluded.personal_agents_json
+    AND agent_actions.event_id IS excluded.event_id AND agent_actions.thread_id IS excluded.thread_id
+"""  # noqa: S608 - fixed columns and placeholders
+
+
+def _values(record: ActivityRecord) -> tuple[object, ...]:
+    action = record.detail
+    return (
+        action.action_id,
+        record.timestamp_ms,
+        record.updated_at_ms,
+        record.agent_scope,
+        json.dumps(record.personal_agents),
+        action.agent_name,
+        action.room_id,
+        action.thread_id,
+        action.event_id,
+        action.requester_user_id,
+        action.category,
+        action.tool_name,
+        action.status,
+        action.summary,
+        action.redacted_args_preview,
+        action.source_kind,
+        action.redacted_result_preview,
+        action.redacted_error_preview,
+        action.duration_ms,
+        json.dumps(action.metadata),
+    )
+
+
+def _record(row: sqlite3.Row) -> ActivityRecord:
+    fields = dict(row)
+    timestamp = fields.pop("timestamp_ms")
+    return ActivityRecord(
+        timestamp_ms=timestamp,
+        updated_at_ms=fields.pop("updated_at_ms"),
+        agent_scope=fields.pop("agent_scope"),
+        personal_agents=tuple(json.loads(fields.pop("personal_agents_json"))),
+        detail=AgentActionDetail.model_validate(
+            {
+                **fields,
+                "timestamp": ActivityRecord.timestamp_at(timestamp),
+                "metadata": json.loads(fields["metadata_json"]),
+            },
+        ),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ActivityStore:
+    """Read-only connections for queries, and synchronous writes for the recorder's worker thread."""
+
+    path: Path
+    max_rows: int = 250_000
+    prune_batch: int = 2000
+
+    def initialize(self) -> None:
+        """Create a private database and enter WAL mode before the runtime serves it."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.path, os.O_CREAT | os.O_NOFOLLOW | os.O_WRONLY, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+        with closing(self._writer()) as db:
+            if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
+                msg = "Agent activity storage requires SQLite WAL support"
+                raise RuntimeError(msg)
+            db.executescript(_SCHEMA)
+        self.prune()
+
+    def _writer(self) -> sqlite3.Connection:
+        db = sqlite3.connect(self.path, timeout=5)
+        db.execute("PRAGMA synchronous=NORMAL")
+        return db
+
+    def write(self, records: Sequence[ActivityRecord]) -> None:
+        """Commit one batch, then enforce the row cap and retention in short write transactions."""
+        with closing(self._writer()) as db, db:
+            db.executemany(_UPSERT, map(_values, records))
+        self.prune()
+
+    def prune(self) -> None:
+        """Remove expired rows, then excess oldest rows, committing no more than one chunk at a time."""
+        cutoff = now_ms() - RETENTION_MS
+        with closing(self._writer()) as db:
+            while True:
+                with db:
+                    count = db.execute(
+                        """DELETE FROM agent_actions WHERE action_id IN (
+                            SELECT action_id FROM agent_actions WHERE timestamp_ms < ?
+                            ORDER BY timestamp_ms, action_id LIMIT ?)""",
+                        (cutoff, self.prune_batch),
+                    ).rowcount
+                if count < self.prune_batch:
+                    break
+            excess = db.execute("SELECT count(*) FROM agent_actions").fetchone()[0] - self.max_rows
+            while excess > 0:
+                chunk = min(excess, self.prune_batch)
+                with db:
+                    db.execute(
+                        """DELETE FROM agent_actions WHERE action_id IN (
+                            SELECT action_id FROM agent_actions ORDER BY timestamp_ms, action_id LIMIT ?)""",
+                        (chunk,),
+                    )
+                excess -= chunk
+
+    def _read(self, where: str, params: Sequence[object], limit: int) -> list[ActivityRecord]:
+        with closing(sqlite3.connect(f"{self.path.as_uri()}?mode=ro", uri=True, timeout=5)) as db:
+            db.row_factory = sqlite3.Row
+            rows = db.execute(
+                f"""SELECT {_COLUMNS} FROM agent_actions WHERE timestamp_ms >= ? AND ({where})
+                ORDER BY timestamp_ms DESC, action_id DESC LIMIT ?""",  # noqa: S608 - internal SQL fragments, bound values
+                (now_ms() - RETENTION_MS, *params, limit),
+            ).fetchall()
+        return [_record(row) for row in rows]
+
+    async def read(self, where: str, params: Sequence[object], limit: int) -> list[ActivityRecord]:
+        """Execute one bounded query off-loop, closing SQLite before returning any rows."""
+        return await asyncio.to_thread(self._read, where, params, limit)

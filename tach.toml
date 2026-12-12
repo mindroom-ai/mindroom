@@ -652,6 +652,7 @@ depends_on = [
     "mindroom.turn_restrictions",
 ]
 visibility = [
+    "mindroom.orchestrator",
     "mindroom.agent_cli.delegation",
     "mindroom.agent_reply_membership_sync",
     "mindroom.approval.continuation_rules",
@@ -3120,6 +3121,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.external_triggers.executor"
 depends_on = [
+    "mindroom.agent_activity.recorder",
     "mindroom.turn_restrictions",
     "mindroom.constants",
     "mindroom.matrix_content_keys",
@@ -5001,6 +5003,7 @@ visibility = ["mindroom.custom_tools.matrix_user", "mindroom.custom_tools.matrix
 [[modules]]
 path = "mindroom.custom_tools.matrix_user_writes"
 depends_on = [
+    "mindroom.agent_activity.recorder",
     "mindroom.entity_resolution",
     "mindroom.matrix.provenance",
     "mindroom.matrix.room_membership",
@@ -6253,6 +6256,9 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.orchestrator"
 depends_on = [
+    "mindroom.agent_activity.recorder",
+    "mindroom.event_journal",
+    "mindroom.tool_system.events",
     "mindroom.memory.runtime",
     "mindroom.config.resolution",
     "mindroom.database_runtime",
@@ -9892,6 +9898,9 @@ visibility = ["mindroom.scheduling.runtime"]
 [[modules]]
 path = "mindroom.scheduling.executor"
 depends_on = [
+    "mindroom.agent_activity.models",
+    "mindroom.agent_activity.recorder",
+    "mindroom.entity_resolution",
     "mindroom.matrix.client_delivery",
     "mindroom.constants",
     "mindroom.matrix_content_keys",
@@ -10597,6 +10606,9 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_system.tool_hooks"
 depends_on = [
+    "mindroom.agent_activity.models",
+    "mindroom.agent_activity.recorder",
+    "mindroom.tool_system.events",
     "mindroom.ai_policy",
     "mindroom.config.resolution",
     "mindroom.tool_system.declarations",
@@ -14076,6 +14088,8 @@ visibility = [
 [[modules]]
 path = "mindroom.delegation.records"
 depends_on = [
+    "mindroom.agent_activity.models",
+    "mindroom.agent_activity.recorder",
     "mindroom.atomic_file",
     "mindroom.constants",
     "mindroom.delegation.legacy_records",
@@ -16979,6 +16993,8 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.automations.runner"
 depends_on = [
+    "mindroom.agent_activity.models",
+    "mindroom.agent_activity.recorder",
     "mindroom.automations.steps",
     "mindroom.automations.threads",
     "mindroom.config.automations",
@@ -17930,6 +17946,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.reactive_triggers.dispatch"
 depends_on = [
+    "mindroom.agent_activity.recorder",
     "mindroom.config.triggers",
     "mindroom.constants",
     "mindroom.matrix_content_keys",
@@ -21933,4 +21950,66 @@ visibility = [
     "mindroom.orchestration.workflow_runtime",
     "mindroom.reply_turn.workflow",
     "mindroom.turn_plan",
+]
+
+[[modules]]
+path = "mindroom.agent_activity"
+depends_on = []
+
+[[modules]]
+path = "mindroom.agent_activity.classify"
+depends_on = []
+
+[[modules]]
+path = "mindroom.agent_activity.models"
+depends_on = []
+
+[[modules]]
+path = "mindroom.agent_activity.query"
+depends_on = [
+    "mindroom.agent_activity.models",
+    "mindroom.agent_activity.visibility",
+]
+
+[[modules]]
+path = "mindroom.agent_activity.recorder"
+depends_on = [
+    "mindroom.agent_activity.classify",
+    "mindroom.agent_activity.models",
+    "mindroom.agent_activity.redaction",
+    "mindroom.agent_activity.store",
+    "mindroom.constants",
+    "mindroom.logging_config",
+    "mindroom.requester_identity",
+]
+
+[[modules]]
+path = "mindroom.agent_activity.redaction"
+depends_on = [
+    "mindroom.redaction",
+]
+
+[[modules]]
+path = "mindroom.agent_activity.store"
+depends_on = [
+    "mindroom.agent_activity.models",
+]
+
+[[modules]]
+path = "mindroom.agent_activity.visibility"
+depends_on = [
+    "mindroom.agent_activity.classify",
+    "mindroom.config.personal_agents",
+]
+
+[[modules]]
+path = "mindroom.api.agent_activity"
+depends_on = [
+    "mindroom.agent_activity.models",
+    "mindroom.agent_activity.query",
+    "mindroom.agent_activity.visibility",
+    "mindroom.api.app_state",
+    "mindroom.api.config_lifecycle",
+    "mindroom.plugin_http",
+    "mindroom.requester_identity",
 ]

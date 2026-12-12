@@ -24,6 +24,8 @@ from zoneinfo import ZoneInfo
 
 from croniter import croniter
 
+from mindroom.agent_activity.models import now_ms
+from mindroom.agent_activity.recorder import ActivityContext, record_activity
 from mindroom.authorization import is_sender_allowed_for_agent_reply_in_room
 from mindroom.automations.steps import AUTOMATION_HOOK_PREFIX, Ask, AutomationContext, Done
 from mindroom.automations.threads import automations_tracking_root, record_automation_thread
@@ -107,6 +109,8 @@ class _PendingRun:
     thread_id: str
     ask: Ask
     deadline: datetime
+    event_id: str
+    started_ms: int
 
 
 def _next_time(cron: str, now: datetime, timezone: str) -> datetime:
@@ -361,6 +365,7 @@ class AutomationRunner:
                     requester=requester_id,
                 )
                 return
+            started = now_ms()
             try:
                 step = await asyncio.to_thread(_check, config, self.runtime_paths, chain, definition)
             except (OSError, ValueError) as exc:
@@ -371,10 +376,13 @@ class AutomationRunner:
                     requester=requester_id,
                     error=str(exc),
                 )
+                self._record_activity(config, chain, started, failed=True)
                 await self._notify(bot, chain, None, f"⚠️ The {automation.name} automation could not run: {exc}")
                 return
             if step is not None:
                 posted = await self._post(config, bot, chain, None, step, clock_offset)
+            if not posted:
+                self._record_activity(config, chain, started, failed=step is not None)
         finally:
             if not posted:
                 self._release(instance)
@@ -383,6 +391,8 @@ class AutomationRunner:
         """Run the continuation of a prompt whose run ended, then post its next prompt or its notice."""
         chain = pending.chain
         posted = False
+        config = None
+        failed = timed_out
         try:
             config = self.config_provider()
             bot = self.bot_provider(chain.agent_name)
@@ -394,6 +404,7 @@ class AutomationRunner:
             try:
                 step = await asyncio.to_thread(pending.ask.then, config, pending.thread_id, timed_out)
             except (OSError, ValueError) as exc:
+                failed = True
                 logger.warning(
                     "Automation step failed",
                     agent=chain.agent_name,
@@ -411,9 +422,50 @@ class AutomationRunner:
                     await self._tag_thread(bot, chain, thread_id, RESOLVED_THREAD_TAG)
                 return
             posted = await self._post(config, bot, chain, pending.thread_id, step, timedelta(0))
+        except BaseException:
+            failed = True
+            raise
         finally:
+            if config is not None:
+                self._record_activity(
+                    config,
+                    chain,
+                    pending.started_ms,
+                    failed=failed,
+                    pending=pending,
+                    timed_out=timed_out,
+                )
             if not posted:
                 self._release(chain.instance)
+
+    def _record_activity(
+        self,
+        config: Config,
+        chain: _Chain,
+        started: int,
+        *,
+        failed: bool,
+        pending: _PendingRun | None = None,
+        timed_out: bool = False,
+    ) -> None:
+        record_activity(
+            config,
+            self.runtime_paths,
+            ActivityContext(
+                chain.agent_name,
+                chain.requester_id,
+                chain.room_id,
+                pending.thread_id if pending else None,
+                pending.event_id if pending else None,
+            ),
+            "automation",
+            (chain.key, str(started) if pending is None else pending.event_id),
+            "failed" if failed else "completed",
+            "Automation run",
+            timestamp_ms=started,
+            duration_ms=max(0, now_ms() - started),
+            raw_status="expired" if timed_out else None,
+        )
 
     async def _requester_can_run(self, config: Config, bot: AgentBot, chain: _Chain) -> bool:
         requester_id = chain.requester_id
@@ -483,7 +535,7 @@ class AutomationRunner:
         thread = event_id if target_thread is None else target_thread
         # The run's hour starts once the prompt is delivered, however long the wait, the check, or the send took.
         delivered = datetime.now(UTC) + clock_offset
-        self._pending[event_id] = _PendingRun(chain, thread, ask, delivered + _RUN_FALLBACK)
+        self._pending[event_id] = _PendingRun(chain, thread, ask, delivered + _RUN_FALLBACK, event_id, now_ms())
         self._wake.set()
         if target_thread is None:
             try:

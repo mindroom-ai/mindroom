@@ -569,7 +569,7 @@ def _signal_shown_request_card(transaction: Transaction, principal_id: str, *, d
     """Signal the first showing of the request card this delivery carries, while its call is undecided."""
     row = transaction.fetchone(
         """
-        SELECT cards.room_id, initial.payload_json
+        SELECT cards.room_id, initial.payload_json, cards.sender_principal_id
         FROM approval_cards AS cards
         INNER JOIN matrix_delivery_outbox AS initial
           ON initial.principal_id = cards.principal_id
@@ -586,7 +586,14 @@ def _signal_shown_request_card(transaction: Transaction, principal_id: str, *, d
     if row is not None:
         approval_signals.shown(
             transaction,
-            approval_signals.ShownCard(delivery_id, event_id, str(row["room_id"]), json.loads(row["payload_json"])),
+            approval_signals.ShownCard(
+                delivery_id,
+                event_id,
+                str(row["room_id"]),
+                json.loads(row["payload_json"]),
+                principal_id=principal_id,
+                sender_principal_id=row["sender_principal_id"],
+            ),
         )
 
 
