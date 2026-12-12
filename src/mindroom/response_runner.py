@@ -50,7 +50,7 @@ from mindroom.final_delivery import (
     TurnProgress,
     model_call_limit_notice,
 )
-from mindroom.goals.admission import admit_goal, finish_goal_turn
+from mindroom.goals.admission import admit_goal, finish_goal_turn, goal_start_refusal
 from mindroom.history.manual import resolve_manual_compaction_plan
 from mindroom.history.reply_compactions import ReplyCompactionLifecycle, ReplyCompactions
 from mindroom.history.runtime import compact_scope_now
@@ -170,7 +170,7 @@ from mindroom.turn_model import (
 )
 from mindroom.turn_origin import SenderKind, TurnIntent
 from mindroom.turn_plan import has_turn_planners, resolve_turn_plan
-from mindroom.turn_record import FixedReply, RevisionSnapshotChangedError
+from mindroom.turn_record import FixedReply, RevisionSnapshotChangedError, SourceDisposition
 from mindroom.turn_restrictions import TurnRestrictions, restamp_derived_turn_restrictions
 from mindroom.usage.turn import with_prior_usage
 from mindroom.usage.turn_storage import prior_provider_calls
@@ -2031,7 +2031,15 @@ class ResponseRunner:
             if not isinstance(refreshed, ResponseRequest):
                 return refreshed
             request = refreshed
+        handle = current_span()
         reply = fixed_reply or (request.disposition.fixed_reply if request.disposition is not None else None)
+        if reply is None and handle is not None and request.disposition is SourceDisposition.GOAL:
+            reply = await goal_start_refusal(
+                self.deps.replies.store.goals,
+                request,
+                reply_id=handle.reply_id,
+                ad_hoc_team=team is not None and self.deps.agent_name not in self.deps.runtime.config.teams,
+            )
         if reply is not None:
             activate_run(None)
             await self._settle_fixed_reply(request, reply, response_kind=response_kind)
@@ -2076,7 +2084,6 @@ class ResponseRunner:
             )
             placeholder_model_name = team_models.team_model_name
         # A planner (or resumed workflow) may answer without a model.
-        handle = current_span()
         replay = handle is not None and handle.span.kind is rl.SpanKind.REPLAY
         has_planner = has_turn_planners(self.deps.tool_runtime)
         self._set_span_reply_model(

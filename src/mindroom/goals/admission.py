@@ -19,7 +19,25 @@ if TYPE_CHECKING:
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.turn_origin import TurnOrigin
 
-__all__ = ["admit_goal", "finish_goal_turn"]
+__all__ = ["admit_goal", "finish_goal_turn", "goal_start_refusal"]
+
+_CONFLICT = FixedReply("Goal not started. Check the existing goal with /goal.")
+
+
+async def goal_start_refusal(
+    store: GoalStore,
+    request: ResponseRequest,
+    *,
+    reply_id: str,
+    ad_hoc_team: bool,
+) -> FixedReply | None:
+    """Refuse before team judgment. The bound reply may be recovering its own start."""
+    goal = await store.get(request.room_id, request.thread_id)
+    if goal and goal.status != "completed" and goal.bound_reply_id != reply_id:
+        return _CONFLICT
+    if ad_hoc_team:
+        return FixedReply("Goals need a single agent or a configured team. Mention one to start a goal.")
+    return None
 
 
 def _goal_eligible(origin: TurnOrigin, thread_id: str | None, history_limit: int | None) -> bool:
@@ -84,7 +102,7 @@ async def admit_goal(  # noqa: C901, PLR0911, PLR0912 - start, replay, resume an
             reply_id=reply_id,
         )
         if not goal:
-            return request, FixedReply("Goal not started. Check the existing goal with /goal.")
+            return request, _CONFLICT
     if not goal or (goal.owner_entity, goal.owner_entity_kind, goal.requester_id) != (
         entity,
         kind,

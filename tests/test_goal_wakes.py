@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -19,7 +20,7 @@ from mindroom.turn_restrictions import DENY_ALL
 from tests.fakes.scripted_model import answer, calls, tool_call
 from tests.goal_helpers import goal_context
 from tests.response_runner_helpers import _plain_request, _target
-from tests.test_reply_endings_characterization import _turn
+from tests.test_reply_endings_characterization import _team_reply, _turn
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -211,3 +212,35 @@ async def test_native_wait_must_be_solo_and_is_not_replayed(tmp_path: Path, monk
     assert goal.goal_id == owner.goal_id
     assert goal.status == "waiting"
     assert goal.reason == "watch check"
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+async def test_ad_hoc_team_goal_refused_before_selection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    conflict: bool,
+) -> None:
+    """An ad hoc team cannot bind a goal to the individual presenting its reply."""
+    turn = await _turn(tmp_path, monkeypatch, streaming=False, scripts={"default": []})
+    request = replace(_plain_request(_target()), prompt="/goal watch", disposition=SourceDisposition.GOAL)
+    goals = turn.bot.journal_principal().goals
+    if conflict:
+        assert await goals.start(
+            request.room_id,
+            None,
+            owner_entity="other",
+            owner_entity_kind="agent",
+            requester_id="@other:test",
+            objective="busy",
+            invocation="other",
+            reply_id="other",
+        )
+    before = await goals.get(request.room_id, None)
+    select = AsyncMock()
+    monkeypatch.setattr(turn.runner, "_select_model_path", select)
+    await _team_reply(turn, request)
+    select.assert_not_called()
+    assert ("existing goal" if conflict else "configured team") in turn.homeserver.bodies[-1]
+    assert await goals.get(request.room_id, None) == before
+    assert not turn.models["default"].requests

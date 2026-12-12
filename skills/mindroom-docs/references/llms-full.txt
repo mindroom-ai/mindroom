@@ -5982,6 +5982,7 @@ Start a goal with `/goal <task>` or `!goal <task>`:
 ```
 
 The first message follows normal mentions and routing and starts one goal for this thread (or room in room mode).
+Choose one agent or a configured team; an ad hoc group of agents cannot own a persistent goal.
 An agent can also propose `start_goal` for your explicit approval.
 Normal tool approvals still apply.
 Your follow-ups to the same agent or team continue the goal without changing the objective.

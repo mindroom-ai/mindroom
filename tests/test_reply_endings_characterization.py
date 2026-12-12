@@ -2637,6 +2637,51 @@ async def test_editing_a_goal_status_command_does_not_authorize_a_task(
         assert await other.bot.journal_principal().replies.for_sources((_SOURCE,)) is None
 
 
+@pytest.mark.parametrize("during_tool", [False, True])
+@pytest.mark.parametrize("action", ["pause", "clear"])
+async def test_goal_control_ends_work_at_the_next_loop_boundary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    echo_tool: type[_EchoTools],
+    action: str,
+    *,
+    during_tool: bool,
+) -> None:
+    """An in-flight request cannot start work, and a batch already running cannot start another request."""
+
+    async def halt() -> None:
+        goals = turn.bot.journal_principal().goals
+        goal = await goals.get(_ROOM, None)
+        assert goal
+        if action == "pause":
+            assert await goals.change(goal, "pause", "user_command")
+        else:
+            assert await goals.clear(goal)
+
+    original = echo_tool.echo
+
+    async def echo(self: _EchoTools, text: str) -> str:
+        """Echo the text back."""
+        await halt()
+        return await original(self, text)
+
+    monkeypatch.setattr(echo_tool, "echo", echo)
+    batch = calls(tool_call("echo", "work", text="started"))
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        tools=[_ECHO_TOOL],
+        scripts={"default": [batch if during_tool else [Await(halt), *batch]]},
+    )
+    request = replace(_plain_request(_target()), prompt="/goal echo", disposition=SourceDisposition.GOAL)
+    await turn.runner.generate_response(request)
+    assert len(turn.models["default"].requests) == 1
+    assert echo_tool.calls == (["started"] if during_tool else [])
+    if not during_tool:
+        assert not any(m.tool_calls for run in turn.agent_runs() for m in run.messages or ())
+
+
 @pytest.mark.parametrize("completed", [False, True], ids=["before-first-request", "after-receipt"])
 async def test_an_authored_goal_restarts_with_only_its_unfinished_work(  # noqa: PLR0915
     tmp_path: Path,

@@ -6,7 +6,7 @@ import hashlib
 import json
 from dataclasses import dataclass, replace
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.agent_loop.model_loop import ContinueText, PassText
 from mindroom.approval.tool_approval import resolve_tool_approval_approver
@@ -31,7 +31,7 @@ from mindroom.goal_mode import (
 )
 from mindroom.hooks.enrichment import continuation_notice_message, render_enrichment_block, render_transient_context
 from mindroom.hooks.types import EnrichmentItem
-from mindroom.llm.messages import Message
+from mindroom.llm.messages import Message, is_standing_turn_context
 from mindroom.reply_scope import current_span
 from mindroom.run_metadata_keys import MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY
 from mindroom.tool_jobs.control import job_owns_execution
@@ -45,7 +45,7 @@ from mindroom.usage.turn import project_turn_usage
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from mindroom.agent_loop.model_loop import ContinueAfterTextHook, LoopState, TextContinuation
+    from mindroom.agent_loop.model_loop import ContinueAfterTextHook, LoopState, OwnerGuard, TextContinuation
     from mindroom.agent_loop.tools import NestedToolHost
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -193,12 +193,13 @@ class OwnerRunEffects:
     owner_tool_offers: tuple[OwnerToolOffer, ...] = ()
     transient_enrichment: tuple[EnrichmentItem, ...] = ()
     continue_after_text: tuple[ContinueAfterTextHook, ...] = ()
+    owner_guard: OwnerGuard | None = None
 
     def context_messages(self) -> tuple[Message, ...]:
         """Separate non-replayable authority from other standing context (which history does replay)."""
         if not self.transient_enrichment:
             return ()
-        content = render_transient_context((render_enrichment_block(list(self.transient_enrichment)),))
+        content = _context_content(self.transient_enrichment)
         return (Message(role="user", content=content, is_turn_context=True, ephemeral=True),)
 
 
@@ -327,8 +328,32 @@ def resolve_owner_run(owner: OwnerRun | None = None, *, record: AnyRunRecord | N
             return False
         return await span.runtime.store.goals.change(goal, action, text, outcome=status) is not None
 
-    async def continue_after_text(state: LoopState, turn: TurnCompleted) -> TextContinuation:
+    async def owner_guard(state: LoopState, phase: Literal["request", "tools"]) -> bool:
         nonlocal revision
+        if owner.observe(state.record).fulfilled:
+            # Our own transition permits a final checkpoint, not another tool batch.
+            return phase == "request"
+        goal = await active()
+        if goal is None:
+            return False
+        # Never accept an edit on behalf of a request that hasn't seen it yet.
+        if phase == "request" and revision != goal.revision:
+            refreshed = OwnerRun.project(owner.invocation, goal)
+            context = _goal_enrichment(refreshed, instructions)
+            for index, message in enumerate(state.messages):
+                if message.ephemeral and is_standing_turn_context(message):
+                    state.messages[index] = replace(message, content=_context_content(context))
+                    break
+            else:
+                return False
+            state.record.metadata = owner_run_metadata(state.record.metadata, refreshed)
+            state.messages.append(
+                replace(continuation_notice_message("Goal edited. Follow the updated objective."), ephemeral=True),
+            )
+            revision = goal.revision
+        return True
+
+    async def continue_after_text(state: LoopState, turn: TurnCompleted) -> TextContinuation:
         if owner.goal_id is not None:
             goal = await active()
             if goal is None:
@@ -337,10 +362,7 @@ def resolve_owner_run(owner: OwnerRun | None = None, *, record: AnyRunRecord | N
                 await change("pause", "step_limit" if not state.has_tool_budget else "budget_limit", None)
                 return PassText()
             if revision != goal.revision:
-                revision = goal.revision
-                return ContinueText(
-                    replace(continuation_notice_message(f"Goal edited. {_objective(goal.objective)}"), ephemeral=True),
-                )
+                return ContinueText()
         if (
             not state.has_tool_budget
             or turn.stop_reason not in (None, "end")
@@ -374,6 +396,19 @@ def resolve_owner_run(owner: OwnerRun | None = None, *, record: AnyRunRecord | N
             " Alternatively call `wait_goal` alone after confirming a wake source, or `pause_goal` on cancellation, "
             "task switch or a human blocker. After any transition, report briefly and stop."
         )
+    return OwnerRunEffects(
+        (offer,),
+        _goal_enrichment(owner, instructions),
+        (continue_after_text,),
+        owner_guard if owner.goal_id is not None else None,
+    )
+
+
+def _context_content(items: tuple[EnrichmentItem, ...]) -> str:
+    return render_transient_context((render_enrichment_block(list(items)),))
+
+
+def _goal_enrichment(owner: OwnerRun, instructions: str) -> tuple[EnrichmentItem, ...]:
     enrichment: tuple[EnrichmentItem, ...] = (
         EnrichmentItem(key=owner.option.value, text=instructions, persist=False, minimal_required=True),
     )
@@ -386,7 +421,7 @@ def resolve_owner_run(owner: OwnerRun | None = None, *, record: AnyRunRecord | N
                 minimal_required=True,
             ),
         )
-    return OwnerRunEffects((offer,), enrichment, (continue_after_text,))
+    return enrichment
 
 
 def _objective(text: str) -> str:

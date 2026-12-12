@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pytest
 
+from mindroom.event_journal import replies
+from mindroom.event_journal.approval_continuations import ApprovalFailure
 from mindroom.event_journal.store import EventJournalStore
+from mindroom.reply_lifecycle import ApprovalFailureKind
+from tests import test_event_journal_store as journal_tests
+from tests.reply_span_helpers import paused_for_approval
 from tests.test_reply_store import PRINCIPAL, ROOM, _claimed
 
 if TYPE_CHECKING:
@@ -152,3 +158,70 @@ async def test_wait_survives_restart(tmp_path: Path) -> None:
         assert resumed.reason is None
     finally:
         await store.close()
+
+
+@pytest.mark.parametrize("edit", [True, False])
+async def test_stop_only_pauses_the_bound_reply(journal_store: EventJournalStore, *, edit: bool) -> None:
+    """Neither superseding the bound reply nor stopping a different reply is a goal Stop."""
+    principal = journal_store.principal(PRINCIPAL)
+    reply, _ = await _claimed(principal)
+    goal = await start(journal_store, reply_id=reply.reply_id if edit else "other")
+    assert goal
+    waiting = await principal.goals.change(goal, "wait", "watch")
+    assert waiting
+    await principal.replies.stop(reply.reply_id, receipt_order=10, now_ns=100, superseded_by_edit=edit)
+    assert await principal.goals.get(ROOM, reply.thread_id) == waiting
+
+
+@pytest.mark.parametrize(
+    ("kind", "edit", "reason"),
+    [
+        (ApprovalFailureKind.ERROR, False, "turn_error"),
+        (ApprovalFailureKind.INTERRUPTED, False, "turn_error"),
+        (ApprovalFailureKind.USER_STOP, False, "stopped_by_user"),
+        (ApprovalFailureKind.USER_STOP, True, None),
+        (ApprovalFailureKind.SHUTDOWN, False, None),
+        (ApprovalFailureKind.RESTART, False, None),
+    ],
+)
+async def test_approval_failure_settles_bound_goal(
+    journal_store: EventJournalStore,
+    kind: ApprovalFailureKind,
+    reason: str | None,
+    *,
+    edit: bool,
+) -> None:
+    """Failure settlement owns the parked approval, but restart must leave the goal live."""
+    principal = journal_store.principal("agent@alice")
+    approvals = journal_tests.TestApprovalContinuations
+    await approvals.admit_sources(principal)
+    paused = await paused_for_approval(principal, approvals.continuation(state="waiting"))
+    assert paused
+    assert paused.span_id
+    span = await principal.replies.span(paused.span_id)
+    assert span
+    goal = await principal.goals.start(
+        paused.room_id,
+        paused.thread_id,
+        owner_entity="agent",
+        owner_entity_kind="agent",
+        requester_id="@human:test",
+        objective="work",
+        invocation="first",
+        reply_id=span.reply_id,
+    )
+    assert goal
+    if edit:
+        await principal.replies.stop(span.reply_id, receipt_order=10, now_ns=100, superseded_by_edit=True)
+    await journal_store.backend.write(
+        lambda tx: replies.approval_finished(
+            tx,
+            "agent@alice",
+            replace(paused, failure=ApprovalFailure(kind)),
+            owner_available=True,
+        ),
+    )
+    saved = await principal.goals.get(paused.room_id, paused.thread_id)
+    assert saved
+    assert saved.reason == reason
+    assert saved.status == ("paused" if reason else "active")

@@ -1739,9 +1739,14 @@ class DeliveryGateway:
         await self._after_reply_commit(recorded)
         return True
 
-    async def stop_reply_by_id(self, reply_id: str, receipt_order: int) -> None:
+    async def stop_reply_by_id(self, reply_id: str, receipt_order: int, *, superseded_by_edit: bool = False) -> None:
         """Record a Stop on one reply, even before Matrix acknowledged its event, and run what it left."""
-        recorded = await self.deps.outbox.replies.stop(reply_id, receipt_order=receipt_order, now_ns=time.time_ns())
+        recorded = await self.deps.outbox.replies.stop(
+            reply_id,
+            receipt_order=receipt_order,
+            now_ns=time.time_ns(),
+            superseded_by_edit=superseded_by_edit,
+        )
         if recorded is not None:
             await self._after_reply_commit(recorded)
 

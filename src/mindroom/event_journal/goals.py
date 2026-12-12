@@ -13,10 +13,11 @@ from .identity import encode_thread_id
 
 if TYPE_CHECKING:
     from mindroom.goals.state import Change, Outcome
+    from mindroom.reply_lifecycle import Reply
 
     from .backend import Transaction, TransactionBackend
 
-__all__ = ["GoalStore", "pause_stopped"]
+__all__ = ["GoalStore", "pause_bound"]
 
 _COLUMNS = tuple(f.name for f in fields(Goal))
 _KEY = "room_id=? AND thread_id=? AND goal_id=? AND revision=?"
@@ -27,12 +28,20 @@ def _read(tx: Transaction, room_id: str, thread_id: str) -> Goal | None:
     return Goal(**row) if row else None
 
 
-def pause_stopped(tx: Transaction, room_id: str, thread_id: str | None) -> None:
-    """Run inside the reply/approval Stop transaction, never as a post-commit effect."""
+def pause_bound(tx: Transaction, reply: Reply, reason: Literal["stopped_by_user", "turn_error"]) -> None:
+    """Only a user Stop can interrupt a parked goal; failures settle active work on this reply."""
     tx.execute(
-        """UPDATE conversation_goals SET status='paused', reason='stopped_by_user', revision=revision+1, updated_at=?
-        WHERE room_id=? AND thread_id=? AND status IN ('active', 'waiting')""",
-        (datetime.now(UTC).isoformat(), room_id, encode_thread_id(thread_id)),
+        """UPDATE conversation_goals SET status='paused', reason=?, revision=revision+1, updated_at=?
+        WHERE room_id=? AND thread_id=? AND bound_reply_id=?
+          AND (status='active' OR (status='waiting' AND ?='stopped_by_user'))""",
+        (
+            reason,
+            datetime.now(UTC).isoformat(),
+            reply.room_id,
+            encode_thread_id(reply.thread_id),
+            reply.reply_id,
+            reason,
+        ),
     )
 
 

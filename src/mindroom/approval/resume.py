@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 
     from mindroom.agent_loop.build import AgentBuild
-    from mindroom.agent_loop.model_loop import ContinueAfterTextHook, LoopHooks, LoopState
+    from mindroom.agent_loop.model_loop import LoopHooks, LoopState
     from mindroom.agent_loop.run import Persist
     from mindroom.agent_loop.spec import AgentSpec
     from mindroom.config.main import Config
@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelRequest, ModelSelected
     from mindroom.llm.runs import AnyRunRecord, RunRecord
+    from mindroom.owner_run_options import OwnerRunEffects
     from mindroom.run_storage import RunStorage
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -277,7 +278,7 @@ class ResumeRunner:
     replay_stored_history: bool = True
     steering: bool = False
     """Whether the resumed run owns its reply, as a top-level approval's does; a delegated child's does not."""
-    continue_after_text: tuple[ContinueAfterTextHook, ...] = ()
+    owner_effects: OwnerRunEffects | None = None
     checkpoints: bool = False
     """Whether to checkpoint work before another request, including a goal's completion receipt."""
     prepare_wire: _PrepareWire | None = None
@@ -322,7 +323,7 @@ class ResumeRunner:
                 execution_identity=self.execution_identity,
                 turn_recorder=self.turn_recorder,
                 checkpoints=self.checkpoints,
-                continue_after_text=self.continue_after_text,
+                owner_effects=self.owner_effects,
                 on_usage_updated=_note_usage if on_usage is not None else None,
                 on_login_fallback=self.on_login_fallback,
                 pruned_tool_output_version=offered_tool_output_version(self.build.spec),

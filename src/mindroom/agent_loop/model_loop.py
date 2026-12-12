@@ -217,6 +217,7 @@ class StopText:
 
 type TextContinuation = PassText | ContinueText | StopText
 type RequestDecision = SendRequest | EndRun
+type OwnerGuard = Callable[[LoopState, Literal["request", "tools"]], Awaitable[bool]]
 type BeforeRequestHook = Callable[[LoopState], Awaitable[RequestDecision]]
 type OptionalInputHook = Callable[[LoopState], Awaitable[Message | None]]
 type AfterTurnHook = Callable[[LoopState, ModelRequest, Message], Awaitable[None]]
@@ -294,6 +295,7 @@ class LoopHooks:
 
     - ``on_run_start``: called with the record and run after restoring the call budget and before connecting tools,
       with ``resuming`` distinguishing a resume from a new run.
+    - ``owner_guard``: revalidate a persistent owner before preparing a request or admitting a tool batch.
     - ``before_request``: awaited in order before every model request, after the request cap; a hook may rewrite
       ``state.messages`` in place (mid-turn compaction), append to them (the approval receipt), or end the loop
       (participation, the skill review's budget).
@@ -338,6 +340,7 @@ class LoopHooks:
     """
 
     on_run_start: RunStartHook | None = None
+    owner_guard: OwnerGuard | None = None
     before_request: tuple[BeforeRequestHook, ...] = ()
     optional_input: OptionalInputHook | None = None
     stream_steer: Callable[[], StreamSteerHook | None] | None = None
@@ -577,7 +580,9 @@ async def _accept_response(
     if hooks.on_login_fallback is not None and tracker.login_fallback is not None:
         hooks.on_login_fallback(tracker.login_fallback)
     _notify_usage_updated(hooks, state)
-    if message.tool_calls and _interrupted(hooks):
+    if message.tool_calls and (
+        _interrupted(hooks) or (hooks.owner_guard is not None and not await hooks.owner_guard(state, "tools"))
+    ):
         if (prose := _discard_unstarted_batch(state, message, steer)) is not None:
             await _after_turn(hooks, state, request, prose)
         return False
@@ -664,6 +669,8 @@ async def _before_request(hooks: LoopHooks, state: LoopState) -> RequestDecision
             assert budget is not None
             budget.stop_if_exhausted(entity=_entity(state.record))
         return EndRun(limit)
+    if hooks.owner_guard is not None and not await hooks.owner_guard(state, "request"):
+        return EndRun()
     if (owner := observed_goal_owner(state.record)) and owner.get("goal_id") and owner.get("fulfilled"):
         remaining = {name: fn for name, fn in state.offered.functions.items() if not is_goal_action(fn)}
         state.offered = PreparedTools(functions=remaining)
@@ -981,11 +988,13 @@ async def _answer_resumed(
     answered: list[ToolExecution] = []
     for requirement in decided:
         execution = requirement.tool_execution
-        if execution.confirmed is True and state.no_tools:
+        if execution.confirmed is True and (
+            state.no_tools or (hooks.owner_guard is not None and not await hooks.owner_guard(state, "tools"))
+        ):
             execution.is_error = True
             execution.counts_as_tool_failure = False
             execution.requires_confirmation = False
-            execution.result = NO_TOOLS_DENIAL_MESSAGE
+            execution.result = NO_TOOLS_DENIAL_MESSAGE if state.no_tools else "Goal no longer active."
             results.append(tool_result_message(execution))
         elif execution.confirmed is True:
             # The decision has been taken and covers the call whatever gate its function has now, so the dispatcher
@@ -1478,6 +1487,7 @@ __all__ = [
     "LoopStopReason",
     "ModelCallBudget",
     "OptionalInputHook",
+    "OwnerGuard",
     "PassText",
     "PlanToolBatchHook",
     "RequestDecision",

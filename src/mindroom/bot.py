@@ -722,6 +722,7 @@ class AgentBot:
                 stop_reply=lambda reply, receipt_order: self._delivery_gateway.stop_reply_by_id(
                     reply.reply_id,
                     receipt_order,
+                    superseded_by_edit=True,
                 ),
                 receipt_order=self._journal_dispatcher.receipt_order,
                 timestamp_formatter=format_local_timestamp,

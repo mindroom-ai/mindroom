@@ -12,12 +12,15 @@ from mindroom.command_registry import BUILTIN_COMMAND_REGISTRY, command_has_side
 from mindroom.commands import goal_commands
 from mindroom.commands.parsing import CommandType
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
+from mindroom.history.summary_message import is_compaction_summary
 from mindroom.llm.messages import system_text
 from mindroom.turn_record import SourceDisposition
 from mindroom.turns.facts import IngressFacts, command_for, source_disposition_for
 from tests.authorization_helpers import make_test_command_handler_context
 from tests.fakes.scripted_model import Await, answer, calls, tool_call
+from tests.fakes.summary_model import summary_model
 from tests.goal_helpers import goal_context
+from tests.history_helpers import SummaryCalls
 from tests.response_runner_helpers import _target
 from tests.support.turn_inputs import drain_coalescing
 from tests.test_reply_endings_characterization import _REQUESTER, _ROOM, _SOURCE, _dispatch_room_message, _turn
@@ -209,21 +212,35 @@ async def test_edit_notifies_once_and_invalidates_stale_completion(
         monkeypatch,
         streaming=False,
         seed_source=False,
+        tools=["compact_context"],
         scripts={
             "default": [
                 [Await(edit), *calls(tool_call("complete_goal", "stale", status="achieved"))],
                 answer("Rechecking."),
-                answer("Working."),
+                calls(tool_call("compact_context", "fold")),
                 calls(tool_call("complete_goal", "current", status="partial")),
                 answer("Updated."),
             ],
         },
     )
+    summary = SummaryCalls()
+    monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", summary)
+    turn.bot.config.models["default"].context_window = 100_000
+    turn.bot.config.models["summary"] = turn.bot.config.models["default"].model_copy(update={"id": "summary-model"})
+    assert turn.bot.config.defaults.compaction
+    turn.bot.config.defaults.compaction.model = "summary"
+    turn.models["summary"] = summary_model()
     await _send(turn, 0, "/goal old objective")
     requests = turn.models["default"].requests
-    assert "Goal changed" in requests[1].messages[-1].get_content_string()
-    assert "new objective" in requests[2].messages[-1].get_content_string()
-    assert goal_context(requests[3].messages).count("new objective") == 1
+    assert any("Goal changed" in m.get_content_string() for m in requests[1].messages)
+    assert "Goal edited" in goal_context(requests[1].messages)
+    assert "new objective" in goal_context(requests[1].messages)
+    assert len(summary.inputs) == 1
+    assert any(is_compaction_summary(m) for m in requests[3].messages)
+    context = goal_context(requests[3].messages)
+    assert "Goal edited" not in context
+    assert "old objective" not in context
+    assert context.count("new objective") == 1
     goal = await turn.bot.journal_principal().goals.get(_ROOM, _SOURCE)
     assert goal
     assert goal.outcome == "partial"
@@ -277,3 +294,21 @@ async def test_goal_command_permissions(tmp_path: Path, monkeypatch: pytest.Monk
             assert saved.status == "paused"
         else:
             assert saved is None
+
+
+@pytest.mark.asyncio
+async def test_failed_resume_preparation_pauses_goal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Failure after binding, before generation, is still a terminal goal error."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        seed_source=False,
+        scripts={"default": [calls(tool_call("wait_goal", "wait", reason="pending")), answer("Waiting.")]},
+    )
+    await _send(turn, 0, "/goal watch")
+    monkeypatch.setattr(turn.runner, "_prepare_agent_turn", AsyncMock(side_effect=RuntimeError("setup failed")))
+    await _send(turn, 1, "/goal resume")
+    saved = await turn.bot.journal_principal().goals.get(_ROOM, _SOURCE)
+    assert saved
+    assert (saved.status, saved.reason) == ("paused", "turn_error")

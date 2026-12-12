@@ -9660,6 +9660,31 @@ async def test_goal_follows_an_authenticated_steward_handoff(
 
 
 @pytest.mark.asyncio
+async def test_goal_conflict_routes_without_judgment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An eligible responder can send a fixed refusal without spending tokens to select it."""
+    config = _two_agent_config(tmp_path)
+    room = _room_with_members(config, ROUTER_AGENT_NAME, "general", "research")
+    steward = _build_harness(config, tmp_path, agent_name=ROUTER_AGENT_NAME)
+    assert await steward.runtime.orchestrator.event_journal_store().goals.start(
+        room.room_id,
+        _THREAD_ROOT,
+        owner_entity="research",
+        owner_entity_kind="agent",
+        requester_id=_SENDER,
+        objective="busy",
+        invocation="other",
+        reply_id="other",
+    )
+    select = AsyncMock()
+    monkeypatch.setattr("mindroom.router.relay.suggest_responder_for_message", select)
+    monkeypatch.setattr("mindroom.router.relay.judge_thread_responder", select)
+    await steward.deliver(room, _text_event("/goal new objective", thread_id=_THREAD_ROOT))
+    select.assert_not_called()
+    [route] = steward.gateway.routes
+    assert route[content_keys.ROUTE_DISPOSITION_KEY] == "goal"
+
+
+@pytest.mark.asyncio
 async def test_bare_goal_is_a_command_not_a_steward_route(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

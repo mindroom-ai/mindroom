@@ -99,7 +99,6 @@ if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager
 
     from mindroom.agent_loop.build import AgentBuild
-    from mindroom.agent_loop.model_loop import ContinueAfterTextHook
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.approval_calls import ApprovalCall
@@ -111,6 +110,7 @@ if TYPE_CHECKING:
     from mindroom.llm.events import RunEvent
     from mindroom.llm.messages import Message
     from mindroom.llm.runs import AnyRunRecord, RunRequirement, ToolExecution
+    from mindroom.owner_run_options import OwnerRunEffects
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
     from mindroom.run_storage import RunStorage
     from mindroom.streaming import ProgressPublisher
@@ -363,7 +363,7 @@ async def _continue_persisted_agent(  # noqa: C901, PLR0912, PLR0915 - settle th
     tool_context: ToolRuntimeContext,
     progress: ProgressPublisher | None,
     subagent_cost: SubagentCost,
-    continue_after_text: tuple[ContinueAfterTextHook, ...] = (),
+    owner_effects: OwnerRunEffects,
     proposal: tuple[OwnerRun, ApprovalCall] | None = None,
     live_ai_run: ReplyAiRunProgress | None = None,
     turn_recorder: TurnRecorder | None = None,
@@ -405,8 +405,8 @@ async def _continue_persisted_agent(  # noqa: C901, PLR0912, PLR0915 - settle th
         execution_identity=continuation.execution_identity,
         steering=True,
         replay_stored_history=not continuation.history_replay_disabled,
-        continue_after_text=continue_after_text,
-        checkpoints=bool(continue_after_text),
+        owner_effects=owner_effects,
+        checkpoints=bool(owner_effects.continue_after_text),
         prepare_wire=partial(
             minimal_attempt,
             build,
@@ -932,7 +932,7 @@ class AgentApprovalExecution:
                             progress=progress,
                             subagent_cost=subagent_cost,
                             live_ai_run=live_ai_run,
-                            continue_after_text=owner_effects.continue_after_text,
+                            owner_effects=owner_effects,
                             proposal=proposal,
                             turn_recorder=turn_recorder,
                         )

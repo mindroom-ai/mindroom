@@ -635,7 +635,7 @@ def _agent_loop_hooks(
             on_usage_updated=on_usage_updated,
             on_login_fallback=on_login_fallback if ctx.delegation_depth == 0 else None,
             execution_identity=ctx.execution_identity,
-            continue_after_text=run_context.owner_effects.continue_after_text,
+            owner_effects=run_context.owner_effects,
             model_call_budget=run_context.model_call_budget,
             loop_control=run_context.loop_control,
         ),
