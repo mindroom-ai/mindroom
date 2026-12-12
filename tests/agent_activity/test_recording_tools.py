@@ -4,21 +4,26 @@ from __future__ import annotations
 
 import asyncio
 import json
+import smtplib
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from google.oauth2.credentials import Credentials as GoogleOAuthCredentials
 
+from mindroom.approval.tool_approval import BackgroundScriptToolOrigin, ToolApprovalDecision
 from mindroom.config.generated_agents import GeneratedAgentInfo
 from mindroom.custom_tools import matrix_user_writes
 from mindroom.custom_tools.desktop import DesktopTools
+from mindroom.custom_tools.e2b import MindRoomE2BTools
 from mindroom.custom_tools.google_sheets import GoogleSheetsTools
 from mindroom.custom_tools.matrix_user_authority import MatrixUserActor
 from mindroom.entity_resolution import persist_offline_entity_accounts
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.message_target import MessageTarget
+from mindroom.tool_system import tool_hooks
 from mindroom.tool_system.atlassian_connections import AtlassianConnectionConfig, register_atlassian_connection_tools
 from mindroom.tool_system.google_workspaces import (
     GoogleWorkspaceConfig,
@@ -90,6 +95,43 @@ async def test_sandbox_audit_distinguishes_error_text_from_identical_file_conten
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        ({"action": "download_chart"}, "failed"),
+        ({"action": "download_png", "local_path": "chart.png"}, "failed"),
+        ({"action": "download_png"}, "completed"),
+    ],
+    ids=["missing-chart", "png-save-failed", "artifact-only"],
+)
+async def test_e2b_audit_records_artifact_failures(
+    tmp_path: Path,
+    arguments: dict[str, str],
+    expected: str,
+) -> None:
+    """Artifact presentation stays unchanged, including media on a partial PNG save failure."""
+    paths, config = runtime_paths_for(tmp_path), activity_config()
+    context = activity_tool_context(config, paths)
+    toolkit = MindRoomE2BTools(api_key="fixture")
+    toolkit.last_execution = SimpleNamespace(results=[SimpleNamespace(png="aW1hZ2U=", chart=None)])
+    function = toolkit_function(toolkit, "e2b_files", registered="e2b")
+    assert function is not None
+    async with recording(paths.storage_root) as recorder:
+        with tool_runtime_context(context):
+            result = await run_tool_call(
+                function,
+                arguments,
+                ToolCallContext(run_id="run", session_id="session", call_id="artifact", user_id=ALICE),
+                middleware=[build_tool_hook_middleware(context.hooks, config, paths)],
+            )
+    assert result.status == "ok"
+    assert bool(result.value.images) == (arguments["action"] == "download_png")
+    [row] = await recorder.store.read("1", (), 2)
+    assert row.detail.status == expected
+    assert row.detail.redacted_error_preview == ("Tool reported an error" if expected == "failed" else None)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("redirect", [False, True], ids=["inline", "redirected"])
 @pytest.mark.parametrize(
     ("arguments", "status"),
@@ -151,7 +193,7 @@ async def test_smtp_activity_with_output_files(
     paths, config = runtime_paths_for(tmp_path), activity_config()
     context = activity_tool_context(config, paths)
     smtp = MagicMock(side_effect=OSError("private SMTP failure") if send_fails else None)
-    monkeypatch.setattr(email.smtplib, "SMTP_SSL", smtp)
+    monkeypatch.setattr(smtplib, "SMTP_SSL", smtp)
     function = toolkit_function(
         email._EmailTools("recipient@example.org", "Fixture", "sender@example.org", "fixture"),
         "smtp_send_email",
@@ -399,6 +441,43 @@ async def test_tool_bridge_records_actual_outcomes_and_deduplicates_matrix_user_
     assert (sent.room_id, sent.event_id) == ("!destination:localhost", "$committed")
     assert all(row.agent_scope == "personal" for row in records)
     assert not recorder.store.path.is_relative_to(paths.storage_root / "agents")
+
+
+@pytest.mark.asyncio
+async def test_tool_audit_records_authority_rejection_after_approval(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An approval does not override a lost grant, and the resulting refusal is audited exactly once."""
+    paths, config = runtime_paths_for(tmp_path), activity_config()
+    context = activity_tool_context(config, paths)
+    origin = BackgroundScriptToolOrigin("run", "call", ALICE, "fixture", "read_notes")
+    approve = AsyncMock(return_value=ToolApprovalDecision(approved=True))
+    denied = PermissionError("fixture authority rejection")
+
+    def check_authority(**_kwargs: object) -> None:
+        approve.assert_awaited_once()
+        raise denied
+
+    async def read_notes() -> str:
+        pytest.fail("The revoked tool must not execute")
+
+    monkeypatch.setattr(tool_hooks, "check_current_execution_authority", check_authority)
+    async with recording(paths.storage_root) as recorder:
+        with tool_runtime_context(context):
+            result = await run_tool_call(
+                adapt_callable(read_notes),
+                {},
+                ToolCallContext(run_id="run", session_id="session", call_id="call", user_id=ALICE),
+                middleware=[build_tool_hook_middleware(context.hooks, config, paths, origin, approve)],
+            )
+    assert result.error is denied
+    [row] = await recorder.store.read("1", (), 2)
+    assert (row.detail.tool_name, row.detail.status, row.detail.redacted_error_preview) == (
+        "read_notes",
+        "failed",
+        "PermissionError",
+    )
 
 
 @pytest.mark.asyncio

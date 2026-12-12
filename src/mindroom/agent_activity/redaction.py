@@ -10,7 +10,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 
-__all__ = ["arguments_preview", "metadata_preview", "text"]
+__all__ = ["format_arguments_preview", "metadata_preview", "text"]
 
 
 def text(value: str, limit: int) -> str:
@@ -18,7 +18,7 @@ def text(value: str, limit: int) -> str:
     return redact_sensitive_text(value, max_length=limit).encode("utf-8", "replace").decode()
 
 
-def arguments_preview(
+def format_arguments_preview(
     arguments: dict[str, Any],
     render: Callable[[dict[str, object]], str],
 ) -> str:

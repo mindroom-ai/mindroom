@@ -11,10 +11,17 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from mindroom.agent_activity import recorder as recorder_module
 from mindroom.agent_activity import store as store_module
 from mindroom.agent_activity.classify import action_id, category_for
-from mindroom.agent_activity.models import RETENTION_MS, now_ms
-from mindroom.agent_activity.recorder import ActivityContext, AgentActivityRecorder, record_activity
+from mindroom.agent_activity.models import AUTOMATION_RUN_FALLBACK_MS, RETENTION_MS, now_ms
+from mindroom.agent_activity.recorder import (
+    ActivityContext,
+    AgentActivityRecorder,
+    activity_enabled,
+    record_activity,
+    settle_activity,
+)
 from mindroom.agent_activity.store import ActivityStore
 from mindroom.config.main import Config
 from mindroom.tool_system.events import tool_args_chat_preview
@@ -103,6 +110,73 @@ async def test_retention_clamps_reads_before_pruning_and_prunes_in_transactions(
     assert len(deletes) == 5  # 3 expired and 5 over cap, at most two per transaction.
     assert all("LIMIT 2" in sql or "LIMIT 1" in sql for sql in deletes)
     assert statements.count("COMMIT") == len(deletes) + 2  # Initial batch and automation expiry.
+
+
+@pytest.mark.asyncio
+async def test_cancelled_start_drains_initialization_without_publishing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancellation cannot release the primary while SQLite startup still owns the writer."""
+    paths = runtime_paths_for(tmp_path)
+    recorder = AgentActivityRecorder(paths.storage_root)
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    initialize = ActivityStore.initialize
+
+    def blocked(store: ActivityStore) -> set[str]:
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(5)
+        try:
+            return initialize(store)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(ActivityStore, "initialize", blocked)
+    start = asyncio.create_task(recorder.start())
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        start.cancel()
+        await asyncio.sleep(0)
+        assert not start.done()
+        assert not activity_enabled(paths)
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await start
+    assert finished.is_set()
+    assert not activity_enabled(paths)
+
+
+@pytest.mark.asyncio
+async def test_prune_does_not_expire_an_automation_with_a_queued_settlement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Maintenance between writer batches must not beat a settlement already accepted into the queue."""
+    paths = runtime_paths_for(tmp_path)
+    recorder = AgentActivityRecorder(paths.storage_root)
+    recorder.store = ActivityStore(recorder.store.path, prune_batch=1)
+    monkeypatch.setattr(recorder_module, "_BATCH_SIZE", 1)
+    automation_id = action_id("automation", "$prompt")
+    await recorder.start()
+    try:
+        recorder.enqueue(
+            action(
+                "prompt",
+                action_id=automation_id,
+                source_kind="automation",
+                timestamp=now_ms() - AUTOMATION_RUN_FALLBACK_MS - 1000,
+                status="running",
+            ),
+        )
+        settle_activity(paths, "automation", ("$prompt",), "completed", "Automation run")
+    finally:
+        await recorder.stop()
+    [row] = await recorder.store.read("action_id = ?", (automation_id,), 1)
+    assert row.detail.status == "completed"
 
 
 @pytest.mark.asyncio

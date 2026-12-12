@@ -376,9 +376,9 @@ class MindRoomE2BTools(Toolkit):
     def _download_png(self, result_index: int, output_path: str | None) -> ToolValue:
         result, error = self._execution_result(result_index)
         if error is not None or result is None:
-            return ToolValue(content=error or "No code has been executed yet")
+            return ToolValue(content=NativeStatusError(error or "No code has been executed yet"))
         if not result.png:
-            return ToolValue(content=f"Result at index {result_index} is not a PNG image")
+            return ToolValue(content=NativeStatusError(f"Result at index {result_index} is not a PNG image"))
         png_bytes = base64.b64decode(result.png)
         image_id = str(uuid4())
         image = Image(id=image_id, content=png_bytes, mime_type="image/png", original_prompt=f"Result {result_index}")
@@ -389,23 +389,25 @@ class MindRoomE2BTools(Toolkit):
             root, relative = self._workspace_location(output_path)
             _write_within_root(root, relative, [png_bytes])
         except Exception as exc:
-            return ToolValue(content=f"{base_msg}, but saving it failed: {exc}", images=(image,))
+            return ToolValue(content=NativeStatusError(f"{base_msg}, but saving it failed: {exc}"), images=(image,))
         return ToolValue(content=f"{base_msg} and saved to {output_path}", images=(image,))
 
     def _download_chart(self, result_index: int, output_path: str | None, *, add_as_artifact: bool) -> ToolValue:
         result, error = self._execution_result(result_index)
         if error is not None or result is None:
             prefix = "" if self.last_execution is None else "Error extracting chart data: "
-            return ToolValue(content=f"{prefix}{error or 'No code has been executed yet'}")
+            return ToolValue(content=NativeStatusError(f"{prefix}{error or 'No code has been executed yet'}"))
         target_path = output_path or f"chart-data-{result_index}.json"
         if result.chart is None:
-            return ToolValue(content=f"Result at index {result_index} does not contain interactive chart data")
+            return ToolValue(
+                content=NativeStatusError(f"Result at index {result_index} does not contain interactive chart data"),
+            )
         try:
             chart = result.chart.to_dict()
             root, relative = self._workspace_location(target_path)
             _write_within_root(root, relative, [json.dumps(chart, indent=2).encode()])
         except Exception as exc:
-            return ToolValue(content=f"Error extracting chart data: {exc}")
+            return ToolValue(content=NativeStatusError(f"Error extracting chart data: {exc}"))
         labels = (("title", "Title"), ("x_label", "X-axis"), ("y_label", "Y-axis"))
         summary = "\n".join(
             [

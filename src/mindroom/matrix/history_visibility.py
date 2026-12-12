@@ -172,7 +172,7 @@ class RoomHistory:
     """The room's ``m.room.history_visibility``, ``shared`` when it has none."""
     _joined_at: int
     _invited_at: int
-    policy_timestamp_ms: int | None = None
+    _policy_timestamp_ms: int | None = None
 
     def since(self, recorded_under: str | None = None) -> int | None:
         """Return where the member's view begins, in milliseconds since the epoch, or None for the whole history.
@@ -190,7 +190,7 @@ class RoomHistory:
 
     def allows_timestamp(self, timestamp_ms: int) -> bool:
         """Conservatively apply joined-only history at or before the current policy event."""
-        policy = self.policy_timestamp_ms
+        policy = self._policy_timestamp_ms
         floor = self.since("joined" if policy is not None and timestamp_ms <= policy else None)
         return floor is None or timestamp_ms >= floor
 

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, call
 
 import nio
 import pytest
 from fastapi.testclient import TestClient
 
 from mindroom.agent_activity.models import RETENTION_MS, now_ms
+from mindroom.agent_activity.visibility import RoomVisibility
 from mindroom.api.app_state import app_state
 from mindroom.api.client_sessions import client_session_store
 from mindroom.config.personal_agents import PersonalAgentRoster, PersonalAgentRosterEntry
@@ -94,6 +95,19 @@ def test_membership_history_and_missing_details_fail_closed(audit: AuditAPI) -> 
     state.room_members = None
     for resp in (audit.get(), audit.get(room_id=NONMEMBER), audit.get(f"/{fresh.detail.action_id}")):
         assert resp.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_cached_rooms_do_not_repeat_empty_membership_checks() -> None:
+    """Repeated row batches from an already-checked room need no membership callback."""
+    joined = AsyncMock(side_effect=[[], [ROOM]])
+    rooms = RoomVisibility(ALICE, frozenset({ROOM}), joined, AsyncMock(return_value=RoomHistory("shared", 0, 0)))
+    await rooms.verify(())
+    await rooms.verify(())
+    for _ in range(3):
+        await rooms.verify((ROOM,))
+    assert rooms.allows(ROOM, now_ms())
+    assert joined.await_args_list == [call(()), call([ROOM])]
 
 
 @pytest.mark.asyncio

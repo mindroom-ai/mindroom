@@ -62,6 +62,9 @@ class ActionFilters:
         if self.since is not None and self.until is not None and self.since > self.until:
             msg = "since must not be later than until"
             raise InvalidActivityQueryError(msg, status_code=422)
+        if self.q is not None and "\x00" in self.q:
+            msg = "Search query cannot contain NUL characters"
+            raise InvalidActivityQueryError(msg, status_code=422)
         fields = {
             "room_id": self.room_id,
             "agent_name": self.agent_name,

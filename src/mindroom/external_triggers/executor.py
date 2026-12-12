@@ -91,38 +91,6 @@ async def execute_external_trigger(
     if thread_event_id is None and not snapshot.target.new_thread:
         thread_event_id = snapshot.target.thread_id
     visible_thread_id = None if snapshot.target.silent else thread_event_id
-    latest_event_id = None
-    if visible_thread_id is not None:
-        latest_event_id = await conversation_reader.latest_thread_event_id(room_id=room_id, thread_id=visible_thread_id)
-
-    plain_target, mentioned_user_ids, markdown_target = format_entity_mention(
-        snapshot.target.agent,
-        config,
-        runtime_paths,
-    )
-    plain_text = _build_external_trigger_text(plain_target, payload, draft_only=snapshot.target.draft_only)
-    markdown_text = _build_external_trigger_text(markdown_target, payload, draft_only=snapshot.target.draft_only)
-    extra_content = _external_trigger_content_metadata(
-        snapshot,
-        payload,
-        per_fire_root=snapshot.target.new_thread and continue_thread_event_id is None,
-    )
-    if snapshot.target.silent:
-        extra_content.update(
-            message_builder.silent_wake_extra_content(
-                snapshot.trigger_id,
-                snapshot.description.strip() or payload.title or payload.kind,
-                thread_event_id,
-            ),
-        )
-    content = message_builder.build_message_content(
-        body=plain_text,
-        formatted_body=message_builder.markdown_to_html(markdown_text),
-        mentioned_user_ids=mentioned_user_ids,
-        thread_event_id=visible_thread_id,
-        latest_thread_event_id=latest_event_id,
-        extra_content=extra_content,
-    )
 
     def record(matrix_event_id: str | None) -> None:
         # The upstream ID is only unique within a replay window; distinct accepted sends have distinct Matrix IDs.
@@ -138,41 +106,79 @@ async def execute_external_trigger(
             "External trigger delivery",
         )
 
-    if snapshot.target.reopen_on_fire and visible_thread_id is not None:
-        try:
-            await reopen_thread_if_resolved(
-                client,
-                room_id,
-                visible_thread_id,
-                requester_user_id=snapshot.owner_user_id,
-                no_tools=snapshot.target.draft_only,
-            )
-        except Exception as exc:
-            logger.warning(
-                "Failed to auto-reopen resolved thread before external trigger delivery",
-                trigger_id=snapshot.trigger_id,
+    event_id = None
+    try:
+        latest_event_id = None
+        if visible_thread_id is not None:
+            latest_event_id = await conversation_reader.latest_thread_event_id(
                 room_id=room_id,
                 thread_id=visible_thread_id,
-                exc_info=True,
             )
-            if snapshot.target.draft_only:
-                record(None)
-                if isinstance(exc, ThreadTagsPermissionError):
-                    msg = "External trigger cannot reopen resolved thread due to insufficient permissions"
-                    raise ExternalTriggerReopenPermissionError(msg) from exc
-                return None
 
-    delivered = await send_matrix_message(
-        client,
-        room_id,
-        content,
-        provenance=TurnSource(
-            TurnRestrictions(denied=frozenset({AUTOMATION_WRITE_CAPABILITY}), no_tools=snapshot.target.draft_only),
-        ),
-        message_type=message_builder.wake_event_type(silent=snapshot.target.silent),
-    )
-    event_id = None if delivered is None else delivered.event_id
-    record(event_id)
+        plain_target, mentioned_user_ids, markdown_target = format_entity_mention(
+            snapshot.target.agent,
+            config,
+            runtime_paths,
+        )
+        plain_text = _build_external_trigger_text(plain_target, payload, draft_only=snapshot.target.draft_only)
+        markdown_text = _build_external_trigger_text(markdown_target, payload, draft_only=snapshot.target.draft_only)
+        extra_content = _external_trigger_content_metadata(
+            snapshot,
+            payload,
+            per_fire_root=snapshot.target.new_thread and continue_thread_event_id is None,
+        )
+        if snapshot.target.silent:
+            extra_content.update(
+                message_builder.silent_wake_extra_content(
+                    snapshot.trigger_id,
+                    snapshot.description.strip() or payload.title or payload.kind,
+                    thread_event_id,
+                ),
+            )
+        content = message_builder.build_message_content(
+            body=plain_text,
+            formatted_body=message_builder.markdown_to_html(markdown_text),
+            mentioned_user_ids=mentioned_user_ids,
+            thread_event_id=visible_thread_id,
+            latest_thread_event_id=latest_event_id,
+            extra_content=extra_content,
+        )
+
+        if snapshot.target.reopen_on_fire and visible_thread_id is not None:
+            try:
+                await reopen_thread_if_resolved(
+                    client,
+                    room_id,
+                    visible_thread_id,
+                    requester_user_id=snapshot.owner_user_id,
+                    no_tools=snapshot.target.draft_only,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Failed to auto-reopen resolved thread before external trigger delivery",
+                    trigger_id=snapshot.trigger_id,
+                    room_id=room_id,
+                    thread_id=visible_thread_id,
+                    exc_info=True,
+                )
+                if snapshot.target.draft_only:
+                    if isinstance(exc, ThreadTagsPermissionError):
+                        msg = "External trigger cannot reopen resolved thread due to insufficient permissions"
+                        raise ExternalTriggerReopenPermissionError(msg) from exc
+                    return None
+
+        delivered = await send_matrix_message(
+            client,
+            room_id,
+            content,
+            provenance=TurnSource(
+                TurnRestrictions(denied=frozenset({AUTOMATION_WRITE_CAPABILITY}), no_tools=snapshot.target.draft_only),
+            ),
+            message_type=message_builder.wake_event_type(silent=snapshot.target.silent),
+        )
+        event_id = None if delivered is None else delivered.event_id
+    finally:
+        record(event_id)
     return event_id
 
 

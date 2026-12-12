@@ -1521,7 +1521,7 @@ class ReactiveTriggerService:
                 rule,
                 time.time(),
             ):
-                await self._run_store_update_safe(store.mark_skipped, firing.id, "disabled_or_expired")
+                await self._skip_firing(firing, rule, config, "disabled_or_expired")
                 return
 
             config = self.config_provider()
@@ -1557,9 +1557,22 @@ class ReactiveTriggerService:
                 update = store.mark_delivery_retry if firing.status == "claimed" else store.defer_pending_firing
                 await self._run_store_update_safe(update, firing.id, reason, max_attempts=max_attempts)
 
+    async def _skip_firing(
+        self,
+        firing: FiringRecord,
+        rule: ReactiveTriggerRecord,
+        config: Config,
+        reason: str,
+    ) -> None:
+        await run_coroutine_until_complete(
+            self._record_dispatch_result(firing, rule, config, DispatchResult("skipped", reason=reason)),
+        )
+
     async def _apply_pending_rejection(
         self,
-        firing_id: int,
+        firing: FiringRecord,
+        rule: ReactiveTriggerRecord,
+        config: Config,
         rejection: DispatchResult,
         *,
         default_skip_reason: str,
@@ -1567,15 +1580,11 @@ class ReactiveTriggerService:
     ) -> None:
         assert self._store is not None
         if rejection.status == "skipped":
-            await self._run_store_update_safe(
-                self._store.mark_skipped,
-                firing_id,
-                rejection.reason or default_skip_reason,
-            )
+            await self._skip_firing(firing, rule, config, rejection.reason or default_skip_reason)
         else:
             await self._run_store_update_safe(
                 self._store.defer_pending_firing,
-                firing_id,
+                firing.id,
                 rejection.reason or default_retry_reason,
             )
 
@@ -1591,10 +1600,10 @@ class ReactiveTriggerService:
         assert self._store is not None
         store = self._store
         if not config.triggers.is_reactive_active:
-            await self._run_store_update_safe(store.mark_skipped, firing.id, "reactive_triggers_disabled")
+            await self._skip_firing(firing, rule, config, "reactive_triggers_disabled")
             return False
         if not rule.enabled or _is_rule_expired(rule, time.time()):
-            await self._run_store_update_safe(store.mark_skipped, firing.id, "disabled_or_expired")
+            await self._skip_firing(firing, rule, config, "disabled_or_expired")
             return False
 
         room_states: dict[str, RoomOwnerAccess] = {}
@@ -1609,7 +1618,9 @@ class ReactiveTriggerService:
         )
         if target_rejection is not None:
             await self._apply_pending_rejection(
-                firing.id,
+                firing,
+                rule,
+                config,
                 target_rejection,
                 default_skip_reason="target_not_authorized",
                 default_retry_reason="target_retry",
@@ -1624,7 +1635,7 @@ class ReactiveTriggerService:
             )
             if guard_status != "ok":
                 if guard_status != "missing":
-                    await self._run_store_update_safe(store.mark_skipped, firing.id, guard_status)
+                    await self._skip_firing(firing, rule, config, guard_status)
                 return False
 
         source_bot = target_bot if isinstance(rule.source, ExternalEventSourceSpec) else self._pick_bot_for_source(rule)
@@ -1640,7 +1651,9 @@ class ReactiveTriggerService:
         )
         if source_rejection is not None:
             await self._apply_pending_rejection(
-                firing.id,
+                firing,
+                rule,
+                config,
                 source_rejection,
                 default_skip_reason="source_not_authorized",
                 default_retry_reason="source_retry",

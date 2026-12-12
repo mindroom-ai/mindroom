@@ -6325,6 +6325,7 @@ depends_on = [
     "mindroom.scheduling.runtime",
     "mindroom.thread_export.workspace_sync",
     "mindroom.approval.tool_approval",
+    "mindroom.tool_system.events",
     "mindroom.tool_system.plugin_imports",
     "mindroom.tool_system.plugins",
     "mindroom.tool_system.skills",
@@ -21961,11 +21962,7 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.agent_activity.approvals"
-depends_on = [
-    "mindroom.agent_activity.recorder",
-    "mindroom.event_journal",
-    "mindroom.tool_system.events",
-]
+depends_on = ["mindroom.agent_activity.recorder"]
 visibility = ["mindroom.orchestrator"]
 
 [[modules]]
@@ -21986,6 +21983,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.agent_activity.recorder"
 depends_on = [
+    "mindroom.background_tasks",
     "mindroom.agent_activity.classify",
     "mindroom.agent_activity.models",
     "mindroom.agent_activity.redaction",
@@ -22011,7 +22009,7 @@ depends_on = [
 path = "mindroom.agent_activity.visibility"
 depends_on = [
     "mindroom.agent_activity.classify",
-    "mindroom.config.personal_agents",
+    "mindroom.logging_config",
 ]
 
 [[modules]]
@@ -22022,6 +22020,8 @@ depends_on = [
     "mindroom.agent_activity.visibility",
     "mindroom.api.app_state",
     "mindroom.api.config_lifecycle",
+    "mindroom.config.personal_agents",
+    "mindroom.logging_config",
     "mindroom.plugin_http",
     "mindroom.requester_identity",
 ]

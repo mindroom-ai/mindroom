@@ -148,8 +148,8 @@ class ActivityStore:
     max_rows: int = 250_000
     prune_batch: int = 2000
 
-    def initialize(self) -> None:
-        """Create a private database and enter WAL mode before the runtime serves it."""
+    def initialize(self) -> set[str]:
+        """Create a private WAL database and recover the IDs of any still-running automations."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(self.path, os.O_CREAT | os.O_NOFOLLOW | os.O_WRONLY, 0o600)
         try:
@@ -161,7 +161,14 @@ class ActivityStore:
                 msg = "Agent activity storage requires SQLite WAL support"
                 raise RuntimeError(msg)
             db.executescript(_SCHEMA)
-        self.prune()
+        self.prune(expire_automations=True)
+        with closing(self._writer()) as db:
+            return {
+                row[0]
+                for row in db.execute(
+                    "SELECT action_id FROM agent_actions WHERE source_kind = 'automation' AND status = 'running'",
+                )
+            }
 
     def _writer(self) -> sqlite3.Connection:
         db = sqlite3.connect(self.path, timeout=5)
@@ -179,10 +186,11 @@ class ActivityStore:
         with closing(self._writer()) as db, db:
             db.execute(_EXPIRE_AUTOMATIONS, (now_ms, json.dumps({"raw_status": "expired"}), cutoff_ms))
 
-    def prune(self) -> None:
+    def prune(self, *, expire_automations: bool = True) -> None:
         """Expire unfinished automations and remove old or excess rows in bounded chunks."""
         now = now_ms()
-        self.expire_running_automations(now, now - AUTOMATION_RUN_FALLBACK_MS)
+        if expire_automations:
+            self.expire_running_automations(now, now - AUTOMATION_RUN_FALLBACK_MS)
         cutoff = now - RETENTION_MS
         with closing(self._writer()) as db:
             while True:

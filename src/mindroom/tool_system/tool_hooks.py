@@ -739,7 +739,9 @@ def _native_activity_failure(function: ToolFunction, result: object) -> bool:
     if tool[0] is None or tool[0] not in builtin_tool_registry().entries:
         return False
     if function.audit_failure_type is not None:
-        return isinstance(result, function.audit_failure_type)
+        return isinstance(result, function.audit_failure_type) or (
+            isinstance(result, ToolValue) and isinstance(result.content, function.audit_failure_type)
+        )
     return native_tool_reported_error(
         tool,
         result.content if isinstance(result, ToolValue) else result,
@@ -1066,7 +1068,9 @@ async def _execute_bridge(  # noqa: C901, PLR0915
         job_checkpoint()
         check_current_execution_authority(arguments=args)
     except BaseException as stopped:
-        await finish("blocked_before_body", timing.result_ready(), error=stopped, blocked=True)
+        ready = timing.result_ready()
+        _record_activity_answer(resolved_context, function, args, ready, started_ms, error=stopped)
+        await finish("blocked_before_body", ready, error=stopped, blocked=True)
         raise
 
     # The broker puts its token in the proxy URL's username; its other environment values are not credentials.

@@ -1,6 +1,7 @@
 """Read-only, live-authorized cross-room activity for MindRoom clients."""
 
 import asyncio
+import sqlite3
 from functools import partial
 from typing import Annotated
 
@@ -12,11 +13,14 @@ from mindroom.agent_activity.query import ActionFilters, ActivityQuery, InvalidA
 from mindroom.agent_activity.visibility import RoomVisibility, agent_filter
 from mindroom.api.app_state import ensure_app_state
 from mindroom.api.config_lifecycle import bind_current_request_snapshot
+from mindroom.config.personal_agents import live_generated_agent_owners
+from mindroom.logging_config import get_logger
 from mindroom.plugin_http import ClientUser, client_rooms, require_client_user
 from mindroom.requester_identity import is_access_checked_requester_id, resolve_human_requester_alias
 
 __all__ = ["get_agent_action", "list_agent_actions", "router"]
 
+logger = get_logger(__name__)
 router = APIRouter(prefix="/api/audit", tags=["agent-activity"])
 
 
@@ -41,7 +45,7 @@ async def _query(request: Request, user: ClientUser) -> ActivityQuery:
     )
     return ActivityQuery(
         embedded.activity_store,
-        await asyncio.to_thread(agent_filter, config, paths, requester),
+        await asyncio.to_thread(lambda: agent_filter(config, requester, live_generated_agent_owners(paths))),
         RoomVisibility(user.user_id, live_rooms, partial(client_rooms, request), state.room_history),
         embedded.redacted_event_ids,
     )
@@ -67,6 +71,9 @@ async def list_agent_actions(
         return await query.page(ActionFilters(room_id, agent_name, category, status, since, until, q), limit, cursor)
     except InvalidActivityQueryError as exc:
         raise HTTPException(exc.status_code, str(exc)) from exc
+    except (sqlite3.Error, OSError) as exc:
+        logger.warning("agent_activity_read_failed", operation="list", error_type=type(exc).__name__)
+        raise HTTPException(503, "Agent activity is unavailable.") from exc
 
 
 @router.get("/agent-actions/{action_id}")
@@ -77,7 +84,11 @@ async def get_agent_action(
 ) -> AgentActionDetail:
     """Read activity detail without distinguishing absence from denial."""
     query = await _query(request, user)
-    action = await query.detail(action_id)
+    try:
+        action = await query.detail(action_id)
+    except (sqlite3.Error, OSError) as exc:
+        logger.warning("agent_activity_read_failed", operation="detail", error_type=type(exc).__name__)
+        raise HTTPException(503, "Agent activity is unavailable.") from exc
     if action is None:
         raise HTTPException(404, "Agent action not found.")
     return action

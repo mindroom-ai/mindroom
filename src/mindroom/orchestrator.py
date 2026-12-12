@@ -56,7 +56,8 @@ from mindroom.delegation.recovery import cancel_approval_delegations
 from mindroom.desktop.identity import controller_identity_for_live_bot
 from mindroom.egress_broker.env import egress_broker_enabled
 from mindroom.embeddings.embedder_health import check_embedder_health, handle_embedder_config_reload
-from mindroom.event_journal.identity import journal_principal_id
+from mindroom.event_journal.approval_signals import DecidedCard
+from mindroom.event_journal.identity import agent_of_principal, journal_principal_id
 from mindroom.event_journal.legacy_ledger import import_all_legacy_ledger_files
 from mindroom.event_loop_stall import (
     EventLoopStallDetector,
@@ -111,6 +112,7 @@ from mindroom.startup_errors import EventJournalLostError, MatrixSessionPoisoned
 from mindroom.startup_maintenance import StartupMaintenanceController
 from mindroom.storage_format import check_storage_format, finalize_storage_format
 from mindroom.token_counting.families import start_loading_o200k
+from mindroom.tool_system.events import tool_args_chat_preview
 from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.tool_system.plugins import (
     ConfigPlugins,
@@ -188,7 +190,7 @@ if TYPE_CHECKING:
 
     from mindroom.desktop.identity import DesktopControllerIdentity
     from mindroom.event_journal.approval_continuations import ApprovalContinuation
-    from mindroom.event_journal.approval_signals import DecidedCard, EndedApproval, ShownCard
+    from mindroom.event_journal.approval_signals import EndedApproval, ShownCard
     from mindroom.event_journal.store import EventJournalStore
     from mindroom.event_journal.views import ApprovalDeliveryView
     from mindroom.matrix.users import AgentMatrixUser
@@ -1775,7 +1777,14 @@ class _MultiAgentOrchestrator:
         self._activity = activity
 
         def record_approval(card: ShownCard | DecidedCard) -> None:
-            record_approval_activity(self.config, self.runtime_paths, card)
+            record_approval_activity(
+                self.config,
+                self.runtime_paths,
+                card,
+                decision_status=card.status if isinstance(card, DecidedCard) else None,
+                related_agents=(agent_of_principal(card.sender_principal_id),) if card.sender_principal_id else (),
+                render_arguments=tool_args_chat_preview,
+            )
 
         self._stop_activity_signals = (
             store.approval_signals.follow_shown_cards(record_approval),
@@ -1831,8 +1840,11 @@ class _MultiAgentOrchestrator:
             )
             for batch in batched(repairs, 16, strict=False):
                 await asyncio.gather(*(repair(room_id, bot) for room_id, bot in batch))
-            uncovered.update(await journal.store.unfinished_room_history_recovery_principals(list(unfinished)))
-        redacted = await journal.store.redacted_event_ids([ref for ref in refs if ref[0] not in uncovered])
+        snapshot_unfinished, redacted = await journal.store.audit_redactions_snapshot(
+            list(candidates),
+            [ref for ref in refs if ref[0] not in uncovered],
+        )
+        uncovered.update(snapshot_unfinished)
         return redacted | {ref for ref in refs if ref[0] in uncovered}
 
     def embedded_runtime(self) -> EmbeddedRuntime:

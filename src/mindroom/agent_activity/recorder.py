@@ -8,8 +8,10 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING
 
+from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.logging_config import get_logger
 from mindroom.requester_identity import resolve_human_requester_alias
@@ -17,7 +19,7 @@ from mindroom.requester_identity import resolve_human_requester_alias
 from . import classify
 from .classify import action_id, agent_scope, category_for
 from .models import ActivityRecord, ActivitySettlement, AgentActionDetail, now_ms
-from .redaction import arguments_preview, metadata_preview, text
+from .redaction import format_arguments_preview, metadata_preview, text
 from .store import ActivityStore
 
 if TYPE_CHECKING:
@@ -41,6 +43,7 @@ __all__ = [
     "native_tool_reported_error",
     "record_activity",
     "settle_activity",
+    "settle_recovered_automation_activity",
     "tool_activity_scope",
 ]
 
@@ -94,13 +97,15 @@ class AgentActivityRecorder:
         self._queue: asyncio.Queue[_Write | None] = asyncio.Queue(maxsize=max_pending)
         self._task: asyncio.Task[None] | None = None
         self._writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="agent_activity")
+        self._recovered_automations: set[str] = set()
         self._next_warning = 0.0
         self.dropped = 0
 
     async def start(self) -> None:
         """Bind this primary after it has claimed the runtime's journal."""
         try:
-            await asyncio.get_running_loop().run_in_executor(self._writer, self.store.initialize)
+            initialize = asyncio.get_running_loop().run_in_executor(self._writer, self.store.initialize)
+            self._recovered_automations = await wait_for_future_until_complete(initialize)
         except BaseException:
             self._writer.shutdown(wait=False)
             raise
@@ -158,7 +163,9 @@ class AgentActivityRecorder:
 
     async def _prune(self) -> None:
         try:
-            await asyncio.get_running_loop().run_in_executor(self._writer, self.store.prune)
+            # Retention can run between batches, but queued settlements must run before expiry.
+            prune = partial(self.store.prune, expire_automations=self._queue.empty())
+            await asyncio.get_running_loop().run_in_executor(self._writer, prune)
         except Exception:
             logger.warning("agent_activity_prune_failed")
 
@@ -237,6 +244,22 @@ def expire_automation_activity(runtime_paths: RuntimePaths, *, updated_at_ms: in
     recorder = _ACTIVE.get(runtime_paths.storage_root)
     if recorder is not None:
         recorder.enqueue(_AutomationExpiry(updated_at_ms, cutoff_ms))
+
+
+def settle_recovered_automation_activity(
+    runtime_paths: RuntimePaths,
+    event_id: str,
+    status: Literal["completed", "failed"],
+    summary: str,
+) -> None:
+    """Settle a pre-restart automation, without enqueueing writes for ordinary replies."""
+    recorder = _ACTIVE.get(runtime_paths.storage_root)
+    if recorder is None:
+        return
+    recovered_id = action_id("automation", event_id)
+    if recovered_id in recorder._recovered_automations:
+        recorder._recovered_automations.remove(recovered_id)
+        settle_activity(runtime_paths, "automation", (event_id,), status, summary)
 
 
 def settle_activity(
@@ -326,7 +349,9 @@ def record_activity(
             status=status,
             summary=text(summary, 240),
             redacted_args_preview=(
-                arguments_preview(arguments, render_arguments) if arguments and render_arguments is not None else None
+                format_arguments_preview(arguments, render_arguments)
+                if arguments and render_arguments is not None
+                else None
             ),
             redacted_result_preview=None,
             redacted_error_preview=None if error is None else text(error, 2048),

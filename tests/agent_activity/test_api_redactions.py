@@ -157,6 +157,44 @@ async def test_other_principals_gap_masks_audit_until_repaired(audit: AuditAPI) 
 
 
 @pytest.mark.asyncio
+async def test_new_gap_in_another_room_is_masked_after_repair(audit: AuditAPI) -> None:
+    """The post-repair snapshot checks even rooms that were covered before the repairs started."""
+    runtime = _MultiAgentOrchestrator(runtime_paths=audit.paths, config=audit.config, api_enabled=False)
+    await runtime._bind_event_journal()
+    try:
+        client = AsyncMock()
+        bot = _install_audit_bot(runtime, "helper", client)
+        client.rooms[OTHER] = nio.MatrixRoom(OTHER, client.user_id)
+        principal = bot.journal_principal()
+        assert await record_room_history_recovery(principal, OTHER) is not None
+        assert await principal.room_history_recovery(ROOM) is None
+
+        async def repair_other(room_id: str, **_kwargs: object) -> nio.RoomMessagesResponse:
+            assert room_id == OTHER
+            assert await record_room_history_recovery(principal, ROOM) is not None
+            return nio.RoomMessagesResponse(OTHER, [], "start", None)
+
+        client.room_messages.side_effect = repair_other
+        rows = [action(room, room_id=room, event_id="$card") for room in (ROOM, OTHER)]
+        await asyncio.to_thread(audit.store.write, rows)
+        bind_test_embedded_runtime(
+            audit.https_app,
+            activity_store=audit.store,
+            redacted_event_ids=runtime.embedded_runtime().redacted_event_ids,
+        )
+        async with audit.http() as http:
+            response = await http.get(API_PATH)
+            assert response.status_code == 200
+            assert {item["room_id"]: item["summary"] for item in response.json()["items"]} == {
+                ROOM: "[redacted]",
+                OTHER: "Read notes",
+            }
+        client.room_messages.assert_awaited_once()
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
 async def test_journal_redaction_masks_event_and_thread_without_a_search_oracle(
     audit: AuditAPI,
     tmp_path: Path,

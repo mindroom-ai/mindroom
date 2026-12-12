@@ -66,6 +66,8 @@ _EXTERNAL_WRITES = frozenset(
         "matrix_api_write",
         "matrix_user_write",
         "matrix_voice_message",
+        "mem0_add",
+        "mem0_delete_all",
         "microsoft_files_write",
         "microsoft_onenote_write",
         "microsoft_sharepoint_write",
@@ -107,8 +109,11 @@ _EXTERNAL_WRITES = frozenset(
 )
 _EXTERNAL_WRITE_ACTIONS = {
     "attachment": frozenset({"inline_image"}),
+    "boxd_files": frozenset({"create_file", "delete_file"}),
     "contacts_write": frozenset({"request", "accept", "decline", "remove"}),
     "custom_api_request": frozenset({"POST", "PUT", "PATCH", "DELETE"}),
+    "daytona_files": frozenset({"create_file", "delete_file"}),
+    "e2b_files": frozenset({"write", "upload"}),
     "matrix_message": frozenset({"send", "edit", "react"}),
     "thread_tags": frozenset({"tag", "untag"}),
 }

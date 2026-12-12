@@ -5,33 +5,38 @@ from __future__ import annotations
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from mindroom.event_journal.approval_signals import DecidedCard
-from mindroom.event_journal.identity import agent_of_principal
-from mindroom.tool_system.events import tool_args_chat_preview
-
 from .recorder import ActivityContext, is_configured_activity_agent, record_activity, settle_activity
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal.approval_signals import ShownCard
+    from mindroom.event_journal.approval_signals import DecidedCard, ShownCard
 
 __all__ = ["record_approval_activity"]
 
 
-def record_approval_activity(config: Config, runtime_paths: RuntimePaths, card: ShownCard | DecidedCard) -> None:
+def record_approval_activity(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    card: ShownCard | DecidedCard,
+    *,
+    decision_status: str | None,
+    related_agents: tuple[str, ...],
+    render_arguments: Callable[[dict[str, object]], str],
+) -> None:
     """Record a shown card or settle its exact approval without weakening its original attribution."""
     payload = card.payload
     agent = payload.get("agent_name")
     if not isinstance(agent, str):
         return
     key = (card.principal_id, card.delivery_id)
-    sender = (agent_of_principal(card.sender_principal_id),) if card.sender_principal_id else ()
-    if isinstance(card, DecidedCard):
-        status = "approved" if card.status == "approved" else "denied"
+    if decision_status is not None:
+        status = "approved" if decision_status == "approved" else "denied"
         summary = "Tool approval decided"
-        raw_status = card.status
-        if not all(is_configured_activity_agent(config, name) for name in (agent, *sender)):
+        raw_status = decision_status
+        if not all(is_configured_activity_agent(config, name) for name in (agent, *related_agents)):
             settle_activity(runtime_paths, "approval", key, status, summary, raw_status=raw_status)
             return
     else:
@@ -61,7 +66,7 @@ def record_approval_activity(config: Config, runtime_paths: RuntimePaths, card: 
             card.room_id,
             thread if isinstance(thread, str) else None,
             card.card_event_id,
-            sender,
+            related_agents,
         ),
         "approval",
         key,
@@ -71,6 +76,6 @@ def record_approval_activity(config: Config, runtime_paths: RuntimePaths, card: 
         timestamp_ms=int(timestamp.timestamp() * 1000),
         # An expiry can beat the initial Matrix ACK, and a decided card won't emit ShownCard on that ACK.
         arguments=arguments if card.card_event_id and isinstance(arguments, dict) else None,
-        render_arguments=tool_args_chat_preview,
+        render_arguments=render_arguments,
         raw_status=raw_status,
     )

@@ -30,6 +30,7 @@ from mindroom.agent_activity.recorder import (
     expire_automation_activity,
     record_activity,
     settle_activity,
+    settle_recovered_automation_activity,
 )
 from mindroom.authorization import is_sender_allowed_for_agent_reply_in_room
 from mindroom.automations.steps import AUTOMATION_HOOK_PREFIX, Ask, AutomationContext, Done
@@ -267,10 +268,9 @@ class AutomationRunner:
                 self._continue(pending, succeeded=succeeded, timed_out=False)
             else:
                 # A recovered reply has no pending chain. Ordinary replies have no matching row to settle.
-                settle_activity(
+                settle_recovered_automation_activity(
                     self.runtime_paths,
-                    "automation",
-                    (event_id,),
+                    event_id,
                     "completed" if succeeded else "failed",
                     "Automation run",
                 )

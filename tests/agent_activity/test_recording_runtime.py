@@ -33,6 +33,7 @@ from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome, apply_post_response_effects
 from mindroom.reactive_triggers import dispatch
+from mindroom.reactive_triggers import service as reactive_service
 from mindroom.reactive_triggers.models import (
     ReactiveTriggerRecord,
     RoomMessageSourceSpec,
@@ -45,6 +46,7 @@ from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.scheduling import executor as scheduling_executor
 from mindroom.scheduling.executor import ScheduledWorkflowOutcome
 from mindroom.scheduling.tasks import ScheduledWorkflow
+from mindroom.thread_tags import ThreadTagsPermissionError
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.agent_activity.helpers import ALIAS, ALICE, ROOM, activity_config, recording
 from tests.runtime_fixture_helpers import make_conversation_reader_mock
@@ -351,9 +353,14 @@ async def test_automation_restart_settles_the_posted_prompt(
         assert at_startup.detail.status == ("failed" if outcome == "startup-expired" else "running")
         if outcome == "tick-expired":
             await recovered._tick(later)
+        enqueue = Mock(wraps=recorder.enqueue)
+        monkeypatch.setattr(recorder, "enqueue", enqueue)
+        recovered.response_finished(["$unrelated", "$complete"], succeeded=True)
+        enqueue.assert_not_called()
         succeeded = expired or outcome == "completed"
-        recovered.response_finished(["$unrelated", "$prompt"], succeeded=succeeded)
+        recovered.response_finished(["$prompt"], succeeded=succeeded)
         recovered.response_finished(["$prompt"], succeeded=not succeeded)
+        assert enqueue.call_count == (0 if outcome == "startup-expired" else 1)
     after = {row.detail.event_id: row for row in await recorder.store.read("1", (), 3)}
     assert set(after) == set(before)
     settled = after["$prompt"]
@@ -402,26 +409,49 @@ async def test_external_trigger_audit_distinguishes_deliveries_that_reuse_upstre
         replay_scope="test-uid:1",
     )
     payload = ExternalTriggerPayload(kind="test.delivery", message="Fixture delivery", event_id="upstream")
-    outcome = [DeliveredMatrixEvent("$first", {}), None, None, DeliveredMatrixEvent("$second", {})]
-    monkeypatch.setattr(external_executor, "send_matrix_message", AsyncMock(side_effect=outcome))
+    send = AsyncMock(side_effect=[DeliveredMatrixEvent("$first", {}), None, None, DeliveredMatrixEvent("$second", {})])
+    monkeypatch.setattr(external_executor, "send_matrix_message", send)
+    reader = AsyncMock()
+    reader.latest_thread_event_id.return_value = "$thread"
+
+    async def execute(delivery: TriggerDeliverySnapshot = snapshot) -> str | None:
+        return await external_executor.execute_external_trigger(
+            client=AsyncMock(),
+            snapshot=delivery,
+            payload=payload,
+            config=config,
+            runtime_paths=paths,
+            conversation_reader=reader,
+        )
+
     async with recording(paths.storage_root) as recorder:
-        delivered = [
-            await external_executor.execute_external_trigger(
-                client=AsyncMock(),
-                snapshot=snapshot,
-                payload=payload,
-                config=config,
-                runtime_paths=paths,
-                conversation_reader=AsyncMock(),
-            )
-            for _ in outcome
-        ]
-    assert delivered == ["$first", None, None, "$second"]
-    rows = [row.detail for row in await recorder.store.read("1", (), 5)]
-    assert len(rows) == 4
-    assert len({row.action_id for row in rows}) == 4
+        assert [await execute() for _ in range(4)] == ["$first", None, None, "$second"]
+        send.side_effect = OSError("Fixture send exception")
+        with pytest.raises(OSError, match="Fixture send exception"):
+            await execute()
+
+        threaded = snapshot.model_copy(
+            update={"target": ExternalTriggerTarget(room_id=ROOM, agent="helper", thread_id="$thread")},
+        )
+        reader.latest_thread_event_id.side_effect = OSError("Fixture lookup exception")
+        with pytest.raises(OSError, match="Fixture lookup exception"):
+            await execute(threaded)
+
+        reader.latest_thread_event_id.side_effect = None
+        monkeypatch.setattr(
+            external_executor,
+            "reopen_thread_if_resolved",
+            AsyncMock(side_effect=ThreadTagsPermissionError("Fixture permission exception")),
+        )
+        draft = threaded.model_copy(
+            update={"target": threaded.target.model_copy(update={"reopen_on_fire": True, "draft_only": True})},
+        )
+        with pytest.raises(external_executor.ExternalTriggerReopenPermissionError):
+            await execute(draft)
+    rows = [row.detail for row in await recorder.store.read("1", (), 10)]
+    assert len(rows) == len({row.action_id for row in rows}) == 7
     assert {row.event_id for row in rows if row.status == "completed"} == {"$first", "$second"}
-    assert [row.event_id for row in rows if row.status == "failed"] == [None, None]
+    assert [row.event_id for row in rows if row.status == "failed"] == [None] * 5
 
 
 @pytest.mark.asyncio
@@ -491,3 +521,65 @@ async def test_reactive_trigger_records_only_after_delivery_retries_are_exhauste
     [transaction] = transactions
     assert row.detail.action_id == action_id("reactive_trigger", transaction)
     assert (row.detail.status, row.detail.room_id, row.detail.thread_id) == ("failed", ROOM, "$thread")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["disabled-pending", "disabled-claimed", "target-skip", "target-retry"])
+async def test_reactive_trigger_early_exit_only_audits_terminal_skips(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """A known rule gets a skipped audit row only once the ledger commits that terminal outcome."""
+    paths, config = runtime_paths_for(tmp_path), activity_config()
+    store = ReactiveTriggerStore(paths)
+    now = time.time()
+    rule = store.create_trigger(
+        ReactiveTriggerRecord(
+            trigger_id="early_exit",
+            owner_user_id=ALICE,
+            source=RoomMessageSourceSpec(room_id=ROOM),
+            target=TriggerTargetSpec(agent="helper", room_id=ROOM, prompt="A room message"),
+            created_at=now,
+            updated_at=now,
+        ),
+    )
+    event = TriggerEvent(
+        source_type="room_message",
+        source_id=ROOM,
+        event_id="$source",
+        room_id=ROOM,
+        kind="message",
+        timestamp=now,
+    )
+    assert store.enqueue_firing(rule.trigger_id, event.event_id, event)
+    [firing] = store.list_due_firings()
+    if case == "disabled-claimed":
+        assert store.claim_firing(firing.id) == "claimed"
+        [firing] = store.list_due_firings()
+    if case.startswith("disabled"):
+        assert store.set_enabled(rule.trigger_id, False) is not None
+    else:
+        rejection = dispatch.DispatchResult("retry" if case == "target-retry" else "skipped", reason=case)
+        monkeypatch.setattr(reactive_service, "check_reactive_target_access", AsyncMock(return_value=rejection))
+    service = ReactiveTriggerService(
+        runtime_paths=paths,
+        config_provider=lambda: config,
+        bots=dict,
+        memberships=AgentReplyMembershipIndex(),
+        store=store,
+    )
+    async with recording(paths.storage_root) as recorder:
+        await service._process_firing(firing)
+    saved = store._get_firing(firing.id)
+    assert saved is not None
+    rows = await recorder.store.read("1", (), 2)
+    if case == "target-retry":
+        assert saved.status == "pending"
+        assert saved.error_message == case
+        assert not rows
+    else:
+        assert saved.status == "skipped"
+        [row] = rows
+        assert row.detail.action_id == action_id("reactive_trigger", dispatch.reactive_trigger_transaction_id(firing))
+        assert (row.detail.status, row.detail.metadata) == ("failed", {"raw_status": "skipped"})

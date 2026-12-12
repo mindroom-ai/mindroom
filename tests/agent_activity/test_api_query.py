@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import timedelta
 from unittest.mock import AsyncMock
 
@@ -10,6 +11,7 @@ import pytest
 from mindroom.agent_activity import query, store
 from mindroom.agent_activity.models import RETENTION_MS, ActivityRecord, now_ms
 from mindroom.agent_activity.recorder import ActivityContext, record_activity
+from mindroom.agent_activity.store import ActivityStore
 from mindroom.tool_system.events import tool_args_chat_preview
 from tests.agent_activity.helpers import ALICE, NONMEMBER, OTHER, ROOM, AuditAPI, action, recording
 from tests.runtime_fakes import bind_test_embedded_runtime
@@ -63,6 +65,23 @@ def test_list_filters_search_visible_columns_and_treats_wildcards_as_literals(au
     assert (
         audit.get(since=third.detail.timestamp.isoformat(), until=first.detail.timestamp.isoformat()).status_code == 422
     )
+
+
+def test_search_rejects_nul(audit: AuditAPI) -> None:
+    """SQLite LIKE and the masked-row name matcher must not disagree about search text."""
+    response = audit.get(q="read\x00ignored")
+    assert response.status_code == 422
+    assert response.json() == {"detail": "Search query cannot contain NUL characters"}
+
+
+@pytest.mark.parametrize("error_type", [sqlite3.OperationalError, OSError])
+def test_read_errors_return_503(audit: AuditAPI, monkeypatch: pytest.MonkeyPatch, error_type: type[Exception]) -> None:
+    """List and detail report an unavailable index without exposing the storage error."""
+    monkeypatch.setattr(ActivityStore, "read", AsyncMock(side_effect=error_type("private storage diagnostic")))
+    for suffix in ("", f"/{action('unreadable').detail.action_id}"):
+        response = audit.get(suffix)
+        assert response.status_code == 503
+        assert response.json() == {"detail": "Agent activity is unavailable."}
 
 
 def test_since_excludes_the_millisecond_containing_a_fractional_boundary(audit: AuditAPI) -> None:

@@ -8,7 +8,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from mindroom.config.personal_agents import live_generated_agent_owners
+from mindroom.logging_config import get_logger
 
 from .classify import agent_scope
 
@@ -16,7 +16,6 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Sequence
 
     from mindroom.config.main import Config
-    from mindroom.constants import RuntimePaths
     from mindroom.matrix.history_visibility import RoomHistory
 
     from .models import ActivityRecord, AgentActionDetail
@@ -26,21 +25,22 @@ __all__ = ["ROOM_PROBE_BATCH_SIZE", "RedactionReader", "RoomVisibility", "agent_
 type _RoomMembership = Callable[[Iterable[str]], Awaitable[list[str]]]
 type _HistoryReader = Callable[[str, str], Awaitable[RoomHistory | None]]
 type RedactionReader = Callable[[Sequence[tuple[str, str]]], Awaitable[set[tuple[str, str]]]]
+logger = get_logger(__name__)
 ROOM_PROBE_BATCH_SIZE = 16
 _ROOM_TIMEOUT_SECONDS = 20
 
 
-def _live_owned_agents(config: Config, paths: RuntimePaths, requester: str) -> set[str]:
-    return {
+def agent_filter(
+    config: Config,
+    requester: str,
+    live_owners: dict[str, list[str]],
+) -> tuple[str, tuple[str, ...]]:
+    """SQL prefilter against both recorded scope and live config/roster before any room probes."""
+    owned = {
         name
-        for name, owners in live_generated_agent_owners(paths).items()
+        for name, owners in live_owners.items()
         if requester in owners and requester in (config.generated_agent_owners(name) or ())
     }
-
-
-def agent_filter(config: Config, paths: RuntimePaths, requester: str) -> tuple[str, tuple[str, ...]]:
-    """SQL prefilter against both recorded scope and live config/roster before any room probes."""
-    owned = _live_owned_agents(config, paths, requester)
     owned_json = json.dumps(sorted(owned))
     blocked, private = [], []
     for name in (*config.agents, *config.teams):
@@ -68,6 +68,7 @@ class RoomVisibility:
     live_rooms: frozenset[str]
     joined: _RoomMembership
     history: _HistoryReader | None
+    _checked: bool = field(default=False, init=False)
     _windows: dict[str, RoomHistory | None] = field(default_factory=dict, init=False)
 
     async def _history(self, room_id: str) -> RoomHistory | None:
@@ -76,14 +77,16 @@ class RoomVisibility:
         try:
             async with asyncio.timeout(_ROOM_TIMEOUT_SECONDS):
                 return await self.history(room_id, self.user_id)
-        except Exception:
+        except Exception as exc:
+            logger.debug("agent_activity_room_history_failed", room_id=room_id, error_type=type(exc).__name__)
             return None
 
     async def verify(self, rooms: Iterable[str]) -> None:
         """Verify unseen live rooms; even an empty request checks that membership is available."""
         candidates = [room for room in dict.fromkeys(rooms) if room in self.live_rooms and room not in self._windows]
-        if not candidates:
+        if not candidates and not self._checked:
             await self.joined(())
+            self._checked = True
         for start in range(0, len(candidates), ROOM_PROBE_BATCH_SIZE):
             batch = candidates[start : start + ROOM_PROBE_BATCH_SIZE]
             self._windows.update(dict.fromkeys(batch))
@@ -91,7 +94,9 @@ class RoomVisibility:
                 async with asyncio.timeout(_ROOM_TIMEOUT_SECONDS):
                     joined = await self.joined(batch)
             except TimeoutError:
+                logger.debug("agent_activity_room_membership_timed_out", room_count=len(batch))
                 continue
+            self._checked = True
             histories = await asyncio.gather(*(self._history(room) for room in joined))
             self._windows.update(zip(joined, histories, strict=True))
 

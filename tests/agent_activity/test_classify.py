@@ -77,6 +77,25 @@ def test_native_write_inventory_uses_only_offered_functions() -> None:
 
 
 @pytest.mark.parametrize(
+    ("name", "writes", "reads"),
+    [
+        ("boxd_files", ("create_file", "delete_file"), (None,)),
+        ("daytona_files", ("create_file", "delete_file"), (None,)),
+        ("e2b_files", ("write", "upload"), ("download", "download_png", "download_chart")),
+        ("mem0_add", (None,), ()),
+        ("mem0_delete_all", (None,), ()),
+        ("mem0_read", (), ("search", "get_all")),
+    ],
+)
+def test_hosted_writes_only(name: str, writes: tuple[str | None, ...], reads: tuple[str | None, ...]) -> None:
+    """Only actions that mutate remote sandbox files or hosted memory are external writes."""
+    for action in writes:
+        assert category_for("tool", name, action) == "external_write"
+    for action in reads:
+        assert category_for("tool", name, action) == "tool_call"
+
+
+@pytest.mark.parametrize(
     ("toolkit", "name", "failure", "success"),
     [
         (

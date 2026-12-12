@@ -253,13 +253,28 @@ class EventJournalStore:
 
     async def redacted_event_ids(self, refs: Sequence[tuple[str, str]]) -> set[tuple[str, str]]:
         """Look up a page's Matrix event references across journal principals in one short read."""
-        if not refs:
-            return set()
+        _, redacted = await self.audit_redactions_snapshot((), refs)
+        return redacted
+
+    async def audit_redactions_snapshot(
+        self,
+        room_ids: Sequence[str],
+        refs: Sequence[tuple[str, str]],
+    ) -> tuple[set[str], set[tuple[str, str]]]:
+        """Read unfinished history recovery and redacted event references from the same snapshot."""
+        if not room_ids and not refs:
+            return set(), set()
+        rooms = tuple(room_ids)
         pairs = ", ".join("(?, ?)" for _ in refs)
         params = tuple(part for ref in refs for part in ref)
 
-        def read(transaction: Transaction) -> set[tuple[str, str]]:
-            return {
+        def read(transaction: Transaction) -> tuple[set[str], set[tuple[str, str]]]:
+            unfinished = (
+                set(journal.unfinished_room_history_recovery_principals(transaction, rooms)) if rooms else set()
+            )
+            if not pairs:
+                return unfinished, set()
+            redacted = {
                 (str(row["room_id"]), str(row["event_id"]))
                 for row in transaction.fetchall(
                     f"""WITH refs(room_id, event_id) AS (VALUES {pairs})
@@ -271,6 +286,7 @@ class EventJournalStore:
                     params,
                 )
             }
+            return unfinished, redacted
 
         return await self.backend.read(read)
 
