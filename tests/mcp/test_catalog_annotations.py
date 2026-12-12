@@ -12,14 +12,17 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from mcp import types
+from pydantic import ValidationError
 
+from mindroom.approval.tool_approval import evaluate_tool_approval
 from mindroom.constants import resolve_runtime_paths
 from mindroom.mcp.errors import MCPConnectionError
-from mindroom.mcp.manager import MCPServerManager, _AnnotationSafeClientSession
-from mindroom.mcp.toolkit import MindRoomMCPToolkit
+from mindroom.mcp.manager import _STRICT_TOOL_LIST, MCPServerManager, _AnnotationSafeClientSession
+from mindroom.mcp.toolkit import MindRoomMCPToolkit, mcp_server_manager_scope
 from mindroom.oauth.credential_lifecycle import load_oauth_credentials_snapshot
 from mindroom.oauth.providers import OAuthProvider
 from tests.mcp.catalog_helpers import catalog_config, warm_catalog
+from tests.test_mcp_manager import _FakeClientSession, _patch_manager
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -84,6 +87,56 @@ async def test_catalog_keeps_only_boolean_wire_hints(tmp_path: Path) -> None:
         "idempotent_hint": None,
         "open_world_hint": True,
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("wire_hint", "expected_hint"),
+    [("true", None), (1, None), (True, True), (False, False)],
+    ids=["string", "integer", "true", "false"],
+)
+async def test_snake_case_hints_require_real_booleans_for_approval(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    wire_hint: object,
+    expected_hint: bool | None,
+) -> None:
+    """Only literal true may match the read-only rule when SDK parsing accepts field names."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env={})
+    config = catalog_config(paths)
+    hints = ("read_only_hint", "destructive_hint", "idempotent_hint", "open_world_hint")
+    raw_tool = {"name": "inspect", "inputSchema": {"type": "object"}, "annotations": dict.fromkeys(hints, wire_hint)}
+    # Use the SDK model's default populate_by_name behavior, not the current client's by_name=False override.
+    page = _STRICT_TOOL_LIST.validate_python({"tools": [raw_tool]})
+    _patch_manager(monkeypatch)
+    monkeypatch.setattr(_FakeClientSession, "planned_tool_pages", [page])
+    manager = MCPServerManager(paths)
+    await manager.sync_servers(config, discover=False)
+    try:
+        catalog = await manager.get_request_catalog("demo", credentials_manager=None, worker_target=None)
+        (tool,) = catalog.tools
+        with mcp_server_manager_scope(manager):
+            required, _ = await evaluate_tool_approval(
+                config,
+                paths,
+                "demo_inspect",
+                {},
+                "code",
+                None,
+                toolkit_name="mcp_demo",
+            )
+        assert required is (expected_hint is not True)
+        for hint in hints:
+            assert getattr(tool, hint) is expected_hint
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.parametrize("raw", [None, {"tools": None}, {"tools": [None]}], ids=["result", "tools", "tool"])
+def test_malformed_tool_list_gets_sdk_validation_error(raw: object) -> None:
+    """The annotation validator leaves malformed list responses to SDK validation."""
+    with pytest.raises(ValidationError, match="ListToolsResult"):
+        _STRICT_TOOL_LIST.validate_python(raw)
 
 
 @pytest.mark.asyncio

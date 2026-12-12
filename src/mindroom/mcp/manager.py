@@ -105,13 +105,25 @@ def _bool_annotation(value: object) -> bool | None:
     return value if type(value) is bool else None
 
 
-def _sanitize_tool_annotations(raw: dict[str, Any]) -> dict[str, Any]:
+def _sanitize_tool_annotations(raw: object) -> object:
     """Discard non-boolean wire hints before the SDK's models can coerce them."""
-    for tool in raw.get("tools", []):
-        if isinstance(annotations := tool.get("annotations"), dict):
-            for key in ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"):
-                if key in annotations:
-                    annotations[key] = _bool_annotation(annotations[key])
+    if not isinstance(raw, dict) or not isinstance(tools := raw.get("tools"), list):
+        return raw
+    for tool in tools:
+        if not isinstance(tool, dict) or not isinstance(annotations := tool.get("annotations"), dict):
+            continue
+        for key in (
+            "readOnlyHint",
+            "read_only_hint",
+            "destructiveHint",
+            "destructive_hint",
+            "idempotentHint",
+            "idempotent_hint",
+            "openWorldHint",
+            "open_world_hint",
+        ):
+            if key in annotations:
+                annotations[key] = _bool_annotation(annotations[key])
     return raw
 
 
