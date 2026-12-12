@@ -16,6 +16,7 @@ __all__ = [
     "MCPTransport",
     "mcp_oauth_bridge_function_names",
     "normalize_mcp_server_id",
+    "normalize_mcp_tool_name_filter",
     "resolved_mcp_tool_prefix",
     "validate_mcp_agent_overrides",
     "validate_mcp_function_name",
@@ -53,6 +54,15 @@ def validate_mcp_function_name(value: str, *, subject: str) -> str:
         msg = f"{subject} must contain only letters, numbers, underscores, and dashes"
         raise ValueError(msg)
     return value
+
+
+def normalize_mcp_tool_name_filter(value: list[str] | str | None) -> list[str] | None:
+    """Normalize filter values passed from tool config and runtime overrides."""
+    if value is None:
+        return None
+    parts = value.replace("\n", ",").split(",") if isinstance(value, str) else value
+    normalized = [part.strip() for part in parts if part.strip()]
+    return normalized or None
 
 
 def _validate_mcp_tool_filter_overlap(include_tools: list[str], exclude_tools: list[str], *, message: str) -> None:
@@ -115,8 +125,10 @@ class MCPOAuthConfig(BaseModel):
         default=True,
         description="Whether a client may be obtained automatically, by dynamic registration or client ID metadata document",
     )
+    # Keep existing timed grant hashes unchanged in the default registration mode.
     client_registration: Literal["auto", "dcr", "cimd"] = Field(
         default="auto",
+        exclude_if=lambda value: value == "auto",
         description=(
             "Automatic client setup: auto prefers dynamic client registration (DCR) and uses a client ID metadata "
             "document (CIMD) only without a registration endpoint; dcr or cimd requires that method. "

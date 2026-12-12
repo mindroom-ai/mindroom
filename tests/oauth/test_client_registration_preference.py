@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Literal
 
 import pytest
+from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from mindroom.credentials.manager import get_runtime_credentials_manager
@@ -12,6 +13,8 @@ from mindroom.mcp.config import MCPOAuthConfig, MCPServerConfig
 from mindroom.mcp.oauth import mcp_oauth_provider
 from mindroom.oauth.discovery import client_id_metadata_document
 from mindroom.oauth.providers import OAuthProviderError, OAuthRuntimeBootstrapper
+from tests.api.test_oauth_api import _make_test_app, _mcp_oauth_config_payload, login_with_api_key
+from tests.api.test_oauth_api import _runtime_paths as _api_runtime_paths
 from tests.test_mcp_oauth import (
     _ACME_DOCUMENT_URL,
     _LEGACY_REGISTRATION,
@@ -23,6 +26,9 @@ from tests.test_mcp_oauth import (
 )
 from tests.test_mcp_oauth import (
     _allow_example_test_dns as _allow_example_test_dns,  # noqa: PLC0414 - pytest fixture
+)
+from tests.test_mcp_oauth import (
+    _clear_discovery_cache as _clear_discovery_cache,  # noqa: PLC0414 - pytest fixture
 )
 
 if TYPE_CHECKING:
@@ -147,4 +153,30 @@ async def test_explicit_registration_mode_never_overwrites_an_operator_client(
     get_runtime_credentials_manager(paths).save_credentials("mcp_demo_oauth_client", operator)
     assert await _authorized_client_id(_provider(mode), paths) == operator["client_id"]
     assert _stored_mcp_client(paths) == operator
+    assert _MovableAuthorizationServerDiscoveryClient.posts == []
+
+
+@pytest.mark.parametrize("advertises_cimd", [False, True], ids=["unsupported", "no-public-url"])
+def test_connect_explains_why_required_cimd_is_unavailable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    advertises_cimd: bool,
+) -> None:
+    """Connect surfaces an actionable 503 instead of turning it into a generic provider error."""
+    public_url = "" if advertises_cimd else "https://acme.mindroom.chat"
+    paths = _api_runtime_paths(tmp_path, {"MINDROOM_PUBLIC_URL": public_url})
+    payload = _mcp_oauth_config_payload()
+    payload["mcp_servers"]["demo"]["auth"] = {"type": "oauth", "client_registration": "cimd"}
+    app = _make_test_app(paths, payload)
+    _serve_movable_discovery(monkeypatch, supports_client_id_metadata_document=advertises_cimd)
+    with TestClient(app, base_url=public_url or "http://localhost") as client:
+        login_with_api_key(client)
+        response = client.post("/api/oauth/mcp_demo/connect?agent_name=general")
+    assert response.status_code == 503
+    detail = response.json()["detail"]
+    assert "requires CIMD" in detail
+    assert (
+        "set MINDROOM_PUBLIC_URL" if advertises_cimd else "does not advertise client_id_metadata_document_supported"
+    ) in detail
     assert _MovableAuthorizationServerDiscoveryClient.posts == []

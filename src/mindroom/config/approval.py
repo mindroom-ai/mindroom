@@ -85,8 +85,10 @@ class ApprovalRuleConfig(BaseModel):
             "every listed key must match"
         ),
     )
+    # Keep existing timed grant hashes unchanged when the predicate is unset.
     mcp_read_only: bool | None = Field(
         default=None,
+        exclude_if=lambda value: value is None,
         description=(
             "True matches only MCP tools whose trusted, current catalog declares readOnlyHint: true. "
             "False matches everything else, including non-MCP tools and tools with false, missing, stale, "

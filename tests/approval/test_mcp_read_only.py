@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+from time import time
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from pydantic import ValidationError
@@ -17,9 +20,13 @@ from mindroom.llm.runs import ToolExecution
 from mindroom.mcp.errors import MCPConnectionError
 from mindroom.mcp.manager import MCPServerManager
 from mindroom.mcp.toolkit import mcp_server_manager_scope
-from mindroom.tool_system.tool_function import POLICY_CONFIRMATION_APPROVAL_TYPE
+from mindroom.oauth import providers
+from mindroom.tool_system.context_scope import bind_current_tool_call
+from mindroom.tool_system.invocation import ToolCall, ToolCallContext
+from mindroom.tool_system.tool_function import POLICY_CONFIRMATION_APPROVAL_TYPE, ToolFunction
 from mindroom.tool_system.worker_routing import bind_detached_execution_identity
 from tests.mcp.catalog_helpers import catalog_config, warm_catalog
+from tests.test_mcp_manager import _save_mcp_oauth_credentials
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -63,7 +70,7 @@ async def test_direct_mcp_approval_checks_owner_and_catalog_health(
     manager = MCPServerManager(paths)
     await manager.sync_servers(config, discover=False)
 
-    async def requires_approval(toolkit_name: str | None = None) -> bool:
+    async def requires_approval(toolkit_name: str | None = "mcp_demo") -> bool:
         required, _ = await evaluate_tool_approval(
             config,
             paths,
@@ -95,8 +102,25 @@ async def test_direct_mcp_approval_checks_owner_and_catalog_health(
             assert await requires_approval()
             state.last_error = None
             await warm_catalog(manager, monkeypatch, server_id="other")
-            assert await requires_approval()  # Both servers expose the exact same function name
+            assert await requires_approval(None)  # A name alone never establishes ownership
             assert not await requires_approval("mcp_demo")
+            function = ToolFunction(
+                name="demo_inspect",
+                registered_toolkit="mcp_demo",
+                description=None,
+                parameters={},
+                entrypoint=lambda: "unused",
+            )
+            call = ToolCall(
+                function=function,
+                arguments={},
+                context=ToolCallContext(run_id="run", session_id="session", user_id=None),
+            )
+            with bind_current_tool_call(call):
+                assert not await requires_approval(None)
+                assert await requires_approval("calculator")
+            with bind_current_tool_call(replace(call, function=replace(function, name="unrelated"))):
+                assert await requires_approval(None)
     finally:
         await manager.shutdown()
 
@@ -149,20 +173,48 @@ async def test_oauth_bridge_approval_uses_the_requesters_own_catalog(
                         "code",
                         None,
                         requester_id=bob,
+                        toolkit_name="mcp_demo",
                     )
                 )[0]
             for remote in ("missing", "   ", 1, None):
                 args = {**tool.tool_args, "tool_name": remote}
                 assert (
-                    await evaluate_tool_approval(config, paths, tool.tool_name, args, "code", None, requester_id=alice)
+                    await evaluate_tool_approval(
+                        config,
+                        paths,
+                        tool.tool_name,
+                        args,
+                        "code",
+                        None,
+                        requester_id=alice,
+                        toolkit_name="mcp_demo",
+                    )
                 )[0]
-            assert (await evaluate_tool_approval(config, paths, tool.tool_name, tool.tool_args, "code", None))[0]
+            assert (
+                await evaluate_tool_approval(
+                    config,
+                    paths,
+                    tool.tool_name,
+                    tool.tool_args,
+                    "code",
+                    None,
+                    toolkit_name="mcp_demo",
+                )
+            )[0]
             assert not (
-                await evaluate_tool_approval(config, paths, "demo_inspect", {}, "code", None, requester_id=alice)
+                await evaluate_tool_approval(
+                    config,
+                    paths,
+                    "demo_inspect",
+                    {},
+                    "code",
+                    None,
+                    requester_id=alice,
+                    toolkit_name="mcp_demo",
+                )
             )[0]
 
             filtered = catalog_config(paths, oauth=True, filtered=True)
-            await manager.sync_servers(filtered, discover=False)
             assert (
                 await evaluate_tool_approval(
                     filtered,
@@ -172,6 +224,7 @@ async def test_oauth_bridge_approval_uses_the_requesters_own_catalog(
                     "code",
                     None,
                     requester_id=alice,
+                    toolkit_name="mcp_demo",
                 )
             )[0]
     finally:
@@ -204,13 +257,41 @@ async def test_annotation_lookup_is_lazy_and_combines_with_argument_and_script_r
     monkeypatch.setattr(tool_approval, "require_mcp_server_manager", lookup)
     await manager.sync_servers(config, discover=False)
     try:
-        assert not (await evaluate_tool_approval(config, paths, "demo_inspect", {"ask": False}, "code", None))[0]
+        assert not (
+            await evaluate_tool_approval(
+                config,
+                paths,
+                "demo_inspect",
+                {"ask": False},
+                "code",
+                None,
+                toolkit_name="mcp_demo",
+            )
+        )[0]
         lookup.assert_not_called()
-        assert (await evaluate_tool_approval(config, paths, "demo_inspect", {"ask": True}, "code", None))[0]
+        assert (
+            await evaluate_tool_approval(
+                config,
+                paths,
+                "demo_inspect",
+                {"ask": True},
+                "code",
+                None,
+                toolkit_name="mcp_demo",
+            )
+        )[0]
         lookup.assert_called_once()
         await warm_catalog(manager, monkeypatch)
         lookup.reset_mock()
-        assert await evaluate_tool_approval(config, paths, "demo_inspect", {"ask": True}, "code", None) == (True, 86400)
+        assert await evaluate_tool_approval(
+            config,
+            paths,
+            "demo_inspect",
+            {"ask": True},
+            "code",
+            None,
+            toolkit_name="mcp_demo",
+        ) == (True, 86400)
         lookup.assert_called_once()
         assert await evaluate_tool_approval(
             config,
@@ -222,5 +303,57 @@ async def test_annotation_lookup_is_lazy_and_combines_with_argument_and_script_r
             toolkit_name="calculator",
         ) == (True, 7 * 86400)
         lookup.assert_called_once()
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["replacement", "new-generation", "expiry"])
+async def test_oauth_approval_requires_the_current_unexpired_lease(
+    paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """Neither an old lease nor a token due for refresh can support auto-approval."""
+    config = catalog_config(paths, oauth=True)
+    manager = MCPServerManager(paths)
+    await manager.sync_servers(config, discover=False)
+    requester = "@alice:example.org"
+    expires_at = time() + 3600
+
+    async def requires_approval() -> bool:
+        required, _ = await evaluate_tool_approval(
+            config,
+            paths,
+            "demo_call_tool",
+            {"tool_name": "inspect"},
+            "code",
+            None,
+            toolkit_name="mcp_demo",
+            requester_id=requester,
+        )
+        return required
+
+    try:
+        _, target = await warm_catalog(manager, monkeypatch, requester_id=requester)
+        assert target is not None
+        initial_refresh = "test-refresh"
+        _save_mcp_oauth_credentials(paths, target, "test-access", refresh_token=initial_refresh, expires_at=expires_at)
+        await manager.get_request_catalog("demo", credentials_manager=None, worker_target=target)
+        refresh = AsyncMock(side_effect=AssertionError("Approval must not refresh credentials"))
+        discover = AsyncMock(side_effect=AssertionError("Approval must not discover tools"))
+        monkeypatch.setattr("mindroom.mcp.manager.refresh_oauth_credentials_with_result", refresh)
+        monkeypatch.setattr(manager, "_discover_catalog", discover)
+        with mcp_server_manager_scope(manager):
+            assert not await requires_approval()
+            if change == "expiry":
+                monkeypatch.setattr(providers, "time", SimpleNamespace(time=lambda: expires_at - 30))
+            else:
+                token = "replacement" if change == "replacement" else "test-access"
+                rotated_refresh = initial_refresh + "-new"
+                _save_mcp_oauth_credentials(paths, target, token, refresh_token=rotated_refresh, expires_at=expires_at)
+            assert await requires_approval()
+        refresh.assert_not_awaited()
+        discover.assert_not_awaited()
     finally:
         await manager.shutdown()

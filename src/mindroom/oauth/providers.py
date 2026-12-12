@@ -65,6 +65,7 @@ __all__ = [
     "is_oauth_loopback_hostname",
     "is_terminal_oauth_refresh_error_code",
     "is_valid_hosted_oauth_callback_for_request",
+    "oauth_access_token_expires_soon",
     "oauth_connect_url_requires_host_browser",
     "oauth_connection_required_payload",
     "oauth_consent_group_provider",
@@ -552,6 +553,11 @@ def _token_data_needs_refresh(token_data: Mapping[str, Any]) -> bool:
     token = token_data.get("token") or token_data.get("access_token")
     if not isinstance(token, str) or not token:
         return True
+    return oauth_access_token_expires_soon(token_data)
+
+
+def oauth_access_token_expires_soon(token_data: Mapping[str, object]) -> bool:
+    """Check whether a stored access token's expiry falls within the refresh window."""
     expires_at = token_data.get("expires_at")
     if isinstance(expires_at, bool) or not isinstance(expires_at, int | float) or not math.isfinite(expires_at):
         return False

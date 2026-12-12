@@ -60,8 +60,11 @@ A tool can declare that its calls do what calls of another function do, such as 
 ### MCP Read-Only Hints
 
 Only use the hint to skip approval for [MCP servers](mcp.md) you trust: it is a declaration by the server, not a guarantee that the tool cannot write.
-MindRoom checks the cached catalog for the call's credential scope. For `<prefix>_call_tool`, it checks the remote tool named in `tool_name`, not hints in the call arguments.
-Missing or false hints and stale, unavailable, or ambiguous catalogs count as not read-only. The rule still has to match the function, agent, and arguments.
+MindRoom requires a verified MCP toolkit owner; a matching function name alone does not establish ownership.
+It checks the current catalog for the call's credential scope without reconnecting or refreshing credentials.
+For `<prefix>_call_tool`, it checks the remote tool named in `tool_name`, not hints in the call arguments.
+Missing or false hints, stale or unavailable catalogs, and OAuth credentials that have changed or are due for refresh count as not read-only.
+The rule still has to match the function, agent, and arguments.
 
 For example, auto-approve annotated reads for one server and ask about every other call to that server:
 

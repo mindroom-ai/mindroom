@@ -158,7 +158,7 @@ async def test_auto_approve_window_that_ends_during_the_policy_check_approves_no
     runtime_paths = test_runtime_paths(tmp_path)
     _start(runtime_paths)
 
-    async def evaluate(*_args: object) -> tuple[bool, float]:
+    async def evaluate(*_args: object, **_kwargs: object) -> tuple[bool, float]:
         end_auto_approve(runtime_paths, room_id=ROOM_ID, thread_id=THREAD_ID, requester_id=HUMAN)
         return True, 60.0
 

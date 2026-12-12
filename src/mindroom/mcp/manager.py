@@ -56,8 +56,13 @@ from mindroom.oauth.credential_lifecycle import (
     refresh_oauth_credentials_with_result,
     resolve_oauth_credential_context,
 )
-from mindroom.oauth.credential_store import OAuthCredentialUnreadableError
-from mindroom.oauth.providers import OAuthConnectionRequired, OAuthProviderError, OAuthRefreshRejectedError
+from mindroom.oauth.credential_store import OAuthCredentialUnreadableError, oauth_credentials_may_exist
+from mindroom.oauth.providers import (
+    OAuthConnectionRequired,
+    OAuthProviderError,
+    OAuthRefreshRejectedError,
+    oauth_access_token_expires_soon,
+)
 from mindroom.oauth.service import (
     OAUTH_ACCESS_REJECTED_REASON,
     OAUTH_REFRESH_REJECTED_REASON,
@@ -151,6 +156,13 @@ def _refresh_wait_seconds(state: MCPServerState, retry_delay_seconds: float) -> 
     if retry_delay_seconds > 0:
         return retry_delay_seconds
     return max(0.0, state.stale_refresh_not_before - monotonic())
+
+
+def _healthy_approval_catalog(state: MCPServerState) -> MCPServerCatalog | None:
+    # A refresh can consume the stale flag under this lock before publishing its new catalog.
+    if state.retired or state.stale or state.last_error is not None or state.lock.locked():
+        return None
+    return state.catalog
 
 
 def _session_is_alive(state: MCPServerState) -> bool:
@@ -639,36 +651,81 @@ class MCPServerManager:
             return None
         return state.catalog
 
-    def cached_trusted_catalog(
+    async def trusted_catalog_for_approval(
         self,
         server_id: str,
         *,
         expected_config: Config,
         worker_target: ResolvedWorkerTarget | None = None,
     ) -> MCPServerCatalog | None:
-        """Read only the healthy catalog for the pinned config and exact target, without I/O or refresh."""
-        if not self.is_configured_for(expected_config):
+        """Read a current catalog for this server and OAuth lease, without connecting or refreshing."""
+        if (
+            self._shutdown
+            or self._config is None
+            or (expected_server := expected_config.mcp_servers.get(server_id)) is None
+            or not expected_server.enabled
+            or (base_state := self._states.get(server_id)) is None
+            or base_state.retired
+            or base_state.config != expected_server
+            or base_state.last_error is not None
+        ):
             return None
-        server_config = expected_config.mcp_servers.get(server_id)
-        state = self._states.get(server_id)
-        if server_config is None or not server_config.enabled or state is None or state.config != server_config:
+        if expected_server.auth is None:
+            return _healthy_approval_catalog(base_state)
+
+        return await self._oauth_catalog_for_approval(base_state, worker_target)
+
+    async def _oauth_catalog_for_approval(
+        self,
+        base_state: MCPServerState,
+        worker_target: ResolvedWorkerTarget | None,
+    ) -> MCPServerCatalog | None:
+        server_id = base_state.server_id
+        try:
+            context = self._oauth_credential_context(base_state, worker_target=worker_target)
+            self._require_configured_oauth_target(server_id, context.worker_target)
+            key = self._scope_session_key(base_state, context.worker_target, provider_id=context.provider.id)
+        except (MCPConnectionError, OAuthProviderError, ValueError):
             return None
-        if server_config.auth is not None:
-            if worker_target is None:
+        scope_key = key.oauth_scope_key
+        state = self._scoped_states.get(key)
+        if (
+            scope_key in self._retired_scope_keys
+            or state is None
+            or state.oauth_lease_version is None
+            or _healthy_approval_catalog(state) is None
+        ):
+            return None
+
+        try:
+            if not await asyncio.to_thread(oauth_credentials_may_exist, context):
                 return None
-            requester_id = worker_target.execution_identity.requester_id if worker_target.execution_identity else None
-            if (
-                worker_target.worker_scope in {"user", "user_agent"}
-                and requester_id
-                and expected_config.authorization.resolve_alias(requester_id) != requester_id
-            ):
-                # The credential path can verify human aliases with persisted identities; this cache read cannot.
-                return None
-            state = self._cached_oauth_state(state, worker_target)
-        # A refresh can have consumed the stale flag under this lock without publishing its new catalog yet.
-        if state is None or state.retired or state.stale or state.last_error is not None or state.lock.locked():
+            snapshot = await load_oauth_credentials_snapshot(context)
+        except OAuthProviderError:
             return None
-        return state.catalog
+        credentials = snapshot.credentials or {}
+        token = credentials.get("token") or credentials.get("access_token")
+        if (
+            not isinstance(token, str)
+            or not token
+            or oauth_access_token_expires_soon(credentials)
+            or not oauth_credentials_usable(context.provider, self.runtime_paths, credentials)
+        ):
+            return None
+        current_lease = MCPOAuthLeaseVersion(
+            token_hash=hashlib.sha256(token.encode("utf-8")).hexdigest(),
+            credential_generation=snapshot.generation,
+        )
+        still_current = (
+            not self._shutdown
+            and self._states.get(server_id) is base_state
+            and not base_state.retired
+            and base_state.last_error is None
+            and scope_key not in self._retired_scope_keys
+            and self._scoped_states.get(key) is state
+            and state.oauth_lease_version == current_lease
+        )
+        return _healthy_approval_catalog(state) if still_current else None
 
     def _cached_oauth_state(
         self,
@@ -1663,10 +1720,12 @@ class MCPServerManager:
                     input_schema=tool.input_schema,
                     output_schema=tool.output_schema,
                     title=tool.title or (annotations.title if annotations is not None else None),
-                    read_only_hint=_bool_annotation(getattr(annotations, "read_only_hint", None)),
-                    destructive_hint=_bool_annotation(getattr(annotations, "destructive_hint", None)),
-                    idempotent_hint=_bool_annotation(getattr(annotations, "idempotent_hint", None)),
-                    open_world_hint=_bool_annotation(getattr(annotations, "open_world_hint", None)),
+                    read_only_hint=_bool_annotation(annotations.read_only_hint if annotations is not None else None),
+                    destructive_hint=_bool_annotation(
+                        annotations.destructive_hint if annotations is not None else None,
+                    ),
+                    idempotent_hint=_bool_annotation(annotations.idempotent_hint if annotations is not None else None),
+                    open_world_hint=_bool_annotation(annotations.open_world_hint if annotations is not None else None),
                 ),
             )
 

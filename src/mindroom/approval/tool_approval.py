@@ -22,12 +22,12 @@ from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.constants import RuntimePaths, resolve_config_relative_path
 from mindroom.logging_config import get_logger
-from mindroom.mcp.config import resolved_mcp_tool_prefix
+from mindroom.mcp.config import normalize_mcp_tool_name_filter, resolved_mcp_tool_prefix
 from mindroom.mcp.toolkit import require_mcp_server_manager
 from mindroom.requester_identity import is_human_requester_id, resolve_human_requester_alias
 from mindroom.tool_approval_grants import grant_operation
 from mindroom.tool_system.approval_exemptions import tool_call_is_approval_exempt
-from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.context_scope import current_tool_call, get_tool_runtime_context
 from mindroom.tool_system.filters import tool_name_allowed
 from mindroom.tool_system.runtime_context import current_execution_identity
 from mindroom.tool_system.worker_routing import build_agent_toolkit_worker_target, build_requester_execution_identity
@@ -229,12 +229,12 @@ def _mcp_tool_allowed(agent: ResolvedAgent | None, owner: str, remote_name: str)
     )
     return tool_name_allowed(
         remote_name,
-        include=cast("list[str] | None", overrides.get("include_tools") or None),
-        exclude=cast("list[str] | None", overrides.get("exclude_tools")),
+        include=normalize_mcp_tool_name_filter(cast("list[str] | str | None", overrides.get("include_tools"))),
+        exclude=normalize_mcp_tool_name_filter(cast("list[str] | str | None", overrides.get("exclude_tools"))),
     )
 
 
-def _is_mcp_read_only(
+async def _is_mcp_read_only(
     config: Config,
     runtime_paths: RuntimePaths,
     tool_name: str,
@@ -244,75 +244,62 @@ def _is_mcp_read_only(
     requester_id: str | None,
     toolkit_name: str | None,
 ) -> bool:
-    servers = [
-        (server_id, server)
-        for server_id, server in config.mcp_servers.items()
-        if server.enabled and (toolkit_name is None or toolkit_name == f"mcp_{server_id}")
-    ]
-    if not servers:
+    if toolkit_name is None and (call := current_tool_call()) is not None and call.function.name == tool_name:
+        toolkit_name = call.function.registered_toolkit
+    if toolkit_name is None or not toolkit_name.startswith("mcp_"):
         return False
-    try:
-        manager = require_mcp_server_manager()
-    except RuntimeError:
+    server_id = toolkit_name.removeprefix("mcp_")
+    server = config.mcp_servers.get(server_id)
+    if server is None or not server.enabled or (manager := require_mcp_server_manager()) is None:
         return False
-    if manager is None or not manager.is_configured_for(config):
-        return False
+
+    prefix = resolved_mcp_tool_prefix(server_id, server)
+    if server.auth is not None and tool_name == f"{prefix}_call_tool":
+        remote_name = arguments.get("tool_name")
+        if not isinstance(remote_name, str):
+            return False
+        tool_name = f"{prefix}_{remote_name}"
 
     agent = config.resolve_agent(agent_name) if agent_name in config.agents else None
     worker_target = None
-    matched = read_only = False
-    for server_id, server in servers:
-        prefix = resolved_mcp_tool_prefix(server_id, server)
-        if not tool_name.startswith(f"{prefix}_"):
-            continue
-        is_bridge = server.auth is not None and tool_name == f"{prefix}_call_tool"
-        if server.auth is not None and worker_target is None and agent is not None:
-            worker_target = _mcp_approval_worker_target(agent, agent_name, runtime_paths, requester_id)
-        catalog = manager.cached_trusted_catalog(server_id, expected_config=config, worker_target=worker_target)
-        remote_name = arguments.get("tool_name") if is_bridge else None
-        remote_name = remote_name if type(remote_name) is str and remote_name.strip() else None
-        tools = [
-            tool
-            for tool in (catalog.tools if catalog is not None else ())
-            if (tool.remote_name == remote_name if is_bridge else tool.function_name == tool_name)
-        ]
-        if not is_bridge and not tools:
-            continue
-        # Even a cold bridge owns its function name. Do not borrow another server's hints for it.
-        if matched or len(tools) > 1:
-            return False
-        matched = True
-        read_only = (
-            bool(tools)
-            and tools[0].read_only_hint is True
-            and _mcp_tool_allowed(agent, f"mcp_{server_id}", tools[0].remote_name)
-        )
-    return read_only
+    if server.auth is not None and (
+        agent is None
+        or (worker_target := _mcp_approval_worker_target(agent, agent_name, runtime_paths, requester_id)) is None
+    ):
+        return False
+    catalog = await manager.trusted_catalog_for_approval(server_id, expected_config=config, worker_target=worker_target)
+    if catalog is None:
+        return False
+    return any(
+        tool.function_name == tool_name
+        and tool.read_only_hint is True
+        and _mcp_tool_allowed(agent, toolkit_name, tool.remote_name)
+        for tool in catalog.tools
+    )
 
 
-def _matching_tool_approval_rule(
+async def _matching_tool_approval_rule(
     config: Config,
     tool_name: str,
     *,
-    agent_name: str | None = None,
-    arguments: Mapping[str, Any] | None = None,
-    resolve_mcp_read_only: Callable[[], bool] | None = None,
+    agent_name: str,
+    arguments: Mapping[str, Any],
+    resolve_mcp_read_only: Callable[[], Awaitable[bool]] | None,
 ) -> ApprovalRuleConfig | None:
-    overrides_workdir = arguments is not None and arguments.get("workdir") is not None
+    overrides_workdir = arguments.get("workdir") is not None
     is_mcp_read_only = None
     rule = None
     for candidate in config.tool_approval.rules:
-        if not candidate.matches_tool(tool_name) or (
-            candidate.agents is not None and (agent_name is None or not candidate.matches_agent(agent_name))
+        if (
+            not candidate.matches_tool(tool_name)
+            or not candidate.matches_agent(agent_name)
+            or (overrides_workdir and _requires_default_workdir(tool_name, candidate))
+            or not candidate.matches_arguments(arguments)
         ):
-            continue
-        if overrides_workdir and _requires_default_workdir(tool_name, candidate):
-            continue
-        if candidate.arguments is not None and (arguments is None or not candidate.matches_arguments(arguments)):
             continue
         if candidate.mcp_read_only is not None:
             if is_mcp_read_only is None:
-                is_mcp_read_only = resolve_mcp_read_only() if resolve_mcp_read_only is not None else False
+                is_mcp_read_only = await resolve_mcp_read_only() if resolve_mcp_read_only is not None else False
             if candidate.mcp_read_only is not is_mcp_read_only:
                 continue
         rule = candidate
@@ -486,6 +473,8 @@ async def evaluate_tool_approval(
     A call of a function with an approval ``alias`` also needs approval when a call of the function it is judged as,
     one its ``judge`` names, would under that function's own rules; when its arguments cannot tell, whenever those
     rules may ask. ``default_timeout_seconds`` overrides the wait only where a rule does not set its own.
+    MCP hints require a registered toolkit owner, supplied via ``toolkit_name`` or the matching active call.
+    A function name alone never establishes MCP ownership.
     """
     default_timeout = (
         config.tool_approval.timeout_days * 86400 if default_timeout_seconds is None else default_timeout_seconds
@@ -572,13 +561,13 @@ async def _evaluate_rules(
     agent_name: str,
     *,
     default_timeout: float,
-    resolve_mcp_read_only: Callable[[], bool] | None = None,
+    resolve_mcp_read_only: Callable[[], Awaitable[bool]] | None = None,
 ) -> tuple[bool, float]:
     """Return the decision of the rules that match ``tool_name`` itself for one call of it."""
     if tool_call_is_approval_exempt(tool_name, arguments, runtime_paths):
         return False, default_timeout
 
-    rule = _matching_tool_approval_rule(
+    rule = await _matching_tool_approval_rule(
         config,
         tool_name,
         agent_name=agent_name,

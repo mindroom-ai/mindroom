@@ -7,7 +7,6 @@ import json
 import math
 import os
 import threading
-import time
 from concurrent.futures import Future as ConcurrentFuture
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
@@ -38,6 +37,7 @@ from mindroom.oauth.providers import (
     OAuthTokenResult,
     OAuthUserFacingError,
     is_terminal_oauth_refresh_error_code,
+    oauth_access_token_expires_soon,
 )
 from mindroom.requester_identity import resolve_human_requester_alias
 from mindroom.tool_system.worker_routing import resolve_worker_target
@@ -86,7 +86,6 @@ __all__ = [
     "verify_oauth_access",
 ]
 
-_OAUTH_ACCESS_TOKEN_EXPIRY_SKEW_SECONDS = 60
 _OAUTH_REFRESH_FAILED_MESSAGE = "OAuth credential refresh failed"
 _OAUTH_TRANSACTION_REENTRY_MESSAGE = "OAuth provider adapters cannot re-enter the credential lifecycle"
 _MISSING_ACCESS_TOKEN = OAuthAccessVerificationResult("reauth_required", "Reconnect to obtain an access token.")
@@ -1161,14 +1160,9 @@ def oauth_credentials_usable(
 
     token = credentials.get("token") or credentials.get("access_token")
     has_refresh_token = _refresh_token_value(credentials) is not None
-    expires_at = _oauth_credentials_expires_at(credentials)
     if isinstance(token, str) and token:
-        return (
-            expires_at is None
-            or expires_at > time.time() + _OAUTH_ACCESS_TOKEN_EXPIRY_SKEW_SECONDS
-            or has_refresh_token
-        )
-    return expires_at is not None and has_refresh_token
+        return has_refresh_token or not oauth_access_token_expires_soon(credentials)
+    return has_refresh_token and _oauth_credentials_expires_at(credentials) is not None
 
 
 def oauth_credentials_match_client_id(

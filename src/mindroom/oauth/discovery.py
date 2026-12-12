@@ -29,6 +29,7 @@ from mindroom.oauth.providers import (
     OAuthProviderError,
     OAuthRuntimeBootstrapper,
     OAuthRuntimeEndpoints,
+    OAuthUserFacingError,
     is_valid_hosted_oauth_callback_for_request,
     token_endpoint_origin,
 )
@@ -551,12 +552,13 @@ async def _register_client(
         if not callback_moved and not _registration_needed(provider, resolution, config, metadata, document_url):
             return
         if config.client_registration == "cimd" and document_url is None:
-            msg = (
-                f"{config.error_label} requires CIMD (a client ID metadata document), but it is unavailable: "
-                "the server must advertise client_id_metadata_document_supported and MindRoom must have a public "
-                "HTTPS URL and use a public client."
+            reason = (
+                "the server does not advertise client_id_metadata_document_supported"
+                if not metadata.client_id_metadata_document_supported
+                else "set MINDROOM_PUBLIC_URL to a public HTTPS URL and use a public OAuth client"
             )
-            raise OAuthProviderError(msg)
+            msg = f"{config.error_label} requires CIMD (a client ID metadata document): {reason}."
+            raise OAuthUserFacingError(msg)
         if not provider.client_config_services:
             msg = f"{config.error_label} dynamic client registration requires a provider-specific client config service"
             raise OAuthProviderError(msg)

@@ -1,0 +1,69 @@
+"""Existing approval grants and retired-name checks survive new rule predicates."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from typing import TYPE_CHECKING
+
+import pytest
+
+from mindroom.config.main import Config, ConfigRuntimeValidationError
+from mindroom.config.runtime import validate_config_with_runtime
+from mindroom.tool_approval_grants import approval_binding
+from tests.runtime_fixture_helpers import test_runtime_paths
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
+def test_default_mcp_fields_preserve_existing_grant_binding() -> None:
+    """Configs serialized before the two fields existed produce the same timed grant hash."""
+    config = Config.model_validate(
+        {
+            "mcp_servers": {
+                "demo": {"transport": "streamable-http", "url": "https://example.org/mcp", "auth": {"type": "oauth"}},
+            },
+            "tool_approval": {"rules": [{"match": "demo_*", "action": "require_approval"}]},
+        },
+    )
+    legacy = json.loads(config.model_dump_json())
+    legacy["tool_approval"]["rules"][0].pop("mcp_read_only", None)
+    legacy["mcp_servers"]["demo"]["auth"].pop("client_registration", None)
+    old_binding = hashlib.sha256(json.dumps(legacy, separators=(",", ":")).encode()).hexdigest()
+    assert approval_binding(config) == old_binding
+
+    rule = config.tool_approval.rules[0]
+    server = config.mcp_servers["demo"]
+    auth = server.auth
+    assert auth is not None
+    rule.mcp_read_only = False
+    assert approval_binding(config) != old_binding
+    rule.mcp_read_only = None
+    cimd = auth.model_copy(update={"client_registration": "cimd"})
+    config.mcp_servers["demo"] = server.model_copy(update={"auth": cimd})
+    assert approval_binding(config) != old_binding
+
+
+def test_read_only_wildcard_does_not_mask_retired_builtin_rule(tmp_path: Path) -> None:
+    """A predicate that cannot match built-ins must not hide a later retired-name rule."""
+    with pytest.raises(ConfigRuntimeValidationError, match="shared_directories_write"):
+        validate_config_with_runtime(
+            {
+                "models": {"default": {"provider": "openai", "id": "test-model"}},
+                "agents": {
+                    "helper": {
+                        "display_name": "Helper",
+                        "tools": ["shared_directories"],
+                        "include_default_tools": False,
+                    },
+                },
+                "tool_approval": {
+                    "rules": [
+                        {"match": "*", "mcp_read_only": True, "action": "auto_approve"},
+                        {"match": "delete_shared_directory", "action": "require_approval"},
+                    ],
+                },
+            },
+            test_runtime_paths(tmp_path),
+        )

@@ -15,12 +15,14 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.mcp.errors import MCPConnectionError
 from mindroom.mcp.manager import MCPServerManager, _AnnotationSafeClientSession
 from mindroom.mcp.toolkit import MindRoomMCPToolkit
+from mindroom.oauth.credential_lifecycle import load_oauth_credentials_snapshot
 from tests.mcp.catalog_helpers import catalog_config, warm_catalog
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.mcp.types import MCPServerCatalog
+    from mindroom.oauth.credential_lifecycle import OAuthCredentialContext, OAuthCredentialsSnapshot
 
 
 @pytest.mark.asyncio
@@ -87,30 +89,31 @@ async def test_trusted_catalog_uses_only_healthy_current_state(
     *,
     oauth: bool,
 ) -> None:
-    """An approval lookup must not refresh or read credentials, even on a cache miss."""
+    """Approval reads only a healthy catalog and only opens a store with existing credentials."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env={})
     config = catalog_config(paths, oauth=oauth)
     manager = MCPServerManager(paths)
     await manager.sync_servers(config, discover=False)
     try:
         catalog, target = await warm_catalog(manager, monkeypatch, requester_id="@alice:example.org" if oauth else None)
-        get_credentials = Mock(side_effect=AssertionError("must not read credentials"))
-        monkeypatch.setattr("mindroom.mcp.manager.get_runtime_credentials_manager", get_credentials)
+        snapshot = AsyncMock(wraps=load_oauth_credentials_snapshot)
+        monkeypatch.setattr("mindroom.mcp.manager.load_oauth_credentials_snapshot", snapshot)
         refresh = AsyncMock(side_effect=AssertionError("must not refresh"))
         monkeypatch.setattr(manager, "get_request_catalog", refresh)
 
-        def trusted() -> object:
-            return manager.cached_trusted_catalog("demo", expected_config=config, worker_target=target)
+        async def trusted() -> MCPServerCatalog | None:
+            return await manager.trusted_catalog_for_approval("demo", expected_config=config, worker_target=target)
 
-        assert trusted() is catalog
-        assert manager.cached_trusted_catalog("unknown", expected_config=config, worker_target=target) is None
-        wrong_config = config.model_copy(deep=True)
-        wrong_config.tool_approval.default = "auto_approve"
-        assert manager.cached_trusted_catalog("demo", expected_config=wrong_config, worker_target=target) is None
+        assert await trusted() is catalog
+        assert (
+            await manager.trusted_catalog_for_approval("unknown", expected_config=config, worker_target=target) is None
+        )
+        assert snapshot.await_count == int(oauth)
+        snapshot.reset_mock()
         base = manager._states["demo"]
         state = next(iter(manager._scoped_states.values())) if oauth else base
         async with state.lock:
-            assert trusted() is None  # A refresh may be publishing.
+            assert await trusted() is None  # A refresh may be publishing.
         for obj, field, value in (
             (state, "stale", True),
             (state, "last_error", MCPConnectionError("demo", "failed")),
@@ -120,11 +123,11 @@ async def test_trusted_catalog_uses_only_healthy_current_state(
         ):
             with monkeypatch.context() as patch:
                 patch.setattr(obj, field, value)
-                assert trusted() is None
+                assert await trusted() is None
         if target is not None:
-            assert manager.cached_trusted_catalog("demo", expected_config=config) is None
+            assert await manager.trusted_catalog_for_approval("demo", expected_config=config) is None
             assert (
-                manager.cached_trusted_catalog(
+                await manager.trusted_catalog_for_approval(
                     "demo",
                     expected_config=config,
                     worker_target=replace(target, worker_key="other-scope"),
@@ -133,11 +136,39 @@ async def test_trusted_catalog_uses_only_healthy_current_state(
             )
             (key,) = manager._scoped_states
             manager._retired_scope_keys.add(key.oauth_scope_key)
-            assert trusted() is None
+            assert await trusted() is None
             manager._retired_scope_keys.remove(key.oauth_scope_key)
+            with monkeypatch.context() as patch:
+                patch.setattr("mindroom.mcp.manager.oauth_credentials_may_exist", Mock(return_value=False))
+                assert await trusted() is None
         config.mcp_servers["demo"] = base.config.model_copy(update={"enabled": False})
-        assert trusted() is None
-        get_credentials.assert_not_called()
+        assert await trusted() is None
+        snapshot.assert_not_awaited()
         refresh.assert_not_awaited()
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_oauth_catalog_rechecks_state_after_reading_credentials(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A catalog that becomes stale while reading the stored lease cannot authorize a call."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env={})
+    config = catalog_config(paths, oauth=True)
+    manager = MCPServerManager(paths)
+    await manager.sync_servers(config, discover=False)
+    try:
+        _, target = await warm_catalog(manager, monkeypatch, requester_id="@alice:example.org")
+        (state,) = manager._scoped_states.values()
+
+        async def read_snapshot(context: OAuthCredentialContext) -> OAuthCredentialsSnapshot:
+            result = await load_oauth_credentials_snapshot(context)
+            state.stale = True
+            return result
+
+        monkeypatch.setattr("mindroom.mcp.manager.load_oauth_credentials_snapshot", read_snapshot)
+        assert await manager.trusted_catalog_for_approval("demo", expected_config=config, worker_target=target) is None
     finally:
         await manager.shutdown()

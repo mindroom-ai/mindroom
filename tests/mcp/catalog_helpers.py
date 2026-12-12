@@ -51,6 +51,15 @@ def catalog_config(paths: RuntimePaths, *, oauth: bool = False, filtered: bool =
     )
 
 
+def serve_annotated_tool(monkeypatch: pytest.MonkeyPatch, *, hint: bool | None = True) -> None:
+    """Serve one tool through the in-process MCP test transport."""
+    _patch_manager(monkeypatch)
+    tool = _tool("inspect")
+    tool.annotations = ToolAnnotations(read_only_hint=hint)
+    monkeypatch.setattr(_FakeClientSession, "tool_list", [tool])
+    monkeypatch.setattr(_FakeClientSession, "planned_tool_pages", [])
+
+
 async def warm_catalog(
     manager: MCPServerManager,
     monkeypatch: pytest.MonkeyPatch,
@@ -60,11 +69,7 @@ async def warm_catalog(
     server_id: str = "demo",
 ) -> tuple[MCPServerCatalog, ResolvedWorkerTarget | None]:
     """Discover one tool for the given server and, for OAuth, one authenticated requester."""
-    _patch_manager(monkeypatch)
-    tool = _tool("inspect")
-    tool.annotations = ToolAnnotations(read_only_hint=hint)
-    monkeypatch.setattr(_FakeClientSession, "tool_list", [tool])
-    monkeypatch.setattr(_FakeClientSession, "planned_tool_pages", [])
+    serve_annotated_tool(monkeypatch, hint=hint)
     target = None
     if requester_id is not None:
         identity = build_requester_execution_identity(
