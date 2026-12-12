@@ -135,6 +135,7 @@ _CALL_TRANSCRIPTS_PATH = "/api/call-transcripts"
 _DICTATION_PATH = "/api/dictation"
 _COMPOSER_PATH = "/api/composer"
 _CLIENT_ORIGIN_PATHS = (
+    "/api/audit",
     "/api/computers",
     OWNED_AGENTS_PATH,
     "/api/client-sessions",

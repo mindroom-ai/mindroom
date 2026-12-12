@@ -10,6 +10,7 @@ from fastapi.routing import APIRoute, iter_route_contexts
 from starlette.datastructures import MutableHeaders
 from starlette.routing import Route
 
+from mindroom.api.agent_activity import router as agent_activity_router
 from mindroom.api.agent_profiles import router as agent_profiles_router
 from mindroom.api.agent_terminals import router as agent_terminals_router
 from mindroom.api.app_state import share_app_state
@@ -53,6 +54,7 @@ CLIENT_API_ROUTERS = (
     room_triggers_router,
     client_triggers_router,
     agent_terminals_router,
+    agent_activity_router,
 )
 
 

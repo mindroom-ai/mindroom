@@ -3518,6 +3518,7 @@ visibility = ["mindroom.api.client_api"]
 [[modules]]
 path = "mindroom.api.client_api"
 depends_on = [
+    "mindroom.api.agent_activity",
     "mindroom.api.agent_profiles",
     "mindroom.api.agent_terminals",
     "mindroom.api.app_state",
@@ -22024,3 +22025,4 @@ depends_on = [
     "mindroom.plugin_http",
     "mindroom.requester_identity",
 ]
+visibility = ["mindroom.api.client_api"]

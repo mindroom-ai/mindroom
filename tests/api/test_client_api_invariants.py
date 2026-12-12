@@ -63,6 +63,8 @@ EXPECTED_CLIENT_API_OPERATIONS = frozenset(
         ("PATCH", f"{_ROOM}/triggers/{{trigger_id}}"),
         ("DELETE", f"{_ROOM}/triggers/{{trigger_id}}"),
         ("GET", "/api/client/agents"),
+        ("GET", "/api/audit/agent-actions"),
+        ("GET", "/api/audit/agent-actions/{action_id}"),
         ("GET", "/api/client/triggers"),
         ("GET", f"{_ROOM}/terminals"),
         ("POST", f"{_AGENT}/terminals"),
@@ -93,7 +95,7 @@ def test_exact_client_http_surface() -> None:
     client_app = main.client_api_app
     routes = list(iter_route_contexts(client_app.routes))
     http_routes = [route for route in routes if isinstance(route.original_route, APIRoute)]
-    assert len(http_routes) == 29
+    assert len(http_routes) == 31
     assert [route.path for route in routes if isinstance(route.original_route, Mount)] == ["/api/plugins"]
     assert not any(isinstance(route.original_route, APIWebSocketRoute) for route in routes)
     assert len(routes) == len(http_routes) + 1
