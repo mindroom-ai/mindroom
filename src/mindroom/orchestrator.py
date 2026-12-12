@@ -115,7 +115,6 @@ from mindroom.startup_errors import EventJournalLostError, MatrixSessionPoisoned
 from mindroom.startup_maintenance import StartupMaintenanceController
 from mindroom.storage_format import check_storage_format, finalize_storage_format
 from mindroom.token_counting.families import start_loading_o200k
-from mindroom.tool_system.events import tool_args_chat_preview
 from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.tool_system.plugins import (
     ConfigPlugins,
@@ -1821,7 +1820,6 @@ class _MultiAgentOrchestrator:
                 card,
                 decision_status=card.status if isinstance(card, DecidedCard) else None,
                 related_agents=(agent_of_principal(card.sender_principal_id),) if card.sender_principal_id else (),
-                render_arguments=lambda tool, arguments: tool_args_chat_preview(arguments, tool_name=tool),
             )
 
         self._stop_activity_signals = (

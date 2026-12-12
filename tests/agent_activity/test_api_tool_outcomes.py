@@ -30,6 +30,7 @@ from mindroom.custom_tools.poll_write import PollPower
 from mindroom.custom_tools.reminders import RemindersTools
 from mindroom.matrix.polls import PollAnswer, PollRelationEvent, PollStart, build_poll_start_content, derive_poll_state
 from mindroom.oauth.providers import OAuthConnectionRequired, oauth_connection_required_payload
+from mindroom.sharing.matrix_access import MatrixSharingAccess
 from mindroom.sharing.models import ForbiddenError
 from mindroom.tool_system.google_workspaces import (
     GoogleWorkspaceConfig,
@@ -420,7 +421,7 @@ async def test_native_sharing_audit_classifies_calls_without_storing_private_con
     """A visible audit row keeps only the outcome, even when the tool reads a private draft."""
     title, body, error = "private fixture title", "private fixture body", "private fixture error"
     client = AsyncMock(spec=nio.AsyncClient, rooms={})
-    monkeypatch.setattr(sharing.MatrixSharingAccess, "source_encryption", AsyncMock(return_value=False))
+    monkeypatch.setattr(MatrixSharingAccess, "source_encryption", AsyncMock(return_value=False))
     monkeypatch.setattr(sharing, "_require_private", AsyncMock(side_effect=[None, ForbiddenError(error)]))
     tools = sharing.SharingTools()
     write = toolkit_function(tools, "sharing_write", registered="sharing")

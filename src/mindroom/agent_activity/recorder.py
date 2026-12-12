@@ -19,13 +19,13 @@ from mindroom.requester_identity import resolve_human_requester_alias
 from . import classify
 from .classify import action_id, agent_scope, category_for
 from .models import ActivityRecord, ActivitySettlement, AgentActionDetail, now_ms
-from .redaction import format_arguments_preview, metadata_preview, text
+from .redaction import metadata_preview, text
 from .store import ActivityStore
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Awaitable, Callable, Iterator
     from pathlib import Path
-    from typing import Any, Literal
+    from typing import Literal
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -41,6 +41,7 @@ __all__ = [
     "expire_automation_activity",
     "is_configured_activity_agent",
     "native_tool_reported_error",
+    "reconcile_delivered_automation_activity",
     "record_activity",
     "settle_activity",
     "settle_recovered_automation_activity",
@@ -97,7 +98,7 @@ class AgentActivityRecorder:
         self._queue: asyncio.Queue[_Write | None] = asyncio.Queue(maxsize=max_pending)
         self._task: asyncio.Task[None] | None = None
         self._writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="agent_activity")
-        self._recovered_automations: set[str] = set()
+        self._recovered_automations: dict[str, tuple[str, str, bool]] = {}
         self._next_warning = 0.0
         self.dropped = 0
 
@@ -257,9 +258,41 @@ def settle_recovered_automation_activity(
     if recorder is None:
         return
     recovered_id = action_id("automation", event_id)
-    if recovered_id in recorder._recovered_automations:
-        recorder._recovered_automations.remove(recovered_id)
+    candidate = recorder._recovered_automations.get(recovered_id)
+    if candidate is None:
+        return
+    _agent, _event_id, was_running = candidate
+    if was_running:
+        recorder._recovered_automations.pop(recovered_id)
         settle_activity(runtime_paths, "automation", (event_id,), status, summary)
+
+
+async def reconcile_delivered_automation_activity(
+    runtime_paths: RuntimePaths,
+    agent_name: str,
+    acknowledged_outcomes: Callable[[tuple[str, ...]], Awaitable[dict[str, bool]]],
+) -> None:
+    """Repair pre-restart audits from durable delivery facts without running automation steps."""
+    recorder = _ACTIVE.get(runtime_paths.storage_root)
+    if recorder is None:
+        return
+    candidates = {
+        event_id: key for key, (agent, event_id, _) in recorder._recovered_automations.items() if agent == agent_name
+    }
+    if not candidates:
+        return
+    outcomes = await acknowledged_outcomes(tuple(candidates))
+    settlements = {candidates[event_id]: succeeded for event_id, succeeded in outcomes.items()}
+    if settlements:
+        # Commit before forgetting the candidates; the bounded observation queue can drop writes.
+        await asyncio.get_running_loop().run_in_executor(
+            recorder._writer,
+            recorder.store.settle_delivered_automations,
+            now_ms(),
+            settlements,
+        )
+        for key in settlements:
+            recorder._recovered_automations.pop(key, None)
 
 
 def settle_activity(
@@ -300,8 +333,6 @@ def record_activity(
     tool_name: str | None = None,
     canonical_tool_name: str | None = None,
     tool_action: str | None = None,
-    arguments: dict[str, Any] | None = None,
-    render_arguments: Callable[[dict[str, object]], str] | None = None,
     error: str | None = None,
     duration_ms: int | None = None,
     timestamp_ms: int | None = None,
@@ -348,11 +379,7 @@ def record_activity(
             tool_name=text(tool_name, 128) if tool_name else None,
             status=status,
             summary=text(summary, 240),
-            redacted_args_preview=(
-                format_arguments_preview(arguments, render_arguments)
-                if arguments and render_arguments is not None
-                else None
-            ),
+            redacted_args_preview=None,
             redacted_result_preview=None,
             redacted_error_preview=None if error is None else text(error, 2048),
             duration_ms=duration_ms,

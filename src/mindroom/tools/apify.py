@@ -10,6 +10,7 @@ from mindroom.logging_config import get_logger
 from mindroom.tool_system.authoring import Toolkit, passthrough_tool
 from mindroom.tool_system.declarations import ConfigField, SetupType, ToolCategory, ToolFileAccess, ToolStatus
 from mindroom.tool_system.registration import register_tool_with_metadata
+from mindroom.tool_system.tool_function import ToolOutcome
 
 if TYPE_CHECKING:
     from apify_client import ApifyClient
@@ -258,16 +259,8 @@ def _get_actor_latest_build(apify_client: ApifyClient, actor_id: str) -> dict[st
     return _response_to_dict(build)
 
 
-class _ActorFailure(str):
-    """Tell the first-party runner's failure apart from arbitrary actor dataset rows."""
-
-    __slots__ = ()
-
-
 class _ApifyTools(Toolkit):
     """Run Apify Actors registered dynamically from their build input schemas."""
-
-    audit_failure_type = _ActorFailure
 
     def __init__(
         self,
@@ -314,13 +307,13 @@ class _ApifyTools(Toolkit):
             parameters_schema = _actor_input_to_json_schema(actor_input)
 
             @passthrough_tool(name=tool_name, description=actor_description, parameters=parameters_schema)
-            def actor_function(**kwargs: Any) -> str:  # noqa: ANN401
+            def actor_function(**kwargs: Any) -> str | ToolOutcome:  # noqa: ANN401
                 try:
                     return self._run_actor(actor_id, kwargs)
                 except Exception as exc:
                     error_msg = f"Error running Apify Actor {actor_id}: {exc}"
                     logger.exception("apify_actor_failed", actor_id=actor_id)
-                    return _ActorFailure(json.dumps([{"error": error_msg}]))
+                    return ToolOutcome(content=json.dumps([{"error": error_msg}]), is_error=True)
 
             self.functions[tool_name] = actor_function
             logger.info("apify_actor_registered", actor_id=actor_id, tool_name=tool_name)

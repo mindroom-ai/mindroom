@@ -25,7 +25,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Self, cast
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
@@ -121,6 +121,7 @@ from mindroom.tool_system.worker_routing import (
     serialize_tool_execution_identity,
     subagent_worker_key,
 )
+from mindroom.tools import apify
 from mindroom.workers import runtime as workers_runtime_module
 from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.backend_kinds import WorkerBackendKind
@@ -6618,6 +6619,69 @@ async def test_worker_filesystem_read_outcomes_in_audit(
     assert [payload["function_name"] for payload in sent] == ["read_file"]
     [row] = await recorder.store.read("1", (), 2)
     assert row.detail.status == status
+
+
+@pytest.mark.asyncio
+async def test_worker_apify_audit_distinguishes_failure_from_dataset_content(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The actual runner sends the same JSON text for both results, but only the caught error is a failure."""
+    actor_id = "example/scraper"
+    tool_name = "apify_actor_example_scraper"
+    diagnostic = "private fixture diagnostic"
+    output = [{"error": f"Error running Apify Actor {actor_id}: {diagnostic}"}]
+    client = MagicMock()
+    actor = client.actor.return_value
+    actor.get.return_value = {"id": "actor"}
+    actor.default_build.return_value.get.return_value = {
+        "actorDefinition": {"input": {"properties": {"query": {"type": "string"}}}},
+    }
+    actor.call.side_effect = [OSError(diagnostic), {"id": "run"}]
+    client.run.return_value.dataset.return_value.list_items.return_value.items = output
+    monkeypatch.setattr(apify, "_require_apify", lambda: lambda _token: client)
+    paths, _, sent = _forward_proxy_to_seeded_runner(monkeypatch, tmp_path, proxy_tools=frozenset({"apify"}))
+    config = Config(agents={"mind": AgentConfig(display_name="Mind", tools=["apify"])})
+    target = _worker_target(paths, None, "mind", _MIND_EXECUTION_IDENTITY)
+    save_scoped_credentials(
+        "apify",
+        {"apify_api_token": "fixture"},
+        credentials_manager=get_runtime_credentials_manager(paths),
+        worker_target=target,
+    )
+    toolkit = get_tool_by_name(
+        "apify",
+        paths,
+        runtime_config=config,
+        tool_config_overrides={"actors": actor_id},
+        worker_target=target,
+        tools=builtin_tool_registry(),
+    )
+    function = toolkit_function(toolkit, tool_name, registered="apify")
+    assert function is not None
+    context = _mind_tool_runtime_context(paths, config)
+    async with recording(paths.storage_root) as recorder:
+        with tool_runtime_context(context):
+            results = [
+                await run_tool_call(
+                    function,
+                    {"query": "fixture"},
+                    ToolCallContext(run_id="run", session_id="session", call_id=call_id, user_id=context.requester_id),
+                    middleware=[build_tool_hook_middleware(context.hooks, config, paths)],
+                )
+                for call_id in ("failure", "success")
+            ]
+    assert [payload["function_name"] for payload in sent if "args" in payload] == [tool_name, tool_name]
+    failed, succeeded = results
+    assert (failed.status, succeeded.status) == ("failed", "ok")
+    assert failed.failure_text == succeeded.value == json.dumps(output)
+    rows = await recorder.store.read("1", (), 3)
+    assert len(rows) == 2
+    assert {(row.detail.status, row.detail.redacted_error_preview) for row in rows} == {
+        ("failed", "Tool reported an error"),
+        ("completed", None),
+    }
+    assert diagnostic.encode() not in recorder.store.path.read_bytes()
 
 
 @pytest.mark.asyncio

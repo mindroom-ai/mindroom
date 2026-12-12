@@ -852,7 +852,7 @@ Its tables are named after its sessions table `<agent>_sessions`: `_log_runs` ho
 A database converted from the Agno layout keeps its pre-conversion copy beside it as `<agent>.db.pre-storage-v2`, and one converted from layout version 2 or 3 as `<agent>.db.pre-storage-v4`.
 `tracking/personal_agents.json` is the roster of agents generated from `personal_agents` templates, read on every config load.
 `tracking/contacts.json` holds the contacts between personal agents and people, written only by the primary.
-`tracking/agent_activity.sqlite` is the primary-written, retention-bounded native activity audit index.
+`tracking/agent_activity.sqlite` is the primary-written, retention-bounded native activity audit index. Approval rows keep metadata and link to the Matrix card without copying its arguments.
 `tracking/listening_markers.json` holds where each listening agent has heard each listened room up to.
 `tracking/tailnet_ssh.json` holds link IDs, hostnames, and host private keys by worker key; only the primary writes it, and no worker mounts it.
 `call_transcripts/calls.db` holds live and recently ended calls between people, each call's lines until its transcript message is posted, what each call's row was last edited to say, who paused each call and since when, and when each person's app last checked in to each call.

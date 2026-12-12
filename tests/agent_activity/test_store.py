@@ -24,7 +24,6 @@ from mindroom.agent_activity.recorder import (
 )
 from mindroom.agent_activity.store import ActivityStore
 from mindroom.config.main import Config
-from mindroom.tool_system.events import tool_args_chat_preview
 from tests.agent_activity.helpers import ALIAS, ALICE, ROOM, action, recording
 from tests.runtime_fixture_helpers import test_runtime_paths as runtime_paths_for
 
@@ -126,7 +125,7 @@ async def test_cancelled_start_drains_initialization_without_publishing(
     finished = threading.Event()
     initialize = ActivityStore.initialize
 
-    def blocked(store: ActivityStore) -> set[str]:
+    def blocked(store: ActivityStore) -> dict[str, tuple[str, str, bool]]:
         loop.call_soon_threadsafe(started.set)
         assert release.wait(5)
         try:
@@ -274,6 +273,39 @@ async def test_wal_writer_never_blocks_producers_or_readers_and_drains(
 
 
 @pytest.mark.asyncio
+async def test_delivered_automation_does_not_rewrite_a_runner_outcome(tmp_path: Path) -> None:
+    """Delivery can disprove passive expiry, not a failure the live runner handled itself."""
+    store = ActivityStore(tmp_path / "actions.sqlite")
+    await asyncio.to_thread(store.initialize)
+    timed_out = action(
+        "handled-timeout",
+        source_kind="automation",
+        event_id="$prompt",
+        status="failed",
+        duration_ms=1000,
+        metadata={"raw_status": "expired"},
+    )
+    await asyncio.to_thread(store.write, [timed_out])
+    assert await asyncio.to_thread(store.initialize) == {}
+    await asyncio.to_thread(store.settle_delivered_automations, now_ms(), {timed_out.detail.action_id: True})
+    assert await store.read("1", (), 2) == [timed_out]
+
+
+@pytest.mark.asyncio
+async def test_initialize_clears_legacy_approval_argument_previews(tmp_path: Path) -> None:
+    """Restarting a preview-writing build's index must not leave the old previews queryable."""
+    store = ActivityStore(tmp_path / "actions.sqlite")
+    await asyncio.to_thread(store.initialize)
+    legacy = action("legacy", source_kind="approval", category="approval", redacted_args_preview="private approval")
+    await asyncio.to_thread(store.write, [legacy])
+    assert await store.read("redacted_args_preview IS NOT NULL", (), 2) == [legacy]
+    await asyncio.to_thread(store.initialize)
+    [saved] = await store.read("1", (), 2)
+    assert saved.detail == legacy.detail.model_copy(update={"redacted_args_preview": None})
+    assert not await store.read("redacted_args_preview IS NOT NULL", (), 2)
+
+
+@pytest.mark.asyncio
 async def test_persist_only_bounded_redacted_previews_and_canonical_requester(tmp_path: Path) -> None:
     """Tool credentials, oversized strings, and arbitrary metadata never enter the index."""
     paths = runtime_paths_for(tmp_path)
@@ -293,8 +325,6 @@ async def test_persist_only_bounded_redacted_previews_and_canonical_requester(tm
             "failed",
             "Authorization: Bearer fixture-token " + "x" * 200_000,
             tool_name="run",
-            render_arguments=tool_args_chat_preview,
-            arguments={"nested": [{"password": "fixture-password"}], "text": "z" * 200_000},
             error="api_key=fixture-error\n" + "y" * 200_000,
             raw_status="arbitrary-" + "z" * 200_000,
         )
@@ -304,12 +334,11 @@ async def test_persist_only_bounded_redacted_previews_and_canonical_requester(tm
     assert detail.requester_user_id == ALICE
     assert detail.metadata == {}
     assert len(detail.summary) <= 240
-    assert detail.redacted_args_preview
-    assert len(detail.redacted_args_preview) <= 512
+    assert detail.redacted_args_preview is None
     assert detail.redacted_result_preview is None
     assert detail.redacted_error_preview
     assert len(detail.redacted_error_preview) <= 2048
     serialized = detail.model_dump_json()
-    for secret in ("fixture-token", "fixture-password", "fixture-error"):
+    for secret in ("fixture-token", "fixture-error"):
         assert secret not in serialized
         assert secret.encode() not in recorder.store.path.read_bytes()

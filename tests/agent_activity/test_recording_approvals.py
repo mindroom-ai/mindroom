@@ -68,7 +68,7 @@ async def test_runtime_follows_only_committed_approval_signals_and_drains_on_shu
         "tool_name": "example_tool",
         "thread_id": "$thread",
         "requested_at": datetime.now(UTC).isoformat(),
-        "arguments": {"password": "fixture-password", "path": "notes"},
+        "arguments": {"password": "fixture-password", "path": "fixture-approval-path"},
         "full_arguments": {"extra": "not part of the preview"},
     }
     key = CallKey.detached("run", "call")
@@ -101,36 +101,34 @@ async def test_runtime_follows_only_committed_approval_signals_and_drains_on_shu
     ):
         row = actions[action_id("approval", "journal-owner", status)]
         assert (row.status, row.metadata) == expected
-        assert row.redacted_args_preview
-        assert "notes" in row.redacted_args_preview
-        assert "fixture-password" not in row.model_dump_json()
-        assert "not part of the preview" not in row.model_dump_json()
+        assert (row.tool_name, row.event_id, row.thread_id) == ("example_tool", f"${status}", "$thread")
+        assert row.redacted_args_preview is None
+        assert row.redacted_result_preview is None
+    database = bound.activity_store.path.read_bytes()
+    for argument in (b"fixture-password", b"fixture-approval-path", b"not part of the preview"):
+        assert argument not in database
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("tool", "arguments", "safe_action"),
+    ("tool", "arguments", "private_value"),
     [
-        ("sharing_read", {"action": "get_item", "item_id": "private-fixture-id"}, "get_item"),
-        (
-            "sharing_write",
-            {"action": "stage_item", "title": "private-fixture-title", "content_markdown": "private-fixture-body"},
-            "stage_item",
-        ),
+        ("read_notes", {"path": "encrypted-fixture-path"}, "encrypted-fixture-path"),
+        ("sharing_read", {"action": "get_item", "item_id": "private-fixture-id"}, "private-fixture-id"),
         (
             "call_tool",
             {"name": "sharing_write", "arguments": {"action": "stage_item", "title": "private-fixture-title"}},
-            "stage_item",
+            "private-fixture-title",
         ),
     ],
 )
-async def test_sharing_approval_audit_previews_exclude_private_arguments(
+async def test_approval_audit_keeps_arguments_in_the_matrix_card(
     tmp_path: Path,
     tool: str,
     arguments: dict[str, object],
-    safe_action: str,
+    private_value: str,
 ) -> None:
-    """Audit approvals must use the same tool-aware preview allowlist as tool traces."""
+    """Even innocuous-looking fields can belong to a card the audit reader cannot decrypt."""
     runtime = _MultiAgentOrchestrator(
         runtime_paths=runtime_paths_for(tmp_path),
         config=activity_config(),
@@ -153,15 +151,15 @@ async def test_sharing_approval_audit_previews_exclude_private_arguments(
     finally:
         await runtime.stop()
     [row] = await store.read("1", (), 2)
-    assert row.detail.redacted_args_preview is not None
-    assert safe_action in row.detail.redacted_args_preview
-    assert "private-fixture-" not in row.detail.model_dump_json()
-    assert b"private-fixture-" not in store.path.read_bytes()
+    assert (row.detail.tool_name, row.detail.event_id) == (tool, "$card")
+    assert row.detail.redacted_args_preview is None
+    assert private_value not in row.detail.model_dump_json()
+    assert private_value.encode() not in store.path.read_bytes()
 
 
 @pytest.mark.asyncio
 async def test_approval_settles_after_requester_alias_changes_on_reload(tmp_path: Path) -> None:
-    """A terminal signal settles the same card without changing its original attribution or preview."""
+    """A terminal signal settles the same card without changing its original attribution."""
     runtime = _MultiAgentOrchestrator(
         runtime_paths=runtime_paths_for(tmp_path),
         config=activity_config(),
@@ -196,9 +194,10 @@ async def test_approval_settles_after_requester_alias_changes_on_reload(tmp_path
     assert row.timestamp_ms == int(requested_at.timestamp() * 1000)
     assert (row.agent_scope, row.detail.requester_user_id, row.detail.event_id) == ("shared", ALIAS, "$card")
     assert (row.detail.status, row.detail.metadata) == ("denied", {"raw_status": "expired"})
-    assert row.detail.redacted_args_preview is not None
-    assert "original-preview" in row.detail.redacted_args_preview
-    assert "later-preview" not in row.detail.model_dump_json()
+    assert row.detail.redacted_args_preview is None
+    database = store.path.read_bytes()
+    assert b"original-preview" not in database
+    assert b"later-preview" not in database
 
 
 @pytest.mark.asyncio
@@ -340,6 +339,7 @@ async def test_approval_settles_after_an_actor_is_removed_without_inserting(
     assert row.detail.status == status
     assert row.detail.summary == "Tool approval decided"
     assert row.detail.metadata == ({"raw_status": "denied"} if status == "denied" else {})
-    assert row.detail.redacted_args_preview is not None
-    assert "original-preview" in row.detail.redacted_args_preview
-    assert "later-preview" not in row.detail.model_dump_json()
+    assert row.detail.redacted_args_preview is None
+    database = store.path.read_bytes()
+    assert b"original-preview" not in database
+    assert b"later-preview" not in database

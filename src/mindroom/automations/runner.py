@@ -28,6 +28,7 @@ from mindroom.agent_activity.models import AUTOMATION_RUN_FALLBACK_MS, now_ms
 from mindroom.agent_activity.recorder import (
     ActivityContext,
     expire_automation_activity,
+    reconcile_delivered_automation_activity,
     record_activity,
     settle_activity,
     settle_recovered_automation_activity,
@@ -57,7 +58,7 @@ from mindroom.thread_tags import RESOLVED_THREAD_TAG, set_thread_tag
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Awaitable, Callable, Sequence
     from pathlib import Path
 
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
@@ -281,6 +282,14 @@ class AutomationRunner:
                     "completed" if succeeded else "failed",
                     "Automation run",
                 )
+
+    async def reconcile_delivered_responses(
+        self,
+        agent_name: str,
+        acknowledged_outcomes: Callable[[tuple[str, ...]], Awaitable[dict[str, bool]]],
+    ) -> None:
+        """Reconcile the audit after delivery recovery, without resuming any chain."""
+        await reconcile_delivered_automation_activity(self.runtime_paths, agent_name, acknowledged_outcomes)
 
     async def _tick(self, now: datetime) -> None:
         """Fire every automation that is due at ``now`` and continue prompts whose run never reported back."""

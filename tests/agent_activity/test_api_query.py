@@ -3,17 +3,18 @@
 from __future__ import annotations
 
 import sqlite3
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import pytest
 
 from mindroom.agent_activity import query, store
+from mindroom.agent_activity.approvals import record_approval_activity
 from mindroom.agent_activity.models import RETENTION_MS, ActivityRecord, now_ms
-from mindroom.agent_activity.recorder import ActivityContext, record_activity
 from mindroom.agent_activity.store import ActivityStore
-from mindroom.tool_system.events import tool_args_chat_preview
-from tests.agent_activity.helpers import ALICE, NONMEMBER, OTHER, ROOM, AuditAPI, action, recording
+from mindroom.event_journal.approval_signals import ShownCard
+from mindroom.matrix.history_visibility import RoomHistory
+from tests.agent_activity.helpers import ALICE, BOB, NONMEMBER, OTHER, ROOM, AuditAPI, action, recording
 from tests.runtime_fakes import bind_test_embedded_runtime
 
 
@@ -141,24 +142,32 @@ def test_cursor_orders_timestamp_ties_and_has_more_counts_only_authorized_rows(a
 
 
 @pytest.mark.asyncio
-async def test_search_cannot_detect_a_credential_in_a_recorded_approval(audit: AuditAPI) -> None:
-    """Exercise the approval card's input-to-preview boundary, then search through the public API."""
+async def test_approval_arguments_are_not_returned_or_searchable(audit: AuditAPI) -> None:
+    """Shared history visibility makes the row visible, not the Matrix card's argument text."""
     bind_test_embedded_runtime(
         audit.https_app,
         activity_store=audit.store,
         redacted_event_ids=AsyncMock(return_value=set()),
     )
+    requested_at = now_ms() - 1000
+    audit.history[ROOM] = RoomHistory("shared", now_ms(), 0)
+    card = ShownCard(
+        "privacy",
+        "$card",
+        ROOM,
+        {
+            "agent_name": "helper",
+            "tool_name": "read_notes",
+            "requester_id": ALICE,
+            "requested_at": datetime.fromtimestamp(requested_at / 1000, UTC).isoformat(),
+            "arguments": {"file": "agenda.txt", "api_key": "fixture-credential"},
+        },
+    )
     async with recording(audit.paths.storage_root):
-        record_activity(
-            audit.config,
-            audit.paths,
-            ActivityContext("helper", ALICE, ROOM, event_id="$card"),
-            "approval",
-            ("privacy",),
-            "running",
-            "Tool approval requested",
-            arguments={"api_key": "fixture-credential", "file": "agenda.txt"},
-            render_arguments=tool_args_chat_preview,
-        )
-    assert len(audit.get(q="agenda.txt").json()["items"]) == 1
-    assert audit.get(q="fixture-credential").json() == {"items": [], "next_cursor": None, "has_more": False}
+        record_approval_activity(audit.config, audit.paths, card, decision_status=None, related_agents=())
+    [item] = audit.get(user=BOB, q="read_notes").json()["items"]
+    detail = audit.get(f"/{item['action_id']}", user=BOB).json()
+    assert detail["event_id"] == "$card"
+    assert item["redacted_args_preview"] is detail["redacted_args_preview"] is None
+    for value in ("agenda.txt", "fixture-credential"):
+        assert audit.get(user=BOB, q=value).json() == {"items": [], "next_cursor": None, "has_more": False}

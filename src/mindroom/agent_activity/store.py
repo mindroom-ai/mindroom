@@ -69,6 +69,10 @@ UPDATE agent_actions SET updated_at_ms = max(updated_at_ms, ?), status = ?, summ
     duration_ms = COALESCE(?, duration_ms)
 WHERE action_id = ? AND source_kind = ? AND status = 'running'
 """
+_EXPIRED_AUTOMATION_METADATA = json.dumps({"raw_status": "expired"})
+# The unattended expiry has no measured duration. A runner that handled its own timeout may have
+# continued the chain; do not replace that result (or any other terminal outcome) during replay.
+_AUTOMATION_UNCONFIRMED = "(status = 'running' OR (status = 'failed' AND metadata_json = ? AND duration_ms IS NULL))"
 _EXPIRE_AUTOMATIONS = """
 UPDATE agent_actions SET updated_at_ms = max(updated_at_ms, ?), status = 'failed', metadata_json = ?
 WHERE source_kind = 'automation' AND status = 'running' AND timestamp_ms <= ?
@@ -148,25 +152,33 @@ class ActivityStore:
     max_rows: int = 250_000
     prune_batch: int = 2000
 
-    def initialize(self) -> set[str]:
-        """Create a private WAL database and recover the IDs of any still-running automations."""
+    def initialize(self) -> dict[str, tuple[str, str, bool]]:
+        """Create a private WAL database and find automations that may still owe an answer."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(self.path, os.O_CREAT | os.O_NOFOLLOW | os.O_WRONLY, 0o600)
         try:
             os.fchmod(fd, 0o600)
         finally:
             os.close(fd)
-        with closing(self._writer()) as db:
+        with closing(self._writer()) as db, db:
             if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
                 msg = "Agent activity storage requires SQLite WAL support"
                 raise RuntimeError(msg)
             db.executescript(_SCHEMA)
+            # Clear previews if this index was written by a build that copied approval card arguments.
+            db.execute("PRAGMA secure_delete=ON")
+            db.execute(
+                "UPDATE agent_actions SET redacted_args_preview = NULL "
+                "WHERE source_kind = 'approval' AND redacted_args_preview IS NOT NULL",
+            )
         self.prune(expire_automations=True)
         with closing(self._writer()) as db:
             return {
-                row[0]
-                for row in db.execute(
-                    "SELECT action_id FROM agent_actions WHERE source_kind = 'automation' AND status = 'running'",
+                action_id: (agent, event_id, bool(running))
+                for action_id, agent, event_id, running in db.execute(
+                    f"""SELECT action_id, agent_name, event_id, status = 'running' FROM agent_actions
+                    WHERE source_kind = 'automation' AND event_id IS NOT NULL AND {_AUTOMATION_UNCONFIRMED}""",  # noqa: S608
+                    (_EXPIRED_AUTOMATION_METADATA,),
                 )
             }
 
@@ -184,7 +196,19 @@ class ActivityStore:
     def expire_running_automations(self, now_ms: int, cutoff_ms: int) -> None:
         """Fail unattended runs without replacing attribution or a terminal outcome."""
         with closing(self._writer()) as db, db:
-            db.execute(_EXPIRE_AUTOMATIONS, (now_ms, json.dumps({"raw_status": "expired"}), cutoff_ms))
+            db.execute(_EXPIRE_AUTOMATIONS, (now_ms, _EXPIRED_AUTOMATION_METADATA, cutoff_ms))
+
+    def settle_delivered_automations(self, observed_at_ms: int, outcomes: dict[str, bool]) -> None:
+        """Trust an acknowledged final answer over the unattended-run expiry heuristic."""
+        with closing(self._writer()) as db, db:
+            db.executemany(
+                f"""UPDATE agent_actions SET updated_at_ms = max(updated_at_ms, ?), status = ?, metadata_json = '{{}}'
+                WHERE action_id = ? AND source_kind = 'automation' AND {_AUTOMATION_UNCONFIRMED}""",  # noqa: S608
+                (
+                    (observed_at_ms, "completed" if succeeded else "failed", action_id, _EXPIRED_AUTOMATION_METADATA)
+                    for action_id, succeeded in outcomes.items()
+                ),
+            )
 
     def prune(self, *, expire_automations: bool = True) -> None:
         """Expire unfinished automations and remove old or excess rows in bounded chunks."""
