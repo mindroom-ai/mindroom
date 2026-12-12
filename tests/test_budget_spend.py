@@ -35,6 +35,7 @@ from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.usage import stats
+from mindroom.usage.evidence import BillableEvidence
 from mindroom.usage.settlement import price_run_usage
 from mindroom.usage.stats import UsageRequestBreakdownRow, collect_admin_daily_usage_with_entities, collect_admin_usage
 from mindroom.usage.stats_storage import (
@@ -52,8 +53,6 @@ from tests.support.sessions import persist_runs, persist_session
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
-
-    from mindroom.usage.evidence import BillableEvidence
 
 ALICE = "@alice:example.test"
 BOB = "@bob:example.test"
@@ -896,7 +895,7 @@ def test_retained_tiers_price_requests_not_daily_totals(
     [
         pytest.param(150, ((150, 10), (150, 0)), 0.0016, (), id="completed-plus-interrupted"),
         pytest.param(150, ((150, 10), (None, 0)), 0.00085, (150,), id="interrupted-without-tokens"),
-        pytest.param(300, ((150, 10), (150, 0)), 0.00032, (150,), id="interrupted-with-reconciled-tokens"),
+        pytest.param(300, ((150, 10), (150, 0)), 0.00032, (150, 150), id="interrupted-with-reconciled-tokens"),
         pytest.param(200_000, ((120_000, 0),), 0.68, (120_000,), id="exact-call-plus-bounded-residual"),
         pytest.param(0, ((150, 0),), 0.00075, (), id="attempt-only"),
     ],
@@ -1001,6 +1000,66 @@ def test_reconciled_retained_request_exports_beside_extra_interrupted_spend(
     report = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True)
     (request,) = report.request_breakdown
     assert (request.created_at, request.totals) == (NOW.timestamp(), completed.tokens)
+    assert report.request_coverage is not None
+    assert report.request_coverage.unavailable_sources == 1
+
+
+def test_reconciled_interrupted_request_exports_with_incomplete_coverage() -> None:
+    key = ("OpenAI", "gpt-6-astra")
+    run = _requested_run("disconnected", (NOW, key, 100))
+    tokens = TokenCounts(**_counters(100))
+    call = ProviderCall(
+        provider_attempt_id="disconnected-after-usage",
+        provider=key[0],
+        model_id=key[1],
+        outcome="interrupted",
+        started_at=NOW.timestamp() - 1,
+        duration_ms=1_000,
+        tokens=tokens,
+    )
+    evidence = retained_evidence(replace(run, provider_calls=(call,)), BillableEvidence(tokens, ((key, tokens),)))
+
+    (request,), complete = evidence.exportable_requests()
+    assert (request.created_at, request.tokens) == (call.started_at, tokens)
+    assert not complete
+
+
+@pytest.mark.parametrize("provider", ["Anthropic", "VertexAI", "AwsBedrock"])
+def test_reconciled_retained_claude_requests_keep_matched_proof(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+) -> None:
+    key = (provider, "claude-sonnet-5-5")
+    split_at, singleton_at, legacy_at = (NOW + timedelta(seconds=offset) for offset in (0, 2, 4))
+    run = _requested_run("claude-mixed", (split_at, key, 160), (singleton_at, key, 160), (legacy_at, key, 160))
+    tokens = TokenCounts(**_counters(160))
+    singleton = ProviderCall(
+        provider_attempt_id="singleton",
+        provider=key[0],
+        model_id=key[1],
+        outcome="completed",
+        started_at=split_at.timestamp() - 1,
+        duration_ms=3_000,
+        tokens=tokens,
+        request_tokens=(tokens,),
+    )
+    split = replace(
+        singleton,
+        provider_attempt_id="compaction",
+        duration_ms=1_000,
+        request_tokens=tuple(TokenCounts(**_counters(n)) for n in (60, 100)),
+    )
+    legacy = replace(singleton, provider_attempt_id="legacy", started_at=legacy_at.timestamp(), request_tokens=None)
+    interrupted = replace(singleton, provider_attempt_id="extra-spend", outcome="interrupted")
+    _wire(monkeypatch, {_source(): (replace(run, provider_calls=(singleton, split, legacy, interrupted)),)})
+
+    report = collect_admin_usage(config=_config(), runtime_paths=_paths(tmp_path), include_requests=True)
+    assert [(row.created_at, row.totals.input_tokens) for row in report.request_breakdown] == [
+        (split_at.timestamp(), 60),
+        (split_at.timestamp(), 100),
+        (singleton_at.timestamp(), 160),
+    ]
     assert report.request_coverage is not None
     assert report.request_coverage.unavailable_sources == 1
 

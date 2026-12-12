@@ -469,7 +469,10 @@ async def _execute_child(  # noqa: C901, PLR0911 - fresh and retained turns shar
     )
     toolkit_owners = tool_owners_by_agent(build)
     validate_approval_tool_owners(toolkit_owners, approved_calls, pending_approval_requirements(persisted))
-    persisted.prior_provider_calls = observation.earlier_calls or await prior_approval_provider_calls(persisted, store)
+    earlier_calls = observation.earlier_calls
+    persisted.prior_provider_calls = (
+        earlier_calls if earlier_calls is not None else await prior_approval_provider_calls(persisted, store)
+    )
     runner = ResumeRunner(
         build=build,
         config=config,

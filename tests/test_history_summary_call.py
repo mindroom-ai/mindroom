@@ -32,7 +32,7 @@ from mindroom.llm.errors import ProviderError
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import RequestOverrides
-from mindroom.llm.runs import RUN_LOOP_STOP_DETAIL
+from mindroom.llm.runs import PROVIDER_CALLS_INCOMPLETE, RUN_LOOP_STOP_DETAIL
 from mindroom.llm.usage import MessageMetrics
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.prompts import COMPACTION_SUMMARY_PROMPT
@@ -590,6 +590,7 @@ def test_build_summary_input_normal_run_omits_non_summary_metadata() -> None:
         "workflow_peer_continued_answer": "Internal copy of the final answer",
         "model_params": {"temperature": 0.2},
         PRIOR_USAGE_RUN_METADATA_KEY: {"input_tokens": 100, "output_tokens": 5},
+        PROVIDER_CALLS_INCOMPLETE: True,
     }
     run.metadata = metadata.copy()
 
@@ -612,6 +613,7 @@ def test_build_summary_input_normal_run_omits_non_summary_metadata() -> None:
     assert "storage_bindings" not in summary_input
     assert "model_params" not in summary_input
     assert PRIOR_USAGE_RUN_METADATA_KEY not in summary_input
+    assert PROVIDER_CALLS_INCOMPLETE not in summary_input
     assert AI_RUN_METADATA_KEY not in summary_input
     assert MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY not in summary_input
     assert GOAL_START_INVOCATION_METADATA_KEY not in summary_input

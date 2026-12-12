@@ -112,10 +112,8 @@ class BillableEvidence:
             if self._reconciles(self.dated_totals):
                 return tuple(filter(_exportable_request, self.dated_totals)), False
             return (), False
-        complete_attempts = tuple(attempt for attempt in self.attempts if not attempt.partial)
-        eligible = chain(chain.from_iterable(attempt.pieces for attempt in complete_attempts), self.residual)
-        requests = tuple(filter(_exportable_request, eligible))
-        return requests, len(requests) == len(pieces) and len(complete_attempts) == len(self.attempts)
+        requests = tuple(filter(_exportable_request, pieces))
+        return requests, len(requests) == len(pieces) and all(not attempt.partial for attempt in self.attempts)
 
     def _reconciles(self, pieces: Sequence[BillablePiece]) -> bool:
         by_model = _totals_by_model(pieces)
@@ -255,16 +253,15 @@ def attempt_evidence(calls: Iterable[ProviderCall]) -> tuple[AttemptEvidence, ..
     return tuple(map(_attempt, _merge_attempts(calls)))
 
 
-def _attempt_dates(
+def _match_retained(
     attempts: Sequence[ProviderCall],
     retained: Sequence[BillablePiece],
-) -> tuple[dict[str, Timestamp | None], tuple[BillablePiece, ...]]:
-    """Match completions one-to-one, preferring the attempt's own time span to legacy ordering."""
-    dates = {call.provider_attempt_id: _valid_time(call.started_at) for call in attempts}
-    rows: defaultdict[tuple[ModelKey, TokenCounts], list[Timestamp]] = defaultdict(list)
-    for piece in sorted(retained, key=lambda p: p.created_at or 0):
+) -> dict[str, int]:
+    """Map completions to retained row indices, preferring each attempt's time span to legacy ordering."""
+    rows: defaultdict[tuple[ModelKey, TokenCounts], list[tuple[Timestamp, int]]] = defaultdict(list)
+    for index, piece in enumerate(retained):
         assert piece.created_at is not None
-        rows[piece.model, piece.tokens].append(piece.created_at)
+        rows[piece.model, piece.tokens].append((piece.created_at, index))
     pending: defaultdict[tuple[ModelKey, TokenCounts], list[ProviderCall]] = defaultdict(list)
     for call in attempts:
         if call.outcome == "completed" and (tokens := call.tokens) is not None and tokens != _ZERO:
@@ -272,27 +269,22 @@ def _attempt_dates(
     same = sum(call.tokens not in (None, _ZERO) for call in attempts) == len(retained) and all(
         len(calls) == len(rows[key]) for key, calls in pending.items()
     )
+    matched: dict[str, int] = {}
     for key, calls in pending.items():
-        matches, unmatched = rows[key], []
+        matches, unmatched = sorted(rows[key]), []
         for call in sorted(calls, key=lambda c: c.started_at + c.duration_ms / 1000):
-            if dates[call.provider_attempt_id] is not None:
-                i = bisect_left(matches, int(call.started_at))  # Message timestamps round down to whole seconds.
-                if i < len(matches) and matches[i] <= call.started_at + call.duration_ms / 1000:
-                    dates[call.provider_attempt_id] = matches.pop(i)
+            if _valid_time(call.started_at) is not None:
+                # Message timestamps round down to whole seconds.
+                i = bisect_left(matches, int(call.started_at), key=lambda row: row[0])
+                if i < len(matches) and matches[i][0] <= call.started_at + call.duration_ms / 1000:
+                    matched[call.provider_attempt_id] = matches.pop(i)[1]
                     continue
             unmatched.append(call)
         # Legacy carried snapshots can have matching counters but imprecise attempt timing.
         if same:
-            for call, timestamp in zip(sorted(unmatched, key=lambda c: c.started_at), matches, strict=True):
-                dates[call.provider_attempt_id] = timestamp
-            matches.clear()
-    boundaries = {piece.model: piece.boundary for piece in retained}
-    remaining = tuple(
-        BillablePiece(key, tokens, boundaries[key], timestamp)
-        for (key, tokens), matches in rows.items()
-        for timestamp in matches
-    )
-    return dates, remaining
+            for call, (_, index) in zip(sorted(unmatched, key=lambda c: c.started_at), matches, strict=True):
+                matched[call.provider_attempt_id] = index
+    return matched
 
 
 def interpret_evidence(
@@ -303,8 +295,14 @@ def interpret_evidence(
     """Keep attempt evidence, adding only the bounded remainder of logical usage by model."""
     models = dict(logical.models)
     attempts = tuple(_merge_attempts(calls))
-    dates, unmatched = _attempt_dates(attempts, retained) if retained is not None else ({}, ())
-    normalized = tuple(_attempt(call, dates.get(call.provider_attempt_id)) for call in attempts)
+    matched = _match_retained(attempts, retained) if retained is not None else {}
+    normalized = []
+    for call in attempts:
+        timestamp = None
+        if retained is not None:
+            index = matched.get(call.provider_attempt_id)
+            timestamp = retained[index].created_at if index is not None else _valid_time(call.started_at)
+        normalized.append(_attempt(call, timestamp))
     pieces = tuple(chain.from_iterable(a.pieces for a in normalized))
     observed = _totals_by_model(pieces)
     missing = {key: models.get(key, _ZERO) - observed.get(key, _ZERO) for key in models.keys() | observed.keys()}
@@ -321,12 +319,24 @@ def interpret_evidence(
     dated_totals: tuple[BillablePiece, ...] = ()
     if retained is not None:
         retained_reconciles = bool(retained) and _totals_by_model(retained) == models
-        if retained_reconciles and _totals_by_model(unmatched) == _totals_by_model(residual):
-            residual = unmatched
+        if retained_reconciles:
+            matched_rows = set(matched.values())
+            unmatched = tuple(piece for index, piece in enumerate(retained) if index not in matched_rows)
+            if _totals_by_model(unmatched) == _totals_by_model(residual):
+                residual = unmatched
         if observed == models and pieces and all(p.created_at is not None for p in pieces):
             dated_totals = pieces
         elif retained_reconciles:
-            dated_totals = tuple(retained)
+            # Use the retained totals, but don't lose exact request boundaries proved by their matched completions.
+            proven = {
+                index: attempt.pieces
+                for attempt in normalized
+                if (index := matched.get(attempt.call.provider_attempt_id)) is not None
+                and attempt.call.request_tokens is not None
+                and all(piece.boundary == "request" for piece in attempt.pieces)
+            }
+            groups = (proven.get(index, (piece,)) for index, piece in enumerate(retained))
+            dated_totals = tuple(chain.from_iterable(groups))
         else:
             dated_totals = tuple(
                 BillablePiece(key, tokens, "aggregate", run_created_at) for key, tokens in models.items()
@@ -334,7 +344,7 @@ def interpret_evidence(
         dated_totals = tuple(sorted(dated_totals, key=lambda p: p.created_at or 0))
     return replace(
         logical,
-        attempts=normalized,
+        attempts=tuple(normalized),
         residual=residual,
         run_created_at=run_created_at,
         counters_incomplete=counters_incomplete,
