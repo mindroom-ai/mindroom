@@ -128,6 +128,13 @@ def _stage_legacy_db(sources: list[Path], staged_db: Path) -> None:
 
 
 def _publish_staged_db(staged_db: Path, path: Path) -> bool:
+    # SQLite could replay a leftover journal against the newly published database.
+    for sidecar in _sidecars(path):
+        if _lstat_if_present(sidecar) is not None:
+            if _lstat_if_present(path) is not None:
+                return False  # Another process already published and opened the database.
+            msg = f"Cannot migrate the reminder database: orphaned destination sidecar {sidecar.name} exists."
+            raise OSError(msg)
     try:
         os.link(staged_db, path)
     except FileExistsError:

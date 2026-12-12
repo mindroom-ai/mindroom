@@ -155,6 +155,33 @@ async def test_existing_tracking_database_wins(store: ReminderStore, clock: Cloc
     assert legacy_path.read_bytes() == b"untouched legacy file"
 
 
+@pytest.mark.usefixtures("legacy_reminders")
+async def test_legacy_migration_rejects_an_orphaned_destination_wal(
+    store: ReminderStore,
+    legacy_path: Path,
+    tmp_path: Path,
+    clock: Clock,
+) -> None:
+    """Do not replay a stale destination WAL against the migrated database."""
+    stale = ReminderStore(make_paths(tmp_path / "stale"), clock=clock)
+    await stale.remember_dm(BOT, ALICE, _DM)
+    orphan = Path(f"{store.path}-wal")
+    orphan.parent.mkdir()
+    with closing(sqlite3.connect(stale.path)) as reader:
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT room_id FROM reminder_dm_rooms").fetchone() == (_DM,)
+        await stale.remember_dm(BOT, ALICE, "!unrelated:localhost")
+        shutil.copyfile(f"{stale.path}-wal", orphan)
+    original_files = {path: path.read_bytes() for path in (orphan, *legacy_path.parent.glob(f"{legacy_path.name}*"))}
+
+    with pytest.raises(OSError, match="orphaned destination sidecar"):
+        await store.dm_room_ids()
+    for path, contents in original_files.items():
+        assert path.read_bytes() == contents
+    assert not store.path.exists()
+    assert not list(store.path.parent.glob(".reminders-migrate-*"))
+
+
 @pytest.mark.parametrize("suffix", ["", "-wal", "-shm", "-journal"])
 @pytest.mark.parametrize("kind", ["symlink", "directory"])
 async def test_legacy_paths_must_be_regular_files(
