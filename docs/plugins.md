@@ -224,7 +224,7 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](hooks.md) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
-Plugin API 1.67 adds [memory backends](#memory-backends) and [reply memory exposures](hooks.md#reply-memory-exposures).
+Plugin API 1.67 adds [memory backends](#memory-backends), [reply memory exposures](hooks.md#reply-memory-exposures), and [multi-type room state snapshots](hooks.md#room-state-and-recent-messages).
 Plugin API 1.66 adds optional `ProviderCall.request_tokens`, the known individual token counts when one dispatch combines multiple billable requests.
 Plugin API 1.65 adds [`RoomReader.human_members()`](#reading-a-room) to list joined people eligible for notifications.
 Plugin API 1.64 adds [`RoomMessenger.notify_members()`](#http-routes) to notify joined people without waking agents.
@@ -1842,6 +1842,7 @@ The requester is not necessarily the calling agent, and absent facts are `None`,
 Treat `ctx.config` and `ctx.runtime_paths` as read-only.
 
 `await ctx.query_room_state_events(room_id, event_type)` reads current Matrix state as a mapping of state keys to `RoomStateEvent` objects, with `{}` for a successful empty read, `None` if the read is unavailable, and a raised exception for transport failure.
+Use [`await ctx.query_room_state_snapshot(room_id, event_types)`](hooks.md#room-state-and-recent-messages) when several types must come from the same Matrix response.
 Headless calls have no Matrix reader, and other detached calls may lack one too.
 If your policy needs live state, deny the operation or report unavailability when you cannot establish that state rather than treating a missing reader as permission.
 
@@ -1888,7 +1889,9 @@ Turn-local placement does not erase replayed history, summaries, saved tool resu
 
 Call `ctx.expose(token)` for every contribution you return to a reply, including recall, search, list, get, and any similar rows returned by add.
 For an entrypoint, record a reference to the entire reusable source on each turn it is read, even if MindRoom keeps its previous copy in the preamble.
-Calls outside a reply have no snapshot to add to.
+`ctx.turn_id` matches the response hooks for the same turn, including team member calls and replies resumed after approval, and is `None` outside a turn.
+`ctx.exposures` returns an immutable tuple of contributions so far, `()` for an empty reply ledger, or `None` when there is no reply ledger.
+A deferred `store_conversation` receives the completed reply's frozen tuple, including contributions after approval, and `ctx.expose()` has no effect there or on detached calls.
 Use non-secret strings and see [Reply memory exposures](hooks.md#reply-memory-exposures) for the snapshots, approval retention, and delivered event ID.
 
 ## Event sources

@@ -52,7 +52,11 @@ from mindroom.hooks.context import (
 )
 from mindroom.hooks.execution import emit, emit_collect, emit_final_response_transform, emit_transform
 from mindroom.hooks.registry import HookRegistryState
-from mindroom.hooks.state import build_hook_room_state_events_querier, build_hook_room_state_querier
+from mindroom.hooks.state import (
+    build_hook_room_state_events_querier,
+    build_hook_room_state_querier,
+    build_hook_room_state_snapshot_querier,
+)
 from mindroom.hooks.types import (
     BUILTIN_EVENT_NAMES,
     EVENT_MESSAGE_AFTER_RESPONSE,
@@ -530,6 +534,7 @@ class LoadedPlugin:
                 message_sender=self._send,
                 room_state_querier=build_hook_room_state_querier(self._client),
                 room_state_events_querier=build_hook_room_state_events_querier(self._client),
+                room_state_snapshot_querier=build_hook_room_state_snapshot_querier(self._client),
             ),
         )
 

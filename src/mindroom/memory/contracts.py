@@ -6,9 +6,11 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.hooks.types import HookRoomStateEventsQuerier, RoomStateEvent
+    from mindroom.hooks.types import HookRoomStateEventsQuerier, HookRoomStateSnapshotQuerier, RoomStateEvent
     from mindroom.memory.shared import MemoryEntrypointContext, MemoryResult, MemorySearchOutcome
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -62,7 +64,15 @@ class MemoryCallContext:
     team_name: str | None = None
     scope: str | None
     room_state_events_querier: HookRoomStateEventsQuerier | None
+    room_state_snapshot_querier: HookRoomStateSnapshotQuerier | None = None
+    turn_id: str | None = None
     _exposures: list[MemoryExposure] | None = field(default=None, repr=False, compare=False)
+    _frozen_exposures: tuple[MemoryExposure, ...] | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def exposures(self) -> tuple[MemoryExposure, ...] | None:
+        """Return a snapshot of this reply's contributions, or None when there is no reply ledger."""
+        return tuple(self._exposures) if self._exposures is not None else self._frozen_exposures
 
     @property
     def agent_name(self) -> str | None:
@@ -85,6 +95,16 @@ class MemoryCallContext:
         if self.room_state_events_querier is None:
             return None
         return await self.room_state_events_querier(room_id, event_type)
+
+    async def query_room_state_snapshot(
+        self,
+        room_id: str,
+        event_types: Sequence[str],
+    ) -> dict[str, dict[str, RoomStateEvent]] | None:
+        """Read current events grouped by type and state key from one complete room-state response."""
+        if self.room_state_snapshot_querier is None:
+            return None
+        return await self.room_state_snapshot_querier(room_id, tuple(event_types))
 
     def expose(self, token: str) -> None:
         """Record one contribution when this operation belongs to a reply."""

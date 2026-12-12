@@ -206,7 +206,7 @@ def test_a_finished_approval_continuation_recounts_instead_of_adding_its_cost(
     coordinator = unwrap_extracted_collaborator(_bot(tmp_path)._response_runner)
     monitor = _budgets_with_spend(coordinator, monkeypatch, 23.0)
 
-    deps = coordinator.approvals._approval_post_response_deps(approval_continuation(requester_id=_ALICE))
+    deps = coordinator.approvals._approval_post_response_deps(approval_continuation(requester_id=_ALICE), [])
     assert deps.notify_response_finished is not None
     deps.notify_response_finished(4.0)
 

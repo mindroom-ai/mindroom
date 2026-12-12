@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import nio
 import pytest
 
+from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.config.models import RouterConfig
@@ -23,25 +24,31 @@ from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix_content_keys import STREAM_STATUS_KEY
+from mindroom.memory import functions as memory
+from mindroom.memory.contracts import MemoryExposure
 from mindroom.message_target import MessageTarget
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import ResponseSources
 from mindroom.routing_judgment import ResponderSelection
-from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.plugins import config_plugins, publish_plugins
+from mindroom.tool_system.runtime_context import member_tool_scope, tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_origin import TurnIntent
 from tests.access_schema_support import with_current_room_member_access
 from tests.approval_continuation_helpers import approval_continuation
-from tests.bot_helpers import make_test_agent_bot
+from tests.bot_helpers import make_test_agent_bot, unique_room_send_responses
 from tests.identity_helpers import entity_ids
+from tests.memory_plugin_support import memory_provider, memory_turn, record_reply_hooks
 from tests.reply_span_helpers import seed_finished_reply
 from tests.response_attempt_helpers import install_direct_response_admission
+from tests.response_runner_helpers import _plain_request, _target, streamed_answer
 from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_matrix_client_mock,
     runtime_paths_for,
     test_runtime_paths,
 )
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.turn_deps import install_runtime_journal_support
 from tests.support.turn_inputs import drain_coalescing, message_origin, request_envelope
 from tests.support.turn_mocks import make_visible_message, patch_response_runner_module
@@ -315,6 +322,80 @@ async def _team_memory_saves(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("team", [False, True])
+@pytest.mark.parametrize("reads", [False, True])
+async def test_reply_save_matches_hooks_and_member_reads(
+    config_with_team: Config,
+    tmp_path: Path,
+    *,
+    team: bool,
+    reads: bool,
+) -> None:
+    """Agent and team replies freeze the same ledger their hooks see, even with no contributions."""
+    config = _bind_runtime_paths(config_with_team, tmp_path)
+    paths = runtime_paths_for(config)
+    name = "t1" if team else "a1"
+    user = AgentMatrixUser(
+        agent_name=name,
+        user_id=entity_ids(config, paths)[name].full_id,
+        display_name=name,
+        password="p",  # noqa: S106
+    )
+    bot = make_test_agent_bot(user, config, paths, rooms=["!room:localhost"])
+    bot.client = _make_matrix_client_mock()
+    unique_room_send_responses(bot.client)
+    install_runtime_journal_support(bot)
+    drafts, delivered = record_reply_hooks(bot)
+
+    async def answer(*_args: object, **_kwargs: object) -> str:
+        if reads:
+            await memory.search_agent_memories("q", "a1", config, paths)
+            if team:
+                with member_tool_scope("a2", "default"):
+                    await memory.get_agent_memory("m", "a2", config, paths)
+        return "answer"
+
+    async with memory_turn(tmp_path, stores_conversations=True) as turn:
+        publish_plugins(turn.plugins.generation)
+        config.plugins = turn.config.plugins
+        config.memory.backend = "plugin:notes"
+        request = _plain_request(_target())
+        request = replace(request, response_envelope=replace(request.response_envelope, agent_name=name))
+        with (
+            tool_runtime_context(None),
+            patch_response_runner_module(
+                should_use_streaming=AsyncMock(return_value=False),
+                typing_indicator=_noop_typing_indicator,
+                team_response_stream=streamed_answer(answer),
+                stream_agent_response=streamed_answer(answer),
+            ),
+        ):
+            if team:
+                await bot._response_runner.generate_team_response_helper(
+                    request,
+                    member_names=["a1", "a2"],
+                    team_mode="coordinate",
+                )
+            else:
+                await bot._response_runner.generate_response(request)
+            assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS, owner=bot._response_runner.deps.runtime)
+        tokens = (["search", "get"] if team else ["search"]) if reads else []
+        expected = tuple(MemoryExposure("plugin:notes", token) for token in tokens)
+        [draft] = drafts
+        [result] = delivered
+        calls = memory_provider(turn.plugins).calls
+        assert [action for action, *_ in calls] == [*tokens, "store"]
+        assert all(ctx.turn_id == request.turn_id for _, ctx, *_ in calls)
+        assert draft.turn_id == result.turn_id == request.turn_id
+        frozen = calls[-1][1]
+        assert frozen.team_name == ("t1" if team else None)
+        assert frozen.room_state_snapshot_querier is not None
+        assert frozen._exposures is None
+        frozen.expose("ignored")
+        assert frozen.exposures == draft.memory_exposures == result.memory_exposures == expected
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("edited", [False, True])
 async def test_completed_team_reply_saves_the_conversation_to_its_team_memory(
     config_with_team: Config,
@@ -381,7 +462,7 @@ async def test_team_reply_resumed_after_approval_saves_the_conversation(
     async def fake_store_conversation_memory(*args: Any, **kwargs: Any) -> None:  # noqa: ANN401
         store_calls.append((args, kwargs))
 
-    queue = bot._response_runner.approvals._approval_memory_persistence(continuation)
+    queue = bot._response_runner.approvals._approval_memory_persistence(continuation, [])
     assert queue is not None
     with patch_response_runner_module(store_conversation_memory=fake_store_conversation_memory):
         queue()
@@ -392,7 +473,8 @@ async def test_team_reply_resumed_after_approval_saves_the_conversation(
     assert kwargs["source"].plugins is config_plugins(config, runtime_paths)
     assert kwargs["source"].room_state_events_querier is not None
     assert (
-        bot._response_runner.approvals._approval_memory_persistence(replace(continuation, entity_name="gone")) is None
+        bot._response_runner.approvals._approval_memory_persistence(replace(continuation, entity_name="gone"), [])
+        is None
     )
     assert args[:3] == ("@team remember this", ["a1", "a2"], "session-1")
 
@@ -622,6 +704,9 @@ async def test_only_mem0_built_in_agent_saves_each_conversation(
         config=config,
         plugins=config_plugins(config, runtime_paths),
         room_state_events_querier=None,
+        room_state_snapshot_querier=None,
+        turn_id="turn",
+        memory_exposures=[],
         agent_name="a1",
         session_id="session-1",
         execution_identity=identity,
@@ -673,6 +758,9 @@ async def test_job_follow_up_hands_no_prompt_to_memory(
             config=config,
             plugins=config_plugins(config, runtime_paths),
             room_state_events_querier=None,
+            room_state_snapshot_querier=None,
+            turn_id="turn",
+            memory_exposures=[],
             agent_name=agent_name,
             session_id="session-1",
             execution_identity=identity,
@@ -692,4 +780,4 @@ async def test_job_follow_up_hands_no_prompt_to_memory(
         execution_identity=identity,
         origin=follow_up,
     )
-    assert bot._response_runner.approvals._approval_memory_persistence(continuation) is None
+    assert bot._response_runner.approvals._approval_memory_persistence(continuation, []) is None

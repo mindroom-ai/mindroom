@@ -254,6 +254,7 @@ _.drop_retired_prompt_overrides  # Pydantic field validator (src/mindroom/config
 _._normalize_note  # unused method (src/mindroom/thread_tags.py)
 _.query_room_state  # unused method (src/mindroom/hooks/context.py)
 _.query_room_state_events  # hook plugins call this public method (src/mindroom/hooks/context.py)
+_.query_room_state_snapshot  # hook and memory plugins read several state types together
 _.get_latest_agent_message_snapshot  # hook plugins call this public method (src/mindroom/hooks/context.py)
 _reset_credentials_manager_cache  # unused function (src/mindroom/credentials/manager.py)
 _.normalize_tool_filters  # unused method (src/mindroom/mcp/config.py)

@@ -33,9 +33,11 @@ from .state import (
     build_hook_room_state_events_querier,
     build_hook_room_state_putter,
     build_hook_room_state_querier,
+    build_hook_room_state_snapshot_querier,
     chain_hook_room_state_events_queriers,
     chain_hook_room_state_putters,
     chain_hook_room_state_queriers,
+    chain_hook_room_state_snapshot_queriers,
 )
 from .types import (
     EVENT_CONTACT_BEFORE_SEND,
@@ -54,7 +56,7 @@ from .types import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Sequence
     from pathlib import Path
     from typing import Protocol
 
@@ -86,6 +88,7 @@ if TYPE_CHECKING:
         HookRoomStateEventsQuerier,
         HookRoomStatePutter,
         HookRoomStateQuerier,
+        HookRoomStateSnapshotQuerier,
         ModelSelectionSource,
         TurnAgentMode,
     )
@@ -173,6 +176,7 @@ class HookBindings:
     agent_message_snapshot_reader: HookAgentMessageSnapshotReader | None = None
     runtime_started_at: float | None = None
     room_state_events_querier: HookRoomStateEventsQuerier | None = field(default=None, kw_only=True)
+    room_state_snapshot_querier: HookRoomStateSnapshotQuerier | None = field(default=None, kw_only=True)
 
     def context_kwargs(
         self,
@@ -194,6 +198,7 @@ class HookBindings:
             "matrix_admin": self.matrix_admin,
             "room_state_querier": self.room_state_querier,
             "room_state_events_querier": self.room_state_events_querier,
+            "room_state_snapshot_querier": self.room_state_snapshot_querier,
             "room_state_putter": self.room_state_putter,
             "_hook_registry_state": self.registry_state,
         }
@@ -291,6 +296,12 @@ class HookContextSupport:
         steward = _steward_state_events_querier(self.runtime.orchestrator)
         return steward if client is None else chain_hook_room_state_events_queriers(client, steward)
 
+    def _room_state_snapshot_querier(self) -> HookRoomStateSnapshotQuerier:
+        """Read a state snapshot as this bot first, then as the room's steward if needed."""
+        client = self.runtime.client
+        steward = _steward_state_snapshot_querier(self.runtime.orchestrator)
+        return steward if client is None else chain_hook_room_state_snapshot_queriers(client, steward)
+
     def _room_state_putter(self) -> HookRoomStatePutter:
         """Return the room-state putter bound into hook contexts: this bot's own client, else the room's steward."""
         client = self.runtime.client
@@ -320,6 +331,7 @@ class HookContextSupport:
             matrix_admin=self.matrix_admin(),
             room_state_querier=self._room_state_querier(),
             room_state_events_querier=self._room_state_events_querier(),
+            room_state_snapshot_querier=self._room_state_snapshot_querier(),
             room_state_putter=self._room_state_putter(),
             agent_message_snapshot_reader=self._agent_message_snapshot,
             runtime_started_at=self.runtime.runtime_started_at,
@@ -379,6 +391,14 @@ def _steward_state_events_querier(orchestrator: OrchestratorRuntime) -> HookRoom
     )
 
 
+def _steward_state_snapshot_querier(orchestrator: OrchestratorRuntime) -> HookRoomStateSnapshotQuerier:
+    return _as_room_bot(
+        orchestrator.room_steward,
+        lambda _bot, client: build_hook_room_state_snapshot_querier(client),
+        None,
+    )
+
+
 def _steward_state_putter(orchestrator: OrchestratorRuntime) -> HookRoomStatePutter:
     return _as_room_bot(orchestrator.room_steward, lambda _bot, client: build_hook_room_state_putter(client), False)
 
@@ -399,6 +419,7 @@ def service_hook_bindings(orchestrator: OrchestratorRuntime, registry_state: Hoo
         matrix_admin=_owner_matrix_admin(orchestrator),
         room_state_querier=_steward_state_querier(orchestrator),
         room_state_events_querier=_steward_state_events_querier(orchestrator),
+        room_state_snapshot_querier=_steward_state_snapshot_querier(orchestrator),
         room_state_putter=_steward_state_putter(orchestrator),
         runtime_started_at=min(started, default=time.time()),
     )
@@ -505,6 +526,7 @@ class HookContext:
     turn_id: str | None = field(default=None, kw_only=True)
     parent_turn_id: str | None = field(default=None, kw_only=True)
     room_state_events_querier: HookRoomStateEventsQuerier | None = field(default=None, kw_only=True)
+    room_state_snapshot_querier: HookRoomStateSnapshotQuerier | None = field(default=None, kw_only=True)
 
     def is_active(self) -> bool:
         """Return whether this hook still belongs to the live registry snapshot."""
@@ -597,6 +619,16 @@ class HookContext:
             self.logger.warning("No room state events querier available")
             return None
         return await self.room_state_events_querier(room_id, event_type)
+
+    async def query_room_state_snapshot(
+        self,
+        room_id: str,
+        event_types: Sequence[str],
+    ) -> dict[str, dict[str, RoomStateEvent]] | None:
+        """Read current events grouped by type and state key from one complete room-state response."""
+        if self.room_state_snapshot_querier is None:
+            return None
+        return await self.room_state_snapshot_querier(room_id, tuple(event_types))
 
     async def get_latest_agent_message_snapshot(
         self,

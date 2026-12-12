@@ -33,7 +33,7 @@ from mindroom.config.calls import LiveCustomVoice
 from mindroom.contacts.store import contact_room_ids, is_contact_room
 from mindroom.custom_tools.attachment_helpers import room_access_allowed
 from mindroom.entity_resolution import configured_call_agent_name_for_room
-from mindroom.hooks.state import build_hook_room_state_events_querier
+from mindroom.hooks.state import build_hook_room_state_events_querier, build_hook_room_state_snapshot_querier
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import send_room_event_result
 from mindroom.matrix.event_types import (
@@ -2089,6 +2089,7 @@ class CallManager:
                 config=agent.config,
                 plugins=agent.plugins,
                 room_state_events_querier=build_hook_room_state_events_querier(self._client),
+                room_state_snapshot_querier=build_hook_room_state_snapshot_querier(self._client),
                 runtime_paths=self._runtime_paths,
                 policy_config_provider=self._policy_config_provider or (lambda: self._config),
             )

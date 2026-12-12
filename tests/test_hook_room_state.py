@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock
 
@@ -18,7 +19,9 @@ from mindroom.hooks.state import (
     build_hook_room_state_events_querier,
     build_hook_room_state_putter,
     build_hook_room_state_querier,
+    build_hook_room_state_snapshot_querier,
     chain_hook_room_state_events_queriers,
+    chain_hook_room_state_snapshot_queriers,
 )
 from mindroom.hooks.types import (
     EVENT_AGENT_STARTED,
@@ -28,10 +31,13 @@ from mindroom.hooks.types import (
     RoomStateEvent,
 )
 from mindroom.logging_config import get_logger
+from tests.memory_test_support import memory_context
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from mindroom.memory.contracts import MemoryCallContext
 
 
 def _config(tmp_path: object) -> Config:
@@ -281,6 +287,92 @@ async def test_room_state_events_context_falls_back_only_when_unreadable(tmp_pat
         "$thread": RoomStateEvent(event_type, "$thread", "@alice:localhost", {}),
     }
     steward.room_get_state.assert_awaited_once_with(room_id)
+
+
+@pytest.fixture(params=["hook", "memory"])
+def snapshot_context(request: pytest.FixtureRequest, tmp_path: Path) -> HookContext | MemoryCallContext:
+    """Both plugin interfaces must distinguish absent, unreadable and empty state."""
+    if request.param == "hook":
+        return _hook_context(tmp_path)
+    return memory_context(_config(tmp_path), "general")
+
+
+_STATE = {"type": "a", "state_key": "", "sender": "@alice:localhost", "content": {"name": "A"}}
+
+
+@pytest.mark.asyncio
+async def test_snapshot_groups_one_read_by_type_and_key(snapshot_context: HookContext | MemoryCallContext) -> None:
+    """Missing types stay present and identical keys across different types are unambiguous."""
+    room = "!room:localhost"
+    client = AsyncMock(spec=nio.AsyncClient)
+    client.room_get_state.return_value = nio.RoomGetStateResponse(
+        [
+            {**_STATE, "event_id": "$a", "origin_server_ts": 0},
+            {**_STATE, "type": "b", "event_id": None, "origin_server_ts": None},
+            {"type": "ignored"},
+        ],
+        room,
+    )
+    ctx = replace(snapshot_context, room_state_snapshot_querier=build_hook_room_state_snapshot_querier(client))
+    result = await ctx.query_room_state_snapshot(room, ["b", "missing", "a", "b"])
+    assert result == {
+        "b": {"": RoomStateEvent("b", "", "@alice:localhost", {"name": "A"})},
+        "missing": {},
+        "a": {"": RoomStateEvent("a", "", "@alice:localhost", {"name": "A"}, "$a", 0)},
+    }
+    assert list(result) == ["b", "missing", "a"]
+    client.room_get_state.assert_awaited_once_with(room)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "events",
+    [
+        {},
+        None,
+        [_STATE, None],
+        [_STATE, {}],
+        [_STATE, {"type": 42}],
+        [_STATE, {**_STATE, "type": "b", "state_key": 1}],
+        [_STATE, {**_STATE, "type": "b", "sender": None}],
+        [_STATE, {**_STATE, "type": "b", "content": []}],
+        [_STATE, {**_STATE, "type": "b", "event_id": 42}],
+        [_STATE, {**_STATE, "type": "b", "origin_server_ts": 0.5}],
+        [_STATE, {**_STATE, "type": "b", "origin_server_ts": True}],
+        [_STATE, _STATE],
+    ],
+)
+async def test_snapshot_rejects_entire_malformed_read(
+    snapshot_context: HookContext | MemoryCallContext,
+    events: object,
+) -> None:
+    """Neither malformed envelopes nor ambiguous requested events can look like usable partial state."""
+    client = AsyncMock(spec=nio.AsyncClient)
+    client.room_get_state.return_value = MagicMock(spec=nio.RoomGetStateResponse, events=events)
+    ctx = replace(snapshot_context, room_state_snapshot_querier=build_hook_room_state_snapshot_querier(client))
+    assert await ctx.query_room_state_snapshot("!room:localhost", ("a", "b")) is None
+    client.room_get_state.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_snapshot_unavailable_and_whole_read_fallback(snapshot_context: HookContext | MemoryCallContext) -> None:
+    """A successful empty read and a transport exception never consult the fallback."""
+    room = "!room:localhost"
+    types = ["a", "b"]
+    assert await snapshot_context.query_room_state_snapshot(room, types) is None
+    client = AsyncMock(spec=nio.AsyncClient)
+    error = nio.RoomGetStateError("forbidden")
+    client.room_get_state.side_effect = [error, nio.RoomGetStateResponse([], room), OSError("transport"), error]
+    ctx = replace(snapshot_context, room_state_snapshot_querier=build_hook_room_state_snapshot_querier(client))
+    assert await ctx.query_room_state_snapshot(room, types) is None
+    fallback = AsyncMock(return_value={"a": {"": RoomStateEvent("a", "", "@alice:localhost", {"name": "A"})}, "b": {}})
+    ctx = replace(ctx, room_state_snapshot_querier=chain_hook_room_state_snapshot_queriers(client, fallback))
+    assert await ctx.query_room_state_snapshot(room, types) == {"a": {}, "b": {}}
+    with pytest.raises(OSError, match="transport"):
+        await ctx.query_room_state_snapshot(room, types)
+    fallback.assert_not_awaited()
+    assert await ctx.query_room_state_snapshot(room, types) == fallback.return_value
+    fallback.assert_awaited_once_with(room, tuple(types))
 
 
 @pytest.mark.asyncio

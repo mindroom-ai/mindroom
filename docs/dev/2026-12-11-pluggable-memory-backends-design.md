@@ -196,8 +196,14 @@ class MemoryCallContext:
     requester_id: str | None
     team_name: str | None = None
     scope: str | None
-    room_state_events_querier: Callable[[str, str], Awaitable[dict[str, RoomStateEvent] | None]] | None
+    room_state_events_querier: HookRoomStateEventsQuerier | None
+    room_state_snapshot_querier: HookRoomStateSnapshotQuerier | None = None
+    turn_id: str | None = None
     _exposures: list[MemoryExposure] | None = field(default=None, repr=False, compare=False)
+    _frozen_exposures: tuple[MemoryExposure, ...] | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def exposures(self) -> tuple[MemoryExposure, ...] | None: ...
 
     @property
     def agent_name(self) -> str | None: ...
@@ -206,6 +212,7 @@ class MemoryCallContext:
     @property
     def thread_id(self) -> str | None: ...
     async def query_room_state_events(self, room_id: str, event_type: str) -> dict[str, RoomStateEvent] | None: ...
+    async def query_room_state_snapshot(self, room_id: str, event_types: Sequence[str]) -> dict[str, dict[str, RoomStateEvent]] | None: ...
     def expose(self, token: str) -> None: ...
 
 class MemoryBackend(Protocol):
@@ -263,7 +270,11 @@ Disabled memory retains its empty/no-op facade results and is excluded from the 
 
 ### Where live state comes from
 
-Use the existing `HookRoomStateEventsQuerier` callable shape internally, exposed through `ctx.query_room_state_events(room_id, event_type)` with the same semantics as hooks.
+Expose `HookRoomStateEventsQuerier` and `HookRoomStateSnapshotQuerier` through `mindroom.plugin_api`, with the same read semantics on hook and memory contexts.
+Keep `query_room_state_events` permissive for existing callers; separate reads cannot guarantee that related types ever coexisted.
+`query_room_state_snapshot` therefore groups one Matrix response by requested type and state key, including empty mappings for absent types.
+Reject malformed envelopes, unclassifiable entries, invalid requested fields or duplicate requested keys as unavailable rather than manufacturing a partial result.
+A steward retry replaces the whole snapshot; never fill gaps from another read.
 Each invocation reads current state, not a cached NIO membership map or a capture made before ranking.
 A successful empty mapping, `None` for no reader/Matrix failure, and a transport exception are different outcomes.
 A provider requiring live state must refuse or report unavailable when it cannot establish what it needs; core must not invent a reader or treat absence as success.
@@ -271,12 +282,12 @@ Pin the destination, not an authorization decision: retained work still runs und
 
 | Invocation | Source |
 | --- | --- |
-| `ai._prepare_turn_memory`, entrypoint refresh, all six explicit actions | Resolve `current_plugins(config, runtime_paths)` and read `get_tool_runtime_context().hooks.room_state_events_querier` at invocation time. `ToolRuntimeSupport.build_context` pins the view and `HookBindings`; streaming binds it through `stream_in_context`, collected answers through `tool_runtime_context`. The constructor of `MemoryTools` gets identity, **not** a state reader. |
+| `ai._prepare_turn_memory`, entrypoint refresh, all six explicit actions | Resolve `current_plugins(config, runtime_paths)` and take both readers from `get_tool_runtime_context().hooks` at invocation time. `ToolRuntimeSupport.build_context` pins the view and `HookBindings`; streaming binds it through `stream_in_context`, collected answers through `tool_runtime_context`. The constructor of `MemoryTools` gets identity, **not** a state reader. |
 | Member, delegated, listening, minimal CLI and live voice tools | Use the actual rebound execution identity and the same turn's hook bindings where present. `member_tool_scope` keeps the transport and bindings. `detached_tool_scope` intentionally clears Matrix context. Do not fetch a different bot's ambient client. |
-| Completed Matrix agent or configured team | At `response_runner.py:2312,2977` capture config, plugin view, identity and the live reader from `runtime.tool_context`; pass `configured_team_name` for the team and `None` for a solo agent. Replace the `!= "mem0"` gate/return in `reply_turn/locked_turn.py:289–290` with solo-file/disabled exclusions and `stores_conversations`. Preserve contact, automation, no-tools, job-follow-up, completion and configured-team-only gates. |
-| Resumed approval tools | `approval/continuation_runner.py:1379–1399` in `_continue_entity_call` uses `self.deps.tool_runtime.build_turn_context(...)`. `ToolRuntimeSupport.build_turn_context` delegates to `build_context`, which sets `hooks=replace(self.hook_context.bindings(), registry=plugins.hooks)` at `tool_system/runtime_context.py:588`. Use `tool_context.hooks.room_state_events_querier` during the resumed call. |
-| Approval save and recovered FINAL | Both `:1065` and `_finalize_frozen_final` at `:1168` use `_approval_post_response_deps` → `_approval_memory_persistence` (`:1236,1263`). No local tool context is available there. Capture `config_plugins(self.deps.runtime.config, self.deps.runtime_paths)` and `self.deps.tool_runtime.hook_context.bindings().room_state_events_querier` from `ReplyTurnDeps.tool_runtime: ToolRuntimeSupport`; `HookContextSupport.bindings()` supplies the reader at `hooks/context.py:313–321`. Use `continuation.entity_name` for a configured team only. Recovery runs no model and must not require a rebuilt tool context. |
-| RTC transcript reference | `_finish_call` at `matrix_rtc/call_manager.py:2074` runs outside tool scope. Add keyword-only `plugins: ConfigPlugins \| None = None` and `room_state_events_querier: HookRoomStateEventsQuerier \| None = None` to `CallTranscript.finalize` (`matrix_rtc/transcript.py:279`); pass the pinned view and `build_hook_room_state_events_querier(self._client)`. Preserve `source=matrix_rtc_call`, relative path and identity. Only file uses the workspace; plugins keep private-state/shared storage and receive the reference summary, not Mem0's full transcript. |
+| Completed Matrix agent or configured team | At `response_runner.py:2312,2977` capture config, plugin view, identity and both live readers from `runtime.tool_context`; pass `configured_team_name` for the team and `None` for a solo agent. Replace the `!= "mem0"` gate/return in `reply_turn/locked_turn.py:289–290` with solo-file/disabled exclusions and `stores_conversations`. Preserve contact, automation, no-tools, job-follow-up, completion and configured-team-only gates. |
+| Resumed approval tools | `approval/continuation_runner.py:1379–1399` in `_continue_entity_call` uses `self.deps.tool_runtime.build_turn_context(...)`. `ToolRuntimeSupport.build_turn_context` delegates to `build_context`, which sets `hooks=replace(self.hook_context.bindings(), registry=plugins.hooks)` at `tool_system/runtime_context.py:588`. Use both readers from `tool_context.hooks` during the resumed call. |
+| Approval save and recovered FINAL | Take the plugin view and both readers from the serving bot, and the turn ID and final ledger from the continued reply. Recovery runs no model and must not require a rebuilt tool context. |
+| RTC transcript reference | Pass the pinned plugin view and both readers bound to the call's client, with no turn ID or ledger. Preserve `source=matrix_rtc_call`, relative path and identity. Only file uses the workspace; plugins keep private-state/shared storage and receive the reference summary, not Mem0's full transcript. |
 | Headless, OpenAI-compatible, MCP, direct facade and other detached work | Use the admitted detached plugin view when present, otherwise the matching serving view, and only the identity and optional reader actually supplied. A headless session has no Matrix reader. With no serving binding a plugin call is unavailable. File auto-flush is a file-only list/append caller and needs no reader. |
 
 The bot's reader tries its own client and then the steward on a Matrix error response; a transport error propagates.
@@ -332,7 +343,10 @@ Tokens are provider-defined, non-secret strings, not memory text, credentials, m
 A provider records every contribution it releases, including recall, search, get, list, static entrypoint reads on **every** turn (also a kept copy) and any returned similar rows.
 For a static entrypoint use a reference covering the entire reusable source, not a claim that the latest bytes were necessarily inlined.
 Core preserves order and repetitions, not an interpretation of what might eventually be displayed.
-A detached call without a response ledger needs no sink.
+`ctx.turn_id` identifies the turn seen by response hooks, including calls by team members and across approval resumes.
+`ctx.exposures` returns an immutable copy of the live reply ledger, distinguishing `()` for a reply with no contributions from `None` for a detached call without a ledger.
+Freeze the tuple for `store_conversation` at the completion handoff, not before recall and tools run or after the background task starts.
+For a resumed or recovered FINAL, use the delivery ledger rather than the prefix from the last pause; a deferred save has no append sink.
 
 Share the same list through `replace` views, parallel branches and member calls contributing to the answer; independent top-level replies get distinct lists.
 Synchronous child work contributing through the same reply context shares the answer's list; independent later jobs and follow-ups get their own reply context, not a session-wide union.

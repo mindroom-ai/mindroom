@@ -38,12 +38,12 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.hooks.types import HookRoomStateEventsQuerier
+    from mindroom.hooks.types import HookRoomStateEventsQuerier, HookRoomStateSnapshotQuerier
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
-    from .contracts import MemoryAddResult, MemoryBackend
+    from .contracts import MemoryAddResult, MemoryBackend, MemoryExposure
     from .entrypoint_snapshots import ConversationRef
     from .shared import MemoryEntrypointContext, MemoryResult
 
@@ -76,10 +76,13 @@ class MemoryPromptParts:
 
 @dataclass(frozen=True)
 class MemorySource:
-    """Pinned serving view and live state reader captured for a deferred write."""
+    """Pinned serving view, live state readers and reply snapshot captured for a deferred write."""
 
     plugins: ConfigPlugins
     room_state_events_querier: HookRoomStateEventsQuerier | None
+    room_state_snapshot_querier: HookRoomStateSnapshotQuerier | None = None
+    turn_id: str | None = None
+    exposures: tuple[MemoryExposure, ...] | None = None
 
 
 def _dispatch_plugins(plugins: ConfigPlugins, config: Config, runtime_paths: RuntimePaths) -> ConfigPlugins:
@@ -170,15 +173,21 @@ async def _memory_call(
         if backend is None:
             yield None
             return
-        exposures = None
         if source is not None:
             reader = source.room_state_events_querier
+            snapshot_reader = source.room_state_snapshot_querier
+            turn_id = source.turn_id
+            exposures_sink = None
+            frozen_exposures = source.exposures
         else:
             execution_identity = execution_identity or current_execution_identity()
             turn = get_tool_runtime_context()
-            exposures = turn._memory_exposures if turn is not None else None
+            exposures_sink = turn._memory_exposures if turn is not None else None
+            frozen_exposures = None
+            turn_id = turn.turn_id if turn is not None else None
             runtime = turn or get_detached_requester_context()
             reader = runtime.hooks.room_state_events_querier if runtime and runtime.hooks else None
+            snapshot_reader = runtime.hooks.room_state_snapshot_querier if runtime and runtime.hooks else None
             if execution_identity is None and user_id is None and runtime is not None:
                 user_id = runtime.requester_id
         if execution_identity is not None:
@@ -197,7 +206,10 @@ async def _memory_call(
             team_name=None if isinstance(caller, str) else team_name,
             scope=scope,
             room_state_events_querier=reader,
-            _exposures=exposures,
+            room_state_snapshot_querier=snapshot_reader,
+            turn_id=turn_id,
+            _exposures=exposures_sink,
+            _frozen_exposures=frozen_exposures,
         )
         with _provider_errors(selector):
             yield backend, ctx

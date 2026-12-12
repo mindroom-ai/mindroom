@@ -276,10 +276,17 @@ async def test_hook_reads_room_state_event_senders(plugin: LoadedPlugin) -> None
     members = await ctx.query_room_state_events(ROOM, "m.room.member")
     assert members is not None
     assert members[ALICE].sender == ALICE
+    snapshot = await ctx.query_room_state_snapshot(
+        ROOM,
+        ["m.room.member", "m.room.power_levels", "m.room.history_visibility"],
+    )
+    assert snapshot is not None
+    assert snapshot["m.room.member"] == members
     for event_type in ("m.room.power_levels", "m.room.history_visibility"):
         events = await ctx.query_room_state_events(ROOM, event_type)
         assert events is not None
         assert events[""].sender == "@plugin-testing-state:localhost"
+        assert snapshot[event_type] == events
 
 
 @pytest.mark.asyncio

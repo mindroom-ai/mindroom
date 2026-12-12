@@ -42,7 +42,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.hooks.types import HookRoomStateEventsQuerier
+    from mindroom.hooks.types import HookRoomStateEventsQuerier, HookRoomStateSnapshotQuerier
     from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -287,6 +287,7 @@ class CallTranscript:
         policy_config_provider: Callable[[], Config] | None = None,
         plugins: ConfigPlugins | None = None,
         room_state_events_querier: HookRoomStateEventsQuerier | None = None,
+        room_state_snapshot_querier: HookRoomStateSnapshotQuerier | None = None,
     ) -> None:
         """Flush remaining turns and store a memory reference, unless disabled or Mem0 extraction is refused."""
         duration_minutes = max(1, round(self.elapsed_seconds() / 60))
@@ -339,7 +340,11 @@ class CallTranscript:
                     runtime_paths,
                     metadata={"source": "matrix_rtc_call", "transcript_path": transcript_path},
                     execution_identity=self.execution_identity,
-                    source=MemorySource(plugins or config_plugins(config, runtime_paths), room_state_events_querier),
+                    source=MemorySource(
+                        plugins or config_plugins(config, runtime_paths),
+                        room_state_events_querier,
+                        room_state_snapshot_querier,
+                    ),
                 )
         except Exception:
             logger.warning("call_memory_reference_failed", selector=memory_backend, operation="add")

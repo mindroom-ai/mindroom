@@ -10,15 +10,22 @@ from .types import RoomStateEvent
 if TYPE_CHECKING:
     import nio
 
-    from .types import HookRoomStateEventsQuerier, HookRoomStatePutter, HookRoomStateQuerier
+    from .types import (
+        HookRoomStateEventsQuerier,
+        HookRoomStatePutter,
+        HookRoomStateQuerier,
+        HookRoomStateSnapshotQuerier,
+    )
 
 __all__ = [
     "build_hook_room_state_events_querier",
     "build_hook_room_state_putter",
     "build_hook_room_state_querier",
+    "build_hook_room_state_snapshot_querier",
     "chain_hook_room_state_events_queriers",
     "chain_hook_room_state_putters",
     "chain_hook_room_state_queriers",
+    "chain_hook_room_state_snapshot_queriers",
 ]
 
 
@@ -77,6 +84,57 @@ def chain_hook_room_state_events_queriers(
         if result is not None:
             return result
         return await fallback(room_id, event_type)
+
+    return query
+
+
+async def _query_hook_room_state_snapshot(
+    client: nio.AsyncClient,
+    room_id: str,
+    event_types: tuple[str, ...],
+) -> dict[str, dict[str, RoomStateEvent]] | None:
+    """Read selected types together, rejecting ambiguous or incomplete snapshots rather than skipping entries."""
+    raw_events = await _fetch_room_state(client, room_id)
+    if not isinstance(raw_events, list):
+        return None
+    wanted = tuple(dict.fromkeys(event_types))
+    grouped: dict[str, dict[str, RoomStateEvent]] = {event_type: {} for event_type in wanted}
+    for ev in raw_events:
+        if not isinstance(ev, dict) or not isinstance(ev_type := ev.get("type"), str):
+            return None
+        if ev_type not in grouped:
+            continue
+        event_id = ev.get("event_id")
+        ts = ev.get("origin_server_ts")
+        if (
+            not isinstance(state_key := ev.get("state_key"), str)
+            or not isinstance(sender := ev.get("sender"), str)
+            or not isinstance(content := ev.get("content"), dict)
+            or (event_id is not None and not isinstance(event_id, str))
+            or (ts is not None and (not isinstance(ts, int) or isinstance(ts, bool)))
+            or state_key in grouped[ev_type]
+        ):
+            return None
+        grouped[ev_type][state_key] = RoomStateEvent(ev_type, state_key, sender, content, event_id, ts)
+    return grouped
+
+
+def build_hook_room_state_snapshot_querier(client: nio.AsyncClient) -> HookRoomStateSnapshotQuerier:
+    """Return a snapshot querier bound to one Matrix client."""
+    return partial(_query_hook_room_state_snapshot, client)
+
+
+def chain_hook_room_state_snapshot_queriers(
+    client: nio.AsyncClient,
+    fallback: HookRoomStateSnapshotQuerier,
+) -> HookRoomStateSnapshotQuerier:
+    """Retry an unavailable snapshot as a whole, never merging state from different reads."""
+
+    async def query(room_id: str, event_types: tuple[str, ...]) -> dict[str, dict[str, RoomStateEvent]] | None:
+        result = await _query_hook_room_state_snapshot(client, room_id, event_types)
+        if result is not None:
+            return result
+        return await fallback(room_id, event_types)
 
     return query
 

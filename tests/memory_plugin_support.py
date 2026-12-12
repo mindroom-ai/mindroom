@@ -10,12 +10,16 @@ import nio
 
 from mindroom.config.main import Config
 from mindroom.hooks.context import HookBindings
-from mindroom.hooks.state import build_hook_room_state_events_querier
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.state import build_hook_room_state_events_querier, build_hook_room_state_snapshot_querier
+from mindroom.hooks.types import EVENT_MESSAGE_AFTER_RESPONSE, EVENT_MESSAGE_BEFORE_RESPONSE
 from mindroom.memory.runtime import bind_memory, retire_memory
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.plugins import ConfigPlugins, prepare_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.authorization_helpers import make_test_tool_runtime_context
+from tests.bot_helpers import _hook_plugin
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.test_plugin_check import _write_plugin
 
@@ -23,7 +27,9 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
+    from mindroom.bot import AgentBot
     from mindroom.constants import RuntimePaths
+    from mindroom.hooks.context import AfterResponseContext, BeforeResponseContext
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 
@@ -194,6 +200,23 @@ async def create_memory_backend(settings, runtime_paths: RuntimePaths) -> Memory
 """
 
 
+def record_reply_hooks(bot: AgentBot) -> tuple[list[BeforeResponseContext], list[AfterResponseContext]]:
+    """Capture the reply snapshots to compare with the memory backend's operation contexts."""
+    drafts: list[BeforeResponseContext] = []
+    delivered: list[AfterResponseContext] = []
+
+    @hook(EVENT_MESSAGE_BEFORE_RESPONSE)
+    async def before(ctx: BeforeResponseContext) -> None:
+        drafts.append(ctx)
+
+    @hook(EVENT_MESSAGE_AFTER_RESPONSE)
+    async def after(ctx: AfterResponseContext) -> None:
+        delivered.append(ctx)
+
+    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("refs", [before, after])])
+    return drafts, delivered
+
+
 def note_state(note: str) -> nio.RoomGetStateResponse:
     """Current notes event at the Matrix state boundary."""
     event = {"type": "notes", "state_key": "", "sender": "@user:test", "content": {"note": note}}
@@ -250,7 +273,10 @@ async def memory_turn(tmp_path: Path, **capabilities: bool) -> AsyncIterator[Too
             requester_id="@user:test",
             conversation_reader=MagicMock(),
             relations=MagicMock(),
-            hooks=HookBindings(room_state_events_querier=build_hook_room_state_events_querier(client)),
+            hooks=HookBindings(
+                room_state_events_querier=build_hook_room_state_events_querier(client),
+                room_state_snapshot_querier=build_hook_room_state_snapshot_querier(client),
+            ),
         )
         with tool_runtime_context(turn):
             yield turn

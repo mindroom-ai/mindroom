@@ -53,6 +53,7 @@ __all__ = [
     "HookRoomStateEventsQuerier",
     "HookRoomStatePutter",
     "HookRoomStateQuerier",
+    "HookRoomStateSnapshotQuerier",
     "HookScope",
     "ModelSelectionSource",
     "RegisteredHook",
@@ -338,6 +339,10 @@ class RoomStateEvent:
 
 
 type HookRoomStateEventsQuerier = Callable[[str, str], Awaitable[dict[str, RoomStateEvent] | None]]
+type HookRoomStateSnapshotQuerier = Callable[
+    [str, tuple[str, ...]],
+    Awaitable[dict[str, dict[str, RoomStateEvent]] | None],
+]
 type HookRoomStateQuerier = Callable[
     [str, str, str | None],
     Awaitable[dict[str, Any] | None],

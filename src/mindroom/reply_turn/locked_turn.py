@@ -90,7 +90,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal.approval_store import ApprovalStore
     from mindroom.final_delivery import TurnEnd
     from mindroom.history.types import HistoryScope
-    from mindroom.hooks.types import HookRoomStateEventsQuerier
+    from mindroom.hooks.types import HookRoomStateEventsQuerier, HookRoomStateSnapshotQuerier
     from mindroom.judgment.state import JudgmentMessage
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.knowledge.utils import KnowledgeAccessSupport
@@ -298,6 +298,9 @@ class LockedTurns:
         config: Config,
         plugins: ConfigPlugins,
         room_state_events_querier: HookRoomStateEventsQuerier | None,
+        room_state_snapshot_querier: HookRoomStateSnapshotQuerier | None,
+        turn_id: str,
+        memory_exposures: list[MemoryExposure] | None,
         team_name: str | None = None,
         session_id: str,
         execution_identity: ToolExecutionIdentity,
@@ -330,7 +333,7 @@ class LockedTurns:
         if not capabilities.stores_conversations:
             return None
 
-        async def save() -> None:
+        async def save(source: MemorySource) -> None:
             # Pin the turn's destination, not permission to send data to it.
             live = self.deps.runtime.config
             with entity_ai_policy_scope(live, agent_name):
@@ -347,14 +350,22 @@ class LockedTurns:
                         user_id,
                         execution_identity=execution_identity,
                         team_name=team_name,
-                        source=MemorySource(plugins, room_state_events_querier),
+                        source=source,
                     )
                 except (MemoryAccessDeniedError, MemoryBackendUnavailableError):
                     report_failure()
 
         def queue() -> None:
+            # Preparation precedes recall and tools. Freeze only at completion, before the background task starts.
+            source = MemorySource(
+                plugins,
+                room_state_events_querier,
+                room_state_snapshot_querier,
+                turn_id=turn_id,
+                exposures=tuple(memory_exposures) if memory_exposures is not None else None,
+            )
             create_background_task(
-                save(),
+                save(source),
                 name=f"memory_save_{agent_name if isinstance(agent_name, str) else 'team'}_{session_id}",
                 owner=self.deps.runtime,
             )

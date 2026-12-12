@@ -544,13 +544,16 @@ async def test_plugin_prompt_operations_share_a_reply_ledger_not_a_call_context(
     async with memory_turn(tmp_path, supports_entrypoint_context=True) as turn:
         backend = memory_provider(turn.plugins)
         exposures: list[MemoryExposure] = []
-        with tool_runtime_context(replace(turn, _memory_exposures=exposures)):
+        with tool_runtime_context(replace(turn, turn_id="reply", _memory_exposures=exposures)):
             await memory.build_memory_prompt_parts("q", "general", turn.config, turn.runtime_paths)
 
         (first, recall_ctx, *_), (second, entrypoint_ctx) = backend.calls
         assert (first, second) == ("recall", "entrypoint")
         assert recall_ctx is not entrypoint_ctx
         assert recall_ctx._exposures is entrypoint_ctx._exposures is exposures
+        assert recall_ctx.turn_id == entrypoint_ctx.turn_id == "reply"
+        assert recall_ctx.exposures == entrypoint_ctx.exposures == tuple(exposures)
+        assert recall_ctx.room_state_snapshot_querier is turn.hooks.room_state_snapshot_querier
         assert exposures == [MemoryExposure("plugin:notes", "recall"), MemoryExposure("plugin:notes", "entrypoint")]
 
 
@@ -613,7 +616,8 @@ async def test_plugin_handoff_never_inherits_ambient_turn_facts(tmp_path: Path) 
         assert ctx.caller == ("general", "helper")
         assert ctx.team_name == "team"
         assert (ctx.session_id, ctx.requester_id, ctx.thread_id) == ("original", "@original:test", "$resolved")
-        assert ctx.room_state_events_querier is None
+        assert ctx.room_state_events_querier is ctx.room_state_snapshot_querier is None
+        assert ctx.turn_id is ctx.exposures is None
         detached = DetachedRequesterContext(
             "@detached:test",
             config,
@@ -627,7 +631,8 @@ async def test_plugin_handoff_never_inherits_ambient_turn_facts(tmp_path: Path) 
         with detached_requester_context(detached), detached_tool_scope(None):
             await memory.get_agent_memory("m", "general", config.model_copy(), paths)
         ctx = backend.calls[-1][1]
-        assert ctx._exposures is None
+        assert ctx.turn_id is ctx.exposures is ctx._exposures is None
+        assert ctx.room_state_snapshot_querier is turn.hooks.room_state_snapshot_querier
         assert ctx.requester_id == "@detached:test"
         assert ctx.room_id is ctx.session_id is None
         assert ctx.room_state_events_querier is turn.hooks.room_state_events_querier
@@ -761,6 +766,9 @@ def _plugin_handoff(locked: LockedTurns, turn: ToolRuntimeContext, *, team: bool
         config=turn.config,
         plugins=turn.plugins,
         room_state_events_querier=turn.hooks.room_state_events_querier,
+        room_state_snapshot_querier=turn.hooks.room_state_snapshot_querier,
+        turn_id="reply",
+        memory_exposures=turn._memory_exposures,
         session_id="original-session",
         execution_identity=turn.execution_identity,
         prompt="private prompt",
@@ -769,6 +777,31 @@ def _plugin_handoff(locked: LockedTurns, turn: ToolRuntimeContext, *, team: bool
         hook_source=None,
         origin=message_origin(),
     )
+
+
+@pytest.mark.asyncio
+async def test_deferred_save_freezes_at_completion_not_preparation_or_execution(tmp_path: Path) -> None:
+    """A background save can read the completed ledger but cannot contribute to it."""
+    async with memory_turn(tmp_path, stores_conversations=True) as turn:
+        locked = LockedTurns(MagicMock(runtime_paths=turn.runtime_paths))
+        locked.deps.runtime.config = turn.config
+        ledger: list[MemoryExposure] = []
+        queue = _plugin_handoff(locked, replace(turn, _memory_exposures=ledger), team=False)
+        assert queue is not None
+        expected = (MemoryExposure("plugin:notes", "get"),) * 2
+        ledger.extend(expected)
+        with patch("mindroom.reply_turn.locked_turn.create_background_task") as schedule:
+            queue()
+        pending = schedule.call_args.args[0]
+        ledger.append(MemoryExposure("plugin:notes", "late"))
+        await pending
+        [(action, ctx, _)] = memory_provider(turn.plugins).calls
+        assert action == "store"
+        assert ctx.turn_id == "reply"
+        assert ctx._exposures is None
+        assert ctx.exposures == expected
+        ctx.expose("ignored")
+        assert ctx.exposures == expected
 
 
 @pytest.mark.asyncio
@@ -820,6 +853,7 @@ async def test_completed_plugin_turn_keeps_origin_across_reload(tmp_path: Path, 
                 assert (ctx.session_id, ctx.requester_id) == ("original-session", "@original:test")
                 state = await ctx.query_room_state_events(ctx.room_id, "notes")
                 assert state[""].content["note"] == "after delivery"
+                assert await ctx.query_room_state_snapshot(ctx.room_id, ["notes"]) == {"notes": state}
         finally:
             await retire_memory(fresh.generation)
 
@@ -872,7 +906,8 @@ async def test_interleaved_reply_exposures_exclude_detached_and_deferred_work(tm
                 if requester == "@first:test":
                     await memory.get_agent_memory("m", *args)
                 await memory.add_agent_memory("deferred", *args, source=memory.MemorySource(turn.plugins, None))
-                assert memory_provider(turn.plugins).calls[-1][1]._exposures is None
+                deferred = memory_provider(turn.plugins).calls[-1][1]
+                assert deferred._exposures is deferred.exposures is deferred.turn_id is None
             return exposures
 
         first, second = await asyncio.gather(reply("@first:test"), reply("@second:test"))

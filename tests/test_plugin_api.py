@@ -126,6 +126,8 @@ _EXPORTS = [
     "HookContext",
     "HookMatrixAdmin",
     "HookMessageSender",
+    "HookRoomStateEventsQuerier",
+    "HookRoomStateSnapshotQuerier",
     "Image",
     "JudgmentCompletedContext",
     "JudgmentSummary",
@@ -265,7 +267,8 @@ _EXPORTS = [
 _HOOK = "event_name, config, runtime_paths, correlation_id"
 _HOOK_HELPERS = (
     "plugin_name, settings, logger, runtime_started_at, message_sender, agent_message_snapshot_reader, matrix_admin, "
-    "room_state_querier, room_state_putter, turn_id, parent_turn_id, room_state_events_querier"
+    "room_state_querier, room_state_putter, turn_id, parent_turn_id, room_state_events_querier, "
+    "room_state_snapshot_querier"
 )
 _TOOL_HOOK = f"config, runtime_paths, correlation_id, *, event_name, {_HOOK_HELPERS}"
 
@@ -345,7 +348,7 @@ _SIGNATURES = {
     "HelperResult": "(*, content, usage, stop_reason, fallback_model)",
     "HookBindings": (
         "(registry, registry_state, message_sender, matrix_admin, room_state_querier, room_state_putter, "
-        "agent_message_snapshot_reader, runtime_started_at, *, room_state_events_querier)"
+        "agent_message_snapshot_reader, runtime_started_at, *, room_state_events_querier, room_state_snapshot_querier)"
     ),
     "HookContext": f"({_HOOK}, *, {_HOOK_HELPERS})",
     "Image": "(*, id, url, filepath, content, format, mime_type, detail, original_prompt, revised_prompt, alt_text, metadata)",
@@ -636,6 +639,8 @@ _MEMBERS = {
         "room_id": "property",
         "thread_id": "property",
         "query_room_state_events": "(self, room_id, event_type)",
+        "query_room_state_snapshot": "(self, room_id, event_types)",
+        "exposures": "property",
         "expose": "(self, token)",
     },
     "mindroom.plugin_api.ReactionReceivedContext": {"request_rerun": "(self, *, model_name)"},
@@ -645,6 +650,7 @@ _MEMBERS = {
         "send_message": _SEND_MESSAGE,
         "query_room_state": "(self, room_id, event_type, state_key)",
         "query_room_state_events": "(self, room_id, event_type)",
+        "query_room_state_snapshot": "(self, room_id, event_types)",
         "get_latest_agent_message_snapshot": "(self, room_id, sender, *, thread_id)",
         "put_room_state": "(self, room_id, event_type, state_key, content)",
     },
@@ -911,7 +917,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 67), "4185d520fa8bd6057ac06d28481f8492688155550824213ec01bd5413e4a98f1")
+_PINNED_VERSION = ((1, 67), "369e42e114c92c8e79bcb72fb10ed2894e854cca855cae3ecff9ae8ef265a5df")
 
 
 def _is_enum(obj: object) -> bool:
@@ -978,13 +984,17 @@ async def test_memory_api_preserves_identity_and_records_opaque_tokens() -> None
     team = replace(ctx, caller=("editor", "writer"), team_name="research")
     assert team.agent_name is None
     assert team.team_name == "research"
+    assert ctx.exposures == ()
     ctx.expose("ref-A")
+    first = ctx.exposures
     team.expose("ref-A")
+    assert first == (plugin_api.MemoryExposure("plugin:notes", "ref-A"),)
+    assert ctx.exposures == team.exposures == first * 2
     assert records == [plugin_api.MemoryExposure("plugin:notes", "ref-A")] * 2
     assert "ref-A" not in repr(ctx)
     assert ctx == replace(ctx, _exposures=None)
     detached = replace(ctx, execution_identity=None, room_state_events_querier=None, _exposures=None)
-    assert detached.room_id is detached.thread_id is None
+    assert detached.room_id is detached.thread_id is detached.turn_id is detached.exposures is None
     assert await detached.query_room_state_events("!room:x", "state") is None
     detached.expose("ignored")
     assert len(records) == 2

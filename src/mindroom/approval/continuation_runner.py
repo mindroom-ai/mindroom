@@ -1100,7 +1100,10 @@ class ApprovalContinuationRunner:
                     target=target,
                     final=final,
                 ),
-                post_response_deps=lambda: self._approval_post_response_deps(claimed),
+                post_response_deps=lambda: self._approval_post_response_deps(
+                    post_effect_continuation,
+                    lifecycle.identity._memory_exposures,
+                ),
             )
             ending = outcome.ending
             await self._settle_claimed_resume_ending(post_effect_continuation, ending, target=target)
@@ -1207,7 +1210,10 @@ class ApprovalContinuationRunner:
                 target=target,
                 final=final,
             ),
-            post_response_deps=lambda: self._approval_post_response_deps(continuation),
+            post_response_deps=lambda: self._approval_post_response_deps(
+                continuation,
+                lifecycle.identity._memory_exposures,
+            ),
             run=run,
         )
         if not await self.deps.replies.finish_approval(continuation.approval_id):
@@ -1270,12 +1276,16 @@ class ApprovalContinuationRunner:
             turn_disallows_tools=continuation.origin.restrictions.no_tools,
         )
 
-    def _approval_post_response_deps(self, continuation: ApprovalContinuation) -> PostResponseEffectsDeps:
+    def _approval_post_response_deps(
+        self,
+        continuation: ApprovalContinuation,
+        memory_exposures: list[MemoryExposure],
+    ) -> PostResponseEffectsDeps:
         """Build normal post-response dependencies for a continued run."""
         return self.deps.post_response_effects.build_deps(
             room_id=continuation.room_id,
             membership_turn_id=continuation.source_event_ids[0],
-            queue_memory_persistence=self._approval_memory_persistence(continuation),
+            queue_memory_persistence=self._approval_memory_persistence(continuation, memory_exposures),
             # A continuation keeps its turn's source events, so a run paused for approval is verified when it ends.
             # The resumed reply reports the whole turn's cost, but the usage stored before the pause may already be in a
             # scan, possibly of an earlier month, so its cost is not dated and budgets recount instead.
@@ -1302,7 +1312,11 @@ class ApprovalContinuationRunner:
             for index, turn in enumerate(continuation.memory_thread_history)
         )
 
-    def _approval_memory_persistence(self, continuation: ApprovalContinuation) -> Callable[[], None] | None:
+    def _approval_memory_persistence(
+        self,
+        continuation: ApprovalContinuation,
+        memory_exposures: list[MemoryExposure],
+    ) -> Callable[[], None] | None:
         """Return the normal memory handoff for a completed continuation."""
         config = self.deps.runtime.config
         if continuation.entity_kind == "agent":
@@ -1313,13 +1327,17 @@ class ApprovalContinuationRunner:
             team_name = continuation.entity_name
         else:
             return None
-        # Recovery of an acknowledged FINAL runs no tools, so bind the bot's reader here too.
+        # Recovery of an acknowledged FINAL runs no tools, so bind the bot's readers here too.
+        hooks = self.deps.tool_runtime.hook_context.bindings()
         return self.locked.memory_persistence(
             agent_name=agent_name,
             team_name=team_name,
             config=config,
             plugins=config_plugins(config, self.deps.runtime_paths),
-            room_state_events_querier=self.deps.tool_runtime.hook_context.bindings().room_state_events_querier,
+            room_state_events_querier=hooks.room_state_events_querier,
+            room_state_snapshot_querier=hooks.room_state_snapshot_querier,
+            turn_id=continuation.turn_id,
+            memory_exposures=memory_exposures,
             session_id=continuation.session_id,
             execution_identity=continuation.execution_identity,
             prompt=(

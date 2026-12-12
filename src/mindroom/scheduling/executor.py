@@ -17,6 +17,7 @@ from mindroom.hooks.state import (
     build_hook_room_state_events_querier,
     build_hook_room_state_putter,
     build_hook_room_state_querier,
+    build_hook_room_state_snapshot_querier,
 )
 from mindroom.hooks.types import EVENT_SCHEDULE_FIRED
 from mindroom.logging_config import bound_log_context, get_logger
@@ -184,6 +185,7 @@ async def _prepare_scheduled_trigger(
             matrix_admin=matrix_admin,
             room_state_querier=build_hook_room_state_querier(client),
             room_state_events_querier=build_hook_room_state_events_querier(client),
+            room_state_snapshot_querier=build_hook_room_state_snapshot_querier(client),
             room_state_putter=build_hook_room_state_putter(client),
         )
         context = ScheduleFiredContext(

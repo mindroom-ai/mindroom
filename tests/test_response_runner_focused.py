@@ -220,7 +220,7 @@ from tests.delegation_helpers import turn_tool_context
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
 from tests.identity_helpers import persist_entity_accounts
 from tests.matrix_state_helpers import make_room_get_state_mock, save_matrix_state
-from tests.memory_plugin_support import memory_provider, memory_turn, note_state
+from tests.memory_plugin_support import memory_provider, memory_turn, note_state, record_reply_hooks
 from tests.reply_span_helpers import paused_for_approval, response_span
 from tests.reply_turn_helpers import runner_for
 from tests.response_runner_helpers import (
@@ -4139,7 +4139,7 @@ async def test_frozen_final_recovery_pairs_resumed_exposures_with_acknowledged_i
     target = _target(thread_id="$thread", reply_to_event_id="$source")
     prefix = (("plugin:notes", "recall"), ("plugin:notes", "get"))
     expected = (*prefix, ("plugin:notes", "get"))
-    async with memory_turn(tmp_path) as provider:
+    async with memory_turn(tmp_path, stores_conversations=True) as provider:
         publish_plugins(provider.plugins.generation)
         bot.config.plugins = provider.config.plugins
         bot.config.memory.backend = "plugin:notes"
@@ -4172,6 +4172,8 @@ async def test_frozen_final_recovery_pairs_resumed_exposures_with_acknowledged_i
             delivered.append(ctx)
 
         restarted = _bot(tmp_path, journal_store=journal_database())
+        restarted.config.plugins = provider.config.plugins
+        restarted.config.memory.backend = "plugin:notes"
         restarted.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("refs", [after])])
         recovery = unwrap_extracted_collaborator(restarted._response_runner)
         reopened = recovery.deps.replies.store
@@ -4192,9 +4194,13 @@ async def test_frozen_final_recovery_pairs_resumed_exposures_with_acknowledged_i
             assert await recovery.approvals._finalize_frozen_final(restored, target=target)
         build.assert_not_called()
         deliver.assert_not_called()
-        assert [op for op, *_ in memory_provider(provider.plugins).calls] == ["get"]
+        assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS, owner=recovery.deps.runtime)
+        (read, live, _), (write, frozen, _) = memory_provider(provider.plugins).calls
+        assert (read, write) == ("get", "store")
         [context] = delivered
-        assert context.turn_id == claimed.turn_id
+        assert live.turn_id == frozen.turn_id == context.turn_id == claimed.turn_id
+        assert frozen._exposures is None
+        assert frozen.exposures == context.memory_exposures
         # FINAL edited the paused reply. The visible event is its target, not the edit receipt.
         assert context.result.delivery_kind == "edited"
         assert context.result.response_event_id == claimed.response_event_id
@@ -4308,38 +4314,56 @@ async def test_approval_memory_uses_live_bot_reader_even_for_recovered_final(
     bot = _bot(tmp_path)
     runner = unwrap_extracted_collaborator(bot._response_runner)
     target = _target(thread_id="$thread", reply_to_event_id="$source")
+    prefix = (("plugin:notes", "recall"), ("plugin:notes", "get"))
+    drafts, delivered = record_reply_hooks(bot)
     async with memory_turn(tmp_path, stores_conversations=True) as turn:
         publish_plugins(turn.plugins.generation)
         bot.config.plugins = turn.config.plugins
         bot.config.memory.backend = "plugin:notes"
-        provider = memory_provider(turn.plugins)
+
+        async def resume(*_args: object, tool_context: ToolRuntimeContext, **_kwargs: object) -> CompletedApprovalRun:
+            with tool_runtime_context(tool_context):
+                await memory.get_agent_memory("m", "general", bot.config, runner.deps.runtime_paths)
+            return CompletedApprovalRun(response_text="done", metadata_content={})
+
         with tool_runtime_context(None), patch("mindroom.reply_turn.request.typing_indicator", _noop_typing):
-            async with _resumed_streamable_approval(bot, requester_online=False) as claimed:
+            async with _resumed_streamable_approval(bot, requester_online=False, memory_exposures=prefix) as claimed:
                 if recovered:
                     await _acknowledge_resume_final(runner.deps.replies.store, claimed)
                     with patch.object(runner.deps.tool_runtime, "build_turn_context") as build:
                         assert await runner.approvals._finalize_frozen_final(claimed, target=target)
                     build.assert_not_called()
                 else:
-                    with patch.object(
-                        type(runner.approvals._approval_execution),
-                        "continue_run",
-                        return_value=CompletedApprovalRun(response_text="done", metadata_content={}),
-                    ) as resume:
+                    with patch.object(type(runner.approvals._approval_execution), "continue_run", new=resume):
                         assert (
                             await runner.approvals._run_claimed_approval_lifecycle(claimed, target=target)
                             == Completed()
                         )
-                    assert resume.await_args.kwargs["tool_context"].hooks.room_state_events_querier is not None
-                await asyncio.sleep(0)
-        [(action, ctx, _)] = provider.calls
+                assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS, owner=runner.deps.runtime)
+        expected = tuple(MemoryExposure(*pair) for pair in prefix)
+        if recovered:
+            assert not drafts
+            [(action, ctx, _)] = memory_provider(turn.plugins).calls
+        else:
+            expected += (MemoryExposure("plugin:notes", "get"),)
+            (read, live, _), (action, ctx, _) = memory_provider(turn.plugins).calls
+            assert read == "get"
+            assert live.room_state_events_querier is not None
+            assert live.room_state_snapshot_querier is not None
+            [draft] = drafts
+            assert live.turn_id == draft.turn_id == claimed.turn_id
+            assert live.exposures == draft.memory_exposures == expected
+        [result] = delivered
         assert action == "store"
-        assert ctx.team_name is None
+        assert ctx.turn_id == result.turn_id == claimed.turn_id
+        assert ctx.exposures == result.memory_exposures == expected
+        assert ctx._exposures is ctx.team_name is None
         assert ctx.execution_identity == claimed.execution_identity
         client = runner.locked.client()
         client.room_get_state.return_value = note_state("after resume")
         state = await ctx.query_room_state_events(ctx.room_id, "notes")
         assert state[""].content["note"] == "after resume"
+        assert await ctx.query_room_state_snapshot(ctx.room_id, ["notes"]) == {"notes": state}
         client.room_get_state.assert_awaited_with(claimed.room_id)
 
 
@@ -9414,7 +9438,7 @@ def test_a_finished_approval_continuation_tells_automations_its_source_events(
         execution_identity=identity,
     )
 
-    deps = coordinator.approvals._approval_post_response_deps(continuation)
+    deps = coordinator.approvals._approval_post_response_deps(continuation, [])
     assert deps.notify_response_finished is not None
     deps.notify_response_finished(None)
 
@@ -9457,7 +9481,7 @@ async def test_a_finished_approval_continuation_links_its_reply_event_onto_the_r
     ]
     seed_session(storage, session)
 
-    deps = coordinator.approvals._approval_post_response_deps(continuation)
+    deps = coordinator.approvals._approval_post_response_deps(continuation, [])
     assert deps.persist_response_event_id is not None
     await deps.persist_response_event_id("run-1", "$reply")
 
@@ -9513,6 +9537,9 @@ async def test_queued_mixed_team_memory_keeps_mem0_but_rechecks_live_policy(*, t
         config=config,
         plugins=MagicMock(),
         room_state_events_querier=None,
+        room_state_snapshot_querier=None,
+        turn_id="turn",
+        memory_exposures=[],
         agent_name=["a", "b"],
         session_id="session",
         execution_identity=MagicMock(),
@@ -9558,6 +9585,9 @@ def test_an_automation_turn_is_not_queued_for_memory(hook_source: str | None, fl
         config=locked.deps.runtime.config,
         plugins=MagicMock(),
         room_state_events_querier=None,
+        room_state_snapshot_querier=None,
+        turn_id="turn",
+        memory_exposures=[],
         agent_name="mind",
         session_id="session",
         execution_identity=MagicMock(),
@@ -9586,6 +9616,9 @@ def test_only_ordinary_turns_queue_team_or_mem0_memory(backend: str, *, no_tools
         config=locked.deps.runtime.config,
         plugins=MagicMock(),
         room_state_events_querier=None,
+        room_state_snapshot_querier=None,
+        turn_id="turn",
+        memory_exposures=[],
         agent_name=["mind"] if team else "mind",
         session_id="session",
         execution_identity=MagicMock(),

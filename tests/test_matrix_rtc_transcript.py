@@ -269,12 +269,14 @@ async def test_plugin_rtc_receives_reference_and_live_reader_not_full_transcript
         transcript = _transcript(tmp_path, turn.config, execution_identity=identity)
         transcript.record("user", "private spoken phrase", time.time())
         reader = AsyncMock(return_value={})
+        snapshot = AsyncMock(return_value={"notes": {}})
         with tool_runtime_context(None):
             await transcript.finalize(
                 config=turn.config,
                 runtime_paths=turn.runtime_paths,
                 plugins=turn.plugins,
                 room_state_events_querier=reader,
+                room_state_snapshot_querier=snapshot,
             )
         [(action, ctx, content, metadata)] = memory_provider(turn.plugins).calls
         assert action == "add"
@@ -283,6 +285,9 @@ async def test_plugin_rtc_receives_reference_and_live_reader_not_full_transcript
         assert ctx.requester_id == identity.requester_id
         assert await ctx.query_room_state_events(ctx.room_id, "notes") == {}
         reader.assert_awaited_once_with(ROOM_ID, "notes")
+        assert ctx.turn_id is ctx.exposures is ctx._exposures is None
+        assert await ctx.query_room_state_snapshot(ctx.room_id, ["notes"]) == {"notes": {}}
+        snapshot.assert_awaited_once_with(ROOM_ID, ("notes",))
         relative = f"calls/{AGENT}/{transcript.path.name}"
         assert metadata == {"source": "matrix_rtc_call", "transcript_path": relative}
         assert relative in content

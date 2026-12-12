@@ -751,6 +751,10 @@ Without one, it returns a `{state_key: content}` dict for every event of that ty
 **`await ctx.query_room_state_events(room_id, event_type)`** returns `{state_key: RoomStateEvent}` for the current events of that type, `{}` if none match, or `None` if the state could not be read.
 Import `RoomStateEvent` from `mindroom.plugin_api`; its `sender` is the Matrix sender reported by the homeserver, not a value from `content`, and its `event_id` and `origin_server_ts` are optional.
 
+**`await ctx.query_room_state_snapshot(room_id, event_types)`** (plugin API `1.67`) reads several types from one Matrix state response and returns `{event_type: {state_key: RoomStateEvent}}`, including `{}` for each requested type with no events.
+Unlike the single-type reader, it rejects the entire response if any entry lacks a string type or a requested event has malformed fields or a duplicate `(type, state_key)`.
+An unavailable snapshot returns `None`; a steward retry reads the whole snapshot again, never combining two responses.
+
 **`await ctx.put_room_state(room_id, event_type, state_key, content)`** writes one room state event and returns `True` on success or `False` on a Matrix error.
 
 Reads return `None` and writes return `False` when no Matrix client is available.
