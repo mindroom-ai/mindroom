@@ -342,6 +342,7 @@ class AgentBot:
         self._last_delivery_recovery_crashed = False
         self._delivery_projection_busy_prompt_rooms = frozenset()
         self._delivery_recovery_task = None
+        self._startup_delivery_audit_reconciled = False
         self._initial_handled_turn_cleanup_done = False
         # Jitter the first pass so bots started together do not all prune at once.
         self._next_handled_turn_cleanup_at = time.monotonic() + _HANDLED_TURN_CLEANUP_INTERVAL_SECONDS * (
@@ -1610,6 +1611,17 @@ class AgentBot:
                     self._delivery_projection_pass += 1
                     self._delivery_projection_busy_prompt_rooms = self._last_delivery_recovery_busy_prompt_rooms
                 self._delivery_projection_progress.set()
+                if not self._startup_delivery_audit_reconciled:
+                    try:
+                        await self.orchestrator.automations.reconcile_delivered_responses(
+                            self.agent_name,
+                            self._journal_principal.acknowledged_response_outcomes,
+                        )
+                    except Exception:
+                        # Audit is independent of the projection gate; re-reading an ACK does not resend it.
+                        self.logger.exception("Automation audit reconciliation failed")
+                        complete = False
+                    self._startup_delivery_audit_reconciled = complete
                 if complete:
                     retry_delay = _DELIVERY_RECOVERY_RETRY_INITIAL_DELAY_SECONDS
                     if not self._delivery_recovery_wake.is_set():

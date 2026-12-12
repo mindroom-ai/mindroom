@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
@@ -27,6 +29,8 @@ if TYPE_CHECKING:
 __all__ = [
     "CONFIRMATION_GATES",
     "EXPLICIT_CONFIRMATION_APPROVAL_TYPE",
+    "NATIVE_TOOL_FAILURE",
+    "NATIVE_TOOL_FAILURE_METADATA",
     "OUTPUT_PATH_ARGUMENT",
     "POLICY_CONFIRMATION_APPROVAL_TYPE",
     "SERVICE_ARGUMENT",
@@ -43,8 +47,11 @@ __all__ = [
     "check_turn_restrictions",
     "close_toolkits",
     "connect_toolkits",
+    "is_output_error_receipt",
     "media_reference",
     "normalize_output_path_argument",
+    "note_native_tool_failure",
+    "observe_raw_tool_result",
     "read_service",
     "read_shell_service",
     "read_tool_value",
@@ -59,6 +66,38 @@ type ToolRunBind = Callable[[NestedToolHost], BoundToolRun]
 OUTPUT_PATH_ARGUMENT = "mindroom_output_path"
 SERVICE_ARGUMENT = "service"
 SERVICE_REQUIRES_MANAGED_CALL = "service=True requires a managed top-level run_shell_command call"
+
+# Internal worker metadata, never part of a tool's model-visible response.
+NATIVE_TOOL_FAILURE_METADATA = "native_tool_failure"
+NATIVE_TOOL_FAILURE = object()
+
+
+_RAW_RESULT_OBSERVER: ContextVar[Callable[[object], None] | None] = ContextVar("raw_tool_result_observer", default=None)
+
+
+@contextmanager
+def observe_raw_tool_result(observer: Callable[[object], None] | None) -> Iterator[Callable[[object], None] | None]:
+    """Bind a result observer; the output wrapper takes it out of scope while the tool body runs."""
+    previous = _RAW_RESULT_OBSERVER.get()
+    token = _RAW_RESULT_OBSERVER.set(observer)
+    try:
+        yield previous
+    finally:
+        _RAW_RESULT_OBSERVER.reset(token)
+
+
+def note_native_tool_failure() -> None:
+    """Notify the audit observer when a worker saved a native failure instead of returning it."""
+    if (observe := _RAW_RESULT_OBSERVER.get()) is not None:
+        observe(NATIVE_TOOL_FAILURE)
+
+
+def is_output_error_receipt(result: object) -> bool:
+    """Recognize the output-file error envelope, including receipts that carry publication metadata."""
+    if not isinstance(result, dict) or result.keys() != {"mindroom_tool_output"}:
+        return False
+    payload = result["mindroom_tool_output"]
+    return isinstance(payload, dict) and payload.get("status") == "error" and isinstance(payload.get("error"), str)
 
 
 def read_shell_service(arguments: Mapping[str, Any] | None, *, allow: bool) -> bool:
@@ -154,11 +193,16 @@ class ToolFunction:
     team's delegation. The MCP gateway adapts the function a call names alone (``toolkit_function``) and sets only its
     ``registered_toolkit``, from the tool entry the call names; the gateway's search adapts a selected toolkit whole
     and sets neither. A script call's function carries both, set where the script policy checks its grant.
+    ``builtin_origin`` is the original (toolkit, function name) for a built-in offered under an alias. It describes
+    the implementation's result contract, not the identity used for authorization or dispatch.
     """
 
     name: str
     toolkit: str | None = None
     registered_toolkit: str | None = None
+    builtin_origin: tuple[str, str] | None = None
+    # Some native tools also return raw content: inspect their typed error before the result is rendered or masked.
+    audit_failure_type: type[str] | None = None
     description: str | None
     parameters: Mapping[str, Any]
     output_schema: dict[str, Any] | None = None

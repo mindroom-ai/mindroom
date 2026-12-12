@@ -105,6 +105,7 @@ __all__ = [
     "settle_runtime_sources_of",
     "settle_turn_sources",
     "store_generation",
+    "unfinished_room_history_recovery_principals",
     "unsettled_event_ids",
     "validate_ingestion_batch_admission",
 ]
@@ -490,6 +491,22 @@ def room_history_recovery(
     if row is None:
         return None
     return _room_history_recovery_from_row(room_id, row, projection_generation(transaction, principal_id, room_id))
+
+
+def unfinished_room_history_recovery_principals(
+    transaction: Transaction,
+    room_ids: tuple[str, ...],
+) -> dict[str, set[str]]:
+    """Return the active recovery obligations for a nonempty batch of rooms across all principals."""
+    placeholders = ", ".join("?" for _ in room_ids)
+    unfinished: dict[str, set[str]] = {}
+    for row in transaction.fetchall(
+        f"""SELECT room_id, principal_id FROM room_history_recovery
+        WHERE room_id IN ({placeholders}) AND state <> ?""",  # noqa: S608 - only placeholders are interpolated
+        (*room_ids, _REPAIRED_RECOVERY_STATE),
+    ):
+        unfinished.setdefault(str(row["room_id"]), set()).add(str(row["principal_id"]))
+    return unfinished
 
 
 def _record_room_history_recovery(

@@ -120,6 +120,14 @@ Matrix sync callback
 | `event_journal/approval_cards.py` | Approval cards and receipts: reservation, the events that show them, terminal edits, retirement, departure cleanup, and the typed `ApprovalCardView` clicks and recovery read |
 | `event_journal/approval_grants.py` | Timed grants: the consent a card offers, the grant it originates, its batch, and revocation edits |
 | `event_journal/approval_signals.py` | `ApprovalSignals`: what committed approval writes tell the process, each principal's paused replies that bots' holds follow and each decided call that wakes its waiter and sends its card's terminal edit |
+| `agent_activity/models.py` | Public audit response types and internal records and settlements |
+| `agent_activity/classify.py` | Stable action IDs, agent scope, native write categories, and native failure contracts |
+| `agent_activity/redaction.py` | Bounded, credential-redacted argument and audit metadata previews |
+| `agent_activity/store.py` | SQLite WAL index, ordered batches and settlements, and retention |
+| `agent_activity/recorder.py` | The primary's bounded, best-effort audit writer, with startup recovery and shutdown draining |
+| `agent_activity/visibility.py` | Live agent and room access, history windows, and masking for redacted Matrix references |
+| `agent_activity/query.py` | Filtered, cursor-paginated list and detail reads across visible rooms |
+| `agent_activity/approvals.py` | Projects committed approval card signals into the activity index; a decision can settle an existing card even after its original entity is removed |
 | `event_journal/legacy_approval_records.py` | One-time conversion of an earlier release's per-kind approval tables to one row per call and card |
 | `event_journal/legacy_response_attempts.py` | One-time cancellation of the approvals an earlier release left pending, and removal of the tables that kept their reply identity |
 | `event_journal/turn_rows.py` | Turn state as rows, agent-scoped: lookups, narrow writes, the one reshape that forms a new source tuple, the agent's redaction record and the eligibility guard every write checks, delivery binding, and retention |
@@ -673,6 +681,7 @@ Matrix sync callback
 | `media_inputs.py` | Shared media-input container passed across bot, teams, and AI layers |
 | `http_validation.py` | Shared 422 handler for the dashboard API, sandbox runner, and plugin routes that returns FastAPI's validation error detail without the rejected request values |
 | `api/` | FastAPI REST API (dashboard, credentials, OpenAI-compatible endpoint) |
+| `api/agent_activity.py` | Client-session `/api/audit/agent-actions` list and detail routes |
 | `api/client_api.py` | Built-in client routes for direct HTTP and the isolated HTTP-only app for Matrix, which omits the workspace raw routes |
 | `api/app_state.py` | One API app's state: what it owns itself, and the one `EmbeddedRuntime` value `mindroom run` lends it while it serves |
 | `api/auth_user.py` | The typed login of one API request and the one rule for which Matrix user it acts as |
@@ -843,6 +852,7 @@ Its tables are named after its sessions table `<agent>_sessions`: `_log_runs` ho
 A database converted from the Agno layout keeps its pre-conversion copy beside it as `<agent>.db.pre-storage-v2`, and one converted from layout version 2 or 3 as `<agent>.db.pre-storage-v4`.
 `tracking/personal_agents.json` is the roster of agents generated from `personal_agents` templates, read on every config load.
 `tracking/contacts.json` holds the contacts between personal agents and people, written only by the primary.
+`tracking/agent_activity.sqlite` is the primary-written, retention-bounded native activity audit index. Approval rows keep metadata and link to the Matrix card without copying its arguments.
 `tracking/listening_markers.json` holds where each listening agent has heard each listened room up to.
 `tracking/tailnet_ssh.json` holds link IDs, hostnames, and host private keys by worker key; only the primary writes it, and no worker mounts it.
 `call_transcripts/calls.db` holds live and recently ended calls between people, each call's lines until its transcript message is posted, what each call's row was last edited to say, who paused each call and since when, and when each person's app last checked in to each call.

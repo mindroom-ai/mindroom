@@ -161,6 +161,7 @@ class _RequestCard:
     membership_epoch: int
     payload_json: str
     card_event_id: str | None
+    sender_principal_id: str | None
 
 
 def decode_object_payload(value: object, *, description: str) -> dict[str, Any]:
@@ -462,7 +463,7 @@ def request_card(transaction: Transaction, call: CallKey) -> _RequestCard | None
     row = transaction.fetchone(
         f"""
         SELECT cards.principal_id, cards.delivery_id, initial.event_type, initial.room_id, initial.thread_id,
-               initial.membership_epoch, initial.payload_json,
+               initial.membership_epoch, initial.payload_json, cards.sender_principal_id,
                {card_event_of("cards")} AS card_event_id
         FROM approval_cards AS cards
         JOIN matrix_delivery_outbox AS initial
@@ -485,6 +486,7 @@ def request_card(transaction: Transaction, call: CallKey) -> _RequestCard | None
         membership_epoch=int(row["membership_epoch"]),
         payload_json=str(row["payload_json"]),
         card_event_id=cast("str | None", row["card_event_id"]),
+        sender_principal_id=cast("str | None", row["sender_principal_id"]),
     )
 
 

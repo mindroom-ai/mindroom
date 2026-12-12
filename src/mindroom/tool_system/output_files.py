@@ -28,6 +28,7 @@ from mindroom.tool_system.tool_function import (
     OUTPUT_PATH_ARGUMENT,
     ToolOutcome,
     normalize_output_path_argument,
+    observe_raw_tool_result,
     read_tool_value,
 )
 from mindroom.workspaces import resolve_relative_path_within_root_preserving_leaf
@@ -774,7 +775,10 @@ def _handling_output_files(
                 request = prepared
             token = _active_output_request.set(request)
             try:
-                result = await async_entrypoint(*args, **kwargs)
+                with observe_raw_tool_result(None) as observe:
+                    result = await async_entrypoint(*args, **kwargs)
+                if observe is not None and not isinstance(result, ToolOutputFileHandled):
+                    observe(result)
             finally:
                 _active_output_request.reset(token)
             return await finalize_tool_output_file_async(request, result)
@@ -788,7 +792,10 @@ def _handling_output_files(
             return request
         token = _active_output_request.set(request)
         try:
-            result = entrypoint(*args, **kwargs)
+            with observe_raw_tool_result(None) as observe:
+                result = entrypoint(*args, **kwargs)
+            if observe is not None and not isinstance(result, ToolOutputFileHandled):
+                observe(result)
         finally:
             _active_output_request.reset(token)
         return finalize_tool_output_file(request, result)

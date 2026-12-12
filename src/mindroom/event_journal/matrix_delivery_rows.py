@@ -8,6 +8,7 @@ visible -- so no crash can leave one without the other.
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -17,7 +18,12 @@ from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
 from . import journal, outbox, replies, reply_messages, reply_spans, turn_rows
 from .identity import agent_of_principal
-from .membership_state import claim_active_membership_epoch, claim_membership_epoch, current_membership_epoch
+from .membership_state import (
+    claim_active_membership_epoch,
+    claim_membership_epoch,
+    current_active_membership_epoch,
+    current_membership_epoch,
+)
 from .models import (
     DeliveryAcknowledgement,
     FinalAnswerEnqueue,
@@ -37,6 +43,7 @@ if TYPE_CHECKING:
 __all__ = [
     "ReplyRowRefusedError",
     "acknowledge_delivery",
+    "acknowledged_response_outcomes",
     "enqueue_delivery",
     "enqueue_final_answer",
     "enqueue_reply_row",
@@ -345,6 +352,46 @@ def retire_delivery(
             event_id=delivery.edits_event_id,
         )
     return delivery.acknowledged_event_id
+
+
+def acknowledged_response_outcomes(
+    transaction: Transaction,
+    principal_id: str,
+    source_event_ids: tuple[str, ...],
+) -> dict[str, bool]:
+    """Read final run outcomes for the logical sources they actually answer.
+
+    The stored flag only describes generation. The ACK and completed span prove that
+    the answer reached delivery, as the live response path also requires.
+    """
+    outcomes: dict[str, bool] = {}
+    for event_id in source_event_ids:
+        for row in transaction.fetchall(
+            """
+            SELECT delivery.result_json, delivery.room_id, delivery.membership_epoch
+            FROM reply_span_sources AS source
+            JOIN reply_spans AS span
+              ON span.principal_id = source.principal_id AND span.span_id = source.span_id
+            JOIN matrix_delivery_outbox AS delivery
+              ON delivery.principal_id = span.principal_id AND delivery.delivery_id = span.delivery_id
+              AND delivery.span_id = span.span_id AND delivery.stage = 'final'
+            WHERE source.principal_id = ? AND source.event_id = ? AND source.role = 'logical'
+              AND span.outcome = 'completed' AND delivery.retired = 0
+              AND delivery.acknowledged_event_id IS NOT NULL AND delivery.result_json IS NOT NULL
+            ORDER BY delivery.created_at_ns, span.span_id
+            """,
+            (principal_id, event_id),
+        ):
+            succeeded = json.loads(row["result_json"]).get(outbox.RUN_SUCCEEDED_RESULT_KEY)
+            # Reconciliation can ACK a stale membership's send only to discard it, not to answer the prompt.
+            if type(succeeded) is bool and row["membership_epoch"] == current_active_membership_epoch(
+                transaction,
+                principal_id,
+                row["room_id"],
+            ):
+                outcomes[event_id] = succeeded
+                break
+    return outcomes
 
 
 def acknowledge_delivery(

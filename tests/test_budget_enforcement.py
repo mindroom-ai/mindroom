@@ -208,7 +208,7 @@ def test_a_finished_approval_continuation_recounts_instead_of_adding_its_cost(
 
     deps = coordinator.approvals._approval_post_response_deps(approval_continuation(requester_id=_ALICE), [])
     assert deps.notify_response_finished is not None
-    deps.notify_response_finished(4.0)
+    deps.notify_response_finished(4.0, True)
 
     assert monitor._spend_usd(_ALICE) == 23.0
     assert monitor._wake.is_set()
@@ -225,7 +225,7 @@ def test_budgets_hear_of_a_finished_reply_when_automations_fail(
     monkeypatch.setattr(coordinator.deps.runtime.orchestrator, "_automations", automations)
 
     with pytest.raises(RuntimeError, match="automation store unavailable"):
-        coordinator.locked.response_finished_notifier(("$event",), _ALICE, datetime.now(UTC))(0.5)
+        coordinator.locked.response_finished_notifier(("$event",), _ALICE, datetime.now(UTC))(0.5, True)
 
     assert monitor._spend_usd(_ALICE) == 23.5
 

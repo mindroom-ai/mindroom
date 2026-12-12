@@ -1,9 +1,8 @@
 """The principal-bound store view runtime code is given.
 
-One database may hold many bots, but no runtime caller ever sees the column
-that separates them. Operational methods take no ``principal_id`` at all, so
-reading or settling another bot's rows is not something a caller can express,
-rather than something it is trusted not to do.
+One database may hold many bots. A bot's operational methods take no
+``principal_id`` at all, so reading or settling another bot's rows is not
+something it can express. Cross-principal reads belong to the shared store.
 """
 
 from __future__ import annotations
@@ -250,6 +249,53 @@ class EventJournalStore:
                 source_event_id=source_event_id,
                 eligible_principal_ids=eligible_principal_ids,
             ),
+        )
+
+    async def redacted_event_ids(self, refs: Sequence[tuple[str, str]]) -> set[tuple[str, str]]:
+        """Look up a page's Matrix event references across journal principals in one short read."""
+        _, redacted = await self.audit_redactions_snapshot((), refs)
+        return redacted
+
+    async def audit_redactions_snapshot(
+        self,
+        room_ids: Sequence[str],
+        refs: Sequence[tuple[str, str]],
+    ) -> tuple[set[str], set[tuple[str, str]]]:
+        """Read unfinished history recovery and redacted event references from the same snapshot."""
+        if not room_ids and not refs:
+            return set(), set()
+        rooms = tuple(room_ids)
+        pairs = ", ".join("(?, ?)" for _ in refs)
+        params = tuple(part for ref in refs for part in ref)
+
+        def read(transaction: Transaction) -> tuple[set[str], set[tuple[str, str]]]:
+            unfinished = (
+                set(journal.unfinished_room_history_recovery_principals(transaction, rooms)) if rooms else set()
+            )
+            if not pairs:
+                return unfinished, set()
+            redacted = {
+                (str(row["room_id"]), str(row["event_id"]))
+                for row in transaction.fetchall(
+                    f"""WITH refs(room_id, event_id) AS (VALUES {pairs})
+                    SELECT refs.room_id, refs.event_id FROM refs
+                    WHERE EXISTS (
+                        SELECT 1 FROM event_redactions AS redaction
+                        WHERE redaction.room_id = refs.room_id AND redaction.event_id = refs.event_id
+                    )""",  # noqa: S608 - only placeholder tuples are interpolated
+                    params,
+                )
+            }
+            return unfinished, redacted
+
+        return await self.backend.read(read)
+
+    async def unfinished_room_history_recovery_principals(self, room_ids: Sequence[str]) -> dict[str, set[str]]:
+        """List the principals that still owe history recovery in each room, including offline ones."""
+        if not room_ids:
+            return {}
+        return await self.backend.read(
+            partial(journal.unfinished_room_history_recovery_principals, room_ids=tuple(room_ids)),
         )
 
     async def load_approval_signals(self) -> None:

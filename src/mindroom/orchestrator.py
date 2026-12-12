@@ -17,11 +17,14 @@ from contextlib import (
 from contextvars import Context
 from dataclasses import dataclass, field
 from functools import partial
+from itertools import batched
 from typing import TYPE_CHECKING, Any, NoReturn, cast, overload
 from uuid import uuid4
 
 import uvicorn
 
+from mindroom.agent_activity.approvals import record_approval_activity
+from mindroom.agent_activity.recorder import AgentActivityRecorder
 from mindroom.agent_cli.session import TurnToolRegistry
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex, RefreshOutcome
 from mindroom.agent_reply_membership_sync import AgentReplyMembershipSync
@@ -53,6 +56,8 @@ from mindroom.delegation.recovery import cancel_approval_delegations
 from mindroom.desktop.identity import controller_identity_for_live_bot
 from mindroom.egress_broker.env import egress_broker_enabled
 from mindroom.embeddings.embedder_health import check_embedder_health, handle_embedder_config_reload
+from mindroom.event_journal.approval_signals import DecidedCard
+from mindroom.event_journal.identity import agent_of_principal, journal_principal_id
 from mindroom.event_journal.legacy_ledger import import_all_legacy_ledger_files
 from mindroom.event_loop_stall import (
     EventLoopStallDetector,
@@ -182,7 +187,7 @@ from .thread_export.workspace_sync import WorkspaceThreadExportDeps, WorkspaceTh
 
 if TYPE_CHECKING:
     import socket
-    from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping
+    from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
     from pathlib import Path
     from types import FrameType
 
@@ -190,7 +195,7 @@ if TYPE_CHECKING:
 
     from mindroom.desktop.identity import DesktopControllerIdentity
     from mindroom.event_journal.approval_continuations import ApprovalContinuation
-    from mindroom.event_journal.approval_signals import EndedApproval
+    from mindroom.event_journal.approval_signals import EndedApproval, ShownCard
     from mindroom.event_journal.store import EventJournalStore
     from mindroom.event_journal.views import ApprovalDeliveryView
     from mindroom.matrix.users import AgentMatrixUser
@@ -363,6 +368,8 @@ class _MultiAgentOrchestrator:
     # The one journal every bot in this process borrows a store from, opened on
     # first use and closed after the last bot stops.
     _open_journal: OpenEventJournal | None = field(default=None, init=False, repr=False)
+    _activity: AgentActivityRecorder | None = field(default=None, init=False, repr=False)
+    _stop_activity_signals: tuple[Callable[[], None], ...] = field(default=(), init=False, repr=False)
     _journal_held: bool = field(default=False, init=False, repr=False)
     running: bool = field(default=False, init=False)
     _idle_compaction: IdleCompactionService = field(init=False, repr=False)
@@ -1798,6 +1805,27 @@ class _MultiAgentOrchestrator:
         await store.load_approval_signals()
         # Each paused turn ends as its approval does: the approval's end is the one place every paused turn ends.
         store.approval_signals.follow_ended_approvals(self._end_paused_turn)
+        activity = AgentActivityRecorder(self.runtime_paths.storage_root)
+        try:
+            await activity.start()
+        except Exception as error:
+            logger.warning("agent_activity_start_failed", error_type=type(error).__name__)
+            return
+        self._activity = activity
+
+        def record_approval(card: ShownCard | DecidedCard) -> None:
+            record_approval_activity(
+                self.config,
+                self.runtime_paths,
+                card,
+                decision_status=card.status if isinstance(card, DecidedCard) else None,
+                related_agents=(agent_of_principal(card.sender_principal_id),) if card.sender_principal_id else (),
+            )
+
+        self._stop_activity_signals = (
+            store.approval_signals.follow_shown_cards(record_approval),
+            store.approval_signals.follow_decided_cards(record_approval),
+        )
 
     def _end_paused_turn(self, ended: EndedApproval) -> None:
         """End a paused turn through the bot of its entity, or through any running bot for an entity now gone."""
@@ -1810,6 +1838,50 @@ class _MultiAgentOrchestrator:
         """Return whether this runtime still holds the journal it claimed and can still use it; true before it claims one."""
         journal = self._open_journal
         return journal is None or not self._journal_held or await journal.store.still_usable()
+
+    async def _audit_redactions(self, refs: Sequence[tuple[str, str]]) -> set[tuple[str, str]]:
+        """Return the refs to mask, including any whose sync gaps could not be repaired."""
+        journal = self._open_journal
+        if journal is None:
+            return set(refs)
+
+        async def repair(room_id: str, bot: AgentBot) -> None:
+            client = bot.client
+            if not bot.running or client is None or room_id not in client.rooms or not bot.first_sync_complete:
+                return
+            # The follow-up journal read, not a successful return, establishes coverage.
+            with suppress(Exception):
+                async with asyncio.timeout(5):
+                    await bot.conversation_reader.hydrator.repair_room_history(room_id)
+
+        uncovered: set[str] = set()
+        candidates: dict[str, dict[str, AgentBot]] = {}
+        bots = self.agent_bots.values()
+        for room_id in dict.fromkeys(room for room, _ in refs):
+            joined = [bot for bot in bots if bot.running and bot.client is not None and room_id in bot.client.rooms]
+            if not joined or any(not bot.first_sync_complete for bot in joined):
+                uncovered.add(room_id)
+            else:
+                candidates[room_id] = {
+                    journal_principal_id(bot.agent_name, bot.matrix_id.full_id): bot for bot in joined
+                }
+
+        unfinished = await journal.store.unfinished_room_history_recovery_principals(list(candidates))
+        if unfinished:
+            repairs = (
+                (room_id, bot)
+                for room_id, principals in unfinished.items()
+                for principal_id in principals
+                if (bot := candidates[room_id].get(principal_id)) is not None
+            )
+            for batch in batched(repairs, 16, strict=False):
+                await asyncio.gather(*(repair(room_id, bot) for room_id, bot in batch))
+        snapshot_unfinished, redacted = await journal.store.audit_redactions_snapshot(
+            list(candidates),
+            [ref for ref in refs if ref[0] not in uncovered],
+        )
+        uncovered.update(snapshot_unfinished)
+        return redacted | {ref for ref in refs if ref[0] in uncovered}
 
     def embedded_runtime(self) -> EmbeddedRuntime:
         """Return what this runtime lends the dashboard API it serves."""
@@ -1836,6 +1908,8 @@ class _MultiAgentOrchestrator:
             reactive_triggers=self.reactive_triggers,
             reminders=self._reminders,
             owner_client=lambda: self.running_entity_client(ROUTER_AGENT_NAME),
+            activity_store=None if self._activity is None else self._activity.store,
+            redacted_event_ids=self._audit_redactions,
         )
 
     async def _reply_delivery_open(self, entity_name: str, reply_id: str, delivery_id: str) -> bool:
@@ -1866,7 +1940,7 @@ class _MultiAgentOrchestrator:
                 release_plugins(self._plugin_generation)
                 self._plugin_generation = None
 
-    async def stop(self) -> None:  # noqa: C901, PLR0915 - one ordered shutdown sequence
+    async def stop(self) -> None:  # noqa: C901, PLR0912, PLR0915 - one ordered shutdown sequence
         """Stop all agent bots."""
         self.running = False
         self._stopping = True
@@ -1934,6 +2008,7 @@ class _MultiAgentOrchestrator:
         await run_shutdown_step("mcp_manager", self._stop_mcp_manager())
 
         fleet_shutdown = await self.fleet.stop_all()
+        await run_shutdown_step("automation_continuations", self.automations.drain_continuations())
         # No bot owns the grant refresh, and after the last bot stopped no sync frame asks for another.
         await run_shutdown_step("reply_membership_refresh", self.agent_reply_membership_sync.close())
         await run_shutdown_step("plugin_lifespans", self._plugin_lifespans.stop())
@@ -1948,6 +2023,12 @@ class _MultiAgentOrchestrator:
                 failures.append(cancellation)
             failures.extend(result for result in results if isinstance(result, BaseException))
 
+        if self._activity is not None:
+            for unsubscribe in self._stop_activity_signals:
+                unsubscribe()
+            self._stop_activity_signals = ()
+            activity, self._activity = self._activity, None
+            await release("agent_activity", activity.stop())
         if not fleet_shutdown.owns_resources:
             try:
                 await run_shutdown_step("tool_job_runtime", self._tool_job_runtime.stop())

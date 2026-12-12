@@ -469,6 +469,8 @@ def resolve_call(
             resolved_by=decided_by,
             created_grant=decided_by is not None and "auto_approval" in resolution,
             payload=approval_cards.decode_object_payload(card.payload_json, description="approval card"),
+            principal_id=card.principal_id,
+            sender_principal_id=card.sender_principal_id,
         )
     # Its waiter wakes, and its card's terminal edit is sent, as this commits, whoever decided it.
     approval_signals.decided(transaction, call, decided_card)

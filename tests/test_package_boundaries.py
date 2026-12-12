@@ -15,9 +15,9 @@ MINDROOM_SOURCE = TACH_CONFIG.parent / "src" / "mindroom"
 
 PACKAGES_BY_LAYER = {
     "foundation": """
-        attachments budgets callbacks config contacts credentials embeddings event_journal llm matrix mcp
-        oauth previews private_storage providers room_files session_storage shared_directories token_counting usage
-        workspace_files
+        agent_activity attachments budgets callbacks config contacts credentials embeddings event_journal llm matrix
+        mcp oauth previews private_storage providers room_files session_storage shared_directories token_counting
+        usage workspace_files
     """,
     "execution_runtime": """
         agent_cli agent_loop approval automations browser delegation egress egress_broker history hooks

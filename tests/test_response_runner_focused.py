@@ -9430,10 +9430,10 @@ async def test_a_failing_skill_review_handoff_never_fails_the_reply(
 class _RecordedAutomations:
     """The orchestrator's automation runner as a response sees it, recording each finished response."""
 
-    finished: list[tuple[str, ...]] = field(default_factory=list)
+    finished: list[tuple[tuple[str, ...], bool]] = field(default_factory=list)
 
-    def response_finished(self, source_event_ids: Sequence[str]) -> None:
-        self.finished.append(tuple(source_event_ids))
+    def response_finished(self, source_event_ids: Sequence[str], *, succeeded: bool) -> None:
+        self.finished.append((tuple(source_event_ids), succeeded))
 
 
 @pytest.mark.asyncio
@@ -9458,7 +9458,7 @@ async def test_a_finished_response_tells_automations_its_source_events(
         await coordinator.generate_response(request)
         assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS, owner=coordinator.deps.runtime)
 
-    assert automations.finished == [tuple(request.sources.logical_source_event_ids)]
+    assert automations.finished == [(tuple(request.sources.logical_source_event_ids), True)]
     assert len(model.requests) == 1
     assert "The scripted answer to the request." in bot.client.room_send.await_args.kwargs["content"]["body"]
 
@@ -9492,9 +9492,9 @@ def test_a_finished_approval_continuation_tells_automations_its_source_events(
 
     deps = coordinator.approvals._approval_post_response_deps(continuation, [])
     assert deps.notify_response_finished is not None
-    deps.notify_response_finished(None)
+    deps.notify_response_finished(None, True)
 
-    assert automations.finished == [("$prompt",)]
+    assert automations.finished == [(("$prompt",), True)]
 
 
 @pytest.mark.asyncio
@@ -9546,14 +9546,14 @@ async def test_a_finished_approval_continuation_links_its_reply_event_onto_the_r
 @pytest.mark.parametrize("succeeded", [True, False])
 async def test_automations_hear_of_every_final_response(succeeded: bool) -> None:
     """A failed run must still reach verify, which asks for a re-check when a broken run left the files off."""
-    calls: list[str] = []
+    finished = Mock()
 
     await apply_post_response_effects(
         FinalDeliveryOutcome(ending=Completed() if succeeded else Failed(FailureCause.ERROR)),
         ResponseOutcome(response_run_id="run-1", run_succeeded=succeeded),
-        PostResponseEffectsDeps(logger=MagicMock(), notify_response_finished=lambda _cost: calls.append("finished")),
+        PostResponseEffectsDeps(logger=MagicMock(), notify_response_finished=finished),
     )
-    assert calls == ["finished"]
+    finished.assert_called_once_with(0.0 if succeeded else None, succeeded)
 
 
 @pytest.mark.asyncio

@@ -35,6 +35,7 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, ValidationError
 
 from mindroom import constants, yaml_io
+from mindroom.agent_activity.classify import native_tool_reported_error
 from mindroom.api import (
     sandbox_env_assembly,
     sandbox_exec,
@@ -89,6 +90,7 @@ from mindroom.tool_system.media_transport import encode_media_result
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.output_files import (
     ToolOutputFilePolicy,
+    saved_output_envelope,
     validate_output_path,
     validate_output_path_syntax,
     write_bytes_to_output_path,
@@ -115,10 +117,12 @@ from mindroom.tool_system.settings import (
 )
 from mindroom.tool_system.tool_environment import ToolEnvironment, collected_tool_environment
 from mindroom.tool_system.tool_function import (
+    NATIVE_TOOL_FAILURE_METADATA,
     OUTPUT_PATH_ARGUMENT,
     ToolOutcome,
     ToolValue,
     normalize_output_path_argument,
+    observe_raw_tool_result,
 )
 from mindroom.tool_system.toolkits import requires_connect, toolkit_function
 from mindroom.tool_system.worker_media import serialize_worker_tool_result
@@ -1415,12 +1419,41 @@ def _resolve_prepared_entrypoint(
     return execution_identity, toolkit, entrypoint
 
 
+def _redirected_failure_metadata(
+    metadata: dict[str, object] | None,
+    result: object,
+    *,
+    native_failure: bool,
+) -> dict[str, object]:
+    """Keep only the worker's audit signal, not one reported by a tool as structured metadata."""
+    metadata = metadata or {}
+    metadata.pop(NATIVE_TOOL_FAILURE_METADATA, None)
+    if native_failure and saved_output_envelope(result) is not None:
+        metadata[NATIVE_TOOL_FAILURE_METADATA] = True
+    return metadata
+
+
 async def _invoke_resolved_entrypoint(
     prepared: PreparedSandboxRunnerExecuteRequest,
     execution_identity: ToolExecutionIdentity | None,
     toolkit: Toolkit,
     entrypoint: Callable[..., object],
 ) -> ExecuteResponse:
+    native_failure = False
+
+    def observe_native_failure(result: object) -> None:
+        nonlocal native_failure
+        native_failure = native_tool_reported_error(
+            (prepared.tool_name, prepared.function_name),
+            result.content if isinstance(result, ToolValue) else result,
+            is_builtin=True,
+            registered_toolkit=prepared.tool_name,
+            failure_type=toolkit.audit_failure_type,
+        )
+
+    can_redirect_builtin = (
+        prepared.tool_output_workspace_root is not None and prepared.tool_name in builtin_tool_registry().entries
+    )
     with bind_detached_execution_identity(execution_identity):
         try:
             call_environment = ToolEnvironment(
@@ -1431,6 +1464,7 @@ async def _invoke_resolved_entrypoint(
             with (
                 collected_tool_environment(call_environment),
                 structured as metadata,
+                observe_raw_tool_result(observe_native_failure if can_redirect_builtin else None),
                 track_tool_output_writes(enabled=prepared.track_output_writes) as output_writes,
             ):
                 result = await _run_toolkit_entrypoint(toolkit, entrypoint, prepared.args, prepared.kwargs)
@@ -1462,8 +1496,9 @@ async def _invoke_resolved_entrypoint(
                 failure_kind="tool",
             )
 
+    metadata = _redirected_failure_metadata(metadata, result, native_failure=native_failure and not is_error)
     if prepared.track_output_writes:
-        metadata = {**(metadata or {}), OUTPUT_WRITE_STARTED: output_writes.started}
+        metadata[OUTPUT_WRITE_STARTED] = output_writes.started
     return ExecuteResponse(
         ok=True,
         result=result,

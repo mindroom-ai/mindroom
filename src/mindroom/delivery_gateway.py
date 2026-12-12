@@ -34,7 +34,7 @@ from mindroom.event_journal.matrix_delivery import (
     SendDelivery,
     StuckDelivery,
 )
-from mindroom.event_journal.outbox import matrix_delivery_payload
+from mindroom.event_journal.outbox import RUN_SUCCEEDED_RESULT_KEY, matrix_delivery_payload
 from mindroom.event_journal.projection import ProjectedEvent, replacement_target, thread_root
 from mindroom.event_journal.replies import (
     AppliedTransition,
@@ -527,6 +527,8 @@ class FinalDeliveryRequest:  # noqa: D101
     allow_new_terminal_message: Callable[[], bool] | None = None
     # Optional acknowledgement for a successful run that has no visible answer of its own.
     empty_reply_text: str = ""
+    # The run's outcome must survive a shutdown before the FINAL is acknowledged.
+    run_succeeded: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2199,6 +2201,12 @@ class DeliveryGateway:
             {"interactive": metadata.to_metadata()}
             if handle.span.kind is rl.SpanKind.APPROVAL_RESUME and metadata is not None
             else None
+        )
+
+        result = (
+            result
+            if request.run_succeeded is None
+            else {**(result or {}), RUN_SUCCEEDED_RESULT_KEY: request.run_succeeded}
         )
 
         self._add_final_metadata(request, handle, extra_content, edited_existing=edited_event_id is not None)

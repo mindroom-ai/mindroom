@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 from weakref import WeakValueDictionary
 
+from mindroom.agent_activity.models import now_ms
+from mindroom.agent_activity.recorder import ActivityContext, record_activity
 from mindroom.atomic_file import atomic_write_bytes_at, atomic_write_file_at
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.constants import primary_records_dir
@@ -248,7 +250,8 @@ class DelegationRecordOwner:
         delegation_id: str,
     ) -> DelegationRecordHandle:
         """Create an initial record and caller-scoped receipt before child execution."""
-        return await run_blocking_until_complete(
+        started = now_ms()
+        handle = await run_blocking_until_complete(
             partial(
                 self._start,
                 metadata,
@@ -256,6 +259,31 @@ class DelegationRecordOwner:
                 child_execution_identity=child_execution_identity,
                 delegation_id=delegation_id,
             ),
+        )
+
+        self._activity(handle.locator, "running", started)
+        return handle
+
+    def _activity(self, locator: DelegationRecordLocator, status: str, started: int) -> None:
+        child, caller = locator.child_execution_identity, locator.caller_execution_identity
+        if child is None:
+            return
+        record_activity(
+            self.config,
+            self.runtime_paths,
+            ActivityContext(
+                locator.child_agent_name,
+                child.requester_id,
+                child.room_id,
+                child.resolved_thread_id,
+                related_agents=(locator.caller_agent_name, child.recipient, *((caller.recipient,) if caller else ())),
+            ),
+            "delegation",
+            (locator.delegation_id,),
+            "running" if status == "running" else "completed" if status == "completed" else "failed",
+            "Delegated agent run",
+            timestamp_ms=started,
+            raw_status=status,
         )
 
     async def reopen(self, locator: DelegationRecordLocator) -> DelegationRecordHandle:
@@ -284,7 +312,7 @@ class DelegationRecordOwner:
         usage: object | None = None,
     ) -> None:
         """Settle one record; a record that is already settled keeps its first outcome."""
-        await run_blocking_until_complete(
+        outcome = await run_blocking_until_complete(
             partial(
                 self._finish,
                 handle,
@@ -294,6 +322,14 @@ class DelegationRecordOwner:
                 usage=usage,
             ),
         )
+
+        if outcome is not None:
+            started, stored_status = outcome
+            try:
+                started_ms = int(datetime.fromisoformat(started).timestamp() * 1000)
+            except (TypeError, ValueError):
+                started_ms = now_ms()
+            self._activity(handle.locator, stored_status, started_ms)
 
     def _start(
         self,
@@ -424,7 +460,7 @@ class DelegationRecordOwner:
         output: object | None,
         error: object | None,
         usage: object | None,
-    ) -> None:
+    ) -> tuple[str, str] | None:
         if status not in TERMINAL_CHILD_STATUSES:
             msg = f"Invalid delegation terminal status: {status}"
             raise ValueError(msg)
@@ -432,7 +468,7 @@ class DelegationRecordOwner:
         with _record_lock(handle):
             state = _load_state(handle)
             if isinstance(state, WorkspaceOnlyRecord):
-                return
+                return None
             line = b""
             artifacts: dict[str, bytes] = {}
             # The first terminal outcome stands, so a later finish, even with another status, only refreshes exports.
@@ -457,6 +493,7 @@ class DelegationRecordOwner:
             _write_exports(handle, state, line, artifacts, final=True)
             if line:
                 _write_state(handle, state)
+            return str(state.run["started_at"]), str(state.run["status"])
 
     def _resolve_handle(self, locator: DelegationRecordLocator) -> DelegationRecordHandle:
         delegation_id = _validated_id(locator.delegation_id)

@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
-from contextlib import asynccontextmanager, contextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from contextvars import ContextVar, copy_context
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -20,6 +20,15 @@ from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from mindroom.agent_activity.classify import native_tool_reported_error
+from mindroom.agent_activity.models import now_ms
+from mindroom.agent_activity.recorder import (
+    ActivityContext,
+    activity_enabled,
+    current_tool_activity_key,
+    record_activity,
+    tool_activity_scope,
+)
 from mindroom.ai_policy import (
     agent_ai_policy_scope,
     refresh_active_ai_policy_scope,
@@ -62,6 +71,7 @@ from mindroom.tool_system.context_scope import get_detached_requester_context, g
 from mindroom.tool_system.declarations import is_ai_service_tool
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.progress import tool_progress_through
+from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import (
     current_execution_identity,
     current_plugins,
@@ -75,9 +85,12 @@ from mindroom.tool_system.tool_environment import (
     collected_tool_environment,
 )
 from mindroom.tool_system.tool_function import (
+    NATIVE_TOOL_FAILURE,
     ToolOutcome,
     ToolValue,
     check_turn_restrictions,
+    is_output_error_receipt,
+    observe_raw_tool_result,
     turn_restrictions_refusal,
 )
 from mindroom.tool_system.worker_proxy_client import to_json_compatible
@@ -710,6 +723,76 @@ class _ToolBridgeTiming:
         )
 
 
+def _answered_activity_diagnostic(result: object) -> str | None:
+    observed = result.content if isinstance(result, ToolValue) else result
+    with suppress(RecursionError):
+        if is_oauth_connection_required_result(observed):
+            return "OAuth connection required"
+    if result is NATIVE_TOOL_FAILURE or _answered_failure(result):
+        return "Tool reported an error"
+    if is_output_error_receipt(observed):
+        return "Tool output file error"
+    return None
+
+
+def _native_activity_failure(function: ToolFunction, result: object) -> bool:
+    tool = function.builtin_origin or (function.registered_toolkit, function.name)
+    return native_tool_reported_error(
+        tool,
+        result.content if isinstance(result, ToolValue) else result,
+        is_builtin=tool[0] is not None and tool[0] in builtin_tool_registry().entries,
+        registered_toolkit=function.registered_toolkit,
+        failure_type=function.audit_failure_type,
+    )
+
+
+def _record_activity_answer(
+    resolved: _ResolvedToolContext,
+    function: ToolFunction,
+    args: dict[str, Any],
+    timing: ToolCallTiming,
+    timestamp_ms: int,
+    *,
+    result: _ToolHookResult = None,
+    error: BaseException | None = None,
+    native_diagnostic: str | None = None,
+) -> None:
+    identity, key = resolved.execution_identity, current_tool_activity_key()
+    if identity is None or key is None:
+        return
+    tool = function.builtin_origin or (function.registered_toolkit, function.name)
+    is_builtin = tool[0] is not None and tool[0] in builtin_tool_registry().entries
+    diagnostic = (
+        type(error).__name__ if error is not None else native_diagnostic or _answered_activity_diagnostic(result)
+    )
+    # A call's room and event identify the invocation, not what the tool accessed. None of its arguments or
+    # returned text can be assumed visible to that room's members, even after redaction.
+    action = args.get("method" if tool[1] == "custom_api_request" else "action")
+    record_activity(
+        resolved.config,
+        resolved.runtime_paths,
+        ActivityContext(
+            identity.agent_name,
+            identity.requester_id,
+            identity.room_id,
+            resolved.thread_id,
+            resolved.reply_to_event_id,
+            (identity.recipient,),
+        ),
+        "tool",
+        key,
+        "failed" if diagnostic is not None else "completed",
+        "Tool call failed" if diagnostic is not None else "Tool call completed",
+        tool_name=function.name,
+        canonical_tool_name=tool[1] if is_builtin else None,
+        tool_action=action if isinstance(action, str) else None,
+        error=diagnostic,
+        duration_ms=round(timing.result_ready_ms),
+        timestamp_ms=timestamp_ms,
+        raw_status="interrupted" if isinstance(error, asyncio.CancelledError) else None,
+    )
+
+
 def _record_answer(
     tool_name: str,
     args: dict[str, Any],
@@ -906,8 +989,20 @@ async def _execute_bridge(  # noqa: C901, PLR0915
             timing.after_hooks_ms = elapsed_ms_since(after_hooks_started_at, clock=time.perf_counter, ndigits=2)
         timing.emit_finish(ready, tool_name=tool_name, agent_name=resolved_context.agent_name, outcome=outcome)
 
+    started_ms = now_ms()
+    native_diagnostic: str | None = None
+
     async def answer(result: _ToolHookResult, outcome: str) -> _ToolHookResult:
         ready = timing.result_ready()
+        _record_activity_answer(
+            resolved_context,
+            function,
+            args,
+            ready,
+            started_ms,
+            result=result,
+            native_diagnostic=native_diagnostic,
+        )
         _record_answer(tool_name, args, result, ready, resolved_context)
         await finish(outcome, ready, result=_observed(result))
         return result
@@ -969,13 +1064,27 @@ async def _execute_bridge(  # noqa: C901, PLR0915
         job_checkpoint()
         check_current_execution_authority(arguments=args)
     except BaseException as stopped:
-        await finish("blocked_before_body", timing.result_ready(), error=stopped, blocked=True)
+        ready = timing.result_ready()
+        _record_activity_answer(resolved_context, function, args, ready, started_ms, error=stopped)
+        await finish("blocked_before_body", ready, error=stopped, blocked=True)
         raise
 
     # The broker puts its token in the proxy URL's username; its other environment values are not credentials.
     broker_token = urlsplit(broker_env.values.get("HTTPS_PROXY") or "").username
     masked_text = _given_secret_masker(given, broker_token=broker_token)
-    masked = _without_given_secrets(func, masked_text, mask_structured=bool(given))
+
+    track_activity = current_tool_activity_key() is not None
+    raw_observed = False
+
+    def observe_native_failure(result: object) -> None:
+        nonlocal native_diagnostic, raw_observed
+        if track_activity and native_diagnostic is None:
+            native_diagnostic = _answered_activity_diagnostic(result)
+            if native_diagnostic is None and not raw_observed and _native_activity_failure(function, result):
+                native_diagnostic = "Tool reported an error"
+        raw_observed = True
+
+    masked = _without_given_secrets(func, masked_text, mask_structured=bool(given), observe=observe_native_failure)
 
     async def tool(**kwargs: Any) -> _ToolHookResult:  # noqa: ANN401 - the tool's own arguments
         live, agent_name = resolved_context.current_config, resolved_context.agent_name
@@ -988,7 +1097,8 @@ async def _execute_bridge(  # noqa: C901, PLR0915
                 _require_live_ai_tool_policy(resolved_context, registered_toolkit, config, live)
             if (refusal := restriction_refusal(kwargs)) is not None:
                 return refusal
-            return await masked(**kwargs)
+            with observe_raw_tool_result(observe_native_failure if track_activity else None):
+                return await masked(**kwargs)
 
     # The result-transform hooks check the masked result outside the call's environment, and the record gets what
     # they leave.
@@ -1007,6 +1117,14 @@ async def _execute_bridge(  # noqa: C901, PLR0915
     except BaseException as error:
         timing.tool_body_ms = elapsed_ms_since(tool_body_started_at, clock=time.perf_counter, ndigits=2)
         ready = timing.result_ready()
+        _record_activity_answer(
+            resolved_context,
+            function,
+            args,
+            ready,
+            started_ms,
+            error=error,
+        )
         _record_failure(tool_name, args, error, ready, resolved_context, text_mask=masked_text)
         await finish("error", ready, error=error)
         raise
@@ -1175,6 +1293,7 @@ def _without_given_secrets(
     masked_text: Callable[[str], str],
     *,
     mask_structured: bool,
+    observe: Callable[[object], None],
 ) -> Callable[..., Awaitable[_ToolHookResult]]:
     """Mask the conversation's secrets and issued tokens in what the tool shows, even across replies.
 
@@ -1195,6 +1314,7 @@ def _without_given_secrets(
             if redacted != text:
                 raise RuntimeError(redacted) from None
             raise
+        observe(result)
         return _mask_tool_result(result, masked_text, mask_structured=mask_structured)
 
     return without_given_secrets
@@ -1299,6 +1419,8 @@ def build_tool_hook_middleware(
     runtime_paths: RuntimePaths,
     origin: BackgroundScriptToolOrigin | None = None,
     approval_gate: _ToolApprovalGate | None = None,
+    *,
+    record_activity: bool = True,
 ) -> ToolMiddleware:
     """Return the tool-call policy as the middleware around every tool call, in the loop and outside it.
 
@@ -1310,7 +1432,7 @@ def build_tool_hook_middleware(
     ``refused_by="plugin_hook"``. A background script's call passes its ``origin`` and the ``approval_gate`` that asks
     its requester; a call its requester denied returns a failed ``ToolOutcome`` with the denial's reason,
     ``refused_by="approval"``, without running. A call that may run collects its environment hooks once, and the shell
-    commands it runs, locally or in a worker, get what they set.
+    commands it runs, locally or in a worker, get what they set. Gate-only callers can opt out of activity recording.
     """
 
     async def middleware(call: ToolCall, call_next: ToolNext) -> object:
@@ -1329,7 +1451,15 @@ def build_tool_hook_middleware(
                 runtime_paths=runtime_paths,
                 origin=origin,
             )
-            with custom_event_scope(resolved.hooks, resolved.custom_event_context_kwargs):
+            key = None
+            if record_activity and resolved.room_id and activity_enabled(resolved.runtime_paths):
+                key = (
+                    resolved.agent_name or "",
+                    resolved.room_id,
+                    call.context.run_id,
+                    (origin.call_id if origin is not None else call.context.call_id) or uuid4().hex,
+                )
+            with tool_activity_scope(key), custom_event_scope(resolved.hooks, resolved.custom_event_context_kwargs):
                 return await _execute_bridge(function, run, args, resolved, config, approval_gate, timing)
 
     return middleware
