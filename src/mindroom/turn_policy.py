@@ -23,7 +23,7 @@ from mindroom.entity_resolution import entity_identity_registry
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.room_claims import COMMAND_CLAIM_PURPOSE
 from mindroom.managed_room_notice import managed_room_notice, responder_display_names
-from mindroom.matrix.room_membership import cached_joined_member_ids
+from mindroom.matrix.room_membership import cached_joined_member_ids, room_membership_is_complete
 from mindroom.matrix.rooms import is_dm_room
 from mindroom.mid_turn import MidTurnMode
 from mindroom.responder_availability import filter_materializable_responders
@@ -38,6 +38,7 @@ from mindroom.teams.formation import (
     decide_team_formation,
     resolve_configured_team,
     resolve_live_shared_agent_names,
+    resolve_team_materializable_agent_names,
 )
 from mindroom.teams.spec import TeamMode
 from mindroom.thread_utils import (
@@ -289,6 +290,44 @@ class TurnPolicy:
         if self._filter_materializable_responders(candidates.pending, availability):
             raise ReplyMembershipPendingError
         return self._filter_materializable_responders(candidates.allowed, availability)
+
+    def possible_reply_members(self, room: nio.MatrixRoom, requester_id: str) -> tuple[str, ...]:
+        """Return this bot's possible reply participants, or no members if eligibility is unresolved."""
+        config, paths = self.deps.runtime.config, self.deps.runtime_paths
+        if (
+            not room_membership_is_complete(room)
+            and configured_responder_entities_for_room(room, config, paths) is None
+        ):
+            return ()
+        candidates = self._classify_candidates(room, requester_id)
+        if self.deps.matrix_id not in candidates.allowed:
+            return ()
+        availability = self._responder_availability()
+        if self.deps.agent_name in config.teams:
+            action = self._configured_team_response_action(availability)
+            return (
+                action.form_team.eligible_member_names
+                if action is not None and action.kind == "team" and action.form_team is not None
+                else ()
+            )
+
+        # Before seeing the transcript, an explicit ad hoc team is possible, including on-demand private members.
+        materializable = (
+            resolve_team_materializable_agent_names(
+                config,
+                availability.materializable_agent_names,
+                allow_direct_private_agents=True,
+            )
+            or set()
+        )
+        registry = entity_identity_registry(config, paths)
+        if any(registry.entity_name_or_username(responder) in materializable for responder in candidates.pending):
+            return ()
+        return tuple(
+            name
+            for responder in candidates.allowed
+            if (name := registry.entity_name_or_username(responder)) in materializable
+        )
 
     def resolve_routed_team(self, members: list[MatrixID], responder_pool: list[MatrixID]) -> TeamResolution:
         """Resolve a steward-selected team of shared agents; inferred membership is not an explicit mention."""

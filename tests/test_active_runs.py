@@ -16,6 +16,7 @@ from mindroom.active_runs import _CURRENT_LEASE, ActiveRunPublisher, pause_curre
 from mindroom.agent_cli.cli_approval_waits import CliApprovalWaits, CliWaiters
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.coalescing.ingress_lanes import IngressRetryError
+from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.participation import ParticipationConfig
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.dispatch_handoff import PreparedIngress
@@ -58,6 +59,8 @@ from tests.support.turn_deps import unwrap_extracted_collaborator
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from pathlib import Path
+
+    from mindroom.turn_policy import TurnPolicy
 
 
 class _FakeClient:
@@ -735,6 +738,7 @@ async def _admit_voice(
     may_be_for_me: bool = True,
     can_publish_active_run: Callable[[str], bool] | None = None,
     response_runner: ResponseRunner | None = None,
+    turn_policy: TurnPolicy | None = None,
 ) -> asyncio.Task[object]:
     config = response_runner.deps.runtime.config if response_runner is not None else _config(tmp_path)
     config.voice.enabled = voice_enabled
@@ -764,16 +768,10 @@ async def _admit_voice(
         matrix_id=MatrixID.parse("@bot:localhost"),
         resolver=cast("Any", resolver),
         response_runner=response_runner
-        or cast(
-            "Any",
-            SimpleNamespace(
-                lifecycle_coordinator=ResponseLifecycleCoordinator(),
-                allows_pre_final_progress=lambda _envelope, _members: True,
-            ),
-        ),
+        or cast("Any", SimpleNamespace(lifecycle_coordinator=ResponseLifecycleCoordinator())),
         delivery_gateway=cast("Any", SimpleNamespace()),
         readiness=cast("Any", readiness),
-        turn_policy=cast("Any", SimpleNamespace(not_for_this_agent=lambda *_a: not may_be_for_me)),
+        turn_policy=turn_policy or cast("Any", SimpleNamespace(not_for_this_agent=lambda *_a: not may_be_for_me)),
         room_send_guard=lambda _room_id: nullcontext(),
         active_runs=active_runs,
         **extra_deps,
@@ -916,30 +914,56 @@ async def test_voice_ingress_active_run_tracking_handoff_and_immediate_clear(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("protected", [False, True], ids=["ordinary", "protected-candidate"])
-async def test_voice_ingress_working_depends_on_possible_reply_participants(tmp_path: Path, *, protected: bool) -> None:
-    """A hosted team can depend on protected memory even if the voice ingress bot's own memory is ordinary."""
-    runner, client, publisher = _runner_with_publisher(tmp_path / "bot")
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("candidate", ["ordinary", "reachable", "other-room", "denied", "unresolved", "delegated"])
+async def test_voice_ingress_working_depends_on_possible_reply_participants(tmp_path: Path, candidate: str) -> None:
+    """Working depends on who can contribute in this room, not every installed provider."""
+    bot = _bot(tmp_path / "bot")
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    policy = unwrap_extracted_collaborator(bot._turn_policy)
+    client = _FakeClient()
+    publisher = ActiveRunPublisher(get_client=lambda: client, user_id=bot.matrix_id.full_id)
     config = runner.deps.runtime.config
-    async with memory_turn(tmp_path / "provider", requires_delivery_authorization=protected) as fixture:
+    show_working = candidate in {"ordinary", "other-room", "denied"}
+    async with memory_turn(tmp_path / "provider", requires_delivery_authorization=candidate != "ordinary") as fixture:
         config.plugins = fixture.config.plugins
-        config.agents["helper"] = fixture.config.agents["helper"].model_copy(update={"memory_backend": "plugin:notes"})
+        config.agents["general"].access = ResponderAccessConfig(users=["@user:localhost"])
+        helper = fixture.config.agents["helper"]
+        helper.memory_backend = "plugin:notes"
+        helper.rooms = ["!elsewhere:localhost" if candidate in {"other-room", "delegated"} else "!room:localhost"]
+        helper.access = ResponderAccessConfig(
+            current_room_members=candidate == "unresolved",
+            members_of_rooms=[],
+            users=[]
+            if candidate == "unresolved"
+            else ["@other:localhost" if candidate == "denied" else "@user:localhost"],
+        )
+        config.agents["helper"] = helper
+        if candidate == "delegated":
+            config.agents["general"].tools = ["delegate"]
+            config.agents["general"].delegate_to = ["helper"]
         persist_entity_accounts(config, runner.deps.runtime_paths)
         async with bound_memory_plugins(config, runner.deps.runtime_paths) as serving:
             publish_plugins(serving.generation)
             started, release, prepare = _gated_voice_prepare()
-            task = await _admit_voice(tmp_path, active_runs=publisher, prepare_impl=prepare, response_runner=runner)
+            task = await _admit_voice(
+                tmp_path,
+                active_runs=publisher,
+                prepare_impl=prepare,
+                response_runner=runner,
+                turn_policy=policy,
+            )
             try:
                 await started.wait()
                 assert publisher.active_thread_ids_for_room("!room:localhost") == (
-                    frozenset() if protected else frozenset({"$root"})
+                    frozenset({"$root"}) if show_working else frozenset()
                 )
-                if not protected:
+                if show_working:
                     await _wait_for_puts(client, 1)
                 release.set()
                 await task
-                assert bool(publisher._pending_releases) != protected
-                assert bool(client.puts) != protected
+                assert bool(publisher._pending_releases) == show_working
+                assert bool(client.puts) == show_working
             finally:
                 publisher.cancel()
                 release.set()

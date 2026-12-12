@@ -11632,6 +11632,7 @@ visibility = [
 path = "mindroom.voice.ingress"
 depends_on = [
     "mindroom.ai_policy",
+    "mindroom.config.resolution",
     "mindroom.delivery_gateway",
     "mindroom.matrix.guarded_rooms",
     "mindroom.constants",
@@ -12374,9 +12375,14 @@ expose = [
 from = ["mindroom.teams.formation"]
 
 [[interfaces]]
-expose = ["not_materializable_team_agents_message", "resolve_team_materializable_agent_names"]
+expose = ["not_materializable_team_agents_message"]
 from = ["mindroom.teams.formation"]
 visibility = ["mindroom.teams"]
+
+[[interfaces]]
+expose = ["resolve_team_materializable_agent_names"]
+from = ["mindroom.teams.formation"]
+visibility = ["mindroom.teams", "mindroom.turn_policy"]
 
 [[interfaces]]
 expose = ["strip_team_display"]

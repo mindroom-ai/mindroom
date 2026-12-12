@@ -13,6 +13,7 @@ from mindroom.coalescing.batch import PendingEvent, requester_coalescing_key
 from mindroom.coalescing.cleanup import ReadyPendingEvent
 from mindroom.coalescing.ingress_lanes import IngressRetryError
 from mindroom.coalescing.policy import submission_marker_from_source
+from mindroom.config.resolution import memory_plugin_selectors
 from mindroom.constants import VOICE_RAW_AUDIO_FALLBACK_KEY, VOICE_STT_POLICY_BLOCKED_MESSAGE
 from mindroom.delivery_gateway import SendTextRequest
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
@@ -128,6 +129,21 @@ class VoiceIngress:
         )
         return TurnDispatchOutcome.DEFERRED
 
+    def _allows_transcription_progress(
+        self,
+        room: nio.MatrixRoom,
+        event: AudioMessageEvent,
+        facts: IngressFacts,
+        target: MessageTarget,
+    ) -> bool:
+        if not memory_plugin_selectors(self.deps.runtime.config):
+            return True
+        members = self.deps.turn_policy.possible_reply_members(room, facts.run_requester_id)
+        return bool(members) and self.deps.response_runner.allows_pre_final_progress(
+            self.deps.resolver.build_envelope(event=event, facts=facts, target=target),
+            members,
+        )
+
     async def _ready_voice_event(
         self,
         *,
@@ -150,11 +166,7 @@ class VoiceIngress:
                     and not already_prepared
                     and config.voice.enabled
                     and self.deps.can_publish_active_run(room.room_id)
-                    # Until transcription and routing, even an agent with ordinary memory may host a protected team.
-                    and self.deps.response_runner.allows_pre_final_progress(
-                        self.deps.resolver.build_envelope(event=event, facts=facts, target=voice_target),
-                        tuple(config.agents),
-                    )
+                    and self._allows_transcription_progress(room, event, facts, voice_target)
                 )
                 else nullcontext()
             )
