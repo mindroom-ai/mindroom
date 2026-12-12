@@ -6174,6 +6174,7 @@ depends_on = [
     "mindroom.entity_resolution",
     "mindroom.matrix.agent_authored",
     "mindroom.matrix.client_room_admin",
+    "mindroom.matrix.event_types",
     "mindroom.matrix.provenance",
     "mindroom.scheduling.tasks",
     "mindroom.thread_workflow",
