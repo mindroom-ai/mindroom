@@ -502,7 +502,6 @@ async def test_offered_computer_selector_preserves_literal_null_words(
         ("browser_read", {"action": "tabs", "target": "desktop"}),
         ("browser_read", {"action": "tabs", "target": 1}),
         ("browser_control", {"action": "open", "computer": "Office"}),
-        ("browser_control", {"action": "open", "computer": "Office", "target": "host"}),
     ],
 )
 def test_computer_targeted_tools_do_not_offer_timed_grants(
@@ -517,49 +516,19 @@ def test_computer_targeted_tools_do_not_offer_timed_grants(
         assert grant_operation(config, tool_name, arguments, tools=tools, toolkit_name=toolkit) is None
 
 
-@pytest.mark.parametrize("location", ["agent", "defaults", "personal_template", "personal_user"])
-def test_browser_defaulting_to_desktop_does_not_offer_timed_grants(tmp_path: Path, location: str) -> None:
-    """Any authored desktop default blocks grants when the call omits its target, not for explicit host calls."""
-    tools = [{"browser": {"default_target": "desktop"}}]
-    data = {
-        "agent": {"agents": {"computer": {"display_name": "Computer", "tools": tools}}},
-        "defaults": {"defaults": {"tools": tools}},
-        "personal_template": {"personal_agents": {"computer": {"agent": {"display_name": "Computer", "tools": tools}}}},
-        "personal_user": {
-            "personal_agents": {
-                "computer": {"agent": {"display_name": "Computer"}, "users": {_USER: {"tools": tools}}},
-            },
-        },
-    }[location]
-    config = validate_config_with_runtime(
-        {"models": {"default": {"provider": "openai", "id": "test-model"}}, **data},
-        test_runtime_paths(tmp_path),
-    )
-    registry = builtin_tool_registry()
-    assert grant_operation(config, "browser_read", {"action": "tabs"}, tools=registry, toolkit_name="browser") is None
-    operation = grant_operation(
-        config,
-        "browser_read",
-        {"action": "tabs", "target": "host"},
-        tools=registry,
-        toolkit_name="browser",
-    )
-    assert isinstance(operation, ApprovalOperation)
-
-
-@pytest.mark.parametrize("target", [None, "host", " HOST "])
-def test_host_browser_keeps_action_scoped_timed_grants(tmp_path: Path, target: str | None) -> None:
-    """Omitted and explicit host targets still get the existing action-specific operation binding."""
+@pytest.mark.parametrize(("tool_name", "action"), [("browser_read", "tabs"), ("browser_control", "open")])
+def test_browser_timed_grants_require_explicit_host(tmp_path: Path, tool_name: str, action: str) -> None:
+    """A browser call without a target may use a desktop default set outside the authored config."""
     config = validate_config_with_runtime({"defaults": {"tools": ["browser"]}}, test_runtime_paths(tmp_path))
-    arguments: dict[str, object] = {"action": "tabs"}
-    if target is not None:
-        arguments["target"] = target
-    operation = grant_operation(
-        config,
-        "browser_read",
-        arguments,
-        tools=builtin_tool_registry(),
-        toolkit_name="browser",
-    )
-    assert isinstance(operation, ApprovalOperation)
-    assert (operation.mcp_server_id, operation.mcp_tool_name) == ("browser", "tabs")
+    registry = builtin_tool_registry()
+
+    def operation(**routing: object) -> ApprovalOperation | None:
+        return grant_operation(config, tool_name, {"action": action, **routing}, tools=registry, toolkit_name="browser")
+
+    assert operation() is None
+    assert operation(target=None) is None
+    assert operation(target="host", computer="Office") is None
+    host = operation(target="host")
+    assert isinstance(host, ApprovalOperation)
+    assert (host.mcp_server_id, host.mcp_tool_name) == ("browser", action)
+    assert operation(target=" HOST ", computer=None) == host

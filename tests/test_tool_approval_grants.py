@@ -1008,9 +1008,10 @@ def test_action_dispatched_grant_operation_binds_to_action(
     """Timed grants for unified action-dispatched tools must be scoped per action."""
     config = Config()
     registry = builtin_tool_registry()
+    routing = {"target": "host"} if toolkit_name == "browser" else {}
 
-    def operation(arguments: dict[str, object]) -> ApprovalOperation | None:
-        return grant_operation(config, tool_name, arguments, tools=registry, toolkit_name=toolkit_name)
+    def operation(arguments: dict[str, object], toolkit: str | None = toolkit_name) -> ApprovalOperation | None:
+        return grant_operation(config, tool_name, {**arguments, **routing}, tools=registry, toolkit_name=toolkit)
 
     ops = [operation({"action": action}) for action in actions]
     assert all(op is not None for op in ops)
@@ -1018,7 +1019,7 @@ def test_action_dispatched_grant_operation_binds_to_action(
     assert ops[0] is not None
     assert ops[0].mcp_server_id == (toolkit_name or tool_name)
     assert ops[0].mcp_tool_name == actions[0]
-    other = grant_operation(config, tool_name, {"action": actions[0]}, tools=registry, toolkit_name="other_toolkit")
+    other = operation({"action": actions[0]}, "other_toolkit")
     if toolkit_name is None:
         assert other == ops[0]
     else:
@@ -1059,11 +1060,14 @@ def test_action_dispatched_scheduled_calls_never_offer_any_arguments(
     from mindroom.approval.tool_approval import scheduled_call_offers_any_arguments  # noqa: PLC0415
 
     config = Config.model_validate({"tool_approval": {"scheduled_any_arguments": True}})
+    arguments = {"action": action}
+    if toolkit_name == "browser":
+        arguments["target"] = "host"
     assert (
         scheduled_call_offers_any_arguments(
             config,
             tool_name,
-            {"action": action},
+            arguments,
             requester_id="@alice:example.org",
             approver_id="@alice:example.org",
             authored_confirmation=False,
@@ -5819,21 +5823,21 @@ def test_preset_and_alias_toolkits_preserve_action_scoped_grant_operations() -> 
     open_preset = grant_operation(
         config,
         "browser_control",
-        {"action": "open"},
+        {"action": "open", "target": "host"},
         tools=registry,
         toolkit_name="openclaw_compat",
     )
     close_preset = grant_operation(
         config,
         "browser_control",
-        {"action": "close"},
+        {"action": "close", "target": "host"},
         tools=registry,
         toolkit_name="openclaw_compat",
     )
     open_direct = grant_operation(
         config,
         "browser_control",
-        {"action": "open"},
+        {"action": "open", "target": "host"},
         tools=registry,
         toolkit_name="browser",
     )
@@ -5850,14 +5854,14 @@ def test_preset_and_alias_toolkits_preserve_action_scoped_grant_operations() -> 
     tabs_preset = grant_operation(
         config,
         "browser_read",
-        {"action": "tabs"},
+        {"action": "tabs", "target": "host"},
         tools=registry,
         toolkit_name="openclaw_compat",
     )
     shot_preset = grant_operation(
         config,
         "browser_read",
-        {"action": "screenshot"},
+        {"action": "screenshot", "target": "host"},
         tools=registry,
         toolkit_name="openclaw_compat",
     )

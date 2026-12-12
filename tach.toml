@@ -21621,8 +21621,6 @@ depends_on = ["mindroom.logging_config"]
 path = "mindroom.tool_approval_grants"
 depends_on = [
     "mindroom.browser.call_limit",
-    "mindroom.config.authored_overrides",
-    "mindroom.config.models",
     "mindroom.config.tool_aliases",
     "mindroom.mcp.config",
     "mindroom.reactive_triggers.authoring",
