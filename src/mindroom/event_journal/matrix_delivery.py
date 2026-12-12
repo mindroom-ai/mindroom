@@ -18,7 +18,7 @@ from weakref import WeakValueDictionary
 
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.event_journal.models import UnreadableMatrixDelivery
-from mindroom.event_journal.outbox import WITHHELD_RESULT_KEY
+from mindroom.event_journal.outbox import MATRIX_RECEIPT_RESULT_KEY, WITHHELD_RESULT_KEY
 from mindroom.logging_config import get_logger
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
@@ -607,6 +607,9 @@ class MatrixDeliveryWorker:
             return _FlushOutcome(event_id=claimed.acknowledged_event_id)
         if cancellation.stopping():
             return _FlushOutcome(event_id=None)
+        receipt = (claimed.result or {}).get(MATRIX_RECEIPT_RESULT_KEY)
+        if isinstance(receipt, str):
+            return await self._acknowledge(claimed, receipt)
         if claimed.membership_epoch != await self.store.membership_epoch(claimed.room_id):
             return await self._reconcile_stale_delivery(claimed)
         return await self._flush_current_delivery(claimed, cancellation)
@@ -677,7 +680,7 @@ class MatrixDeliveryWorker:
         except ReconcileDeliveryError as error:
             reason = str(error) if error.withheld else None
             if reason is not None:
-                await self.store.record_withheld_matrix_delivery(claimed, reason=reason)
+                reason = await self.store.record_matrix_delivery_result(claimed, key=WITHHELD_RESULT_KEY, value=reason)
             return await self._reconcile_blocked_send(claimed, withheld_reason=reason)
         except PermanentDeliveryError as error:
             return await self._record_permanent_failure(claimed, error)
@@ -726,6 +729,19 @@ class MatrixDeliveryWorker:
         record end up naming different events even though the acknowledgement
         itself was guarded.
         """
+        if (
+            self.observe_delivered is not None
+            and claimed.needs_delivery_projections
+            and claimed.reply_row is not None
+            and claimed.reply_row.requires_memory_authorization
+            and MATRIX_RECEIPT_RESULT_KEY not in (claimed.result or {})
+        ):
+            # A failed projection GET must not turn a known acceptance back into a send.
+            event_id = await self.store.record_matrix_delivery_result(
+                claimed,
+                key=MATRIX_RECEIPT_RESULT_KEY,
+                value=event_id,
+            )
         delivered_projections = await self._delivered_projections(claimed, event_id)
         acknowledged = await self.store.acknowledge_matrix_delivery(
             delivery_id=claimed.delivery_id,

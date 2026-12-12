@@ -1919,14 +1919,18 @@ Implement `may_disclose` as your provider's policy, checking the current audienc
 The immutable context carries `selector`, `caller` (the responding agent or team), `members`, `sender_id`, `room_id`, `thread_id`, `turn_id`, the original `requester_id` and `origin`, and the full ordered `exposures` tuple, including repeats and references from other providers.
 An empty tuple still requires a decision; never put anything sensitive in a reference, since it can be [retained in plaintext](https://docs.mindroom.chat/architecture/matrix-event-journal-security/).
 Both state readers use the destination room: `query_room_state_events(event_type)` reads one type, and `query_room_state_snapshot(event_types)` reads the types together.
-Both return `None` if the requested state is unavailable or incomplete, not an empty result.
+Both return `None` for incomplete snapshots or Matrix error responses, not an empty result.
+Transport exceptions propagate to the authorizer; an unhandled transport failure leaves delivery pending.
 A check is not atomic with delivery.
 Return `None` to allow the attempt, raise `MemoryPolicyError()` to permanently withhold the write, or raise `MemoryBackendUnavailableError()` to leave it pending without rerunning the turn.
 Each attempt uses the currently serving instance of the saved selector, even after reload or restart; don't cache allow decisions across attempts.
 
 These replies show typing but no previews or approval cards, still require tool consent, and support only one inline text answer or replacement.
 Use one protected selector across all contributing agents; configured team memory selection rules still apply.
-Voice and other non-Matrix replies are outside this contract.
+Interactive choices use numbered answers rather than reaction buttons, and the reply does not trigger a separate title or tag update.
+Already delivered answers remain part of ordinary conversation history.
+Listening turns and detached work without a bound Matrix reply cannot contribute protected memory to a Matrix answer; voice and other non-Matrix replies are outside this contract.
+If a device or encryption change makes a safe resend impossible, a reply with no confirmed delivery can remain pending without being sent again.
 Before opting in, upgrade every process that can resume approvals or send queued replies, then drain affected work or retire it without sending.
 Keep compatible authorization for outstanding replies, and drain or retire protected work before rolling back to a binary that cannot enforce it.
 

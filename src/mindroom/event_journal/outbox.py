@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from .backend import Row, Transaction
 
 __all__ = [
+    "MATRIX_RECEIPT_RESULT_KEY",
     "RUN_SUCCEEDED_RESULT_KEY",
     "WITHHELD_RESULT_KEY",
     "acknowledge",
@@ -55,9 +56,9 @@ __all__ = [
     "load",
     "materialize_intent",
     "matrix_delivery_payload",
+    "record_delivery_result",
     "record_matrix_delivery_device",
     "record_permanent_failure",
-    "record_withheld_delivery",
     "retire",
     "retire_unattempted_intent",
     "turn_ownership",
@@ -68,6 +69,7 @@ __all__ = [
 # The recorded model outcome and the delivery's visible shape are separate facts.
 RUN_SUCCEEDED_RESULT_KEY = "run_succeeded"
 WITHHELD_RESULT_KEY = "withheld_reason"
+MATRIX_RECEIPT_RESULT_KEY = "matrix_receipt_event_id"
 
 _OUTBOX_COLUMNS = """
     delivery_id, stage, event_type, room_id, membership_epoch, thread_id, transaction_id,
@@ -504,27 +506,38 @@ def record_matrix_delivery_device(
     )
 
 
-def record_withheld_delivery(
+def record_delivery_result(
     transaction: Transaction,
     principal_id: str,
     delivery: MatrixDelivery,
     *,
-    reason: str,
-) -> None:
-    """Forbid another send without settling the still-unknown outcome of an earlier PUT."""
-    transaction.execute(
+    key: str,
+    value: str,
+) -> str:
+    """Keep the first receipt or denial alongside the current facts, not a stale sender's snapshot."""
+    identity = (principal_id, delivery.delivery_id, delivery.stage.value)
+    row = transaction.fetchone(
         """
-        UPDATE matrix_delivery_outbox SET result_json = ?
+        UPDATE matrix_delivery_outbox SET result_json = result_json
         WHERE principal_id = ? AND delivery_id = ? AND stage = ? AND attempted = 1
           AND acknowledged_event_id IS NULL AND retired = 0 AND permanent_failure_reason IS NULL
+          AND transaction_id = ? AND membership_epoch = ?
+        RETURNING delivery_id, result_json
         """,
-        (
-            _canonical_json({**(delivery.result or {}), WITHHELD_RESULT_KEY: reason}),
-            principal_id,
-            delivery.delivery_id,
-            delivery.stage.value,
-        ),
+        (*identity, delivery.transaction_id, delivery.membership_epoch),
     )
+    if row is None:
+        return value
+    result = _outbox_json_object(row, "result_json") or {}
+    recorded = result.get(key)
+    if isinstance(recorded, str):
+        return recorded
+    result[key] = value
+    transaction.execute(
+        "UPDATE matrix_delivery_outbox SET result_json = ? WHERE principal_id = ? AND delivery_id = ? AND stage = ?",
+        (_canonical_json(result), *identity),
+    )
+    return value
 
 
 def acknowledge(

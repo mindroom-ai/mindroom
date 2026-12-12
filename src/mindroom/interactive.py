@@ -343,12 +343,21 @@ def _with_distinct_emojis(options: list[dict[str, str]]) -> list[dict[str, str]]
     return options
 
 
-def _render_question_text(question: str, options: list[dict[str, str]], *, include_instruction: bool) -> str:
+def _render_question_text(
+    question: str,
+    options: list[dict[str, str]],
+    *,
+    include_instruction: bool,
+    numbered_only: bool,
+) -> str:
     """Render one interactive question as display text."""
-    option_lines = [f"{i}. {opt['emoji']} {opt['label']}" for i, opt in enumerate(options, 1)]
+    option_lines = [
+        f"{i}. {opt['label']}" if numbered_only else f"{i}. {opt['emoji']} {opt['label']}"
+        for i, opt in enumerate(options, 1)
+    ]
     parts = [question, "", *option_lines]
     if include_instruction:
-        parts.extend(["", _INSTRUCTION_TEXT])
+        parts.extend(["", "Type the number to respond." if numbered_only else _INSTRUCTION_TEXT])
     return "\n".join(parts)
 
 
@@ -478,6 +487,7 @@ def parse_and_format_interactive(
     extract_mapping: bool = False,
     *,
     warn_unparsed: bool = True,
+    numbered_only: bool = False,
 ) -> _InteractiveResponse:
     """Parse and format interactive content from response text.
 
@@ -489,6 +499,7 @@ def parse_and_format_interactive(
     Args:
         response_text: The response text containing interactive JSON
         extract_mapping: Whether to extract option mapping and return options list
+        numbered_only: Whether to omit emoji choices and accept only numeric responses.
         warn_unparsed: Whether to log interactive-looking blocks the parser could not use.
             Pass False for text that is still streaming, where a block that has not closed yet is not malformed.
 
@@ -518,9 +529,10 @@ def parse_and_format_interactive(
             emoji_char = opt["emoji"]
             label = opt["label"]
             value = opt["value"]
-            option_map[emoji_char] = value
+            if not numbered_only:
+                option_map[emoji_char] = value
+                option_labels[emoji_char] = label
             option_map[str(i)] = value
-            option_labels[emoji_char] = label
             option_labels[str(i)] = label
 
     interactive_metadata = InteractiveMetadata._from_parts(
@@ -537,6 +549,7 @@ def parse_and_format_interactive(
                 question,
                 options,
                 include_instruction=not extract_mapping or interactive_metadata is not None,
+                numbered_only=numbered_only,
             ),
         ),
     )
@@ -546,10 +559,22 @@ def parse_and_format_interactive(
             rendered.append((extra_match, ""))
             continue
         extra_question, extra_options = extra_payload
-        rendered.append((extra_match, _render_question_text(extra_question, extra_options, include_instruction=False)))
+        rendered.append(
+            (
+                extra_match,
+                _render_question_text(
+                    extra_question,
+                    extra_options,
+                    include_instruction=False,
+                    numbered_only=numbered_only,
+                ),
+            ),
+        )
     if len(matches) > 1:
         logger.warning(
-            "Multiple interactive blocks in one response; only the first gets reaction buttons",
+            "Multiple interactive blocks in one response; only the first accepts answers"
+            if numbered_only
+            else "Multiple interactive blocks in one response; only the first gets reaction buttons",
             block_count=len(matches),
         )
 

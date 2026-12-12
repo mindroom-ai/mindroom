@@ -89,7 +89,8 @@ Neither may leak the withheld content in a note, reopen the turn to produce an o
 Start with a single inline text FINAL on the durable Matrix reply path, including a protected replacement of an existing reply.
 Refuse protected output that needs a media upload, oversized sidecar, split continuations, background publication or another path that cannot carry the same obligation.
 Refuse before starting the alternate publisher; do not upload the content or send a preview instead.
-Reply mirrors and silent-run audit events are independent publishers and must not publish protected replies, even if FINAL was authorized.
+Reply mirrors, silent-run audit events, reaction buttons and immediate title or tag generation are independent publishers and must not publish protected replies, even if FINAL was authorized.
+Interactive prompts keep numbered choices inside FINAL.
 Buffering costs time to first text, and a missing or incompatible authorizer can keep delivery debt pending until it is restored or the write is retired without sending.
 This is a reply delivery contract for trusted deployed plugins, not a policy for voice, headless or any other channel, a constraint on arbitrary tool or plugin I/O, or a guarantee about model history, logs, previous replies or conversation writes.
 The provider still owns read and write policy, and its ledger describes contributions to this reply, not all data that ever reached the conversation.

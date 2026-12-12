@@ -1011,7 +1011,7 @@ class DeliveryGateway:
 
     async def _observe_delivered(self, claimed: MatrixDelivery, event_id: str) -> tuple[ProjectedEvent, ...]:
         """Return the target and result one delivered outbox row made visible."""
-        if claimed.edits_event_id is None and not claimed.has_interactive_prompt:
+        if not claimed.needs_delivery_projections:
             return ()
         projections: list[ProjectedEvent] = []
         if claimed.edits_event_id is not None:
@@ -2533,7 +2533,11 @@ class DeliveryGateway:
                 edited_event_id=edited_event_id,
             )
 
-        interactive_response = interactive.parse_and_format_interactive(draft.response_text, extract_mapping=True)
+        interactive_response = interactive.parse_and_format_interactive(
+            draft.response_text,
+            extract_mapping=True,
+            numbered_only=request.identity._memory_reply_binding is not None,
+        )
         canonical = handle.presentation(interactive_response.formatted_text, tuple(draft.tool_trace or ()))
         body, trace = _reply_body(interactive_response.formatted_text, draft.tool_trace, canonical)
         return _PreparedAnswer(

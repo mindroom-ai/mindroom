@@ -478,7 +478,7 @@ class ApprovalContinuationRunner:
             stream_status = STREAM_STATUS_APPROVAL_PENDING if approval_pending else STREAM_STATUS_PENDING
             buffered = None
             if memory_reply_binding is not None:
-                if any(call.decision is None for call in plan.calls):
+                if approval_pending:
                     return FinalDeliveryOutcome(ending=Failed(FailureCause.ERROR))
                 handle = current_span()
                 assert handle is not None
@@ -557,20 +557,22 @@ class ApprovalContinuationRunner:
             )
             # Later messages of the conversation wait while the approval is pending, as behind a running reply:
             # the pause's commit holds the conversation while this reply still holds its lock.
-            if not await self._pause_reply(
+            paused_now = await self._pause_reply(
                 shown.handle,
                 draft,
                 display=shown.display,
-                edit_required=shown.edit_required,
+                edit_event_id=response_event_id if shown.edit_required else None,
                 # A response-local CLI wait keeps its span running while it waits.
                 in_place=paused.cli_call is not None,
                 target=target,
                 stream_status=stream_status,
-            ):
-                msg = "Could not publish the suspended approval response"
-                raise RuntimeError(msg)  # noqa: TRY301
+            )
             continuation = await self.deps.approval_store.approval_continuation(approval_id)
-            if continuation is None or continuation.state != continuation_state:
+            if (
+                continuation is None
+                or continuation.state != continuation_state
+                or (not paused_now and not shown.edit_required)
+            ):
                 msg = "Approval continuation lost its journal source ownership"
                 raise RuntimeError(msg)  # noqa: TRY301
 
@@ -664,6 +666,7 @@ class ApprovalContinuationRunner:
 
     async def _advance_reply_pause(
         self,
+        handle: SpanHandle,
         target: MessageTarget,
         advance: ApprovalAdvance,
         *,
@@ -675,17 +678,20 @@ class ApprovalContinuationRunner:
 
         Returns the advanced continuation and whether its pause row reached Matrix.
         """
-        handle = current_span()
-        assert handle is not None, "a chained pause runs in its reply's span"
-        reply = await handle.runtime.store.replies.load(handle.reply_id)
-        assert reply is not None
-        assert reply.event_id is not None, "a resumed reply shows its paused event"
+        edit_event_id = None
+        if advance.buffered_presentation is not None:
+            display = replace(display, canonical=handle.base)
+        else:
+            reply = await handle.runtime.store.replies.load(handle.reply_id)
+            assert reply is not None
+            assert reply.event_id is not None, "an ordinary resume shows its paused event"
+            edit_event_id = reply.event_id
         try:
-            shown = await self._edit_pause_row(
+            shown = await self._pause_reply(
                 handle,
                 advance,
                 target=target,
-                event_id=reply.event_id,
+                edit_event_id=edit_event_id,
                 display=display,
                 in_place=in_place,
                 stream_status=stream_status,
@@ -757,38 +763,30 @@ class ApprovalContinuationRunner:
     async def _pause_reply(
         self,
         handle: SpanHandle,
-        continuation: ApprovalContinuation,
+        hold: ApprovalContinuation | ApprovalAdvance,
         *,
         display: _PauseDisplay,
-        edit_required: bool,
+        edit_event_id: str | None,
         in_place: bool,
         target: MessageTarget,
         stream_status: str,
     ) -> bool:
-        """Pause the span's reply and create the continuation that holds its run, in one transaction.
-
-        Returns whether the pause was recorded: its row commits with the
-        continuation, so recovery sends a row this send left owed, and only a
-        permanent refusal fails the approval. A rule that refuses the pause (a
-        Stop committed while it was prepared) raises ``ReplyWriteRefusedError``.
-        """
-        if not edit_required:
+        """Record the pause with its continuation, editing only when there is a new public display."""
+        if edit_event_id is None:
             return await self.deps.delivery_gateway.pause_shown_reply(
                 handle,
                 pause_decision(handle, display.canonical, in_place=in_place, stage=None),
-                enqueue=partial(self.deps.approval_store.pause_for_approval, continuation),
+                enqueue=partial(self.deps.approval_store.pause_for_approval, hold),
             )
-        assert continuation.response_event_id is not None
-        shown_now = await self._edit_pause_row(
+        return await self._edit_pause_row(
             handle,
-            continuation,
+            hold,
             target=target,
-            event_id=continuation.response_event_id,
+            event_id=edit_event_id,
             display=display,
             in_place=in_place,
             stream_status=stream_status,
         )
-        return shown_now or await self.deps.approval_store.approval_continuation(continuation.approval_id) is not None
 
     async def _edit_pause_row(
         self,
@@ -875,9 +873,9 @@ class ApprovalContinuationRunner:
             room_id=target.room_id,
             thread_id=target.resolved_thread_id,
         )
-        if protected and any(call.decision is None for call in plan.calls):
-            raise MemoryPolicyError
         approval_pending = plan.waiting_text is not None
+        if protected and approval_pending:
+            raise MemoryPolicyError
         handle = current_span()
         assert handle is not None, "a chained pause runs in its reply's span"
         display = _pause_display(handle, paused, waiting_text=plan.waiting_text)
@@ -896,21 +894,14 @@ class ApprovalContinuationRunner:
             memory_exposures=_exposure_pairs(paused.memory_exposures if memory_exposures is None else memory_exposures),
             buffered_presentation=encode_presentation(display.canonical) if protected else None,
         )
-        if protected:
-            shown_with_pause = await self.deps.delivery_gateway.pause_shown_reply(
-                handle,
-                pause_decision(handle, handle.base, in_place=in_place, stage=None),
-                enqueue=partial(self.deps.approval_store.pause_for_approval, advance),
-            )
-            publishing = await self.deps.approval_store.approval_continuation(advance.approval_id)
-        else:
-            publishing, shown_with_pause = await self._advance_reply_pause(
-                target,
-                advance,
-                display=display,
-                stream_status=stream_status,
-                in_place=in_place,
-            )
+        publishing, shown_with_pause = await self._advance_reply_pause(
+            handle,
+            target,
+            advance,
+            display=display,
+            stream_status=stream_status,
+            in_place=in_place,
+        )
         if publishing is None:
             msg = "Could not persist the chained approval pause"
             raise RuntimeError(msg)

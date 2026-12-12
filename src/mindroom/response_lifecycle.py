@@ -1256,6 +1256,8 @@ class ResponseLifecycle:
     ) -> FinalDeliveryOutcome:
         """Run outer lifecycle finalization and return the canonical terminal outcome."""
         post_response_outcome = build_post_response_outcome(final_delivery_outcome)
+        if self.identity._memory_reply_binding is not None:
+            post_response_outcome = replace(post_response_outcome, protected_reply=True)
         if run is None and self._telemetry is not None:
             run = self._telemetry.run
         self._turn_end = _turn_end_for(final_delivery_outcome.ending, run_succeeded=post_response_outcome.run_succeeded)

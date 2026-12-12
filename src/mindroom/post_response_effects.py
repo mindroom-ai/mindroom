@@ -46,6 +46,7 @@ class ResponseOutcome:
     thread_summary_message_count_hint: int | None = None
     thread_summary_entity_name: str | None = None
     turn_disallows_tools: bool = False
+    protected_reply: bool = False
 
     @property
     def session_id(self) -> str | None:
@@ -267,8 +268,10 @@ async def apply_post_response_effects(
     # Before any await, so a prompt title still generating sees the answer is out.
     delivered_thread = _mark_delivered_thread(final_delivery_outcome, outcome)
     _notify_response_finished(final_delivery_outcome, outcome, deps)
+    # Authorizing FINAL does not authorize separate reactions or a title/tag derived from this answer.
     if (
-        response_event_id is not None
+        not outcome.protected_reply
+        and response_event_id is not None
         and deps.add_interactive_buttons is not None
         and final_delivery_outcome.completed
         and final_delivery_outcome.final_visible_body is not None
@@ -278,9 +281,13 @@ async def apply_post_response_effects(
             response_event_id,
             final_delivery_outcome.interactive_metadata,
         )
-    elif response_event_id is not None and (
-        "React with an emoji or type the number to respond." in (final_delivery_outcome.final_visible_body or "")
-        or final_delivery_outcome.interactive_metadata is not None
+    elif (
+        not outcome.protected_reply
+        and response_event_id is not None
+        and (
+            "React with an emoji or type the number to respond." in (final_delivery_outcome.final_visible_body or "")
+            or final_delivery_outcome.interactive_metadata is not None
+        )
     ):
         deps.logger.warning(
             "Interactive question buttons skipped",
@@ -328,7 +335,8 @@ async def apply_post_response_effects(
             )
 
     if (
-        not outcome.turn_disallows_tools
+        not outcome.protected_reply
+        and not outcome.turn_disallows_tools
         and delivered_thread is not None
         and response_event_id is not None
         and (

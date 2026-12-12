@@ -529,6 +529,11 @@ class MatrixDelivery:
         """Return whether this frozen payload carries an interactive prompt."""
         return self.payload is not None and INTERACTIVE_PROMPT_KEY in self.payload
 
+    @property
+    def needs_delivery_projections(self) -> bool:
+        """Return whether settlement needs Matrix ordering for a prompt or edit."""
+        return self.edits_event_id is not None or self.has_interactive_prompt
+
 
 @dataclass(frozen=True, slots=True)
 class UnreadableMatrixDelivery:

@@ -65,6 +65,7 @@ from mindroom.final_delivery import (
 )
 from mindroom.history.types import CompactionLifecycleFailure, CompactionLifecycleStart, CompactionOutcome
 from mindroom.hooks.context import ResponseDraft
+from mindroom.interactive_models import InteractivePrompt
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, MatrixDeliveryFailure, MatrixDeliveryFailureKind
 from mindroom.matrix.client_session import MindRoomAsyncClient, matrix_client_config
 from mindroom.matrix.large_messages import (
@@ -848,6 +849,117 @@ async def test_protected_final_recovers_only_its_frozen_write(  # noqa: PLR0915
                     authorizations = list(current.authorizations)
                     await restarted.recover_deliveries()
                     assert current.authorizations == authorizations
+
+
+@pytest.mark.parametrize("receipt", ["interactive", "edit", "reconciled", "uncertain"])
+async def test_protected_final_recovers_confirmed_receipt_after_observation_failure(  # noqa: C901, PLR0915
+    tmp_path: Path,
+    journal_database: Callable[[], EventJournalStore],
+    receipt: str,
+) -> None:
+    """A known event survives failed projection reads and restart, unlike an ambiguous attempt."""
+    store = journal_database()
+    principal_id = f"agent@{_AGENT_USER_ID}"
+    principal = store.principal(principal_id)
+    target_event = "$prior" if receipt in {"edit", "reconciled"} else None
+    request = _protected_final(existing_event_id=target_event)
+    if receipt == "interactive":
+        request = replace(
+            request,
+            response_text='```interactive\n{"question":"Choose","options":[{"emoji":"✅","label":"Yes","value":"yes"}]}\n```',
+        )
+    puts: list[dict[str, object]] = []
+    observed: list[str] = []
+    history_reads = 0
+    restarted = False
+
+    def event(event_id: str) -> dict[str, object]:
+        return {
+            "room_id": _ROOM_ID,
+            "event_id": event_id,
+            "sender": _AGENT_USER_ID,
+            "origin_server_ts": 1 if event_id == "$prior" else 2,
+            "type": "m.room.message",
+            "content": {"msgtype": "m.text", "body": "old"} if event_id == "$prior" else puts[0],
+        }
+
+    async def send(http: web.Request) -> web.Response:
+        puts.append(await http.json())
+        if receipt in {"reconciled", "uncertain"}:
+            return web.json_response({"errcode": "M_UNKNOWN", "error": "unknown outcome"}, status=500)
+        return web.json_response({"event_id": "$accepted"})
+
+    async def observe(http: web.Request) -> web.Response:
+        event_id = http.match_info["event_id"]
+        observed.append(event_id)
+        if not restarted and event_id == "$accepted":
+            return web.json_response({"errcode": "M_UNKNOWN", "error": "try again"}, status=503)
+        return web.json_response(event(event_id))
+
+    async def history(_http: web.Request) -> web.Response:
+        nonlocal history_reads
+        history_reads += 1
+        if restarted:
+            return web.json_response({"errcode": "M_UNKNOWN", "error": "try again"}, status=503)
+        return web.json_response({"start": "latest", "chunk": [event("$accepted")]})
+
+    def server() -> web.Application:
+        app = web.Application()
+        app.router.add_put("/{path:.*}/send/{event_type}/{tx}", send)
+        app.router.add_get("/{path:.*}/event/{event_id}", observe)
+        app.router.add_get("/{path:.*}/messages", history)
+        return app
+
+    async with memory_turn(tmp_path / "memory", requires_delivery_authorization=True) as memory:
+        publish_plugins(memory.plugins.generation)
+        provider = memory_provider(memory.plugins)
+        async with _memory_gateway(tmp_path, principal, memory, server()) as gateway:
+            if receipt in {"edit", "interactive"}:
+                with pytest.raises(RuntimeError, match="Matrix could not read delivered event"):
+                    await final_in_span(gateway, principal, request, regenerates=target_event is not None)
+            else:
+                assert (
+                    await final_in_span(gateway, principal, request, regenerates=target_event is not None)
+                ).ending == Owed()
+            if receipt == "reconciled":
+                changed_device = replace(gateway, deps=replace(gateway.deps, sending_device_id=lambda: "NEW-DEVICE"))
+                assert (await changed_device.recover_deliveries()).failed == 1
+            assert observed.count("$accepted") == (receipt != "uncertain")
+            assert len(provider.authorizations) == 1
+            row = await _turn_row(principal, DeliveryStage.FINAL)
+            assert row.attempted
+            assert not row.resolved
+
+    await store.close()
+    reopened = journal_database().principal(principal_id)
+    restarted = True
+    async with _memory_gateway(tmp_path, reopened, memory, server()) as gateway:
+        recovery = await gateway.recover_deliveries()
+        resolved = await _turn_row(reopened, DeliveryStage.FINAL)
+        assert (resolved.payload, resolved.transaction_id) == (row.payload, row.transaction_id)
+        assert len(puts) == len(provider.authorizations) == 1
+        assert history_reads == (receipt == "reconciled")
+        if receipt == "uncertain":
+            assert recovery.failed == 1
+            assert not resolved.resolved
+            assert not observed
+            return
+        assert recovery == RecoveryOutcome(recovered=1)
+        assert resolved.acknowledged_event_id == "$accepted"
+        assert resolved.reply_id is not None
+        reply = await reopened.replies.load(resolved.reply_id)
+        assert reply is not None
+        assert reply.event_id == (target_event or "$accepted")
+        assert await reopened.acknowledged_response_outcomes(("$cause",)) == {"$cause": True}
+        assert await gateway.recover_deliveries() == RecoveryOutcome(recovered=0)
+        assert observed.count("$accepted") == 2
+        if receipt == "interactive":
+            assert "Type the number to respond." in str(puts[0]["body"])
+            assert await reopened.interactive_prompt_is_current(
+                room_id=_ROOM_ID,
+                question_event_id="$accepted",
+                expected=InteractivePrompt("agent", "Choose", {"1": "yes"}, {"1": "Yes"}, "$cause"),
+            )
 
 
 @pytest.mark.parametrize("strategy", ["split", "sidecar"])

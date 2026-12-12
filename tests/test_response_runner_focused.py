@@ -3628,7 +3628,7 @@ async def test_automatic_pause_without_visible_event_sends_ordered_tools(tmp_pat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["withhold", "resume", "missing-ledger"])
+@pytest.mark.parametrize("mode", ["withhold", "resume", "empty-ledger", "missing-ledger"])
 async def test_buffered_pause_preserves_consent_without_publishing(  # noqa: PLR0915
     tmp_path: Path,
     journal_database: Callable[[], EventJournalStore],
@@ -3676,7 +3676,8 @@ async def test_buffered_pause_preserves_consent_without_publishing(  # noqa: PLR
         turn_id=request.turn_id,
         origin=request.response_envelope.origin,
     )
-    exposures = [MemoryExposure("plugin:other", "record-1")] * 2
+    exposures = [] if mode == "empty-ledger" else [MemoryExposure("plugin:other", "record-1")] * 2
+    exposure_pairs = tuple((item.backend, item.token) for item in exposures)
     with (
         patch("mindroom.approval.response.resolve_tool_approval_approver", return_value="@approver:localhost"),
         patch(
@@ -3711,7 +3712,7 @@ async def test_buffered_pause_preserves_consent_without_publishing(  # noqa: PLR
     assert saved.state == "ready"
     assert saved.response_event_id == request.existing_event_id
     assert saved.memory_reply_binding == binding
-    assert saved.memory_exposures == (("plugin:other", "record-1"),) * 2
+    assert saved.memory_exposures == exposure_pairs
     assert saved.buffered_presentation is not None
     assert paused.response_text in json.loads(saved.buffered_presentation)["segments"][-1]["text"]
 
@@ -3732,6 +3733,7 @@ async def test_buffered_pause_preserves_consent_without_publishing(  # noqa: PLR
 
         await store._backend.write(remove_ledger)
 
+    await store._backend.close()
     restarted = _bot(tmp_path, journal_store=journal_database())
     recovery = unwrap_extracted_collaborator(restarted._response_runner)
     reopened = recovery.deps.replies.store
@@ -3748,7 +3750,8 @@ async def test_buffered_pause_preserves_consent_without_publishing(  # noqa: PLR
         progress: ProgressPublisher | None,
         **_kwargs: object,
     ) -> CompletedApprovalRun:
-        assert mode == "resume"
+        assert mode in {"resume", "empty-ledger"}
+        assert continuation.memory_exposures == exposure_pairs
         assert continuation.calls == saved.calls
         assert progress is None
         assert paused_answer.text == paused.response_text
@@ -3791,7 +3794,7 @@ async def test_buffered_pause_preserves_consent_without_publishing(  # noqa: PLR
             assert not final.resolved
             metadata = final.result["memory_delivery"]
             assert decode_reply_binding(metadata["binding"]) == binding
-            assert metadata["exposures"] == [["plugin:other", "record-1"]] * 2 + [["plugin:notes", "get"]]
+            assert metadata["exposures"] == [list(pair) for pair in exposure_pairs] + [["plugin:notes", "get"]]
 
 
 @pytest.mark.parametrize(
@@ -8081,6 +8084,65 @@ async def test_delivery_failure_emits_cancelled_hook_and_passes_error_outcome_to
     assert mock_cancelled.await_args.kwargs["failure_reason"] == "delivery_failed"
     # The effects step still runs, but receives the error outcome so success effects are gated off.
     assert [outcome.ending for outcome in effect_outcomes] == [Failed(FailureCause.DELIVERY_FAILED)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protected", [False, True], ids=["ordinary", "protected"])
+async def test_final_response_only_publishes_ancillary_effects_when_unprotected(
+    tmp_path: Path,
+    *,
+    protected: bool,
+) -> None:
+    """Live and recovered lifecycles share this boundary; bookkeeping is not a second publication."""
+    runner = unwrap_extracted_collaborator(_bot(tmp_path)._response_runner)
+    target = _target(thread_id="$thread")
+    request = _plain_request(target)
+    binding = MemoryReplyBinding(
+        selector="plugin:notes",
+        caller="general",
+        members=(),
+        sender_id=runner.deps.matrix_full_id,
+        room_id=target.room_id,
+        thread_id=target.resolved_thread_id,
+        turn_id=request.turn_id,
+        origin=request.response_envelope.origin,
+    )
+    lifecycle = runner.locked.build_lifecycle(
+        request,
+        response_kind="ai",
+        memory_reply_binding=binding if protected else None,
+    )
+    question = interactive.parse_and_format_interactive(
+        '```interactive\n{"question":"Choose","options":[{"emoji":"✅","label":"Yes","value":"yes"}]}\n```',
+        extract_mapping=True,
+    )
+    final = replace(
+        completed_outcome("$response", body=question.formatted_text),
+        interactive_metadata=question.interactive_metadata,
+    )
+    buttons, persist = AsyncMock(), AsyncMock()
+    summary, memory_saved, finished = Mock(), Mock(), Mock()
+    await lifecycle.finalize(
+        final,
+        build_post_response_outcome=lambda _final: ResponseOutcome(response_run_id="run-1", response_target=target),
+        post_response_deps=lambda: PostResponseEffectsDeps(
+            logger=get_logger("tests.post_effects"),
+            add_interactive_buttons=buttons,
+            queue_thread_summary=summary,
+            queue_memory_persistence=memory_saved,
+            notify_response_finished=finished,
+            persist_response_event_id=persist,
+        ),
+    )
+    if protected:
+        buttons.assert_not_awaited()
+        summary.assert_not_called()
+    else:
+        buttons.assert_awaited_once_with("$response", question.interactive_metadata)
+        assert summary.call_args.args[-1].body == question.formatted_text
+    persist.assert_awaited_once_with("run-1", "$response")
+    memory_saved.assert_called_once_with()
+    finished.assert_called_once_with(0.0, True)
 
 
 @pytest.mark.asyncio

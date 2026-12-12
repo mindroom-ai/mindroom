@@ -712,9 +712,9 @@ class MatrixDeliveryView(_MembershipEpochView):
             edits_event_id=edits_event_id,
         )
 
-    async def record_withheld_matrix_delivery(self, delivery: MatrixDelivery, *, reason: str) -> None:
-        """Preserve a denial before trying a read-only reconciliation."""
-        await self._write(outbox.record_withheld_delivery, delivery, reason=reason)
+    async def record_matrix_delivery_result(self, delivery: MatrixDelivery, *, key: str, value: str) -> str:
+        """Preserve a receipt or denial before reading Matrix for settlement."""
+        return await self._write(outbox.record_delivery_result, delivery, key=key, value=value)
 
     async def record_permanent_matrix_delivery_failure(
         self,
