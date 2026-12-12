@@ -12598,7 +12598,7 @@ from = ["mindroom.matrix.client_session"]
 visibility = ["mindroom.matrix.large_messages"]
 
 [[interfaces]]
-expose = ["MatrixRoomSendAbortedError"]
+expose = ["MatrixDeliveryAuthorizationError", "MatrixRoomSendAbortedError"]
 from = ["mindroom.matrix.client_session"]
 visibility = ["mindroom.matrix.client_delivery"]
 

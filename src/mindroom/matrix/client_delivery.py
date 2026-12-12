@@ -18,7 +18,11 @@ from nio.exceptions import OlmTrustError
 
 from mindroom.llm.media import named_mime_type
 from mindroom.logging_config import get_logger
-from mindroom.matrix.client_session import MatrixRoomSendAbortedError, MindRoomAsyncClient
+from mindroom.matrix.client_session import (
+    MatrixDeliveryAuthorizationError,
+    MatrixRoomSendAbortedError,
+    MindRoomAsyncClient,
+)
 from mindroom.matrix.guarded_rooms import send_refused
 from mindroom.matrix.inline_media import attach_inline_media
 from mindroom.matrix.large_messages import (
@@ -51,7 +55,7 @@ from mindroom.timing import emit_timing_event
 from mindroom.tool_system.events import tool_markers_out_of_text
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Awaitable, Callable, Sequence
 
     from mindroom.matrix.provenance import OutboundProvenance
     from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
@@ -73,6 +77,8 @@ class DeliveredMatrixEvent:
 class MatrixDeliveryFailureKind(enum.Enum):
     """Internal classification of one Matrix delivery failure."""
 
+    AUTHORIZATION_DENIED = "authorization_denied"
+    AUTHORIZATION_UNAVAILABLE = "authorization_unavailable"
     ENCRYPTION_GUARD = "encryption_guard"
     UNKNOWN_ENCRYPTION_STATE = "unknown_encryption_state"
     PAYLOAD_TOO_LARGE = "payload_too_large"
@@ -227,6 +233,8 @@ async def _send_prepared_room_message(
             ignore_unverified_devices=True,
             **({"tx_id": transaction_id} if transaction_id is not None else {}),
         )
+    except MatrixDeliveryAuthorizationError:
+        raise
     except MatrixRoomSendAbortedError:
         pass
     except Exception as error:
@@ -476,6 +484,7 @@ async def send_frozen_outcome(
     wire_event_type: str | None = None,
     write_allowed: Callable[[], bool] | None = None,
     transient_failure_recoverable: bool = False,
+    authorize_attempt: Callable[[], Awaitable[None]] | None = None,
 ) -> MatrixSendOutcome:
     """Replay a durable payload as frozen, with only the usual wire encoding of tool markers."""
     room_encrypted = await resolve_room_encryption_outcome(
@@ -492,6 +501,8 @@ async def send_frozen_outcome(
             MatrixDeliveryFailureKind.ENCRYPTION_GUARD,
             "Room encryption changed the event type of the reserved transaction",
         )
+    if authorize_attempt is not None and (not isinstance(client, MindRoomAsyncClient) or not transaction_id):
+        return MatrixDeliveryFailure(MatrixDeliveryFailureKind.AUTHORIZATION_UNAVAILABLE, "Unfenced Matrix transport")
     cache_bypass = client.rooms.get(room_id) is None and not room_encrypted
     return await _deliver_prepared_message(
         client,
@@ -501,7 +512,8 @@ async def send_frozen_outcome(
         message_type=message_type,
         operation=operation,
         transaction_id=transaction_id,
-        wire_event_type=wire_event_type,
+        wire_event_type=current_event_type if authorize_attempt is not None else wire_event_type,
+        authorize_attempt=authorize_attempt,
         write_allowed=write_allowed,
         transient_failure_recoverable=transient_failure_recoverable,
     )
@@ -569,6 +581,7 @@ async def _deliver_prepared_message(
     write_allowed: Callable[[], bool] | None,
     transient_failure_recoverable: bool,
     wire_event_type: str | None = None,
+    authorize_attempt: Callable[[], Awaitable[None]] | None = None,
 ) -> MatrixSendOutcome:
     content_sent = prepared.content
     cache_bypass = prepared.cache_bypass
@@ -581,20 +594,34 @@ async def _deliver_prepared_message(
     )
     if (write_allowed is not None or wire_event_type is not None) and isinstance(client, MindRoomAsyncClient):
         transaction_id = transaction_id or str(uuid4())
-        scope = client.scoped_room_send(room_id, transaction_id, write_allowed, wire_event_type=wire_event_type)
+        scope = client.scoped_room_send(
+            room_id,
+            transaction_id,
+            write_allowed,
+            wire_event_type=wire_event_type,
+            authorize_attempt=authorize_attempt,
+        )
     else:
         scope = nullcontext()
-    with scope:
-        response = await _send_prepared_room_message(
-            client,
-            room_id,
-            content_sent,
-            message_type=message_type,
-            cache_bypass=cache_bypass,
-            operation=operation,
-            transaction_id=transaction_id,
-            write_allowed=write_allowed,
+    try:
+        with scope:
+            response = await _send_prepared_room_message(
+                client,
+                room_id,
+                content_sent,
+                message_type=message_type,
+                cache_bypass=cache_bypass,
+                operation=operation,
+                transaction_id=transaction_id,
+                write_allowed=write_allowed,
+            )
+    except MatrixDeliveryAuthorizationError as error:
+        kind = (
+            MatrixDeliveryFailureKind.AUTHORIZATION_DENIED
+            if error.denied
+            else MatrixDeliveryFailureKind.AUTHORIZATION_UNAVAILABLE
         )
+        return MatrixDeliveryFailure(kind, str(error))
     if response is None:
         emit_timing_event(
             "Matrix send timing",

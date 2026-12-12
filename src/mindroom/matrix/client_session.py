@@ -35,7 +35,7 @@ from mindroom.startup_errors import PermanentStartupError
 from mindroom.tls_trust import verifying_ssl_context
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping
+    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping
     from pathlib import Path
 
     from nio.client.async_client import AsyncDataT
@@ -67,6 +67,7 @@ class _ScopedRoomSend:
     tx_id: str
     authorize: Callable[[], bool] | None
     wire_event_type: str | None
+    authorize_attempt: Callable[[], Awaitable[None]] | None
     active: bool = True
 
 
@@ -113,6 +114,14 @@ class MatrixToDeviceSendAbortedError(RuntimeError):
 
 class MatrixRoomSendAbortedError(RuntimeError):
     """The room-event PUT lost live authorization or would change its reserved transaction scope."""
+
+
+class MatrixDeliveryAuthorizationError(RuntimeError):
+    """A sanitized decision on a guarded room-event attempt, not a homeserver response."""
+
+    def __init__(self, *, denied: bool = False) -> None:
+        self.denied = denied
+        super().__init__("Reply delivery withheld" if denied else "Reply delivery authorization unavailable")
 
 
 class _MatrixTransportShutdownError(RuntimeError):
@@ -311,6 +320,7 @@ class MindRoomAsyncClient(nio.AsyncClient):
         authorize: Callable[[], bool] | None,
         *,
         wire_event_type: str | None = None,
+        authorize_attempt: Callable[[], Awaitable[None]] | None = None,
     ) -> Iterator[None]:
         """Fence the room-event PUT, not nio's preceding member reads or key sharing."""
         scope = _ScopedRoomSend(
@@ -319,6 +329,7 @@ class MindRoomAsyncClient(nio.AsyncClient):
             quote(tx_id, safe=""),
             authorize,
             wire_event_type,
+            authorize_attempt,
         )
         token = _SCOPED_ROOM_SEND.set(scope)
         try:
@@ -327,18 +338,18 @@ class MindRoomAsyncClient(nio.AsyncClient):
             scope.active = False
             _SCOPED_ROOM_SEND.reset(token)
 
-    def _room_send_authorization(self, endpoint: str, tx_id: str) -> Callable[[], bool] | None:
+    def _room_send_scope(self, endpoint: str, tx_id: str) -> _ScopedRoomSend | None:
         scope = _SCOPED_ROOM_SEND.get()
-        if scope is None or scope.client is not self or scope.tx_id != tx_id:
-            return None
         room_endpoint, _, event_type = endpoint.rpartition("/")
-        if not room_endpoint.endswith(scope.endpoint):
+        if scope is None or not room_endpoint.endswith("/send") or "/rooms/" not in room_endpoint:
+            return None
+        if scope.client is not self or scope.tx_id != tx_id or not room_endpoint.endswith(scope.endpoint):
+            if scope.authorize_attempt is not None:
+                raise MatrixRoomSendAbortedError
             return None
         if scope.wire_event_type is not None and event_type != quote(scope.wire_event_type, safe=""):
             raise MatrixRoomSendAbortedError
-        if (authorize := scope.authorize) is None:
-            return None
-        return lambda: scope.active and authorize()
+        return scope
 
     @contextmanager
     def scoped_to_device_send(
@@ -398,7 +409,7 @@ class MindRoomAsyncClient(nio.AsyncClient):
         self._assert_transport_open()
         endpoint, _, tx_id = path.partition("?")[0].rpartition("/")
         is_put = method.upper() == "PUT"
-        room_send_authorize = self._room_send_authorization(endpoint, tx_id) if is_put else None
+        room_send_scope = self._room_send_scope(endpoint, tx_id) if is_put else None
         scoped = is_put and endpoint.endswith("/sendToDevice/m.room.encrypted")
         scoped_tx_id = tx_id if scoped and tx_id.startswith(_SCOPED_TO_DEVICE_PREFIX) else None
         if scoped_tx_id and self._durable_session and self._scoped_to_device(scoped_tx_id) is None:
@@ -410,10 +421,7 @@ class MindRoomAsyncClient(nio.AsyncClient):
         self._assert_transport_open()
         # aiohttp can replay custom headers and request bodies on cross-origin redirects.
         allow_redirects = not (
-            custom_headers
-            or self.same_origin_redirects_only
-            or scoped_tx_id is not None
-            or room_send_authorize is not None
+            custom_headers or self.same_origin_redirects_only or scoped_tx_id is not None or room_send_scope is not None
         )
         # nio retries connection errors while logging only "Timed out", so name the real cause here.
         bound = self.config.request_timeout
@@ -434,7 +442,7 @@ class MindRoomAsyncClient(nio.AsyncClient):
                     request_timeout=request_timeout,
                     allow_redirects=allow_redirects,
                     scoped_tx_id=scoped_tx_id,
-                    room_send_authorize=room_send_authorize,
+                    room_send_scope=room_send_scope,
                 )
             else:
                 response = await super().send(method, path, data, headers, trace_context, timeout)
@@ -470,7 +478,7 @@ class MindRoomAsyncClient(nio.AsyncClient):
         request_timeout: aiohttp.ClientTimeout,
         allow_redirects: bool,
         scoped_tx_id: str | None,
-        room_send_authorize: Callable[[], bool] | None,
+        room_send_scope: _ScopedRoomSend | None,
     ) -> aiohttp.ClientResponse:
         """Send with explicit timeout and redirect policy rather than nio defaults."""
         session = await self._http_session()
@@ -492,8 +500,14 @@ class MindRoomAsyncClient(nio.AsyncClient):
         ) -> aiohttp.ClientResponse:
             # Recheck live policy after the WAL wait, including aiohttp's own redirects and retries.
             self._assert_transport_open()
-            if room_send_authorize is not None and not room_send_authorize():
-                raise MatrixRoomSendAbortedError
+            if room_send_scope is not None:
+                self._assert_room_scope_active(room_send_scope)
+                if room_send_scope.authorize_attempt is not None:
+                    await room_send_scope.authorize_attempt()
+                    self._assert_transport_open()
+                    self._assert_room_scope_active(room_send_scope)
+                    if session.closed or self.client_session is not session:
+                        raise MatrixRoomSendAbortedError
             if scoped_tx_id is not None:
                 scope = self._scoped_to_device(scoped_tx_id)
                 if scope is None or not scope.authorize():
@@ -533,6 +547,16 @@ class MindRoomAsyncClient(nio.AsyncClient):
             )
             if target is None:
                 return self._refuse_redirect(response, limit_exceeded=not remaining_redirects)
+            if (
+                room_send_scope is not None
+                and room_send_scope.authorize_attempt is not None
+                and (
+                    target.parts[-5:] != response.url.parts[-5:]
+                    or target.raw_query_string != response.url.raw_query_string
+                )
+            ):
+                response.release()
+                raise MatrixRoomSendAbortedError
             if response.status == 303 and method not in {"GET", "HEAD", "POST"}:
                 return response  # Do not turn a Matrix PUT or DELETE into a GET.
             if response.status in _POST_REDIRECT_TO_GET_STATUSES and method == "POST":
@@ -547,6 +571,11 @@ class MindRoomAsyncClient(nio.AsyncClient):
             response.release()
             url = target
             remaining_redirects -= 1
+
+    @staticmethod
+    def _assert_room_scope_active(scope: _ScopedRoomSend) -> None:
+        if not scope.active or (scope.authorize is not None and not scope.authorize()):
+            raise MatrixRoomSendAbortedError
 
     def _refuse_redirect(self, response: aiohttp.ClientResponse, *, limit_exceeded: bool) -> aiohttp.ClientResponse:
         """Keep the response for custom-header clients; fail permanently for strict registration."""
@@ -752,6 +781,7 @@ async def login_flows(
 
 
 __all__ = [
+    "MatrixDeliveryAuthorizationError",
     "MatrixRoomSendAbortedError",
     "MatrixToDeviceSendAbortedError",
     "MindRoomAsyncClient",

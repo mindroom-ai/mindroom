@@ -239,6 +239,98 @@ async def test_scoped_room_send_refuses_a_wire_type_change_at_transport() -> Non
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("retry", ["connection", "redirect", "changed-target"])
+async def test_room_send_rechecks_each_http_attempt(retry: str) -> None:
+    """A disconnected or redirected PUT needs a new decision inside aiohttp."""
+    transmitted: list[str] = []
+    checks = 0
+
+    async def authorize() -> None:
+        nonlocal checks
+        checks += 1
+        if checks > 1:
+            raise MatrixRoomSendAbortedError
+
+    async def receive(request: web.Request) -> web.Response:
+        transmitted.append(request.path)
+        if retry == "connection":
+            assert request.transport is not None
+            request.transport.close()
+            return web.Response()
+        location = request.raw_path
+        if retry == "changed-target":
+            location = location.replace("/tx", "/other-transaction")
+        return web.Response(status=307, headers={"Location": location})
+
+    app = web.Application()
+    app.router.add_put("/{path:.*}", receive)
+
+    async def read_state(_request: web.Request) -> web.Response:
+        return web.json_response({})
+
+    app.router.add_get("/state", read_state)
+    async with TestServer(app) as server:
+        client = MindRoomAsyncClient(str(server.make_url("")), "@agent:localhost")
+        method, path, data = nio.Api.room_send("", _ROOM_ID, "m.room.message", {}, "tx")
+        try:
+            with client.scoped_room_send(
+                _ROOM_ID,
+                "tx",
+                None,
+                wire_event_type="m.room.message",
+                authorize_attempt=authorize,
+            ):
+                async with await client.send("GET", "/state") as response:
+                    assert response.status == 200
+                with pytest.raises(MatrixRoomSendAbortedError):
+                    await client.send(method, path, data)
+        finally:
+            await client.close()
+    assert checks == (1 if retry == "changed-target" else 2)
+    assert len(transmitted) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shutdown", [False, True], ids=["scope-exit", "shutdown"])
+async def test_room_send_rechecks_fences_after_async_authorization(*, shutdown: bool) -> None:
+    """A suspended decision must not revive a retired scope or shutdown client."""
+    entered, release = asyncio.Event(), asyncio.Event()
+    received: list[str] = []
+
+    async def authorize() -> None:
+        entered.set()
+        await release.wait()
+
+    async def record(request: web.Request) -> web.Response:
+        received.append(request.path)
+        return web.json_response({})
+
+    app = web.Application()
+    app.router.add_put("/{path:.*}", record)
+    async with TestServer(app) as server:
+        client = MindRoomAsyncClient(str(server.make_url("")), "@agent:localhost")
+        method, path, data = nio.Api.room_send("", _ROOM_ID, "m.room.message", {}, "tx")
+        with client.scoped_room_send(
+            _ROOM_ID,
+            "tx",
+            lambda: True,
+            wire_event_type="m.room.message",
+            authorize_attempt=authorize,
+        ):
+            sending = asyncio.create_task(client.send(method, path, data))
+            await entered.wait()
+            if shutdown:
+                client.begin_process_shutdown_transport_fence()
+        release.set()
+        try:
+            with pytest.raises(RuntimeError if shutdown else MatrixRoomSendAbortedError):
+                await sending
+        finally:
+            await client.close()
+    assert not received
+
+
+@pytest.mark.asyncio
 async def test_publisher_keeps_oversized_preview_and_sidecar_provenance_consistent() -> None:
     """An active tool scope cannot add policy to a preview after the publisher uploads its JSON."""
     client = MindRoomAsyncClient("https://example.org", "@mindroom_agent:example.org")
