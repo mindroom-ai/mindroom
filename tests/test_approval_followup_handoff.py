@@ -200,10 +200,12 @@ async def test_automatic_checkpoint_keeps_foreground_until_handoff(  # noqa: PLR
         target: MessageTarget,
         tool_trace_collector: list[ToolTraceEntry],
         recorder: object,
+        memory_exposures: object,
         progress: ProgressPublisher | None,
         cli_approval_handler: object = None,
     ) -> CompletedApprovalRun | PausedAttempt:
         assert cli_approval_handler is None
+        assert memory_exposures == []
         del request, tool_trace_collector, recorder, progress
         generations.append(continuation.generation)
         assert continuation.continuation_count == 2
@@ -292,10 +294,12 @@ async def test_human_approval_wait_releases_foreground_for_follow_up(tmp_path: P
         target: MessageTarget,
         tool_trace_collector: list[ToolTraceEntry],
         recorder: object,
+        memory_exposures: object,
         progress: ProgressPublisher | None,
         cli_approval_handler: object = None,
     ) -> PausedAttempt:
         assert cli_approval_handler is None
+        assert memory_exposures == []
         del continuation, request, target, tool_trace_collector, recorder, progress
         order.append("first batch")
         batch_started.set()

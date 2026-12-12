@@ -14,6 +14,7 @@ from mindroom.dispatch_source import (
     is_automation_source_kind,
 )
 from mindroom.history.types import HistoryScope
+from mindroom.memory.contracts import MemoryExposure
 from mindroom.redaction import redact_sensitive_text
 from mindroom.reply_lifecycle import ApprovalFailureKind, ReplyState
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
@@ -46,6 +47,7 @@ __all__ = [
     "ApprovalMemoryTurn",
     "activate",
     "all_owners",
+    "checkpoint_memory_exposures",
     "claim",
     "create",
     "delete",
@@ -300,6 +302,7 @@ class ApprovalContinuation:
     attachment_ids: tuple[str, ...] = ()
     # Files registered by tools this turn, not incoming attachments or Matrix reply metadata.
     runtime_attachment_ids: tuple[str, ...] = ()
+    memory_exposures: tuple[MemoryExposure, ...] = ()
     mentioned_agents: tuple[str, ...] = ()
     hook_source: str | None = None
     message_received_depth: int = 0
@@ -347,6 +350,10 @@ class ApprovalContinuation:
         return self.sources.pending_event_ids
 
 
+def _exposure_pairs(exposures: tuple[MemoryExposure, ...]) -> list[list[str]]:
+    return [[item.backend, item.token] for item in exposures]
+
+
 def _context(continuation: ApprovalContinuation) -> dict[str, object]:
     """Return the opaque response snapshot stored beside normalized routing facts."""
     return {
@@ -371,6 +378,11 @@ def _context(continuation: ApprovalContinuation) -> dict[str, object]:
         "request_body": continuation.request_body,
         "attachment_ids": list(continuation.attachment_ids),
         "runtime_attachment_ids": list(continuation.runtime_attachment_ids),
+        **(
+            {"memory_exposures": _exposure_pairs(continuation.memory_exposures)}
+            if continuation.memory_exposures
+            else {}
+        ),
         "mentioned_agents": list(continuation.mentioned_agents),
         "hook_source": continuation.hook_source,
         "message_received_depth": continuation.message_received_depth,
@@ -519,6 +531,13 @@ def _from_rows(
         # Handling: absence reads as empty, never inferring access from the paused call's arguments.
         # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_legacy_continuation_has_no_runtime_attachments.
         runtime_attachment_ids=tuple(cast("list[str]", stored.get("runtime_attachment_ids", []))),
+        # LEGACY_COMPAT: Approval continuations without memory references.
+        # Legacy format: context_json has no memory_exposures key.
+        # Last legacy release: v2026.12.387, newest when written; the first release with this change stores
+        #   nonempty snapshots as ordered selector/token pairs.
+        # Handling: absence reads as empty, never inferring contributions from history or tool traces.
+        # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_legacy_continuation_has_no_memory_exposures.
+        memory_exposures=tuple(MemoryExposure(backend, token) for backend, token in stored.get("memory_exposures", ())),
         mentioned_agents=tuple(cast("list[str]", stored["mentioned_agents"])),
         hook_source=cast("str | None", stored["hook_source"]),
         message_received_depth=int(stored["message_received_depth"]),
@@ -718,6 +737,32 @@ def claim(transaction: Transaction, principal_id: str, *, approval_id: str, span
     return claimed is not None
 
 
+def checkpoint_memory_exposures(
+    transaction: Transaction,
+    principal_id: str,
+    continuation: ApprovalContinuation,
+    exposures: tuple[MemoryExposure, ...],
+) -> bool:
+    """Save the last reads before FINAL without rewriting any other part of the paused context."""
+    row = transaction.fetchone(
+        "SELECT context_json FROM approval_continuations WHERE principal_id = ? AND approval_id = ?",
+        (principal_id, continuation.approval_id),
+    )
+    if row is None:
+        return False
+    context = json.loads(str(row["context_json"]))
+    context["memory_exposures"] = _exposure_pairs(exposures)
+    updated = transaction.fetchone(
+        """
+        UPDATE approval_continuations SET context_json = ?
+        WHERE principal_id = ? AND approval_id = ? AND state = 'ready' AND generation = ? AND claim_span_id = ?
+        RETURNING approval_id
+        """,
+        (_json(context), principal_id, continuation.approval_id, continuation.generation, continuation.claim_span_id),
+    )
+    return updated is not None
+
+
 @dataclass(frozen=True, slots=True)
 class ApprovalAdvance:
     """One claimed generation's next exact pause."""
@@ -732,6 +777,7 @@ class ApprovalAdvance:
     cli_call: dict[str, object] | None = None
     continuation_count: int | None = None
     runtime_attachment_ids: tuple[str, ...] = ()
+    memory_exposures: tuple[MemoryExposure, ...] = ()
 
     def apply(self, transaction: Transaction, principal_id: str) -> ApprovalContinuation | None:
         """Replace the claimed generation with this next exact pause."""
@@ -765,6 +811,8 @@ class ApprovalAdvance:
             generation=next_generation,
             cli_call=self.cli_call,
             runtime_attachment_ids=runtime_attachment_ids,
+            # The resumed tool context already includes every earlier contribution, including repeats.
+            memory_exposures=self.memory_exposures,
         )
         updated = transaction.fetchone(
             """

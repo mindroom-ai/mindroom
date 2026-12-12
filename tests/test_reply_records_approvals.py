@@ -43,6 +43,7 @@ from mindroom.matrix_content_keys import (
     STREAM_STATUS_KEY,
     STREAM_STATUS_STREAMING,
 )
+from mindroom.memory.contracts import MemoryExposure
 from mindroom.reply_lifecycle import ApprovalFailureKind, NoteKind
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import Segment, decode_presentation, encode_presentation, note_segment, render_body
@@ -751,6 +752,8 @@ async def test_a_turn_approved_in_place_settles_through_its_approval(tmp_path: P
     async with _approval_bot(tmp_path, requires_human=False) as bot:
         runner = unwrap_extracted_collaborator(bot._response_runner)
 
+        read = MemoryExposure("plugin:notes", "read")
+
         async def approved_in_place(*_args: object, **_kwargs: object) -> str:
             context = get_tool_runtime_context()
             assert context is not None
@@ -762,12 +765,18 @@ async def test_a_turn_approved_in_place_settles_through_its_approval(tmp_path: P
             if not answers:
                 msg = "model down"
                 raise RuntimeError(msg)
+            assert context._memory_exposures is not None
+            context._memory_exposures.append(read)
             return "Done reading."
 
-        with patch_response_runner_module(
-            stream_agent_response=_model_stream(AsyncMock(side_effect=approved_in_place)),
-            should_use_streaming=AsyncMock(return_value=False),
-            typing_indicator=_noop_typing,
+        store = runner.deps.approval_store
+        with (
+            patch.object(type(store), "checkpoint_memory_exposures", wraps=store.checkpoint_memory_exposures) as save,
+            patch_response_runner_module(
+                stream_agent_response=_model_stream(AsyncMock(side_effect=approved_in_place)),
+                should_use_streaming=AsyncMock(return_value=False),
+                typing_indicator=_noop_typing,
+            ),
         ):
             # A model error ends the reply rather than raising out of the turn.
             await runner.generate_response(_plain_request(_target()))
@@ -781,6 +790,8 @@ async def test_a_turn_approved_in_place_settles_through_its_approval(tmp_path: P
         assert await bot.journal_principal().approvals.approval_continuation_for_source("$event") is None
         assert not await bot._reply_runtime.store.is_pending("$event")
         if answers:
+            save.assert_awaited_once()
+            assert save.await_args.args[1] == (read,)
             assert _sent_bodies(bot)[-1] == "Done reading."
         else:
             assert "model down" in _sent_bodies(bot)[-1]

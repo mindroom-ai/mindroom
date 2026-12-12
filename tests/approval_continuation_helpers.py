@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.event_journal.store import PrincipalStore
     from mindroom.llm.provider import ModelRequest
+    from mindroom.memory.contracts import MemoryExposure
     from mindroom.message_target import MessageTarget
 
 # The decided calls of a receipt that a test binds only to see which requests carry it, and its text.
@@ -229,6 +230,7 @@ async def advance_continuation(
     cli_call: dict[str, object] | None = None,
     continuation_count: int | None = None,
     runtime_attachment_ids: tuple[str, ...] = (),
+    memory_exposures: tuple[MemoryExposure, ...] = (),
 ) -> ApprovalContinuation | None:
     """Advance one claimed generation to its run's next pause on ``calls``, pausing the resume that ran it."""
     current = await principal.approvals.approval_continuation(approval_id)
@@ -251,6 +253,7 @@ async def advance_continuation(
             cli_call=cli_call,
             continuation_count=continuation_count,
             runtime_attachment_ids=runtime_attachment_ids,
+            memory_exposures=memory_exposures,
         ),
         ReplyRowRequest(
             reply_id=reply.reply_id,

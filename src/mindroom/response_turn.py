@@ -98,6 +98,7 @@ if TYPE_CHECKING:
     from mindroom.llm.usage import ProviderCall, RunMetrics
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.media_inputs import MediaInputs
+    from mindroom.memory.contracts import MemoryExposure
     from mindroom.owner_run_options import OwnerRun
     from mindroom.participation import ParticipationGate
     from mindroom.providers.login_notices import FallbackLoginNotice
@@ -691,6 +692,7 @@ class PausedAttempt:
     cli_call: dict[str, object] | None = None
     continuation_count: int = 0
     runtime_attachment_ids: tuple[str, ...] = ()
+    memory_exposures: tuple[MemoryExposure, ...] = ()
 
     @property
     def tools(self) -> tuple[ToolExecution, ...]:
@@ -829,12 +831,14 @@ def _paused_attempt_from_pause(
         raise RuntimeError(msg)
     if not pending:
         return None
+    runtime = get_tool_runtime_context()
     return PausedAttempt(
         session_id=session_id,
         run_id=run_id,
         requirements=pending,
         toolkit_owners=toolkit_owners,
-        runtime_attachment_ids=retained_runtime_attachment_ids(get_tool_runtime_context()),
+        runtime_attachment_ids=retained_runtime_attachment_ids(runtime),
+        memory_exposures=tuple(runtime._memory_exposures) if runtime and runtime._memory_exposures else (),
     )
 
 

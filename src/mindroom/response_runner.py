@@ -40,6 +40,7 @@ from mindroom.entity_resolution import entity_identity_registry, persisted_bot_u
 from mindroom.error_handling import log_reply_error, model_error_labels
 from mindroom.event_journal.models import EventKind
 from mindroom.final_delivery import (
+    AwaitingApproval,
     Cancelled,
     Completed,
     Failed,
@@ -2591,6 +2592,24 @@ class ResponseRunner:
             return replace(outcome, login_fallback=login_fallback)
         return outcome
 
+    async def _deliver_generated_final(
+        self,
+        request: FinalDeliveryRequest,
+        progress: TurnProgress,
+    ) -> FinalDeliveryOutcome:
+        # A live CLI wait resumes in place, so the original turn (not a resume span) can own an approval's FINAL.
+        handle = current_span()
+        if handle is not None and handle.reply.approval_id is not None:
+            claimed = await self.approvals.checkpoint_final_exposures(
+                handle.reply.approval_id,
+                handle.span_id,
+                request.identity,
+            )
+            if claimed is None:
+                return FinalDeliveryOutcome(ending=AwaitingApproval())
+        progress.note_delivery_started()
+        return await self.deps.delivery_gateway.deliver_final(request)
+
     async def _deliver_streamed(
         self,
         turn: _LockedTurn,
@@ -2655,8 +2674,7 @@ class ResponseRunner:
                     raise
                 if participation is not None and participation.is_silent:
                     return participation_silence(participation)
-                progress.note_delivery_started()
-                delivery = await self.deps.delivery_gateway.deliver_final(
+                delivery = await self._deliver_generated_final(
                     FinalDeliveryRequest(
                         target=runtime.tool_context.target,
                         stream_completion=completion,
@@ -2666,6 +2684,7 @@ class ResponseRunner:
                         existing_event_id=shown_event_id,
                         allow_new_terminal_message=None if participation is None else lambda: participation.approved,
                     ),
+                    progress,
                 )
                 self._note_final_delivery_timing(request, delivery)
         except asyncio.CancelledError as exc:
@@ -2744,8 +2763,7 @@ class ResponseRunner:
 
         if runtime.participation is not None and runtime.participation.is_silent:
             return participation_silence(runtime.participation)
-        progress.note_delivery_started()
-        delivery = await self.deps.delivery_gateway.deliver_final(
+        delivery = await self._deliver_generated_final(
             FinalDeliveryRequest(
                 target=runtime.tool_context.target,
                 existing_event_id=existing_event_id(request),
@@ -2756,6 +2774,7 @@ class ResponseRunner:
                 extra_content=final_extra_content(),
                 empty_reply_text=empty_reply_text(),
             ),
+            progress,
         )
         self._note_final_delivery_timing(request, delivery)
         return delivery

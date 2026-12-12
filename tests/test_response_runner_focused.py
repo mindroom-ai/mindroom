@@ -267,7 +267,7 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.bot_runtime_view import BotRuntimeView
-    from mindroom.event_journal.store import PrincipalStore
+    from mindroom.event_journal.store import EventJournalStore, PrincipalStore
     from mindroom.hooks.context import (
         AfterResponseContext,
         BeforeResponseContext,
@@ -3106,6 +3106,7 @@ async def test_approval_pause_keeps_the_reply_correlation_when_the_request_names
     await _admit_approval_source(runner.deps.replies.store)
     paused = _ordered_pause(
         PausedAttempt(
+            memory_exposures=(MemoryExposure("plugin:notes", "recall"),),
             session_id="session-1",
             run_id="run-paused",
             requirements=(
@@ -3143,6 +3144,7 @@ async def test_approval_pause_keeps_the_reply_correlation_when_the_request_names
     continuation = await runner.deps.approval_store.approval_continuation("approval-reply-correlation")
     assert continuation is not None
     assert continuation.correlation_id == "$question"
+    assert continuation.memory_exposures == paused.memory_exposures
 
 
 @pytest.mark.asyncio
@@ -3984,7 +3986,8 @@ def test_hidden_textless_team_pause_keeps_internal_continuation_snapshot() -> No
 @pytest.mark.asyncio
 async def test_completed_approval_continuation_delivers_canonical_ordered_body_unchanged(tmp_path: Path) -> None:
     """Final delivery cannot flatten structured tool anchors ahead of their stream positions."""
-    runner = unwrap_extracted_collaborator(_bot(tmp_path)._response_runner)
+    bot = _bot(tmp_path)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
     target = _target(thread_id="$thread")
     request = _plain_request(target, source_event_id="$source")
     continuation = approval_continuation(
@@ -3992,8 +3995,10 @@ async def test_completed_approval_continuation_delivers_canonical_ordered_body_u
         room_id=target.room_id,
         thread_id=target.resolved_thread_id,
         response_event_id="$thinking",
-        state="claimed",
     )
+    store = runner.deps.replies.store
+    await _admit_approval_source(store)
+    assert await paused_for_approval(store, continuation) is not None
     trace = [
         ToolTraceEntry(type="tool_call_completed", tool_name="fetch_report"),
         ToolTraceEntry(type="tool_call_completed", tool_name="save_report"),
@@ -4021,12 +4026,13 @@ async def test_completed_approval_continuation_delivers_canonical_ordered_body_u
         patch.object(runner.approvals, "_continue_entity_call", new=continue_call),
         patch.object(DeliveryGateway, "deliver_final", new=deliver_final),
     ):
-        await runner.approvals._execute_claimed_approval(
-            continuation,
-            request=request,
-            target=target,
-            identity=runner.locked.build_lifecycle(request, response_kind="ai").identity,
-        )
+        async with resumed_approval(bot, continuation) as claimed:
+            await runner.approvals._execute_claimed_approval(
+                claimed,
+                request=request,
+                target=target,
+                identity=runner.locked.build_lifecycle(request, response_kind="ai").identity,
+            )
 
     final_request = deliver_final.await_args.args[0]
     assert final_request.response_text == ordered_body
@@ -4038,6 +4044,7 @@ async def _resumed_streamable_approval(
     bot: AgentBot,
     *,
     requester_online: bool,
+    memory_exposures: tuple[MemoryExposure, ...] = (),
     entity_kind: Literal["agent", "team"] = "agent",
 ) -> AsyncIterator[ApprovalContinuation]:
     """Claim one ready agent or team continuation, whose requester is online or away, with its resume span."""
@@ -4053,6 +4060,7 @@ async def _resumed_streamable_approval(
     )
     continuation = approval_continuation(
         approval_id="approval-streamed",
+        memory_exposures=memory_exposures,
         memory_prompt="original request",
         entity_kind=entity_kind,
         show_tool_calls=True,
@@ -4116,6 +4124,104 @@ async def test_approval_continuation_streams_into_its_reply_only_for_streaming_r
     assert ending == Completed()
     progress_edits = [(STREAM_STATUS_STREAMING, body)] if requester_online else []
     assert _approval_reply_edits(runner.locked.client()) == [*progress_edits, (STREAM_STATUS_COMPLETED, body)]
+
+
+@pytest.mark.asyncio
+async def test_frozen_final_recovery_pairs_resumed_exposures_with_acknowledged_id(
+    tmp_path: Path,
+    journal_database: Callable[[], EventJournalStore],
+) -> None:
+    """Crash between FINAL and ack: the next bot needs neither a tool runtime nor a replay of the reads."""
+    bot = _bot(tmp_path, journal_store=journal_database())
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    store = runner.deps.replies.store
+    target = _target(thread_id="$thread", reply_to_event_id="$source")
+    prefix = (MemoryExposure("plugin:notes", "recall"), MemoryExposure("plugin:notes", "get"))
+    expected = (*prefix, MemoryExposure("plugin:notes", "get"))
+    async with memory_turn(tmp_path) as provider:
+        publish_plugins(provider.plugins.generation)
+        bot.config.plugins = provider.config.plugins
+        bot.config.memory.backend = "plugin:notes"
+
+        async def resume(*_args: object, tool_context: ToolRuntimeContext, **_kwargs: object) -> CompletedApprovalRun:
+            with tool_runtime_context(tool_context):
+                await memory.get_agent_memory("m", "general", bot.config, runner.deps.runtime_paths)
+            return CompletedApprovalRun(response_text="done", metadata_content={})
+
+        async def freeze(_request: object) -> FinalDeliveryOutcome:
+            saved = await store.approvals.approval_continuation(claimed.approval_id)
+            assert saved is not None
+            assert saved.memory_exposures == expected
+            await freeze_resume_final(store, claimed, text="done", payload={"body": "done"})
+            return FinalDeliveryOutcome(ending=Owed())
+
+        with (
+            tool_runtime_context(None),
+            patch("mindroom.reply_turn.request.typing_indicator", _noop_typing),
+            patch.object(type(runner.approvals._approval_execution), "continue_run", new=resume),
+            patch.object(DeliveryGateway, "deliver_final", new=AsyncMock(side_effect=freeze)),
+        ):
+            async with _resumed_streamable_approval(bot, requester_online=False, memory_exposures=prefix) as claimed:
+                assert await runner.approvals._run_claimed_approval_lifecycle(claimed, target=target) == Owed()
+
+        delivered: list[AfterResponseContext] = []
+
+        @hook(EVENT_MESSAGE_AFTER_RESPONSE)
+        async def after(ctx: AfterResponseContext) -> None:
+            delivered.append(ctx)
+
+        restarted = _bot(tmp_path, journal_store=journal_database())
+        restarted.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("refs", [after])])
+        recovery = unwrap_extracted_collaborator(restarted._response_runner)
+        reopened = recovery.deps.replies.store
+        restored = await reopened.approvals.approval_continuation(claimed.approval_id)
+        assert restored is not None
+        assert await reopened.claim_matrix_delivery(delivery_id="$source", stage=DeliveryStage.FINAL)
+        await reopened.acknowledge_matrix_delivery(
+            delivery_id="$source",
+            stage=DeliveryStage.FINAL,
+            event_id="$ack",
+            delivered_projections=(),
+        )
+        with (
+            tool_runtime_context(None),
+            patch.object(recovery.deps.tool_runtime, "build_turn_context") as build,
+            patch.object(DeliveryGateway, "deliver_final") as deliver,
+        ):
+            assert await recovery.approvals._finalize_frozen_final(restored, target=target)
+        build.assert_not_called()
+        deliver.assert_not_called()
+        assert [op for op, *_ in memory_provider(provider.plugins).calls] == ["get"]
+        [context] = delivered
+        assert context.turn_id == claimed.turn_id
+        # FINAL edited the paused reply. The visible event is its target, not the edit receipt.
+        assert context.result.delivery_kind == "edited"
+        assert (context.result.response_event_id, context.memory_exposures) == (claimed.response_event_id, expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", [False, True])
+async def test_resume_checkpoints_only_changed_exposures_and_never_delivers_after_losing_claim(
+    tmp_path: Path,
+    changed: bool,
+) -> None:
+    """An unchanged prefix needs no write; a refused checkpoint leaves the reply to its current owner."""
+    bot = _bot(tmp_path)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    async with _resumed_streamable_approval(bot, requester_online=False) as claimed:
+        target = continuation_target(claimed)
+        request = runner.approvals.approval_response_request(claimed, target=target)
+        identity = runner.locked.build_lifecycle(request, response_kind="ai").identity
+        if changed:
+            identity._memory_exposures.append(MemoryExposure("plugin:notes", "get"))
+        with (
+            patch.object(runner.approvals, "_continue_entity_call", return_value=CompletedApprovalRun("done", {})),
+            patch.object(type(runner.deps.approval_store), "checkpoint_memory_exposures", return_value=False) as save,
+            patch.object(DeliveryGateway, "deliver_final", return_value=completed_outcome()) as deliver,
+        ):
+            await runner.approvals._execute_claimed_approval(claimed, request=request, target=target, identity=identity)
+        assert save.await_count == int(changed)
+        assert deliver.await_count == int(not changed)
 
 
 @pytest.mark.asyncio
@@ -4210,6 +4316,7 @@ async def test_streamed_approval_continuation_that_pauses_again_ends_on_its_new_
     runner = unwrap_extracted_collaborator(bot._response_runner)
     gated = _ordered_pause(
         PausedAttempt(
+            memory_exposures=(MemoryExposure("plugin:notes", "recall"), MemoryExposure("plugin:notes", "get")),
             session_id="session-1",
             run_id="run-1",
             requirements=(
@@ -4254,6 +4361,9 @@ async def test_streamed_approval_continuation_that_pauses_again_ends_on_its_new_
                 target=_target(thread_id="$thread", reply_to_event_id="$source"),
             )
 
+    saved = await runner.deps.approval_store.approval_continuation(claimed.approval_id)
+    assert saved is not None
+    assert saved.memory_exposures == paused.memory_exposures
     assert ending == AwaitingApproval()
     assert _approval_reply_edits(runner.locked.client()) == [
         (STREAM_STATUS_STREAMING, "Checked the report."),

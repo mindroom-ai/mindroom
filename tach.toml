@@ -625,6 +625,7 @@ expose = [
 [[modules]]
 path = "mindroom.event_journal"
 depends_on = [
+    "mindroom.memory.contracts",
     "mindroom.postgres_utils",
     "mindroom.dispatch_source",
     "mindroom.constants",
@@ -7074,6 +7075,7 @@ visibility = []
 path = "mindroom.memory.contracts"
 depends_on = []
 visibility = [
+    "mindroom.event_journal",
     "mindroom.reply_turn.locked_turn",
     "mindroom.custom_tools.memory",
     "mindroom.memory._backend",

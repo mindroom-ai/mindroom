@@ -154,6 +154,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal.approval_signals import EndedApproval
     from mindroom.event_journal.models import MatrixDelivery
     from mindroom.llm.runs import AnyRunRecord, RunRequirement
+    from mindroom.memory.contracts import MemoryExposure
     from mindroom.message_target import MessageTarget
     from mindroom.post_response_effects import PostResponseEffectsDeps
     from mindroom.reply_turn.locked_turn import LockedTurns, ReplyTurnDeps
@@ -464,6 +465,7 @@ class ApprovalContinuationRunner:
                 request_body=request.response_envelope.body,
                 attachment_ids=tuple(request.attachment_ids or ()),
                 runtime_attachment_ids=paused.runtime_attachment_ids,
+                memory_exposures=paused.memory_exposures,
                 mentioned_agents=request.response_envelope.mentioned_agents,
                 hook_source=request.response_envelope.hook_source,
                 message_received_depth=request.response_envelope.message_received_depth,
@@ -809,6 +811,7 @@ class ApprovalContinuationRunner:
             delegation_storage_bindings=paused.delegation_storage_bindings,
             cli_call=paused.cli_call,
             runtime_attachment_ids=paused.runtime_attachment_ids,
+            memory_exposures=paused.memory_exposures,
         )
         publishing, shown_with_pause = await self._advance_reply_pause(
             target,
@@ -895,6 +898,25 @@ class ApprovalContinuationRunner:
             settle_terminal=settle_terminal,
         )
 
+    async def checkpoint_final_exposures(
+        self,
+        approval_id: str,
+        claim_span_id: str | None,
+        identity: ResponseIdentity,
+    ) -> ApprovalContinuation | None:
+        """Keep post-pause reads for FINAL recovery, or yield to the reply's new owner."""
+        # An in-place CLI wait can advance the generation within the same span. Only that span can
+        # checkpoint the latest pause, and the write fences its generation again before delivery.
+        current = await self.deps.approval_store.approval_continuation(approval_id)
+        if current is None or current.state != "claimed" or current.claim_span_id != claim_span_id:
+            return None
+        exposures = tuple(identity._memory_exposures)
+        if exposures == current.memory_exposures:
+            return current
+        if not await self.deps.approval_store.checkpoint_memory_exposures(current, exposures):
+            return None
+        return replace(current, memory_exposures=exposures)
+
     async def _execute_claimed_approval(
         self,
         claimed: ApprovalContinuation,
@@ -939,11 +961,14 @@ class ApprovalContinuationRunner:
                 request=request,
                 target=target,
                 tool_trace_collector=tool_trace,
+                memory_exposures=identity._memory_exposures,
                 recorder=recorder,
                 progress=progress,
             )
-        current = await self.deps.approval_store.approval_continuation(claimed.approval_id) or claimed
         if isinstance(result, CompletedApprovalRun):
+            current = await self.checkpoint_final_exposures(claimed.approval_id, claimed.claim_span_id, identity)
+            if current is None:
+                return FinalDeliveryOutcome(ending=AwaitingApproval()), claimed
             outcome = await self.deps.delivery_gateway.deliver_final(
                 FinalDeliveryRequest(
                     target=target,
@@ -960,6 +985,9 @@ class ApprovalContinuationRunner:
                 ),
             )
             return replace(outcome, login_fallback=result.login_fallback), current
+        current = await self.deps.approval_store.approval_continuation(claimed.approval_id)
+        if current is None or (current.state == "claimed" and current.claim_span_id != claimed.claim_span_id):
+            return FinalDeliveryOutcome(ending=AwaitingApproval()), claimed
         if current.state in {"waiting", "ready"}:
             return (
                 FinalDeliveryOutcome(
@@ -1018,6 +1046,7 @@ class ApprovalContinuationRunner:
                 request,
                 response_kind=continuation_response_kind(claimed),
                 telemetry=telemetry,
+                memory_exposures=list(claimed.memory_exposures),
             )
             recorder = TurnRecorder(telemetry=telemetry)
             post_effect_continuation = claimed
@@ -1152,7 +1181,11 @@ class ApprovalContinuationRunner:
             return False
         recovered_outcome = await self._approval_outcome_from_delivery(delivery)
         request = self.approval_response_request(continuation, target=target)
-        lifecycle = self.locked.build_lifecycle(request, response_kind=continuation_response_kind(continuation))
+        lifecycle = self.locked.build_lifecycle(
+            request,
+            response_kind=continuation_response_kind(continuation),
+            memory_exposures=list(continuation.memory_exposures),
+        )
         settled = self.locked.pending_turn_end(continuation.turn_id)
         run = settled.run if settled is not None else None
         registry = self.deps.delivery_gateway.deps.response_hooks.hook_context.registry
@@ -1373,6 +1406,7 @@ class ApprovalContinuationRunner:
         request: ResponseRequest,
         target: MessageTarget,
         tool_trace_collector: list[ToolTraceEntry],
+        memory_exposures: list[MemoryExposure] | None = None,
         recorder: TurnRecorder | None = None,
         progress: ProgressPublisher | None,
     ) -> CompletedApprovalRun | PausedAttempt:
@@ -1403,6 +1437,7 @@ class ApprovalContinuationRunner:
         tool_context = replace(
             tool_context,
             runtime_attachment_ids=list(runtime_attachment_ids),
+            _memory_exposures=memory_exposures,
             tool_calls_shown=continuation.show_tool_calls and not request.quiet,
             _matrix_reply_available=request.contact is None and not request.quiet,
         )
