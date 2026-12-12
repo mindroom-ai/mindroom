@@ -26,6 +26,7 @@ from structlog.testing import capture_logs
 
 from mindroom import ai_runtime, loop_hooks, response_turn
 from mindroom.agent_loop.model_loop import LoopHooks
+from mindroom.agent_loop.tools import MAX_CONSECUTIVE_TOOL_FAILURES
 from mindroom.approval.manager import get_approval_store
 from mindroom.approval.receipt import _build_approval_receipt
 from mindroom.approval.receipt_readers import approval_receipt_context
@@ -74,6 +75,7 @@ from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tool_system.runtime_context import current_execution_identity, detached_tool_scope
 from mindroom.tool_system.tool_function import ToolFunction
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from mindroom.turn_record import SourceDisposition
 from tests.agent_tool_helpers import UnansweredCallTools
 from tests.ai_user_id_helpers import _install_inert_post_response_effects
 from tests.approval_continuation_helpers import (
@@ -3340,6 +3342,41 @@ async def test_an_ad_hoc_team_turn_is_dated_in_the_zone_of_the_agent_whose_bot_r
     assert 'ts="2026-03-20 08:16 PDT"' in turn
     assert "[2026-03-20 08:00 PDT] older text" in turn
     assert "UTC" not in turn
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["max_tool_calls", "failing_tool"])
+async def test_configured_team_goal_pauses_at_leader_tool_limit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reason: str,
+) -> None:
+    """A leader that keeps requesting tools after the last delegation cannot leave its goal active."""
+    leader_steps = [delegate("first", "writer", "Investigate")]
+    if reason == "max_tool_calls":
+        leader_steps.extend(delegate(f"repeat-{i}", "writer", "Investigate") for i in range(2))
+    else:
+        # A blank reason fails without parking the goal.
+        leader_steps.extend(
+            calls(tool_call("wait_goal", f"wait-{i}", reason=" ")) for i in range(MAX_CONSECUTIVE_TOOL_FAILURES + 2)
+        )
+    team = squad_turn(tmp_path, monkeypatch, leader=leader_steps, writer=[answer("Report.")])
+    if reason == "max_tool_calls":
+        team.config.teams["squad"].max_tool_calls_per_turn = 1
+    bot = _team_bot(team)
+    request = replace(_request("/goal Investigate"), disposition=SourceDisposition.GOAL)
+    with _older_thread_history(bot), patch_response_runner_module(should_use_streaming=AsyncMock(return_value=False)):
+        await bot._response_runner.generate_team_response_helper(
+            request,
+            member_names=team.member_names,
+            team_mode="coordinate",
+        )
+    leader, [member] = team.stored_runs()
+    assert member.loop_stop_reason is None
+    assert leader.loop_stop_reason == reason
+    goal = await bot.journal_principal().goals.get(ROOM_ID, THREAD_ID)
+    assert goal
+    assert (goal.owner_entity_kind, goal.status, goal.reason) == ("team", "paused", "step_limit")
 
 
 @pytest.mark.asyncio

@@ -11700,6 +11700,7 @@ depends_on = [
     "mindroom.matrix_content_keys",
     "mindroom.dispatch_replay_guard",
     "mindroom.entity_resolution",
+    "mindroom.goals.state",
     "mindroom.matrix.event_info",
     "mindroom.matrix.thread_history_result",
     "mindroom.response_admission",

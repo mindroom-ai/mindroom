@@ -2691,6 +2691,7 @@ async def test_goal_control_ends_work_at_the_next_loop_boundary(
 async def test_an_authored_goal_restarts_with_only_its_unfinished_work(  # noqa: PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    echo_tool: type[_EchoTools],
     action: str | None,
     status: str | None,
 ) -> None:
@@ -2713,11 +2714,19 @@ async def test_an_authored_goal_restarts_with_only_its_unfinished_work(  # noqa:
     checkpoint = "Done." if transition == "complete" else "Awaiting review."
     script = [
         calls(tool_call(f"{transition}_goal", "finish", **arguments)),
-        [Await(check_recovered_policy), *answer(checkpoint)],
+        # Even if the provider ignores the text-only request, preserve the prose without executing the batch.
+        [Await(check_recovered_policy), *calls(tool_call("echo", "extra", text="unexpected"), content=checkpoint)],
     ]
     if fulfilled:
         script.insert(1, [_blocks(reached)])
-    turn = await _turn(tmp_path, monkeypatch, streaming=True, seed_source=False, scripts={"default": script})
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        seed_source=False,
+        tools=[_ECHO_TOOL],
+        scripts={"default": script},
+    )
     task = "/goal Check the report"
     model = turn.models["default"]
 
@@ -2754,6 +2763,7 @@ async def test_an_authored_goal_restarts_with_only_its_unfinished_work(  # noqa:
         assert goal.status == status
 
     replacement = _new_bot(tmp_path, direct_response_admission=False)
+    replacement.config.agents["general"].tools = [_ECHO_TOOL]
     replacement.client = turn.bot.client
     replacement._journal_dispatcher.room_for_id = turn.bot._journal_dispatcher.room_for_id
     await replacement._reply_runtime.start()
@@ -2763,13 +2773,15 @@ async def test_an_authored_goal_restarts_with_only_its_unfinished_work(  # noqa:
 
     resumed = model.requests[2 if fulfilled else 0 :]
     assert len(resumed) == (1 if fulfilled else 2)
+    assert "echo" in {tool.name for tool in model.requests[0].tools}
+    assert resumed[-1].tools == ()
+    assert resumed[-1].tool_choice == "none"
+    assert not echo_tool.calls
     first = resumed[0]
-    offered = {tool.name for tool in first.tools}
     if fulfilled:
-        assert offered.isdisjoint({"start_goal", "wait_goal", "pause_goal", "complete_goal"})
         assert await goals.get(_ROOM, _SOURCE) == (goal if status else None)
     else:
-        assert "complete_goal" in offered
+        assert "complete_goal" in {tool.name for tool in first.tools}
     assert (GOAL_INSTRUCTIONS in goal_context(first.messages)) is not fulfilled
     assert any(task in message.get_content_string() for message in first.messages if message.role == "user")
     *earlier, replay = stored_runs(turn.bot.config, turn.bot.runtime_paths, session_id)

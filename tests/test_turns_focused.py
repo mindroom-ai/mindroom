@@ -1284,6 +1284,41 @@ async def test_older_voice_turn_reaches_policy_despite_newer_text(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("history_degraded", [False, True])
+@pytest.mark.parametrize("control", ["/goal resume", "cancel goal"])
+async def test_goal_control_precedes_pending_requester_followup(
+    config: Config,
+    tmp_path: Path,
+    control: str,
+    *,
+    history_degraded: bool,
+) -> None:
+    """A later pending message must not absorb a goal control in either supersession guard."""
+    harness = _build_harness(config, tmp_path)
+    room = _room_with_members(config, "general")
+    goals = harness.runtime.orchestrator.event_journal_store().goals
+    goal = await goals.start(
+        room.room_id,
+        _THREAD_ROOT,
+        owner_entity="general",
+        owner_entity_kind="agent",
+        requester_id=_SENDER,
+        objective="watch",
+        invocation="original",
+        reply_id="original",
+    )
+    assert goal
+    assert await goals.change(goal, "wait", "pending")
+    earlier = _text_event(control, thread_id=_THREAD_ROOT)
+    await harness.journal_principal.admit(_inbound_event(_ROOM_ID, earlier, EventKind.MESSAGE, EventClass.ACTIONABLE))
+    newer = await _serve_newer_requester_message(harness, config, history_degraded=history_degraded)
+    assert isinstance(newer, nio.RoomMessageText)
+    await harness.deliver(room, earlier)
+    await harness.deliver(room, newer)
+    assert [request.reply_to_event_id for request in harness.runner.requests] == [earlier.event_id, newer.event_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("history_degraded", [False, True])
 async def test_a_superseded_turn_whose_reply_keeps_it_runs(
     config: Config,
     tmp_path: Path,

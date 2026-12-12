@@ -33,6 +33,7 @@ from mindroom.dispatch_source import (
     scheduled_history_limit_from_content,
 )
 from mindroom.entity_resolution import current_internal_sender_ids, entity_identity_registry
+from mindroom.goals.state import is_goal_cancellation
 from mindroom.hooks.execution import bot_judgment_observation
 from mindroom.hooks.ingress import hook_ingress_policy
 from mindroom.logging_config import bound_log_context
@@ -738,6 +739,9 @@ class TurnDispatcher:
         may_be_superseded = (
             prepared.dispatch.envelope.origin.may_be_superseded_by_newer_requester_turn
             and prepared.handled_turn.sources_all_from_requester(requester_user_id)
+            # A later prompt cannot stand in for an authored goal change before admission applies it.
+            and prepared.dispatch.source_disposition is None
+            and not is_goal_cancellation(event.body)
             # A later turn's history shows a voice message only as a file: its transcript is posted,
             # and read, only by the turn that answers it.
             and not (prepared.turn.payload.voice_transcript or prepared.turn.payload.raw_audio_fallback)

@@ -38,7 +38,7 @@ from mindroom.agent_loop.tools import (
     tool_result_message,
 )
 from mindroom.background_tasks import wait_for_future_until_complete
-from mindroom.goal_mode import is_goal_action, observed_goal_owner
+from mindroom.goal_mode import observed_goal_owner
 from mindroom.llm.errors import (
     ContextWindowExceeded,
     ModelOutputLimitError,
@@ -178,11 +178,17 @@ class LoopState:
         limit = self.max_tool_calls_per_turn
         return limit is None or self.record.counted_tool_calls < limit
 
+    @property
+    def _finalizing_goal(self) -> bool:
+        """A persistent goal receipt permits only final prose, including on a replay without owner hooks."""
+        owner = observed_goal_owner(self.record)
+        return bool(owner and owner.get("goal_id") and owner.get("fulfilled"))
+
     def request(self, messages: Sequence[Message] | None = None) -> ModelRequest:
         """Return the request the loop sends with ``messages``, the live messages unless given."""
         sent = self.messages if messages is None else messages
         request = replace(self.request_template, messages=tuple(sent), tools=self.tools)
-        return request.without_tools() if self.no_tools else request
+        return request.without_tools() if self.no_tools or self._finalizing_goal else request
 
 
 @dataclass(frozen=True, slots=True)
@@ -525,17 +531,16 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                 break
             calls_at_last_answer = record.model_calls
             if not message.tool_calls:
-                if isinstance(record, RunRecord):
-                    if turn.stop_reason in ("output_limit", "incomplete", "content_filter", "refusal"):
-                        record.metadata = {**(record.metadata or {}), RUN_LOOP_STOP_REASON: turn.stop_reason}
-                    elif (
-                        turn.stop_reason in (None, "end")
-                        and record.metadata is not None
-                        and message.meta.cut_off_text is None
-                        and message.authored_text().strip()
-                    ):
-                        record.metadata.pop(RUN_LOOP_STOP_REASON, None)
-                        record.metadata.pop(RUN_LOOP_STOP_DETAIL, None)
+                if turn.stop_reason in ("output_limit", "incomplete", "content_filter", "refusal"):
+                    record.metadata = {**(record.metadata or {}), RUN_LOOP_STOP_REASON: turn.stop_reason}
+                elif (
+                    turn.stop_reason in (None, "end")
+                    and record.metadata is not None
+                    and message.meta.cut_off_text is None
+                    and message.authored_text().strip()
+                ):
+                    record.metadata.pop(RUN_LOOP_STOP_REASON, None)
+                    record.metadata.pop(RUN_LOOP_STOP_DETAIL, None)
                 if (continuation := await _continue_after_text(hooks, state, turn)) is None:
                     break
                 continue
@@ -566,6 +571,10 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
     yield LoopEnded(paused=progress.paused, stop_reason=stop_reason)
 
 
+async def _owner_allows_tools(state: LoopState, hooks: LoopHooks) -> bool:
+    return not state._finalizing_goal and (hooks.owner_guard is None or await hooks.owner_guard(state, "tools"))
+
+
 async def _accept_response(
     state: LoopState,
     progress: _Progress,
@@ -580,9 +589,7 @@ async def _accept_response(
     if hooks.on_login_fallback is not None and tracker.login_fallback is not None:
         hooks.on_login_fallback(tracker.login_fallback)
     _notify_usage_updated(hooks, state)
-    if message.tool_calls and (
-        _interrupted(hooks) or (hooks.owner_guard is not None and not await hooks.owner_guard(state, "tools"))
-    ):
+    if message.tool_calls and (_interrupted(hooks) or not await _owner_allows_tools(state, hooks)):
         if (prose := _discard_unstarted_batch(state, message, steer)) is not None:
             await _after_turn(hooks, state, request, prose)
         return False
@@ -622,8 +629,8 @@ def _end_for_failing_tool(tool_name: str, state: LoopState, progress: _Progress)
     tool = state.record.failing_tools[tool_name]
     logger.warning("failing_tool_ended_run", entity=_entity(state.record), tool_name=tool_name)
     text = failing_tool_stop_text(tool_name, tool)
-    if isinstance(record := state.record, RunRecord):
-        record.metadata = {**(record.metadata or {}), RUN_LOOP_STOP_REASON: "failing_tool", RUN_LOOP_STOP_DETAIL: text}
+    record = state.record
+    record.metadata = {**(record.metadata or {}), RUN_LOOP_STOP_REASON: "failing_tool", RUN_LOOP_STOP_DETAIL: text}
     _add_text(text, state, progress)
     return TextDelta(text)
 
@@ -671,10 +678,6 @@ async def _before_request(hooks: LoopHooks, state: LoopState) -> RequestDecision
         return EndRun(limit)
     if hooks.owner_guard is not None and not await hooks.owner_guard(state, "prepare"):
         return EndRun()
-    if (owner := observed_goal_owner(state.record)) and owner.get("goal_id") and owner.get("fulfilled"):
-        remaining = {name: fn for name, fn in state.offered.functions.items() if not is_goal_action(fn)}
-        state.offered = PreparedTools(functions=remaining)
-        state.tools = tuple(tool for tool in state.tools if tool.name in remaining)
     for hook in hooks.before_request:
         decision = await hook(state)
         if isinstance(decision, EndRun):
@@ -988,9 +991,7 @@ async def _answer_resumed(
     answered: list[ToolExecution] = []
     for requirement in decided:
         execution = requirement.tool_execution
-        if execution.confirmed is True and (
-            state.no_tools or (hooks.owner_guard is not None and not await hooks.owner_guard(state, "tools"))
-        ):
+        if execution.confirmed is True and (state.no_tools or not await _owner_allows_tools(state, hooks)):
             execution.is_error = True
             execution.counts_as_tool_failure = False
             execution.requires_confirmation = False
