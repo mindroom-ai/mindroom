@@ -24,6 +24,27 @@ from mindroom.matrix.event_types import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
 
+__all__ = [
+    "PollAnswer",
+    "PollKind",
+    "PollRelationEvent",
+    "PollStart",
+    "PollState",
+    "build_poll_edit_content",
+    "build_poll_end_content",
+    "build_poll_response_content",
+    "build_poll_start_content",
+    "derive_poll_state",
+    "format_poll_context_summary",
+    "new_answer_id",
+    "parse_poll_replacement",
+    "parse_poll_response_content",
+    "parse_poll_start_content",
+    "parse_poll_start_event_content",
+    "poll_relation_type",
+    "validate_poll_draft",
+]
+
 _MIN_ANSWERS = 2
 _MAX_AUTHOR_ANSWERS = 10
 _MAX_INCOMING_ANSWERS = 20
@@ -140,6 +161,19 @@ def parse_poll_start_content(content: Mapping[str, object], event_type: str | No
         if isinstance(record := content.get(key), Mapping):
             return _parse_start(record, event_type or key)
     return None
+
+
+def parse_poll_start_event_content(content: Mapping[str, object], event_type: str) -> PollStart | None:
+    """Read a start or a replacement, never treating an edit's fallback as its definition."""
+    relation = content.get("m.relates_to")
+    if isinstance(relation, Mapping) and relation.get("rel_type") == "m.replace":
+        if not isinstance(relation.get("event_id"), str) or not relation["event_id"]:
+            return None
+        replacement = content.get("m.new_content")
+        if not isinstance(replacement, Mapping):
+            return None
+        content = replacement
+    return parse_poll_start_content(content, event_type)
 
 
 def _parse_start(record: Mapping[str, object], event_type: str) -> PollStart | None:
@@ -279,6 +313,18 @@ def poll_relation_type(content: Mapping[str, object], poll_id: str) -> str | Non
     return None
 
 
+def parse_poll_replacement(root: PollRelationEvent, edit: PollRelationEvent) -> PollStart | None:
+    """Return the replacement definition only for a valid edit of this original."""
+    if (
+        edit.sender != root.sender
+        or edit.event_type != root.event_type
+        or edit.order <= root.order
+        or poll_relation_type(edit.content, root.event_id) != "m.replace"
+    ):
+        return None
+    return parse_poll_start_event_content(edit.content, edit.event_type)
+
+
 def _effective_start(root: PollRelationEvent, edits: Iterable[PollRelationEvent]) -> PollStart:
     start = parse_poll_start_content(root.content, root.event_type)
     if start is None:
@@ -286,14 +332,7 @@ def _effective_start(root: PollRelationEvent, edits: Iterable[PollRelationEvent]
         raise ValueError(msg)
     order = root.order
     for edit in edits:
-        if (
-            edit.sender == root.sender
-            and edit.event_type == root.event_type
-            and edit.order > order
-            and poll_relation_type(edit.content, root.event_id) == "m.replace"
-            and isinstance(new := edit.content.get("m.new_content"), Mapping)
-            and (parsed := parse_poll_start_content(new, root.event_type)) is not None
-        ):
+        if edit.order > order and (parsed := parse_poll_replacement(root, edit)) is not None:
             start, order = parsed, edit.order
     return start
 

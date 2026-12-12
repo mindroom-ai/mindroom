@@ -33,8 +33,9 @@ from mindroom.matrix.room_thread_pages import (
     is_standalone_thread_root,
     raw_room_messages_page,
 )
+from mindroom.matrix_content_keys import UNREADABLE_EDIT_NOTICE
 from tests.polls.conftest import wire_event
-from tests.test_conversation_hydration import BOT, ROOM, FakeClient, hydrator, parse, raw, redaction
+from tests.test_conversation_hydration import BOT, ROOM, FakeClient, encrypted, hydrator, parse, raw, redaction
 from tests.test_matrix_message_tool import _make_context
 
 if TYPE_CHECKING:
@@ -98,6 +99,71 @@ async def test_room_walk_matches_live_projection(
     assert ROOM_HISTORY_MESSAGE_TYPES == ("m.room.message", "m.room.encrypted")
 
 
+async def test_poll_edit_requires_new_content_live_and_rebuilt(
+    journal_store: EventJournalStore,
+    draft: PollStart,
+) -> None:
+    """A parseable replacement fallback is not a poll definition."""
+    root = wire_event("$poll", build_poll_start_content(draft))
+    fallback = build_poll_edit_content("$poll", replace(draft, question="Dinner?"))
+    del fallback["m.new_content"]
+    malformed = wire_event("$bad", fallback, ts=12)
+    live, rebuilt = journal_store.principal("live"), journal_store.principal("rebuilt")
+    for source in (root, malformed):
+        views = ingestion_timeline_views(
+            room_id=ROOM,
+            source=source,
+            self_sender=BOT,
+            provenance=nio.TimelineEventProvenance.LIVE,
+        )
+        assert views is not None
+        await live.admit(*views)
+
+    client = FakeClient(history=[malformed, root])
+    await hydrator(rebuilt, client).ensure_hydrated(room_id=ROOM, thread_id=None)
+    for store in (live, rebuilt):
+        page = await store.read_conversation(room_id=ROOM, thread_id=None, limit=10)
+        [message] = projected_visible_messages(page)
+        assert message.latest_event_id == "$poll"
+        assert message.body == format_poll_context_summary(draft, "$poll")
+
+
+async def test_redaction_refresh_preserves_unreadable_poll_edit_notice(
+    journal_store: EventJournalStore,
+    draft: PollStart,
+) -> None:
+    """A readable fallback poll revision must not look current after a newer edit stays encrypted."""
+    store = journal_store.principal("refresh")
+    root = wire_event("$poll", {draft.event_type: build_poll_start_content(draft)[draft.event_type]})
+    edit = wire_event("$edit", build_poll_edit_content("$poll", replace(draft, question="Dinner?")), ts=12)
+    for source in (root, edit, redaction("$redaction", "$edit", ts=14)):
+        views = ingestion_timeline_views(
+            room_id=ROOM,
+            source=source,
+            self_sender=BOT,
+            provenance=nio.TimelineEventProvenance.LIVE,
+        )
+        assert views is not None
+        await store.admit(*views)
+    page = await store.read_conversation(room_id=ROOM, thread_id=None, limit=10)
+    assert len(page.refresh_pending) == 1
+    hidden_edit = encrypted(
+        "$hidden",
+        sender=root["sender"],
+        ts=15,
+        relates_to={"rel_type": "m.replace", "event_id": "$poll"},
+    )
+    wrong_type = raw("$text-edit", "Not a poll", ts=16, replaces="$poll", sender=root["sender"])
+    client = FakeClient(events={"$poll": root}, relations={"$poll": [wrong_type, hidden_edit]}, olm=object())
+    await hydrator(store, client).resolve_refreshes(page.refresh_pending)
+    page = await store.read_conversation(room_id=ROOM, thread_id=None, limit=10)
+    assert not page.refresh_pending
+    messages = projected_visible_messages(page)
+    [message] = messages
+    assert message.body == f"{format_poll_context_summary(draft, '$poll')}\n\n{UNREADABLE_EDIT_NOTICE}"
+    assert await latest_visible_sources(None, ROOM, ["$poll"], messages) == {}
+
+
 async def test_poll_as_thread_root(journal_store: EventJournalStore, draft: PollStart) -> None:
     """The existing thread walk admits a poll root and its replies, but not votes."""
     root = wire_event("$poll", build_poll_start_content(draft))
@@ -121,7 +187,10 @@ async def test_visible_reads_fold_bundled_edit_without_relations(draft: PollStar
     edit_content = build_poll_edit_content("$poll", changed)
     new_content = {draft.event_type: edit_content[draft.event_type]}
     edit_content["m.new_content"] = new_content
-    root["unsigned"] = {"m.relations": {"m.replace": wire_event("$edit", edit_content, ts=15)}}
+    mismatched = wire_event("$wrong-type", edit_content, event_type=STABLE_POLL_START_TYPE, ts=16)
+    root["unsigned"] = {
+        "m.relations": {"m.replace": {"event": wire_event("$edit", edit_content, ts=15), "latest_event": mismatched}},
+    }
     context = _make_context(storage_path=tmp_path)
     client = context.client
     client._send = AsyncMock(return_value=RawRoomEventResponse.from_dict(root, ROOM))

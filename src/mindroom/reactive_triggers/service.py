@@ -1215,14 +1215,18 @@ class ReactiveTriggerService:
         assert isinstance(rule.source, RoomMessageSourceSpec)
 
         msg_cursor = RoomCursor(created_ts=msg.timestamp, logical_event_id=msg.event_id)
-        decision = await self._check_room_message_eligibility(
-            rule=rule,
-            bot=bot,
-            source_room_id=source_room_id,
-            msg=msg,
-            config=config,
-            observed_room=observed_room,
-            poll_failed_rooms=poll_failed_rooms,
+        decision = (
+            "skip"
+            if msg.is_poll
+            else await self._check_room_message_eligibility(
+                rule=rule,
+                bot=bot,
+                source_room_id=source_room_id,
+                msg=msg,
+                config=config,
+                observed_room=observed_room,
+                poll_failed_rooms=poll_failed_rooms,
+            )
         )
         if decision == "hold":
             return False

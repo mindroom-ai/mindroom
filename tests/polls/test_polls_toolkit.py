@@ -51,6 +51,7 @@ class _Room:
     powers: dict[str, Any] | None = field(default_factory=dict)
     create: dict[str, Any] = field(default_factory=dict)
     additional_state: list[dict[str, Any]] = field(default_factory=list)
+    thread_events: dict[str, dict[str, Any]] = field(default_factory=dict)
     encrypted: bool = False
 
     @property
@@ -83,10 +84,11 @@ class _Room:
             self.sent.append((event_type, json.loads(data)))
             return response.from_dict({"event_id": f"$sent{len(self.sent)}"}, *response_data)
         assert method == "GET"
-        if response is RawRoomEventResponse:
-            assert unquote(url.path).endswith(f"/event/{_POLL}")
-            self.reads.append("root")
-            return response.from_dict(self.root, *response_data)
+        if response in (RawRoomEventResponse, nio.RoomGetEventResponse):
+            event_id = unquote(url.path.rsplit("/", 1)[-1])
+            self.reads.append("root" if event_id == _POLL else event_id)
+            source = self.root if event_id == _POLL else self.thread_events[event_id]
+            return response.from_dict(source, *response_data)
         if response is RoomEventRelationsResponse:
             assert unquote(url.path).endswith(f"/relations/{_POLL}")
             query = parse_qs(url.query)
@@ -182,7 +184,65 @@ async def test_create_stamps_requester_and_thread_fallback(room: _Room) -> None:
         "m.in_reply_to": {"event_id": "$latest"},
     }
     assert [answer["id"] for answer in content[kind]["answers"]] == [answer["id"] for answer in result["answers"]]
-    assert room.reads == ["m.room.encryption"]
+    assert room.reads == ["state", "m.room.encryption"]
+
+
+@pytest.mark.parametrize("visibility", ["joined", "invited"])
+async def test_create_checks_explicit_target_root_and_fallback_history(
+    room: _Room,
+    draft: PollStart,
+    visibility: str,
+) -> None:
+    """A visible reply cannot authorize its hidden root or leak a hidden fallback event ID."""
+    room.additional_state = [
+        {
+            "type": "m.room.history_visibility",
+            "state_key": "",
+            "origin_server_ts": 1,
+            "content": {"history_visibility": visibility},
+        },
+        {"type": "m.room.member", "state_key": _ALICE, "origin_server_ts": 9, "content": {"membership": "join"}},
+    ]
+    room.thread_events = {
+        "$old-root": wire_event("$old-root", build_poll_start_content(draft), ts=7),
+        "$visible-reply": wire_event(
+            "$visible-reply",
+            {"msgtype": "m.text", "body": "reply", "m.relates_to": {"rel_type": "m.thread", "event_id": "$old-root"}},
+            event_type="m.room.message",
+            ts=19,
+        ),
+        "$hidden-reply": wire_event(
+            "$hidden-reply",
+            {"msgtype": "m.text", "body": "old reply"},
+            event_type="m.room.message",
+            ts=8,
+        ),
+        "$new-edit": wire_event(
+            "$new-edit",
+            {
+                "msgtype": "m.text",
+                "body": "edited",
+                "m.relates_to": {"rel_type": "m.replace", "event_id": "$hidden-reply"},
+            },
+            event_type="m.room.message",
+            ts=20,
+        ),
+    }
+    reader = room.context.conversation_reader
+    latest = AsyncMock(return_value="$new-edit")
+    reader.latest_thread_event_id = latest
+    denied = await room.run("create", thread_id="$visible-reply", question="Q?", answers=["A", "B"])
+    assert denied["status"] == "error"
+    assert "readable room history" in denied["message"]
+    assert not room.sent
+    latest.assert_not_awaited()
+
+    room.thread_events["$old-root"]["origin_server_ts"] = 10
+    created = await room.run("create", thread_id="$visible-reply", question="Q?", answers=["A", "B"])
+    assert created["status"] == "ok"
+    assert created["thread_id"] == "$old-root"
+    [(_, content)] = room.sent
+    assert content["m.relates_to"]["m.in_reply_to"] == {"event_id": "$old-root"}
 
 
 async def test_get_paginates_and_decrypts_before_tally(room: _Room, draft: PollStart) -> None:

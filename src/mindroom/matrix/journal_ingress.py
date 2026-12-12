@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Protocol, cast
 import nio
 
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
-from mindroom.event_journal.projection import ProjectedEvent, thread_root, visible_content
+from mindroom.event_journal.projection import ProjectedEvent, thread_root
 from mindroom.logging_config import get_logger
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.event_types import (
@@ -29,7 +29,7 @@ from mindroom.matrix.media import (
     is_encrypted_media_event_source,
     parse_matrix_media_event_source,
 )
-from mindroom.matrix.polls import parse_poll_start_content
+from mindroom.matrix.polls import parse_poll_start_event_content
 from mindroom.matrix.transport_progress import is_transport_progress_revision, is_unfinished_reply
 from mindroom.matrix_content_keys import (
     ROUTE_EVENT_TYPE,
@@ -310,7 +310,7 @@ def _projected_event(
     )
     if (event_type := event.source.get("type")) in POLL_START_EVENT_TYPES:
         # Preserve wire content in content_json. The visible read renders the structured poll body.
-        return projected if parse_poll_start_content(visible_content(content), event_type) else None
+        return projected if parse_poll_start_event_content(content, event_type) else None
     if is_transport_progress_revision(projected, self_sender=self_sender):
         return None
     return projected

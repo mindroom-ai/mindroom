@@ -23,7 +23,13 @@ from mindroom.matrix.message_content import (
     extract_edit_body,
     resolve_event_source_content,
 )
-from mindroom.matrix.polls import PollRelationEvent, format_poll_context_summary, parse_poll_start_content
+from mindroom.matrix.polls import (
+    PollRelationEvent,
+    format_poll_context_summary,
+    parse_poll_replacement,
+    parse_poll_start_content,
+    parse_poll_start_event_content,
+)
 from mindroom.matrix.visible_body import bundled_visible_body_preview, visible_body_from_event_source
 from mindroom.matrix_content_keys import (
     STREAM_STATUS_KEY,
@@ -86,14 +92,15 @@ def is_visible_poll_start_event(event: object) -> TypeGuard[nio.Event]:
 def _visible_poll_start(source: Mapping[str, Any]) -> PollStart | None:
     if source.get("type") not in POLL_START_EVENT_TYPES or (event := PollRelationEvent.from_source(source)) is None:
         return None
-    content = event.content
-    relation = content.get("m.relates_to")
-    if isinstance(relation, Mapping) and relation.get("rel_type") == "m.replace":
-        replacement = content.get("m.new_content")
-        if not isinstance(replacement, Mapping):
-            return None
-        content = replacement
-    return parse_poll_start_content(content, event.event_type)
+    return parse_poll_start_event_content(event.content, event.event_type)
+
+
+def _poll_context_body(start: PollStart, event_id: str, content: Mapping[str, object]) -> str:
+    summary = format_poll_context_summary(start, event_id)
+    body = content.get("body")
+    if isinstance(body, str) and body.endswith(UNREADABLE_EDIT_NOTICE):
+        return f"{summary}\n\n{UNREADABLE_EDIT_NOTICE}"
+    return summary
 
 
 @dataclass(slots=True)
@@ -141,7 +148,7 @@ class ResolvedVisibleMessage:
         start = parse_poll_start_content(message_data["content"])
         message = cls(
             sender=message_data["sender"],
-            body=format_poll_context_summary(start, message_data["event_id"])
+            body=_poll_context_body(start, message_data["event_id"], message_data["content"])
             if start
             else message_data.get("body", ""),
             timestamp=message_data["timestamp"],
@@ -208,13 +215,21 @@ class ResolvedVisibleMessage:
         the end would disagree with it about the order of the thread itself. The edit's own time
         is kept separately for callers that want it.
         """
-        start = parse_poll_start_content(content) if content is not None else None
-        self.body = format_poll_context_summary(start, self.event_id) if start else body
+        self.body = (
+            _poll_context_body(start, self.event_id, content)
+            if content is not None and (start := parse_poll_start_content(content)) is not None
+            else body
+        )
         self.edited_timestamp = timestamp
         self.latest_event_id = latest_event_id
         if content is not None:
             self.content = content
         self.refresh_stream_status()
+
+    @property
+    def is_poll(self) -> bool:
+        """Whether this message is a native poll shown only as passive context."""
+        return parse_poll_start_content(self.content) is not None
 
     @property
     def visible_event_id(self) -> str:
@@ -362,7 +377,9 @@ async def _bundled_replacement_body(
     """Return one canonical bundled replacement body using runtime-derived sender trust."""
     trusted_sender_ids = _resolved_trusted_sender_ids(config, runtime_paths, trusted_sender_ids)
     for candidate in bundled_replacement_candidates(event_source):
-        if allows_timestamp is not None and not await allows_timestamp(candidate.get("origin_server_ts")):
+        if candidate.get("type") in POLL_START_EVENT_TYPES or (
+            allows_timestamp is not None and not await allows_timestamp(candidate.get("origin_server_ts"))
+        ):
             continue
         resolved_candidate = await resolve_event_source_content(candidate, client)
         body = bundled_visible_body_preview(
@@ -435,6 +452,7 @@ def decrypt_bundled_replacement(
     sender: str,
     event_id: str | None = None,
     room_id: str | None = None,
+    poll_root: PollRelationEvent | None = None,
 ) -> tuple[dict[str, Any] | None, bool]:
     """Return ``(edit_source, unreadable)`` for the newest same-sender bundled ``m.replace`` edit."""
     for candidate in bundled_replacement_candidates(raw_source):
@@ -447,6 +465,14 @@ def decrypt_bundled_replacement(
         resolved = _decrypt_wire_event_source(client, candidate, room_id)
         if resolved is None:
             return None, True
+        if poll_root is not None or resolved.get("type") in POLL_START_EVENT_TYPES:
+            if (
+                poll_root is not None
+                and (edit := PollRelationEvent.from_source(resolved)) is not None
+                and parse_poll_replacement(poll_root, edit) is not None
+            ):
+                return resolved, False
+            continue
         content = resolved.get("content")
         if not isinstance(content, dict):
             continue
@@ -480,28 +506,11 @@ def decrypt_event_with_edit(
         sender=sender,
         event_id=event_id if isinstance(event_id, str) else None,
         room_id=room_id,
+        poll_root=PollRelationEvent.from_source(decrypted) if decrypted.get("type") in POLL_START_EVENT_TYPES else None,
     )
     if unreadable:
         return None
     return decrypted, edit
-
-
-def _bundled_poll_revision(
-    root: Mapping[str, Any],
-    edit: Mapping[str, Any] | None,
-) -> tuple[PollRelationEvent, dict[str, Any]] | None:
-    if (
-        edit is None
-        or (original := PollRelationEvent.from_source(root)) is None
-        or (revision := PollRelationEvent.from_source(edit)) is None
-        or revision.event_type != original.event_type
-        or revision.sender != original.sender
-        or revision.order <= original.order
-        or not isinstance(content := revision.content.get("m.new_content"), dict)
-        or parse_poll_start_content(content, original.event_type) is None
-    ):
-        return None
-    return revision, content
 
 
 def _resolved_poll_message(
@@ -525,13 +534,12 @@ def _resolved_poll_message(
         latest_event_id=root["event_id"],
     )
     message.room_id = room_id
-    if (replacement := _bundled_poll_revision(root, edit)) is not None:
-        revision, content = replacement
+    if edit is not None:
         message.apply_edit(
             body="",
-            timestamp=revision.origin_server_ts,
-            latest_event_id=revision.event_id,
-            content=content,
+            timestamp=edit["origin_server_ts"],
+            latest_event_id=edit["event_id"],
+            content=edit["content"]["m.new_content"],
         )
     return message
 
@@ -574,11 +582,10 @@ async def thread_root_body_preview(
             sender=event_source["sender"],
             event_id=poll_id,
             room_id=room_id,
+            poll_root=PollRelationEvent.from_source(event_source),
         )
-        if (replacement := _bundled_poll_revision(event_source, edit)) is not None:
-            revision, content = replacement
-            if allows_timestamp is None or await allows_timestamp(revision.origin_server_ts):
-                start = parse_poll_start_content(content, start.event_type) or start
+        if edit is not None and (allows_timestamp is None or await allows_timestamp(edit["origin_server_ts"])):
+            start = parse_poll_start_content(edit["content"]["m.new_content"], start.event_type) or start
         return message_preview(format_poll_context_summary(start, poll_id))
     replacement_body = await _bundled_replacement_body(
         replacement_source,

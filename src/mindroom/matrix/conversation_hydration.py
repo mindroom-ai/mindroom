@@ -72,7 +72,7 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.event_types import POLL_START_EVENT_TYPES, is_timeline_event
 from mindroom.matrix.legacy_media_edits import readable_legacy_file_edit
 from mindroom.matrix.message_content import resolve_event_source_content
-from mindroom.matrix.polls import parse_poll_start_content
+from mindroom.matrix.polls import parse_poll_start_event_content
 from mindroom.matrix.provenance import PROVENANCE_CONTENT_KEYS
 from mindroom.matrix.sidecar_content import holds_unresolved_sidecar, without_sidecar_reference
 from mindroom.matrix.transport_progress import is_transport_progress_revision, is_unfinished_reply
@@ -331,7 +331,7 @@ def _projected_from_event(room_id: str, event: nio.Event, *, self_sender: str) -
         transaction_id=event.transaction_id,
     )
     if event_type in POLL_START_EVENT_TYPES:
-        return projected if parse_poll_start_content(visible_content(content), event_type) else None
+        return projected if parse_poll_start_event_content(content, event_type) else None
     if is_transport_progress_revision(projected, self_sender=self_sender):
         return None
     return projected
@@ -1301,6 +1301,7 @@ class ConversationHydrator:
         window_messages: int | None,
         unreadable: _UnreadableHistory,
         edits_only: bool = False,
+        edit_event_type: str | None = None,
         root_hidden: bool = False,
     ) -> _Walk:
         """Walk the relation tree newest first, filtering by type only for ``edits_only``.
@@ -1331,7 +1332,9 @@ class ConversationHydrator:
 
         ``edits_only`` walks just the event's direct ``m.replace`` relations.
         That is every relation a reduction of one message reads, and a lookup
-        a recursive walk can neither reorder nor drop edits from.
+        a recursive walk can neither reorder nor drop edits from. If the root's
+        ``edit_event_type`` is known, discard replacements of another wire type
+        after decryption, not via a server filter that would skip Megolm edits.
 
         ``root_hidden`` marks a thread root the server already refused to serve.
         A matching relations refusal stops the walk early but preserves any events already read.
@@ -1387,7 +1390,7 @@ class ConversationHydrator:
                         complete = False
                     else:
                         projected = _projected_from_event(room_id, readable, self_sender=self.self_sender)
-                        if projected is not None:
+                        if projected is not None and edit_event_type in (None, readable.source.get("type")):
                             events.append(projected)
                             if _is_logical_message(projected):
                                 admitted += 1
@@ -1570,6 +1573,7 @@ class ConversationHydrator:
             window_messages=None,
             unreadable=unreadable,
             edits_only=True,
+            edit_event_type=readable_original.source["type"],
         )
         revision = _reduce_current_revision(projected, relations.events)
         content = await self._resolved_content(revision.event_id, revision.sender, revision.content)

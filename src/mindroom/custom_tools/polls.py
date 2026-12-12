@@ -364,9 +364,18 @@ async def _create_poll(
     thread_id: str | None,
     draft: PollStart,
 ) -> dict[str, object]:
-    if thread_id not in (None, "room"):
-        thread_id = await explicit_thread_root(context, room_id=room_id, thread_id=thread_id)
+    explicit = thread_id not in (None, "room")
     thread_id = resolve_context_thread_id(context, room_id=room_id, thread_id=thread_id, room_timeline_sentinel="room")
+    window = None
+    if thread_id is not None:
+        window = await read_room_history_window(context, room_id, for_requester=bool(context.requester_id))
+        if explicit:
+            thread_id = await explicit_thread_root(
+                context,
+                room_id=room_id,
+                thread_id=thread_id,
+                read_event_info=window.readable_event_info,
+            )
     if (
         room_id == context.room_id
         and thread_id == context.resolved_thread_id
@@ -375,11 +384,21 @@ async def _create_poll(
         msg = "Subagents cannot create polls in the inherited conversation. Ask the parent to post the poll."
         raise ValueError(msg)
     relation = None
-    if thread_id is not None:
+    if thread_id is not None and window is not None:
+        if explicit:
+            # Normalization can fall back to the input when an ancestor cannot be read. Do not send to a reply.
+            root = await window.readable_event_info(thread_id)
+            root_allowed = root is not None and root.can_be_thread_root
+        else:
+            root_allowed = await window.allows_event(thread_id)  # The inherited root is already canonical.
+        if not root_allowed:
+            msg = "Thread root is unavailable in the requester's readable room history."
+            raise _PollToolError(msg)
         latest = await context.conversation_reader.latest_thread_event_id(room_id=room_id, thread_id=thread_id)
-        if latest is None:
-            msg = "Failed to resolve Matrix thread fallback for poll."
-            raise ValueError(msg)
+        if latest is None or (
+            latest != thread_id and not window.is_unrestricted and await window.readable_event_info(latest) is None
+        ):
+            latest = thread_id
         relation = build_thread_relation(thread_id, latest_thread_event_id=latest)
     content = build_poll_start_content(draft, thread_relation=relation)
     event_id = await _send_poll_event(
