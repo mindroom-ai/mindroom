@@ -187,9 +187,20 @@ def activity_enabled(runtime_paths: RuntimePaths) -> bool:
     return runtime_paths.storage_root in _ACTIVE
 
 
-def native_tool_reported_error(tool: tuple[str | None, str], result: object, *, is_builtin: bool) -> bool:
+def native_tool_reported_error(
+    tool: tuple[str | None, str],
+    result: object,
+    *,
+    is_builtin: bool,
+    registered_toolkit: str | None = None,
+) -> bool:
     """Classify a tool's native result for the activity recorder."""
-    return classify.native_tool_reported_error(tool, result, is_builtin=is_builtin)
+    return classify.native_tool_reported_error(
+        tool,
+        result,
+        is_builtin=is_builtin,
+        registered_toolkit=registered_toolkit,
+    )
 
 
 def is_configured_activity_agent(config: Config, name: str) -> bool:
@@ -199,12 +210,13 @@ def is_configured_activity_agent(config: Config, name: str) -> bool:
 
 def settle_activity(
     runtime_paths: RuntimePaths,
-    source: Literal["approval", "delegation"],
+    source: Literal["approval", "automation", "delegation"],
     key: tuple[str, ...],
     status: Literal["approved", "denied", "completed", "failed"],
     summary: str,
     *,
-    raw_status: str | None,
+    raw_status: str | None = None,
+    duration_ms: int | None = None,
 ) -> None:
     """Settle an existing running row without creating or re-attributing it."""
     recorder = _ACTIVE.get(runtime_paths.storage_root)
@@ -217,6 +229,7 @@ def settle_activity(
                 status,
                 text(summary, 240),
                 metadata_preview(raw_status),
+                duration_ms,
             ),
         )
 
@@ -277,7 +290,7 @@ def record_activity(
             thread_id=context.thread_id,
             event_id=context.event_id,
             requester_user_id=requester,
-            category=category_for(source, canonical_tool_name or tool_name, tool_action),
+            category=category_for(source, canonical_tool_name, tool_action),
             tool_name=text(tool_name, 128) if tool_name else None,
             status=status,
             summary=text(summary, 240),

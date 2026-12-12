@@ -216,6 +216,7 @@ async def write_as_person(
             status,
             "Matrix user write",
             tool_name="matrix_user_write",
+            canonical_tool_name="matrix_user_write",
             raw_status=raw_status,
         )
 

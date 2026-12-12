@@ -215,6 +215,7 @@ def _adapt_function(
     offered = toolkit.offered_function(
         ToolFunction(
             name=name,
+            audit_failure_type=toolkit.audit_failure_type,
             description=mark.description or (tool_description(function) if derived else None),
             parameters=tool_parameters(function) if authored is None else deepcopy(authored),
             output_schema=deepcopy(mark.output_schema),

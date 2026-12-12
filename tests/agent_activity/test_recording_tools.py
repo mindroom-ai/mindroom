@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import replace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock
@@ -10,6 +11,12 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from google.oauth2.credentials import Credentials as GoogleOAuthCredentials
 
+from mindroom.agent_activity.classify import (
+    _EXTERNAL_WRITE_ACTIONS,
+    _EXTERNAL_WRITES,
+    category_for,
+    native_tool_reported_error,
+)
 from mindroom.config.generated_agents import GeneratedAgentInfo
 from mindroom.custom_tools import matrix_user_writes
 from mindroom.custom_tools.google_sheets import GoogleSheetsTools
@@ -17,21 +24,181 @@ from mindroom.custom_tools.matrix_user_authority import MatrixUserActor
 from mindroom.entity_resolution import persist_offline_entity_accounts
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.message_target import MessageTarget
+from mindroom.tool_system.atlassian_connections import AtlassianConnectionConfig, register_atlassian_connection_tools
 from mindroom.tool_system.google_workspaces import (
     GoogleWorkspaceConfig,
     _workspace_tool_factory,
     google_workspace_oauth_providers,
 )
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
-from mindroom.tool_system.registry import builtin_tool_registry
+from mindroom.tool_system.metadata import get_tool_by_name
+from mindroom.tool_system.registry import builtin_tool_registry, compose_tool_registry, plugin_module_registrations
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.toolkits import adapt_callable, toolkit_function
+from mindroom.tools.daytona import _DaytonaTools
 from tests.agent_activity.helpers import ALICE, ROOM, activity_config, activity_tool_context, recording
 from tests.runtime_fixture_helpers import test_runtime_paths as runtime_paths_for
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+
+@pytest.mark.parametrize(
+    ("toolkit", "name", "output"),
+    [
+        ("telegram", "telegram_send", {"status": "error", "message": "provider detail"}),
+        ("linear", "linear_write", {"error": "provider detail"}),
+        ("notion", "notion_write", {"error": "provider detail", "success": False}),
+        ("notion", "notion_search", {"error": "provider detail", "success": False, "message": "provider response"}),
+        ("egress_credentials", "request_secret", {"status": "error", "message": "detail", "link": "link"}),
+        ("daytona", "daytona_files", {"status": "error", "message": "provider detail"}),
+        ("boxd", "boxd_files", {"status": "error", "message": "provider detail"}),
+        ("twilio", "twilio_read", {"error": "provider detail"}),
+        ("slack", "slack_send", {"status": "error", "tool": "slack", "message": "provider detail"}),
+        (
+            "custom_api",
+            "custom_api_request",
+            {"status_code": 403, "headers": {}, "data": {}, "error": "Request failed"},
+        ),
+        ("spotify", "spotify_play", {"error": {"status": 403, "message": "provider detail"}}),
+        ("spotify", "spotify_play", {"error": "provider detail", "reason": "NO_ACTIVE_DEVICE"}),
+        ("shopify", "shopify_store", {"error": [{"message": "provider detail"}]}),
+    ],
+)
+def test_native_error_envelopes_only_apply_to_their_producers(
+    toolkit: str,
+    name: str,
+    output: dict[str, object],
+) -> None:
+    """The same JSON in a successful raw-content result or a plugin result is not an audit failure."""
+    for value in (output, json.dumps(output)):
+        assert native_tool_reported_error((toolkit, name), value, is_builtin=True)
+        assert not native_tool_reported_error((toolkit, name), value, is_builtin=False)
+        for raw in (
+            ("filesystem", "read_file"),
+            ("shell", "run_shell_command"),
+            ("website", "website_read_url"),
+            ("browser", "browser_read"),
+            ("duckdb", "duckdb_run_query"),
+            ("terminal", "terminal_read"),
+        ):
+            assert not native_tool_reported_error(raw, value, is_builtin=True)
+
+
+def test_native_write_inventory_uses_only_offered_functions() -> None:
+    """Canonical names match registry declarations; read actions and query tools stay tool calls."""
+    offered = {name for entry in builtin_tool_registry().entries.values() for name in entry.function_names or ()}
+    assert _EXTERNAL_WRITES | _EXTERNAL_WRITE_ACTIONS.keys() <= offered
+    assert category_for("tool", "custom_api_request", "GET") == "tool_call"
+    assert category_for("tool", "custom_api_request", "POST") == "external_write"
+    assert category_for("tool", "thread_tags", "list") == "tool_call"
+    assert category_for("tool", "thread_tags", "tag") == "external_write"
+    for name in (
+        "bitbucket_read",
+        "shopify_store",
+        "shopify_analytics",
+        "zendesk_search",
+        "homeassistant_read",
+        "write_file",
+    ):
+        assert category_for("tool", name) == "tool_call"
+
+
+@pytest.mark.asyncio
+async def test_sandbox_audit_distinguishes_error_text_from_identical_file_content(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the native failure is audited as failed even if a sandbox file has exactly the same JSON."""
+    paths, config = runtime_paths_for(tmp_path), activity_config()
+    context = activity_tool_context(config, paths)
+    daytona = _DaytonaTools(api_key="fixture")
+    sandbox = MagicMock()
+    diagnostic = "sandbox-private-fixture"
+    content = json.dumps({"status": "error", "message": f"Error reading file: {diagnostic}"})
+    sandbox.process.exec.side_effect = [
+        MagicMock(exit_code=0, result=content),
+        MagicMock(exit_code=1, result=diagnostic),
+    ]
+    monkeypatch.setattr(daytona, "_get_or_create_sandbox", lambda: sandbox)
+    function = toolkit_function(daytona, "daytona_inspect", registered="daytona")
+    assert function is not None
+    async with recording(paths.storage_root) as recorder:
+        with tool_runtime_context(context):
+            for index in range(2):
+                result = await run_tool_call(
+                    function,
+                    {"action": "read_file", "path": "result.json"},
+                    ToolCallContext(run_id="run", session_id="session", call_id=str(index), user_id=ALICE),
+                    middleware=[build_tool_hook_middleware(context.hooks, config, paths)],
+                )
+                assert (result.status, result.value) == ("ok", content)
+    rows = await recorder.store.read("1", (), 3)
+    assert sorted((row.detail.status, row.detail.redacted_error_preview) for row in rows) == [
+        ("completed", None),
+        ("failed", "Tool reported an error"),
+    ]
+    assert diagnostic.encode() not in recorder.store.path.read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("toolkit", "name", "failure", "success"),
+    [
+        (
+            "discord",
+            "discord_manage",
+            "Discord API error (403): private",
+            "Message 1 deleted successfully from channel 2",
+        ),
+        ("twilio", "twilio_send", "Twilio rejected the SMS (HTTP 400).", "SMS sent. SID: 123"),
+        ("cal_com", "cal_com_write", "Failed to cancel booking: private", "Booking cancelled successfully."),
+        ("zep", "zep_add_message", "Error adding message: private", "Message added to Zep memory."),
+    ],
+)
+def test_native_text_errors_do_not_match_successes(toolkit: str, name: str, failure: str, success: str) -> None:
+    """Plain-text provider failures use toolkit-specific signatures."""
+    assert native_tool_reported_error((toolkit, name), failure, is_builtin=True)
+    assert not native_tool_reported_error((toolkit, name), success, is_builtin=True)
+    assert not native_tool_reported_error((toolkit, name), failure, is_builtin=False)
+
+
+@pytest.mark.asyncio
+async def test_named_atlassian_write_records_its_refusal(tmp_path: Path) -> None:
+    """The real connection toolkit's prefixed Jira write is classified by its canonical origin."""
+    paths, config = runtime_paths_for(tmp_path), activity_config()
+    context = activity_tool_context(config, paths)
+    connection = AtlassianConnectionConfig(name="acme", display_name="Acme", site_url="https://acme.atlassian.net")
+    with plugin_module_registrations(__name__) as registered:
+        register_atlassian_connection_tools(connection)
+    jira = get_tool_by_name(
+        connection.provider_id,
+        paths,
+        tools=compose_tool_registry(registered, {}),
+        worker_target=None,
+        runs_in_worker=False,
+    )
+    function = toolkit_function(jira, "acme_jira_write", registered=connection.provider_id)
+    assert function is not None
+    async with recording(paths.storage_root) as recorder:
+        with tool_runtime_context(context):
+            result = await run_tool_call(
+                function,
+                {"action": "comment", "issue_key": "PROJ-1"},
+                ToolCallContext(run_id="run", session_id="session", call_id="jira", user_id=ALICE),
+                middleware=[build_tool_hook_middleware(context.hooks, config, paths)],
+            )
+    assert result.status == "ok"  # The toolkit answered with a native refusal, not an exception.
+    payload = json.loads(str(result.value))
+    assert (payload["status"], payload["tool"]) == ("error", "acme_atlassian")
+    [row] = await recorder.store.read("1", (), 2)
+    assert (row.detail.tool_name, row.detail.category, row.detail.status) == (
+        "acme_jira_write",
+        "external_write",
+        "failed",
+    )
+    assert row.detail.redacted_error_preview == "Tool reported an error"
+    assert payload["message"].encode() not in recorder.store.path.read_bytes()
 
 
 @pytest.mark.asyncio

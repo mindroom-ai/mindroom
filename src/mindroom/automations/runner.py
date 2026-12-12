@@ -8,8 +8,8 @@ room as a hook-dispatched message, like a todo poke, so the agent answers it wit
 When that run's response is final, or after an hour without one, the prompt's continuation runs off the loop and
 returns the next prompt or the notice that ends the chain.
 The automations of one agent, or of one private instance, do not fire while one of their chains is active.
-The runner persists only the threads it starts, so their exports are not read back as conversations; the cron cadence
-is the cooldown, and a restart only skips the occurrence it missed.
+The runner persists the threads it starts so their exports are not read back as conversations.
+A recovered reply can settle its audit entry, but a restart does not resume the automation's continuation.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ from zoneinfo import ZoneInfo
 from croniter import croniter
 
 from mindroom.agent_activity.models import now_ms
-from mindroom.agent_activity.recorder import ActivityContext, record_activity
+from mindroom.agent_activity.recorder import ActivityContext, record_activity, settle_activity
 from mindroom.authorization import is_sender_allowed_for_agent_reply_in_room
 from mindroom.automations.steps import AUTOMATION_HOOK_PREFIX, Ask, AutomationContext, Done
 from mindroom.automations.threads import automations_tracking_root, record_automation_thread
@@ -246,10 +246,19 @@ class AutomationRunner:
         await self._loop.stop()
 
     def response_finished(self, source_event_ids: Sequence[str], *, succeeded: bool) -> None:
-        """Continue an automation once the response its prompt started is final."""
+        """Continue a live automation or settle its audit entry after recovery."""
         for event_id in source_event_ids:
             if (pending := self._pending.pop(event_id, None)) is not None:
                 self._continue(pending, succeeded=succeeded, timed_out=False)
+            else:
+                # A recovered reply has no pending chain. Ordinary replies have no matching row to settle.
+                settle_activity(
+                    self.runtime_paths,
+                    "automation",
+                    (event_id,),
+                    "completed" if succeeded else "failed",
+                    "Automation run",
+                )
 
     async def _tick(self, now: datetime) -> None:
         """Fire every automation that is due at ``now`` and continue prompts whose run never reported back."""
@@ -379,13 +388,13 @@ class AutomationRunner:
                     requester=requester_id,
                     error=str(exc),
                 )
-                self._record_activity(config, chain, started, failed=True)
+                self._record_pre_post_failure(config, chain, started)
                 await self._notify(bot, chain, None, f"⚠️ The {automation.name} automation could not run: {exc}")
                 return
             if step is not None:
                 posted = await self._post(config, bot, chain, None, step, clock_offset)
                 if not posted:
-                    self._record_activity(config, chain, started, failed=True)
+                    self._record_pre_post_failure(config, chain, started)
         finally:
             if not posted:
                 self._release(instance)
@@ -394,7 +403,6 @@ class AutomationRunner:
         """Run the continuation of a prompt whose run ended, then post its next prompt or its notice."""
         chain = pending.chain
         posted = False
-        config = None
         failed = not succeeded
         try:
             config = self.config_provider()
@@ -433,45 +441,29 @@ class AutomationRunner:
             failed = True
             raise
         finally:
-            if config is not None:
-                self._record_activity(
-                    config,
-                    chain,
-                    pending.started_ms,
-                    failed=failed,
-                    pending=pending,
-                    timed_out=timed_out,
-                )
+            settle_activity(
+                self.runtime_paths,
+                "automation",
+                (pending.event_id,),
+                "failed" if failed else "completed",
+                "Automation run",
+                raw_status="expired" if timed_out else None,
+                duration_ms=max(0, now_ms() - pending.started_ms),
+            )
             if not posted:
                 self._release(chain.instance)
 
-    def _record_activity(
-        self,
-        config: Config,
-        chain: _Chain,
-        started: int,
-        *,
-        failed: bool,
-        pending: _PendingRun | None = None,
-        timed_out: bool = False,
-    ) -> None:
+    def _record_pre_post_failure(self, config: Config, chain: _Chain, started: int) -> None:
         record_activity(
             config,
             self.runtime_paths,
-            ActivityContext(
-                chain.agent_name,
-                chain.requester_id,
-                chain.room_id,
-                pending.thread_id if pending else None,
-                pending.event_id if pending else None,
-            ),
+            ActivityContext(chain.agent_name, chain.requester_id, chain.room_id),
             "automation",
-            (chain.key, str(started) if pending is None else pending.event_id),
-            "failed" if failed else "completed",
+            (chain.key, str(started)),
+            "failed",
             "Automation run",
             timestamp_ms=started,
             duration_ms=max(0, now_ms() - started),
-            raw_status="expired" if timed_out else None,
         )
 
     async def _requester_can_run(self, config: Config, bot: AgentBot, chain: _Chain) -> bool:
@@ -542,7 +534,18 @@ class AutomationRunner:
         thread = event_id if target_thread is None else target_thread
         # The run's hour starts once the prompt is delivered, however long the wait, the check, or the send took.
         delivered = datetime.now(UTC) + clock_offset
-        self._pending[event_id] = _PendingRun(chain, thread, ask, delivered + _RUN_FALLBACK, event_id, now_ms())
+        pending = _PendingRun(chain, thread, ask, delivered + _RUN_FALLBACK, event_id, now_ms())
+        self._pending[event_id] = pending
+        record_activity(
+            config,
+            self.runtime_paths,
+            ActivityContext(chain.agent_name, chain.requester_id, chain.room_id, pending.thread_id, pending.event_id),
+            "automation",
+            (pending.event_id,),
+            "running",
+            "Automation run",
+            timestamp_ms=pending.started_ms,
+        )
         self._wake.set()
         if target_thread is None:
             try:

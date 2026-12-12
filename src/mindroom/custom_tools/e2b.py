@@ -23,7 +23,7 @@ from mindroom.path_confinement import (
 )
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.tool_function import ToolValue
-from mindroom.tools.native_helpers import prepare_python_code, require_non_empty, status_error_json
+from mindroom.tools.native_helpers import NativeStatusError, prepare_python_code, require_non_empty, status_error_json
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator
@@ -130,6 +130,8 @@ class MindRoomE2BTools(Toolkit):
     code output, and command output are bounded by ``MAX_READ_BYTES``.
     """
 
+    audit_failure_type = NativeStatusError
+
     def __init__(
         self,
         api_key: str | None = None,
@@ -189,7 +191,7 @@ class MindRoomE2BTools(Toolkit):
             return status_error_json(f"Error executing code: {exc}")
         self.last_execution = execution
         if (error := execution.error) is not None:
-            return f"Error: {error.name}\n{error.value}\n{error.traceback}"
+            return NativeStatusError(f"Error: {error.name}\n{error.value}\n{error.traceback}")
         results = [f"Logs:\n{execution.logs}"]
         for number, result in enumerate(execution.results, start=1):
             if result.text:

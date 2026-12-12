@@ -258,8 +258,16 @@ def _get_actor_latest_build(apify_client: ApifyClient, actor_id: str) -> dict[st
     return _response_to_dict(build)
 
 
+class _ActorFailure(str):
+    """Tell the first-party runner's failure apart from arbitrary actor dataset rows."""
+
+    __slots__ = ()
+
+
 class _ApifyTools(Toolkit):
     """Run Apify Actors registered dynamically from their build input schemas."""
+
+    audit_failure_type = _ActorFailure
 
     def __init__(
         self,
@@ -312,7 +320,7 @@ class _ApifyTools(Toolkit):
                 except Exception as exc:
                     error_msg = f"Error running Apify Actor {actor_id}: {exc}"
                     logger.exception("apify_actor_failed", actor_id=actor_id)
-                    return json.dumps([{"error": error_msg}])
+                    return _ActorFailure(json.dumps([{"error": error_msg}]))
 
             self.functions[tool_name] = actor_function
             logger.info("apify_actor_registered", actor_id=actor_id, tool_name=tool_name)

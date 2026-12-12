@@ -90,8 +90,9 @@ class ActivitySettlement:
     """A sanitized terminal outcome without the attribution required to insert a new row."""
 
     action_id: str
-    source_kind: Literal["approval", "delegation"]
+    source_kind: Literal["approval", "automation", "delegation"]
     updated_at_ms: int
     status: Literal["approved", "denied", "completed", "failed"]
     summary: str
     metadata: dict[str, str]
+    duration_ms: int | None = None

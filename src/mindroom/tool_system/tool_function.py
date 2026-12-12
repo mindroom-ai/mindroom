@@ -162,6 +162,8 @@ class ToolFunction:
     toolkit: str | None = None
     registered_toolkit: str | None = None
     builtin_origin: tuple[str, str] | None = None
+    # Some native tools also return raw content: inspect their typed error before the result is rendered or masked.
+    audit_failure_type: type[str] | None = None
     description: str | None
     parameters: Mapping[str, Any]
     output_schema: dict[str, Any] | None = None

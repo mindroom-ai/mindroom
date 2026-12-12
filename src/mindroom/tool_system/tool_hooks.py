@@ -729,11 +729,13 @@ def _record_activity_answer(
     *,
     result: _ToolHookResult = None,
     error: BaseException | None = None,
+    native_failure: bool | None = None,
 ) -> None:
     identity, key = resolved.execution_identity, current_tool_activity_key()
     if identity is None or key is None:
         return
     tool = function.builtin_origin or (function.registered_toolkit, function.name)
+    is_builtin = tool[0] is not None and tool[0] in builtin_tool_registry().entries
     diagnostic = None
     if error is not None:
         diagnostic = type(error).__name__
@@ -741,15 +743,23 @@ def _record_activity_answer(
         observed = result.content if isinstance(result, ToolValue) else result
         if is_oauth_connection_required_result(observed):
             diagnostic = "OAuth connection required"
-        elif _answered_failure(result) or native_tool_reported_error(
-            tool,
-            observed,
-            is_builtin=tool[0] is not None and tool[0] in builtin_tool_registry().entries,
+        elif _answered_failure(result) or (
+            is_builtin
+            and (
+                native_failure
+                if native_failure is not None
+                else native_tool_reported_error(
+                    tool,
+                    observed,
+                    is_builtin=True,
+                    registered_toolkit=function.registered_toolkit,
+                )
+            )
         ):
             diagnostic = "Tool reported an error"
     # A call's room and event identify the invocation, not what the tool accessed. None of its arguments or
     # returned text can be assumed visible to that room's members, even after redaction.
-    action = args.get("action")
+    action = args.get("method" if tool[1] == "custom_api_request" else "action")
     record_activity(
         resolved.config,
         resolved.runtime_paths,
@@ -766,7 +776,7 @@ def _record_activity_answer(
         "failed" if diagnostic is not None else "completed",
         "Tool call failed" if diagnostic is not None else "Tool call completed",
         tool_name=function.name,
-        canonical_tool_name=tool[1],
+        canonical_tool_name=tool[1] if is_builtin else None,
         tool_action=action if isinstance(action, str) else None,
         error=diagnostic,
         duration_ms=round(timing.result_ready_ms),
@@ -972,10 +982,19 @@ async def _execute_bridge(  # noqa: C901, PLR0915
         timing.emit_finish(ready, tool_name=tool_name, agent_name=resolved_context.agent_name, outcome=outcome)
 
     started_ms = now_ms()
+    native_failure: bool | None = None
 
     async def answer(result: _ToolHookResult, outcome: str) -> _ToolHookResult:
         ready = timing.result_ready()
-        _record_activity_answer(resolved_context, function, args, ready, started_ms, result=result)
+        _record_activity_answer(
+            resolved_context,
+            function,
+            args,
+            ready,
+            started_ms,
+            result=result,
+            native_failure=native_failure,
+        )
         _record_answer(tool_name, args, result, ready, resolved_context)
         await finish(outcome, ready, result=_observed(result))
         return result
@@ -1043,7 +1062,13 @@ async def _execute_bridge(  # noqa: C901, PLR0915
     # The broker puts its token in the proxy URL's username; its other environment values are not credentials.
     broker_token = urlsplit(broker_env.values.get("HTTPS_PROXY") or "").username
     masked_text = _given_secret_masker(given, broker_token=broker_token)
-    masked = _without_given_secrets(func, masked_text, mask_structured=bool(given))
+
+    def observe_native_failure(result: object) -> None:
+        nonlocal native_failure
+        if function.audit_failure_type is not None:
+            native_failure = isinstance(result, function.audit_failure_type)
+
+    masked = _without_given_secrets(func, masked_text, mask_structured=bool(given), observe=observe_native_failure)
 
     async def tool(**kwargs: Any) -> _ToolHookResult:  # noqa: ANN401 - the tool's own arguments
         live, agent_name = resolved_context.current_config, resolved_context.agent_name
@@ -1251,6 +1276,7 @@ def _without_given_secrets(
     masked_text: Callable[[str], str],
     *,
     mask_structured: bool,
+    observe: Callable[[object], None],
 ) -> Callable[..., Awaitable[_ToolHookResult]]:
     """Mask the conversation's secrets and issued tokens in what the tool shows, even across replies.
 
@@ -1271,6 +1297,7 @@ def _without_given_secrets(
             if redacted != text:
                 raise RuntimeError(redacted) from None
             raise
+        observe(result)
         return _mask_tool_result(result, masked_text, mask_structured=mask_structured)
 
     return without_given_secrets

@@ -56,7 +56,8 @@ ON CONFLICT (action_id) DO UPDATE SET updated_at_ms = max(agent_actions.updated_
 WHERE agent_actions.source_kind = excluded.source_kind AND agent_actions.status = 'running'
 """
 _UPDATE_ACTIVITY = """
-UPDATE agent_actions SET updated_at_ms = max(updated_at_ms, ?), status = ?, summary = ?, metadata_json = ?
+UPDATE agent_actions SET updated_at_ms = max(updated_at_ms, ?), status = ?, summary = ?, metadata_json = ?,
+    duration_ms = COALESCE(?, duration_ms)
 WHERE action_id = ? AND source_kind = ? AND status = 'running'
 """
 
@@ -79,6 +80,7 @@ def _values(record: ActivityRecord | ActivitySettlement) -> tuple[object, ...]:
             record.status,
             record.summary,
             json.dumps(record.metadata),
+            record.duration_ms,
             record.action_id,
             record.source_kind,
         )

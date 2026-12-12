@@ -258,6 +258,41 @@ async def test_automation_records_agent_outcome_and_follow_up_post_failure(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("succeeded", [True, False], ids=["completed", "failed"])
+async def test_automation_recovered_reply_settles_the_posted_prompt(tmp_path: Path, *, succeeded: bool) -> None:
+    """A clean shutdown persists the pending prompt, not its in-memory chain, with its original attribution."""
+    paths, config = runtime_paths_for(tmp_path), activity_config()
+    bot = Mock(client=None, hook_context=Mock(send_message=AsyncMock(return_value="$prompt")))
+    runner = AutomationRunner(paths, lambda: config, lambda _name: bot, lambda _name: None, AgentReplyMembershipIndex())
+    automation = PluginAutomation(name="check", cron="0 0 * * *")
+    chain = _Chain("helper:check", ("helper", None), ALICE, automation, ROOM)
+
+    async with recording(paths.storage_root) as recorder:
+        assert await runner._post(config, bot, chain, "$thread", Ask("Review notes", new_thread=False), timedelta(0))
+        await runner.stop()
+    [running] = await recorder.store.read("1", (), 3)
+    assert running.detail.action_id == action_id("automation", "$prompt")
+    assert running.detail.status == "running"
+
+    # Neither re-resolve attribution from the new config nor start a second chain during reply recovery.
+    recovered = AutomationRunner(paths, Config, lambda _name: None, lambda _name: None, AgentReplyMembershipIndex())
+    assert not recovered._pending
+    async with recording(paths.storage_root) as recorder:
+        recovered.response_finished(["$unrelated"], succeeded=True)
+        recovered.response_finished(["$prompt"], succeeded=succeeded)
+        recovered.response_finished(["$prompt"], succeeded=not succeeded)
+    [settled] = await recorder.store.read("1", (), 3)
+    assert settled.detail == running.detail.model_copy(update={"status": "completed" if succeeded else "failed"})
+    assert (
+        settled.detail.agent_name,
+        settled.detail.requester_user_id,
+        settled.detail.room_id,
+        settled.detail.thread_id,
+        settled.detail.event_id,
+    ) == ("helper", ALICE, ROOM, "$thread", "$prompt")
+
+
+@pytest.mark.asyncio
 async def test_external_trigger_audit_distinguishes_deliveries_that_reuse_upstream_id(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

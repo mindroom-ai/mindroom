@@ -34,6 +34,8 @@ from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.toolkits import adapt_callable, toolkit_function
+from mindroom.tools.linear import linear_tools
+from mindroom.tools.telegram import _TelegramApiError, telegram_tools
 from tests.agent_activity.helpers import ALICE, BOB, NONMEMBER, OTHER, ROOM, AuditAPI, activity_tool_context, recording
 from tests.runtime_fakes import bind_test_embedded_runtime
 
@@ -190,7 +192,7 @@ async def test_native_tool_categories_and_refused_write_in_audit(
         (mixed, {"action": "read"}),
         (mixed, {"action": "send", "message": "test"}),
         (refused, {"action": "send_event", "room_id": NONMEMBER, "event_type": "m.room.message", "content": {}}),
-        (replace(adapt_callable(plugin), registered_toolkit="example_plugin"), {}),
+        (replace(adapt_callable(plugin), name="telegram_send", registered_toolkit="example_plugin"), {}),
         (native_write, {"action": "edit_issue", "repo_name": "example/repo", "issue_number": 2}),
         (replace(adapt_callable(plugin_document), registered_toolkit="example_plugin"), {}),
     )
@@ -208,7 +210,7 @@ async def test_native_tool_categories_and_refused_write_in_audit(
     reads = audit.get(category="tool_call").json()["items"]
     assert {item["tool_name"]: item["status"] for item in reads} == {
         "matrix_message": "completed",
-        "plugin": "completed",
+        "telegram_send": "completed",
         "plugin_document": "completed",
     }
     for item in writes:
@@ -216,6 +218,46 @@ async def test_native_tool_categories_and_refused_write_in_audit(
             detail = audit.get(f"/{item['action_id']}").json()
             assert detail["redacted_error_preview"] == "Tool reported an error"
             assert detail["redacted_result_preview"] is None
+
+
+@pytest.mark.asyncio
+async def test_rejected_telegram_and_linear_writes_are_filterable_without_provider_text(
+    audit: AuditAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real provider clients return different failure envelopes; the API exposes the same safe diagnostic."""
+    marker = "fixture-private-provider-rejection"
+    telegram = telegram_tools()(token="123:fixture", chat_id="123")  # noqa: S106 - dummy token for the mocked provider
+    linear = linear_tools()(api_key="fixture")
+    monkeypatch.setattr(telegram, "_request", MagicMock(side_effect=_TelegramApiError(403, marker)))
+    monkeypatch.setattr(linear, "_graphql", MagicMock(side_effect=RuntimeError(marker)))
+    send = toolkit_function(telegram, "telegram_send", registered="telegram")
+    write = toolkit_function(linear, "linear_write", registered="linear")
+    assert send is not None
+    assert write is not None
+    sent, created = await _run_audited_calls(
+        audit,
+        (send, {"action": "message", "message": "hello"}),
+        (write, {"action": "create_issue", "title": "Notes", "team_id": "team"}),
+    )
+    assert json.loads(str(sent.value)) == {"status": "error", "message": f"Telegram API error (403): {marker}"}
+    assert json.loads(str(created.value)) == {"error": marker}
+    page = audit.get(category="external_write", status="failed")
+    assert page.status_code == 200
+    assert marker not in page.text
+    items = page.json()["items"]
+    assert {(item["tool_name"], item["category"], item["status"]) for item in items} == {
+        ("telegram_send", "external_write", "failed"),
+        ("linear_write", "external_write", "failed"),
+    }
+    for item in items:
+        detail = audit.get(f"/{item['action_id']}")
+        assert detail.status_code == 200
+        assert marker not in detail.text
+        assert detail.json()["redacted_error_preview"] == "Tool reported an error"
+        assert detail.json()["redacted_result_preview"] is None
+    assert audit.get(q=marker).json()["items"] == []
+    assert marker.encode() not in audit.store.path.read_bytes()
 
 
 @pytest.mark.asyncio
