@@ -397,6 +397,24 @@ class ReminderStore:
             write=True,
         )
 
+    async def dm_room_ids(self) -> set[str]:
+        """Read the recorded DM room IDs without creating or migrating a database."""
+
+        def read() -> set[str]:
+            try:
+                mode = self.path.lstat().st_mode
+            except FileNotFoundError:
+                return set()
+            if not stat.S_ISREG(mode):
+                msg = "Reminder database path must be a regular file."
+                raise OSError(msg)
+            # Read-only mode cannot recreate a DB that disappears after the path check.
+            uri = f"{self.path.as_uri()}?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=_BUSY_TIMEOUT_MS / 1000)) as db:
+                return {row[0] for row in db.execute("SELECT DISTINCT room_id FROM reminder_dm_rooms")}
+
+        return await run_blocking_until_complete(read)
+
     async def dm_room(self, sender: str, owner: str) -> str | None:
         """Get a DM hint, which is not evidence that the room is still private."""
         row = await self._run(

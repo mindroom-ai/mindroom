@@ -587,6 +587,7 @@ class _MultiAgentOrchestrator:
             refresh_agent_reply_memberships=lambda: self.refresh_agent_reply_memberships(),
             reconcile_room_states=lambda: reconcile_held_room_states(self),
             publication_allowed=lambda: not self.response_admission_gate.closed,
+            excluded_unmanaged_room_ids=self._reminders.dm_room_ids,
         )
         self.config_reload = ConfigReloadLifecycle(
             runtime_paths=self.runtime_paths,
@@ -1412,6 +1413,8 @@ class _MultiAgentOrchestrator:
                 self.config_reload.startup_published(config)
                 if not self._stopping:
                     bind_tool_approval_decisions(self)
+                    # Room reconciliation may retry indefinitely; delivery only needs the live fleet.
+                    await self._reminders.sync(self.config)
                 maintenance_bots = self._running_bots_for_entities(self.agent_bots)
                 self._startup_maintenance.start(
                     maintenance_bots,

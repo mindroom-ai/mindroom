@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import asyncio
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call
 
 import nio
 import pytest
+from aiohttp import ClientResponse
 
+from mindroom.bot import AgentBot
 from mindroom.config.main import Config
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.users import INTERNAL_USER_ACCOUNT_KEY
-from mindroom.orchestration.rooms import RoomSetup
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.reminders.models import DeliveryError
 from mindroom.reminders.runtime import ReminderRuntimeService
@@ -29,26 +30,47 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.asyncio
 
 
-async def test_room_setup_keeps_the_internal_user_out_of_unmanaged_reminder_dms(paths: RuntimePaths) -> None:
-    """Startup and reload may invite the internal user to managed rooms, never a private reminder DM."""
+@pytest.mark.parametrize("storage_available", [True, False], ids=["readable", "corrupt"])
+async def test_room_setup_keeps_the_internal_user_out_of_unmanaged_reminder_dms(
+    paths: RuntimePaths,
+    store: ReminderStore,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    storage_available: bool,
+) -> None:
+    """Invite to managed rooms and unmanaged groups, but not DMs or unmanaged rooms when storage fails."""
     config = Config(rooms={"project": {}}, mindroom_user={"username": "mindroom_user", "display_name": "MindRoomUser"})
     state = MatrixState.load(runtime_paths=paths)
     state.add_account(INTERNAL_USER_ACCOUNT_KEY, "mindroom_user", "internal-password")
     state.add_room("project", ROOM, "#project:localhost", "Project")
     save_matrix_state(state, paths)
-    dm, router = "!reminder:localhost", "@mindroom_router:localhost"
-    client = Mock(spec=nio.AsyncClient)
-    client.joined_rooms.return_value = nio.JoinedRoomsResponse([ROOM, dm])
-    client.joined_members.side_effect = [
-        nio.JoinedMembersResponse([nio.RoomMember(router, "Router", "")], ROOM),
-        nio.JoinedMembersResponse([nio.RoomMember(router, "Router", ""), nio.RoomMember(ALICE, "Alice", "")], dm),
-    ]
+    group, remembered_dm, marked_dm = "!group:localhost", "!remembered:localhost", "!marked:localhost"
+    if storage_available:
+        await store.remember_dm(BOT, ALICE, remembered_dm)
+    else:
+        store.path.write_bytes(b"not a SQLite database")
+    client = Mock(spec=nio.AsyncClient, user_id="@room_setup_owner:localhost", rooms={})
+    client.joined_rooms.return_value = nio.JoinedRoomsResponse([ROOM, group, remembered_dm, marked_dm])
+    client.joined_members.side_effect = lambda room: nio.JoinedMembersResponse([], room)
     client.room_invite.return_value = nio.RoomInviteResponse()
-    rooms = RoomSetup(paths, lambda: config, lambda: client, AsyncMock(), AsyncMock())
+    direct_rooms = nio.DirectRoomsResponse({ALICE: [marked_dm]})
+    direct_rooms.transport_response = Mock(spec=ClientResponse, status=200)
+    client.list_direct_rooms.return_value = direct_rooms
+    client.room_get_state.side_effect = lambda room: nio.RoomGetStateResponse([], room)
+    orch = _MultiAgentOrchestrator(config=config, runtime_paths=paths)
+    monkeypatch.setattr(orch._rooms, "owner_client", lambda: client)
 
-    await rooms._ensure_room_invitations({})
+    await orch._rooms._ensure_room_invitations({})
 
-    client.room_invite.assert_awaited_once_with(ROOM, "@mindroom_user:localhost")
+    expected_rooms = [ROOM, group] if storage_available else [ROOM]
+    assert client.room_invite.await_args_list == [call(room, "@mindroom_user:localhost") for room in expected_rooms]
+
+
+async def test_reading_reminder_dm_rooms_does_not_create_the_database(store: ReminderStore) -> None:
+    """Room setup on a fresh installation can read its exclusions without initializing storage."""
+    service = ReminderRuntimeService(store, dict)
+    assert await service.dm_room_ids() == set()
+    assert not store.path.exists()
 
 
 async def test_exponential_backoff_stops_after_twelve_attempts(store: ReminderStore, clock: Clock) -> None:
@@ -119,6 +141,74 @@ async def test_stop_releases_claim_without_burning_an_attempt(
     reclaimed = await claim_due(clock(), "new worker")
     assert reclaimed is not None
     assert reclaimed.attempts == 1
+
+
+@pytest.mark.parametrize("api_enabled", [True, False])
+async def test_overdue_reminder_delivers_while_startup_room_setup_is_blocked(
+    paths: RuntimePaths,
+    clock: Clock,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    api_enabled: bool,
+) -> None:
+    """Startup runs overdue work independently of room reconciliation and drains it before stopping bots."""
+    orch = _MultiAgentOrchestrator(config=Config(), runtime_paths=paths, api_enabled=api_enabled)
+    service = orch.reminders
+    store = service._store
+    store.clock = clock
+    record = await store.create(ALICE, request_body(clock))
+    clock.now += 1
+    rooms_blocked, syncing, delivered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    reminder_task: asyncio.Task[None] | None = None
+    stopped_before_fleet_teardown = False
+    mark_delivered = store.mark_delivered
+
+    async def block_room_setup(_bots: list[AgentBot]) -> None:
+        rooms_blocked.set()
+        await asyncio.Future()
+
+    async def sync_forever(_bot: AgentBot, **_kwargs: object) -> None:
+        syncing.set()
+        await asyncio.Future()
+
+    async def mark(reminder_id: str, lease_token: str) -> bool:
+        assert syncing.is_set()
+        settled = await mark_delivered(reminder_id, lease_token)
+        delivered.set()
+        return settled
+
+    async def quiesce() -> None:
+        nonlocal stopped_before_fleet_teardown
+        stopped_before_fleet_teardown = reminder_task is not None and reminder_task.done()
+
+    bot = Mock(
+        spec=AgentBot,
+        agent_name="helper",
+        running=True,
+        first_sync_complete=True,
+        client=None,
+        deferred_stop_required=False,
+        pending_response_owner_count=0,
+    )
+    bot.quiesce_matrix_ingestion.side_effect = quiesce
+    orch.fleet.add("helper", bot)
+    monkeypatch.setattr("mindroom.orchestrator.wait_for_matrix_homeserver", AsyncMock())
+    monkeypatch.setattr("mindroom.orchestration.entity_fleet.sync_forever_with_restart", sync_forever)
+    monkeypatch.setattr(orch._startup_maintenance, "setup_rooms_and_memberships", block_room_setup)
+    monkeypatch.setattr(service._delivery, "send", AsyncMock(return_value=None))
+    monkeypatch.setattr(store, "mark_delivered", mark)
+
+    startup = asyncio.create_task(orch._start_runtime())
+    try:
+        await asyncio.wait_for(rooms_blocked.wait(), timeout=5)
+        reminder_task = service._loop._task
+        assert reminder_task is not None
+        await asyncio.wait_for(delivered.wait(), timeout=5)
+        assert (await store.get(ALICE, record.reminder_id)).status == "delivered"
+    finally:
+        await orch.stop()
+        await asyncio.wait_for(startup, timeout=5)
+    assert stopped_before_fleet_teardown
 
 
 @pytest.mark.parametrize("api_enabled", [True, False])

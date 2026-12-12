@@ -50,7 +50,7 @@ async def _source_event(context: ToolRuntimeContext) -> str | None:
     return (relation.reply_to_event_id or event) if relation is not None and not relation.is_thread_fallback else event
 
 
-async def _may_show_notes(context: ToolRuntimeContext, owner: str) -> bool:
+async def _is_owner_private_dm(context: ToolRuntimeContext, owner: str) -> bool:
     try:
         return (
             await is_dm_room(context.client, context.room_id) is True
@@ -86,8 +86,8 @@ class RemindersTools(Toolkit):
         """Manage the requester's private, server-delivered reminders for Matrix messages.
 
         - `create`: set a reminder with `due_at` (ISO-8601 with time zone), optionally `room_id`, `event_id`, `thread_root_id`, and `note`. In this room, the event defaults to the replied-to message or current message. Another room requires an explicit event ID. Use only a note supplied by the requester; never copy or summarize the source message as a note.
-        - `list`: list the requester's reminders, optionally filtered by `room_id` or `status` and paged with `cursor`. Notes are hidden in shared rooms.
-        - `update`: change a pending reminder by `reminder_id`, with `due_at`, `note`, or `clear_note=true`. Only use a note supplied by the requester.
+        - `list`: list reminders, optionally filtered by `room_id` or `status` and paged with `cursor`. Shared-room lists are restricted to the current room and hide notes. Use a private DM for all rooms and notes.
+        - `update`: change a pending reminder by `reminder_id`, with `due_at`, `note`, or `clear_note=true`. Only use a note supplied by the requester. Shared rooms hide notes and omit source room and event details when updating another room's reminder. Use a private DM for full records.
         - `cancel`: cancel a pending reminder by `reminder_id`.
         """
         params: dict[str, str | bool | None] = {
@@ -174,7 +174,12 @@ async def _change(
     record = await store.update(owner, reminder_id, _update_body(params))
     if context.orchestrator is not None:
         context.orchestrator.reminders.notify_work()
-    return _payload("ok", reminder=record.public().model_dump(mode="json", exclude={"note"}))
+    private_dm = await _is_owner_private_dm(context, owner)
+    if private_dm or record.room_id == context.room_id:
+        exclude = None if private_dm else {"note"}
+        return _payload("ok", reminder=record.public().model_dump(mode="json", exclude=exclude))
+    public = record.public().model_dump(mode="json", include={"reminder_id", "due_at", "status"})
+    return _payload("ok", reminder=public)
 
 
 async def _joined(context: ToolRuntimeContext, room: str) -> bool:
@@ -190,14 +195,14 @@ async def _list(
     status: PublicStatus | None,
     cursor: str | None,
 ) -> str:
-    if room is not None and not await _joined(context, room_id(room)):
-        return _payload("error", message="You must be joined to the target room.")
-    records, next_cursor = await store.list_paginated(owner, room=room, status=status, cursor=cursor)
-    exclude = (
-        None
-        if any(record.note is not None for record in records) and await _may_show_notes(context, owner)
-        else {"note"}
-    )
+    private_dm = await _is_owner_private_dm(context, owner)
+    effective_room = room_id(room) if room is not None else None
+    if not private_dm:
+        if effective_room is not None and effective_room != context.room_id:
+            return _payload("error", message="Listing reminders for another room is only available in a private DM.")
+        effective_room = context.room_id
+    records, next_cursor = await store.list_paginated(owner, room=effective_room, status=status, cursor=cursor)
+    exclude = None if private_dm else {"note"}
     return _payload(
         "ok",
         items=[record.public().model_dump(mode="json", exclude=exclude) for record in records],

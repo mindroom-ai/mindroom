@@ -20,6 +20,7 @@ from mindroom.matrix.rooms import (
     ensure_root_space,
     ensure_server_emoji_room,
     ensure_user_in_rooms,
+    is_dm_room,
     reconcile_managed_rooms,
 )
 from mindroom.matrix.state import load_rooms, matrix_state_for_runtime, resolve_room_aliases
@@ -162,6 +163,7 @@ class RoomSetup:
     refresh_agent_reply_memberships: Callable[[], Awaitable[object]]
     reconcile_room_states: Callable[[], Awaitable[None]]
     publication_allowed: Callable[[], bool] = field(default=lambda: True)
+    excluded_unmanaged_room_ids: Callable[[], Awaitable[set[str] | None]] | None = None
 
     async def setup(self, bots: list[AgentBot]) -> None:
         """Setup rooms and ensure all bots have correct memberships.
@@ -284,11 +286,23 @@ class RoomSetup:
             else None
         )
 
+        read_excluded_unmanaged = self.excluded_unmanaged_room_ids
+        excluded_unmanaged: set[str] | None = set()
         for room_id in joined_rooms:
             configured_bots = configured_bot_user_ids_for_room(config, room_id, self.runtime_paths)
             managed = bool(configured_bots) or is_configured_room(config, room_id, self.runtime_paths)
-            if not managed:
+            if not managed and internal_user_id is None:
                 continue
+            if not managed:
+                if read_excluded_unmanaged is not None:
+                    excluded_unmanaged = await read_excluded_unmanaged()
+                    read_excluded_unmanaged = None
+                if (
+                    excluded_unmanaged is None
+                    or room_id in excluded_unmanaged
+                    or await is_dm_room(client, room_id) is True
+                ):
+                    continue
 
             snapshot = snapshots.get(room_id)
             current_members = (
@@ -297,7 +311,7 @@ class RoomSetup:
             if current_members is None:
                 logger.warning("room_invitations_skipped_members_unavailable", room_id=room_id)
                 continue
-            invite_user_ids = _room_user_ids_to_invite(config, room_id, self.runtime_paths)
+            invite_user_ids = _room_user_ids_to_invite(config, room_id, self.runtime_paths) if managed else set()
             if internal_user_id is not None:
                 invite_user_ids.add(internal_user_id)
             await _invite_missing(client, room_id, [*sorted(invite_user_ids), *configured_bots], current_members)

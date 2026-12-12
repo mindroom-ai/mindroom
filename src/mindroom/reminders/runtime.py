@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import sqlite3
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -53,6 +54,14 @@ class ReminderRuntimeService:
     def notify_work(self) -> None:
         """Wake the scheduler after a reminder is added or rescheduled."""
         self._wake.set()
+
+    async def dm_room_ids(self) -> set[str] | None:
+        """Return room exclusions, or None if invite reconciliation cannot safely read them."""
+        try:
+            return await self._store.dm_room_ids()
+        except (sqlite3.Error, OSError):
+            logger.warning("reminder_dm_rooms_read_failed", exc_info=True)
+            return None
 
     async def _run(self) -> None:
         next_prune = 0

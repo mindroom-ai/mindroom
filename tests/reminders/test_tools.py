@@ -110,16 +110,32 @@ async def test_cross_room_requires_explicit_event_and_authoritative_membership(c
     context.client.joined_members.assert_awaited_once_with(_CROSS)
     context.relations.event_info.assert_not_awaited()
     context.client.joined_members.return_value = nio.JoinedMembersResponse([], _CROSS)
-    for action, args in (
-        ("list", {"room_id": _CROSS}),
-        ("create", {"room_id": _CROSS, "event_id": "$explicit", "due_at": DUE}),
-    ):
-        answer = await _call(context, action, **args)
-        assert answer["status"] == "error"
-        assert "joined" in answer["message"]
+    answer = await _call(context, "create", room_id=_CROSS, event_id="$explicit", due_at=DUE)
+    assert answer["status"] == "error"
+    assert "joined" in answer["message"]
     context.relations.event_info.return_value = _relation(fallback=True)
     result = await _call(context, "create", due_at=DUE)
     assert result["reminder"]["event_id"] == EVENT
+
+
+async def test_shared_room_list_is_scoped_to_current_room_without_notes(context: ToolRuntimeContext) -> None:
+    """Even a requester joined to both rooms cannot list other rooms' reminders here."""
+    created = await _call(context, "create", due_at=DUE, note="Current room note")
+    cross = await _call(context, "create", room_id=_CROSS, event_id="$cross", due_at=DUE, note="Other room note")
+    assert cross["status"] == "ok", cross
+
+    listed = await _call(context, "list")
+    assert listed["status"] == "ok", listed
+    assert listed["items"] == [created["reminder"]]
+    assert "note" not in listed["items"][0]
+
+
+async def test_shared_room_rejects_cross_room_list_filter(context: ToolRuntimeContext) -> None:
+    """A room filter cannot widen a shared room's list scope, even with source membership."""
+    listed = await _call(context, "list", room_id=_CROSS)
+    assert listed["status"] == "error"
+    assert "private DM" in listed["message"]
+    context.client.joined_members.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -132,7 +148,7 @@ async def test_owner_can_change_reminder_from_another_room_without_source_member
     membership_response: nio.JoinedMembersResponse | nio.JoinedMembersError,
 ) -> None:
     """Only the owner may reschedule or cancel, even if the source room is inaccessible."""
-    created = await _call(context, "create", due_at=DUE)
+    created = await _call(context, "create", due_at=DUE, note="Do not reveal")
     rid = created["reminder"]["reminder_id"]
     context.client.joined_members.return_value = membership_response
     other_room = replace(context, target=MessageTarget.resolve(_CROSS, thread_id=None, reply_to_event_id=None))
@@ -146,8 +162,7 @@ async def test_owner_can_change_reminder_from_another_room_without_source_member
 
     updated = await _call(other_room, "update", **reschedule)
     assert updated["status"] == "ok", updated
-    assert updated["reminder"]["due_at"] == reschedule["due_at"]
-    assert updated["reminder"]["room_id"] == ROOM
+    assert updated["reminder"] == {**reschedule, "status": "pending"}
     assert (await _call(other_room, "cancel", reminder_id=rid))["cancelled"] is True
     context.client.joined_members.assert_not_awaited()
 
@@ -163,6 +178,7 @@ async def test_create_and_update_wake_reminder_runtime(context: ToolRuntimeConte
 
     updated = await _call(context, "update", reminder_id=created["reminder"]["reminder_id"], note="Updated note")
     assert updated["status"] == "ok", updated
+    assert updated["reminder"] == created["reminder"]
     reminders.notify_work.assert_called_once_with()
 
 
@@ -184,18 +200,13 @@ async def test_action_scope_restrictions_and_human_requester(context: ToolRuntim
     assert "mindroom_output_path" not in adapt_toolkit(RemindersTools()).functions[0].parameters["properties"]
 
 
-async def test_notes_are_only_visible_in_a_verified_private_dm(context: ToolRuntimeContext) -> None:
-    """A stale m.direct marker must not leak a note into a room with a third party, even an invitee."""
-    await _call(context, "create", due_at=DUE, note="Keep this personal")
-    listed = await _call(context, "list")
-    assert "note" not in listed["items"][0]
+def _make_owner_private_dm(context: ToolRuntimeContext, sender: str) -> list[dict[str, object]]:
     response = nio.DirectRoomsResponse({ALICE: [ROOM]})
     response.transport_response = Mock(spec=ClientResponse, status=200)
     context.client.list_direct_rooms.return_value = response
-    # A different bot account prevents the shared DM detector's account cache reusing the previous empty m.direct.
-    sender = "@mindroom_private:localhost"
+    # Use a distinct bot account in each Matrix state scenario so the detector cannot reuse cached account data.
     context.client.user_id = sender
-    state = [
+    state: list[dict[str, object]] = [
         {"type": "m.room.join_rules", "state_key": "", "content": {"join_rule": "invite"}},
         {"type": "m.room.encryption", "state_key": "", "content": {"algorithm": "m.megolm.v1.aes-sha2"}},
         *[
@@ -204,6 +215,44 @@ async def test_notes_are_only_visible_in_a_verified_private_dm(context: ToolRunt
         ],
     ]
     context.client.room_get_state.return_value = nio.RoomGetStateResponse(state, ROOM)
+    return state
+
+
+async def test_notes_are_only_visible_in_a_verified_private_dm(context: ToolRuntimeContext) -> None:
+    """A stale m.direct marker must not leak a note into a room with a third party, even an invitee."""
+    await _call(context, "create", due_at=DUE, note="Keep this personal")
+    state = _make_owner_private_dm(context, "@mindroom_private:localhost")
     assert (await _call(context, "list"))["items"][0]["note"] == "Keep this personal"
     state.append({"type": "m.room.member", "state_key": BOB, "content": {"membership": "invite"}})
     assert "note" not in (await _call(context, "list"))["items"][0]
+
+
+async def test_owner_private_dm_lists_and_updates_full_cross_room_records(context: ToolRuntimeContext) -> None:
+    """Verified private DMs show full owned records without requiring source-room membership."""
+    local = await _call(context, "create", due_at=DUE, note="Local note")
+    cross = await _call(
+        context,
+        "create",
+        room_id=_CROSS,
+        event_id="$cross",
+        thread_root_id="$other-thread",
+        due_at=DUE,
+        note="Cross note",
+    )
+    context.client.joined_members.reset_mock()
+    context.client.joined_members.return_value = nio.JoinedMembersError("Forbidden", "M_FORBIDDEN", room_id=_CROSS)
+    _make_owner_private_dm(context, "@mindroom_private_cross_room:localhost")
+    full_cross = {**cross["reminder"], "note": "Cross note"}
+
+    listed = await _call(context, "list")
+    assert sorted(listed["items"], key=lambda item: item["room_id"]) == [
+        full_cross,
+        {**local["reminder"], "note": "Local note"},
+    ]
+    filtered = await _call(context, "list", room_id=_CROSS)
+    assert filtered["status"] == "ok", filtered
+    assert filtered["items"] == [full_cross]
+    updated = await _call(context, "update", reminder_id=full_cross["reminder_id"], note="Revised note")
+    assert updated["status"] == "ok", updated
+    assert updated["reminder"] == {**full_cross, "note": "Revised note"}
+    context.client.joined_members.assert_not_awaited()
