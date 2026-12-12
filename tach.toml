@@ -653,6 +653,7 @@ depends_on = [
 ]
 visibility = [
     "mindroom.orchestrator",
+    "mindroom.agent_activity.approvals",
     "mindroom.agent_cli.delegation",
     "mindroom.agent_reply_membership_sync",
     "mindroom.approval.continuation_rules",
@@ -6256,9 +6257,9 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.orchestrator"
 depends_on = [
+    "mindroom.agent_activity.approvals",
     "mindroom.agent_activity.recorder",
     "mindroom.event_journal",
-    "mindroom.tool_system.events",
     "mindroom.memory.runtime",
     "mindroom.config.resolution",
     "mindroom.database_runtime",
@@ -21956,6 +21957,15 @@ visibility = [
 [[modules]]
 path = "mindroom.agent_activity"
 depends_on = []
+
+[[modules]]
+path = "mindroom.agent_activity.approvals"
+depends_on = [
+    "mindroom.agent_activity.recorder",
+    "mindroom.event_journal",
+    "mindroom.tool_system.events",
+]
+visibility = ["mindroom.orchestrator"]
 
 [[modules]]
 path = "mindroom.agent_activity.classify"

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -14,14 +15,14 @@ from mindroom.logging_config import get_logger
 from mindroom.requester_identity import resolve_human_requester_alias
 
 from .classify import action_id, agent_scope, category_for
-from .models import ActivityRecord, AgentActionDetail, now_ms
+from .models import ActivityRecord, AgentActionDetail, ApprovalSettlement, now_ms
 from .redaction import arguments_preview, metadata_preview, preview, text
 from .store import ActivityStore
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
     from pathlib import Path
-    from typing import Any
+    from typing import Any, Literal
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -34,15 +35,43 @@ __all__ = [
     "AgentActivityRecorder",
     "activity_enabled",
     "current_tool_activity_key",
+    "is_configured_activity_agent",
     "record_activity",
+    "settle_approval_activity",
+    "tool_activity_scope",
 ]
 
 logger = get_logger(__name__)
 _ACTIVE: dict[Path, AgentActivityRecorder] = {}
 _BATCH_SIZE = 128
 _PRUNE_INTERVAL_SECONDS = 300
-# Specialized execution boundaries can project the same invocation with better event attribution.
-current_tool_activity_key: ContextVar[tuple[str, ...] | None] = ContextVar("agent_activity_tool_key", default=None)
+
+
+@dataclass(slots=True)
+class _ToolActivityScope:
+    key: tuple[str, ...] | None
+
+
+_TOOL_ACTIVITY_SCOPE: ContextVar[_ToolActivityScope | None] = ContextVar("agent_activity_tool_scope", default=None)
+
+
+def current_tool_activity_key() -> tuple[str, ...] | None:
+    """Let specialized writes attribute an event to the tool invocation that is still running."""
+    scope = _TOOL_ACTIVITY_SCOPE.get()
+    return None if scope is None else scope.key
+
+
+@contextmanager
+def tool_activity_scope(key: tuple[str, ...] | None) -> Iterator[None]:
+    """Expose the invocation key only until this tool call exits, even in copied contexts."""
+    scope = None if key is None else _ToolActivityScope(key)
+    token = _TOOL_ACTIVITY_SCOPE.set(scope)
+    try:
+        yield
+    finally:
+        if scope is not None:
+            scope.key = None
+        _TOOL_ACTIVITY_SCOPE.reset(token)
 
 
 class AgentActivityRecorder:
@@ -51,7 +80,7 @@ class AgentActivityRecorder:
     def __init__(self, storage_root: Path, *, max_pending: int = 4096) -> None:
         self.storage_root = storage_root
         self.store = ActivityStore(storage_root / "tracking" / "agent_activity.sqlite")
-        self._queue: asyncio.Queue[ActivityRecord | None] = asyncio.Queue(maxsize=max_pending)
+        self._queue: asyncio.Queue[ActivityRecord | ApprovalSettlement | None] = asyncio.Queue(maxsize=max_pending)
         self._task: asyncio.Task[None] | None = None
         self._writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="agent_activity")
         self._next_warning = 0.0
@@ -91,23 +120,28 @@ class AgentActivityRecorder:
             return False
         return True
 
-    def enqueue(self, record: ActivityRecord) -> None:
+    def enqueue(self, record: ActivityRecord | ApprovalSettlement) -> None:
         """Enqueue a bounded, sanitized record from the primary loop without waiting."""
         try:
             self._queue.put_nowait(record)
         except asyncio.QueueFull:
             self._drop(1)
 
+    async def _prune(self) -> None:
+        try:
+            await asyncio.get_running_loop().run_in_executor(self._writer, self.store.prune)
+        except Exception:
+            logger.warning("agent_activity_prune_failed")
+
     async def _run(self) -> None:
         loop = asyncio.get_running_loop()
+        last_prune, written = loop.time(), 0  # initialize() already pruned.
         while True:
             try:
                 record = await asyncio.wait_for(self._queue.get(), timeout=_PRUNE_INTERVAL_SECONDS)
             except TimeoutError:
-                try:
-                    await loop.run_in_executor(self._writer, self.store.prune)
-                except Exception:
-                    logger.warning("agent_activity_prune_failed")
+                await self._prune()
+                last_prune, written = loop.time(), 0
                 continue
             batch = []
             while record is not None:
@@ -121,6 +155,11 @@ class AgentActivityRecorder:
                 except Exception:
                     self._drop(len(batch))
                     logger.debug("agent_activity_write_failed", exc_info=True)
+                else:
+                    written += len(batch)
+                if written >= self.store.prune_batch or loop.time() - last_prune >= _PRUNE_INTERVAL_SECONDS:
+                    await self._prune()
+                    last_prune, written = loop.time(), 0
             if record is None:
                 return
 
@@ -140,6 +179,33 @@ class ActivityContext:
 def activity_enabled(runtime_paths: RuntimePaths) -> bool:
     """Whether this process owns activity recording for the given runtime."""
     return runtime_paths.storage_root in _ACTIVE
+
+
+def is_configured_activity_agent(config: Config, name: str) -> bool:
+    """Whether an action can be safely attributed to this entity in the current config."""
+    return name == ROUTER_AGENT_NAME or name in config.agents or name in config.teams
+
+
+def settle_approval_activity(
+    runtime_paths: RuntimePaths,
+    key: tuple[str, ...],
+    status: Literal["approved", "denied"],
+    summary: str,
+    *,
+    raw_status: str,
+) -> None:
+    """Update a committed approval's existing running row without creating or re-attributing it."""
+    recorder = _ACTIVE.get(runtime_paths.storage_root)
+    if recorder is not None and recorder._accepts():
+        recorder.enqueue(
+            ApprovalSettlement(
+                action_id("approval", *key),
+                now_ms(),
+                status,
+                text(summary, 240),
+                metadata_preview(raw_status),
+            ),
+        )
 
 
 def record_activity(
@@ -166,14 +232,8 @@ def record_activity(
     if recorder is None or not context.room_id or not recorder._accepts():
         return
     # A stale boundary must not turn an unknown or deleted entity into a shared agent.
-    if (
-        context.agent_name != ROUTER_AGENT_NAME
-        and context.agent_name not in config.agents
-        and context.agent_name not in config.teams
-    ):
-        return
     related = tuple(name for name in context.related_agents if name != ROUTER_AGENT_NAME)
-    if any(name not in config.agents and name not in config.teams for name in related):
+    if not all(is_configured_activity_agent(config, name) for name in (context.agent_name, *related)):
         return
     try:
         now = now_ms()

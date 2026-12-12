@@ -1,9 +1,8 @@
 """The principal-bound store view runtime code is given.
 
-One database may hold many bots, but no runtime caller ever sees the column
-that separates them. Operational methods take no ``principal_id`` at all, so
-reading or settling another bot's rows is not something a caller can express,
-rather than something it is trusted not to do.
+One database may hold many bots. A bot's operational methods take no
+``principal_id`` at all, so reading or settling another bot's rows is not
+something it can express. Cross-principal reads belong to the shared store.
 """
 
 from __future__ import annotations
@@ -274,6 +273,14 @@ class EventJournalStore:
             }
 
         return await self.backend.read(read)
+
+    async def unfinished_room_history_recovery_principals(self, room_ids: Sequence[str]) -> dict[str, set[str]]:
+        """List the principals that still owe history recovery in each room, including offline ones."""
+        if not room_ids:
+            return {}
+        return await self.backend.read(
+            partial(journal.unfinished_room_history_recovery_principals, room_ids=tuple(room_ids)),
+        )
 
     async def load_approval_signals(self) -> None:
         """Load every principal's paused replies into the approval signals, before any bot follows them."""

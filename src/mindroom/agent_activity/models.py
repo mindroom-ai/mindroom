@@ -18,6 +18,7 @@ __all__ = [
     "AgentActionDetail",
     "AgentActionListResponse",
     "AgentScope",
+    "ApprovalSettlement",
     "now_ms",
 ]
 
@@ -82,3 +83,14 @@ class ActivityRecord:
     def timestamp_at(timestamp_ms: int) -> datetime:
         """Convert the storage clock to the public UTC clock."""
         return datetime.fromtimestamp(timestamp_ms / 1000, UTC)
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovalSettlement:
+    """A sanitized decision that may settle an existing approval but carries no insertion attribution."""
+
+    action_id: str
+    updated_at_ms: int
+    status: Literal["approved", "denied"]
+    summary: str
+    metadata: dict[str, str]

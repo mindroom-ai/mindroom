@@ -16,7 +16,6 @@ from contextlib import (
 )
 from contextvars import Context
 from dataclasses import dataclass, field
-from datetime import datetime
 from functools import partial
 from itertools import batched
 from typing import TYPE_CHECKING, NoReturn, cast, overload
@@ -24,7 +23,8 @@ from uuid import uuid4
 
 import uvicorn
 
-from mindroom.agent_activity.recorder import ActivityContext, AgentActivityRecorder, record_activity
+from mindroom.agent_activity.approvals import record_approval_activity
+from mindroom.agent_activity.recorder import AgentActivityRecorder
 from mindroom.agent_cli.session import TurnToolRegistry
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex, RefreshOutcome
 from mindroom.agent_reply_membership_sync import AgentReplyMembershipSync
@@ -56,8 +56,7 @@ from mindroom.delegation.recovery import cancel_approval_delegations
 from mindroom.desktop.identity import controller_identity_for_live_bot
 from mindroom.egress_broker.env import egress_broker_enabled
 from mindroom.embeddings.embedder_health import check_embedder_health, handle_embedder_config_reload
-from mindroom.event_journal.approval_signals import ShownCard
-from mindroom.event_journal.identity import agent_of_principal
+from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.legacy_ledger import import_all_legacy_ledger_files
 from mindroom.event_loop_stall import (
     EventLoopStallDetector,
@@ -112,7 +111,6 @@ from mindroom.startup_errors import EventJournalLostError, MatrixSessionPoisoned
 from mindroom.startup_maintenance import StartupMaintenanceController
 from mindroom.storage_format import check_storage_format, finalize_storage_format
 from mindroom.token_counting.families import start_loading_o200k
-from mindroom.tool_system.events import tool_args_chat_preview
 from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.tool_system.plugins import (
     ConfigPlugins,
@@ -190,7 +188,7 @@ if TYPE_CHECKING:
 
     from mindroom.desktop.identity import DesktopControllerIdentity
     from mindroom.event_journal.approval_continuations import ApprovalContinuation
-    from mindroom.event_journal.approval_signals import DecidedCard, EndedApproval
+    from mindroom.event_journal.approval_signals import DecidedCard, EndedApproval, ShownCard
     from mindroom.event_journal.store import EventJournalStore
     from mindroom.event_journal.views import ApprovalDeliveryView
     from mindroom.matrix.users import AgentMatrixUser
@@ -1769,52 +1767,19 @@ class _MultiAgentOrchestrator:
         # Each paused turn ends as its approval does: the approval's end is the one place every paused turn ends.
         store.approval_signals.follow_ended_approvals(self._end_paused_turn)
         activity = AgentActivityRecorder(self.runtime_paths.storage_root)
-        await activity.start()
-        self._activity = activity
-        self._stop_activity_signals = (
-            store.approval_signals.follow_shown_cards(self._record_approval_activity),
-            store.approval_signals.follow_decided_cards(self._record_approval_activity),
-        )
-
-    def _record_approval_activity(self, card: ShownCard | DecidedCard) -> None:
-        payload = card.payload
-        agent = payload.get("agent_name")
-        requester = payload.get("requester_id")
-        requested = payload.get("requested_at")
-        tool = payload.get("tool_name")
-        if not isinstance(agent, str) or not isinstance(tool, str) or not isinstance(requested, str):
-            return
         try:
-            timestamp = datetime.fromisoformat(requested)
-            if timestamp.tzinfo is None:
-                return
-        except ValueError:
+            await activity.start()
+        except Exception as error:
+            logger.warning("agent_activity_start_failed", error_type=type(error).__name__)
             return
-        pending = isinstance(card, ShownCard)
-        thread = payload.get("thread_id")
-        arguments = payload.get("arguments")
-        sender = (agent_of_principal(card.sender_principal_id),) if card.sender_principal_id else ()
-        record_activity(
-            self.config,
-            self.runtime_paths,
-            ActivityContext(
-                agent,
-                requester if isinstance(requester, str) else None,
-                card.room_id,
-                thread if isinstance(thread, str) else None,
-                card.card_event_id,
-                sender,
-            ),
-            "approval",
-            (card.principal_id, card.delivery_id),
-            "running" if pending else "approved" if card.status == "approved" else "denied",
-            "Tool approval requested" if pending else "Tool approval decided",
-            tool_name=tool,
-            timestamp_ms=int(timestamp.timestamp() * 1000),
-            # An expiry can beat the initial Matrix ACK, and a decided card won't emit ShownCard on that ACK.
-            arguments=arguments if card.card_event_id and isinstance(arguments, dict) else None,
-            render_arguments=tool_args_chat_preview,
-            raw_status="pending_approval" if pending else card.status,
+        self._activity = activity
+
+        def record_approval(card: ShownCard | DecidedCard) -> None:
+            record_approval_activity(self.config, self.runtime_paths, card)
+
+        self._stop_activity_signals = (
+            store.approval_signals.follow_shown_cards(record_approval),
+            store.approval_signals.follow_decided_cards(record_approval),
         )
 
     def _end_paused_turn(self, ended: EndedApproval) -> None:
@@ -1835,22 +1800,38 @@ class _MultiAgentOrchestrator:
         if journal is None:
             return set(refs)
 
-        async def covered(room_id: str) -> bool:
-            bot = self.room_poster(room_id)
-            if bot is None or not bot.first_sync_complete:
-                return False
-            try:
+        async def repair(room_id: str, bot: AgentBot) -> None:
+            client = bot.client
+            if not bot.running or client is None or room_id not in client.rooms or not bot.first_sync_complete:
+                return
+            # The follow-up journal read, not a successful return, establishes coverage.
+            with suppress(Exception):
                 async with asyncio.timeout(5):
                     await bot.conversation_reader.hydrator.repair_room_history(room_id)
-                    # A bounded repair may return with an unresolved (truncated) gap.
-                    return await bot.journal_principal().room_history_recovery(room_id) is None
-            except Exception:
-                return False
 
-        uncovered = set()
-        for rooms in batched(dict.fromkeys(room for room, _ in refs), 16, strict=False):
-            coverage = await asyncio.gather(*(covered(room) for room in rooms))
-            uncovered.update(room for room, ok in zip(rooms, coverage, strict=True) if not ok)
+        uncovered: set[str] = set()
+        candidates: dict[str, dict[str, AgentBot]] = {}
+        bots = self.agent_bots.values()
+        for room_id in dict.fromkeys(room for room, _ in refs):
+            joined = [bot for bot in bots if bot.running and bot.client is not None and room_id in bot.client.rooms]
+            if not joined or any(not bot.first_sync_complete for bot in joined):
+                uncovered.add(room_id)
+            else:
+                candidates[room_id] = {
+                    journal_principal_id(bot.agent_name, bot.matrix_id.full_id): bot for bot in joined
+                }
+
+        unfinished = await journal.store.unfinished_room_history_recovery_principals(list(candidates))
+        if unfinished:
+            repairs = (
+                (room_id, bot)
+                for room_id, principals in unfinished.items()
+                for principal_id in principals
+                if (bot := candidates[room_id].get(principal_id)) is not None
+            )
+            for batch in batched(repairs, 16, strict=False):
+                await asyncio.gather(*(repair(room_id, bot) for room_id, bot in batch))
+            uncovered.update(await journal.store.unfinished_room_history_recovery_principals(list(unfinished)))
         redacted = await journal.store.redacted_event_ids([ref for ref in refs if ref[0] not in uncovered])
         return redacted | {ref for ref in refs if ref[0] in uncovered}
 

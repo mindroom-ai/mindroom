@@ -199,7 +199,7 @@ async def write_as_person(
         _audit(actor, write, written, "ok")
         return fields
     finally:
-        key = current_tool_activity_key.get()
+        key = current_tool_activity_key()
         record_activity(
             turn.config,
             turn.runtime_paths,

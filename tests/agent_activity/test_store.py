@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
 
-    from mindroom.agent_activity.models import ActivityRecord
+    from mindroom.agent_activity.models import ActivityRecord, ApprovalSettlement
 
 
 @pytest.mark.parametrize("name", ["smtp_send_email", "aws_ses_send_email", "resend_send_email"])
@@ -97,11 +97,44 @@ async def test_retention_clamps_reads_before_pruning_and_prunes_in_transactions(
     monkeypatch.setattr(ActivityStore, "_writer", traced)
     fresh = [action(f"fresh-{index}", timestamp=clock + index) for index in range(8)]
     await asyncio.to_thread(store.write, fresh)
+    await asyncio.to_thread(store.prune)
     assert await store.read("1", (), 10) == fresh[-1:-4:-1]
     deletes = [sql for sql in statements if sql.startswith("DELETE")]
     assert len(deletes) == 5  # 3 expired and 5 over cap, at most two per transaction.
     assert all("LIMIT 2" in sql or "LIMIT 1" in sql for sql in deletes)
     assert statements.count("COMMIT") == len(deletes) + 1
+
+
+@pytest.mark.asyncio
+async def test_writer_defers_pruning_until_enough_rows_have_accumulated(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Several small batches share maintenance rather than counting the table on every write."""
+    recorder = AgentActivityRecorder(tmp_path)
+    recorder.store = ActivityStore(recorder.store.path, max_rows=1, prune_batch=3)
+    write = ActivityStore.write
+    loop = asyncio.get_running_loop()
+    written = asyncio.Event()
+
+    def observed(self: ActivityStore, records: Sequence[ActivityRecord | ApprovalSettlement]) -> None:
+        write(self, records)
+        loop.call_soon_threadsafe(written.set)
+
+    monkeypatch.setattr(ActivityStore, "write", observed)
+    stamp = now_ms()
+    rows = [action(f"batch-{index}", timestamp=stamp + index) for index in range(3)]
+    await recorder.start()
+    try:
+        for row in rows[:2]:
+            recorder.enqueue(row)
+            await asyncio.wait_for(written.wait(), 2)
+            written.clear()
+        assert await recorder.store.read("1", (), 3) == [rows[1], rows[0]]
+        recorder.enqueue(rows[2])
+    finally:
+        await recorder.stop()
+    assert await recorder.store.read("1", (), 3) == rows[2:]
 
 
 @pytest.mark.asyncio
@@ -116,7 +149,7 @@ async def test_wal_writer_never_blocks_producers_or_readers_and_drains(
     started = threading.Event()
     write = ActivityStore.write
 
-    def observed(self: ActivityStore, records: Sequence[ActivityRecord]) -> None:
+    def observed(self: ActivityStore, records: Sequence[ActivityRecord | ApprovalSettlement]) -> None:
         started.set()
         write(self, records)
 

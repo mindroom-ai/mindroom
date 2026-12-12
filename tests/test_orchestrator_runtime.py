@@ -35,6 +35,7 @@ from structlog.testing import capture_logs
 import mindroom.orchestrator as orchestrator_module
 import mindroom.workers.runtime as workers_runtime_module
 from mindroom import runtime_shutdown as runtime_shutdown_module
+from mindroom.agent_activity.recorder import activity_enabled
 from mindroom.agent_cli.session import CliAuthenticationError, CliOperationOwner
 from mindroom.api import config_lifecycle as api_config_lifecycle
 from mindroom.api import main as api_main
@@ -493,15 +494,44 @@ async def test_binding_the_journal_loads_its_paused_replies_before_any_bot_follo
     journal.hold_exclusively = AsyncMock(return_value=True)
     journal.load_approval_signals = AsyncMock()
 
-    with (
-        patch.object(orchestrator, "event_journal_store", return_value=journal),
-        patch("mindroom.orchestrator.bind_event_journal", new=AsyncMock(return_value="journal-identity")),
-    ):
-        await orchestrator._bind_event_journal()
+    try:
+        with (
+            patch.object(orchestrator, "event_journal_store", return_value=journal),
+            patch("mindroom.orchestrator.bind_event_journal", new=AsyncMock(return_value="journal-identity")),
+        ):
+            await orchestrator._bind_event_journal()
+        assert activity_enabled(runtime_paths)
+        journal.load_approval_signals.assert_awaited_once_with()
+        journal.approval_signals.follow_ended_approvals.assert_called_once_with(orchestrator._end_paused_turn)
+        assert orchestrator.agent_bots == {}
+    finally:
+        await orchestrator.stop()
+    assert not activity_enabled(runtime_paths)
 
-    journal.load_approval_signals.assert_awaited_once_with()
-    journal.approval_signals.follow_ended_approvals.assert_called_once_with(orchestrator._end_paused_turn)
-    assert orchestrator.agent_bots == {}
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid_path", ["corrupt-file", "directory"])
+async def test_binding_the_journal_survives_unavailable_activity_storage(tmp_path: Path, invalid_path: str) -> None:
+    """Activity startup can fail without taking down the runtime's authoritative journal."""
+    config = Config()
+    paths = orchestrator_runtime_paths(tmp_path)
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=paths, config=config, api_enabled=False)
+    activity_path = paths.storage_root / "tracking" / "agent_activity.sqlite"
+    activity_path.parent.mkdir(parents=True)
+    if invalid_path == "corrupt-file":
+        activity_path.write_bytes(b"not a SQLite database")
+    else:
+        activity_path.mkdir()
+
+    try:
+        await orchestrator._bind_event_journal()
+        assert orchestrator._journal_held
+        assert await orchestrator.event_journal_still_usable()
+        assert orchestrator._activity is None
+        assert orchestrator.embedded_runtime().activity_store is None
+        assert not activity_enabled(paths)
+    finally:
+        await orchestrator.stop()
 
 
 @pytest.mark.asyncio

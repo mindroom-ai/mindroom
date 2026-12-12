@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from itertools import groupby
 from typing import TYPE_CHECKING
 
-from .models import RETENTION_MS, ActivityRecord, AgentActionDetail, now_ms
+from .models import RETENTION_MS, ActivityRecord, AgentActionDetail, ApprovalSettlement, now_ms
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -56,14 +56,22 @@ ON CONFLICT (action_id) DO UPDATE SET updated_at_ms = max(agent_actions.updated_
     status = excluded.status, summary = excluded.summary, metadata_json = excluded.metadata_json
 WHERE agent_actions.source_kind = 'approval' AND agent_actions.status = 'running'
 """
+_UPDATE_APPROVAL = """
+UPDATE agent_actions SET updated_at_ms = max(updated_at_ms, ?), status = ?, summary = ?, metadata_json = ?
+WHERE action_id = ? AND source_kind = 'approval' AND status = 'running'
+"""
 
 
-def _write_statement(record: ActivityRecord) -> str:
+def _write_statement(record: ActivityRecord | ApprovalSettlement) -> str:
+    if isinstance(record, ApprovalSettlement):
+        return _UPDATE_APPROVAL
     action = record.detail
     return _SETTLE_APPROVAL if action.source_kind == "approval" and action.status in ("approved", "denied") else _UPSERT
 
 
-def _values(record: ActivityRecord) -> tuple[object, ...]:
+def _values(record: ActivityRecord | ApprovalSettlement) -> tuple[object, ...]:
+    if isinstance(record, ApprovalSettlement):
+        return (record.updated_at_ms, record.status, record.summary, json.dumps(record.metadata), record.action_id)
     action = record.detail
     return (
         action.action_id,
@@ -135,12 +143,11 @@ class ActivityStore:
         db.execute("PRAGMA synchronous=NORMAL")
         return db
 
-    def write(self, records: Sequence[ActivityRecord]) -> None:
-        """Commit one batch, then enforce the row cap and retention in short write transactions."""
+    def write(self, records: Sequence[ActivityRecord | ApprovalSettlement]) -> None:
+        """Commit one batch in order, without running retention maintenance."""
         with closing(self._writer()) as db, db:
             for statement, group in groupby(records, _write_statement):
                 db.executemany(statement, map(_values, group))
-        self.prune()
 
     def prune(self) -> None:
         """Remove expired rows, then excess oldest rows, committing no more than one chunk at a time."""

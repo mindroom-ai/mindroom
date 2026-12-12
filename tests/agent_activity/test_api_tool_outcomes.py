@@ -1,0 +1,296 @@
+"""Tool activity as seen through the client API."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock, MagicMock, PropertyMock
+
+import nio
+import pytest
+
+from mindroom.agent_activity.models import now_ms
+from mindroom.agent_activity.recorder import AgentActivityRecorder
+from mindroom.custom_tools import matrix_api, matrix_message
+from mindroom.custom_tools.github import GithubTools
+from mindroom.custom_tools.google_calendar import GoogleCalendarTools
+from mindroom.custom_tools.google_docs import GoogleDocsTools
+from mindroom.custom_tools.google_drive import GoogleDriveTools
+from mindroom.message_target import MessageTarget
+from mindroom.oauth.providers import OAuthConnectionRequired, oauth_connection_required_payload
+from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
+from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.tool_function import ToolValue
+from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
+from mindroom.tool_system.toolkits import adapt_callable, toolkit_function
+from tests.agent_activity.helpers import ALICE, BOB, NONMEMBER, OTHER, ROOM, AuditAPI
+from tests.authorization_helpers import make_test_tool_runtime_context
+from tests.runtime_fakes import bind_test_embedded_runtime
+from tests.runtime_fixture_helpers import make_relation_lookup
+
+if TYPE_CHECKING:
+    from mindroom.tool_system.invocation import CallResult
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.tool_system.tool_function import ToolFunction
+
+
+async def _run_audited_calls(
+    audit: AuditAPI,
+    *calls: tuple[ToolFunction, dict[str, object]],
+    client: nio.AsyncClient | None = None,
+) -> list[CallResult]:
+    bind_test_embedded_runtime(
+        audit.https_app,
+        activity_store=audit.store,
+        redacted_event_ids=AsyncMock(return_value=set()),
+    )
+    context = make_test_tool_runtime_context(
+        agent_name="helper",
+        target=MessageTarget(ROOM, None, None, "$request", "session"),
+        requester_id=ALICE,
+        client=AsyncMock() if client is None else client,
+        config=audit.config,
+        runtime_paths=audit.paths,
+        conversation_reader=AsyncMock(),
+        relations=make_relation_lookup(),
+    )
+    recorder = AgentActivityRecorder(audit.paths.storage_root)
+    await recorder.start()
+    try:
+        with tool_runtime_context(context):
+            return [
+                await run_tool_call(
+                    function,
+                    arguments,
+                    ToolCallContext(run_id="run", session_id="session", call_id=str(index), user_id=ALICE),
+                    middleware=[build_tool_hook_middleware(context.hooks, audit.config, audit.paths)],
+                )
+                for index, (function, arguments) in enumerate(calls)
+            ]
+    finally:
+        await recorder.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("form", ["exception", "mapping", "json", "tool_value"])
+async def test_oauth_connection_prompt_is_not_persisted_or_returned_by_audit(audit: AuditAPI, form: str) -> None:
+    """Even shared-agent rows can show only a fixed diagnostic, never the connection link."""
+    marker = "fixture-link-marker"
+    link = f"https://example.org/connect?example={marker}"
+
+    async def connect_service() -> object:
+        prompt = OAuthConnectionRequired(f"Open {link}", connect_url=link)
+        if form == "exception":
+            raise prompt
+        payload = oauth_connection_required_payload(prompt)
+        if form == "mapping":
+            return payload
+        encoded = json.dumps(payload)
+        return ToolValue(content=encoded) if form == "tool_value" else encoded
+
+    [result] = await _run_audited_calls(audit, (adapt_callable(connect_service), {}))
+    assert result.status == "connection_required"
+    assert marker in str(result.value)
+    [item] = audit.get(user=BOB).json()["items"]
+    detail = audit.get(f"/{item['action_id']}", user=BOB)
+    assert detail.status_code == 200
+    assert detail.json()["status"] == "failed"
+    assert detail.json()["redacted_error_preview"] == "OAuth connection required"
+    assert marker not in detail.text
+    assert marker.encode() not in audit.store.path.read_bytes()
+
+
+@pytest.mark.asyncio
+async def test_cross_room_tool_previews_do_not_follow_invocation_room_acl(
+    audit: AuditAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The requester can fetch the other room's event; a peer in the invocation room cannot see it in audit."""
+    marker = "fixture-other-room-content"
+    event_id = "$target"
+
+    async def room_access(context: ToolRuntimeContext, room_id: str) -> bool:
+        assert context.requester_id == ALICE
+        return ALICE in audit.member_rooms[room_id]
+
+    audit.member_rooms[OTHER].remove(BOB)
+    monkeypatch.setattr(matrix_api, "room_access_allowed", room_access)
+    client = AsyncMock()
+    client.room_get_state.return_value = nio.RoomGetStateResponse(
+        [{"type": "m.room.create", "state_key": "", "content": {}}],
+        OTHER,
+    )
+    client.room_get_event.return_value = nio.RoomGetEventResponse.from_dict(
+        {
+            "type": "m.room.message",
+            "room_id": OTHER,
+            "event_id": event_id,
+            "sender": ALICE,
+            "origin_server_ts": now_ms(),
+            "content": {"msgtype": "m.text", "body": marker},
+        },
+    )
+    function = toolkit_function(matrix_api.MatrixApiTools(), "matrix_api_read", registered="matrix_api")
+    assert function is not None
+    [result] = await _run_audited_calls(
+        audit,
+        (function, {"action": "get_event", "room_id": OTHER, "event_id": event_id}),
+        client=client,
+    )
+    client.room_get_event.assert_awaited_once_with(OTHER, event_id)
+    assert result.status == "ok"
+    assert marker in str(result.value)
+    [item] = audit.get(user=BOB, room_id=ROOM).json()["items"]
+    assert item["redacted_args_preview"] is None
+    detail = audit.get(f"/{item['action_id']}", user=BOB)
+    assert detail.status_code == 200
+    assert detail.json()["redacted_result_preview"] is None
+    assert all(value not in detail.text for value in (OTHER, event_id, marker))
+    assert audit.get(user=BOB, q=event_id).json()["items"] == []
+    assert marker.encode() not in audit.store.path.read_bytes()
+
+
+@pytest.mark.asyncio
+async def test_native_tool_categories_and_refused_write_in_audit(
+    audit: AuditAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The category filter separates reads and writes; native errors do not reinterpret plugin results."""
+    github = GithubTools(runtime_paths=audit.paths, credentials_manager=MagicMock(), worker_target=None)
+    monkeypatch.setattr(github, "_ensure_authenticated", MagicMock())
+    github_client = MagicMock()
+    monkeypatch.setattr(GithubTools, "g", PropertyMock(return_value=github_client))
+    create_issue = github_client.get_repo.return_value.create_issue
+    create_issue.return_value = SimpleNamespace(
+        id=1,
+        number=2,
+        title="Notes",
+        body=None,
+        html_url="https://example.org/2",
+        state="open",
+        created_at=datetime.now(UTC),
+        user=SimpleNamespace(login="alice"),
+    )
+    native_write = toolkit_function(github, "github_write_issues", registered="github")
+    messages = matrix_message.MatrixMessageTools()
+    monkeypatch.setattr(messages, "_dispatch_action", AsyncMock(return_value='{"status":"ok","tool":"matrix_message"}'))
+    monkeypatch.setattr(matrix_message, "room_access_allowed", AsyncMock(return_value=True))
+    mixed = toolkit_function(messages, "matrix_message", registered="matrix_message")
+    monkeypatch.setattr(matrix_api, "room_access_allowed", AsyncMock(return_value=False))
+    refused = toolkit_function(matrix_api.MatrixApiTools(), "matrix_api_write", registered="matrix_api")
+
+    async def plugin() -> str:
+        return '{"status":"error","tool":"matrix_api"}'
+
+    async def plugin_document() -> str:
+        return '{"error":"a field in the document"}'
+
+    assert native_write is not None
+    assert mixed is not None
+    assert refused is not None
+    results = await _run_audited_calls(
+        audit,
+        (native_write, {"action": "create_issue", "repo_name": "example/repo", "title": "Notes"}),
+        (mixed, {"action": "read"}),
+        (mixed, {"action": "send", "message": "test"}),
+        (refused, {"action": "send_event", "room_id": NONMEMBER, "event_type": "m.room.message", "content": {}}),
+        (replace(adapt_callable(plugin), registered_toolkit="example_plugin"), {}),
+        (native_write, {"action": "edit_issue", "repo_name": "example/repo", "issue_number": 2}),
+        (replace(adapt_callable(plugin_document), registered_toolkit="example_plugin"), {}),
+    )
+    create_issue.assert_called_once_with(title="Notes")
+    github_client.get_repo.assert_called_once_with("example/repo")
+    assert json.loads(str(results[3].value))["status"] == "error"
+    assert json.loads(str(results[5].value)) == {"error": "Provide a title or body to update issue #2."}
+    writes = audit.get(category="external_write").json()["items"]
+    assert {(item["tool_name"], item["status"]) for item in writes} == {
+        ("github_write_issues", "completed"),
+        ("github_write_issues", "failed"),
+        ("matrix_message", "completed"),
+        ("matrix_api_write", "failed"),
+    }
+    reads = audit.get(category="tool_call").json()["items"]
+    assert {item["tool_name"]: item["status"] for item in reads} == {
+        "matrix_message": "completed",
+        "plugin": "completed",
+        "plugin_document": "completed",
+    }
+    for item in writes:
+        if item["status"] == "failed":
+            detail = audit.get(f"/{item['action_id']}").json()
+            assert detail["redacted_error_preview"] == "Tool reported an error"
+            assert detail["redacted_result_preview"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("toolkit", "provider", "arguments"),
+    [
+        ("google_drive", GoogleDriveTools, {"action": "upload"}),
+        ("google_calendar", GoogleCalendarTools, {"action": "add_attendees"}),
+        ("google_docs", GoogleDocsTools, {"action": "insert_text"}),
+    ],
+)
+async def test_native_google_write_refusals_are_audit_failures(
+    audit: AuditAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    toolkit: str,
+    provider: type[GoogleDriveTools | GoogleCalendarTools | GoogleDocsTools],
+    arguments: dict[str, object],
+) -> None:
+    """Tool-specific validation errors are recorded without leaking the error object."""
+    native = provider(runtime_paths=audit.paths, credentials_manager=MagicMock())
+    monkeypatch.setattr(native, "_ensure_structured_auth", MagicMock(return_value=None))
+    if isinstance(native, GoogleDriveTools):
+        monkeypatch.setattr(native, "_write_scope_upgrade_result", MagicMock(return_value=None))
+    function = toolkit_function(native, f"{toolkit}_write", registered=toolkit)
+    assert function is not None
+    [result] = await _run_audited_calls(audit, (function, arguments))
+    assert result.status == "ok", result.failure_text
+    assert set(json.loads(str(result.value))) == {"error"}
+    [item] = audit.get(category="external_write", status="failed").json()["items"]
+    detail = audit.get(f"/{item['action_id']}").json()
+    assert detail["redacted_error_preview"] == "Tool reported an error"
+    assert detail["redacted_result_preview"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("toolkit", "tool_name", "output", "expected"),
+    [
+        ("email", "smtp_send_email", "Configure the SMTP sender, passkey, and recipient first.", "failed"),
+        ("email", "smtp_send_email", "Email sent.", "completed"),
+        ("aws_ses", "aws_ses_send_email", "SES send failed (ClientError).", "failed"),
+        ("aws_ses", "aws_ses_send_email", "Email sent.", "completed"),
+        ("resend", "resend_send_email", "Resend request failed.", "failed"),
+        ("resend", "resend_send_email", "Email sent.", "completed"),
+        ("email_invite", "email_invite_write", "Error: provide a plain email address.", "failed"),
+        ("email_invite", "email_invite_write", "Invite sent.", "completed"),
+        ("example_plugin", "email_invite_write", "Error: a literal line in the result.", "completed"),
+        ("example_plugin", "smtp_send_email", "Arbitrary provider result.", "completed"),
+    ],
+)
+async def test_email_tool_string_outcomes_in_audit(
+    audit: AuditAPI,
+    toolkit: str,
+    tool_name: str,
+    output: str,
+    expected: str,
+) -> None:
+    """Recognize only the named built-in contracts, without changing the value returned to the caller."""
+
+    async def report() -> str:
+        return output
+
+    function = replace(adapt_callable(report), name=tool_name, registered_toolkit=toolkit)
+    [result] = await _run_audited_calls(audit, (function, {}))
+    assert result.status == "ok"
+    assert result.value == output
+    [item] = audit.get().json()["items"]
+    assert (item["tool_name"], item["status"]) == (tool_name, expected)
+    detail = audit.get(f"/{item['action_id']}").json()
+    assert detail["redacted_error_preview"] == ("Tool reported an error" if expected == "failed" else None)
+    assert detail["redacted_result_preview"] is None

@@ -324,7 +324,11 @@ class DelegationRecordOwner:
         )
 
         if started is not None:
-            self._activity(handle.locator, status, int(datetime.fromisoformat(started).timestamp() * 1000))
+            try:
+                started_ms = int(datetime.fromisoformat(started).timestamp() * 1000)
+            except (TypeError, ValueError):
+                started_ms = now_ms()
+            self._activity(handle.locator, status, started_ms)
 
     def _start(
         self,

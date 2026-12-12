@@ -11,7 +11,7 @@ import asyncio
 import json
 import threading
 import time
-from contextlib import asynccontextmanager, contextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from contextvars import ContextVar, copy_context
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -27,6 +27,7 @@ from mindroom.agent_activity.recorder import (
     activity_enabled,
     current_tool_activity_key,
     record_activity,
+    tool_activity_scope,
 )
 from mindroom.ai_policy import (
     agent_ai_policy_scope,
@@ -734,27 +735,33 @@ _ERROR_OBJECT_WRITERS = frozenset(
         ("gmail", "gmail_filters"),
     },
 )
+_EMAIL_SENDERS = frozenset(
+    {("email", "smtp_send_email"), ("aws_ses", "aws_ses_send_email"), ("resend", "resend_send_email")},
+)
 
 
 def _native_tool_reported_error(function: ToolFunction, result: object) -> bool:
     """Recognize native failure envelopes without interpreting arbitrary plugin output."""
     toolkit = function.registered_toolkit
-    if toolkit is None:
+    if toolkit is None or toolkit not in builtin_tool_registry().entries:
         return False
+    tool = (toolkit, function.name)
+    if tool in _EMAIL_SENDERS:
+        return isinstance(result, str) and result != "Email sent."
+    if tool == ("email_invite", "email_invite_write"):
+        return isinstance(result, str) and result.startswith("Error:")
     # GitHub's existing contract applies to both its reads and writes.
-    uses_error_object = toolkit == "github" or (toolkit, function.name) in _ERROR_OBJECT_WRITERS
+    uses_error_object = toolkit == "github" or tool in _ERROR_OBJECT_WRITERS
     if isinstance(result, str):
         if '"error"' not in result or (not uses_error_object and '"status"' not in result):
             return False
-        try:
+        with suppress(ValueError, RecursionError):
             result = json.loads(result)
-        except (ValueError, RecursionError):
-            return False
     if not isinstance(result, dict):
         return False
     object_error = uses_error_object and result.keys() == {"error"} and isinstance(result["error"], str)
     status_error = result.get("status") == "error" and isinstance(result.get("tool"), str)
-    return (object_error or status_error) and toolkit in builtin_tool_registry().entries
+    return object_error or status_error
 
 
 def _record_activity_answer(
@@ -768,7 +775,7 @@ def _record_activity_answer(
     error: BaseException | None = None,
     connection_required: bool = False,
 ) -> None:
-    identity, key = resolved.execution_identity, current_tool_activity_key.get()
+    identity, key = resolved.execution_identity, current_tool_activity_key()
     if identity is None or key is None:
         return
     diagnostic = None
@@ -1453,11 +1460,7 @@ def build_tool_hook_middleware(
                     call.context.run_id,
                     (origin.call_id if origin is not None else call.context.call_id) or uuid4().hex,
                 )
-            token = current_tool_activity_key.set(key)
-            try:
-                with custom_event_scope(resolved.hooks, resolved.custom_event_context_kwargs):
-                    return await _execute_bridge(function, run, args, resolved, config, approval_gate, timing)
-            finally:
-                current_tool_activity_key.reset(token)
+            with tool_activity_scope(key), custom_event_scope(resolved.hooks, resolved.custom_event_context_kwargs):
+                return await _execute_bridge(function, run, args, resolved, config, approval_gate, timing)
 
     return middleware
