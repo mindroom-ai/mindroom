@@ -1891,7 +1891,7 @@ agents:
 | `knowledge_graph` | bool | `null` | Build a [knowledge graph](https://docs.mindroom.chat/knowledge-graph/) from this agent's conversations and give it the `knowledge_graph` tool |
 | `knowledge_graph_edits` | bool | `null` | Let the agent correct its knowledge graph: delete wrong facts and entities, merge duplicate entities, and rewrite summaries; needs `knowledge_graph`. See [Letting the Agent Fix Its Graph](https://docs.mindroom.chat/knowledge-graph/#letting-the-agent-fix-its-graph) |
 | `timezone` | string | `null` | IANA timezone for this agent's dates, times, and schedules, such as `Europe/Amsterdam`; inherits the top-level `timezone`. See [Timezone](https://docs.mindroom.chat/scheduling/#timezone) |
-| `memory_backend` | string | `null` | `mem0`, `file`, or `none`, overriding `memory.backend`; `none` disables memory. See [Memory](https://docs.mindroom.chat/memory/) |
+| `memory_backend` | string or null | `null` | `mem0`, `file`, `none`, or `plugin:<name>`; `null` inherits `memory.backend`, and `none` disables memory; see [Choosing a Backend](https://docs.mindroom.chat/memory/#choosing-a-backend) and [team compatibility](https://docs.mindroom.chat/memory/#memory-scopes) |
 | `memory_search` | object | `null` | File-memory search override (`mode`, `include`, `exclude`, `include_entrypoint`, `rerank`) when the backend is `file`; omitted fields inherit `memory.search`. See [Searching file memory](https://docs.mindroom.chat/memory/#searching-file-memory) |
 | `automations` | list | `null` | Automations such as `prompt_curation`, `dreaming`, or one a plugin provides; `null` inherits the `defaults.automations` entries the agent can run and `[]` turns them off. See [Automations](https://docs.mindroom.chat/scheduling/#automations) |
 | `knowledge_bases` | list | `[]` | Keys under top-level `knowledge_bases`, each at most once; see [Knowledge Bases](https://docs.mindroom.chat/knowledge/) |
@@ -4132,7 +4132,8 @@ This page covers choosing a memory backend, configuring embeddings and extractio
 |---|---|---|
 | `mem0` (default) | Vector memory: relevant memories are retrieved before each standard-mode reply and new ones are extracted automatically after each turn | You want hands-off semantic memory |
 | `file` | Markdown files (`MEMORY.md` plus dated notes in `memory/`) that are the source of truth | You want memory you can read and edit, or an OpenClaw-style workspace |
-| `none` | No built-in memory | The agent should keep no memories |
+| `none` | No memory through MindRoom's memory system | The agent should keep no memories |
+| `plugin:<name>` | Recall, the `memory` tool, and optional conversation saves backed by an enabled [memory plugin](https://docs.mindroom.chat/plugins/#memory-backends) | You want the storage and access rules of a specific provider |
 
 In standard mode, before each reply, the `mem0` and `file` backends add the three memories most relevant to the message to the prompt (in minimal mode, agents read memory files or call the `memory` tool on demand instead).
 File memory in `semantic` [search mode](#searching-file-memory) adds up to five of the agent's own semantic matches instead: the closest match and any scored within 0.05 of it, at most 800 tokens together, so a closest match longer than that adds nothing; its teams' three best keyword matches follow, each only if it fits what is left of those 800 tokens, and until the semantic index is ready its own three best keyword matches are used.
@@ -4146,7 +4147,10 @@ With [`rerank`](#searching-file-memory), on by default with an `openai_decisions
 
 ## Choosing a Backend
 
-Set the global backend with `memory.backend` (`mem0`, `file`, or `none`; default `mem0`), and override it for one agent with `agents.<name>.memory_backend`.
+Set the global backend with `memory.backend` (default `mem0`), and override it for one agent with `agents.<name>.memory_backend`.
+Either field accepts `mem0`, `file`, `none`, or `plugin:<name>`; for example, `memory.backend: plugin:notes` selects `notes` by default, and `memory_backend: file` under one agent keeps that agent on file memory.
+A plugin selector is the exact name in the manifest of an enabled plugin that supplies a [memory backend](https://docs.mindroom.chat/plugins/#memory-backends).
+Switching backends does not move existing memories or make the new backend search the old one.
 `memory: none` is shorthand for `memory: {backend: none}`.
 Use `memory.embedder.tags` and `memory.llm.tags` to label the embedding and Mem0 extraction destinations for [AI Policy & Trust Zones](https://docs.mindroom.chat/ai-policy/#tagging-destinations).
 
@@ -4166,13 +4170,15 @@ agents:
 ```
 
 With `none`, the agent gets no memories in its prompt, stores none after its turns, and does not receive the `memory` tool.
-Credential-like values are removed on a best-effort basis before conversation text reaches memory automatically, through `mem0`, auto-flush, a team's `MEMORY.md`, or a voice-call transcript sent to `mem0`; the transcript file itself is kept as spoken.
+Credential-like values are removed on a best-effort basis before conversation text reaches memory automatically, through `mem0`, a plugin backend, auto-flush, a team's `MEMORY.md`, or a voice-call transcript sent to `mem0`; the transcript file itself is kept as spoken.
 What an agent writes itself, with the `memory` tool or in a [dreaming](#dreaming) run, is stored as written.
 Conversation history is separate and stays in the session; see [History & Compaction](https://docs.mindroom.chat/configuration/history/).
 Memories retrieved for a reply [stay in that conversation's history](https://docs.mindroom.chat/configuration/history/#history-settings), so its later replies can still see them after the memory is deleted.
 OpenClaw-compatible agents use this same backend selection.
 
 ## Memory Scopes
+
+The built-in backends use these scopes:
 
 | Scope | ID | Contents |
 |---|---|---|
@@ -4181,16 +4187,19 @@ OpenClaw-compatible agents use this same backend selection.
 
 Each team fact is kept once: a team fact one member changes or deletes with the `memory` tool changes for every member that reads it.
 An agent's memory reads cover its own scope and the scopes of the configured teams it belongs to, searched through the agent's own backend.
-A team's replies are not given recalled memories; the team scope is filled from the conversations the team answers, and its members recall it in their own replies.
+A team's replies do not get automatic recall; with built-in memory, its team scope is filled from the conversations it answers, and its members recall it in their own replies.
 
-Team memory picks one backend from the members' effective backends:
+A configured team picks one backend from the members' effective backends, including inherited values:
 
 - All members use `file`: the team uses file memory.
 - All members use `none`: team memory is disabled.
-- Any other combination, including `file` plus `none`, uses Mem0 with the configured `memory.embedder` and `memory.llm`.
+- Any other built-in combination, including `file` plus `none`, uses Mem0 with the configured `memory.embedder` and `memory.llm`.
+- If any member uses `plugin:<name>`, all members must resolve to that same selector; mixing it with any built-in (including `none`) or another plugin is invalid.
 
-A member's `none` setting disables only its own memory, so team conversations it takes part in can still be remembered in the team scope.
+With built-in backends, a member's `none` setting disables only its own memory, so team conversations it takes part in can still be remembered in the team scope.
 A `file` member of a team that uses Mem0 does not see that team's Mem0 memories in its own conversations.
+A plugin controls the visibility of its own records and whether it saves completed conversations.
+Ad hoc teams do not save shared team memory.
 
 ## Backend: `mem0`
 
@@ -4202,7 +4211,8 @@ The `mem0` and `chromadb` extras install on first use unless `MINDROOM_NO_AUTO_I
 
 `memory.embedder` sets the embedding model used by Mem0, semantic file-memory search, and [knowledge bases](https://docs.mindroom.chat/knowledge/#embedder-configuration).
 Mem0 supports the `openai` (default), `ollama`, `huggingface`, and `sentence_transformers` providers; semantic file memory and knowledge bases support [their own set](https://docs.mindroom.chat/knowledge/#embedder-configuration), which has `vertex_ai` instead of `huggingface`.
-Config load rejects `vertex_ai` while any memory would use Mem0, so with it set `memory.backend` and every agent's `memory_backend` to `file`, or all of them to `none`; a team whose members mix `file` and `none` uses Mem0.
+Config load rejects `vertex_ai` if the global backend or an effective agent backend is `mem0`, or if effective backends include both `file` and `none`, since a team mixing those backends uses Mem0.
+Selecting a plugin backend does not itself use MindRoom's configured embedder.
 
 | Field | Default | Description |
 |---|---|---|
@@ -4522,11 +4532,13 @@ memory(action="update", memory_id="abc123", content="The user prefers terse rele
 memory(action="delete", memory_id="abc123")
 ```
 
-The tool reaches every agent and team scope visible to the agent, as described in [Memory Scopes](#memory-scopes).
-Search and list results include an ID: Mem0 memory IDs and file-backed `file:<path>:<line>` IDs work with `get`, `update`, and `delete`.
+The tool searches scopes made visible by the selected backend, as described in [Memory Scopes](#memory-scopes).
+Mem0 memory IDs and file-backed `file:<path>:<line>` IDs work with `get`, `update`, and `delete`.
 Semantic file-memory matches use read-only `semantic:<source_file>:<rank>` locators that those actions do not accept.
-After storing, `memory(action="add", ...)` lists up to three similar existing memories with their IDs, so the agent can rewrite an entry the new memory corrects; file memory finds them by keyword even in `semantic` mode, because semantic matches cannot be edited.
-Result metadata includes `search_mode` (`keyword` or `semantic`), showing which search produced each result.
+After storing with a built-in backend, `memory(action="add", ...)` lists up to three similar existing memories with their IDs, so the agent can rewrite an entry the new memory corrects; file memory finds them by keyword even in `semantic` mode, because semantic matches cannot be edited.
+File-memory result metadata includes `search_mode` (`keyword` or `semantic`), showing which search produced each result.
+Plugins supply their own IDs and decide whether to offer similar matches instead of saving.
+If your provider supports `scope`, you can pass a nonblank hint on `add`, `search`, and `list`; it does not grant access.
 Failures are returned as readable error messages rather than raised into the conversation.
 
 A [listening agent](https://docs.mindroom.chat/configuration/agents/#listening) writes memory from a silent turn through this tool when `memory` is in its `listen.tools`, or through a listed tool that writes files (see [What listed tools can do](https://docs.mindroom.chat/configuration/agents/#what-listed-tools-can-do)).
@@ -20155,6 +20167,7 @@ If a finding contradicts an intentional behavior below, do not change the code; 
 ## Trust model
 
 A worker container, reached through the sandbox proxy, is the only security boundary between an agent and the MindRoom runtime.
+[Memory providers](https://docs.mindroom.chat/plugins/#memory-backends) are trusted deployed plugin code that decides visibility and mutation rights for its own records.
 [AI Policy & Trust Zones](https://docs.mindroom.chat/ai-policy/#scope-boundaries) govern configured AI calls, not general network egress or access to stored data.
 
 Tools that run arbitrary programs cannot be confined inside their own process, because a program started by a shell or Python tool ignores any in-process path or command check.
@@ -20205,6 +20218,7 @@ OAuth app client configurations (`*_oauth_client`) live in the primary's own sto
 A secret tool setting the primary reads from its `.env` configures only the toolkit the primary builds; a worker-routed call rebuilds the toolkit from its leased saved settings and the worker's own environment.
 A Docker dedicated worker's environment includes the non-secret startup names it receives from the primary's environment and `.env`, so the tool settings among them, `AWS_REGION`, `AWS_DEFAULT_REGION`, `AWS_PROFILE`, `GOOGLE_CLOUD_PROJECT`, and `GOOGLE_CLOUD_LOCATION`, also configure the toolkit it rebuilds.
 The config sent to runners with each request, and the config file projected into each Docker worker, hold only the fields runners resolve; models, MCP servers, plugin settings, and every other section stay in the primary, and a worker-routed call carries only the called tool's own inline overrides.
+The `memory` tool runs in the primary even if listed under `worker_tools`; workers receive backend selectors, not memory-provider settings, connections, live state readers, or reply exposure snapshots.
 
 Primary-owned agent and private-instance state lives in `agent_state/`: sessions and their recovery files, Mem0 history and Chroma databases, primary-routed browser profiles and artifacts, private-instance call transcripts stored outside workspaces, and retained legacy state.
 For shared agents without file memory, voice call transcripts still live under `calls/<agent>/`, outside worker mounts.
@@ -20216,7 +20230,7 @@ Paused subagents' attachment grants and pending handoffs are stored in primary-o
 Read-only child run inspection (`read_child_run`) probes existing session storage without creating databases, directories, or schemas, or registering or promoting private-instance owner records.
 Rollback-mode databases create no sidecars during inspection, while SQLite attaches its standard `-wal` and `-shm` sidecars when reading an existing WAL-mode database.
 A separate `MINDROOM_SESSION_STORAGE_PATH` must not be the storage root or point into a worker-mounted tree.
-Team memory lives in `team_memory/`, which no worker mounts; the one-time merge of the per-member team copies earlier releases kept below `agents/` runs after the files move into `agent_state/`, and opens only the Mem0 stores the runtime itself opens, and only when they hold nothing but directories and regular files.
+Built-in team memory lives in `team_memory/`, which no worker mounts; the one-time merge of the per-member team copies earlier releases kept below `agents/` runs after the files move into `agent_state/`, and opens only the Mem0 stores the runtime itself opens, and only when they hold nothing but directories and regular files.
 It merges a team's copies only from its members, the stores each member read, so what any member's copy held, including anything that member's dedicated worker wrote there while releases mounted its state root, becomes the team's memory, which each member reads through its own backend.
 Every team's Mem0 records share one store, so the merge moves only records of the embedding size the team store's own records or the configured embedder give, never a size inferred from the old member records, and a planted record of another size cannot make that store refuse other teams' records.
 The one-time conversions of a database from an earlier release read its rows as untrusted input and write its `.pre-storage-v2` or `.pre-storage-v4` backup without following links, after the databases are outside worker mounts.
@@ -20883,7 +20897,7 @@ Users see their own requests; on shared or unscoped agents, credential managers 
 > A malicious plugin has full access to your credentials, Matrix sessions, file system, and network.
 > Only install plugins you trust and have reviewed.
 
-Plugins extend MindRoom with custom tools, [hooks](https://docs.mindroom.chat/hooks/), [automations](#automations), OAuth providers, and skills without changing MindRoom itself.
+Plugins extend MindRoom with custom tools, [hooks](https://docs.mindroom.chat/hooks/), [automations](#automations), OAuth providers, [memory backends](#memory-backends), and skills without changing MindRoom itself.
 Use one to add an integration MindRoom does not ship, react to or transform events, run agent maintenance on a schedule, or connect an additional Google or Atlassian account.
 A plugin is a directory with a `mindroom.plugin.json` manifest, loaded from the paths listed under `plugins:` in `config.yaml`.
 
@@ -20977,7 +20991,7 @@ plugins:
 | `path` | string | *required* | Plugin directory or Python package spec (see [Path resolution](#path-resolution)) |
 | `enabled` | bool | `true` | Set to `false` to disable the plugin without removing the entry |
 | `required` | bool | `false` | Set to `true` to make startup fail, and a reload be refused, when the plugin is skipped for any reason, instead of running without it; see [Broken plugins](#broken-plugins) |
-| `settings` | dict | `{}` | Free-form values passed to the plugin's hooks, automations, and OAuth module, and read by its routes and tools through its [plugin context](#plugin-context); masked as secret in the dashboard |
+| `settings` | dict | `{}` | Free-form values passed to the plugin's hooks, automations, OAuth module, and [memory factory](#memory-backends), and read by its routes and tools through its [plugin context](#plugin-context); masked as secret in the dashboard |
 | `hooks` | dict | `{}` | Per-hook overrides keyed by hook function name |
 
 Each hook override supports:
@@ -21035,19 +21049,20 @@ Keep in mind:
 - Only plugins already listed under `plugins:` are watched; a new plugin directory on disk is not loaded until you add it to `config.yaml`.
 - Callbacks already running finish on the old code; the new code applies to new events.
 - An editor that saves a file in two writes can briefly trigger an import error, followed by a successful reload on the second write.
-- Reload cancels `asyncio` tasks the plugin keeps in module-level variables, before its old [lifespan](#plugin-lifecycle)'s stop code runs; close connections and other resources in the lifespan, and keep tasks its stop code still needs in the lifespan's own variables or `process_state`.
+- A full module reload requests cancellation of unfinished `asyncio` tasks that replaced modules hold in globals or in containers one level deep, before the old [lifespan](#plugin-lifecycle) stops.
+  Keep tasks the stop code needs in the lifespan's own variables or `process_state`, which are exempt; MindRoom does not search all running coroutines by source file.
 
 ### Broken plugins
 
-`mindroom run` startup does not crash on a broken plugin unless its entry sets `required: true`, which stops startup with `Required plugin <path> failed to load: <reason>`.
-It logs `Failed to load plugin, skipping` (or `Plugin path does not exist, skipping`) and disables that plugin's tools.
+A broken plugin blocks `mindroom run` startup if selected for [memory](#memory-backends) or if its entry sets `required: true`; a required plugin reports `Required plugin <path> failed to load: <reason>`.
+Otherwise MindRoom logs `Failed to load plugin, skipping` (or `Plugin path does not exist, skipping`) and disables that plugin's tools.
 The primary process and headless runs enforce `required`; a worker that cannot load the plugin skips it like any other.
 If a broken tools module hides which tools it would have registered, unknown tool names in agent configs are also disabled with a warning.
 Agents keep a disabled tool in their config, including the tools a generated agent's owner chose, and offer it again once the plugin loads.
 Two plugins whose manifests share a `name` stop the whole configured plugin set from loading.
 `mindroom config validate` and `mindroom plugins check` report the same problems as errors instead.
 
-When a save breaks a plugin during hot reload, MindRoom skips that plugin the same way and keeps the other plugins active.
+When a save breaks an optional plugin that is not selected for memory during hot reload, MindRoom skips it and keeps the other plugins active.
 When the configured plugins cannot load together, such as two plugins sharing a `name`, or a required plugin would be skipped, MindRoom logs `Plugin reload failed; the previous plugins stay active` and keeps the previous plugins with their tools and hooks.
 A config change that would leave a required plugin skipped is refused, and the running config stays.
 The next valid save reloads normally.
@@ -21083,7 +21098,7 @@ mindroom plugins check pkg:my_skill_pack:plugins/demo
 ```
 
 The argument takes every form a `plugins:` entry takes, as listed in [Path resolution](#path-resolution) and [Python package plugins](#python-package-plugins), and relative paths resolve against the current directory instead of the config directory.
-The check strictly validates the manifest, imports declared modules, validates tool, hook, automation, and OAuth registrations, rejects automation names that are built-in or registered twice, and verifies that declared skill directories exist.
+The check strictly validates the manifest, imports declared modules, checks memory factories and tool, hook, automation, and OAuth registrations, rejects automation names that are built-in or registered twice, and verifies that declared skill directories exist.
 It prints the discovered tools, hooks, automations, and skill directories, and exits nonzero on failure.
 It also warns about each `import` statement of a `mindroom` module or name outside the [plugin API](#plugin-structure) in the plugin's Python files, with its file and line, even when the plugin fails to load.
 It leaves out the plugin's top-level `tests/` directory, the `conftest.py` and `test_*.py` files beside its manifest unless the manifest names one as a module, and any directory inside the plugin with its own manifest, which is a separate plugin.
@@ -21097,6 +21112,7 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](https://docs.mindroom.chat/hooks/) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
+Plugin API 1.67 adds [memory backends](#memory-backends) and [reply memory exposures](https://docs.mindroom.chat/hooks/#reply-memory-exposures).
 Plugin API 1.66 adds optional `ProviderCall.request_tokens`, the known individual token counts when one dispatch combines multiple billable requests.
 Plugin API 1.65 adds [`RoomReader.human_members()`](#reading-a-room) to list joined people eligible for notifications.
 Plugin API 1.64 adds [`RoomMessenger.notify_members()`](#http-routes) to notify joined people without waking agents.
@@ -21121,6 +21137,7 @@ my-plugin/
 ├── mindroom.plugin.json   # Required manifest
 ├── tools.py               # Tool factories (optional)
 ├── oauth.py               # OAuth providers (optional)
+├── memory.py              # Memory backend factory (optional)
 ├── routes.py              # HTTP routes (optional)
 ├── origin.py              # Pages on hosts of the plugin's own (optional)
 ├── hooks.py               # Event hooks and automations (optional)
@@ -21130,7 +21147,7 @@ my-plugin/
         └── SKILL.md
 ```
 
-Only the manifest `name` is required; a plugin may provide any combination of tools, hooks, automations, OAuth providers, HTTP routes, a lifespan, and skills.
+Only the manifest `name` is required; a plugin may provide any combination of tools, hooks, automations, OAuth providers, a memory backend, HTTP routes, a lifespan, and skills.
 Import MindRoom's plugin entry points from `mindroom.plugin_api`; only `GoogleCloudToolkit`, the memory helpers, the HTTP route helpers, and the [testing kit](#testing-plugins) stay in the modules their sections name.
 `mindroom.plugin_api` also exports the types to annotate with: `Config` and `RuntimePaths` for the `config` and `runtime_paths` that hooks, tools, and automations receive, `HookContext` for any hook's context, `HookMessageSender` and `HookMatrixAdmin` for `message_sender` and `matrix_admin`, and `ToolTraceEntry` for the entries of a response draft's `tool_trace`.
 Other `mindroom` modules can change in any release.
@@ -21155,10 +21172,11 @@ Other `mindroom` modules can change in any release.
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
-| `name` | string | **yes** | Plugin identifier using only lowercase ASCII letters, digits, `-`, and `_`; must be unique among configured plugins |
+| `name` | string | **yes** | Plugin identifier using only lowercase ASCII letters, digits, `-`, and `_`; must be unique among configured plugins; `__headless__` is reserved |
 | `mindroom_plugin_api` | string | no | Plugin API version the plugin needs, as `"MAJOR.MINOR"`; see [Plugin API versions](#plugin-api-versions) |
 | `tools_module` | string | no | Relative path to the module with `@register_tool_with_metadata` factories |
 | `oauth_module` | string | no | Relative path to the module defining `register_oauth_providers(settings, runtime_paths)` |
+| `memory_module` | string | no | Relative path to the module defining async `create_memory_backend(settings, runtime_paths)`; see [Memory backends](#memory-backends) |
 | `hooks_module` | string | no | Relative path to the module with `@hook` functions and `@automation` checks; when omitted, `tools_module` is scanned for them |
 | `routes_module` | string | no | Relative path to the module defining `router`, a FastAPI `APIRouter` served under `/api/plugins/<name>/`; see [HTTP routes](#http-routes) |
 | `lifecycle_module` | string | no | Relative path to the module defining `lifespan(lifecycle)`, the plugin's start and stop code; see [Plugin lifecycle](#plugin-lifecycle) |
@@ -22550,6 +22568,216 @@ A start or stop that raises or takes longer than 10 seconds logs `Plugin lifespa
 A lifecycle module that fails to import or defines no `lifespan` logs `Plugin lifecycle module failed to load; running no lifespan` with the reason, and `mindroom plugins check` fails on it.
 Either failure costs the plugin only its lifespan, and its tools, hooks, and routes keep working, except that a lifecycle module that fails to import also fails a module that imports it: MindRoom then skips the plugin when that is its tools or hooks module, and serves no routes when it is its routes module.
 A plugin with a lifecycle module states `"mindroom_plugin_api": "1.8"` in its manifest, so an older MindRoom skips it with a clear reason.
+
+## Memory backends
+
+A plugin can supply one provider for automatic recall, the existing `memory` tool, and eligible completed conversations.
+Select it as `plugin:<name>`, where `<name>` is the exact manifest name, not the path or module name.
+See [Choosing a backend](https://docs.mindroom.chat/memory/#choosing-a-backend) and [Memory scopes](https://docs.mindroom.chat/memory/#memory-scopes) for global, per-agent, and team selection.
+
+Declare `mindroom_plugin_api` and `memory_module` in `mindroom.plugin.json`:
+
+```json
+{
+  "name": "notes",
+  "mindroom_plugin_api": "1.67",
+  "memory_module": "memory.py"
+}
+```
+
+Enable and select it in `config.yaml`:
+
+```yaml
+plugins:
+  - path: ./plugins/notes
+    settings:
+      label: Notebook
+memory:
+  backend: plugin:notes
+```
+
+### Minimal provider
+
+This example keeps notes only in RAM and scopes them by agent name or configured team, so it shares an agent's notes across all its requesters and is not suitable for private agents.
+A team turn saves one note that either member can find through search.
+
+```python
+# memory.py
+from typing import Any
+from uuid import uuid4
+
+from mindroom.plugin_api import (
+    MemoryAddResult,
+    MemoryBackend,
+    MemoryCallContext,
+    MemoryCapabilities,
+    MemoryEntrypointContext,
+    MemoryNotFoundError,
+    MemoryResult,
+    MemorySearchOutcome,
+    RuntimePaths,
+)
+
+type Scope = tuple[str | tuple[str, ...], str | None]
+
+
+class Notes:
+    capabilities = MemoryCapabilities(stores_conversations=True)
+
+    def __init__(self, label: str) -> None:
+        self.context_label = label
+        self._notes: dict[str, tuple[Scope, str]] = {}
+
+    def _save(self, ctx: MemoryCallContext, content: str) -> None:
+        self._notes[uuid4().hex] = ((ctx.caller, ctx.team_name), content)
+
+    def _visible(self, ctx: MemoryCallContext, scope: Scope) -> bool:
+        if scope == (ctx.caller, ctx.team_name):
+            return True
+        caller, team_name = scope
+        team = ctx.config.teams.get(team_name) if team_name is not None else None
+        return team is not None and ctx.agent_name in team.agents and tuple(sorted(team.agents)) == caller
+
+    def _editable(self, ctx: MemoryCallContext, memory_id: str) -> tuple[Scope, str]:
+        note = self._notes.get(memory_id)
+        if note is None or not self._visible(ctx, note[0]):
+            raise MemoryNotFoundError(memory_id)
+        return note
+
+    async def add(self, ctx: MemoryCallContext, content: str, *, metadata: dict[str, Any] | None = None) -> MemoryAddResult:
+        self._save(ctx, content)
+        return MemoryAddResult("created")
+
+    async def search(
+        self, ctx: MemoryCallContext, query: str, *, limit: int, editable: bool = False, recall: bool = False
+    ) -> MemorySearchOutcome:
+        rows: list[MemoryResult] = [
+            {"id": memory_id, "memory": content}
+            for memory_id, (scope, content) in self._notes.items()
+            if self._visible(ctx, scope) and query.casefold() in content.casefold()
+        ][:limit]
+        for row in rows:
+            ctx.expose(row["id"])
+        return MemorySearchOutcome(rows)
+
+    async def list_all(self, ctx: MemoryCallContext, *, limit: int) -> list[MemoryResult]:
+        rows: list[MemoryResult] = [
+            {"id": memory_id, "memory": content}
+            for memory_id, (scope, content) in self._notes.items()
+            if scope == (ctx.caller, ctx.team_name)
+        ][:limit]
+        for row in rows:
+            ctx.expose(row["id"])
+        return rows
+
+    async def get(self, ctx: MemoryCallContext, memory_id: str) -> MemoryResult | None:
+        note = self._notes.get(memory_id)
+        if note is None or not self._visible(ctx, note[0]):
+            return None
+        ctx.expose(memory_id)
+        return {"id": memory_id, "memory": note[1]}
+
+    async def update(self, ctx: MemoryCallContext, memory_id: str, content: str) -> None:
+        scope, _ = self._editable(ctx, memory_id)
+        self._notes[memory_id] = (scope, content)
+
+    async def delete(self, ctx: MemoryCallContext, memory_id: str) -> None:
+        self._editable(ctx, memory_id)
+        del self._notes[memory_id]
+
+    async def store_conversation(self, ctx: MemoryCallContext, messages: list[dict[str, str]]) -> None:
+        if messages:
+            self._save(ctx, messages[-1]["content"])
+
+    async def load_entrypoint_context(self, ctx: MemoryCallContext) -> MemoryEntrypointContext:
+        return MemoryEntrypointContext()
+
+    async def aclose(self) -> None:
+        self._notes.clear()
+
+
+async def create_memory_backend(settings: dict[str, Any], runtime_paths: RuntimePaths) -> MemoryBackend:
+    return Notes(str(settings.get("label", "Notes")))
+```
+
+### Activation and reloads
+
+`create_memory_backend` receives the enabled entry's `plugins[].settings` and this runtime's `RuntimePaths`, in that order.
+Treat settings as read-only and never log or expose them as capabilities, errors, or tool output.
+Load dependencies with module-level imports, but open connections in the async factory, not at import time or in `lifespan`.
+Return a ready instance safe for overlapping calls and clean up any partial initialization if the factory raises.
+MindRoom opens each selected provider once for the serving runtime, even if multiple agents share it, and awaits `backend.aclose()` once no runtime or in-flight call uses it.
+
+`mindroom config validate` and `mindroom plugins check` import the declared module and check that the factory is async and accepts two positional arguments without calling it or checking connectivity.
+Every configured selector, including an overridden global choice, must name an enabled, compatible, loadable provider, even if its plugin is optional.
+MindRoom does not fall back to Mem0 or an empty store.
+If activation fails, MindRoom closes the providers already opened for the candidate, fails startup or rejects the reload, and leaves any running config and providers in place.
+
+Changing just which providers are selected keeps the instances still selected, opens additions, and retires removals without re-importing plugin code or cancelling module tasks.
+A full plugin reload stages new providers before switching over and [cancels tasks held by replaced modules](#live-development-hot-reload) at the switch; keep provider-owned resources on the instance and clean them up in `aclose()`.
+Calls already in flight finish on the old instance.
+A later operation pinned to a retired primary binding can use the same selector on the live primary for the same runtime paths, without changing the original caller or retrying work that already entered a provider.
+If that selector is no longer available, the operation fails rather than following a new default.
+Headless sessions, team runs, and workflows own and close separate provider instances even when they share imported code, without running plugin lifespans or borrowing a primary replacement.
+Workers do not activate memory providers.
+
+### Calls and results
+
+Each operation gets a fresh `MemoryCallContext`; `ctx.backend` is the full selector and `ctx.caller` is an agent name or, on a team save, a sorted tuple of member names.
+`ctx.team_name` is the configured team name supplied for a team save, not inferred from the roster, and is `None` for an agent's own operations, including member tools.
+Use `ctx.agent_name` for a solo caller and `ctx.execution_identity`, `ctx.requester_id`, `ctx.room_id`, `ctx.thread_id`, and `ctx.session_id` for the supplied execution facts.
+The requester is not necessarily the calling agent, and absent facts are `None`, not values to infer from the session ID.
+Treat `ctx.config` and `ctx.runtime_paths` as read-only.
+
+`await ctx.query_room_state_events(room_id, event_type)` reads current Matrix state as a mapping of state keys to `RoomStateEvent` objects, with `{}` for a successful empty read, `None` if the read is unavailable, and a raised exception for transport failure.
+Headless calls have no Matrix reader, and other detached calls may lack one too.
+If your policy needs live state, deny the operation or report unavailability when you cannot establish that state rather than treating a missing reader as permission.
+
+All eight `MemoryBackend` operations are async, in addition to `aclose()`:
+
+| Operation | Contract |
+| --- | --- |
+| `add(ctx, content, *, metadata=None)` | Return `MemoryAddResult`; the provider owns duplicate and similarity checks |
+| `search(ctx, query, *, limit, editable=False, recall=False)` | Return `MemorySearchOutcome` with visible results in display order, filtered before `limit`; `editable=True` asks for results the caller can mutate and `recall=True` marks automatic recall |
+| `list_all(ctx, *, limit)` | Return up to `limit` visible `MemoryResult` rows |
+| `get(ctx, memory_id)` | Return a visible `MemoryResult` or `None` for a miss |
+| `update(ctx, memory_id, content)` | Replace the content of an editable record |
+| `delete(ctx, memory_id)` | Delete an editable record |
+| `store_conversation(ctx, messages)` | Process redacted `{"role": ..., "content": ...}` pairs for an eligible completed conversation, with the current prompt in the last user message; may return without storing anything |
+| `load_entrypoint_context(ctx)` | Return a reusable `MemoryEntrypointContext` for the session preamble |
+
+Supply `memory` in each display row and an `id` when the row is addressable.
+Core does not rerank or merge plugin results, and the provider must check mutation rights independently of read visibility.
+For `MemoryAddResult`, use `created` or `updated` when a write succeeds, `duplicate` when the memory was already present, and `similar` when no write occurred but there are possible matches.
+Return only safe, editable rows in `similar`; MindRoom does not run its own similarity search on a plugin add.
+
+Set `context_label` to label recalled notes in the prompt and declare capabilities with `MemoryCapabilities`, whose three flags default to `False`:
+
+| Flag | When enabled |
+| --- | --- |
+| `stores_conversations` | MindRoom hands eligible completed agent or configured team conversations to the provider |
+| `supports_entrypoint_context` | MindRoom loads reusable entrypoint context and can refresh it on compaction |
+| `supports_scope_hint` | The `memory` tool accepts a nonblank `scope` for `add`, `search`, and `list` and passes it as `ctx.scope` |
+
+`scope` is an advisory provider input, not an access grant, and the tool rejects it when unsupported.
+Implement unused optional methods as no-ops, returning `None` or `MemoryEntrypointContext()` as appropriate.
+
+An empty result or missing read is not a refusal; raise `MemoryNotFoundError(memory_id)` for a missing mutation target, `MemoryAccessDeniedError()` to refuse access, and `MemoryBackendUnavailableError()` for an outage.
+The last two report `Memory access denied.` and `Memory backend unavailable.`, respectively; unexpected provider errors are reported as unavailable without their raw details.
+A refusal during automatic recall or entrypoint loading stops the reply before model dispatch, whereas a failed automatic save does not undo a delivered reply.
+Only put a safe partial-search notice in `MemorySearchOutcome.degraded_reason`, never a denial or a raw provider error.
+
+### Prompt reuse and reply references
+
+`search(..., recall=True)` supplies only turn-local context, including any degradation notice.
+Opt into `supports_entrypoint_context` only for stable, file-like text safe for every reuse of that conversation's cached preamble, and set a real `source_path` for nonempty text.
+Keep dynamic or audience-dependent material in recall, not the preamble.
+Turn-local placement does not erase replayed history, summaries, saved tool results, displayed progress, provider caches, or earlier replies, and a final transform cannot take back text already streamed or data already seen by the model.
+
+Call `ctx.expose(token)` for every contribution you return to a reply, including recall, search, list, get, and any similar rows returned by add.
+For an entrypoint, record a reference to the entire reusable source on each turn it is read, even if MindRoom keeps its previous copy in the preamble.
+Calls outside a reply have no snapshot to add to.
+Use non-secret strings and see [Reply memory exposures](https://docs.mindroom.chat/hooks/#reply-memory-exposures) for the snapshots, approval retention, and delivered event ID.
 
 ## Event sources
 
@@ -24106,8 +24334,8 @@ All contexts include these fields:
 | --- | --- |
 | `MessageReceivedContext` | `envelope`, `suppress` |
 | `MessageEnrichContext`, `SystemEnrichContext` | `envelope`, `target_entity_name`, `target_member_names` (team members, or `None` for an agent) |
-| `BeforeResponseContext`, `FinalResponseTransformContext` | `draft` |
-| `AfterResponseContext` | `result`, `run` |
+| `BeforeResponseContext`, `FinalResponseTransformContext` | `draft`, `memory_exposures` |
+| `AfterResponseContext` | `result`, `run`, `memory_exposures` |
 | `CancelledResponseContext` | `info` with `envelope`, `visible_response_event_id`, `response_kind`, `failure_reason`; `run` |
 | `TurnPlanContext` | `envelope`, `agent_name`, `session_id`, `prompt`, `has_media`, `default_model_name`, `model_source`, `model_locked`, `default_agent_mode`, `mode_locked`, `available_models`, `available_tools`, `available_workflows`, `minimal_mode_available`, `prompt_cache_idle_estimate` (estimated from idle time, not an observed hit), `is_regeneration`, `is_rerun`, `rerun_of_event_id` |
 | `TurnLifecycleContext` | `envelope`, `outcome` (a `TurnOutcome` on `turn:ended`, otherwise `None`), `run`, `routing_metadata` (the winning plan's metadata keyed by plugin name, on `turn:ended` when available) |
@@ -24136,6 +24364,15 @@ Calls report false in [voice calls](https://docs.mindroom.chat/voice-calls/), [l
 The call a [pre-approved scheduled call](https://docs.mindroom.chat/scheduling/#pre-approved-tool-calls) stores also reports false, since its reply shows only `run_scheduled_call`.
 Direct workflow replies also report `shown=False` for their workflow start, since they show no tool trace.
 `chat_preview()` returns the call's arguments as that reply's tool trace previews them, with secrets redacted, each value and the whole preview capped by [`defaults.tool_trace_preview`](https://docs.mindroom.chat/configuration/agents/#defaults) (2,000 and 2,500 characters by default), or `None` when `shown` is false, so a plugin that mirrors tool activity elsewhere shows no more than the chat does.
+
+### Reply memory exposures
+
+In plugin API `1.67`, `BeforeResponseContext`, `FinalResponseTransformContext`, and `AfterResponseContext` expose `ctx.memory_exposures`, an immutable `tuple[MemoryExposure, ...]` captured at each hook dispatch, or `()` if none were recorded.
+Each `MemoryExposure` has a `backend` selector and an opaque `token` recorded by a [memory provider](https://docs.mindroom.chat/plugins/#prompt-reuse-and-reply-references).
+These are the contributions recorded for this reply, in recording order with repetitions preserved, not a deduplicated log of provenance for the reply text or its history.
+In `message:after_response`, `ctx.result.response_event_id` identifies the delivered message; for an edit it is the original visible event's ID, not the Matrix edit receipt.
+A reply that pauses for tool approval retains these references when it resumes, and MindRoom can store them in the approval continuation in plaintext until the continuation is deleted.
+Tokens must therefore be non-secret references, never memory text, credentials, or permission to read a record.
 
 ### Message objects
 
