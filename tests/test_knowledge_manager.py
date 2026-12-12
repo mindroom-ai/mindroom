@@ -7138,20 +7138,22 @@ import os
 import signal
 import time
 
-if os.fork() == 0:
-    def finish(*_args):
-        time.sleep(0.3)
-        open({str(marker)!r}, "w").close()
-        os._exit(0)
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
+# Block before forking so both processes can consume SIGTERM with sigwait,
+# even if it arrives immediately after the child reports readiness.
+signal.pthread_sigmask(signal.SIG_BLOCK, {{signal.SIGTERM}})
 
-    signal.signal(signal.SIGTERM, finish)
+if os.fork() == 0:
     os.write({ready_write_fd}, b"1")
-    time.sleep(60)
+    os.close({ready_write_fd})
+    signal.sigwait({{signal.SIGTERM}})
+    time.sleep(0.3)
+    open({str(marker)!r}, "w").close()
     os._exit(0)
 
 os.close({ready_write_fd})
-signal.signal(signal.SIGTERM, lambda *_args: os._exit(0))
-time.sleep(60)
+signal.sigwait({{signal.SIGTERM}})
+os._exit(0)
 """
     process = await asyncio.create_subprocess_exec(
         sys.executable,
