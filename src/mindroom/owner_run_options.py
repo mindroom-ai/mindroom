@@ -361,10 +361,14 @@ def resolve_owner_run(owner: OwnerRun | None = None, *, record: AnyRunRecord | N
     async def continue_after_text(state: LoopState, turn: TurnCompleted) -> TextContinuation:
         if owner.goal_id is not None:
             goal = await _active_goal(owner, span)
-            if goal is None:
+            if span is None or goal is None:
                 return PassText()
             if not state.has_tool_budget or not state.can_request:
-                await change("pause", "step_limit" if not state.has_tool_budget else "budget_limit", None)
+                await span.runtime.store.goals.change(
+                    goal,
+                    "pause",
+                    "step_limit" if not state.has_tool_budget else "budget_limit",
+                )
                 return PassText()
             if revision != goal.revision:
                 return ContinueText()

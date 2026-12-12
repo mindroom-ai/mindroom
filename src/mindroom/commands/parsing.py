@@ -26,6 +26,7 @@ __all__ = [
     "get_command_help",
     "get_compact_command_entries",
     "goal_has_task",
+    "is_goal_cancellation",
 ]
 
 logger = get_logger(__name__)
@@ -53,7 +54,6 @@ class CommandType(Enum):
     AUTO_APPROVE = "auto_approve"  # Per-thread window that skips tool approval
     ENCRYPT = "encrypt"  # Room encryption enablement command
     E2EE = "e2ee"  # Encryption diagnostics command
-    STOP = "stop"
     HI = "hi"  # Welcome message command
     GOAL = "goal"
     PLUGIN = "plugin"
@@ -107,7 +107,6 @@ _COMMAND_DOCS = {
     ),
     CommandType.E2EE: ("/e2ee", "Show encryption diagnostics for this room"),
     CommandType.HI: ("/hi", "Show welcome message"),
-    CommandType.STOP: ("/stop", "Stop and pause the conversation goal"),
     CommandType.GOAL: ("/goal <task>", "Start a persistent goal, or use /goal to inspect it"),
 }
 # Every noncanonical spelling the parser accepts; the first word of each syntax is the canonical spelling.
@@ -185,7 +184,6 @@ def get_compact_command_entries(command_types: tuple[CommandType, ...] | None = 
 COMMAND_TYPES_WITH_SIDE_EFFECTS = frozenset(
     {
         CommandType.GOAL,
-        CommandType.STOP,
         CommandType.RELOAD_PLUGINS,
         CommandType.CANCEL_SCHEDULE,
         CommandType.CANCEL_JOB,
@@ -213,7 +211,7 @@ class Command:
 
 
 def _without_leading_mentions(text: str, names: tuple[str, ...]) -> str:
-    """Return a command without the mentions before it, which aim it: `@Research Expert !model`."""
+    """Strip only leading names backed by agent or team mention pills."""
     rest = text
     for _ in range(_MAX_LEADING_MENTIONS):
         body = rest.removeprefix("@")
@@ -221,7 +219,18 @@ def _without_leading_mentions(text: str, names: tuple[str, ...]) -> str:
         if not spans:
             break
         rest = body[max(spans) :].lstrip()
-    return rest if rest.startswith(("!", "/")) else text
+    return rest
+
+
+def is_goal_cancellation(text: str, mention_names: tuple[str, ...] = ()) -> bool:
+    """Only whole, unambiguous cancellation messages, never substrings or task edits."""
+    return _without_leading_mentions(text.strip(), mention_names).casefold().rstrip(".!") in {
+        "stop",
+        "cancel goal",
+        "cancel the goal",
+        "stop the goal",
+        "never mind",
+    }
 
 
 def command_input(message: str, mention_names: tuple[str, ...]) -> str:
@@ -304,8 +313,6 @@ class _CommandParser:
 
         """
         raw_text = command_input(message, mention_names)
-        if raw_text.lower() in {"!stop", "/stop"}:
-            return Command(CommandType.STOP, {"action": "stop"}, raw_text)
         if (task := goal_has_task(raw_text)) is not None:
             if not task:
                 return Command(CommandType.GOAL, {"action": "status"}, raw_text)
@@ -578,7 +585,6 @@ How it works:
 - Approval cards already waiting for you in this thread are approved when you turn it on
 - Other people in the thread still approve their own calls
 - `/auto_approve off` does not stop auto-approval started from an approval card; stop that on the card""",
-    ("stop",): "Stop the current goal and its running reply with `/stop` or `!stop`.",
     (_GOAL_NAME,): """**Conversation goals**
 
 Use `/goal <task>` to start a persistent goal, or `/goal` for status. `!goal` works too.

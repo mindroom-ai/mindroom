@@ -43,6 +43,7 @@ from mindroom.thread_utils import (
 )
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_policy import DispatchPlan, PreparedDispatch, TurnPolicy
+from mindroom.turn_record import SourceDisposition
 from mindroom.turn_restrictions import TurnRestrictions
 from tests.access_schema_support import membership_index, refresh_memberships, with_responder_access
 from tests.authorization_helpers import (
@@ -832,6 +833,17 @@ async def test_router_access_restricts_routing_for_every_steward(
     plan = await _plan(_policy_for(config, steward, steward=steward), room, _dispatch(_context(), agent_name=steward))
 
     assert plan.kind == ("route" if router_admits else "ignore")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_denied_goal_resume_gets_no_reply_from_steward(config: Config, journal_store: EventJournalStore) -> None:
+    """Even a missing goal must not elicit a rejection from a responder that denies this user."""
+    config.agents["general"].access = ResponderAccessConfig(users=["@owner:localhost"])
+    policy = _policy_for(config, "general", steward="general", journal_store=journal_store)
+    room = _room_with_members(_SENDER, _entity_id(config, "general").full_id)
+    dispatch = replace(_dispatch(_context(), agent_name="general"), source_disposition=SourceDisposition.GOAL_RESUME)
+    assert (await _plan(policy, room, dispatch)).kind == "ignore"
 
 
 @pytest.mark.asyncio

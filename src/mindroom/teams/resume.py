@@ -24,6 +24,7 @@ from mindroom.config.resolution import entity_timezone
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.execution import drive_delegation_stream, resume_from_approval
 from mindroom.delegation.state import member_call_id, member_delegation_card, pending_call_slot
+from mindroom.goals.state import goal_limit_for_stop_reason
 from mindroom.helper_usage import helper_usage_context
 from mindroom.history.native import restore_native_history, with_native_history
 from mindroom.history.replay import configured_replay_plan
@@ -68,6 +69,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.history.session_context import ScopeSessionContext
+    from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.history.types import HistoryScope, ResolvedReplayPlan
     from mindroom.hooks.types import EnrichmentItem
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
@@ -379,7 +381,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
     system_enrichment_items: tuple[EnrichmentItem, ...],
     quiet: bool,
     live_ai_run: ReplyAiRunProgress | None = None,
-    telemetry: TurnTelemetry | None = None,
+    turn_recorder: TurnRecorder | None = None,
     replay_stored_history: bool = True,
 ) -> CompletedApprovalRun | PausedAttempt:
     """Rebuild a team and continue its exact persisted paused run.
@@ -394,6 +396,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
         # Saved approvals name their members; without them no member could run the approved calls.
         msg = "The paused team approval names no members"
         raise RuntimeError(msg)
+    telemetry = turn_recorder.telemetry if turn_recorder is not None else None
     # None for an ad hoc team, which compacts and stores as no configured entity.
     team_name = config.configured_team_name(configured_team_name)
     # The entity the run's logs, notices, and delegations name, as its turn named it: the configured team, or the
@@ -598,9 +601,20 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
         response_text = (
             quiet_answer if quiet_answer is not None else presentation.render_body(finished=True) or fallback
         )
+        if turn_recorder is not None:
+            turn_recorder.record_completed(
+                run_id=continued.run_id,
+                run_metadata=continued.metadata,
+                assistant_text=quiet_answer
+                if quiet_answer is not None
+                else presentation.text_without_tool_markers(finished=True),
+                completed_tools=presentation.tool_tracker.completed_tools,
+                model_call_limit_reached=continued.loop_stop_reason == "max_model_calls",
+            )
         with receiving_subagent_cost(subagent_cost):
             return CompletedApprovalRun(
                 response_text=response_text,
+                goal_limit=goal_limit_for_stop_reason(continued.loop_stop_reason),
                 login_fallback=attempt.login_fallback.notice,
                 metadata_content=attempt.metadata_content(
                     config,

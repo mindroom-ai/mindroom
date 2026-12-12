@@ -37,6 +37,7 @@ from mindroom.cancellation import current_task_is_process_shutdown
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.state import DelegationState
 from mindroom.error_handling import describe_reply_error, model_error_labels
+from mindroom.goals.state import goal_limit_for_stop_reason
 from mindroom.helper_usage import helper_usage_context
 from mindroom.history.interrupted_replay import NO_TURN_INPUT, TurnInput, persist_interrupted_replay_snapshot
 from mindroom.history.run_checkpoint import recover_failed_run, recover_stopped_run
@@ -155,6 +156,7 @@ class CompletedApprovalRun:
     response_text: str
     metadata_content: dict[str, Any]
     login_fallback: FallbackLoginNotice | None = None
+    goal_limit: str | None = None
 
 
 def apply_exact_approval_decisions(
@@ -1173,10 +1175,12 @@ def _record_completed_turn(
 ) -> None:
     """Publish the reply's run metadata, which the turn-ending attempt builds, record the turn, and hand the attempt over."""
     _publish_run_metadata(sinks, resolution.build_run_metadata)
-    if resolution.record is not None and resolution.owner_run is not None:
-        reason = resolution.record.loop_stop_reason
-        if reason in {"max_model_calls", "max_tool_calls", "failing_tool"}:
-            run.record.goal_limit = "budget_limit" if reason == "max_model_calls" else "step_limit"
+    if (
+        resolution.record is not None
+        and resolution.owner_run is not None
+        and (limit := goal_limit_for_stop_reason(resolution.record.loop_stop_reason))
+    ):
+        run.record.goal_limit = limit
     run.record.record_completed(
         run_id=resolution.attempt_run_id or resolution.run_id,
         run_metadata=run.run_metadata,

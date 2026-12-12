@@ -213,7 +213,7 @@ def command_for(facts: IngressFacts, command_text: str, source_count: int = 1) -
     )
     if (
         parsed
-        and parsed.type in {CommandType.GOAL, CommandType.STOP}
+        and parsed.type is CommandType.GOAL
         and (not facts.physical_sender_is_human or facts.sender_is_managed or facts.acts_for_requester)
     ):
         return None

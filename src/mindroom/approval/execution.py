@@ -41,6 +41,7 @@ from mindroom.delegation.execution import (
 from mindroom.delegation.state import DelegationExecutor
 from mindroom.error_handling import StructuredReplyError
 from mindroom.goal_mode import START_GOAL_TOOL_OFFER, is_goal_start
+from mindroom.goals.state import goal_limit_for_stop_reason
 from mindroom.helper_usage import helper_usage_context
 from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.run_checkpoint import recover_failed_run, wake_was_folded
@@ -667,8 +668,10 @@ async def _stream_continuation_turn(
         raise RuntimeError(message)
     if presentation.show_tool_calls:
         tool_trace_collector.extend(tool_trace)
+    record = completed[-1].record
     return CompletedApprovalRun(
         response_text=response_text,
+        goal_limit=goal_limit_for_stop_reason(record.loop_stop_reason) if record else None,
         metadata_content=run_metadata,
         login_fallback=completed[-1].login_fallback or (resume.attempt.login_fallback if resume.attempt else None),
     )

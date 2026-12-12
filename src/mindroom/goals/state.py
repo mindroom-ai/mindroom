@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Literal
 
-__all__ = ["MAX_OBJECTIVE", "Action", "Change", "Goal", "Outcome", "is_goal_cancellation"]
+__all__ = ["MAX_OBJECTIVE", "Action", "Change", "Goal", "Outcome", "goal_limit_for_stop_reason"]
 
 MAX_OBJECTIVE = 4000
 
@@ -78,12 +78,10 @@ class Goal:
         return None
 
 
-def is_goal_cancellation(text: str) -> bool:
-    """Only whole, unambiguous cancellation messages, never substrings or task edits."""
-    return text.strip().casefold().rstrip(".!") in {
-        "stop",
-        "cancel goal",
-        "cancel the goal",
-        "stop the goal",
-        "never mind",
-    }
+def goal_limit_for_stop_reason(reason: str | None) -> str | None:
+    """Map a terminal model loop limit to the reason for pausing its goal."""
+    if reason in {"max_model_calls", "output_limit"}:
+        return "budget_limit"
+    if reason in {"max_tool_calls", "failing_tool"}:
+        return "step_limit"
+    return None

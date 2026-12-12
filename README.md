@@ -409,7 +409,6 @@ Every command also works with `!` instead of `/` (`!help`), including in clients
 - `/auto_approve [<minutes>|<hours>h|off]` - Run your tool calls in this thread without approval for a while, or show or end that window
 - `/encrypt [confirm]` - Enable end-to-end encryption for this room (irreversible, room admin only)
 - `/e2ee` - Show encryption diagnostics for this room
-- `/stop` - Stop and pause the conversation goal
 - `/hi` - Show welcome message
 - `/goal <task>` - Start a persistent goal, or use /goal to inspect it
 

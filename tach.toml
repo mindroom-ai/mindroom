@@ -1028,6 +1028,7 @@ visibility = [
 [[modules]]
 path = "mindroom.response_turn"
 depends_on = [
+    "mindroom.goals.state",
     "mindroom.agent_cli.session",
     "mindroom.owner_run_options",
     "mindroom.ai_run_metadata",
@@ -1765,6 +1766,7 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.approval.execution"
 depends_on = [
+    "mindroom.goals.state",
     "mindroom.agent_cli.session",
     "mindroom.agent_cli.events",
     "mindroom.agent_cli.lifetime",
@@ -6876,6 +6878,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.teams"
 depends_on = [
+    "mindroom.goals.state",
     "mindroom.providers.login_notices",
     "mindroom.tool_system.owner_tools",
     "mindroom.owner_run_options",
@@ -11480,7 +11483,6 @@ depends_on = ["mindroom.coalescing.batch", "mindroom.coalescing.cleanup", "mindr
 [[modules]]
 path = "mindroom.coalescing.policy"
 depends_on = [
-    "mindroom.goals.state",
     "mindroom.commands.parsing",
     "mindroom.constants",
     "mindroom.timestamp_formatting",
@@ -11501,7 +11503,7 @@ visibility = ["mindroom.turns.ingress"]
 [[modules]]
 path = "mindroom.response_payload_preparation"
 depends_on = [
-    "mindroom.goals.state",
+    "mindroom.commands.parsing",
     "mindroom.turns.facts",
     "mindroom.matrix.agent_authored",
     "mindroom.matrix.client_visible_messages",
@@ -11700,7 +11702,7 @@ depends_on = [
     "mindroom.matrix_content_keys",
     "mindroom.dispatch_replay_guard",
     "mindroom.entity_resolution",
-    "mindroom.goals.state",
+    "mindroom.commands.parsing",
     "mindroom.matrix.event_info",
     "mindroom.matrix.thread_history_result",
     "mindroom.response_admission",
@@ -22480,6 +22482,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.goals.admission"
 depends_on = [
+    "mindroom.commands.parsing",
     "mindroom.goals.state",
     "mindroom.owner_run_options",
     "mindroom.turn_origin",

@@ -804,15 +804,20 @@ class TurnPolicy:
             return DispatchPlan(kind="ignore")
         if not goal and not self.is_room_steward(room.room_id):
             return DispatchPlan(kind="ignore")
+        is_router = self.deps.agent_name == ROUTER_AGENT_NAME
+        allowed = (
+            self._routing_admits(dispatch.requester_user_id, room.room_id, observed_room=room)
+            if is_router
+            else self.can_reply_to_sender_in_room(dispatch.requester_user_id, room.room_id)
+        )
+        if not allowed:
+            return DispatchPlan(kind="ignore")
         if not goal or goal.requester_id != dispatch.requester_user_id:
             return DispatchPlan(
                 kind="respond",
                 response_action=ResponseAction(kind="reject", rejection_message="No goal you can resume here."),
             )
-        if self.deps.agent_name == ROUTER_AGENT_NAME or not self.can_reply_to_sender_in_room(
-            dispatch.requester_user_id,
-            room.room_id,
-        ):
+        if is_router:
             return DispatchPlan(kind="ignore")
         return DispatchPlan(kind="respond", response_action=ResponseAction(kind="individual"))
 

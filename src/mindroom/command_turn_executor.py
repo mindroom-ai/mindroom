@@ -65,7 +65,6 @@ class CommandTurnExecutorDeps:
     visible_responses: VisibleResponseReconciler
     recover_config_confirmation_setup: Callable[[str, str], Awaitable[bool]]
     controller_identity: Callable[[str], DesktopControllerIdentity]
-    stop_goal_reply: Callable[[str, str], Awaitable[None]] | None = None
 
 
 @dataclass
@@ -203,10 +202,7 @@ class CommandTurnExecutor:
             return bot is not None and await bot.admit_compaction(target, requester_id)
 
         context = CommandHandlerContext(
-            goals=orchestrator.event_journal_store().goals
-            if command.type in {CommandType.GOAL, CommandType.STOP}
-            else None,
-            stop_goal_reply=self.deps.stop_goal_reply,
+            goals=orchestrator.event_journal_store().goals if command.type is CommandType.GOAL else None,
             client=self._client(),
             config=config,
             runtime_paths=self.deps.runtime_paths,
@@ -350,17 +346,6 @@ class CommandTurnExecutor:
         is_model = command.type is CommandType.MODEL
         if is_model and model_selection_targets_other_runtime(content, client.user_id, client.device_id):
             return False
-        stop_owner = False
-        if command.type is CommandType.STOP:
-            target = dispatch.target
-            goal = await self.deps.runtime.orchestrator.event_journal_store().goals.get(
-                target.room_id,
-                target.resolved_thread_id,
-            )
-            if goal is not None:
-                if goal.owner_entity != self.deps.agent_name:
-                    return False
-                stop_owner = True
         # A model selection names the device that answered its discovery: that bot runs it, under the command's claim.
         if not await self.deps.turn_policy.aims_command_at_me(
             room,
@@ -369,7 +354,7 @@ class CommandTurnExecutor:
             dispatch.context.all_mentioned_agents,
             dispatch.context.planning_thread_history,
             source_event_id=event.event_id,
-            names_me=stop_owner or (is_model and model_selection_names_runtime(content, client.user_id)),
+            names_me=is_model and model_selection_names_runtime(content, client.user_id),
         ):
             return False
         await self.execute(

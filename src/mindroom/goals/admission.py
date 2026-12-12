@@ -6,8 +6,9 @@ import re
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 
+from mindroom.commands.parsing import is_goal_cancellation
 from mindroom.final_delivery import Completed, Failed, FailureCause, Suppressed, Suppression
-from mindroom.goals.state import MAX_OBJECTIVE, is_goal_cancellation
+from mindroom.goals.state import MAX_OBJECTIVE
 from mindroom.owner_run_options import OwnerRun
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnTrust
 from mindroom.turn_record import FixedReply, SourceDisposition
@@ -118,7 +119,7 @@ async def admit_goal(  # noqa: C901, PLR0911, PLR0912 - start, replay, resume an
             return request, FixedReply("No paused or waiting goal to resume.")
     if goal.status not in {"active", "waiting"}:
         return request, None
-    if origin.may_answer_interactive_prompt and is_goal_cancellation(request.prompt):
+    if origin.may_answer_interactive_prompt and is_goal_cancellation(request.prompt, request.mention_names):
         paused = await store.change(goal, "pause", "user_cancelled")
         return request, FixedReply(
             "Goal paused. Use /goal resume to continue." if paused else "Goal changed. Check /goal.",

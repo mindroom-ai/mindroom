@@ -1015,6 +1015,8 @@ class ApprovalContinuationRunner:
                 progress=progress,
             )
         if isinstance(result, CompletedApprovalRun):
+            if recorder is not None and result.goal_limit is not None:
+                recorder.goal_limit = result.goal_limit
             current = await self.checkpoint_final_exposures(
                 claimed.approval_id,
                 claimed.claim_span_id,
@@ -1591,7 +1593,7 @@ class ApprovalContinuationRunner:
                             prior_presentation_state=paused_answer.team_state,
                             show_tool_calls=continuation.show_tool_calls,
                             tool_trace_collector=tool_trace_collector,
-                            telemetry=recorder.telemetry if recorder is not None else None,
+                            turn_recorder=recorder,
                             progress=progress,
                             system_enrichment_items=system_enrichment_items,
                             quiet=request.quiet,

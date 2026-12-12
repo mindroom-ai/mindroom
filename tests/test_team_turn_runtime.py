@@ -3591,6 +3591,33 @@ def _shown(bot: AgentBot) -> str:
 
 
 @pytest.mark.asyncio
+async def test_team_goal_pauses_at_model_limit_after_approval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Finishing the approved member call spends the leader's last step, not an empty reply."""
+    team = squad_turn(
+        tmp_path,
+        monkeypatch,
+        leader=[delegate("delegate", "checker", "Touch it")],
+        checker=[calls(tool_call("touch", "call-touch", label="dangerous")), answer("Touched.")],
+        approval_rules=_TOUCH_NEEDS_APPROVAL,
+    )
+    team.config.teams["squad"].max_model_calls_per_turn = 1
+    async with _approving_team_bot(team, streaming=False) as (bot, cards):
+        await bot._response_runner.generate_team_response_helper(
+            replace(_request("/goal Investigate"), disposition=SourceDisposition.GOAL),
+            member_names=team.member_names,
+            team_mode="coordinate",
+        )
+        assert len(cards) == 1
+        await _approve(bot, "$card-1")
+    leader, [member] = team.stored_runs()
+    assert member.loop_stop_reason is None
+    assert leader.loop_stop_reason == "max_model_calls"
+    goal = await bot.journal_principal().goals.get(ROOM_ID, THREAD_ID)
+    assert goal
+    assert (goal.status, goal.reason, goal.consecutive_empty_replies) == ("paused", "budget_limit", 0)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [True, False])
 async def test_a_member_s_gated_delegation_posts_its_card_and_the_approved_reply_shows_the_call_finished(
     tmp_path: Path,

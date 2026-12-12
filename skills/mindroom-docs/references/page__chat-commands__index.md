@@ -88,7 +88,8 @@ A waiting goal wakes on your reply or, in a thread, an eligible scheduled check,
 
 - `/goal` shows the objective, owner, requester, status and wake count.
 - `/goal edit <text>` replaces the objective without starting a new turn.
-- `/goal pause` pauses the goal; `/stop`, `!stop` or the Stop button also stops its running reply.
+- `/goal pause` or a standalone message such as `stop` pauses the goal.
+  The Stop button also stops its running reply.
 - `/goal resume` continues a paused or waiting goal immediately and resets the wake count.
 - `/goal clear` removes the current goal.
 

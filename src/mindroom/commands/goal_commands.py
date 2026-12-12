@@ -20,7 +20,6 @@ async def handle_goal_command(  # noqa: C901, PLR0911 - each command returns a s
     command: Command,
     requester: str,
     sender: str,
-    event_id: str,
 ) -> str:
     """Only the requester edits; admins may also halt or clear a conversation's goal."""
     store = context.goals
@@ -63,12 +62,6 @@ async def handle_goal_command(  # noqa: C901, PLR0911 - each command returns a s
         return "Goal updated." if await store.change(goal, "edit", text) else changed
     if goal.status == "paused":
         return "Goal already paused."
-    if action == "stop":
-        # The reply transaction pauses the goal too. An idle wait can outlive its reply row.
-        assert context.stop_goal_reply is not None
-        await context.stop_goal_reply(goal.bound_reply_id, event_id)
-        latest = await store.get(target.room_id, target.resolved_thread_id)
-        if latest and latest.goal_id == goal.goal_id and latest.status == "paused":
-            return "Goal stopped."
-    reason = "stopped_by_user" if action == "stop" else "user_command"
-    return "Goal paused. Use /goal resume to continue." if await store.change(goal, "pause", reason) else changed
+    return (
+        "Goal paused. Use /goal resume to continue." if await store.change(goal, "pause", "user_command") else changed
+    )

@@ -93,6 +93,23 @@ def test_command_declarations_validate_metadata(overrides: dict[str, object], ma
         command(**({"name": "example", "description": "Demo"} | overrides))
 
 
+def test_stop_is_available_to_plugins() -> None:
+    """Neither spelling is reserved for goal control."""
+
+    @command("stop", description="Stop playback")
+    async def stop(ctx: CommandContext) -> str:
+        return ctx.args_text
+
+    module = ModuleType("tools")
+    module.stop = stop
+    registry = CommandRegistry(iter_module_commands(module))
+    for text in ("/stop", "!stop"):
+        parsed = command_parser.parse(text, resolve_plugin_name=registry.canonical_plugin_name)
+        assert parsed
+        assert parsed.type is CommandType.PLUGIN
+        assert parsed.args["name"] == "stop"
+
+
 def test_command_accepts_wire_metadata_at_exact_limits() -> None:
     """Count Unicode code points, not UTF-8 bytes or UTF-16 code units."""
     aliases = tuple(f"alias{i}" for i in range(16))

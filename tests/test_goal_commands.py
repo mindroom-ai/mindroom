@@ -10,7 +10,8 @@ import pytest
 
 from mindroom.command_registry import BUILTIN_COMMAND_REGISTRY, command_has_side_effects
 from mindroom.commands import goal_commands
-from mindroom.commands.parsing import CommandType
+from mindroom.commands.parsing import CommandType, is_goal_cancellation
+from mindroom.config.agent import RoomConfig
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
 from mindroom.history.summary_message import is_compaction_summary
 from mindroom.llm.messages import system_text
@@ -39,15 +40,13 @@ _HUMAN = IngressFacts(_REQUESTER, MESSAGE_SOURCE_KIND, _REQUESTER, physical_send
         ("!goal PAUSE", "pause"),
         ("/goal clear", "clear"),
         ("/goal edit  Hello\nworld", "edit"),
-        ("/stop", "stop"),
-        ("!stop", "stop"),
     ],
 )
 def test_goal_command_authority(text: str, action: str) -> None:
     """Only a human-authored exact command gets the zero-model path."""
     command = command_for(_HUMAN, text)
     assert command
-    assert command.type is (CommandType.STOP if action == "stop" else CommandType.GOAL)
+    assert command.type is CommandType.GOAL
     assert command.args["action"] == action
     if action == "edit":
         assert command.args["objective"] == "Hello\nworld"
@@ -70,6 +69,15 @@ def test_natural_objectives_are_not_controls(objective: str) -> None:
         assert source_disposition_for(_HUMAN, f"{prefix} resume") is SourceDisposition.GOAL_RESUME
 
 
+def test_cancellation_only_strips_explicit_leading_mentions() -> None:
+    """A name inside a normal sentence or a typed address is not a cancellation."""
+    names = ("General", "Research Expert")
+    assert is_goal_cancellation("@General @Research Expert Stop!", names)
+    assert not is_goal_cancellation("@General stop the deployment", names)
+    assert not is_goal_cancellation("Please @General stop", names)
+    assert not is_goal_cancellation("@other stop", names)
+
+
 async def _send(turn: _Turn, number: int, body: str) -> None:
     if number == 0:
         assert turn.bot.client is not None
@@ -77,10 +85,26 @@ async def _send(turn: _Turn, number: int, body: str) -> None:
         room.add_member(_REQUESTER, "Human", None)
         room.add_member("@mindroom_general:localhost", "General", None)
     content: dict[str, object] = {"msgtype": "m.text", "body": body}
+    if body.startswith("@"):
+        content["m.mentions"] = {"user_ids": ["@mindroom_general:localhost"]}
     if number:
         content["m.relates_to"] = {"rel_type": "m.thread", "event_id": _SOURCE, "m.in_reply_to": {"event_id": _SOURCE}}
     await _dispatch_room_message(turn, f"$msg{number}" if number else _SOURCE, number + 2, content)
     await drain_coalescing(turn.bot)
+
+
+@pytest.mark.asyncio
+async def test_slash_stop_without_plugin_is_conversation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The unregistered path is not a built-in goal command."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        seed_source=False,
+        scripts={"default": [answer("A path.")]},
+    )
+    await _send(turn, 0, "/stop")
+    assert turn.homeserver.bodies[-1] == "A path."
 
 
 @pytest.mark.asyncio
@@ -131,7 +155,19 @@ async def test_goal_lifecycle_from_chat(tmp_path: Path, monkeypatch: pytest.Monk
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("text", ["stop", "cancel goal", "stop the goal", "never mind", "/stop", "!stop"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "stop",
+        "cancel goal",
+        "stop the goal",
+        "never mind",
+        "@general stop",
+        "@mindroom_general:localhost cancel goal",
+        "@General stop the goal",
+        "@general never mind",
+    ],
+)
 async def test_requester_can_cancel_a_parked_goal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str) -> None:
     """No automated continuation, fresh proposal or carry-on prompt follows a standalone cancellation."""
     turn = await _turn(
@@ -147,11 +183,13 @@ async def test_requester_can_cancel_a_parked_goal(tmp_path: Path, monkeypatch: p
         },
     )
     await _send(turn, 0, "/goal watch deployment")
+    if text.startswith("@"):
+        turn.bot.config.rooms[_ROOM] = RoomConfig(reply_mode="mentions")
     await _send(turn, 1, text)
     goal = await turn.bot.journal_principal().goals.get(_ROOM, _SOURCE)
     assert goal
     assert goal.status == "paused"
-    assert goal.reason == ("stopped_by_user" if text.startswith(("!", "/")) else "user_cancelled")
+    assert goal.reason == "user_cancelled"
     assert len(turn.models["default"].requests) == 2
 
 
@@ -191,6 +229,30 @@ async def test_wait_wakes_on_requester_then_pause_requires_resume(
     assert "watch deployment" not in goal_context(unrelated.messages)
     assert not any(tool.name.endswith("_goal") for tool in unrelated.tools)
     assert system_text(first.messages) == system_text(wake.messages) == system_text(unrelated.messages)
+
+
+@pytest.mark.asyncio
+async def test_last_request_pauses_the_edited_goal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A concurrent edit changes the objective, not the running turn's exhausted budget."""
+
+    async def edit() -> None:
+        goal = await goals.get(_ROOM, _SOURCE)
+        assert goal
+        assert await goals.change(goal, "edit", "new objective")
+
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        seed_source=False,
+        scripts={"default": [[Await(edit), *answer("Checking.")]]},
+    )
+    turn.bot.config.agents["general"].max_model_calls_per_turn = 1
+    goals = turn.bot.journal_principal().goals
+    await _send(turn, 0, "/goal old objective")
+    goal = await goals.get(_ROOM, _SOURCE)
+    assert goal
+    assert (goal.objective, goal.status, goal.reason) == ("new objective", "paused", "budget_limit")
 
 
 @pytest.mark.asyncio
@@ -302,7 +364,7 @@ async def test_goal_command_permissions(tmp_path: Path, monkeypatch: pytest.Monk
     for action in ("edit forbidden", "pause", "clear"):
         command = command_for(_HUMAN, f"/goal {action}")
         assert command
-        await goal_commands.handle_goal_command(context, command, other, other, "$command")
+        await goal_commands.handle_goal_command(context, command, other, other)
         saved = await store.get(_ROOM, _SOURCE)
         if action.startswith("edit") or admin == "neither":
             assert saved == initial

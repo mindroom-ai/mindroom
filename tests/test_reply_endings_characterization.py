@@ -2639,6 +2639,68 @@ async def test_editing_a_goal_status_command_does_not_authorize_a_task(
         assert await other.bot.journal_principal().replies.for_sources((_SOURCE,)) is None
 
 
+@pytest.mark.parametrize("resumed", [False, True])
+async def test_partial_output_limit_pauses_goal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    echo_tool: type[_EchoTools],
+    *,
+    resumed: bool,
+) -> None:
+    """Partial prose cannot hide a provider budget stop, including after an approval."""
+    partial = [
+        TextDelta("Partial"),
+        TurnCompleted(message=Message(role="assistant", content="Partial"), stop_reason="output_limit"),
+    ]
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        tools=[_ECHO_TOOL],
+        scripts={"default": [calls(tool_call("echo", "approve", text="sample")), partial] if resumed else [partial]},
+    )
+    request = replace(_plain_request(_target()), prompt="/goal investigate", disposition=SourceDisposition.GOAL)
+    if resumed:
+        await _respond_auto_approved(turn, request)
+        assert echo_tool.calls == ["sample"]
+    else:
+        await turn.runner.generate_response(request)
+    assert "Partial" in turn.homeserver.bodies[-1]
+    goal = await turn.bot.journal_principal().goals.get(_ROOM, None)
+    assert goal
+    assert (goal.status, goal.reason) == ("paused", "budget_limit")
+
+
+async def test_tool_only_response_after_goal_completion_is_discarded(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    echo_tool: type[_EchoTools],
+) -> None:
+    """The final checkpoint cannot execute another batch, replay unanswered calls or reopen the goal."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        tools=[_ECHO_TOOL],
+        scripts={
+            "default": [
+                calls(tool_call("complete_goal", "done", status="achieved")),
+                calls(tool_call("echo", "late", text="late")),
+            ],
+        },
+    )
+    request = replace(_plain_request(_target()), prompt="/goal investigate", disposition=SourceDisposition.GOAL)
+    await turn.runner.generate_response(request)
+    assert not echo_tool.calls
+    assert len(turn.models["default"].requests) == 2
+    assert (await turn.reply()).state is rl.ReplyState.COMPLETED
+    [run] = turn.agent_runs()
+    assert not any(call["id"] == "late" for message in run.messages for call in message.tool_calls or ())
+    goal = await turn.bot.journal_principal().goals.get(_ROOM, None)
+    assert goal
+    assert (goal.status, goal.outcome) == ("completed", "achieved")
+
+
 @pytest.mark.parametrize("during_tool", [False, True])
 @pytest.mark.parametrize("action", ["pause", "clear"])
 async def test_goal_control_ends_work_at_the_next_loop_boundary(
