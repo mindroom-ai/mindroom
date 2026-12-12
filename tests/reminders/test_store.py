@@ -11,12 +11,13 @@ import stat
 from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 import pytest_asyncio
 from pydantic import ValidationError
 
+from mindroom import durable_write
 from mindroom.reminders.models import DeliveryError, ReminderUpdateRequest
 from mindroom.reminders.store import RETENTION_MS, QuotaExceededError, ReminderConflictError, ReminderStore
 from tests.reminders.conftest import ALICE, BOB, BOT, LEASE_MS, request_body
@@ -131,34 +132,78 @@ async def test_new_storage_is_private(
 
 
 @pytest.mark.parametrize(
-    ("existing_mode", "link_supported"),
-    [(None, True), (0o2770, True), (None, False)],
-    ids=["fresh-tracking", "existing-mount", "no-hard-links"],
+    "existing_mode",
+    [None, 0o2770],
+    ids=["fresh-tracking", "existing-tracking"],
 )
 async def test_legacy_wal_migrates(
     store: ReminderStore,
     legacy_path: Path,
     legacy_reminders: list[ReminderRecord],
     existing_mode: int | None,
-    *,
-    link_supported: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Recover committed WAL records on the tracking filesystem, never on the legacy filesystem."""
     if existing_mode is not None:
         _mkdir_group_writable(store.path.parent, existing_mode)
-    if not link_supported:
-        monkeypatch.setattr(os, "link", Mock(side_effect=OSError(errno.EOPNOTSUPP, "hard links not supported")))
     connect = Mock(wraps=sqlite3.connect)
     monkeypatch.setattr(sqlite3, "connect", connect)
+    sync_directory = Mock(wraps=durable_write.fsync_directory_durable)
+    monkeypatch.setattr("mindroom.reminders.store.fsync_directory_durable", sync_directory)
 
     assert await store.list_paginated(ALICE) == (legacy_reminders, None)
     assert await store.dm_room(BOT, ALICE) == _DM
-    assert all(Path(call.args[0]).is_relative_to(store.path.parent) for call in connect.call_args_list)
+    assert all(Path(connect_call.args[0]).is_relative_to(store.path.parent) for connect_call in connect.call_args_list)
+    expected_syncs = [call(store.path.parent)]
+    if existing_mode is None:
+        expected_syncs.append(call(legacy_path.parent))
+    assert sync_directory.call_args_list == expected_syncs
     assert stat.S_IMODE(store.path.stat().st_mode) == 0o600
     assert stat.S_IMODE(store.path.parent.stat().st_mode) == (existing_mode or 0o700)
     assert not list(legacy_path.parent.glob(f"{legacy_path.name}*"))
     assert not list(store.path.parent.glob(".reminders-migrate-*"))
+
+
+@pytest.mark.usefixtures("legacy_reminders")
+async def test_legacy_migration_requires_hard_links(
+    store: ReminderStore,
+    legacy_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Leave the legacy database intact if atomic publication is unavailable."""
+    original_files = {path: path.read_bytes() for path in (legacy_path, Path(f"{legacy_path}-wal"))}
+    monkeypatch.setattr(os, "link", Mock(side_effect=OSError(errno.EOPNOTSUPP, "hard links unsupported")))
+
+    with pytest.raises(OSError, match="hard links unsupported"):
+        await store.list_paginated(ALICE)
+    assert not store.path.exists()
+    for path, contents in original_files.items():
+        assert path.read_bytes() == contents
+
+
+async def test_legacy_migration_preserves_source_on_directory_sync_failure(
+    store: ReminderStore,
+    legacy_path: Path,
+    legacy_reminders: list[ReminderRecord],
+    paths: RuntimePaths,
+    clock: Clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If publication durability is unconfirmed, keep the source even across a reopen."""
+    original_files = {path: path.read_bytes() for path in (legacy_path, Path(f"{legacy_path}-wal"))}
+    sync_directory = Mock(side_effect=OSError(errno.EIO, "dir sync failed"))
+    monkeypatch.setattr("mindroom.reminders.store.fsync_directory_durable", sync_directory)
+
+    with pytest.raises(OSError, match="dir sync failed"):
+        await store.list_paginated(ALICE)
+    assert store.path.is_file()
+    for path, contents in original_files.items():
+        assert path.read_bytes() == contents
+
+    reopened = ReminderStore(paths, clock=clock)
+    assert await reopened.list_paginated(ALICE) == (legacy_reminders, None)
+    for path, contents in original_files.items():
+        assert path.read_bytes() == contents
 
 
 async def test_existing_tracking_database_wins(store: ReminderStore, clock: Clock, legacy_path: Path) -> None:

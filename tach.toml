@@ -22288,6 +22288,7 @@ depends_on = [
 path = "mindroom.reminders.store"
 depends_on = [
     "mindroom.background_tasks",
+    "mindroom.durable_write",
     "mindroom.reminders.models",
     "mindroom.sqlite_utils",
 ]

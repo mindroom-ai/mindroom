@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import errno
 import logging
 import os
 import re
@@ -17,6 +16,7 @@ from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 from mindroom.background_tasks import run_blocking_until_complete
+from mindroom.durable_write import fsync_directory_durable
 from mindroom.reminders.models import DeliveryError, ReminderRecord, due_at_ms, room_id, user_id, utc_now_ms
 from mindroom.sqlite_utils import begun, enter_wal
 
@@ -127,7 +127,7 @@ def _stage_legacy_db(sources: list[Path], staged_db: Path) -> None:
         os.fsync(db_file.fileno())
 
 
-def _publish_staged_db(staged_db: Path, path: Path) -> bool:
+def _publish_staged_db(staged_db: Path, path: Path, *, created_tracking_dir: bool) -> bool:
     # SQLite could replay a leftover journal against the newly published database.
     for sidecar in _sidecars(path):
         if _lstat_if_present(sidecar) is not None:
@@ -139,20 +139,9 @@ def _publish_staged_db(staged_db: Path, path: Path) -> bool:
         os.link(staged_db, path)
     except FileExistsError:
         return False
-    except OSError as exc:
-        if exc.errno not in {errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS}:
-            raise
-        # Fallback for filesystems without hard links; the database is primary-only.
-        if _lstat_if_present(path) is not None:
-            return False
-        staged_db.replace(path)
-
-    with suppress(OSError):
-        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+    fsync_directory_durable(path.parent)
+    if created_tracking_dir:
+        fsync_directory_durable(path.parent.parent)
     return True
 
 
@@ -176,6 +165,7 @@ def _migrate_legacy_file(path: Path, legacy_path: Path) -> None:
                 sources.append(sidecar)
 
         # tracking/ may be on a different mount. Never take SQLite WAL locks on the legacy filesystem.
+        created_tracking_dir = _lstat_if_present(path.parent) is None
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         staging_dir = Path(tempfile.mkdtemp(prefix=".reminders-migrate-", dir=path.parent))
         staged_db = staging_dir / path.name
@@ -186,7 +176,7 @@ def _migrate_legacy_file(path: Path, legacy_path: Path) -> None:
                 if _lstat_if_present(path) is not None:
                     return  # Another process published and cleaned up before we finished copying.
                 raise
-            if not _publish_staged_db(staged_db, path):
+            if not _publish_staged_db(staged_db, path, created_tracking_dir=created_tracking_dir):
                 return
             for source in (legacy_path, *sidecars):
                 try:
