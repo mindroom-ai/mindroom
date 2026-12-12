@@ -391,7 +391,21 @@ class LoadedPlugin:
         the plugins' ``tool:*`` hooks and inside the conversation ``current_plugin_context`` reads.
         """
         tool = canonical_tool_name(tool)
-        context = await self._turn_context(agent, sender, room, f"$message{next(self._event_ids)}")
+
+        async def run() -> CallResult:
+            context = await self._turn_context(agent, sender, room, f"$message{next(self._event_ids)}")
+            return await self._call_tool(context, tool, function, arguments)
+
+        return await asyncio.wrap_future(self._portal.start_task_soon(run))
+
+    async def _call_tool(
+        self,
+        context: ToolRuntimeContext,
+        tool: str,
+        function: str,
+        arguments: Mapping[str, Any],
+    ) -> CallResult:
+        agent = context.agent_name
         agent_tools = resolve_agent_tools(self.config, agent, context.plugins.tools)
         entry = next((entry for entry in agent_tools.candidates() if entry.name == tool), None)
         if entry is None:
@@ -427,11 +441,8 @@ class LoadedPlugin:
                 middleware=(policy,),
             )
 
-        async def run() -> CallResult:
-            with tool_runtime_context(context):
-                return await run_toolkit_operation(gateway, entry, None, call)
-
-        return await asyncio.wrap_future(self._portal.start_task_soon(run))
+        with tool_runtime_context(context):
+            return await run_toolkit_operation(gateway, entry, None, call)
 
     async def fire(self, event: str, *, agent: str, sender: str, room: str, body: str = "", **fields: Any) -> object:  # noqa: ANN401
         """Run the plugins' hooks for ``event`` on ``sender``'s message ``body`` to ``agent`` in ``room``.
@@ -446,12 +457,27 @@ class LoadedPlugin:
         if event in BUILTIN_EVENT_NAMES and event not in _TURN_EVENTS:
             msg = f"mindroom.plugin_testing fires message, system:enrich and custom events, not {event}"
             raise ValueError(msg)
-        event_id = f"$message{next(self._event_ids)}"
-        context = await self._turn_context(agent, sender, room, event_id)
-        if event not in _TURN_EVENTS:
-            # A custom event comes from a tool call, so it runs as that call emits it, in the call's conversation.
-            with tool_runtime_context(context), custom_event_scope():
-                return await emit_custom_event(fields["source_plugin"], event, fields["payload"])
+
+        async def run() -> object:
+            event_id = f"$message{next(self._event_ids)}"
+            context = await self._turn_context(agent, sender, room, event_id)
+            if event not in _TURN_EVENTS:
+                # A custom event runs in the conversation of the tool call that emits it.
+                with tool_runtime_context(context), custom_event_scope():
+                    return await emit_custom_event(fields["source_plugin"], event, fields["payload"])
+            return await self._fire_turn(context, event, event_id, sender, body, fields)
+
+        return await asyncio.wrap_future(self._portal.start_task_soon(run))
+
+    async def _fire_turn(
+        self,
+        context: ToolRuntimeContext,
+        event: str,
+        event_id: str,
+        sender: str,
+        body: str,
+        fields: dict[str, Any],
+    ) -> object:
         base = context.hooks.context_kwargs(
             event,
             config=self.config,
@@ -473,7 +499,7 @@ class LoadedPlugin:
             body,
             (),
             (),
-            agent,
+            context.agent_name,
             origin=origin,
         )
         context_type, holder = _TURN_EVENTS[event]

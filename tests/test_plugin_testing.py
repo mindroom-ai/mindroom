@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -17,7 +18,7 @@ from mindroom.plugin_api import ROUTER_AGENT_NAME, MessageReceivedContext, confi
 from mindroom.plugin_testing import LoadedPlugin, TurnRefused, load_plugin
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import AsyncIterator, Iterator
 
 # Turn authorization stays as a deployment has it, without MindRoom's own test bypass.
 pytestmark = pytest.mark.usefixtures("enforce_turn_authorization")
@@ -501,11 +502,23 @@ def notes_plugin(tmp_path: Path) -> Path:
     """A provider bound to the event loop that opened it."""
     root = tmp_path / "notes"
     root.mkdir()
-    (root / "mindroom.plugin.json").write_text('{"name":"notes","memory_module":"memory.py"}')
+    (root / "mindroom.plugin.json").write_text(
+        '{"name": "notes", "memory_module": "memory.py", "hooks_module": "memory.py"}',
+    )
     (root / "memory.py").write_text("""\
 import asyncio
 from pathlib import Path
-from mindroom.plugin_api import MemoryAddResult, MemoryCapabilities, MemoryProvider, MemorySearchOutcome
+from mindroom.plugin_api import MemoryAddResult, MemoryCapabilities, MemoryProvider, MemorySearchOutcome, hook
+
+hook_loops = {}
+
+@hook("notes:added")
+async def added(ctx):
+    hook_loops[ctx.event_name] = asyncio.get_running_loop()
+
+@hook("message:enrich")
+async def enrich(ctx):
+    hook_loops[ctx.event_name] = asyncio.get_running_loop()
 
 async def create_memory_backend(settings, paths):
     loop = asyncio.get_running_loop()
@@ -530,15 +543,15 @@ async def create_memory_backend(settings, paths):
 
         async def aclose(self):
             assert asyncio.get_running_loop() is loop
-            Path(__file__).with_name(settings['name']).touch()
+            on_loop = [event for event, observed in hook_loops.items() if observed is loop]
+            Path(__file__).with_name(settings['name']).write_text(' '.join(on_loop))
     return Backend()
 """)
     return root
 
 
-@pytest.mark.asyncio
-async def test_memory_tool_runs_on_provider_loop(tmp_path: Path, notes_plugin: Path) -> None:
-    """Tool calls share loop-bound resources with the factory and closer."""
+@asynccontextmanager
+async def _with_note(tmp_path: Path, notes_plugin: Path) -> AsyncIterator[tuple[LoadedPlugin, dict[str, str]]]:
     config = {
         "agents": {"helper": {"display_name": "Helper", "tools": ["memory"], "access": {"users": [ALICE]}}},
         "memory": {"backend": "plugin:notes"},
@@ -548,9 +561,25 @@ async def test_memory_tool_runs_on_provider_loop(tmp_path: Path, notes_plugin: P
         call = {"agent": "helper", "sender": ALICE, "room": ROOM}
         added = await plugin.call_tool("memory", "memory", {"action": "add", "content": "tea"}, **call)
         assert added.value == "Memorized: tea"
+        yield plugin, call
+
+
+@pytest.mark.asyncio
+async def test_memory_tool_runs_on_provider_loop(tmp_path: Path, notes_plugin: Path) -> None:
+    """Tool calls share loop-bound resources with the factory and closer."""
+    async with _with_note(tmp_path, notes_plugin) as (plugin, call):
         found = await plugin.call_tool("memory", "memory", {"action": "search", "query": "tea"}, **call)
         assert "tea" in found.value
     assert (notes_plugin / "closed").exists()
+
+
+@pytest.mark.asyncio
+async def test_custom_and_turn_hooks_run_on_provider_loop(tmp_path: Path, notes_plugin: Path) -> None:
+    """Custom events and turn hooks share the loop that opens, uses and closes the memory provider."""
+    async with _with_note(tmp_path, notes_plugin) as (plugin, call):
+        await plugin.fire("notes:added", **call, source_plugin="notes", payload={})
+        await plugin.fire("message:enrich", **call, target_entity_name="helper", target_member_names=None)
+    assert (notes_plugin / "closed").read_text() == "notes:added message:enrich"
 
 
 def test_memory_runs_on_portal_and_restores_previous_publisher(tmp_path: Path, notes_plugin: Path) -> None:

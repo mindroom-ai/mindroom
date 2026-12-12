@@ -1812,7 +1812,7 @@ async def create_memory_backend(settings: dict[str, Any], runtime_paths: Runtime
 
 `create_memory_backend` receives the enabled entry's `plugins[].settings` and this runtime's `RuntimePaths`, in that order.
 Treat settings as read-only and never log or expose them as capabilities, errors, or tool output.
-Load dependencies with module-level imports, but open connections in the async factory, not at import time or in `lifespan`.
+Load dependencies, including sibling plugin modules, with module-level imports, and open connections in the async factory rather than at import time or in `lifespan`.
 Return a ready `MemoryProvider` instance safe for overlapping calls and clean up any partial initialization if the factory raises.
 A missing return or incomplete provider fails activation, even for an optional plugin selected as a backend.
 MindRoom opens each selected provider once for the serving runtime, even if multiple agents share it, and awaits `backend.aclose()` once no runtime or in-flight call uses it.
