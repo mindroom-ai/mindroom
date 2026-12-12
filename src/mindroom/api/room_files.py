@@ -7,22 +7,25 @@ import base64
 import hmac
 import os
 import secrets
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, closing, suppress
 from dataclasses import dataclass
 from functools import partial
+from threading import Event
 from typing import TYPE_CHECKING, Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, TypeAdapter
 from starlette.requests import ClientDisconnect
 
+from mindroom.api.client_sessions import presented_session
 from mindroom.api.config_lifecycle import bind_current_request_snapshot
 from mindroom.api.room_reads import read_in_room
 from mindroom.api.workspace_files import RawTicket, _file_io, _RawResponse
 from mindroom.bounded_bytes import ByteLimitExceededError, collect_bounded_bytes
 from mindroom.logging_config import get_logger
+from mindroom.matrix.http_protocol import MAX_MXC_BODY_BYTES
 from mindroom.plugin_http import ClientUser, RoomReader, require_room_reader, stream_room_reader
 from mindroom.room_files import operations, store
 from mindroom.room_files.access import authorize_room_access, encryption_state_unavailable, require_write_permission
@@ -143,6 +146,9 @@ class FileContent:
     version: VersionInfo
     content: str
     encoding: Literal["utf-8", "base64"]
+
+
+_FILE_CONTENT_JSON = TypeAdapter(FileContent)
 
 
 class _Body(BaseModel):
@@ -301,21 +307,18 @@ async def get_entry(context: _Access, entry_id: str) -> EntryInfo:
     return await context.read(operations.get_entry, entry_id)
 
 
-@router.get("/entries/{entry_id}/content")
-async def read_file(context: _Access, entry_id: str, version_number: int | None = None) -> FileContent:
-    """Read one version inline, using base64 when it is not UTF-8 text."""
+@router.get("/entries/{entry_id}/content", response_model=FileContent)
+async def read_file(context: _Access, entry_id: str, version_number: int | None = None) -> Response:
+    """Read one version inline, using base64 for binary or oversized JSON text."""
     entry, version, data = await context.read(operations.read_file_bytes, entry_id, version_number=version_number)
     text = utf8_text(data)
-    return (
-        FileContent(entry, version, base64.b64encode(data).decode(), "base64")
-        if text is None
-        else FileContent(
-            entry,
-            version,
-            text,
-            "utf-8",
-        )
-    )
+    if text is not None:
+        body = _FILE_CONTENT_JSON.dump_json(FileContent(entry, version, text, "utf-8"))
+        # Control characters can make JSON text larger than the Matrix HTTP response cap.
+        if len(body) <= MAX_MXC_BODY_BYTES:
+            return Response(body, media_type="application/json")
+    body = _FILE_CONTENT_JSON.dump_json(FileContent(entry, version, base64.b64encode(data).decode(), "base64"))
+    return Response(body, media_type="application/json")
 
 
 @router.put("/entries/{entry_id}/content")
@@ -417,6 +420,8 @@ async def _upload(request: Request, context: _Authorized) -> tuple[_Authorized, 
         raise
     checked = await _refresh(request, ClientUser(context.access.actor_id), context.access.room_id)
     require_write_permission(checked.access)
+    # These routes are direct-HTTP-only, and the bearer may have ended during the upload or Matrix read.
+    presented_session(request)
     return checked, payload
 
 
@@ -634,21 +639,25 @@ DIRECT_HTTP_ONLY_ENDPOINTS: frozenset[object] = frozenset(
 
 @asynccontextmanager
 async def room_files_maintenance(get_runtime_paths: Callable[[], RuntimePaths]) -> AsyncIterator[None]:
-    """Start hourly trash maintenance and join any in-flight pass at shutdown."""
+    """Start hourly trash maintenance and stop and join its worker at shutdown."""
     stop = asyncio.Event()
+    stop_worker = Event()
 
     async def maintain() -> None:
-        while not stop.is_set():
-            try:
-                await _file_io(store.purge_expired_trash, get_runtime_paths().storage_root)
-            except (RoomFilesError, HTTPException) as error:
-                logger.warning("Room-file maintenance failed", error_type=type(error).__name__)
-            with suppress(TimeoutError):
-                await asyncio.wait_for(stop.wait(), timeout=_MAINTENANCE_SECONDS)
+        with closing(store.OrphanSweep()) as sweep:
+            purge = partial(store.purge_expired_trash, stop=stop_worker, sweep=sweep)
+            while not stop.is_set():
+                try:
+                    await _file_io(purge, get_runtime_paths().storage_root)
+                except (RoomFilesError, HTTPException) as error:
+                    logger.warning("Room-file maintenance failed", error_type=type(error).__name__)
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(stop.wait(), timeout=_MAINTENANCE_SECONDS)
 
     task = asyncio.create_task(maintain())
     try:
         yield
     finally:
+        stop_worker.set()
         stop.set()
         await task

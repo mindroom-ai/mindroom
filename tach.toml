@@ -3633,11 +3633,13 @@ visibility = [
 [[modules]]
 path = "mindroom.api.room_files"
 depends_on = [
+    "mindroom.api.client_sessions",
     "mindroom.api.config_lifecycle",
     "mindroom.api.room_reads",
     "mindroom.api.workspace_files",
     "mindroom.bounded_bytes",
     "mindroom.logging_config",
+    "mindroom.matrix.http_protocol",
     "mindroom.plugin_http",
     "mindroom.room_files.access",
     "mindroom.room_files.models",

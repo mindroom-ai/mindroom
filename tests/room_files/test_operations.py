@@ -19,9 +19,11 @@ from mindroom.room_files.models import (
     MAX_ENTRIES_PER_ROOM,
     MAX_FILE_BYTES,
     MAX_INLINE_BYTES,
+    MAX_MIME_TYPE_BYTES,
     MAX_ROOM_BYTES,
     EntryNotFoundError,
     FileTooLargeError,
+    InvalidMimeTypeError,
     InvalidMoveError,
     InvalidPathError,
     NameConflictError,
@@ -36,6 +38,7 @@ from mindroom.room_files.models import (
 from tests.room_files.support import ALICE, BOB, OTHER_ROOM, ROOM
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
     from pathlib import Path
 
     from mindroom.room_files.models import EntryInfo, TrashedEntryInfo
@@ -181,7 +184,8 @@ def test_keyset_pages_follow_deterministic_folder_first_walk(tmp_path: Path) -> 
 
 def test_versions_etags_and_copy_restore(tmp_path: Path) -> None:
     """A later update or restore cannot change a previously published revision."""
-    entry = files.create_file(tmp_path, _ALICE, name="memo", content_bytes=b"old", mime_type="text/plain")
+    mime_type = 'text/plain; charset="utf-8"'
+    entry = files.create_file(tmp_path, _ALICE, name="memo", content_bytes=b"old", mime_type=mime_type)
     assert entry.etag == f"{entry.entry_id}.1"
     edited = files.update_file(tmp_path, _BOB, entry_id=entry.entry_id, expected_etag=entry.etag, content_bytes=b"NEW")
     with pytest.raises(StaleEtagError) as exc:
@@ -202,7 +206,7 @@ def test_versions_etags_and_copy_restore(tmp_path: Path) -> None:
     assert current_info == restored
     assert data == b"old"
     assert (current_version.version_number, current_version.restored_from_version) == (3, 1)
-    assert current_version.mime_type == "text/plain"
+    assert current_version.mime_type == mime_type
     versions, cursor = files.list_versions(tmp_path, ROOM, entry.entry_id, limit=2)
     assert [v.version_number for v in versions] == [3, 2]
     version_page, cursor = files.list_versions(tmp_path, ROOM, entry.entry_id, cursor=cursor, limit=2)
@@ -292,6 +296,29 @@ def test_size_refusals_do_not_publish(tmp_path: Path, monkeypatch: pytest.Monkey
     with pytest.raises(FileTooLargeError) as read:
         files.read_file_bytes(tmp_path, ROOM, entry.entry_id, max_bytes=2)
     assert read.value.code == "inline_content_too_large"
+
+
+@pytest.mark.parametrize(
+    "mime_type",
+    ["text/plain; x=" + "a" * MAX_MIME_TYPE_BYTES, "not a type", "text/*", "text/plain\r\n", "text/plain; x=", ""],
+)
+def test_invalid_media_type_does_not_publish_even_empty_content(tmp_path: Path, mime_type: str) -> None:
+    """Content quotas do not exempt empty files from metadata limits on create or update."""
+    entry = files.create_file(tmp_path, _ALICE, name="first", content_bytes=b"first")
+    with pytest.raises(InvalidMimeTypeError) as create:
+        files.create_file(tmp_path, _ALICE, name="invalid", content_bytes=b"", mime_type=mime_type)
+    assert create.value.code == "invalid_mime_type"
+    with pytest.raises(InvalidMimeTypeError):
+        files.update_file(
+            tmp_path,
+            _ALICE,
+            entry_id=entry.entry_id,
+            expected_etag=entry.etag,
+            content_bytes=b"",
+            mime_type=mime_type,
+        )
+    assert not _blob(tmp_path, b"").exists()
+    assert files.list_entries(tmp_path, ROOM) == ([entry], None)
 
 
 def test_move_etags_cycle_and_explicit_root(tmp_path: Path) -> None:
@@ -501,6 +528,34 @@ def test_maintenance_batches_expired_roots_and_sweeps_only_old_unreferenced_file
     assert young.exists()
     assert _blob(tmp_path, kept_data).read_bytes() == kept_data
     assert not _blob(tmp_path, expired_data).exists()
+
+
+def test_orphan_sweep_bounds_inspections_and_resumes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Noise counts toward the scan budget but does not starve a valid orphan later in the scan."""
+    files.get_room_quota(tmp_path, ROOM)
+    orphan = _blob(tmp_path, b"orphan")
+    orphan.parent.mkdir(parents=True)
+    orphan.touch()
+    (orphan.parent / "noise").touch()
+    now = store.timestamp_ms() + 3600_001
+    original = store._orphan_entries
+    inspected: list[str] = []
+
+    def track(root: Path) -> Generator[tuple[int, str, str]]:
+        with closing(original(root)) as entries:
+            for entry in entries:
+                inspected.append(entry[2])
+                yield entry
+
+    monkeypatch.setattr(store, "_orphan_entries", track)
+    monkeypatch.setattr(store, "_ORPHAN_SCAN_LIMIT", 1)
+    with closing(store.OrphanSweep()) as sweep:
+        assert store.purge_expired_trash(tmp_path, now_ms=now, sweep=sweep) == 0
+        assert len(inspected) == 1
+        assert store.purge_expired_trash(tmp_path, now_ms=now, sweep=sweep) == 0
+        assert sorted(inspected) == sorted(["noise", orphan.name])
+    assert not orphan.exists()
+    assert (orphan.parent / "noise").exists()
 
 
 def test_open_fd_pins_bytes_across_concurrent_trash_and_purge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

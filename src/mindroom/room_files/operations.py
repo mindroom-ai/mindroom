@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
@@ -18,6 +19,7 @@ from mindroom.room_files.models import (
     MAX_ENTRIES_PER_ROOM,
     MAX_FILE_BYTES,
     MAX_INLINE_BYTES,
+    MAX_MIME_TYPE_BYTES,
     MAX_NAME_BYTES,
     MAX_PAGE_LIMIT,
     MAX_PATH_BYTES,
@@ -27,7 +29,7 @@ from mindroom.room_files.models import (
     EntryInfo,
     EntryNotFoundError,
     FileTooLargeError,
-    InvalidContentError,
+    InvalidMimeTypeError,
     InvalidMoveError,
     InvalidPathError,
     NameConflictError,
@@ -50,6 +52,12 @@ if TYPE_CHECKING:
     from types import EllipsisType
 
 _UNSET = ...
+_MEDIA_NAME = r"[A-Za-z0-9][A-Za-z0-9!#$&.^_+-]{0,126}"
+_PARAM_ATOM = r"[A-Za-z0-9!#$%&'*+.^_`|~-]+"
+_MEDIA_QUOTED = r'"(?:[\t\x20-\x21\x23-\x5b\x5d-\x7e]|\\[\t\x20-\x7e])*"'
+_MEDIA_TYPE = re.compile(
+    rf"{_MEDIA_NAME}/{_MEDIA_NAME}(?:[ \t]*;[ \t]*{_PARAM_ATOM}=(?:{_PARAM_ATOM}|{_MEDIA_QUOTED}))*",
+)
 _SUBTREE = """
 WITH RECURSIVE subtree(entry_id, suffix, depth) AS (
     SELECT :entry_id, '', 0
@@ -370,9 +378,9 @@ def _create(
     if quota.entry_count >= MAX_ENTRIES_PER_ROOM:
         msg = "entry_limit_exceeded"
         raise QuotaExceededError(msg)
-    blob = (
-        None if payload is None else _publish(tree, payload, mime_type or "application/octet-stream", quota.used_bytes)
-    )
+    blob = None
+    if payload is not None:
+        blob = _publish(tree, payload, "application/octet-stream" if mime_type is None else mime_type, quota.used_bytes)
     entry_id, now = uuid4().hex, store.timestamp_ms()
     tree.conn.execute(
         """INSERT INTO entries (room_id, entry_id, parent_id, kind, name, name_key, current_version,
@@ -420,6 +428,12 @@ def _insert_version(
     )
 
 
+def _validate_mime_type(mime_type: str) -> None:
+    # The syntax is ASCII-only, so valid input has one UTF-8 byte per character.
+    if len(mime_type) > MAX_MIME_TYPE_BYTES or not _MEDIA_TYPE.fullmatch(mime_type):
+        raise InvalidMimeTypeError
+
+
 def _publish(tree: _Tree, payload: bytes, mime_type: str, used_bytes: int) -> tuple[str, int, str]:
     size = len(payload)
     if size > MAX_FILE_BYTES:
@@ -427,10 +441,7 @@ def _publish(tree: _Tree, payload: bytes, mime_type: str, used_bytes: int) -> tu
     if used_bytes + size > MAX_ROOM_BYTES:
         msg = "room_quota_exceeded"
         raise QuotaExceededError(msg)
-    try:
-        mime_type.encode()
-    except UnicodeEncodeError:
-        raise InvalidContentError from None
+    _validate_mime_type(mime_type)
     digest = hashlib.sha256(payload).hexdigest()
     store.publish_blob(tree.root, digest, payload)
     return digest, size, mime_type
@@ -470,11 +481,12 @@ def _append(
     used_bytes = tree.quota().used_bytes
     if restored is None:
         assert payload is not None
-        blob = _publish(tree, payload, mime_type or tree.version(row).mime_type, used_bytes)
+        blob = _publish(tree, payload, tree.version(row).mime_type if mime_type is None else mime_type, used_bytes)
     else:
         if used_bytes + restored.size_bytes > MAX_ROOM_BYTES:
             msg = "room_quota_exceeded"
             raise QuotaExceededError(msg)
+        _validate_mime_type(restored.mime_type)
         blob = (restored.sha256, restored.size_bytes, restored.mime_type)
     entry_id, now = row["entry_id"], store.timestamp_ms()
     _insert_version(

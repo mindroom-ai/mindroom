@@ -6,10 +6,10 @@ import os
 import re
 import sqlite3
 import stat
-from contextlib import closing, contextmanager, suppress
+from contextlib import closing, contextmanager, nullcontext, suppress
 from datetime import UTC, datetime
-from itertools import batched
 from pathlib import Path
+from threading import Event
 from time import time_ns
 from typing import TYPE_CHECKING
 
@@ -23,7 +23,7 @@ from mindroom.room_files.models import TRASH_RETENTION_DAYS, RoomAccessUnavailab
 from mindroom.sqlite_utils import begun, ensure_delete_journal
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Generator, Iterable, Iterator
 
 _SUBDIR = Path("tracking/room_files")
 _DB_NAME = "index.sqlite3"
@@ -31,6 +31,7 @@ _HOUR_MS = 3600_000
 TRASH_RETENTION_MS = TRASH_RETENTION_DAYS * 24 * _HOUR_MS
 _BLOB_NAME = re.compile(r"[0-9a-f]{64}")
 _TEMP_NAME = re.compile(r"\.mindroom-[0-9a-f]{32}\.tmp")
+_ORPHAN_SCAN_LIMIT = 4096
 
 _SCHEMA = """
 CREATE TABLE entries (
@@ -171,9 +172,18 @@ def _referenced(conn: sqlite3.Connection, sha256: str) -> bool:
     return conn.execute("SELECT 1 FROM versions WHERE sha256 = ? LIMIT 1", (sha256,)).fetchone() is not None
 
 
-def collect_blobs(storage_root: Path, conn: sqlite3.Connection, candidates: Iterable[str]) -> None:
+def collect_blobs(
+    storage_root: Path,
+    conn: sqlite3.Connection,
+    candidates: Iterable[str],
+    *,
+    stop: Event | None = None,
+) -> None:
     """After metadata commit, recheck cross-room references while excluding publishers."""
     for sha256 in candidates:
+        if stop is not None and stop.is_set():
+            # Unvisited candidates are now orphans and are safe for a later sweep.
+            return
         with begun(conn, write=True):
             if not _referenced(conn, sha256):
                 with (
@@ -183,8 +193,7 @@ def collect_blobs(storage_root: Path, conn: sqlite3.Connection, candidates: Iter
                     os.unlink(sha256, dir_fd=directory)
 
 
-def _sweep_orphans(storage_root: Path, conn: sqlite3.Connection, cutoff_ms: int, limit: int) -> None:
-    # Only inspect the known sharding layout. Bound both work under a write lock and deletions per pass.
+def _orphan_entries(storage_root: Path) -> Generator[tuple[int, str, str]]:
     for shard in range(256):
         prefix = f"{shard:02x}"
         with (
@@ -192,41 +201,76 @@ def _sweep_orphans(storage_root: Path, conn: sqlite3.Connection, cutoff_ms: int,
             open_directory_within_root(storage_root, _SUBDIR / "blobs" / prefix) as directory,
             os.scandir(directory) as entries,
         ):
-            candidates = (
-                entry.name
-                for entry in entries
+            for entry in entries:
+                yield directory, prefix, entry.name
+
+
+class OrphanSweep:
+    """Resume a bounded sweep across hourly passes without holding any SQLite connection."""
+
+    def __init__(self) -> None:
+        self._root: Path | None = None
+        self._entries: Generator[tuple[int, str, str]] | None = None
+
+    def close(self) -> None:
+        """Release the current shard's directory handles, if any."""
+        if self._entries is not None:
+            self._entries.close()
+            self._entries = None
+
+    def run(self, storage_root: Path, conn: sqlite3.Connection, cutoff_ms: int, limit: int, stop: Event) -> None:
+        """Bound directory entries inspected as well as deletions, including in a shard full of live blobs."""
+        if storage_root != self._root:
+            self.close()
+            self._root = storage_root
+        if self._entries is None:
+            self._entries = _orphan_entries(storage_root)
+        for _ in range(_ORPHAN_SCAN_LIMIT):
+            if stop.is_set():
+                return
+            candidate = next(self._entries, None)
+            if candidate is None:
+                self.close()
+                return
+            directory, prefix, name = candidate
+            if not (_TEMP_NAME.fullmatch(name) or (name.startswith(prefix) and _BLOB_NAME.fullmatch(name))):
+                continue
+            with begun(conn, write=True), suppress(FileNotFoundError):
+                info = os.stat(name, dir_fd=directory, follow_symlinks=False)
                 if (
-                    _TEMP_NAME.fullmatch(entry.name)
-                    or (entry.name.startswith(prefix) and _BLOB_NAME.fullmatch(entry.name))
-                )
-            )
-            for batch in batched(candidates, limit, strict=False):
-                with begun(conn, write=True):
-                    for name in batch:
-                        with suppress(FileNotFoundError):
-                            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
-                            if (
-                                stat.S_ISREG(info.st_mode)
-                                and info.st_mtime_ns // 1_000_000 < cutoff_ms
-                                and not _referenced(conn, name)
-                            ):
-                                os.unlink(name, dir_fd=directory)
-                                limit -= 1
-                                if not limit:
-                                    return
+                    stat.S_ISREG(info.st_mode)
+                    and info.st_mtime_ns // 1_000_000 < cutoff_ms
+                    and not _referenced(conn, name)
+                ):
+                    os.unlink(name, dir_fd=directory)
+                    limit -= 1
+                    if limit == 0:
+                        return
 
 
-def purge_expired_trash(storage_root: Path, *, now_ms: int | None = None, batch_limit: int = 200) -> int:
-    """Purge expired trash roots in batches and sweep abandoned blob publications."""
+def purge_expired_trash(
+    storage_root: Path,
+    *,
+    now_ms: int | None = None,
+    batch_limit: int = 200,
+    stop: Event | None = None,
+    sweep: OrphanSweep | None = None,
+) -> int:
+    """Purge expired trash roots and sweep abandoned blobs, stopping between units of work."""
     if batch_limit < 1:
         msg = "Trash maintenance needs a positive batch size."
         raise ValueError(msg)
     if not (storage_root / _SUBDIR / _DB_NAME).is_file():
+        if sweep is not None:
+            sweep.close()
+        return 0
+    stop = Event() if stop is None else stop
+    if stop.is_set():
         return 0
     now_ms = timestamp_ms() if now_ms is None else now_ms
     count = 0
     with database(storage_root, create=False) as conn:
-        while True:
+        while not stop.is_set():
             candidates: set[str] = set()
             with begun(conn, write=True):
                 roots = conn.execute(
@@ -235,10 +279,14 @@ def purge_expired_trash(storage_root: Path, *, now_ms: int | None = None, batch_
                     (now_ms - TRASH_RETENTION_MS, batch_limit),
                 ).fetchall()
                 for root in roots:
+                    if stop.is_set():
+                        break
                     candidates.update(delete_trash_root(conn, *root))
-            count += len(roots)
-            collect_blobs(storage_root, conn, candidates)
+                    count += 1
+            collect_blobs(storage_root, conn, candidates, stop=stop)
             if len(roots) < batch_limit:
                 break
-        _sweep_orphans(storage_root, conn, now_ms - _HOUR_MS, batch_limit)
+        if not stop.is_set():
+            with closing(OrphanSweep()) if sweep is None else nullcontext(sweep) as orphan_sweep:
+                orphan_sweep.run(storage_root, conn, now_ms - _HOUR_MS, batch_limit, stop)
     return count

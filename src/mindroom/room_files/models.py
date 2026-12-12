@@ -14,6 +14,7 @@ MAX_ENTRIES_PER_ROOM = 10_000
 MAX_VERSIONS_PER_FILE = 500
 MAX_TREE_DEPTH = 32
 MAX_NAME_BYTES = 255
+MAX_MIME_TYPE_BYTES = 255
 MAX_PATH_BYTES = 1024
 TRASH_RETENTION_DAYS = 30
 DEFAULT_PAGE_LIMIT = 50
@@ -44,6 +45,17 @@ class InvalidContentError(RoomFilesError):
 
     def __init__(self) -> None:
         super().__init__("invalid_encoding", 400, "Content is not valid in the requested encoding.")
+
+
+class InvalidMimeTypeError(RoomFilesError):
+    """Revision media type is malformed or too large."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "invalid_mime_type",
+            400,
+            f"The media type must be valid and at most {MAX_MIME_TYPE_BYTES} bytes.",
+        )
 
 
 class RoomEncryptedError(RoomFilesError):

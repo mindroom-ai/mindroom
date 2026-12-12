@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import os
 import threading
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
+from urllib.parse import quote
 
 import nio
 import pytest
@@ -18,15 +20,20 @@ from fastapi.testclient import TestClient
 
 from mindroom.api import main, room_files
 from mindroom.api.app_state import ensure_app_state
+from mindroom.api.client_api import create_client_api_app
 from mindroom.api.client_sessions import client_session_store
 from mindroom.constants import resolve_runtime_paths
 from mindroom.matrix.client_session import _RoomStateResponse
+from mindroom.matrix.http_asgi import invoke_client_api_asgi
+from mindroom.matrix.http_protocol import MAX_MXC_BODY_BYTES, HttpMatrixRequest
 from mindroom.room_files import operations, store
 from mindroom.room_files.models import MAX_FILE_BYTES, MAX_INLINE_BYTES, RoomAccess
 from mindroom.workspace_files import raw
 from tests.room_files.support import ALICE, BOB, BOT, OTHER_ROOM, ROOM, event, plaintext
+from tests.support.matrix_http import matrix_identity
 
 if TYPE_CHECKING:
+    import sqlite3
     from collections.abc import Mapping
     from pathlib import Path
 
@@ -304,6 +311,38 @@ def test_inline_size_encoding_and_cross_room_ids(web: _Web) -> None:
     assert web.client.post(f"{elsewhere}/raw-ticket", headers=headers).status_code == 404
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encoding", ["utf-8", "base64"])
+async def test_inline_content_fits_matrix_http_response(web: _Web, encoding: str) -> None:
+    """Even valid UTF-8 that grows sixfold on JSON serialization must round-trip without raw HTTP."""
+    data = b"a" * MAX_INLINE_BYTES if encoding == "utf-8" else b"\x01" * (2 * 1024 * 1024)
+    access = RoomAccess(ROOM, ALICE, True, False)
+    entry = operations.create_file(web.paths.storage_root, access, name="test.txt", content_bytes=data)
+    request = HttpMatrixRequest.from_content(
+        {
+            "v": 1,
+            "request_id": "room-file",
+            "method": "GET",
+            "path": f"/api/rooms/{quote(ROOM, safe='')}/files/entries/{entry.entry_id}/content",
+        },
+    )
+    status, headers, body = await invoke_client_api_asgi(
+        create_client_api_app(web.app),
+        request=request,
+        body=b"",
+        authenticated_user=matrix_identity(ALICE),
+        timeout_seconds=request.timeout_seconds,
+        max_response_bytes=MAX_MXC_BODY_BYTES,
+        reserve_response_bytes=lambda _: True,
+    )
+    assert status == 200
+    assert headers["content-type"] == "application/json"
+    result = json.loads(body)
+    assert result["entry"]["etag"] == entry.etag
+    assert result["encoding"] == encoding
+    assert data == (result["content"].encode() if encoding == "utf-8" else base64.b64decode(result["content"]))
+
+
 def test_read_only_actor_cannot_change_files_or_moderate_trash(web: _Web) -> None:
     """A joined actor with insufficient post power can read, not write or purge others' entries."""
     web.matrix.state = plaintext(power={"events_default": 1, "users": {ALICE: 1}})
@@ -483,6 +522,38 @@ async def test_upload_proves_authorization_before_body_and_rechecks_before_commi
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+async def test_upload_rejects_session_revoked_during_body(web: _Web, method: str) -> None:
+    """A direct HTTP upload must still present a live bearer after the room recheck."""
+    root = web.paths.storage_root
+    access = RoomAccess(ROOM, ALICE, True, False)
+    entry = operations.create_file(root, access, name="first.txt", content_bytes=b"first")
+    sessions = client_session_store(web.app)
+    session = sessions.create(ALICE)
+    path, query = (
+        (f"{_BASE}/upload", "name=second.txt")
+        if method == "POST"
+        else (f"{_BASE}/entries/{entry.entry_id}/upload", f"expected_etag={entry.etag}")
+    )
+    scope = _scope(web, path, method=method, query=query, headers={"Authorization": f"Bearer {session.token}"})
+    sent: list[Message] = []
+
+    async def receive() -> Message:
+        assert web.matrix.state_reads == 1
+        sessions.revoke(session.token)
+        return {"type": "http.request", "body": b"second", "more_body": False}
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    await web.app(scope, receive, send)
+    assert sent[0]["status"] == 401
+    assert web.matrix.member_reads == web.matrix.state_reads == 2
+    assert operations.list_entries(root, ROOM) == ([entry], None)
+    assert operations.get_room_quota(root, ROOM).used_bytes == len(b"first")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["member-left", "encryption-started", "peer-disconnected"])
 async def test_slow_raw_stream_cancels_and_closes_fd(web: _Web, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
     """While ASGI send is stalled, revoke access or disconnect; no more chunks or descriptors survive."""
@@ -526,21 +597,35 @@ async def test_slow_raw_stream_cancels_and_closes_fd(web: _Web, monkeypatch: pyt
 
 
 @pytest.mark.asyncio
-async def test_maintenance_joins_the_active_worker_on_lifespan_exit(web: _Web, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The lifespan starts maintenance and shutdown waits for in-flight work instead of detaching the thread."""
+async def test_maintenance_joins_active_batch_without_draining_pending_batches(
+    web: _Web,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shutdown waits for the active trash deletion, leaving later batches for the next pass."""
+    root = web.paths.storage_root
+    access = RoomAccess(ROOM, ALICE, True, False)
+    expired = store.timestamp_ms() - store.TRASH_RETENTION_MS - 1
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "timestamp_ms", lambda: expired)
+        for name in ("a", "b", "c"):
+            entry = operations.create_folder(root, access, name=name)
+            operations.trash_entry(root, access, entry_id=entry.entry_id, expected_etag=entry.etag)
+
     loop = asyncio.get_running_loop()
     started = asyncio.Event()
     release = threading.Event()
-    completed = threading.Event()
+    original_purge, original_delete = store.purge_expired_trash, store.delete_trash_root
 
-    def purge(path: Path) -> int:
-        assert path == web.paths.storage_root
+    def purge(path: Path, *, stop: threading.Event, sweep: store.OrphanSweep) -> int:
+        return original_purge(path, batch_limit=1, stop=stop, sweep=sweep)
+
+    def delete(conn: sqlite3.Connection, room_id: str, entry_id: str) -> set[str]:
         loop.call_soon_threadsafe(started.set)
         assert release.wait(5)
-        completed.set()
-        return 0
+        return original_delete(conn, room_id, entry_id)
 
     monkeypatch.setattr(store, "purge_expired_trash", purge)
+    monkeypatch.setattr(store, "delete_trash_root", delete)
     manager = room_files.room_files_maintenance(lambda: web.paths)
     await manager.__aenter__()
     try:
@@ -551,4 +636,4 @@ async def test_maintenance_joins_the_active_worker_on_lifespan_exit(web: _Web, m
     finally:
         release.set()
     await asyncio.wait_for(stop, timeout=5)
-    assert completed.is_set()
+    assert len(operations.list_trash(root, access)[0]) == 2

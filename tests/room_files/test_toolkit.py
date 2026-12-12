@@ -17,7 +17,7 @@ from mindroom.matrix.relation_lookup import RelationLookup
 from mindroom.message_target import MessageTarget
 from mindroom.requester_identity import is_access_checked_requester_id
 from mindroom.room_files import operations
-from mindroom.room_files.models import RoomAccess
+from mindroom.room_files.models import MAX_MIME_TYPE_BYTES, RoomAccess
 from mindroom.tool_system.authoring import tool_mark
 from mindroom.tool_system.context_scope import tool_runtime_context
 from mindroom.tool_system.plugins import config_plugins
@@ -150,6 +150,19 @@ async def test_agent_reads_only_its_room_and_never_returns_binary_content(contex
     with tool_runtime_context(replace(context, target=MessageTarget(OTHER_ROOM, None, None, None, "session"))):
         assert json.loads(await toolkit.read_room_file("secret"))["content"] == "elsewhere"
         assert json.loads(await toolkit.read_room_file("blob"))["code"] == "entry_not_found"
+
+
+@pytest.mark.asyncio
+async def test_tool_rejects_oversized_mime_type_without_creating_parents(context: ToolRuntimeContext) -> None:
+    """An empty toolkit write shares the metadata limit and rolls back implicit parents."""
+    with tool_runtime_context(context):
+        response = await RoomFilesTools().write_room_file(
+            "new/file.txt",
+            "",
+            mime_type="text/plain; x=" + "a" * MAX_MIME_TYPE_BYTES,
+        )
+    assert json.loads(response)["code"] == "invalid_mime_type"
+    assert operations.list_entries(context.runtime_paths.storage_root, ROOM) == ([], None)
 
 
 @pytest.mark.asyncio
