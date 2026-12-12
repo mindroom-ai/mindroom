@@ -23,11 +23,13 @@ from mindroom.config.resolution import memory_backend
 from mindroom.embeddings.errors import classified_embedder_error, is_embedder_auth_failure_detail
 from mindroom.failure_text import failure_text
 from mindroom.logging_config import get_logger
+from mindroom.memory.contracts import MemoryAccessDeniedError, MemoryBackendUnavailableError
 from mindroom.memory.functions import (
     add_agent_memory,
     delete_agent_memory,
     get_agent_memory,
     list_all_agent_memories,
+    memory_capabilities,
     search_agent_memories,
     update_agent_memory,
 )
@@ -37,7 +39,7 @@ from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.runtime_context import live_runtime_config
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Sequence
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -49,9 +51,10 @@ __all__ = ["MemoryTools"]
 logger = get_logger(__name__)
 
 _SIMILAR_MEMORY_LIMIT = 3
+_UNSUPPORTED_SCOPE = "Error: this memory backend does not support scope."
 
 
-def _memory_result_lines(results: list[MemoryResult]) -> list[str]:
+def _memory_result_lines(results: Sequence[MemoryResult]) -> list[str]:
     lines = [f"Found {len(results)} memory(ies):"]
     for i, mem in enumerate(results, 1):
         mid = mem.get("id", "?")
@@ -60,6 +63,10 @@ def _memory_result_lines(results: list[MemoryResult]) -> list[str]:
         mode_label = f" [{search_mode}]" if search_mode in {"keyword", "semantic"} else ""
         lines.append(f"{i}. [id={mid}]{mode_label} {mem.get('memory', '')}")
     return lines
+
+
+def _with_matches(message: str, results: Sequence[MemoryResult]) -> str:
+    return "\n".join([message, "", *_memory_result_lines(results)]) if results else message
 
 
 def _embedder_credential_advice(config: Config) -> str:
@@ -115,6 +122,10 @@ def _memory_tool_failure(exc: Exception, *, action: str, **context: object) -> s
     A classified embedder failure becomes its fixed detail. Policy denials and missing IDs log without a traceback.
     Other failures keep their text with credentials redacted, because a memory LLM error can quote the rejected key.
     """
+    if isinstance(exc, (MemoryAccessDeniedError, MemoryBackendUnavailableError)):
+        detail = "Memory access denied." if isinstance(exc, MemoryAccessDeniedError) else "Memory backend unavailable."
+        logger.warning(f"Failed to {action} memory via tool", error=detail)
+        return detail
     if (detail := classified_embedder_error(exc)) is not None:
         logger.warning(f"Failed to {action} memory via tool", error=detail, **context)
         return detail
@@ -127,9 +138,9 @@ def _memory_tool_failure(exc: Exception, *, action: str, **context: object) -> s
 
 
 _ALLOWED_MEMORY_PARAMS: dict[str, frozenset[str]] = {
-    "add": frozenset({"content"}),
-    "search": frozenset({"query", "limit"}),
-    "list": frozenset({"limit"}),
+    "add": frozenset({"content", "scope"}),
+    "search": frozenset({"query", "limit", "scope"}),
+    "list": frozenset({"limit", "scope"}),
     "get": frozenset({"memory_id"}),
     "update": frozenset({"memory_id", "content"}),
     "delete": frozenset({"memory_id"}),
@@ -143,6 +154,7 @@ def _validate_memory_params(
     query: str | None,
     memory_id: str | None,
     limit: int | None,
+    scope: str | None,
 ) -> str | None:
     """Validate required and allowed parameters for ``action``."""
     allowed = _ALLOWED_MEMORY_PARAMS.get(action)
@@ -155,12 +167,15 @@ def _validate_memory_params(
             ("query", query),
             ("memory_id", memory_id),
             ("limit", limit),
+            ("scope", scope),
         )
     }
     unexpected = [name for name, is_set in provided.items() if is_set and name not in allowed]
     if unexpected:
         names = ", ".join(f"`{name}`" for name in unexpected)
         return f"Error: parameter(s) {names} cannot be used with action={action!r}."
+    if scope is not None and not scope.strip():
+        return "Error: `scope` cannot be blank."
     required = {
         "add": (("content", content),),
         "search": (("query", query),),
@@ -231,10 +246,11 @@ class MemoryTools(Toolkit):
         query: str | None = None,
         memory_id: str | None = None,
         limit: int | None = None,
+        scope: str | None = None,
     ) -> str:
         """Store, search, list, fetch, update, or delete long-term facts and notes across conversations.
 
-        - `add`: persist `content` (lists similar existing memories so you can refine with `update` instead of duplicating).
+        - `add`: store `content`; check the result for duplicates or similar memories to refine with `update`.
         - `search`: search by `query` (optional `limit`, default 5). File memory uses configured Markdown paths (default: memory/**/*.md) and falls back to keyword search over MEMORY.md and memory/**/*.md. Persisted and `file:*` IDs work with `get`, `update`, or `delete`; `semantic:*` IDs are read-only locators.
         - `list`: list stored memories (optional `limit`, default 50).
         - `get` / `delete`: fetch or delete one entry by `memory_id`.
@@ -246,6 +262,7 @@ class MemoryTools(Toolkit):
             query: Search query (`search`).
             memory_id: Memory ID from `search`/`list` (`get`, `update`, `delete`).
             limit: Max results (`search` default 5; `list` default 50).
+            scope: Optional nonblank backend hint for `add`, `search`, or `list`; grants no access.
 
         Returns:
             Formatted result or error message.
@@ -257,17 +274,18 @@ class MemoryTools(Toolkit):
             query=query,
             memory_id=memory_id,
             limit=limit,
+            scope=scope,
         ):
             return err
         with self._live_scope():
             if action == "add":
                 assert content is not None
-                return await self._add_memory(content)
+                return await self._add_memory(content, scope)
             if action == "search":
                 assert query is not None
-                return await self._search_memories(query, limit=5 if limit is None else limit)
+                return await self._search_memories(query, limit=5 if limit is None else limit, scope=scope)
             if action == "list":
-                return await self._list_memories(limit=50 if limit is None else limit)
+                return await self._list_memories(limit=50 if limit is None else limit, scope=scope)
             if action == "get":
                 assert memory_id is not None
                 return await self._get_memory(memory_id)
@@ -278,28 +296,47 @@ class MemoryTools(Toolkit):
             assert memory_id is not None
             return await self._delete_memory(memory_id)
 
-    async def _add_memory(self, content: str) -> str:
+    def _unsupported_scope(self, scope: str | None) -> bool:
+        if scope is None:
+            return False
+        return not memory_capabilities(self._agent_name, self._config, self._runtime_paths).supports_scope_hint
+
+    async def _add_memory(self, content: str, scope: str | None) -> str:
         try:
+            if self._unsupported_scope(scope):
+                return _UNSUPPORTED_SCOPE
             config = self._live_policy_config()
-            if memory_backend(config, self._agent_name) == "mem0":
+            backend = memory_backend(config, self._agent_name)
+            if backend == "mem0":
                 # A rejected add must not send its content in the similar-memory lookup either.
                 require_embedder_allowed(config)
                 require_mem0_llm_allowed(config)
-            # Look up before storing, so the new entry cannot list itself as similar.
-            similar = await self._similar_memories(content, config)
+            # A plugin's duplicate check belongs inside its write, never in a broader search.
+            similar = await self._similar_memories(content, config) if backend in {"file", "mem0"} else []
             # The live zone or destination tags may have tightened during the lookup.
             with self._live_scope():
-                await add_agent_memory(
+                result = await add_agent_memory(
                     content,
                     self._agent_name,
                     self._live_policy_config(),
                     self._runtime_paths,
                     metadata={"source": "explicit_tool"},
                     execution_identity=self._execution_identity,
+                    scope=scope,
                 )
         except Exception as e:
             detail = _memory_tool_failure(e, action="add", agent=self._agent_name)
             return f"Failed to store memory: {detail}"
+        if result is None:
+            return "Nothing stored."
+        if backend.startswith("plugin:"):
+            message = {
+                "created": f"Memorized: {content}",
+                "updated": f"Updated memory: {content}",
+                "duplicate": "Memory already present.",
+                "similar": "Similar memory found; nothing stored.",
+            }[result.status]
+            return _with_matches(message, result.similar)
         if not similar:
             return f"Memorized: {content}"
         lines = [f"Memorized: {content}", "", "Similar existing memories:"]
@@ -328,8 +365,10 @@ class MemoryTools(Toolkit):
             return []
         return outcome.results
 
-    async def _search_memories(self, query: str, limit: int = 5) -> str:
+    async def _search_memories(self, query: str, *, limit: int, scope: str | None) -> str:
         try:
+            if self._unsupported_scope(scope):
+                return _UNSUPPORTED_SCOPE
             config = self._live_policy_config()
             outcome = await search_agent_memories(
                 query,
@@ -338,8 +377,11 @@ class MemoryTools(Toolkit):
                 self._runtime_paths,
                 limit=limit,
                 execution_identity=self._execution_identity,
+                scope=scope,
             )
             if outcome.degraded_reason is not None:
+                if memory_backend(config, self._agent_name).startswith("plugin:"):
+                    return _with_matches(outcome.degraded_reason, outcome.results)
                 return _degraded_search_text(outcome, config)
             if not outcome.results:
                 return "No relevant memories found."
@@ -348,14 +390,17 @@ class MemoryTools(Toolkit):
             detail = _memory_tool_failure(e, action="search", agent=self._agent_name)
             return f"Failed to search memories: {detail}"
 
-    async def _list_memories(self, limit: int = 50) -> str:
+    async def _list_memories(self, *, limit: int, scope: str | None) -> str:
         try:
+            if self._unsupported_scope(scope):
+                return _UNSUPPORTED_SCOPE
             results = await list_all_agent_memories(
                 self._agent_name,
                 self._live_policy_config(),
                 self._runtime_paths,
                 limit=limit,
                 execution_identity=self._execution_identity,
+                scope=scope,
             )
             if not results:
                 return "No memories stored yet."

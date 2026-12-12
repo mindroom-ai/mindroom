@@ -2827,6 +2827,7 @@ depends_on = []
 [[modules]]
 path = "mindroom.custom_tools.memory"
 depends_on = [
+    "mindroom.memory.contracts",
     "mindroom.ai_policy",
     "mindroom.config.resolution",
     "mindroom.embeddings.errors",
@@ -7070,6 +7071,7 @@ visibility = []
 path = "mindroom.memory.contracts"
 depends_on = []
 visibility = [
+    "mindroom.custom_tools.memory",
     "mindroom.memory._backend",
     "mindroom.memory._mem0_backend",
     "mindroom.memory.file_backend",
