@@ -36,6 +36,8 @@ from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_MESSAGE_AFTER_RESPONSE, EVENT_SESSION_STARTED
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunStatus, TeamRunRecord
+from mindroom.memory import functions as memory
+from mindroom.memory.contracts import MemoryExposure
 from mindroom.message_target import MessageTarget
 from mindroom.post_response_effects import apply_post_response_effects
 from mindroom.prompt_message_tags import render_msg_tag
@@ -57,6 +59,8 @@ from mindroom.streaming import StreamCompletion, StreamingDeliveryError
 from mindroom.teams.spec import TeamMode
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import FailedReply
+from mindroom.tool_system.plugins import publish_plugins
+from mindroom.tool_system.runtime_context import member_tool_scope
 from tests.access_schema_support import with_current_room_member_access
 from tests.ai_user_id_helpers import (
     _build_response_runner,
@@ -73,6 +77,8 @@ from tests.ai_user_id_helpers import (
 )
 from tests.bot_helpers import unique_room_send_responses
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
+from tests.identity_helpers import persist_entity_accounts
+from tests.memory_plugin_support import bound_memory_plugins, memory_provider, memory_turn
 from tests.reply_turn_helpers import runner_for
 from tests.response_runner_helpers import (
     answering_event,
@@ -291,6 +297,60 @@ async def test_generate_team_response_helper_runs_the_team_in_its_mode(tmp_path:
 
     spec, _ctx = team_stream.call_args.args
     assert spec.mode is TeamMode(team_mode)
+
+
+@pytest.mark.asyncio
+async def test_protected_team_buffers_member_memory_before_any_write(tmp_path: Path) -> None:
+    """Team members contribute to the responding team's protected FINAL and its original requester."""
+    runtime_paths = _runtime_paths(tmp_path)
+    config = bind_runtime_paths(_config_with_team(), runtime_paths)
+    async with memory_turn(tmp_path / "memory", requires_delivery_authorization=True) as fixture:
+        config.plugins = fixture.config.plugins
+        config.memory.backend = "plugin:notes"
+    bot = _make_bot(tmp_path, config=config, runtime_paths=runtime_paths, agent_name="ultimate")
+    request = _response_request(user_id="@alice:localhost", thread_id="$thread-root")
+    runner = _build_response_runner(
+        bot,
+        config=config,
+        runtime_paths=runtime_paths,
+        storage_path=tmp_path,
+        message_target=request.response_envelope.target,
+        orchestrator=team_orchestrator(config, runtime_paths),
+    )
+    bot.client.user_id = runner.deps.matrix_full_id
+    persist_entity_accounts(config, runtime_paths)
+
+    async def answer_with_member_memory(*_args: object, **_kwargs: object) -> AsyncIterator[str]:
+        with member_tool_scope("general", "default"):
+            assert await memory.get_agent_memory("m", "general", config, runtime_paths) is not None
+        yield "private draft"
+        yield "team answer"
+
+    final = AsyncMock(return_value=FinalDeliveryOutcome(ending=Completed()))
+    _set_gateway_method(runner.deps.delivery_gateway, "deliver_final", final)
+    async with bound_memory_plugins(config, runtime_paths) as serving:
+        publish_plugins(serving.generation)
+        memory_provider(serving).notes["m"] = ("general", None, "private member record")
+        with (
+            patch("mindroom.response_runner.should_use_streaming", new=AsyncMock(return_value=True)),
+            patch("mindroom.response_runner.team_response_stream", new=answer_with_member_memory),
+        ):
+            assert (
+                await runner.generate_team_response_helper(
+                    request,
+                    member_names=["general"],
+                    team_mode="coordinate",
+                )
+                == Owned()
+            )
+
+    bot.client.room_send.assert_not_awaited()
+    final.assert_awaited_once()
+    delivered = final.await_args.args[0]
+    binding = delivered.identity._memory_reply_binding
+    assert binding is not None
+    assert (binding.caller, binding.members, binding.requester_id) == ("ultimate", ("general",), "@alice:localhost")
+    assert delivered.identity._memory_exposures == [MemoryExposure("plugin:notes", "get")]
 
 
 @pytest.mark.asyncio

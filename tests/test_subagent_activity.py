@@ -10,7 +10,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import pytest_asyncio
@@ -35,7 +35,7 @@ from mindroom.delegation.activity import (
     _SubagentActivity,
     _SubagentItem,
 )
-from mindroom.delegation.audit import record_child_event
+from mindroom.delegation.audit import ChildAudit, record_child_event
 from mindroom.delegation.direct import run_direct_child_turn
 from mindroom.delegation.state import TERMINAL_CHILD_STATUSES, DelegationChild, SubagentPersona
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
@@ -46,6 +46,7 @@ from mindroom.llm.messages import Message
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import RunMetrics, TokenCounts
+from mindroom.memory.contracts import MemoryReplyBinding
 from mindroom.providers.identity import model_identity
 from mindroom.redaction import REDACTED, REDACTION_FAILED, redact_sensitive_text
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
@@ -64,6 +65,7 @@ from tests.delegation_helpers import (
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.identity_helpers import entity_ids
 from tests.subagent_activity_helpers import FrameRoom, make_snapshot
+from tests.support.turn_inputs import message_origin
 from tests.support.turn_mocks import make_turn_context
 from tests.test_background_delegation import _identity as _background_identity
 from tests.test_background_delegation import _registered_reports
@@ -705,6 +707,39 @@ async def test_a_resumed_attempt_publishes_to_its_own_sink() -> None:
     _open(second)
     assert (await second.wait_for(1)).status == "running"
     assert len(first.snapshots) == 1
+
+
+@pytest.mark.asyncio
+async def test_buffered_child_resume_discards_the_paused_feed(tmp_path: Path) -> None:
+    """Neither a pending flush nor new content can use an earlier attempt's retained sink."""
+    seen = _Sink()
+    child = _child()
+    feed = _open(seen, delegation_id=child.delegation_id)
+    feed.status("paused")
+    await seen.wait_for(1)
+    _, config, paths = _direct_tools(tmp_path)
+    context = _delegate_runtime_context(config, paths, execution_identity=_identity())
+    binding = MemoryReplyBinding(
+        selector="plugin:notes",
+        caller=context.agent_name,
+        members=(),
+        sender_id="@mindroom_leader:localhost",
+        room_id=context.room_id,
+        thread_id=context.resolved_thread_id,
+        turn_id=context.turn_id,
+        origin=message_origin(requester_id=context.requester_id),
+    )
+    feed.text("old pending frame")
+    sender = feed._sender
+    assert sender is not None
+    lifecycle._open_feed(
+        lifecycle.ChildRunObservation(child, MagicMock(spec=ChildAudit)),
+        replace(context, _memory_reply_binding=binding),
+    )
+    assert ActivityFeed.find(child.delegation_id) is None
+    with pytest.raises(asyncio.CancelledError):
+        await sender
+    assert len(seen.snapshots) == 1
 
 
 @pytest.mark.asyncio
