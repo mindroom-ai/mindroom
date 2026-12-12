@@ -26273,6 +26273,26 @@ To register agent accounts directly with the homeserver without pairing, set `MA
 On the provisioning service itself, set `MINDROOM_PROVISIONING_APPROVE_URL=https://chat.your-matrix.example.com/connect` so pairing links open your own chat UI.
 It defaults to `https://chat.mindroom.chat/connect` and is not read by the local `mindroom` process.
 
+### Allow desktop pairing for a shared agent
+
+On the provisioning service, optionally set `MINDROOM_PROVISIONING_DESKTOP_PAIRING_GRANTS_FILE` (`services.mindroom-local-provisioning.desktopPairingGrantsFile` on NixOS) to a private JSON file mapping exact human Matrix IDs to arrays of exact agent Matrix IDs.
+Keep the file outside home directories and the Nix store, readable by the service and writable only by trusted operators.
+The `example.org` IDs below illustrate the generic file format; MindRoom Chat uses these grants only for `mindroom.chat` accounts, and shared invitations require updated versions of both the browser client and the Mac app.
+
+```json
+{"@alice:example.org": ["@mindroom_lark:example.org"]}
+```
+
+List only independently run agents you control, on the provisioning service's Matrix server along with the approved humans.
+Use the plain `mindroom_<agent_name>` account, where `<agent_name>` is the actual configured agent key and matches `[a-z0-9_]{1,128}`; `router` and custom IDs that do not match the key are not supported.
+The service accepts otherwise valid entries at startup but omits them when listing grants if the suffix after the last underscore in `<agent_name>` is a claimed namespace or matches `[abcdefghjkmnpqrstuvwxyz23456789]{8}` (generated) or `[0-9a-f]{8}` (legacy).
+A grant makes the agent eligible for desktop pairing even without a paired local MindRoom install; it does not confer ownership, registration privileges, or runtime access rights.
+The agent's existing runtime authorization and consent on the local desktop are still required.
+
+The service reads the file at startup and refuses to start if the configured file is missing or invalid.
+Remove an entry and restart the provisioning service to withdraw a grant, or unset the setting (use `null` on NixOS) and restart to disable all grants.
+Neither action automatically unpairs an already paired desktop.
+
 # Docker Deployment
 
 Run MindRoom as a single container when you already have a Matrix homeserver.

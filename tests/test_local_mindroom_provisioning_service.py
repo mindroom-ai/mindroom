@@ -32,6 +32,11 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 
+@pytest.fixture(autouse=True)
+def _clear_inherited_desktop_grants_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("MINDROOM_PROVISIONING_DESKTOP_PAIRING_GRANTS_FILE", raising=False)
+
+
 class _FrozenClock:
     """Pin the provisioning service's wall clock until the test advances it."""
 
@@ -117,10 +122,10 @@ ALICE_OPENID_HEADERS = {OPENID_TOKEN_HEADER: "openid-alice"}
 BOB_OPENID_HEADERS = {OPENID_TOKEN_HEADER: "openid-bob"}
 
 
-def _patch_openid_auth(monkeypatch: pytest.MonkeyPatch) -> None:
+def _patch_openid_auth(monkeypatch: pytest.MonkeyPatch, *, server_name: str = "mindroom.chat") -> None:
     token_to_user = {
-        "openid-alice": "@alice:mindroom.chat",
-        "openid-bob": "@bob:mindroom.chat",
+        "openid-alice": f"@alice:{server_name}",
+        "openid-bob": f"@bob:{server_name}",
     }
 
     async def _fake_matrix_openid_userinfo(config: provisioning.ServiceConfig, openid_token: str) -> str:
@@ -2475,6 +2480,116 @@ def _set_base_service_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "MINDROOM_PROVISIONING_HOMESERVER_API_URL",
     ):
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture
+def desktop_grants_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Point the service at an isolated operator file and test homeserver."""
+    _set_base_service_env(monkeypatch)
+    _patch_openid_auth(monkeypatch, server_name="example.org")
+    monkeypatch.setenv("MATRIX_SERVER_NAME", "example.org")
+    monkeypatch.setenv("MINDROOM_PROVISIONING_STATE_PATH", str(tmp_path / "state.sqlite3"))
+    path = tmp_path / "desktop-grants.json"
+    monkeypatch.setenv("MINDROOM_PROVISIONING_DESKTOP_PAIRING_GRANTS_FILE", str(path))
+    return path
+
+
+def test_desktop_pairing_grants_are_private_and_do_not_require_installs(desktop_grants_file: Path) -> None:
+    """An exact grant appears only for its recipient, never as ownership, and disappears on restart after removal."""
+    alice = {"@alice:example.org": ["@mindroom_lark:example.org"]}
+    bob = {"@bob:example.org": ["@mindroom_wren:example.org"]}
+    desktop_grants_file.write_text(json.dumps(alice | bob), encoding="utf-8")
+    url = "/v1/local-mindroom/connections"
+
+    with TestClient(provisioning.create_app()) as client:
+        assert client.get(url).status_code == 401
+        listed = client.get(url, headers=ALICE_OPENID_HEADERS)
+        assert listed.status_code == 200
+        assert listed.headers["Cache-Control"] == "private, no-store"
+        assert listed.json() == {"connections": [], "desktop_pairing_grants": ["@mindroom_lark:example.org"]}
+        assert client.get(url, headers=BOB_OPENID_HEADERS).json() == {
+            "connections": [],
+            "desktop_pairing_grants": ["@mindroom_wren:example.org"],
+        }
+        assert _check_agents(client, ["mindroom_lark"]).json() == {"owned_usernames": []}
+        desktop_grants_file.write_text(json.dumps(bob), encoding="utf-8")
+
+    with TestClient(provisioning.create_app()) as client:
+        assert client.get(url, headers=ALICE_OPENID_HEADERS).json() == {"connections": [], "desktop_pairing_grants": []}
+
+
+def test_desktop_pairing_grants_use_plain_names_without_changing_exempt_ownership(desktop_grants_file: Path) -> None:
+    """Current shape and historical claims both reserve names, even for an operator-approved grant."""
+    desktop_grants_file.write_text(
+        json.dumps(
+            {
+                "@alice:example.org": [
+                    "@mindroom_lark:example.org",
+                    "@mindroom_lark_retired:example.org",
+                    "@mindroom_lark_gjkz2345:example.org",
+                    "@mindroom_lark_01deadbf:example.org",
+                ],
+            },
+        ),
+        encoding="utf-8",
+    )
+    with TestClient(provisioning.create_app()) as client:
+        bob = _pair_local_client(client, BOB_OPENID_HEADERS)
+    state_path = desktop_grants_file.with_name("state.sqlite3")
+    _set_connection_namespace(state_path, bob["client_id"], "")
+    # An old explicit namespace that no remaining connection uses and that does not look generated.
+    with closing(sqlite3.connect(state_path)) as db, db:
+        db.execute("INSERT INTO claimed_namespaces (namespace, user_id) VALUES (?, ?)", ("retired", "@bob:example.org"))
+
+    with TestClient(provisioning.create_app()) as client:
+        url = "/v1/local-mindroom/connections"
+        listed = client.get(url, headers=ALICE_OPENID_HEADERS)
+        assert listed.json() == {"connections": [], "desktop_pairing_grants": ["@mindroom_lark:example.org"]}
+        assert client.get(url, headers=BOB_OPENID_HEADERS).json()["desktop_pairing_grants"] == []
+        names = ["mindroom_lark", "mindroom_lark_retired", "mindroom_lark_gjkz2345", "mindroom_lark_01deadbf"]
+        assert _check_agents(client, names, BOB_OPENID_HEADERS).json() == {"owned_usernames": ["mindroom_lark"]}
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        None,
+        "not JSON",
+        "[]",
+        '{"@alice:example.org": "@mindroom_lark:example.org"}',
+        '{"@alice:example.org": [null]}',
+        '{"alice:example.org": []}',
+        '{"@a*ice:example.org": []}',
+        '{"@alice:other.example": []}',
+        '{"@mindroom_lark:example.org": []}',
+        '{"@Alice:example.org": []}',
+        '{"@alice:example.org": ["mindroom_lark"]}',
+        '{"@alice:example.org": ["@mindroom_lark:other.example"]}',
+        '{"@alice:example.org": ["@mindroom_lark:EXAMPLE.ORG"]}',
+        '{"@alice:example.org": [" @mindroom_lark:example.org"]}',
+        '{"@alice:example.org": ["@mindroom_lark*:example.org"]}',
+        '{"@alice:example.org": ["@mindroom_Lark:example.org"]}',
+        '{"@alice:example.org": ["@mindroom_router:example.org"]}',
+        json.dumps({"@alice:example.org": [f"@mindroom_{'a' * 129}:example.org"]}),
+    ],
+)
+def test_desktop_pairing_grants_reject_invalid_operator_file(desktop_grants_file: Path, raw: str | None) -> None:
+    """A configured but missing, malformed, or noncanonical grants file prevents startup."""
+    if raw is not None:
+        desktop_grants_file.write_text(raw, encoding="utf-8")
+    with pytest.raises(ValueError, match="MINDROOM_PROVISIONING_DESKTOP_PAIRING_GRANTS_FILE"):
+        provisioning.create_app()
+
+
+def test_desktop_pairing_grants_reject_duplicate_human_keys(desktop_grants_file: Path) -> None:
+    """A second entry cannot silently restore a grant removed from the first entry."""
+    desktop_grants_file.write_text(
+        '{"@alice:example.org": [], "@alice:example.org": ["@mindroom_lark:example.org"]}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=r"MINDROOM_PROVISIONING_DESKTOP_PAIRING_GRANTS_FILE.*duplicate") as exc:
+        provisioning.create_app()
+    assert "@" not in str(exc.value)
 
 
 def _example_config(

@@ -43,6 +43,18 @@ in
       description = "Optional local Matrix room ID (!...) or local room alias (#local:server) required for OpenID provisioning access.";
     };
 
+    desktopPairingGrantsFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = ''
+        Absolute path to a private operator-managed JSON file of desktop pairing grants; null grants none.
+        Use a path outside home directories (hidden by ProtectHome) and the Nix store, such as
+        /etc/mindroom-local-provisioning/desktop-pairing-grants.json.
+        Ensure the mindroom-local-provisioning service user can read the file, for example with
+        root:mindroom-local-provisioning ownership, mode 0640, and traversable parent directories.
+      '';
+    };
+
     matrixRegistrationTokenFile = lib.mkOption {
       type = lib.types.str;
       description = "File containing the Matrix registration token.";
@@ -143,6 +155,8 @@ in
         MATRIX_SERVER_NAME = cfg.matrixServerName;
       } // lib.optionalAttrs (cfg.requiredRoom != null) {
         MINDROOM_PROVISIONING_REQUIRED_ROOM = cfg.requiredRoom;
+      } // lib.optionalAttrs (cfg.desktopPairingGrantsFile != null) {
+        MINDROOM_PROVISIONING_DESKTOP_PAIRING_GRANTS_FILE = cfg.desktopPairingGrantsFile;
       } // lib.optionalAttrs (cfg.approveUrl != null) {
         MINDROOM_PROVISIONING_APPROVE_URL = cfg.approveUrl;
       } // lib.optionalAttrs (cfg.googleOAuthClientId != null) {
