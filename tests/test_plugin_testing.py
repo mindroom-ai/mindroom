@@ -507,10 +507,22 @@ def notes_plugin(tmp_path: Path) -> Path:
     )
     (root / "memory.py").write_text("""\
 import asyncio
+import pickle
+from dataclasses import dataclass
 from pathlib import Path
+
+import pytest
 from mindroom.plugin_api import MemoryAddResult, MemoryCapabilities, MemoryProvider, MemorySearchOutcome, hook
 
 hook_loops = {}
+
+@dataclass
+class Note:
+    content: str
+
+@hook("message:received")
+async def received(ctx):
+    pytest.skip("skip from hook")
 
 @hook("notes:added")
 async def added(ctx):
@@ -543,6 +555,8 @@ async def create_memory_backend(settings, paths):
 
         async def aclose(self):
             assert asyncio.get_running_loop() is loop
+            if settings.get("pickle"):
+                Path(__file__).with_name("note.pkl").write_bytes(pickle.dumps(Note("tea")))
             on_loop = [event for event, observed in hook_loops.items() if observed is loop]
             Path(__file__).with_name(settings['name']).write_text(' '.join(on_loop))
     return Backend()
@@ -580,6 +594,33 @@ async def test_custom_and_turn_hooks_run_on_provider_loop(tmp_path: Path, notes_
         await plugin.fire("notes:added", **call, source_plugin="notes", payload={})
         await plugin.fire("message:enrich", **call, target_entity_name="helper", target_member_names=None)
     assert (notes_plugin / "closed").read_text() == "notes:added message:enrich"
+
+
+def test_memory_close_can_pickle_plugin_types(tmp_path: Path, notes_plugin: Path) -> None:
+    """The provider's module remains published until its close finishes."""
+    config = {"memory": {"backend": "plugin:notes"}}
+    settings = {"name": "closed", "pickle": True}
+    with load_plugin(notes_plugin, tmp_path / "runtime", config=config, settings=settings):
+        assert not (notes_plugin / "note.pkl").exists()
+    assert (notes_plugin / "note.pkl").read_bytes()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_memory", [False, True])
+async def test_hook_skip_survives_portal_teardown(tmp_path: Path, notes_plugin: Path, with_memory: bool) -> None:
+    """A pytest skip reaches the caller without stopping the portal needed for cleanup."""
+    config: dict[str, object] = {"agents": {"helper": {"display_name": "Helper", "access": {"users": [ALICE]}}}}
+    if with_memory:
+        config["memory"] = {"backend": "plugin:notes"}
+
+    async def fire_hook() -> None:
+        with load_plugin(notes_plugin, tmp_path / "runtime", config=config, settings={"name": "closed"}) as plugin:
+            plugin.add_room(ROOM, members={ALICE: "Alice"})
+            await plugin.fire("message:received", agent="helper", sender=ALICE, room=ROOM, body="hi")
+
+    with pytest.raises(pytest.skip.Exception, match="skip from hook"):
+        await fire_hook()
+    assert (notes_plugin / "closed").exists() is with_memory
 
 
 def test_memory_runs_on_portal_and_restores_previous_publisher(tmp_path: Path, notes_plugin: Path) -> None:

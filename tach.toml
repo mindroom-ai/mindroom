@@ -7110,7 +7110,6 @@ visibility = ["mindroom.headless", "mindroom.orchestrator", "mindroom.plugin_tes
 path = "mindroom.memory._policy"
 depends_on = ["mindroom.config.resolution"]
 visibility = [
-    "mindroom.memory._backend",
     "mindroom.memory.functions",
     "mindroom.memory.file_backend",
     "mindroom.memory._mem0_backend",

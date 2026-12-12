@@ -99,7 +99,7 @@ from mindroom.tool_system.toolkits import toolkit_function
 from mindroom.turn_origin import classify_turn_origin
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 
     from anyio.from_thread import BlockingPortal
     from starlette.testclient import WebSocketTestSession
@@ -374,6 +374,22 @@ class LoadedPlugin:
             if store.lookup(token) is not None:
                 self._portal.call(store.revoke, token)
 
+    async def _run_on_portal[T](self, fn: Callable[[], Awaitable[T]]) -> T:
+        # A BaseException such as pytest.skip would stop AnyIO's portal before provider teardown.
+        async def run() -> tuple[T, None] | tuple[None, BaseException]:
+            try:
+                result = await fn()
+            except asyncio.CancelledError:
+                raise
+            except BaseException as exc:
+                return None, exc
+            return result, None
+
+        result, error = await asyncio.wrap_future(self._portal.start_task_soon(run))
+        if error is not None:
+            raise error
+        return cast("T", result)
+
     async def call_tool(
         self,
         tool: str,
@@ -396,7 +412,7 @@ class LoadedPlugin:
             context = await self._turn_context(agent, sender, room, f"$message{next(self._event_ids)}")
             return await self._call_tool(context, tool, function, arguments)
 
-        return await asyncio.wrap_future(self._portal.start_task_soon(run))
+        return await self._run_on_portal(run)
 
     async def _call_tool(
         self,
@@ -467,7 +483,7 @@ class LoadedPlugin:
                     return await emit_custom_event(fields["source_plugin"], event, fields["payload"])
             return await self._fire_turn(context, event, event_id, sender, body, fields)
 
-        return await asyncio.wrap_future(self._portal.start_task_soon(run))
+        return await self._run_on_portal(run)
 
     async def _fire_turn(
         self,
@@ -679,10 +695,14 @@ def load_plugin(
             portal = stack.enter_context(start_blocking_portal())
             plugins = ConfigPlugins.of(generation, validated, runtime_paths)
             serving = portal.call(bind_memory, validated, plugins)
-            stack.callback(portal.call, retire_memory, serving.generation)
-            publish_plugins(serving.generation)
+            try:
+                publish_plugins(serving.generation)
+            except BaseException:
+                portal.call(retire_memory, serving.generation)
+                raise
         except BaseException:
             dispose_plugins(generation)
             raise
         stack.callback(publish_plugins, published)
+        stack.callback(portal.call, retire_memory, serving.generation)
         yield LoadedPlugin(validated, runtime_paths, portal)
