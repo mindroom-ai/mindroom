@@ -102,11 +102,26 @@ async def test_store_upgrade_and_reopen(
         await reopened.create(ALICE, request_body(clock))
 
 
-async def test_new_storage_is_private(store: ReminderStore, paths: RuntimePaths, clock: Clock) -> None:
-    """Create the database and sidecars privately under tracking/."""
+@pytest.mark.parametrize("existing_root_mode", [None, 0o770], ids=["fresh-root", "existing-root"])
+async def test_new_storage_is_private(
+    store: ReminderStore,
+    paths: RuntimePaths,
+    clock: Clock,
+    existing_root_mode: int | None,
+) -> None:
+    """Create private storage without changing an existing storage root's mode."""
     assert store.path == paths.storage_root / "tracking" / "reminders.sqlite3"
+    if existing_root_mode is None:
+        assert not paths.storage_root.exists()
+    else:
+        _mkdir_group_writable(paths.storage_root, existing_root_mode)
     assert not store.path.parent.exists()
-    await store.create(ALICE, request_body(clock))
+    previous_umask = os.umask(0o022)
+    try:
+        await store.create(ALICE, request_body(clock))
+    finally:
+        os.umask(previous_umask)
+    assert stat.S_IMODE(paths.storage_root.stat().st_mode) == (existing_root_mode or 0o700)
     assert stat.S_IMODE(store.path.parent.stat().st_mode) == 0o700
     assert stat.S_IMODE(store.path.stat().st_mode) == 0o600
     with closing(sqlite3.connect(store.path)) as connection:
@@ -254,6 +269,7 @@ async def test_dm_room_ids_without_database_does_not_create_tracking(
 ) -> None:
     """A fresh read returns no rooms without creating the tracking directory or database."""
     assert await store.dm_room_ids() == set()
+    assert not paths.storage_root.exists()
     assert not (paths.storage_root / "tracking").exists()
     assert not store.path.exists()
 

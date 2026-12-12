@@ -203,8 +203,11 @@ def _migrate_legacy_file(path: Path, legacy_path: Path) -> None:
 
 def _open(path: Path, legacy_path: Path) -> sqlite3.Connection:
     _migrate_legacy_file(path, legacy_path)
-    # The tracking directory may be a shared mount writable via fsGroup, not owned by this process.
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tracking_dir = path.parent
+    if not tracking_dir.is_dir():
+        # Apply the private mode to both new directories without changing existing mounts.
+        tracking_dir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tracking_dir.mkdir(mode=0o700, exist_ok=True)
     # Closing a raw fd on an existing database can release another connection's POSIX locks.
     try:
         st = os.lstat(path)
