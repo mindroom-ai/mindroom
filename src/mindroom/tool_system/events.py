@@ -85,6 +85,14 @@ _MARKED_TEXT_VERSION = 2
 _PLACEHOLDER_BODY = "Thinking..."
 
 _TRUNCATABLE_RESULT_ITEM_FIELDS = frozenset({"body_preview"})
+# Sharing calls can run in shared rooms. Only show known enum values, never free text or private record IDs.
+_PREVIEW_SAFE_ARG_VALUES: dict[str, dict[str, frozenset[str]]] = {
+    "sharing_write": {
+        "action": frozenset({"stage_item", "update_item", "dismiss_item", "create_rule", "toggle_rule"}),
+        "source_kind": frozenset({"call_excerpt", "note", "agent_draft", "external"}),
+    },
+    "sharing_read": {"action": frozenset({"list_items", "get_item", "list_rules"})},
+}
 # The bounded redactor uses its logging suffix; trace previews use a single ellipsis instead.
 _REDACTION_TRUNCATION_SUFFIX = "... [truncated]"
 # Screen for the array key, including JSON-escaped spellings, without decoding unrelated objects.
@@ -1355,11 +1363,30 @@ def tool_markers_match_trace(text: str, tool_trace: Sequence[ToolTraceEntry]) ->
     return visible_markers == _trace_marker_lines(tool_trace)
 
 
+def _preview_tool_args(tool_name: str | None, tool_args: dict[str, object]) -> dict[str, object]:
+    if tool_name is not None and (allowed := _PREVIEW_SAFE_ARG_VALUES.get(tool_name)) is not None:
+        return {
+            key: value
+            for key, value in tool_args.items()
+            if key in allowed and isinstance(value, str) and value in allowed[key]
+        }
+    if (
+        tool_name == "call_tool"
+        and isinstance(inner := tool_args.get("name"), str)
+        and inner in _PREVIEW_SAFE_ARG_VALUES
+    ):
+        arguments = tool_args.get("arguments")
+        return {"name": inner, "arguments": _preview_tool_args(inner, arguments if isinstance(arguments, dict) else {})}
+    return tool_args
+
+
 def _format_tool_args(
     tool_args: dict[str, object],
     *,
+    tool_name: str | None = None,
     preview_limits: ToolTracePreviewLimits = DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
 ) -> tuple[str, bool]:
+    tool_args = _preview_tool_args(tool_name, tool_args)
     limit = preview_limits.max_args_chars
     value_limit = min(preview_limits.max_arg_value_chars, limit)
     parts: list[str] = []
@@ -1401,10 +1428,11 @@ def _format_tool_args(
 def tool_args_chat_preview(
     tool_args: dict[str, object],
     *,
+    tool_name: str | None = None,
     preview_limits: ToolTracePreviewLimits = DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
 ) -> str:
     """Return the redacted argument preview a reply's trace shows, within the configured value and total limits."""
-    return _format_tool_args(tool_args, preview_limits=preview_limits)[0]
+    return _format_tool_args(tool_args, tool_name=tool_name, preview_limits=preview_limits)[0]
 
 
 def _format_tool_started(
@@ -1415,7 +1443,7 @@ def _format_tool_started(
     preview_limits: ToolTracePreviewLimits = DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
 ) -> tuple[str, ToolTraceEntry]:
     """Format a tool-call start marker and its bounded trace preview."""
-    args_preview, truncated = _format_tool_args(tool_args, preview_limits=preview_limits)
+    args_preview, truncated = _format_tool_args(tool_args, tool_name=tool_name, preview_limits=preview_limits)
     trace = ToolTraceEntry(
         type="tool_call_started",
         tool_name=tool_name,
@@ -1435,9 +1463,12 @@ def format_tool_combined(
     preview_limits: ToolTracePreviewLimits = DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
 ) -> tuple[str, ToolTraceEntry]:
     """Format a complete tool call marker and its bounded previews, marked failed when ``is_error``."""
-    args_preview, truncated = _format_tool_args(tool_args, preview_limits=preview_limits)
+    args_preview, truncated = _format_tool_args(tool_args, tool_name=tool_name, preview_limits=preview_limits)
     result_display = ""
     if result is not None and result != "":
+        # Validation failures on calls with private arguments can quote the original rejected values.
+        if is_error and _preview_tool_args(tool_name, tool_args) is not tool_args:
+            result = "Private sharing call failed; details are hidden."
         result_display, result_truncated = _format_tool_result_preview(result, preview_limits=preview_limits)
         truncated = truncated or result_truncated
 

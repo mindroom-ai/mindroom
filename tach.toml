@@ -3009,6 +3009,7 @@ visibility = [
     "mindroom.api.client_api",
     "mindroom.api.main",
     "mindroom.api.sandbox_runner_app",
+    "mindroom.api.sharing",
     "mindroom.tool_system.plugins",
 ]
 
@@ -3540,6 +3541,7 @@ depends_on = [
     "mindroom.api.reminders",
     "mindroom.api.request_body_limit",
     "mindroom.api.room_triggers",
+    "mindroom.api.sharing",
     "mindroom.api.workspace_files",
     "mindroom.call_transcripts",
     "mindroom.http_validation",
@@ -6761,6 +6763,7 @@ visibility = [
 path = "mindroom.response_admission"
 depends_on = []
 visibility = [
+    "mindroom.sharing.matrix_access",
     "mindroom.reactive_triggers.notices",
     "mindroom.turn_rerun",
     "mindroom.api.external_triggers",
@@ -7847,6 +7850,8 @@ depends_on = [
 visibility = [
     "mindroom.custom_tools.poll_write",
     "mindroom.orchestrator",
+    "mindroom.custom_tools.sharing",
+    "mindroom.sharing.matrix_access",
     "mindroom.reactive_triggers.notices",
     "mindroom.commands.encryption_commands",
     "mindroom.bot_room_lifecycle",
@@ -7907,6 +7912,8 @@ depends_on = ["mindroom.matrix.room_power", "mindroom.matrix.state_failures", "m
 visibility = [
     "mindroom.custom_tools.poll_write",
     "mindroom.plugin_http",
+    "mindroom.custom_tools.sharing",
+    "mindroom.sharing.matrix_access",
     "mindroom.api.matrix_room_policies",
     "mindroom.custom_tools.triggers",
     "mindroom.email_invites.policy",
@@ -7927,6 +7934,7 @@ visibility = [
 path = "mindroom.matrix.room_power"
 depends_on = []
 visibility = [
+    "mindroom.sharing.matrix_access",
     "mindroom.custom_tools.poll_write",
     "mindroom.call_transcripts.call_room",
     "mindroom.email_invites.policy",
@@ -7950,6 +7958,7 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
+    "mindroom.sharing.matrix_access",
     "mindroom.api.schedules",
     "mindroom.custom_tools.thread_move",
     "mindroom.matrix.personal_rooms",
@@ -8028,6 +8037,7 @@ depends_on = [
 ]
 visibility = [
     "mindroom.bot",
+    "mindroom.sharing.matrix_access",
     "mindroom.matrix.client_delivery",
     "mindroom.matrix.large_messages",
     "mindroom.cli.doctor",
@@ -12562,6 +12572,11 @@ visibility = [
 ]
 
 [[interfaces]]
+expose = ["MindRoomAsyncClient"]
+from = ["mindroom.matrix.client_session"]
+visibility = ["mindroom.sharing.matrix_access"]
+
+[[interfaces]]
 expose = ["single_attempt_transport"]
 from = ["mindroom.matrix.client_session"]
 visibility = ["mindroom.matrix.large_messages"]
@@ -12592,6 +12607,7 @@ visibility = [
     "mindroom.reactive_triggers.notices",
     "mindroom.approval.transport",
     "mindroom.custom_tools.matrix_message_idempotency",
+    "mindroom.sharing.matrix_access",
     "mindroom.delivery_gateway",
     "mindroom.matrix.client_delivery",
     "mindroom.scheduling.executor",
@@ -12617,6 +12633,7 @@ visibility = [
     "mindroom.reactive_triggers.notices",
     "mindroom.approval.transport",
     "mindroom.custom_tools.matrix_message_idempotency",
+    "mindroom.sharing.matrix_access",
     "mindroom.delivery_gateway",
     "mindroom.scheduling.executor",
 ]
@@ -19168,6 +19185,7 @@ visibility = [
     "mindroom.custom_tools.script",
     "mindroom.custom_tools.serper",
     "mindroom.custom_tools.shared_directories",
+    "mindroom.custom_tools.sharing",
     "mindroom.custom_tools.slack",
     "mindroom.custom_tools.spotify",
     "mindroom.custom_tools.terminal",
@@ -20491,6 +20509,7 @@ visibility = [
     "mindroom.custom_tools.report_publishing",
     "mindroom.custom_tools.script",
     "mindroom.custom_tools.shared_directories",
+    "mindroom.custom_tools.sharing",
     "mindroom.custom_tools.slack",
     "mindroom.custom_tools.stop_reply",
     "mindroom.custom_tools.thread_model",
@@ -22255,6 +22274,90 @@ depends_on = [
 path = "mindroom.tools.reminders"
 depends_on = [
     "mindroom.custom_tools.reminders",
+    "mindroom.tool_system.declarations",
+    "mindroom.tool_system.registration",
+]
+
+[[modules]]
+path = "mindroom.api.sharing"
+depends_on = [
+    "mindroom.api.app_state",
+    "mindroom.api.client_sessions",
+    "mindroom.api.config_lifecycle",
+    "mindroom.background_tasks",
+    "mindroom.http_validation",
+    "mindroom.plugin_http",
+    "mindroom.room_steward",
+    "mindroom.sharing.matrix_access",
+    "mindroom.sharing.models",
+    "mindroom.sharing.service",
+]
+
+[[modules]]
+path = "mindroom.sharing"
+depends_on = []
+
+[[modules]]
+path = "mindroom.sharing.models"
+depends_on = []
+
+[[modules]]
+path = "mindroom.sharing.store"
+depends_on = [
+    "mindroom.sharing.models",
+    "mindroom.sqlite_utils",
+]
+
+[[modules]]
+path = "mindroom.sharing.service"
+depends_on = [
+    "mindroom.background_tasks",
+    "mindroom.requester_identity",
+    "mindroom.sharing.models",
+    "mindroom.sharing.store",
+]
+
+[[modules]]
+path = "mindroom.sharing.matrix_access"
+depends_on = [
+    "mindroom.background_tasks",
+    "mindroom.constants",
+    "mindroom.contacts.store",
+    "mindroom.matrix.client_delivery",
+    "mindroom.matrix.client_room_admin",
+    "mindroom.matrix.client_session",
+    "mindroom.matrix.message_builder",
+    "mindroom.matrix.provenance",
+    "mindroom.matrix.room_power",
+    "mindroom.matrix.room_reconciliation",
+    "mindroom.response_admission",
+    "mindroom.sharing.models",
+]
+visibility = ["mindroom.api.sharing", "mindroom.custom_tools.sharing"]
+
+[[modules]]
+path = "mindroom.custom_tools.sharing"
+depends_on = [
+    "mindroom.background_tasks",
+    "mindroom.contacts.store",
+    "mindroom.contacts.turns",
+    "mindroom.custom_tools.attachment_helpers",
+    "mindroom.custom_tools.tool_payloads",
+    "mindroom.matrix.client_delivery",
+    "mindroom.matrix.room_reconciliation",
+    "mindroom.requester_identity",
+    "mindroom.sharing.matrix_access",
+    "mindroom.sharing.models",
+    "mindroom.sharing.service",
+    "mindroom.tool_system.authoring",
+    "mindroom.tools.native_helpers",
+    "mindroom.turn_restrictions",
+]
+
+[[modules]]
+path = "mindroom.tools.sharing"
+depends_on = [
+    "mindroom.custom_tools.sharing",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
 ]
