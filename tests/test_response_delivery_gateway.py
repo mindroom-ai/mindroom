@@ -543,6 +543,57 @@ async def test_protected_final_rechecks_before_the_http_retry(  # noqa: PLR0915 
         assert row.permanent_failure_reason is None
 
 
+async def test_protected_final_waits_for_complete_single_type_state(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+) -> None:
+    """A dropped audience entry must not look like an empty audience to the authorizer."""
+    principal = journal_store.principal(f"agent@{_AGENT_USER_ID}")
+    audience = [
+        {
+            "type": "m.room.member",
+            "state_key": "@other:localhost",
+            "event_id": "$member",
+            "origin_server_ts": 2,
+            "content": {"membership": "join"},
+            # Missing sender: the transport parser drops this event.
+        },
+    ]
+    puts: list[str] = []
+
+    async def state(_request: web.Request) -> web.Response:
+        return web.json_response(audience)
+
+    async def receive(http: web.Request) -> web.Response:
+        puts.append(http.match_info["tx"])
+        return web.json_response({"event_id": "$accepted"})
+
+    async def authorize(ctx: MemoryDeliveryAuthorizationContext) -> None:
+        members = await ctx.query_room_state_events("m.room.member")
+        if members is None:
+            raise MemoryBackendUnavailableError
+        if members:
+            raise MemoryPolicyError
+
+    app = web.Application()
+    app.router.add_get("/{path:.*}/state", state)
+    app.router.add_put("/{path:.*}/send/{event_type}/{tx}", receive)
+    async with memory_turn(tmp_path / "memory", requires_delivery_authorization=True) as memory:
+        publish_plugins(memory.plugins.generation)
+        memory_provider(memory.plugins).authorize_delivery = authorize
+        async with _memory_gateway(tmp_path, principal, memory, app) as gateway:
+            await final_in_span(gateway, principal, _protected_final())
+            assert not puts
+            pending = await _turn_row(principal, DeliveryStage.FINAL)
+            assert not pending.resolved
+
+            # When a complete read really is empty, retry the same frozen write.
+            audience.clear()
+            assert await replace(gateway).recover_deliveries() == RecoveryOutcome(recovered=1)
+            assert puts == [pending.transaction_id]
+            assert (await _turn_row(principal, DeliveryStage.FINAL)).acknowledged_event_id == "$accepted"
+
+
 @pytest.mark.parametrize("withdrawal", ["departure", "row"])
 async def test_protected_final_rechecks_ownership_after_authorization(
     tmp_path: Path,

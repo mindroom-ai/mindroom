@@ -55,7 +55,7 @@ from mindroom.final_delivery import (
     Suppression,
     hook_failure_reason,
 )
-from mindroom.hooks.state import build_hook_room_state_events_querier, build_hook_room_state_snapshot_querier
+from mindroom.hooks.state import build_hook_room_state_snapshot_querier
 from mindroom.live_frames.frames import LIVE_CHECKPOINT_KEY
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import (
@@ -869,7 +869,6 @@ class DeliveryGateway:
             origin=binding.origin,
             protected_callers=binding.protected_callers,
             exposures=exposures,
-            _events_reader=build_hook_room_state_events_querier(client),
             _snapshot_reader=build_hook_room_state_snapshot_querier(client),
         )
 

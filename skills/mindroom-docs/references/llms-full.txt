@@ -22909,7 +22909,8 @@ Implement `may_disclose` as your provider's policy, checking the current audienc
 The immutable context carries `selector`, `caller` (the responding agent or team), `members`, `sender_id`, `room_id`, `thread_id`, `turn_id`, the original `requester_id` and `origin`, and the full ordered `exposures` tuple, including repeats and references from other providers.
 An empty tuple still requires a decision; never put anything sensitive in a reference, since it can be [retained in plaintext](https://docs.mindroom.chat/architecture/matrix-event-journal-security/).
 Both state readers use the destination room: `query_room_state_events(event_type)` reads one type, and `query_room_state_snapshot(event_types)` reads the types together.
-An unavailable read is not an empty result, and a check is not atomic with delivery.
+Both return `None` if the requested state is unavailable or incomplete, not an empty result.
+A check is not atomic with delivery.
 Return `None` to allow the attempt, raise `MemoryPolicyError()` to permanently withhold the write, or raise `MemoryBackendUnavailableError()` to leave it pending without rerunning the turn.
 Each attempt uses the currently serving instance of the saved selector, even after reload or restart; don't cache allow decisions across attempts.
 

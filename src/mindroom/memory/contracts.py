@@ -82,12 +82,12 @@ class MemoryDeliveryAuthorizationContext(MemoryReplyBinding):
     """One Matrix send attempt with immutable contributions and live readers for its destination."""
 
     exposures: tuple[MemoryExposure, ...]
-    _events_reader: HookRoomStateEventsQuerier | None = field(default=None, repr=False, compare=False)
     _snapshot_reader: HookRoomStateSnapshotQuerier | None = field(default=None, repr=False, compare=False)
 
     async def query_room_state_events(self, event_type: str) -> dict[str, RoomStateEvent] | None:
-        """Read live state for the destination; unavailable state is not an empty result."""
-        return await self._events_reader(self.room_id, event_type) if self._events_reader is not None else None
+        """Read complete live state for one type, or None when completeness cannot be established."""
+        snapshot = await self.query_room_state_snapshot((event_type,))
+        return snapshot[event_type] if snapshot is not None else None
 
     async def query_room_state_snapshot(
         self,
