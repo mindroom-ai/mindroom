@@ -13,7 +13,7 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.api.app_state import app_state
 from mindroom.api.config_lifecycle import bind_current_request_snapshot, rebind_current_request_snapshot
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder
-from mindroom.config.personal_agents import read_personal_agent_roster_file
+from mindroom.config.personal_agents import live_generated_agent_owners
 from mindroom.entity_resolution import prepared_entity_names_by_user_id
 from mindroom.logging_config import get_logger
 from mindroom.matrix.invited_rooms_store import is_inviter_allowed
@@ -46,19 +46,6 @@ class ClientAgentsResponse(BaseModel):
     agents: list[ClientAgent]
 
 
-def _read_live_generated_agent_owners(runtime_paths: RuntimePaths) -> dict[str, list[str]]:
-    """Index live owners, granting no access when the roster cannot be loaded."""
-    try:
-        roster = read_personal_agent_roster_file(runtime_paths)
-    except (OSError, ValueError):
-        return {}
-    owners: dict[str, list[str]] = {}
-    for entry in (*roster.entries, *roster.created):
-        # Match Desktop pairing's first-entry lookup, including pending entries.
-        owners.setdefault(entry.agent_name, [] if entry.pending else entry.owners)
-    return owners
-
-
 def _visible_agents(
     user_id: str,
     config: Config,
@@ -82,7 +69,7 @@ def _visible_agents(
                 continue
             # The roster can revoke an owner before the next config publication.
             if live_owners is None:
-                live_owners = _read_live_generated_agent_owners(runtime_paths)
+                live_owners = live_generated_agent_owners(runtime_paths)
             if requester not in live_owners.get(name, ()):
                 continue
         membership_pending = False

@@ -10,11 +10,9 @@ from unittest.mock import AsyncMock, MagicMock
 
 import nio
 import pytest
-from httpx import ASGITransport, AsyncClient
 
 from mindroom.agent_activity.models import now_ms
 from mindroom.api.app_state import app_state
-from mindroom.api.client_sessions import client_session_store
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.matrix.conversation_hydration import ConversationHydrator
 from mindroom.matrix.history_visibility import RoomHistory
@@ -91,12 +89,7 @@ async def test_audit_masks_approval_preview_after_a_sync_gap(
             activity_store=audit.store,
             redacted_event_ids=runtime.embedded_runtime().redacted_event_ids,
         )
-        headers = {"Authorization": f"Bearer {client_session_store(audit.https_app).create(ALICE).token}"}
-        async with AsyncClient(
-            transport=ASGITransport(app=audit.https_app),
-            base_url="https://example.org",
-            headers=headers,
-        ) as http:
+        async with audit.http() as http:
             [item] = (await http.get(API_PATH)).json()["items"]
             assert item["redacted_args_preview"] is None
             detail = (await http.get(f"{API_PATH}/{row.detail.action_id}")).json()
@@ -127,12 +120,7 @@ async def test_other_principals_gap_masks_audit_until_repaired(audit: AuditAPI) 
             activity_store=audit.store,
             redacted_event_ids=runtime.embedded_runtime().redacted_event_ids,
         )
-        headers = {"Authorization": f"Bearer {client_session_store(audit.https_app).create(ALICE).token}"}
-        async with AsyncClient(
-            transport=ASGITransport(app=audit.https_app),
-            base_url="https://example.org",
-            headers=headers,
-        ) as http:
+        async with audit.http() as http:
 
             async def card_preview() -> str | None:
                 response = await http.get(f"{API_PATH}/{row.detail.action_id}")
@@ -217,12 +205,7 @@ async def test_journal_redaction_masks_event_and_thread_without_a_search_oracle(
         state = app_state(audit.https_app)
         assert state.embedded is not None
         state.embedded = replace(state.embedded, redacted_event_ids=redactions)
-        headers = {"Authorization": f"Bearer {client_session_store(audit.https_app).create(ALICE).token}"}
-        async with AsyncClient(
-            transport=ASGITransport(app=audit.https_app),
-            base_url="https://mindroom.example.org",
-            headers=headers,
-        ) as client:
+        async with audit.http(base_url="https://mindroom.example.org") as client:
             page = (await client.get(API_PATH)).json()
             assert calls == [{(ROOM, "$removed"), (ROOM, "$thread"), (ROOM, "$public")}]
             assert [item["summary"] for item in page["items"]] == ["[redacted]", "[redacted]", "public text"]

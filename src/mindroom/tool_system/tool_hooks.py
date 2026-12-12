@@ -773,7 +773,6 @@ def _record_activity_answer(
     *,
     result: _ToolHookResult = None,
     error: BaseException | None = None,
-    connection_required: bool = False,
 ) -> None:
     identity, key = resolved.execution_identity, current_tool_activity_key()
     if identity is None or key is None:
@@ -783,7 +782,7 @@ def _record_activity_answer(
         diagnostic = type(error).__name__
     else:
         observed = result.content if isinstance(result, ToolValue) else result
-        if connection_required or is_oauth_connection_required_result(observed):
+        if is_oauth_connection_required_result(observed):
             diagnostic = "OAuth connection required"
         elif _answered_failure(result) or _native_tool_reported_error(function, observed):
             diagnostic = "Tool reported an error"
@@ -1014,15 +1013,7 @@ async def _execute_bridge(  # noqa: C901, PLR0915
 
     async def answer(result: _ToolHookResult, outcome: str) -> _ToolHookResult:
         ready = timing.result_ready()
-        _record_activity_answer(
-            resolved_context,
-            function,
-            args,
-            ready,
-            started_ms,
-            result=result,
-            connection_required=outcome == "oauth_connection_required",
-        )
+        _record_activity_answer(resolved_context, function, args, ready, started_ms, result=result)
         _record_answer(tool_name, args, result, ready, resolved_context)
         await finish(outcome, ready, result=_observed(result))
         return result

@@ -33,6 +33,7 @@ __all__ = [
     "PersonalAgentTemplateConfig",
     "expand_personal_agents",
     "is_possible_unexpanded_personal_agent_name",
+    "live_generated_agent_owners",
     "personal_agent_data",
     "personal_agent_display_name",
     "personal_agent_roster_lock_path",
@@ -539,6 +540,19 @@ def read_personal_agent_roster_file(runtime_paths: RuntimePaths) -> PersonalAgen
     except ValueError as exc:  # JSON and pydantic errors are both ValueErrors.
         msg = f"Personal agent roster {path} is invalid: {exc}"
         raise ValueError(msg) from exc
+
+
+def live_generated_agent_owners(runtime_paths: RuntimePaths) -> dict[str, list[str]]:
+    """Index live owners, granting no access when the roster cannot be loaded."""
+    try:
+        roster = read_personal_agent_roster_file(runtime_paths)
+    except (OSError, ValueError):
+        return {}
+    owners: dict[str, list[str]] = {}
+    for entry in (*roster.entries, *roster.created):
+        # Match Desktop pairing's first-entry lookup, including pending entries.
+        owners.setdefault(entry.agent_name, [] if entry.pending else entry.owners)
+    return owners
 
 
 def read_personal_agent_roster(runtime_paths: RuntimePaths) -> list[PersonalAgentRosterEntry]:

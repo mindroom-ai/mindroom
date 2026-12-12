@@ -10,7 +10,6 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from mindroom.agent_activity.classify import action_id
-from mindroom.agent_activity.recorder import AgentActivityRecorder
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.automations.runner import AutomationRunner, _Chain
 from mindroom.automations.steps import Ask
@@ -39,7 +38,7 @@ from mindroom.scheduling import executor as scheduling_executor
 from mindroom.scheduling.executor import ScheduledWorkflowOutcome
 from mindroom.scheduling.tasks import ScheduledWorkflow
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-from tests.agent_activity.helpers import ALICE, ROOM, activity_config
+from tests.agent_activity.helpers import ALICE, ROOM, activity_config, recording
 from tests.runtime_fixture_helpers import make_conversation_reader_mock
 from tests.runtime_fixture_helpers import test_runtime_paths as runtime_paths_for
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
@@ -53,12 +52,10 @@ async def test_delegation_owner_projects_start_and_first_committed_terminal_tran
     """A replay of the primary record owner cannot change a terminal action."""
     paths, config = runtime_paths_for(tmp_path), activity_config()
     persist_offline_entity_accounts(config, paths)
-    recorder = AgentActivityRecorder(paths.storage_root)
-    await recorder.start()
     identity = ToolExecutionIdentity("matrix", "helper", ALICE, ROOM, "$thread", "$thread", "session")
     metadata = DelegationMetadata("helper", "helper", ALICE, "run", "call", ROOM, "$thread", "default", "task", "child")
     owner = DelegationRecordOwner(config, paths)
-    try:
+    async with recording(paths.storage_root) as recorder:
         handle = await owner.start(
             metadata,
             caller_execution_identity=identity,
@@ -67,8 +64,6 @@ async def test_delegation_owner_projects_start_and_first_committed_terminal_tran
         )
         await owner.finish(handle, status="cancelled", error="Do not index arbitrary subagent output")
         await owner.finish(handle, status="completed")
-    finally:
-        await recorder.stop()
     [saved] = await recorder.store.read("1", (), 5)
     assert saved.detail.category == "delegation"
     assert saved.detail.status == "failed"
@@ -81,8 +76,6 @@ async def test_record_schedules_on_settlement_and_not_on_retry(tmp_path: Path, m
     """Delivery, terminal refusal, and retries keep their existing semantics and do not index the prompt."""
     paths, config = runtime_paths_for(tmp_path), activity_config()
     persist_offline_entity_accounts(config, paths)
-    recorder = AgentActivityRecorder(paths.storage_root)
-    await recorder.start()
     client = AsyncMock(user_id="@mindroom_helper:localhost")
     workflow = ScheduledWorkflow(
         schedule_type="once",
@@ -99,7 +92,7 @@ async def test_record_schedules_on_settlement_and_not_on_retry(tmp_path: Path, m
     monkeypatch.setattr(scheduling_executor, "_deliver_scheduled_trigger", AsyncMock(side_effect=outcomes))
     notice = AsyncMock()
     monkeypatch.setattr(scheduling_executor, "_notify_scheduled_workflow_failure", notice)
-    try:
+    async with recording(paths.storage_root) as recorder:
         for task_id, outcome in zip(("first", "first", "second"), outcomes, strict=True):
             result = await scheduling_executor.execute_scheduled_workflow(
                 client,
@@ -111,8 +104,6 @@ async def test_record_schedules_on_settlement_and_not_on_retry(tmp_path: Path, m
                 task_id,
             )
             assert result == outcome
-    finally:
-        await recorder.stop()
     notice.assert_awaited_once()
     rows = [record.detail for record in await recorder.store.read("1", (), 5)]
     assert {row.status for row in rows} == {"completed", "failed"}
@@ -153,9 +144,7 @@ async def test_automation_records_agent_outcome_and_follow_up_post_failure(
         new_thread=False,
         then=Mock(return_value=Ask("Check another note", new_thread=False)) if follow_up else None,
     )
-    recorder = AgentActivityRecorder(paths.storage_root)
-    await recorder.start()
-    try:
+    async with recording(paths.storage_root) as recorder:
         assert await runner._post(config, bot, chain, "$thread", ask, timedelta(0))
         await apply_post_response_effects(
             FinalDeliveryOutcome(ending),
@@ -166,8 +155,6 @@ async def test_automation_records_agent_outcome_and_follow_up_post_failure(
             ),
         )
         assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS)
-    finally:
-        await recorder.stop()
     assert sender.await_count == (2 if follow_up else 1)
     budgets.response_finished.assert_called_once()
     [row] = await recorder.store.read("1", (), 2)
@@ -209,9 +196,7 @@ async def test_external_trigger_audit_distinguishes_deliveries_that_reuse_upstre
     payload = ExternalTriggerPayload(kind="test.delivery", message="Fixture delivery", event_id="upstream")
     outcome = [DeliveredMatrixEvent("$first", {}), None, None, DeliveredMatrixEvent("$second", {})]
     monkeypatch.setattr(external_executor, "send_matrix_message", AsyncMock(side_effect=outcome))
-    recorder = AgentActivityRecorder(paths.storage_root)
-    await recorder.start()
-    try:
+    async with recording(paths.storage_root) as recorder:
         delivered = [
             await external_executor.execute_external_trigger(
                 client=AsyncMock(),
@@ -223,8 +208,6 @@ async def test_external_trigger_audit_distinguishes_deliveries_that_reuse_upstre
             )
             for _ in outcome
         ]
-    finally:
-        await recorder.stop()
     assert delivered == ["$first", None, None, "$second"]
     rows = [row.detail for row in await recorder.store.read("1", (), 5)]
     assert len(rows) == 4
@@ -277,11 +260,9 @@ async def test_reactive_trigger_records_only_after_delivery_retries_are_exhauste
     monkeypatch.setattr(dispatch, "_latest_thread_event_id", AsyncMock(return_value="$thread"))
     send = AsyncMock(return_value=None)
     monkeypatch.setattr(dispatch, "send_matrix_message", send)
-    recorder = AgentActivityRecorder(paths.storage_root)
-    enqueue = Mock(wraps=recorder.enqueue)
-    monkeypatch.setattr(recorder, "enqueue", enqueue)
-    await recorder.start()
-    try:
+    async with recording(paths.storage_root) as recorder:
+        enqueue = Mock(wraps=recorder.enqueue)
+        monkeypatch.setattr(recorder, "enqueue", enqueue)
         for attempt in range(1, 6):
             firing = store._get_firing(pending.id)
             assert firing is not None
@@ -296,8 +277,6 @@ async def test_reactive_trigger_records_only_after_delivery_retries_are_exhauste
                 enqueue.assert_not_called()
         assert settled.status == "failed"
         enqueue.assert_called_once()
-    finally:
-        await recorder.stop()
     [row] = await recorder.store.read("1", (), 5)
     transactions = {call.kwargs["transaction_id"] for call in send.await_args_list}
     assert send.await_count == 5

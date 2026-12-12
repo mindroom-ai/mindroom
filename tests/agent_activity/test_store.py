@@ -18,7 +18,7 @@ from mindroom.agent_activity.recorder import ActivityContext, AgentActivityRecor
 from mindroom.agent_activity.store import ActivityStore
 from mindroom.config.main import Config
 from mindroom.tool_system.events import tool_args_chat_preview
-from tests.agent_activity.helpers import ALIAS, ALICE, ROOM, action
+from tests.agent_activity.helpers import ALIAS, ALICE, ROOM, action, recording
 from tests.runtime_fixture_helpers import test_runtime_paths as runtime_paths_for
 
 if TYPE_CHECKING:
@@ -157,7 +157,7 @@ async def test_wal_writer_never_blocks_producers_or_readers_and_drains(
     await asyncio.to_thread(store.write, [initial])
     monkeypatch.setattr(ActivityStore, "write", observed)
     try:
-        with closing(sqlite3.connect(store.path)) as db:
+        with closing(store._writer()) as db:
             assert stat.S_IMODE(store.path.stat().st_mode) == 0o600
             assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
             assert db.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
@@ -186,9 +186,7 @@ async def test_persist_only_bounded_redacted_previews_and_canonical_requester(tm
             "authorization": {"aliases": {ALICE: [ALIAS]}},
         },
     )
-    recorder = AgentActivityRecorder(paths.storage_root)
-    await recorder.start()
-    try:
+    async with recording(paths.storage_root) as recorder:
         record_activity(
             config,
             paths,
@@ -200,12 +198,9 @@ async def test_persist_only_bounded_redacted_previews_and_canonical_requester(tm
             tool_name="run",
             render_arguments=tool_args_chat_preview,
             arguments={"nested": [{"password": "fixture-password"}], "text": "z" * 200_000},
-            result={"client_secret": "fixture-client", "data": "z" * 200_000},
             error="api_key=fixture-error\n" + "y" * 200_000,
             raw_status="arbitrary-" + "z" * 200_000,
         )
-    finally:
-        await recorder.stop()
     [saved] = await recorder.store.read("1", (), 2)
     detail = saved.detail
     assert saved.agent_scope == "private"
@@ -214,11 +209,10 @@ async def test_persist_only_bounded_redacted_previews_and_canonical_requester(tm
     assert len(detail.summary) <= 240
     assert detail.redacted_args_preview
     assert len(detail.redacted_args_preview) <= 512
-    assert detail.redacted_result_preview
-    assert len(detail.redacted_result_preview) <= 2048
+    assert detail.redacted_result_preview is None
     assert detail.redacted_error_preview
     assert len(detail.redacted_error_preview) <= 2048
     serialized = detail.model_dump_json()
-    for secret in ("fixture-token", "fixture-password", "fixture-client", "fixture-error"):
+    for secret in ("fixture-token", "fixture-password", "fixture-error"):
         assert secret not in serialized
         assert secret.encode() not in recorder.store.path.read_bytes()

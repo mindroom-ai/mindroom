@@ -77,7 +77,7 @@ class ActivityRecord:
     updated_at_ms: int
     agent_scope: AgentScope
     # Capture generated members even if this is a team, so removing them can't unhide historical actions.
-    personal_agents: tuple[str, ...] = ()
+    personal_agents: tuple[str, ...]
 
     @staticmethod
     def timestamp_at(timestamp_ms: int) -> datetime:

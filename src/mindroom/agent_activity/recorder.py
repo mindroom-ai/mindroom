@@ -16,7 +16,7 @@ from mindroom.requester_identity import resolve_human_requester_alias
 
 from .classify import action_id, agent_scope, category_for
 from .models import ActivityRecord, AgentActionDetail, ApprovalSettlement, now_ms
-from .redaction import arguments_preview, metadata_preview, preview, text
+from .redaction import arguments_preview, metadata_preview, text
 from .store import ActivityStore
 
 if TYPE_CHECKING:
@@ -64,13 +64,12 @@ def current_tool_activity_key() -> tuple[str, ...] | None:
 @contextmanager
 def tool_activity_scope(key: tuple[str, ...] | None) -> Iterator[None]:
     """Expose the invocation key only until this tool call exits, even in copied contexts."""
-    scope = None if key is None else _ToolActivityScope(key)
+    scope = _ToolActivityScope(key)
     token = _TOOL_ACTIVITY_SCOPE.set(scope)
     try:
         yield
     finally:
-        if scope is not None:
-            scope.key = None
+        scope.key = None
         _TOOL_ACTIVITY_SCOPE.reset(token)
 
 
@@ -143,23 +142,24 @@ class AgentActivityRecorder:
                 await self._prune()
                 last_prune, written = loop.time(), 0
                 continue
-            batch = []
-            while record is not None:
-                batch.append(record)
-                if len(batch) == _BATCH_SIZE or self._queue.empty():
-                    break
+            if record is None:
+                return
+            batch = [record]
+            while len(batch) < _BATCH_SIZE and not self._queue.empty():
                 record = self._queue.get_nowait()
-            if batch:
-                try:
-                    await loop.run_in_executor(self._writer, self.store.write, batch)
-                except Exception:
-                    self._drop(len(batch))
-                    logger.debug("agent_activity_write_failed", exc_info=True)
-                else:
-                    written += len(batch)
-                if written >= self.store.prune_batch or loop.time() - last_prune >= _PRUNE_INTERVAL_SECONDS:
-                    await self._prune()
-                    last_prune, written = loop.time(), 0
+                if record is None:
+                    break
+                batch.append(record)
+            try:
+                await loop.run_in_executor(self._writer, self.store.write, batch)
+            except Exception:
+                self._drop(len(batch))
+                logger.debug("agent_activity_write_failed", exc_info=True)
+            else:
+                written += len(batch)
+            if written >= self.store.prune_batch or loop.time() - last_prune >= _PRUNE_INTERVAL_SECONDS:
+                await self._prune()
+                last_prune, written = loop.time(), 0
             if record is None:
                 return
 
@@ -221,8 +221,7 @@ def record_activity(
     tool_action: str | None = None,
     arguments: dict[str, Any] | None = None,
     render_arguments: Callable[[dict[str, object]], str] | None = None,
-    result: object = None,
-    error: object = None,
+    error: str | None = None,
     duration_ms: int | None = None,
     timestamp_ms: int | None = None,
     raw_status: str | None = None,
@@ -232,13 +231,13 @@ def record_activity(
     if recorder is None or not context.room_id or not recorder._accepts():
         return
     # A stale boundary must not turn an unknown or deleted entity into a shared agent.
-    related = tuple(name for name in context.related_agents if name != ROUTER_AGENT_NAME)
-    if not all(is_configured_activity_agent(config, name) for name in (context.agent_name, *related)):
+    names = (context.agent_name, *(name for name in context.related_agents if name != ROUTER_AGENT_NAME))
+    if not all(is_configured_activity_agent(config, name) for name in names):
         return
     try:
         now = now_ms()
         timestamp_ms = now if timestamp_ms is None else timestamp_ms
-        scope, personal = agent_scope(config, context.agent_name, *related)
+        scope, personal = agent_scope(config, *names)
         requester = (
             resolve_human_requester_alias(context.requester_id, config, runtime_paths) if context.requester_id else None
         )
@@ -269,8 +268,8 @@ def record_activity(
             redacted_args_preview=(
                 arguments_preview(arguments, render_arguments) if arguments and render_arguments is not None else None
             ),
-            redacted_result_preview=preview(result),
-            redacted_error_preview=preview(error),
+            redacted_result_preview=None,
+            redacted_error_preview=None if error is None else text(error, 2048),
             duration_ms=duration_ms,
             source_kind=source,
             metadata=metadata_preview(raw_status),

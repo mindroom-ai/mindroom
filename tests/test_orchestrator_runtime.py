@@ -527,7 +527,6 @@ async def test_binding_the_journal_survives_unavailable_activity_storage(tmp_pat
         await orchestrator._bind_event_journal()
         assert orchestrator._journal_held
         assert await orchestrator.event_journal_still_usable()
-        assert orchestrator._activity is None
         assert orchestrator.embedded_runtime().activity_store is None
         assert not activity_enabled(paths)
     finally:

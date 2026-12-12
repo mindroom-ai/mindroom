@@ -13,23 +13,19 @@ import nio
 import pytest
 
 from mindroom.agent_activity.models import now_ms
-from mindroom.agent_activity.recorder import AgentActivityRecorder
 from mindroom.custom_tools import matrix_api, matrix_message
 from mindroom.custom_tools.github import GithubTools
 from mindroom.custom_tools.google_calendar import GoogleCalendarTools
 from mindroom.custom_tools.google_docs import GoogleDocsTools
 from mindroom.custom_tools.google_drive import GoogleDriveTools
-from mindroom.message_target import MessageTarget
 from mindroom.oauth.providers import OAuthConnectionRequired, oauth_connection_required_payload
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.toolkits import adapt_callable, toolkit_function
-from tests.agent_activity.helpers import ALICE, BOB, NONMEMBER, OTHER, ROOM, AuditAPI
-from tests.authorization_helpers import make_test_tool_runtime_context
+from tests.agent_activity.helpers import ALICE, BOB, NONMEMBER, OTHER, ROOM, AuditAPI, activity_tool_context, recording
 from tests.runtime_fakes import bind_test_embedded_runtime
-from tests.runtime_fixture_helpers import make_relation_lookup
 
 if TYPE_CHECKING:
     from mindroom.tool_system.invocation import CallResult
@@ -47,19 +43,8 @@ async def _run_audited_calls(
         activity_store=audit.store,
         redacted_event_ids=AsyncMock(return_value=set()),
     )
-    context = make_test_tool_runtime_context(
-        agent_name="helper",
-        target=MessageTarget(ROOM, None, None, "$request", "session"),
-        requester_id=ALICE,
-        client=AsyncMock() if client is None else client,
-        config=audit.config,
-        runtime_paths=audit.paths,
-        conversation_reader=AsyncMock(),
-        relations=make_relation_lookup(),
-    )
-    recorder = AgentActivityRecorder(audit.paths.storage_root)
-    await recorder.start()
-    try:
+    context = activity_tool_context(audit.config, audit.paths, client=client)
+    async with recording(audit.paths.storage_root):
         with tool_runtime_context(context):
             return [
                 await run_tool_call(
@@ -70,8 +55,6 @@ async def _run_audited_calls(
                 )
                 for index, (function, arguments) in enumerate(calls)
             ]
-    finally:
-        await recorder.stop()
 
 
 @pytest.mark.asyncio

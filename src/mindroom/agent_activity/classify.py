@@ -77,9 +77,8 @@ def category_for(source: SourceKind, tool_name: str | None, tool_action: str | N
     """Classify a primary execution boundary into one of the five public categories."""
     match source:
         case "tool":
-            if tool_name == "matrix_message" and tool_action in ("send", "edit", "react"):
-                return "external_write"
-            return "external_write" if tool_name in _EXTERNAL_WRITES else "tool_call"
+            matrix_write = tool_name == "matrix_message" and tool_action in ("send", "edit", "react")
+            return "external_write" if matrix_write or tool_name in _EXTERNAL_WRITES else "tool_call"
         case "matrix_user_write":
             return "external_write"
         case "approval" | "delegation":

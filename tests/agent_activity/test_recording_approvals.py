@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal
 from unittest.mock import Mock
@@ -24,9 +25,30 @@ from tests.reply_span_helpers import paused_for_approval
 from tests.runtime_fixture_helpers import test_runtime_paths as runtime_paths_for
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from pathlib import Path
 
+    from mindroom.event_journal.approval_calls import DecisionStatus
     from mindroom.event_journal.backend import Transaction
+
+
+def _decided(
+    card: approval_signals.ShownCard,
+    status: DecisionStatus,
+    payload: Mapping[str, object],
+) -> approval_signals.DecidedCard:
+    return approval_signals.DecidedCard(
+        card.delivery_id,
+        card.card_event_id,
+        card.room_id,
+        status,
+        None,
+        None,
+        False,
+        payload,
+        card.principal_id,
+        card.sender_principal_id,
+    )
 
 
 @pytest.mark.asyncio
@@ -63,18 +85,7 @@ async def test_runtime_follows_only_committed_approval_signals_and_drains_on_shu
             card = approval_signals.ShownCard(status, f"${status}", ROOM, payload, "journal-owner", "helper@account")
             await journal.backend.write(lambda tx, card=card: approval_signals.shown(tx, card))
             if status != "pending":
-                decision = approval_signals.DecidedCard(
-                    card.delivery_id,
-                    card.card_event_id,
-                    ROOM,
-                    status,
-                    None,
-                    None,
-                    False,
-                    payload,
-                    card.principal_id,
-                    card.sender_principal_id,
-                )
+                decision = _decided(card, status, payload)
                 await journal.backend.write(lambda tx, decision=decision: approval_signals.decided(tx, key, decision))
                 await journal.backend.write(lambda tx, card=card: approval_signals.shown(tx, card))
     finally:
@@ -125,18 +136,7 @@ async def test_approval_settles_after_requester_alias_changes_on_reload(tmp_path
                 "authorization": {"aliases": {ALICE: [ALIAS]}},
             },
         )
-        decision = approval_signals.DecidedCard(
-            card.delivery_id,
-            card.card_event_id,
-            ROOM,
-            "expired",
-            None,
-            None,
-            False,
-            payload | {"arguments": {"path": "later-preview"}},
-            card.principal_id,
-            card.sender_principal_id,
-        )
+        decision = _decided(card, "expired", payload | {"arguments": {"path": "later-preview"}})
         await journal.backend.write(lambda tx: approval_signals.decided(tx, CallKey.detached("run", "call"), decision))
     finally:
         await runtime.stop()
@@ -272,17 +272,10 @@ async def test_approval_settles_after_an_actor_is_removed_without_inserting(
             update={"agents": {name: agent for name, agent in config.agents.items() if name != removed}},
         )
         for delivery_id in (card.delivery_id, "unseen"):
-            decision = approval_signals.DecidedCard(
-                delivery_id,
-                card.card_event_id,
-                ROOM,
+            decision = _decided(
+                replace(card, delivery_id=delivery_id),
                 status,
-                None,
-                None,
-                False,
                 payload | {"arguments": {"path": "later-preview"}},
-                card.principal_id,
-                card.sender_principal_id,
             )
             await journal.backend.write(
                 lambda tx, decision=decision: approval_signals.decided(tx, CallKey.detached("run", "call"), decision),

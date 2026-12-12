@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 import pytest
 
-from mindroom.agent_activity.models import ActivityRecord, now_ms
-from mindroom.agent_activity.recorder import ActivityContext, AgentActivityRecorder, record_activity
+from mindroom.agent_activity import query, store
+from mindroom.agent_activity.models import RETENTION_MS, ActivityRecord, now_ms
+from mindroom.agent_activity.recorder import ActivityContext, record_activity
 from mindroom.tool_system.events import tool_args_chat_preview
-from tests.agent_activity.helpers import ALICE, NONMEMBER, OTHER, ROOM, AuditAPI, action
+from tests.agent_activity.helpers import ALICE, NONMEMBER, OTHER, ROOM, AuditAPI, action, recording
 
 
 def test_list_filters_search_visible_columns_and_treats_wildcards_as_literals(audit: AuditAPI) -> None:
@@ -60,6 +63,36 @@ def test_list_filters_search_visible_columns_and_treats_wildcards_as_literals(au
     )
 
 
+def test_since_excludes_the_millisecond_containing_a_fractional_boundary(audit: AuditAPI) -> None:
+    """The first matching row sits on the next millisecond, not just before since."""
+    clock = now_ms() - 1000
+    early, included = action("early", timestamp=clock), action("included", timestamp=clock + 1)
+    audit.store.write([early, included])
+    since = early.detail.timestamp + timedelta(microseconds=1)
+    page = audit.get(since=since.isoformat(), until=included.detail.timestamp.isoformat()).json()
+    assert [item["action_id"] for item in page["items"]] == [included.detail.action_id]
+    until = included.detail.timestamp - timedelta(microseconds=1)
+    assert audit.get(since=since.isoformat(), until=until.isoformat()).json()["items"] == []
+
+
+def test_until_before_retention_floor_excludes_even_the_floor_row(
+    audit: AuditAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An upper bound before retention must not be raised to include the oldest retained row."""
+    clock = now_ms()
+    monkeypatch.setattr(query, "now_ms", lambda: clock)
+    monkeypatch.setattr(store, "now_ms", lambda: clock)
+    oldest = action("floor", timestamp=clock - RETENTION_MS)
+    audit.store.write([oldest])
+    response = audit.get(until=oldest.detail.timestamp.isoformat())
+    assert [item["action_id"] for item in response.json()["items"]] == [oldest.detail.action_id]
+    until = oldest.detail.timestamp - timedelta(microseconds=1)
+    response = audit.get(until=until.isoformat())
+    assert response.status_code == 200
+    assert response.json() == {"items": [], "next_cursor": None, "has_more": False}
+
+
 def test_cursor_orders_timestamp_ties_and_has_more_counts_only_authorized_rows(audit: AuditAPI) -> None:
     """Scan past a SQL chunk of unauthorized rows; those rows cannot create a continuation."""
     stamp = now_ms() - 2000
@@ -89,9 +122,7 @@ def test_cursor_orders_timestamp_ties_and_has_more_counts_only_authorized_rows(a
 @pytest.mark.asyncio
 async def test_search_cannot_detect_a_credential_in_a_recorded_tool_call(audit: AuditAPI) -> None:
     """Exercise the same input-to-preview boundary as tool execution, then search through the public API."""
-    recorder = AgentActivityRecorder(audit.paths.storage_root)
-    await recorder.start()
-    try:
+    async with recording(audit.paths.storage_root):
         record_activity(
             audit.config,
             audit.paths,
@@ -103,7 +134,5 @@ async def test_search_cannot_detect_a_credential_in_a_recorded_tool_call(audit: 
             arguments={"api_key": "fixture-credential", "file": "agenda.txt"},
             render_arguments=tool_args_chat_preview,
         )
-    finally:
-        await recorder.stop()
     assert len(audit.get(q="agenda.txt").json()["items"]) == 1
     assert audit.get(q="fixture-credential").json() == {"items": [], "next_cursor": None, "has_more": False}

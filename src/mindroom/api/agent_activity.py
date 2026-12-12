@@ -32,7 +32,7 @@ async def _query(request: Request, user: ClientUser) -> ActivityQuery:
     if embedded is None or embedded.activity_store is None:
         raise HTTPException(503, "Agent activity is unavailable.")
     requester = resolve_human_requester_alias(user.user_id, config, paths)
-    # Keys of room_bots are entities, not rooms. Intersect all their live joined room caches.
+    # Candidate rooms are the union of running bots' live joined room caches.
     live_rooms = frozenset(
         room
         for bot in (state.room_bots or {}).values()

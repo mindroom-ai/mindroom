@@ -8,7 +8,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from mindroom.config.personal_agents import read_personal_agent_roster_file
+from mindroom.config.personal_agents import live_generated_agent_owners
 
 from .classify import agent_scope
 
@@ -21,38 +21,27 @@ if TYPE_CHECKING:
 
     from .models import ActivityRecord, AgentActionDetail
 
-__all__ = ["RedactionReader", "RoomVisibility", "agent_filter", "masked_actions"]
+__all__ = ["ROOM_PROBE_BATCH_SIZE", "RedactionReader", "RoomVisibility", "agent_filter", "masked_actions"]
 
 type _RoomMembership = Callable[[Iterable[str]], Awaitable[list[str]]]
 type _HistoryReader = Callable[[str, str], Awaitable[RoomHistory | None]]
 type RedactionReader = Callable[[Sequence[tuple[str, str]]], Awaitable[set[tuple[str, str]]]]
-_ROOM_BATCH = 16
+ROOM_PROBE_BATCH_SIZE = 16
 _ROOM_TIMEOUT_SECONDS = 20
 
 
 def _live_owned_agents(config: Config, paths: RuntimePaths, requester: str) -> set[str]:
-    try:
-        roster = read_personal_agent_roster_file(paths)
-    except (OSError, ValueError):
-        return set()
-    seen: set[str] = set()
-    owners: set[str] = set()
-    for entry in (*roster.entries, *roster.created):
-        if entry.agent_name in seen:
-            continue
-        seen.add(entry.agent_name)
-        if (
-            not entry.pending
-            and requester in entry.owners
-            and requester in (config.generated_agent_owners(entry.agent_name) or ())
-        ):
-            owners.add(entry.agent_name)
-    return owners
+    return {
+        name
+        for name, owners in live_generated_agent_owners(paths).items()
+        if requester in owners and requester in (config.generated_agent_owners(name) or ())
+    }
 
 
 def agent_filter(config: Config, paths: RuntimePaths, requester: str) -> tuple[str, tuple[str, ...]]:
     """SQL prefilter against both recorded scope and live config/roster before any room probes."""
     owned = _live_owned_agents(config, paths, requester)
+    owned_json = json.dumps(sorted(owned))
     blocked, private = [], []
     for name in (*config.agents, *config.teams):
         scope, personal = agent_scope(config, name)
@@ -67,7 +56,7 @@ def agent_filter(config: Config, paths: RuntimePaths, requester: str) -> tuple[s
              OR agent_name IN (SELECT value FROM json_each(?)))
         AND NOT EXISTS (
             SELECT 1 FROM json_each(personal_agents_json) WHERE value NOT IN (SELECT value FROM json_each(?)))""",
-        (json.dumps(blocked), json.dumps(private), requester, json.dumps(sorted(owned)), json.dumps(sorted(owned))),
+        (json.dumps(blocked), json.dumps(private), requester, owned_json, owned_json),
     )
 
 
@@ -95,8 +84,8 @@ class RoomVisibility:
         candidates = [room for room in dict.fromkeys(rooms) if room in self.live_rooms and room not in self._windows]
         if not candidates:
             await self.joined(())
-        for start in range(0, len(candidates), _ROOM_BATCH):
-            batch = candidates[start : start + _ROOM_BATCH]
+        for start in range(0, len(candidates), ROOM_PROBE_BATCH_SIZE):
+            batch = candidates[start : start + ROOM_PROBE_BATCH_SIZE]
             self._windows.update(dict.fromkeys(batch))
             try:
                 async with asyncio.timeout(_ROOM_TIMEOUT_SECONDS):

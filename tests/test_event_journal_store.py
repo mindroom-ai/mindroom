@@ -1179,6 +1179,18 @@ class TestEditReduction:
 class TestRedaction:
     """Deleted content stops being readable in the transaction that admits it."""
 
+    async def test_batch_redaction_lookup_matches_room_and_event_across_principals(
+        self,
+        journal_store: EventJournalStore,
+        alice: PrincipalStore,
+    ) -> None:
+        """The SQLite and PostgreSQL readers both return only matching room/event pairs."""
+        await admit(alice, "$redaction", redacts="$original", kind=EventKind.REDACTION)
+        other = journal_store.principal("other")
+        await admit(other, "$other-redaction", room_id=OTHER_ROOM, redacts="$second", kind=EventKind.REDACTION)
+        refs = [(ROOM, "$original"), (OTHER_ROOM, "$second"), (ROOM, "$second"), (OTHER_ROOM, "$original")]
+        assert await journal_store.redacted_event_ids(refs) == set(refs[:2])
+
     @pytest.mark.parametrize("source_first", [True, False], ids=["source-first", "redaction-first"])
     async def test_tombstoned_pending_turn_source_is_terminal(
         self,

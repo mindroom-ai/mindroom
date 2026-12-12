@@ -240,6 +240,10 @@ def scheduled_trigger_message_type(silent: bool) -> str:
     return wake_event_type(silent=silent)
 
 
+def _workflow_digest(workflow: ScheduledWorkflow) -> str:
+    return hashlib.sha256(workflow.model_dump_json().encode()).hexdigest()
+
+
 async def _deliver_scheduled_trigger(
     client: nio.AsyncClient,
     workflow: ScheduledWorkflow,
@@ -271,7 +275,7 @@ async def _deliver_scheduled_trigger(
     message_type = scheduled_trigger_message_type(workflow.silent)
     if occurrence is None:
         # A one-time task fires once per saved workflow: a replacement's repeat stays one event, an edit posts anew.
-        digest = hashlib.sha256(workflow.model_dump_json().encode()).hexdigest()[:16]
+        digest = _workflow_digest(workflow)[:16]
         delivered = await client_delivery.send_message_outcome(
             client,
             target.room_id,
@@ -376,7 +380,7 @@ async def execute_scheduled_workflow(
                 status=outcome.status,
                 reason=outcome.failure_reason,
             )
-        if outcome.status in {"delivered", "failed", "suppressed"} and activity_enabled(runtime_paths):
+        elif activity_enabled(runtime_paths):
             try:
                 _record_schedule(
                     client,
@@ -425,7 +429,7 @@ def _record_schedule(
     names = {registry.current_entity_name_for_user_id(user_id, include_router=False) for user_id in mentioned} - {None}
     if not names:
         names.add(registry.current_entity_name_for_user_id(client.user_id))
-    run = occurrence.transaction_id if occurrence else hashlib.sha256(workflow.model_dump_json().encode()).hexdigest()
+    run = occurrence.transaction_id if occurrence else _workflow_digest(workflow)
     for name in names:
         if name is not None:
             record_activity(
