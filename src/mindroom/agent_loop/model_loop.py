@@ -217,7 +217,7 @@ class StopText:
 
 type TextContinuation = PassText | ContinueText | StopText
 type RequestDecision = SendRequest | EndRun
-type OwnerGuard = Callable[[LoopState, Literal["request", "tools"]], Awaitable[bool]]
+type OwnerGuard = Callable[[LoopState, Literal["prepare", "request", "tools"]], Awaitable[bool]]
 type BeforeRequestHook = Callable[[LoopState], Awaitable[RequestDecision]]
 type OptionalInputHook = Callable[[LoopState], Awaitable[Message | None]]
 type AfterTurnHook = Callable[[LoopState, ModelRequest, Message], Awaitable[None]]
@@ -295,7 +295,7 @@ class LoopHooks:
 
     - ``on_run_start``: called with the record and run after restoring the call budget and before connecting tools,
       with ``resuming`` distinguishing a resume from a new run.
-    - ``owner_guard``: revalidate a persistent owner before preparing a request or admitting a tool batch.
+    - ``owner_guard``: revalidate a persistent owner before preparing and sending requests and before admitting tools.
     - ``before_request``: awaited in order before every model request, after the request cap; a hook may rewrite
       ``state.messages`` in place (mid-turn compaction), append to them (the approval receipt), or end the loop
       (participation, the skill review's budget).
@@ -669,7 +669,7 @@ async def _before_request(hooks: LoopHooks, state: LoopState) -> RequestDecision
             assert budget is not None
             budget.stop_if_exhausted(entity=_entity(state.record))
         return EndRun(limit)
-    if hooks.owner_guard is not None and not await hooks.owner_guard(state, "request"):
+    if hooks.owner_guard is not None and not await hooks.owner_guard(state, "prepare"):
         return EndRun()
     if (owner := observed_goal_owner(state.record)) and owner.get("goal_id") and owner.get("fulfilled"):
         remaining = {name: fn for name, fn in state.offered.functions.items() if not is_goal_action(fn)}
@@ -1246,6 +1246,10 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
     reported usage is kept under its billing identity and the run record updates its answering model whenever the active
     attempt emitted output or usage.
     """
+    # Preparation (including compaction and optional input) can outlive the goal. Check again on retries too.
+    if hooks.owner_guard is not None and not await hooks.owner_guard(state, "request"):
+        yield _StoppedBeforeOutput()
+        return
     record, budget, control = state.record, state.model_call_budget, hooks.turn_control
 
     def start_stream() -> AsyncIterator[StreamEvent]:

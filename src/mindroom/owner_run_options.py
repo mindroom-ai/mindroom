@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     from mindroom.goals.state import Action, Goal
     from mindroom.llm.provider import TurnCompleted
     from mindroom.llm.runs import AnyRunRecord
+    from mindroom.reply_scope import SpanHandle
     from mindroom.tool_system.invocation import ToolCall, ToolNext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.turn_origin import TurnOrigin
@@ -64,6 +65,7 @@ __all__ = [
     "can_offer_goal_start",
     "owner_run_invocation",
     "owner_run_metadata",
+    "require_active_goal",
     "resolve_owner_run",
     "restore_owner_run",
     "resume_owner_run",
@@ -206,19 +208,30 @@ class OwnerRunEffects:
 NO_OWNER_EFFECTS = OwnerRunEffects()
 
 
+async def _active_goal(owner: OwnerRun, span: SpanHandle | None) -> Goal | None:
+    if span is None or span.stopped():
+        return None
+    goal = await span.runtime.store.goals.get(span.reply.room_id, span.reply.thread_id)
+    if goal and goal.goal_id == owner.goal_id and goal.bound_reply_id == span.reply_id and goal.status == "active":
+        return goal
+    return None
+
+
+async def require_active_goal(owner: OwnerRun) -> Goal:
+    """Revalidate a persistent goal before releasing work that waited for approval."""
+    if (goal := await _active_goal(owner, current_span())) is not None:
+        return goal
+    msg = "The goal is no longer active for this approval. Check /goal."
+    raise PermissionError(msg)
+
+
 async def resume_owner_run(record: AnyRunRecord) -> OwnerRunEffects:
     """Rebuild paused approval context only for the still active goal bound to this reply."""
     owner = restore_owner_run(record)
     if not owner or owner.fulfilled:
         return NO_OWNER_EFFECTS
     if owner.goal_id is not None:
-        span = current_span()
-        if span is None:
-            return NO_OWNER_EFFECTS
-        goal = await span.runtime.store.goals.get(span.reply.room_id, span.reply.thread_id)
-        if not goal or goal.goal_id != owner.goal_id or goal.status != "active" or goal.bound_reply_id != span.reply_id:
-            msg = "The goal is no longer active for this approval. Check /goal."
-            raise RuntimeError(msg)
+        goal = await require_active_goal(owner)
         owner = OwnerRun.project(owner.invocation, goal)
         record.metadata = owner_run_metadata(record.metadata, owner)
     effects = resolve_owner_run(owner)
@@ -314,30 +327,22 @@ def resolve_owner_run(owner: OwnerRun | None = None, *, record: AnyRunRecord | N
     span = current_span()
     revision = owner.goal_revision
 
-    async def active() -> Goal | None:
-        if span is None or span.stopped():
-            return None
-        goal = await span.runtime.store.goals.get(span.reply.room_id, span.reply.thread_id)
-        if goal and goal.goal_id == owner.goal_id and goal.bound_reply_id == span.reply_id and goal.status == "active":
-            return goal
-        return None
-
     async def change(action: Action, text: str, status: GoalStatus | None) -> bool:
-        goal = await active()
+        goal = await _active_goal(owner, span)
         if span is None or goal is None or goal.revision != revision:
             return False
         return await span.runtime.store.goals.change(goal, action, text, outcome=status) is not None
 
-    async def owner_guard(state: LoopState, phase: Literal["request", "tools"]) -> bool:
+    async def owner_guard(state: LoopState, phase: Literal["prepare", "request", "tools"]) -> bool:
         nonlocal revision
         if owner.observe(state.record).fulfilled:
             # Our own transition permits a final checkpoint, not another tool batch.
-            return phase == "request"
-        goal = await active()
+            return phase != "tools"
+        goal = await _active_goal(owner, span)
         if goal is None:
             return False
         # Never accept an edit on behalf of a request that hasn't seen it yet.
-        if phase == "request" and revision != goal.revision:
+        if phase == "prepare" and revision != goal.revision:
             refreshed = OwnerRun.project(owner.invocation, goal)
             context = _goal_enrichment(refreshed, instructions)
             for index, message in enumerate(state.messages):
@@ -355,7 +360,7 @@ def resolve_owner_run(owner: OwnerRun | None = None, *, record: AnyRunRecord | N
 
     async def continue_after_text(state: LoopState, turn: TurnCompleted) -> TextContinuation:
         if owner.goal_id is not None:
-            goal = await active()
+            goal = await _active_goal(owner, span)
             if goal is None:
                 return PassText()
             if not state.has_tool_budget or not state.can_request:

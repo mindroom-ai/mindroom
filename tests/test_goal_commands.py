@@ -20,7 +20,6 @@ from tests.authorization_helpers import make_test_command_handler_context
 from tests.fakes.scripted_model import Await, answer, calls, tool_call
 from tests.fakes.summary_model import summary_model
 from tests.goal_helpers import goal_context
-from tests.history_helpers import SummaryCalls
 from tests.response_runner_helpers import _target
 from tests.support.turn_inputs import drain_coalescing
 from tests.test_reply_endings_characterization import _REQUESTER, _ROOM, _SOURCE, _dispatch_room_message, _turn
@@ -195,11 +194,14 @@ async def test_wait_wakes_on_requester_then_pause_requires_resume(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("pause_during_fold", [False, True])
 async def test_edit_notifies_once_and_invalidates_stale_completion(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    pause_during_fold: bool,
 ) -> None:
-    """Even an edit between a model request and its tool batch cannot close the revised objective."""
+    """A fold keeps the edited objective, but cannot restart a goal paused during summarization."""
 
     async def edit() -> None:
         goals = turn.bot.journal_principal().goals
@@ -223,7 +225,16 @@ async def test_edit_notifies_once_and_invalidates_stale_completion(
             ],
         },
     )
-    summary = SummaryCalls()
+
+    async def summarize(**_kwargs: object) -> str:
+        if pause_during_fold:
+            goals = turn.bot.journal_principal().goals
+            goal = await goals.get(_ROOM, _SOURCE)
+            assert goal
+            assert await goals.change(goal, "pause", "user_command")
+        return "Deployment check in progress."
+
+    summary = AsyncMock(side_effect=summarize)
     monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", summary)
     turn.bot.config.models["default"].context_window = 100_000
     turn.bot.config.models["summary"] = turn.bot.config.models["default"].model_copy(update={"id": "summary-model"})
@@ -235,7 +246,13 @@ async def test_edit_notifies_once_and_invalidates_stale_completion(
     assert any("Goal changed" in m.get_content_string() for m in requests[1].messages)
     assert "Goal edited" in goal_context(requests[1].messages)
     assert "new objective" in goal_context(requests[1].messages)
-    assert len(summary.inputs) == 1
+    summary.assert_awaited_once()
+    if pause_during_fold:
+        assert len(requests) == 3
+        paused = await turn.bot.journal_principal().goals.get(_ROOM, _SOURCE)
+        assert paused
+        assert paused.status == "paused"
+        return
     assert any(is_compaction_summary(m) for m in requests[3].messages)
     context = goal_context(requests[3].messages)
     assert "Goal edited" not in context

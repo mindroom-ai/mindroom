@@ -1887,6 +1887,7 @@ visibility = [
 [[modules]]
 path = "mindroom.approval.tool_owners"
 depends_on = [
+    "mindroom.owner_run_options",
     "mindroom.approval.tool_approval",
     "mindroom.credentials.manager",
     "mindroom.desktop.credentials",
@@ -10842,6 +10843,7 @@ depends_on = [
 ]
 visibility = [
     "mindroom.goals.admission",
+    "mindroom.approval.tool_owners",
     "mindroom.response_runner",
     "mindroom.agent_cli.cli_approval_recovery",
     "mindroom.ai",

@@ -1474,7 +1474,8 @@ async def _checkpointed_batch(
     saved_session = store.load_session(runtime.session_id)
     assert isinstance(persisted, RunRecord)
     assert saved_session is not None
-    assert restore_owner_run(persisted) == (replace(owner, fulfilled=goal == "completed") if owner else None)
+    expected = replace(owner, fulfilled=True, goal_action="complete") if owner and goal == "completed" else owner
+    assert restore_owner_run(persisted) == expected
     if completed_receipt is not None:
         receipt = next(message for message in persisted.messages if message.tool_call_id == "goal-receipt")
         assert receipt.to_dict() == completed_receipt.to_dict()
