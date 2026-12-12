@@ -10,6 +10,7 @@ from unittest.mock import Mock
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from starlette.datastructures import State
 
 from mindroom.api import main, reminders
 from mindroom.api.app_state import app_state, ensure_app_state
@@ -31,6 +32,7 @@ _PREFIX = "/api/reminders"
 _DATA = {"room_id": ROOM, "event_id": EVENT, "due_at": DUE}
 _ORIGIN = "https://chat.example"
 _ALIAS = "@alice-bridge:localhost"
+_BRIDGED_ROOM = "!bridged:localhost"
 
 
 @pytest.fixture(params=["https", "olm"])
@@ -48,12 +50,14 @@ def client_for(
     )
     state = ensure_app_state(FastAPI())
     for api in (main.app, main.client_api_app):
-        monkeypatch.setattr(api.state, "mindroom_app_state", state, raising=False)
+        monkeypatch.setattr(api, "state", State({"mindroom_app_state": state}))
     main.initialize_api_app(main.app, paths)
     publish_api_config(main.app, Config(bot_accounts=[BOT], authorization={"aliases": {ALICE: [_ALIAS]}}))
     monkeypatch.setattr(reminders, "ReminderStore", lambda _paths: store)
 
     async def members(room_id: str) -> dict[str, str]:
+        if room_id == _BRIDGED_ROOM:
+            return {_ALIAS: "Alice's bridge account", BOT: "Helper"}
         if room_id != ROOM:
             raise HTTPException(503, "No running MindRoom bot is in this room.")
         return {ALICE: "Alice's display name", BOB: "Bob", BOT: "Helper"}
@@ -125,7 +129,9 @@ def test_membership_validation_and_canonical_owner(client_for: Callable[[str], T
     invalid = alice.post(_PREFIX, json={**_DATA, "message_body": "plaintext which must not be echoed"})
     assert invalid.status_code == 422
     assert "plaintext which must not be echoed" not in invalid.text
-    created = _create(alias)
+    assert alias.post(_PREFIX, json=_DATA).status_code == 403
+    assert alice.post(_PREFIX, json={**_DATA, "room_id": _BRIDGED_ROOM}).status_code == 403
+    created = _create(alias, room_id=_BRIDGED_ROOM)
     assert alice.get(_PREFIX).json()["items"] == [created]
 
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import weakref
 from html import escape
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import quote
 
 import nio
@@ -31,6 +31,7 @@ __all__ = ["ReminderDelivery", "is_private_dm"]
 
 _ALGORITHM = "m.megolm.v1.aes-sha2"
 _CONTENT_KEY = "io.mindroom.reminder"
+_PRIVACY_STATE_TYPES = {"m.room.member", "m.room.encryption", "m.room.join_rules"}
 
 
 def _sender(bots: Mapping[str, AgentBot], room_id: str) -> AgentBot | None:
@@ -42,22 +43,48 @@ def _sender(bots: Mapping[str, AgentBot], room_id: str) -> AgentBot | None:
 
 async def is_private_dm(client: nio.AsyncClient, room: str, sender: str, owner: str) -> bool | None:
     """Read live state, returning None when it cannot be checked."""
+    membership = await _dm_owner_membership(client, room, sender, owner)
+    return None if membership is None else bool(membership)
+
+
+async def _dm_owner_membership(
+    client: nio.AsyncClient,
+    room: str,
+    sender: str,
+    owner: str,
+) -> Literal["join", "invite", False] | None:
+    """Return the owner's verified membership, False for unsafe state, or None for an unreadable snapshot."""
     response = await client.room_get_state(room)
     if not isinstance(response, nio.RoomGetStateResponse):
-        if response.status_code in {"M_FORBIDDEN", "M_NOT_FOUND"}:
-            return False
-        return None  # An unreadable state is not a reason to provision another room.
-    state = {(event["type"], event["state_key"]): event["content"] for event in response.events}
+        # An unreadable state is not a reason to provision another room.
+        return False if response.status_code in {"M_FORBIDDEN", "M_NOT_FOUND"} else None
+    if (
+        response.room_id != room
+        or getattr(response, "has_dropped_untyped_state_event", False)
+        or _PRIVACY_STATE_TYPES.intersection(getattr(response, "dropped_state_event_types", ()))
+    ):
+        return None
+    state = {}
+    for event in response.events:
+        if (kind := event["type"]) in _PRIVACY_STATE_TYPES:
+            if not isinstance(content := event.get("content"), dict):
+                return None
+            state[kind, event["state_key"]] = content
     memberships = {
         key: content.get("membership") for (event_type, key), content in state.items() if event_type == "m.room.member"
     }
-    return (
+    if any(status not in ("join", "invite", "leave", "ban", "knock") for status in memberships.values()):
+        return None
+    membership = memberships.get(owner)
+    if (
         state.get(("m.room.join_rules", ""), {}).get("join_rule") == "invite"
         and state.get(("m.room.encryption", ""), {}).get("algorithm") == _ALGORITHM
         and memberships.get(sender) == "join"
-        and memberships.get(owner) in {"join", "invite"}
+        and membership in ("join", "invite")
         and all(member in {sender, owner} or status not in {"join", "invite"} for member, status in memberships.items())
-    )
+    ):
+        return membership
+    return False
 
 
 async def _create_dm(client: nio.AsyncClient, owner: str) -> str | None:
@@ -133,27 +160,45 @@ class ReminderDelivery:
 
     async def send(self, record: ReminderRecord, bots: Mapping[str, AgentBot]) -> DeliveryError | None:
         """Return a bounded error code, or none if Matrix accepted this transaction."""
-        bot = _sender(bots, record.room_id)
+        pinned = record.delivery_room_id
+        if pinned is None:
+            bot = _sender(bots, record.room_id)
+        else:
+            # The live fleet can change without invalidating a transaction on the original account.
+            bot = next(
+                (
+                    candidate
+                    for candidate in bots.values()
+                    if candidate.running
+                    and candidate.client is not None
+                    and candidate.client.user_id == record.delivery_sender_id
+                ),
+                None,
+            )
         if bot is None or not isinstance(client := bot.client, MindRoomAsyncClient) or not client.device_id:
             return DeliveryError.NO_SENDER
         sender, device, owner = client.user_id, client.device_id, record.user_id
-        if record.delivery_room_id is not None and (sender, device) != (
-            record.delivery_sender_id,
-            record.delivery_device_id,
-        ):
+        if pinned is not None and device != record.delivery_device_id:
             return DeliveryError.REPLAY_UNSAFE
         if client.olm is None or sender == owner:
             return DeliveryError.NO_SENDER
         try:
             async with self._dm_locks.setdefault((sender, owner), asyncio.Lock()):
-                pinned = record.delivery_room_id
                 room = pinned or await self._dm(client, sender, owner, record.room_id)
                 # Re-read at the last possible point before pinning and attempting a send.
                 if room is not None:
-                    private = room != record.room_id and await is_private_dm(client, room, sender, owner)
-                    if private:
-                        return await self._send_verified(record, bot, client, room, sender=sender, device=device)
-                    if pinned is not None and private is False:
+                    membership = room != record.room_id and await _dm_owner_membership(client, room, sender, owner)
+                    if membership:
+                        return await self._send_verified(
+                            record,
+                            bot,
+                            client,
+                            room,
+                            sender=sender,
+                            device=device,
+                            invited=membership == "invite",
+                        )
+                    if pinned is not None and membership is False:
                         return DeliveryError.REPLAY_UNSAFE
         except (ClientError, nio.LocalProtocolError, TimeoutError):
             pass
@@ -183,33 +228,45 @@ class ReminderDelivery:
         *,
         sender: str,
         device: str,
+        invited: bool,
     ) -> DeliveryError | None:
         assert record.lease_token is not None
         assert record.lease_expires_at_ms is not None
         expires = record.lease_expires_at_ms
 
-        def allowed() -> bool:
-            cached = client.rooms.get(room)
+        cached, olm = client.rooms.get(room), client.olm
+        if cached is None or olm is None:
+            return DeliveryError.DM_UNAVAILABLE
+        members = {sender, record.user_id}
+
+        def session_live() -> bool:
             return (
                 self._store.clock() < expires
                 and bot.running
                 and bot.client is client
                 and (client.user_id, client.device_id) == (sender, device)
-                and cached is not None
+                and client.rooms.get(room) is cached
                 and cached.encrypted
-                and client.olm is not None
-                and cached.users.keys() == {sender, record.user_id}
+                and client.olm is olm
             )
 
-        # Wait for sync to establish encrypted membership before pinning. The write scope also enforces
-        # encrypted-only on the actual PUT, even if nio's room cache changes as it prepares the event.
-        if not allowed():
+        def allowed() -> bool:
+            return session_live() and cached.members_synced and cached.users.keys() == members
+
+        if not session_live() or not cached.users.keys() <= members:
+            # Don't override an unexpected participant that sync may have observed since the state read.
             return DeliveryError.DM_UNAVAILABLE
-        # A /joined_members refresh alone excludes pending invitees from nio's key-sharing roster. The full
-        # state read just established that this synced roster is complete, including the intended invitee.
-        client.rooms[room].members_synced = True
-        if client.should_query_keys:
-            await client.keys_query()
+        # Sliding Sync can omit quiet members. The verified full state includes the owner even while invited,
+        # unlike /joined_members. Fill in missing recipients without copying their profiles.
+        added_sender = cached.add_member(sender, None, None)
+        if cached.add_member(record.user_id, None, None, invited=invited) or added_sender:
+            client.invalidate_outbound_session(room)
+            olm.update_tracked_users(cached)
+        cached.members_synced = True
+        if (
+            client.should_query_keys and not isinstance(await client.keys_query(), nio.KeysQueryResponse)
+        ) or not allowed():
+            return DeliveryError.DM_UNAVAILABLE
         if not await self._store.pin_delivery_attempt(record.reminder_id, record.lease_token, room, sender, device):
             return DeliveryError.REPLAY_UNSAFE
         tx = f"mindroom-reminder-{record.reminder_id}-r{record.revision}"

@@ -55,6 +55,7 @@ class _Homeserver:
                 web.get("/_matrix/client/{version}/rooms/{room}/state", self.read_state),
                 web.get("/_matrix/client/{version}/user/{owner}/account_data/m.direct", self.read_direct),
                 web.put("/_matrix/client/{version}/user/{owner}/account_data/m.direct", self.write_direct),
+                web.post("/_matrix/client/{version}/keys/query", self.query_keys),
                 web.put("/_matrix/client/{version}/rooms/{room}/send/{wire_type}/{transaction}", self.send),
             ],
         )
@@ -62,6 +63,7 @@ class _Homeserver:
         self.state: dict[str, list[dict[str, Any]]] = {}
         self.state_reads: list[str] = []
         self.direct = {BOB: ["!existing:localhost"]}
+        self.key_queries: list[set[str]] = []
         self.puts: list[tuple[str, str, str, dict[str, Any]]] = []
         self.accepted: dict[tuple[str, str], str] = {}
         self.client: MindRoomAsyncClient
@@ -95,6 +97,11 @@ class _Homeserver:
     async def write_direct(self, request: web.Request) -> web.Response:
         self.direct = await request.json()
         return web.json_response({})
+
+    async def query_keys(self, request: web.Request) -> web.Response:
+        users = (await request.json())["device_keys"]
+        self.key_queries.append(set(users))
+        return web.json_response({"device_keys": {user: {} for user in users}, "failures": {}})
 
     async def send(self, request: web.Request) -> web.Response:
         room, wire_type, txn = (request.match_info[key] for key in ("room", "wire_type", "transaction"))
@@ -191,6 +198,63 @@ async def test_send_replays_the_same_encrypted_transaction_after_crash(
     assert await ReminderDelivery(store).send(retry, bots) is None
     assert [put[:3] for put in homeserver.puts] == [(dm, wire_type, txn)] * 2
     assert len(homeserver.accepted) == 1
+
+
+@pytest.mark.parametrize("membership", ["join", "invite"])
+async def test_send_hydrates_recipient_missing_from_lazy_sync(
+    homeserver: _Homeserver,
+    store: ReminderStore,
+    clock: Clock,
+    membership: str,
+) -> None:
+    """Both joined and invited owners can be missing from the cache but belong in the encrypted roster."""
+    dm = "!lazy:localhost"
+    homeserver.state[dm] = [
+        _state("m.room.join_rules", {"join_rule": "invite"}),
+        _state("m.room.encryption", {"algorithm": _ENCRYPTION}),
+        _state("m.room.member", {"membership": "join"}, BOT),
+        _state("m.room.member", {"membership": membership}, ALICE),
+    ]
+    room = homeserver.client.rooms[dm] = nio.MatrixRoom(dm, BOT, encrypted=True)
+    room.add_member(BOT, None, None)
+    await store.remember_dm(BOT, ALICE, dm)
+
+    assert await ReminderDelivery(store).send(await _claim(store, clock), {"helper": homeserver.bot}) is None
+    assert homeserver.create_requests == []
+    assert homeserver.key_queries == [{BOT, ALICE}]
+    assert room.users.keys() == {BOT, ALICE}
+    assert (ALICE in room.invited_users) == (membership == "invite")
+    [put] = homeserver.puts
+    assert put[:2] == (dm, "m.room.encrypted")
+
+
+async def test_replay_keeps_pinned_fallback_when_router_starts(
+    homeserver: _Homeserver,
+    store: ReminderStore,
+    clock: Clock,
+    tmp_path: Path,
+) -> None:
+    """A new election winner cannot take over a pinned send, even while the original bot is offline."""
+    claim = await _claim(store, clock)
+    delivery = ReminderDelivery(store)
+    bots = {"helper": homeserver.bot}
+    assert await delivery.send(claim, bots) is None
+    clock.now += LEASE_MS
+    retry = await store.claim_due(clock(), "restarted")
+    assert retry is not None
+    router = MindRoomAsyncClient(homeserver.client.homeserver, store_path=str(tmp_path))
+    router.restore_login("@mindroom_router:localhost", "ROUTER", "test-login")
+    try:
+        bots[ROUTER_AGENT_NAME] = SimpleNamespace(client=router, running=True)
+        homeserver.bot.running = False
+        assert await delivery.send(retry, bots) is DeliveryError.NO_SENDER
+        assert len(homeserver.puts) == 1
+        homeserver.bot.running = True
+        assert await delivery.send(retry, bots) is None
+        assert homeserver.puts[0][:3] == homeserver.puts[1][:3]
+        assert len(homeserver.accepted) == 1
+    finally:
+        await router.close()
 
 
 async def test_parallel_private_dms_are_rechecked_and_pending_invites_survive_reconciliation(

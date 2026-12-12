@@ -6,6 +6,7 @@ import asyncio
 import sqlite3
 import stat
 from contextlib import closing
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
@@ -23,12 +24,29 @@ pytestmark = pytest.mark.asyncio
 _DM = "!dm:localhost"
 
 
-async def test_store_upgrade_and_reopen(store: ReminderStore, paths: RuntimePaths, clock: Clock) -> None:
-    """A v0 database migrates in place and an independent instance can reopen its data."""
-    store.path.parent.mkdir(mode=0o755, exist_ok=True)
+async def test_store_upgrade_and_reopen(
+    store: ReminderStore,
+    paths: RuntimePaths,
+    clock: Clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A v0 database migrates in place on a group-writable mount without changing its permissions."""
+    root = store.path.parent
+    mode = 0o2770
+    root.mkdir()
+    root.chmod(mode)
     store.path.touch(mode=0o644)
+
+    chmod = Path.chmod
+
+    def chmod_as_unprivileged(path: Path, new_mode: int, *, follow_symlinks: bool = True) -> None:
+        if path == root:
+            raise PermissionError
+        chmod(path, new_mode, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "chmod", chmod_as_unprivileged)
     record = await store.create(ALICE, request_body(clock, note="My own note"))
-    assert stat.S_IMODE(store.path.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(root.stat().st_mode) == mode
     assert stat.S_IMODE(store.path.stat().st_mode) == 0o600
     with closing(sqlite3.connect(store.path)) as connection:
         assert connection.execute("PRAGMA user_version").fetchone() == (1,)
@@ -37,12 +55,22 @@ async def test_store_upgrade_and_reopen(store: ReminderStore, paths: RuntimePath
             "reminders",
             "reminder_dm_rooms",
         }
+        for suffix in ("-wal", "-shm"):
+            sidecar = store.path.with_name(store.path.name + suffix)
+            assert stat.S_IMODE(sidecar.stat().st_mode) == 0o600
     reopened = ReminderStore(paths, clock=clock)
     assert await reopened.get(ALICE, record.reminder_id) == record
     with closing(sqlite3.connect(store.path)) as connection:
         connection.execute("PRAGMA user_version = 2")
     with pytest.raises(sqlite3.DatabaseError, match="Unsupported"):
         await reopened.create(ALICE, request_body(clock))
+
+
+async def test_new_storage_root_is_private(store: ReminderStore, clock: Clock) -> None:
+    """Only a newly created storage root gets private directory permissions."""
+    assert not store.path.parent.exists()
+    await store.create(ALICE, request_body(clock))
+    assert stat.S_IMODE(store.path.parent.stat().st_mode) == 0o700
 
 
 async def test_active_quota_is_atomic_across_connections(store: ReminderStore, clock: Clock) -> None:

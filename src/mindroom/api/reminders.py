@@ -37,6 +37,7 @@ router = APIRouter(prefix="/api/reminders", tags=["reminders"])
 
 @dataclass(frozen=True, slots=True)
 class _OwnerStore:
+    caller_id: str
     user_id: str
     store: ReminderStore
 
@@ -53,7 +54,7 @@ async def _authorize(request: Request, user: Annotated[ClientUser, Depends(requi
         user_id(owner)
     except ValueError:
         raise HTTPException(403, "Reminders require a valid human requester.") from None
-    return _OwnerStore(owner, ReminderStore(paths))
+    return _OwnerStore(caller_id=user.user_id, user_id=owner, store=ReminderStore(paths))
 
 
 @contextmanager
@@ -83,7 +84,7 @@ async def _create_reminder(
     body: ReminderCreateRequest,
 ) -> ReminderPublic:
     """Create a reminder for a message in a room the caller has joined."""
-    await admission_room_members(request, owner.user_id, body.room_id)
+    await admission_room_members(request, owner.caller_id, body.room_id)
     with _errors():
         record = await owner.store.create(owner.user_id, body)
     _wake(request)

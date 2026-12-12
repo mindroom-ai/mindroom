@@ -71,8 +71,9 @@ def _record(row: sqlite3.Row | None) -> ReminderRecord:
 
 
 def _open(path: Path) -> sqlite3.Connection:
+    # The existing storage root may be a shared mount writable via fsGroup, not owned by this process.
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path.parent.chmod(0o700)
+    # SQLite uses the database's permissions when creating its journal/WAL sidecars.
     with os.fdopen(os.open(path, os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW, 0o600), "rb") as db_file:
         os.fchmod(db_file.fileno(), 0o600)
     connection = sqlite3.connect(path, isolation_level=None, timeout=_BUSY_TIMEOUT_MS / 1000)
