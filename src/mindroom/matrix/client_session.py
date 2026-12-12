@@ -70,6 +70,7 @@ class _ScopedRoomSend:
     wire_event_type: str | None
     authorize_attempt: Callable[[], Awaitable[None]] | None
     active: bool = True
+    observed_encryption: bool = False
 
 
 _SCOPED_ROOM_SEND: ContextVar[_ScopedRoomSend | None] = ContextVar("matrix_scoped_room_send", default=None)
@@ -583,7 +584,11 @@ class MindRoomAsyncClient(nio.AsyncClient):
             raise MatrixRoomSendAbortedError
         if scope.authorize_attempt is not None and scope.wire_event_type == "m.room.message":
             room = self.rooms.get(scope.room_id)
-            if scope.room_id in self.encrypted_rooms or (room is not None and room.encrypted):
+            if (
+                scope.observed_encryption
+                or scope.room_id in self.encrypted_rooms
+                or (room is not None and room.encrypted)
+            ):
                 raise MatrixRoomSendEncryptionChangedError
 
     def _refuse_redirect(self, response: aiohttp.ClientResponse, *, limit_exceeded: bool) -> aiohttp.ClientResponse:
@@ -603,7 +608,22 @@ class MindRoomAsyncClient(nio.AsyncClient):
     async def room_get_state(self, room_id: str) -> nio.RoomGetStateResponse | nio.RoomGetStateError:
         """Fetch a room's full state through ``_RoomStateResponse``."""
         method, path = nio.Api.room_get_state(self.access_token, room_id)
-        return await self._send(_RoomStateResponse, method, path, response_data=(room_id,))
+        response = await self._send(_RoomStateResponse, method, path, response_data=(room_id,))
+        scope = _SCOPED_ROOM_SEND.get()
+        # An authorizer can see newer state than sync. Fence this write without changing nio's room cache.
+        if (
+            scope is not None
+            and scope.active
+            and scope.client is self
+            and scope.room_id == room_id
+            and scope.authorize_attempt is not None
+            and isinstance(response, _RoomStateResponse)
+            and any(
+                event.get("type") == "m.room.encryption" and event.get("state_key") == "" for event in response.events
+            )
+        ):
+            scope.observed_encryption = True
+        return response
 
     def _log_transport_failure(self, error: BaseException) -> None:
         """Warn once per outage with the real cause; repeats stay at debug until the homeserver answers."""

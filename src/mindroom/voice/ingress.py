@@ -141,17 +141,23 @@ class VoiceIngress:
     ) -> ReadyPendingEvent | None:
         """Normalize a raw voice event after its conversation key is fixed; its lane holds the turn claim."""
         queued_notice_reservation = None
-        lease_cm = (
-            self.deps.active_runs.track(room.room_id, voice_target.resolved_thread_id)
-            if (
-                self.deps.active_runs is not None
-                and not already_prepared
-                and self.deps.runtime.config.voice.enabled
-                and self.deps.can_publish_active_run(room.room_id)
-            )
-            else nullcontext()
-        )
         try:
+            config = self.deps.runtime.config
+            lease_cm = (
+                self.deps.active_runs.track(room.room_id, voice_target.resolved_thread_id)
+                if (
+                    self.deps.active_runs is not None
+                    and not already_prepared
+                    and config.voice.enabled
+                    and self.deps.can_publish_active_run(room.room_id)
+                    # Until transcription and routing, even an agent with ordinary memory may host a protected team.
+                    and self.deps.response_runner.allows_pre_final_progress(
+                        self.deps.resolver.build_envelope(event=event, facts=facts, target=voice_target),
+                        tuple(config.agents),
+                    )
+                )
+                else nullcontext()
+            )
             async with lease_cm as lease:
                 normalized_event = await self.deps.readiness.prepare(
                     room=room,

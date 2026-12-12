@@ -543,17 +543,17 @@ async def test_protected_final_rechecks_before_the_http_retry(  # noqa: PLR0915 
         assert row.permanent_failure_reason is None
 
 
-@pytest.mark.parametrize("enable_during_authorization", [False, True], ids=["recovery", "during-authorization"])
+@pytest.mark.parametrize("enable_via", ["recovery", "sync", "snapshot", "events"])
 async def test_protected_final_preserves_its_plaintext_endpoint(
     tmp_path: Path,
     journal_store: EventJournalStore,
-    *,
-    enable_during_authorization: bool,
+    enable_via: str,
 ) -> None:
     """New encryption state cannot reuse the transaction on another endpoint or allow a late plaintext PUT."""
     principal = journal_store.principal(f"agent@{_AGENT_USER_ID}")
     puts: list[tuple[str, dict[str, object]]] = []
     reservations: list[object] = []
+    observed: list[str] = []
 
     async def receive(http: web.Request) -> web.Response:
         row = await _turn_row(principal, DeliveryStage.FINAL)
@@ -579,7 +579,22 @@ async def test_protected_final_preserves_its_plaintext_endpoint(
             },
         )
 
+    async def encrypted_state(_request: web.Request) -> web.Response:
+        return web.json_response(
+            [
+                {
+                    "type": "m.room.encryption",
+                    "state_key": "",
+                    "sender": "@user:localhost",
+                    "event_id": "$encryption",
+                    "origin_server_ts": 2,
+                    "content": {"algorithm": "m.megolm.v1.aes-sha2"},
+                },
+            ],
+        )
+
     app = web.Application()
+    app.router.add_get("/{path:.*}/state", encrypted_state)
     app.router.add_get("/{path:.*}/messages", history)
     app.router.add_put("/{path:.*}/send/{event_type}/{tx}", receive)
     async with memory_turn(tmp_path / "memory", requires_delivery_authorization=True) as memory:
@@ -589,14 +604,29 @@ async def test_protected_final_preserves_its_plaintext_endpoint(
             client = gateway._ready_client()
             room = client.rooms[_ROOM_ID]
 
-            async def authorize(_ctx: MemoryDeliveryAuthorizationContext) -> None:
-                room.encrypted = True
+            async def authorize(ctx: MemoryDeliveryAuthorizationContext) -> None:
+                if enable_via == "sync":
+                    room.encrypted = True
+                    return
+                if enable_via == "snapshot":
+                    snapshot = await ctx.query_room_state_snapshot(("m.room.encryption",))
+                    assert snapshot is not None
+                    events = snapshot["m.room.encryption"]
+                else:
+                    events = await ctx.query_room_state_events("m.room.encryption")
+                    assert events is not None
+                assert events[""].event_id == "$encryption"
+                assert not room.encrypted
+                assert _ROOM_ID not in client.encrypted_rooms
+                observed.append(enable_via)
 
-            if enable_during_authorization:
+            if enable_via != "recovery":
                 provider.authorize_delivery = authorize
             await final_in_span(gateway, principal, _protected_final())
-            if enable_during_authorization:
+            if enable_via != "recovery":
                 assert not puts
+                if enable_via in {"snapshot", "events"}:
+                    assert observed == [enable_via]
             else:
                 room.encrypted = True
                 assert await replace(gateway).recover_deliveries() == RecoveryOutcome(recovered=1)

@@ -39,6 +39,7 @@ from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN, SYNC_RESTART_SHUTDOWN
 from mindroom.secret_request_cards import _job_awaits_requester
 from mindroom.tool_jobs.control import JobControl, job_control_context
 from mindroom.tool_jobs.runtime import BackgroundOutcome, ToolJobRuntime
+from mindroom.tool_system.plugins import publish_plugins
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_record import FixedReply
 from mindroom.turns.facts import IngressFacts
@@ -47,6 +48,8 @@ from mindroom.voice import ingress as voice_ingress_module
 from mindroom.voice.ingress import VoiceIngress, VoiceIngressDeps
 from tests.approval_continuation_helpers import approval_continuation
 from tests.bot_helpers import make_test_agent_bot
+from tests.identity_helpers import persist_entity_accounts
+from tests.memory_plugin_support import bound_memory_plugins, memory_turn
 from tests.response_runner_helpers import _bot, _config, _envelope, _plain_request, _target
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.support.common import TEST_PASSWORD
@@ -731,8 +734,9 @@ async def _admit_voice(
     prepared: object | None = None,
     may_be_for_me: bool = True,
     can_publish_active_run: Callable[[str], bool] | None = None,
+    response_runner: ResponseRunner | None = None,
 ) -> asyncio.Task[object]:
-    config = _config(tmp_path)
+    config = response_runner.deps.runtime.config if response_runner is not None else _config(tmp_path)
     config.voice.enabled = voice_enabled
     resolver = SimpleNamespace(
         coalescing_thread_id=AsyncMock(return_value=thread_id),
@@ -754,10 +758,19 @@ async def _admit_voice(
     deps = VoiceIngressDeps(
         runtime=cast("Any", SimpleNamespace(config=config, agent_reply_memberships=AgentReplyMembershipIndex())),
         logger=get_logger("test.voice_active_runs"),
-        runtime_paths=test_runtime_paths(tmp_path),
+        runtime_paths=response_runner.deps.runtime_paths
+        if response_runner is not None
+        else test_runtime_paths(tmp_path),
         matrix_id=MatrixID.parse("@bot:localhost"),
         resolver=cast("Any", resolver),
-        response_runner=cast("Any", SimpleNamespace(lifecycle_coordinator=ResponseLifecycleCoordinator())),
+        response_runner=response_runner
+        or cast(
+            "Any",
+            SimpleNamespace(
+                lifecycle_coordinator=ResponseLifecycleCoordinator(),
+                allows_pre_final_progress=lambda _envelope, _members: True,
+            ),
+        ),
         delivery_gateway=cast("Any", SimpleNamespace()),
         readiness=cast("Any", readiness),
         turn_policy=cast("Any", SimpleNamespace(not_for_this_agent=lambda *_a: not may_be_for_me)),
@@ -900,6 +913,37 @@ async def test_voice_ingress_active_run_tracking_handoff_and_immediate_clear(
         assert not publisher._pending_releases
         await _wait_workers_done(publisher)
         assert _threads_of(client.puts[-1]) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protected", [False, True], ids=["ordinary", "protected-candidate"])
+async def test_voice_ingress_working_depends_on_possible_reply_participants(tmp_path: Path, *, protected: bool) -> None:
+    """A hosted team can depend on protected memory even if the voice ingress bot's own memory is ordinary."""
+    runner, client, publisher = _runner_with_publisher(tmp_path / "bot")
+    config = runner.deps.runtime.config
+    async with memory_turn(tmp_path / "provider", requires_delivery_authorization=protected) as fixture:
+        config.plugins = fixture.config.plugins
+        config.agents["helper"] = fixture.config.agents["helper"].model_copy(update={"memory_backend": "plugin:notes"})
+        persist_entity_accounts(config, runner.deps.runtime_paths)
+        async with bound_memory_plugins(config, runner.deps.runtime_paths) as serving:
+            publish_plugins(serving.generation)
+            started, release, prepare = _gated_voice_prepare()
+            task = await _admit_voice(tmp_path, active_runs=publisher, prepare_impl=prepare, response_runner=runner)
+            try:
+                await started.wait()
+                assert publisher.active_thread_ids_for_room("!room:localhost") == (
+                    frozenset() if protected else frozenset({"$root"})
+                )
+                if not protected:
+                    await _wait_for_puts(client, 1)
+                release.set()
+                await task
+                assert bool(publisher._pending_releases) != protected
+                assert bool(client.puts) != protected
+            finally:
+                publisher.cancel()
+                release.set()
+                await task
 
 
 @pytest.mark.asyncio

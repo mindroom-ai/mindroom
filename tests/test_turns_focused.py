@@ -355,7 +355,7 @@ class _RecordingResponseRunner:
         for task in self.inbox_tasks:
             await task
 
-    def allows_pre_final_progress(self, _envelope: MessageEnvelope) -> bool:
+    def allows_pre_final_progress(self, _envelope: MessageEnvelope, _member_names: tuple[str, ...] = ()) -> bool:
         """Stand in for the runner's protected-reply classification."""
         return self.show_pre_final_progress
 
