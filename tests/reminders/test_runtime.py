@@ -14,6 +14,7 @@ from mindroom.bot import AgentBot
 from mindroom.config.main import Config
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.users import INTERNAL_USER_ACCOUNT_KEY
+from mindroom.orchestration.rooms import RoomSetup
 from mindroom.orchestrator import _MultiAgentOrchestrator, _send_reminder_message
 from mindroom.reminders.models import DeliveryError
 from mindroom.reminders.runtime import ReminderRuntimeService
@@ -69,6 +70,29 @@ async def test_room_setup_keeps_the_internal_user_out_of_unmanaged_reminder_dms(
 
     expected_rooms = [ROOM, group] if storage_available else [ROOM]
     assert client.room_invite.await_args_list == [call(room, "@mindroom_user:localhost") for room in expected_rooms]
+
+
+async def test_room_setup_skips_internal_user_invite_when_dm_check_is_inconclusive(
+    paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unmanaged room must be confirmed not to be a DM before inviting the internal user."""
+    config = Config(mindroom_user={"username": "mindroom_user", "display_name": "MindRoomUser"})
+    state = MatrixState.load(runtime_paths=paths)
+    state.add_account(INTERNAL_USER_ACCOUNT_KEY, "mindroom_user", "internal-password")
+    save_matrix_state(state, paths)
+    client = Mock(spec=nio.AsyncClient)
+    client.joined_rooms.return_value = nio.JoinedRoomsResponse([ROOM])
+    client.joined_members.return_value = nio.JoinedMembersResponse([], ROOM)
+    client.room_invite.return_value = nio.RoomInviteResponse()
+    is_dm = AsyncMock(return_value=None)
+    monkeypatch.setattr("mindroom.orchestration.rooms.is_dm_room", is_dm)
+    setup = RoomSetup(paths, lambda: config, lambda: client, AsyncMock(), AsyncMock())
+
+    await setup._ensure_room_invitations({})
+
+    is_dm.assert_awaited_once_with(client, ROOM)
+    client.room_invite.assert_not_awaited()
 
 
 async def test_reading_reminder_dm_rooms_does_not_create_the_database(store: ReminderStore) -> None:

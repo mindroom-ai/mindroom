@@ -83,7 +83,7 @@ def _secure_sidecars(path: Path) -> None:
                 msg = "Reminder database sidecar must be a regular file."
                 raise OSError(msg)
             if stat.S_IMODE(mode) != 0o600:
-                sidecar.chmod(0o600, follow_symlinks=False)
+                sidecar.chmod(0o600)
 
 
 def _open(path: Path) -> sqlite3.Connection:
