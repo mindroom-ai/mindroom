@@ -296,16 +296,23 @@ def read_room_after(
     )
 
 
-def latest_room_cursor(transaction: Transaction, principal_id: str, *, room_id: str) -> ConversationCursor | None:
-    """Return the position of a room's newest visible message, or nothing if it has none."""
+def latest_room_cursor(
+    transaction: Transaction,
+    principal_id: str,
+    *,
+    room_id: str,
+    exclude_event_types: tuple[str, ...] = (),
+) -> ConversationCursor | None:
+    """Return the position of a room's newest visible message of a non-excluded type."""
+    exclude_clause = _excluded_event_types_clause(exclude_event_types)
     row = transaction.fetchone(
-        """
+        f"""
         SELECT created_ts, logical_event_id FROM visible_messages
-        WHERE principal_id = ? AND room_id = ?
+        WHERE principal_id = ? AND room_id = ?{exclude_clause}
         ORDER BY created_ts DESC, logical_event_id DESC
         LIMIT 1
-        """,
-        (principal_id, room_id),
+        """,  # noqa: S608 - generated placeholders, values still bound
+        (principal_id, room_id, *exclude_event_types),
     )
     if row is None:
         return None

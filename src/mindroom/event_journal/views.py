@@ -302,9 +302,14 @@ class ConversationReadView(_HydrationMarkerView):
             exclude_event_types=exclude_event_types,
         )
 
-    async def latest_room_cursor(self, *, room_id: str) -> ConversationCursor | None:
-        """Return the position of a room's newest visible message, or nothing."""
-        return await self._read(reads.latest_room_cursor, room_id=room_id)
+    async def latest_room_cursor(
+        self,
+        *,
+        room_id: str,
+        exclude_event_types: tuple[str, ...] = (),
+    ) -> ConversationCursor | None:
+        """Return the position of a room's newest visible message of a non-excluded type."""
+        return await self._read(reads.latest_room_cursor, room_id=room_id, exclude_event_types=exclude_event_types)
 
     async def room_thread_activity(
         self,

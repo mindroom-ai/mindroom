@@ -336,9 +336,14 @@ class ConversationReader:
             exclude_event_types=POLL_START_EVENT_TYPES,
         )
 
-    async def latest_room_cursor(self, room_id: str) -> ConversationCursor | None:
-        """Return the position of a room's newest visible message, in any thread, or nothing when it has none."""
-        return await self.store.latest_room_cursor(room_id=room_id)
+    async def latest_room_cursor(
+        self,
+        room_id: str,
+        *,
+        exclude_event_types: tuple[str, ...] = (),
+    ) -> ConversationCursor | None:
+        """Return the position of a room's newest visible message of a non-excluded type, in any thread."""
+        return await self.store.latest_room_cursor(room_id=room_id, exclude_event_types=exclude_event_types)
 
     async def room_thread_activity(
         self,

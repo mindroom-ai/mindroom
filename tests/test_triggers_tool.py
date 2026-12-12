@@ -40,6 +40,9 @@ from mindroom.custom_tools.triggers import TriggersTools, _is_room_scoped
 from mindroom.event_journal.models import ConversationCursor
 from mindroom.event_sources import EventSource, EventSourceRegistry
 from mindroom.external_triggers.store import ExternalTriggerStore, ExternalTriggerTarget
+from mindroom.matrix.conversation_reads import ConversationReader
+from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
+from mindroom.matrix.polls import PollAnswer, PollStart, build_poll_start_content
 from mindroom.matrix.state import MatrixState
 from mindroom.message_target import MessageTarget
 from mindroom.reactive_triggers import store as trigger_store_module
@@ -66,6 +69,7 @@ from mindroom.tools.triggers import triggers_tools
 from mindroom.tools.triggers import triggers_tools as module_triggers_tools
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.matrix_state_helpers import save_matrix_state
+from tests.polls.conftest import admit_live, wire_event
 from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
 from tests.support.common import loop_runs_while_blocked
 from tests.support.delivery import make_thread_reply_lookup
@@ -74,6 +78,8 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from pathlib import Path
 
+    from mindroom.event_journal.store import EventJournalStore
+    from mindroom.matrix.conversation_hydration import ConversationHydrator
     from mindroom.reactive_triggers.models import DisabledReason
 
 pytestmark = pytest.mark.usefixtures("enforce_turn_authorization")
@@ -1182,6 +1188,38 @@ async def test_watch_room_initial_cursor_clamps_older_journal_head_and_logs_read
     assert fail_cursor is not None
     assert fail_cursor.created_ts >= before_fail_ms
     assert fail_cursor.logical_event_id == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event_type", POLL_START_EVENT_TYPES)
+async def test_watch_room_initial_cursor_ignores_future_poll_start(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+    event_type: str,
+) -> None:
+    """A poll's skewed timestamp must not make a watch skip later eligible text."""
+    _record_rooms(tmp_path)
+    room_id = "!lobby:example.org"
+    store = journal_store.principal("watcher")
+    reader = ConversationReader(store=store, hydrator=cast("ConversationHydrator", MagicMock()))
+    text_ts = int(time.time() * 1000) + 30_000
+    poll_ts = text_ts + 30_000
+    poll = PollStart("Lunch?", (PollAnswer("a", "Pizza"), PollAnswer("b", "Soup")), event_type=event_type)
+    await admit_live(
+        store,
+        wire_event("$text", {"msgtype": "m.text", "body": "Hello"}, event_type="m.room.message", ts=text_ts),
+        wire_event("$poll", build_poll_start_content(poll), event_type=event_type, ts=poll_ts),
+        room_id=room_id,
+        self_sender="@watcher:example.org",
+    )
+    assert await reader.latest_room_cursor(room_id) == ConversationCursor(poll_ts, "$poll")
+
+    with tool_runtime_context(_context(tmp_path, conversation_reader=reader)):
+        result = _payload(await TriggersTools().triggers_write(action="watch_room", prompt="Watch", trigger_id="watch"))
+
+    assert result["status"] == "ok", result
+    cursor = ReactiveTriggerStore(_runtime_paths(tmp_path)).get_room_cursor("watch")
+    assert cursor == RoomCursor(created_ts=text_ts, logical_event_id="$text")
 
 
 @pytest.mark.asyncio

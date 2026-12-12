@@ -18156,6 +18156,7 @@ depends_on = [
     "mindroom.reactive_triggers.monty_check",
     "mindroom.custom_tools.attachment_helpers",
     "mindroom.entity_resolution",
+    "mindroom.matrix.event_types",
     "mindroom.matrix.room_reconciliation",
     "mindroom.matrix.state",
     "mindroom.event_sources",
