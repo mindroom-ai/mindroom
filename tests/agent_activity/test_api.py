@@ -309,6 +309,9 @@ async def test_native_tool_categories_and_refused_write_in_audit(
     async def plugin() -> str:
         return '{"status":"error","tool":"matrix_api"}'
 
+    async def plugin_document() -> str:
+        return '{"error":"a field in the document"}'
+
     assert native_write is not None
     assert mixed is not None
     assert refused is not None
@@ -319,24 +322,31 @@ async def test_native_tool_categories_and_refused_write_in_audit(
         (mixed, {"action": "send", "message": "test"}),
         (refused, {"action": "send_event", "room_id": _NONMEMBER, "event_type": "m.room.message", "content": {}}),
         (replace(adapt_callable(plugin), registered_toolkit="example_plugin"), {}),
+        (native_write, {"action": "edit_issue", "repo_name": "example/repo", "issue_number": 2}),
+        (replace(adapt_callable(plugin_document), registered_toolkit="example_plugin"), {}),
     )
     create_issue.assert_called_once_with(title="Notes")
+    github_client.get_repo.assert_called_once_with("example/repo")
     assert json.loads(str(results[3].value))["status"] == "error"
+    assert json.loads(str(results[5].value)) == {"error": "Provide a title or body to update issue #2."}
     writes = audit.get(category="external_write").json()["items"]
-    assert {item["tool_name"]: item["status"] for item in writes} == {
-        "github_write_issues": "completed",
-        "matrix_message": "completed",
-        "matrix_api_write": "failed",
+    assert {(item["tool_name"], item["status"]) for item in writes} == {
+        ("github_write_issues", "completed"),
+        ("github_write_issues", "failed"),
+        ("matrix_message", "completed"),
+        ("matrix_api_write", "failed"),
     }
     reads = audit.get(category="tool_call").json()["items"]
     assert {item["tool_name"]: item["status"] for item in reads} == {
         "matrix_message": "completed",
         "plugin": "completed",
+        "plugin_document": "completed",
     }
-    failed = next(item for item in writes if item["tool_name"] == "matrix_api_write")
-    detail = audit.get(f"/{failed['action_id']}").json()
-    assert detail["redacted_error_preview"] == "Tool reported an error"
-    assert detail["redacted_result_preview"] is None
+    for item in writes:
+        if item["status"] == "failed":
+            detail = audit.get(f"/{item['action_id']}").json()
+            assert detail["redacted_error_preview"] == "Tool reported an error"
+            assert detail["redacted_result_preview"] is None
 
 
 def test_both_transports_admit_only_client_sessions_and_never_cache(audit: AuditAPI) -> None:

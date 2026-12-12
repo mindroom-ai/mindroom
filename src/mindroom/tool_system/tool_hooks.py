@@ -720,22 +720,24 @@ class _ToolBridgeTiming:
 
 
 def _native_tool_reported_error(function: ToolFunction, result: object) -> bool:
-    """Recognize the native tool/status JSON envelope, not arbitrary plugin output."""
-    if function.registered_toolkit is None:
+    """Recognize native failure envelopes without interpreting arbitrary plugin output."""
+    toolkit = function.registered_toolkit
+    if toolkit is None:
         return False
+    is_github = toolkit == "github"
     if isinstance(result, str):
-        if '"status"' not in result or '"error"' not in result:
+        if '"error"' not in result or (not is_github and '"status"' not in result):
             return False
         try:
             result = json.loads(result)
         except (ValueError, RecursionError):
             return False
-    return (
-        isinstance(result, dict)
-        and result.get("status") == "error"
-        and isinstance(result.get("tool"), str)
-        and function.registered_toolkit in builtin_tool_registry().entries
-    )
+    if not isinstance(result, dict):
+        return False
+    # GitHub's read and write functions reserve the singleton error object for failures.
+    github_error = is_github and result.keys() == {"error"} and isinstance(result["error"], str)
+    status_error = result.get("status") == "error" and isinstance(result.get("tool"), str)
+    return (github_error or status_error) and toolkit in builtin_tool_registry().entries
 
 
 def _record_activity_answer(
