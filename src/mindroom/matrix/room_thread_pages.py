@@ -278,6 +278,7 @@ def is_standalone_thread_root(client: nio.AsyncClient, room_id: str, event: nio.
         client,
         source,
         sender=event.sender,
+        event_type="m.room.message",
         event_id=event.event_id,
         room_id=room_id,
     )

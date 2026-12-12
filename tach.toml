@@ -4910,6 +4910,7 @@ path = "mindroom.custom_tools.room_read_history"
 depends_on = [
     "mindroom.logging_config",
     "mindroom.matrix.event_info",
+    "mindroom.matrix.event_types",
     "mindroom.matrix.conversation_hydration",
     "mindroom.matrix.history_visibility",
     "mindroom.matrix.thread_forks",
@@ -5121,6 +5122,7 @@ depends_on = [
     "mindroom.matrix.client_delivery",
     "mindroom.matrix.client_visible_messages",
     "mindroom.matrix.conversation_reads",
+    "mindroom.matrix.event_types",
     "mindroom.matrix.guarded_rooms",
     "mindroom.matrix.inline_media",
     "mindroom.matrix.mentions",

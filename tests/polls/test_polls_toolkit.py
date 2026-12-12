@@ -17,7 +17,9 @@ from nio.responses import RoomEventRelationsResponse
 
 from mindroom.constants import ACTING_REQUESTER_KEY
 from mindroom.custom_tools import polls as polls_module
+from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.custom_tools.polls import PollsTools
+from mindroom.custom_tools.room_read_history import read_room_history_window
 from mindroom.matrix.client_visible_messages import RawRoomEventResponse
 from mindroom.matrix.event_types import STABLE_POLL_START_TYPE, UNSTABLE_POLL_END_TYPE, UNSTABLE_POLL_RESPONSE_TYPE
 from mindroom.matrix.polls import (
@@ -29,6 +31,8 @@ from mindroom.matrix.polls import (
 )
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from tests.polls.conftest import wire_event
+from tests.support.delivery import serve_conversation_reader
+from tests.support.turn_mocks import make_visible_message
 from tests.test_matrix_message_tool import _make_context
 
 if TYPE_CHECKING:
@@ -324,8 +328,7 @@ async def test_edit_fails_with_existing_activity(room: _Room, unreadable: bool) 
     assert not room.sent
 
 
-async def test_history_window_on_root_and_relations(room: _Room) -> None:
-    """A joined-only window filters a hidden vote even if this agent can decrypt it."""
+def _restrict_history(room: _Room) -> None:
     room.additional_state = [
         {
             "type": "m.room.history_visibility",
@@ -335,6 +338,11 @@ async def test_history_window_on_root_and_relations(room: _Room) -> None:
         },
         {"type": "m.room.member", "state_key": _ALICE, "origin_server_ts": 9, "content": {"membership": "join"}},
     ]
+
+
+async def test_history_window_on_root_and_relations(room: _Room) -> None:
+    """A joined-only window filters a hidden vote even if this agent can decrypt it."""
+    _restrict_history(room)
     room.root["origin_server_ts"] = 8
     denied = await room.run("get")
     assert denied["status"] == "error"
@@ -356,6 +364,56 @@ async def test_history_window_on_root_and_relations(room: _Room) -> None:
     assert not result["complete"]
     assert (await room.run("close"))["status"] == "error"
     assert not room.sent
+
+
+async def test_matrix_message_read_does_not_advertise_poll_edits(room: _Room) -> None:
+    """An agent-authored poll is visible but not editable as a text message."""
+    poll = make_visible_message(event_id=_POLL, sender=room.bot, content=room.root["content"], timestamp=10)
+    serve_conversation_reader(room.context.conversation_reader, [poll])
+    with tool_runtime_context(room.context):
+        result = json.loads(await MatrixMessageTools().matrix_message(action="read"))
+    [option] = result["edit_options"]
+    assert option["event_id"] == _POLL
+    assert option["can_edit"] is False
+    assert "edit_action" not in option
+
+
+@pytest.mark.parametrize("visibility", ["clear", "decrypted", "hidden", "no-key"])
+async def test_matrix_message_edit_refuses_polls(
+    room: _Room,
+    visibility: Literal["clear", "decrypted", "hidden", "no-key"],
+) -> None:
+    """Only a readable poll reveals that it needs the dedicated edit tool."""
+    _restrict_history(room)
+    if visibility == "hidden":
+        room.root["origin_server_ts"] = 8
+    if visibility != "clear":
+        room.root = room.encrypt(room.root, with_key=visibility != "no-key")
+    with tool_runtime_context(room.context):
+        result = json.loads(await MatrixMessageTools().matrix_message(action="edit", event_id=_POLL, message="Dinner?"))
+    assert result["status"] == "error"
+    assert result["message"] == (
+        'Use polls(action="edit") to edit a poll.'
+        if visibility in ("clear", "decrypted")
+        else "Target event is unavailable."
+    )
+    assert not room.sent
+
+
+async def test_edited_poll_root_is_visible_in_joined_history(room: _Room, draft: PollStart) -> None:
+    """A visible native poll can prove the original content of its edited thread root."""
+    _restrict_history(room)
+    window = await read_room_history_window(room.context, room.context.room_id)
+    assert not window.is_unrestricted
+    poll = make_visible_message(event_id=_POLL, sender=room.bot, content=room.root["content"], timestamp=10)
+    poll.apply_edit(
+        body="",
+        timestamp=12,
+        latest_event_id="$edit",
+        content=build_poll_start_content(replace(draft, question="Dinner?")),
+    )
+    assert await window.allows_thread(_POLL, [poll])
+    assert room.reads == ["state", "root"]
 
 
 async def test_relation_ceiling_refuses_writes(room: _Room, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -563,7 +563,7 @@
         "polls"
       ],
       "helper_text": null,
-      "icon": "FaChartBar",
+      "icon": "LayoutList",
       "icon_color": null,
       "name": "polls",
       "requires_conversation": false,

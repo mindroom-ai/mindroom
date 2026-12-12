@@ -291,6 +291,9 @@ def _projected_event(
     """
     if kind not in _PROJECTED_KINDS:
         return None
+    event_type = event.source.get("type")
+    if not isinstance(event_type, str):
+        return None
     content = event.source.get("content")
     content = content if isinstance(content, dict) else {}
     # _ingested_kind checked the redaction target. Room version 11 moved `redacts` into
@@ -307,8 +310,9 @@ def _projected_event(
         replaces_event_id=None,
         redacts_event_id=redacts,
         transaction_id=event.transaction_id,
+        event_type=event_type,
     )
-    if (event_type := event.source.get("type")) in POLL_START_EVENT_TYPES:
+    if event_type in POLL_START_EVENT_TYPES:
         # Preserve wire content in content_json. The visible read renders the structured poll body.
         return projected if parse_poll_start_event_content(content, event_type) else None
     if is_transport_progress_revision(projected, self_sender=self_sender):

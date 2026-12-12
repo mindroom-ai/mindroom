@@ -296,11 +296,11 @@ def _projected_from_event(room_id: str, event: nio.Event, *, self_sender: str) -
     live admission, because a cold read fetches the whole relation tree and
     would otherwise reinstall every progress edit the live path just declined.
     """
-    if not is_timeline_event(event.source):
+    event_type = event.source.get("type")
+    if not isinstance(event_type, str) or not is_timeline_event(event.source):
         return None
     content = event.source.get("content")
     content = content if isinstance(content, dict) else {}
-    event_type = event.source.get("type")
     if event_type not in POLL_START_EVENT_TYPES and has_agent_username(event.sender):
         # A fetch stores what sync stores: an agent's reply with its tool markers in its text.
         content = tool_markers_in_text(content)
@@ -316,6 +316,7 @@ def _projected_from_event(room_id: str, event: nio.Event, *, self_sender: str) -
             replaces_event_id=None,
             redacts_event_id=redacts,
             transaction_id=event.transaction_id,
+            event_type=event_type,
         )
     if not content or event_type not in ("m.room.message", *POLL_START_EVENT_TYPES):
         return None
@@ -329,6 +330,7 @@ def _projected_from_event(room_id: str, event: nio.Event, *, self_sender: str) -
         replaces_event_id=replacement_target(content),
         redacts_event_id=None,
         transaction_id=event.transaction_id,
+        event_type=event_type,
     )
     if event_type in POLL_START_EVENT_TYPES:
         return projected if parse_poll_start_event_content(content, event_type) else None
@@ -517,10 +519,19 @@ class _Revision:
     """The revision of a logical message that is currently on the server."""
 
     event_id: str
+    event_type: str
     origin_server_ts: int
     sender: str
     transaction_id: str | None
     content: Mapping[str, object]
+
+
+def _is_replacement_of(relation: ProjectedEvent, original: ProjectedEvent) -> bool:
+    return (
+        relation.replaces_event_id == original.event_id
+        and relation.sender == original.sender
+        and relation.event_type == original.event_type
+    )
 
 
 def _reduce_current_revision(
@@ -534,9 +545,7 @@ def _reduce_current_revision(
     """
     winner = original
     for relation in relations:
-        if relation.replaces_event_id != original.event_id:
-            continue
-        if relation.sender != original.sender:
+        if not _is_replacement_of(relation, original):
             continue
         if not is_newer_revision(
             (relation.origin_server_ts, relation.event_id),
@@ -551,6 +560,7 @@ def _reduce_current_revision(
     }
     return _Revision(
         event_id=winner.event_id,
+        event_type=winner.event_type,
         origin_server_ts=winner.origin_server_ts,
         sender=winner.sender,
         transaction_id=winner.transaction_id,
@@ -559,10 +569,8 @@ def _reduce_current_revision(
 
 
 def _edited_by_sender(original: ProjectedEvent, relations: Sequence[ProjectedEvent]) -> bool:
-    """Return whether the relations hold an edit of one message by its own sender."""
-    return any(
-        relation.replaces_event_id == original.event_id and relation.sender == original.sender for relation in relations
-    )
+    """Return whether the relations hold an eligible edit of one message by its sender."""
+    return any(_is_replacement_of(relation, original) for relation in relations)
 
 
 @dataclass
@@ -1390,7 +1398,7 @@ class ConversationHydrator:
                         complete = False
                     else:
                         projected = _projected_from_event(room_id, readable, self_sender=self.self_sender)
-                        if projected is not None and edit_event_type in (None, readable.source.get("type")):
+                        if projected is not None and edit_event_type in (None, projected.event_type):
                             events.append(projected)
                             if _is_logical_message(projected):
                                 admitted += 1
@@ -1573,7 +1581,7 @@ class ConversationHydrator:
             window_messages=None,
             unreadable=unreadable,
             edits_only=True,
-            edit_event_type=readable_original.source["type"],
+            edit_event_type=projected.event_type,
         )
         revision = _reduce_current_revision(projected, relations.events)
         content = await self._resolved_content(revision.event_id, revision.sender, revision.content)
@@ -1606,6 +1614,7 @@ class ConversationHydrator:
         return await self.store.install_refetched_revision(
             request,
             revision_event_id=revision.event_id,
+            revision_event_type=revision.event_type,
             revision_ts=revision.origin_server_ts,
             revision_sender=revision.sender,
             revision_transaction_id=revision.transaction_id,

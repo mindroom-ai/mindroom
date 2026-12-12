@@ -457,6 +457,7 @@ class HydrationView(_MembershipEpochView, _HydrationMarkerView):
         revision_event_id: str,
         revision_ts: int,
         revision_sender: str,
+        revision_event_type: str = "m.room.message",
         revision_transaction_id: str | None = None,
         content: Mapping[str, object],
     ) -> int | None:
@@ -465,6 +466,7 @@ class HydrationView(_MembershipEpochView, _HydrationMarkerView):
             projection.install_refetched_revision,
             request,
             revision_event_id=revision_event_id,
+            revision_event_type=revision_event_type,
             revision_ts=revision_ts,
             revision_sender=revision_sender,
             revision_transaction_id=revision_transaction_id,

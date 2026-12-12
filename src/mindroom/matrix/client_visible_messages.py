@@ -376,8 +376,11 @@ async def _bundled_replacement_body(
 ) -> str | None:
     """Return one canonical bundled replacement body using runtime-derived sender trust."""
     trusted_sender_ids = _resolved_trusted_sender_ids(config, runtime_paths, trusted_sender_ids)
+    event_type = event_source.get("type")
+    if not isinstance(event_type, str):
+        return None
     for candidate in bundled_replacement_candidates(event_source):
-        if candidate.get("type") in POLL_START_EVENT_TYPES or (
+        if candidate.get("type") != event_type or (
             allows_timestamp is not None and not await allows_timestamp(candidate.get("origin_server_ts"))
         ):
             continue
@@ -450,11 +453,12 @@ def decrypt_bundled_replacement(
     raw_source: Mapping[str, Any],
     *,
     sender: str,
+    event_type: str = "m.room.message",
     event_id: str | None = None,
     room_id: str | None = None,
     poll_root: PollRelationEvent | None = None,
 ) -> tuple[dict[str, Any] | None, bool]:
-    """Return ``(edit_source, unreadable)`` for the newest same-sender bundled ``m.replace`` edit."""
+    """Return ``(edit_source, unreadable)`` for the newest same-sender, same-type bundled edit."""
     for candidate in bundled_replacement_candidates(raw_source):
         if (
             candidate.get("sender") != sender
@@ -465,7 +469,9 @@ def decrypt_bundled_replacement(
         resolved = _decrypt_wire_event_source(client, candidate, room_id)
         if resolved is None:
             return None, True
-        if poll_root is not None or resolved.get("type") in POLL_START_EVENT_TYPES:
+        if resolved.get("type") != event_type:
+            continue
+        if event_type in POLL_START_EVENT_TYPES:
             if (
                 poll_root is not None
                 and (edit := PollRelationEvent.from_source(resolved)) is not None
@@ -497,16 +503,18 @@ def decrypt_event_with_edit(
     if decrypted is None:
         return None
     sender = raw.get("sender")
-    if not isinstance(sender, str):
+    event_type = decrypted.get("type")
+    if not isinstance(sender, str) or not isinstance(event_type, str):
         return decrypted, None
     event_id = decrypted.get("event_id") or raw.get("event_id")
     edit, unreadable = decrypt_bundled_replacement(
         client,
         raw,
         sender=sender,
+        event_type=event_type,
         event_id=event_id if isinstance(event_id, str) else None,
         room_id=room_id,
-        poll_root=PollRelationEvent.from_source(decrypted) if decrypted.get("type") in POLL_START_EVENT_TYPES else None,
+        poll_root=PollRelationEvent.from_source(decrypted) if event_type in POLL_START_EVENT_TYPES else None,
     )
     if unreadable:
         return None
@@ -567,7 +575,7 @@ async def thread_root_body_preview(
         ):
             return "[encrypted]"
         event_source, edit = decrypted
-        replacement_source = {"unsigned": {"m.relations": {"m.replace": edit}}} if edit is not None else {}
+        replacement_source = {"type": event_source.get("type"), "unsigned": {"m.relations": {"m.replace": edit}}}
         fallback_body = (event_source.get("content") or {}).get("body", "")
     else:
         event_source = raw_source
@@ -580,6 +588,7 @@ async def thread_root_body_preview(
             client,
             replacement_source,
             sender=event_source["sender"],
+            event_type=start.event_type,
             event_id=poll_id,
             room_id=room_id,
             poll_root=PollRelationEvent.from_source(event_source),

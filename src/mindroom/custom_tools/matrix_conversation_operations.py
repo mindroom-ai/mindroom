@@ -30,6 +30,7 @@ from mindroom.matrix.client_visible_messages import (
     trusted_visible_sender_ids,
 )
 from mindroom.matrix.conversation_reads import complete_thread_history
+from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
 from mindroom.matrix.guarded_rooms import allowed_send
 from mindroom.matrix.inline_media import strip_inline_media_from_content
 from mindroom.matrix.mentions import room_message_formatter
@@ -652,7 +653,7 @@ class MatrixMessageOperations:
                 continue
             event_id = message.event_id
             sender = message.sender
-            can_edit = current_user_id is not None and sender == current_user_id
+            can_edit = not message.is_poll and current_user_id is not None and sender == current_user_id
             option: dict[str, object] = {
                 "event_id": event_id,
                 "sender": sender,
@@ -751,8 +752,14 @@ class MatrixMessageOperations:
         if isinstance(contact_verdict, MatrixMessageOperationResult):
             return contact_verdict
         window = history_window or await read_room_history_window(context, room_id)
-        if not await window.allows_event(event_id):
-            return self._result("error", action="edit", room_id=room_id, message="Target event is unavailable.")
+        target = await window.readable_event_info(event_id)
+        if target is None or target.event_type != "m.room.message":
+            error = (
+                'Use polls(action="edit") to edit a poll.'
+                if target is not None and target.event_type in POLL_START_EVENT_TYPES
+                else "Target event is unavailable."
+            )
+            return self._result("error", action="edit", room_id=room_id, message=error)
         if contact_verdict is not None:
             formatted_text = contact_verdict.text
         content = room_message_formatter(context.client, room_id, context.config, context.runtime_paths)(
