@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from typing import TYPE_CHECKING, Any, Literal
+from uuid import uuid4
 
 from mindroom.agent_activity.recorder import ActivityContext, record_activity
 from mindroom.constants import ORIGINAL_SENDER_KEY, PER_FIRE_THREAD_ROOT_KEY, SKIP_MENTIONS_KEY, SOURCE_KIND_KEY
@@ -124,23 +125,18 @@ async def execute_external_trigger(
     )
 
     def record(matrix_event_id: str | None) -> None:
-        key = payload.event_id or matrix_event_id
-        if key is not None:
-            record_activity(
-                config,
-                runtime_paths,
-                ActivityContext(
-                    snapshot.target.agent,
-                    snapshot.owner_user_id,
-                    room_id,
-                    thread_event_id,
-                    matrix_event_id,
-                ),
-                "external_trigger",
-                (snapshot.uid, key, "delivered" if matrix_event_id else "failed"),
-                "completed" if matrix_event_id else "failed",
-                "External trigger delivery",
-            )
+        # The upstream ID is only unique within a replay window; distinct accepted sends have distinct Matrix IDs.
+        failed = matrix_event_id is None
+        key = (snapshot.uid, "failed", uuid4().hex) if failed else (snapshot.uid, "delivered", matrix_event_id)
+        record_activity(
+            config,
+            runtime_paths,
+            ActivityContext(snapshot.target.agent, snapshot.owner_user_id, room_id, thread_event_id, matrix_event_id),
+            "external_trigger",
+            key,
+            "failed" if failed else "completed",
+            "External trigger delivery",
+        )
 
     if snapshot.target.reopen_on_fire and visible_thread_id is not None:
         try:

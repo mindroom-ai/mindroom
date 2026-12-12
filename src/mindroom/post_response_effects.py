@@ -61,8 +61,8 @@ class PostResponseEffectsDeps:
     add_interactive_buttons: Callable[[str, interactive.InteractiveMetadata], Awaitable[None]] | None = None
     queue_memory_persistence: Callable[[], None] | None = None
     queue_skill_review: Callable[[str], Awaitable[None]] | None = None
-    # Receives the reply's cost: zero when it used no priced model, None when the cost is unknown.
-    notify_response_finished: Callable[[float | None], None] | None = None
+    # Receives the reply's cost (zero for no priced model, None if unknown) and whether it succeeded.
+    notify_response_finished: Callable[[float | None, bool], None] | None = None
     persist_response_event_id: Callable[[str, str], Awaitable[None]] | None = None
     should_queue_thread_summary: Callable[[str, str, int | None], bool] | None = None
     queue_thread_summary: Callable[[str, str, str | None, DeliveredResponse], None] | None = None
@@ -171,7 +171,7 @@ class PostResponseEffectsSupport:
         membership_turn_id: str,
         queue_memory_persistence: Callable[[], None] | None = None,
         queue_skill_review: Callable[[str], Awaitable[None]] | None = None,
-        notify_response_finished: Callable[[float | None], None] | None = None,
+        notify_response_finished: Callable[[float | None, bool], None] | None = None,
         persist_response_event_id: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> PostResponseEffectsDeps:
         """Build the per-response post-effect dependency surface."""
@@ -224,7 +224,7 @@ def _notify_response_finished(
     if deps.notify_response_finished is None:
         return
     try:
-        deps.notify_response_finished(final_delivery_outcome.response_cost_usd)
+        deps.notify_response_finished(final_delivery_outcome.response_cost_usd, outcome.run_succeeded)
     except Exception:
         deps.logger.exception("Failed to notify automations of a finished response", session_id=outcome.session_id)
 

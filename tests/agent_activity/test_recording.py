@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from mindroom.agent_activity.classify import action_id
+from mindroom.agent_activity.models import now_ms
 from mindroom.agent_activity.recorder import AgentActivityRecorder
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.automations.runner import AutomationRunner, _Chain
+from mindroom.automations.steps import Ask
+from mindroom.background_tasks import wait_for_background_tasks
+from mindroom.config.automations import PluginAutomation
 from mindroom.config.generated_agents import GeneratedAgentInfo
 from mindroom.config.main import Config
 from mindroom.custom_tools import matrix_user_writes
@@ -19,10 +24,19 @@ from mindroom.custom_tools.matrix_user_authority import MatrixUserActor
 from mindroom.delegation.records import DelegationMetadata, DelegationRecordOwner
 from mindroom.entity_resolution import persist_offline_entity_accounts
 from mindroom.event_journal import approval_signals
-from mindroom.event_journal.approval_calls import CallKey
+from mindroom.event_journal.approval_calls import ApprovalCall, CallKey, approval_arguments_digest
+from mindroom.event_journal.approval_cards import ApprovalCardReservation
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.projection import ProjectedEvent
+from mindroom.external_triggers import executor as external_executor
+from mindroom.external_triggers.models import ExternalTriggerPayload
+from mindroom.external_triggers.store import ExternalTriggerTarget, TriggerDeliverySnapshot
+from mindroom.final_delivery import Completed, FinalDeliveryOutcome
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
+from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.message_target import MessageTarget
 from mindroom.orchestrator import _MultiAgentOrchestrator
+from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome, apply_post_response_effects
 from mindroom.reactive_triggers import dispatch
 from mindroom.reactive_triggers.models import (
     ReactiveTriggerRecord,
@@ -32,6 +46,8 @@ from mindroom.reactive_triggers.models import (
 )
 from mindroom.reactive_triggers.service import ReactiveTriggerService
 from mindroom.reactive_triggers.store import ReactiveTriggerStore
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
+from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.scheduling import executor as scheduling_executor
 from mindroom.scheduling.executor import ScheduledWorkflowOutcome
 from mindroom.scheduling.tasks import ScheduledWorkflow
@@ -41,9 +57,12 @@ from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.toolkits import adapt_callable
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.agent_activity.helpers import ALICE, ROOM
+from tests.approval_continuation_helpers import approval_continuation
 from tests.authorization_helpers import make_test_tool_runtime_context
+from tests.reply_span_helpers import paused_for_approval
 from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
 from tests.runtime_fixture_helpers import test_runtime_paths as runtime_paths_for
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -120,6 +139,99 @@ async def test_runtime_follows_only_committed_approval_signals_and_drains_on_shu
         assert "notes" in row.redacted_args_preview
         assert "fixture-password" not in row.model_dump_json()
         assert "not part of the preview" not in row.model_dump_json()
+
+
+@pytest.mark.asyncio
+async def test_approval_expired_before_card_ack_has_no_preview_after_redaction(tmp_path: Path) -> None:
+    """An expiry before the request card has an event ID must not leave an unmaskable preview."""
+    paths = runtime_paths_for(tmp_path)
+    runtime = _MultiAgentOrchestrator(runtime_paths=paths, config=_config(), api_enabled=False)
+    await runtime._bind_event_journal()
+    journal = runtime.event_journal_store()
+    store = runtime.embedded_runtime().activity_store
+    assert store is not None
+    agent = journal.principal("helper@alice")
+    router = journal.principal("router@shared")
+    shown = Mock()
+    journal.approval_signals.follow_shown_cards(shown)
+    arguments = {"path": "fixture-approval-preview"}
+    continuation = approval_continuation(
+        entity_name="helper",
+        room_id=ROOM,
+        requester_id=ALICE,
+        runtime_generation="runtime-a",
+        state="waiting",
+        calls=(
+            ApprovalCall(
+                tool_call_id="call",
+                tool_name="read_notes",
+                invoking_agent="helper",
+                expires_at_ns=1,
+                human_approval_required=True,
+                arguments_digest=approval_arguments_digest(arguments),
+            ),
+        ),
+    )
+    stamp = now_ms()
+    try:
+        await agent.admit(
+            InboundEvent("$source", ROOM, "$thread", EventKind.MESSAGE, EventClass.ACTIONABLE, ALICE, stamp, {}),
+            ProjectedEvent("$source", ROOM, "$thread", ALICE, stamp, {"body": "Read notes"}, None, None),
+        )
+        assert await paused_for_approval(agent, continuation) is not None
+        assert await router.approvals.reserve_reply_cards(
+            continuation_principal_id="helper@alice",
+            continuation_id=continuation.approval_id,
+            expected_generation=0,
+            cards=(
+                ApprovalCardReservation(
+                    delivery_id="card",
+                    tool_call_id="call",
+                    event_type="io.mindroom.tool_approval",
+                    approver_user_id=ALICE,
+                    approvable=True,
+                    payload={
+                        "approval_id": "card",
+                        "continuation_id": continuation.approval_id,
+                        "continuation_generation": 0,
+                        "tool_call_id": "call",
+                        "agent_name": "helper",
+                        "requester_id": ALICE,
+                        "tool_name": "read_notes",
+                        "requested_at": datetime.now(UTC).isoformat(),
+                        "status": "pending",
+                        "arguments": arguments,
+                    },
+                ),
+            ),
+        )
+        assert await router.claim_matrix_delivery(delivery_id="card", stage=DeliveryStage.INITIAL)
+        decision = await router.approvals.resolve_approval_call(
+            CallKey(continuation.approval_id, 0, "call"),
+            requested_status="expired",
+            reason=None,
+        )
+        assert decision.recorded
+        await router.acknowledge_matrix_delivery(
+            delivery_id="card",
+            stage=DeliveryStage.INITIAL,
+            event_id="$card",
+            delivered_projections=(),
+        )
+        shown.assert_not_called()
+        await agent.admit(
+            InboundEvent("$redaction", ROOM, None, EventKind.REDACTION, EventClass.ACTIONABLE, ALICE, stamp + 1, {}),
+            ProjectedEvent("$redaction", ROOM, None, ALICE, stamp + 1, {}, None, "$card"),
+        )
+        assert await journal.redacted_event_ids([(ROOM, "$card")]) == {(ROOM, "$card")}
+    finally:
+        await runtime.stop()
+    [row] = await store.read("1", (), 2)
+    assert row.detail.status == "denied"
+    assert row.detail.metadata == {"raw_status": "expired"}
+    assert row.detail.event_id is None
+    assert row.detail.redacted_args_preview is None
+    assert b"fixture-approval-preview" not in store.path.read_bytes()
 
 
 @pytest.mark.asyncio
@@ -207,6 +319,53 @@ async def test_tool_bridge_records_actual_outcomes_and_deduplicates_matrix_user_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("room_id", "thread_id"),
+    [(ROOM, "$same_room_thread"), ("!other:localhost", "$other_room_thread"), (ROOM, None)],
+)
+async def test_matrix_user_sends_record_destination_thread(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    room_id: str,
+    thread_id: str | None,
+) -> None:
+    """Audit references the same destination as the emitted Matrix message, not the invocation thread."""
+    paths, config = runtime_paths_for(tmp_path), _config()
+    persist_offline_entity_accounts(config, paths)
+    client = AsyncMock()
+    context = make_test_tool_runtime_context(
+        agent_name="helper",
+        target=MessageTarget(ROOM, "$invocation_thread", "$invocation_thread", "$request", "session"),
+        requester_id=ALICE,
+        client=client,
+        config=config,
+        runtime_paths=paths,
+        conversation_reader=AsyncMock(),
+        relations=make_relation_lookup(),
+    )
+    monkeypatch.setattr(matrix_user_writes, "_require_unencrypted", AsyncMock())
+    monkeypatch.setattr(matrix_user_writes, "_newest_in_thread", AsyncMock(return_value="$latest"))
+    sender = AsyncMock(return_value=DeliveredMatrixEvent("$sent", {}))
+    monkeypatch.setattr(matrix_user_writes, "send_message_outcome", sender)
+    recorder = AgentActivityRecorder(paths.storage_root)
+    await recorder.start()
+    try:
+        await matrix_user_writes.write_as_person(
+            client,
+            MatrixUserActor("helper", "@mindroom_helper:localhost", ALICE),
+            context,
+            matrix_user_writes.MatrixUserWrite(action="send", room_id=room_id, thread_id=thread_id, message="Hello"),
+        )
+    finally:
+        await recorder.stop()
+    _, sent_room, content = sender.await_args.args
+    assert sent_room == room_id
+    assert content.get("m.relates_to", {}).get("event_id") == thread_id
+    [row] = await recorder.store.read("1", (), 2)
+    assert (row.detail.room_id, row.detail.thread_id, row.detail.event_id) == (room_id, thread_id, "$sent")
+
+
+@pytest.mark.asyncio
 async def test_delegation_owner_projects_start_and_first_committed_terminal_transition(tmp_path: Path) -> None:
     """A replay of the primary record owner cannot change a terminal action."""
     paths, config = runtime_paths_for(tmp_path), _config()
@@ -277,6 +436,108 @@ async def test_record_schedules_on_settlement_and_not_on_retry(tmp_path: Path, m
     assert all(row.category == "schedule" and row.agent_name == "helper" for row in rows)
     assert next(row.event_id for row in rows if row.status == "completed") == "$trigger"
     assert all("Fixture" not in row.model_dump_json() for row in rows)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("response_ok", "follow_up"), [(False, False), (True, True), (True, False)])
+async def test_automation_records_agent_outcome_and_follow_up_post_failure(
+    tmp_path: Path,
+    *,
+    response_ok: bool,
+    follow_up: bool,
+) -> None:
+    """Carry the finished response to the runner; a requested follow-up that cannot post also fails the step."""
+    paths, config = runtime_paths_for(tmp_path), _config()
+    sender = AsyncMock(side_effect=["$prompt", None])
+    bot = Mock(client=None, hook_context=Mock(send_message=sender))
+    runner = AutomationRunner(paths, lambda: config, lambda _name: bot, lambda _name: None, AgentReplyMembershipIndex())
+    budgets = Mock()
+    locked = LockedTurns(Mock(runtime=Mock(orchestrator=Mock(automations=runner, budgets=budgets))))
+    chain = _Chain("helper:check", ("helper", None), None, PluginAutomation(name="check", cron="0 0 * * *"), ROOM)
+    ask = Ask(
+        "Review notes",
+        new_thread=False,
+        then=Mock(return_value=Ask("Check another note", new_thread=False)) if follow_up else None,
+    )
+    recorder = AgentActivityRecorder(paths.storage_root)
+    await recorder.start()
+    try:
+        assert await runner._post(config, bot, chain, "$thread", ask, timedelta(0))
+        await apply_post_response_effects(
+            FinalDeliveryOutcome(Completed()),
+            ResponseOutcome(run_succeeded=response_ok),
+            PostResponseEffectsDeps(
+                logger=Mock(),
+                notify_response_finished=locked.response_finished_notifier(("$prompt",), ALICE, None),
+            ),
+        )
+        assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS)
+    finally:
+        await recorder.stop()
+    assert sender.await_count == (2 if follow_up else 1)
+    budgets.response_finished.assert_called_once()
+    [row] = await recorder.store.read("1", (), 2)
+    expected = "completed" if response_ok and not follow_up else "failed"
+    assert (row.detail.source_kind, row.detail.event_id, row.detail.status) == ("automation", "$prompt", expected)
+
+
+@pytest.mark.asyncio
+async def test_external_trigger_audit_distinguishes_deliveries_that_reuse_upstream_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The same upstream ID can be accepted again without replacing either delivery or collapsing failed sends."""
+    paths, config = runtime_paths_for(tmp_path), _config()
+    persist_offline_entity_accounts(config, paths)
+    snapshot = TriggerDeliverySnapshot(
+        trigger_id="test-delivery",
+        uid="test-uid",
+        version=1,
+        auth_epoch=1,
+        config_generation=1,
+        enabled=True,
+        description="Fixture",
+        owner_user_id=ALICE,
+        created_by_agent_name="helper",
+        created_in_room_id=ROOM,
+        target=ExternalTriggerTarget(room_id=ROOM, agent="helper"),
+        resolved_room_id=ROOM,
+        auth="ed25519",
+        key_id=None,
+        public_key=None,
+        public_key_fingerprint=None,
+        capability_token_hash=None,
+        delivery_mode="reusable",
+        allowed_kinds=("test.delivery",),
+        replay_window_seconds=30,
+        max_body_bytes=4096,
+        replay_scope="test-uid:1",
+    )
+    payload = ExternalTriggerPayload(kind="test.delivery", message="Fixture delivery", event_id="upstream")
+    outcome = [DeliveredMatrixEvent("$first", {}), None, None, DeliveredMatrixEvent("$second", {})]
+    monkeypatch.setattr(external_executor, "send_matrix_message", AsyncMock(side_effect=outcome))
+    recorder = AgentActivityRecorder(paths.storage_root)
+    await recorder.start()
+    try:
+        delivered = [
+            await external_executor.execute_external_trigger(
+                client=AsyncMock(),
+                snapshot=snapshot,
+                payload=payload,
+                config=config,
+                runtime_paths=paths,
+                conversation_reader=AsyncMock(),
+            )
+            for _ in outcome
+        ]
+    finally:
+        await recorder.stop()
+    assert delivered == ["$first", None, None, "$second"]
+    rows = [row.detail for row in await recorder.store.read("1", (), 5)]
+    assert len(rows) == 4
+    assert len({row.action_id for row in rows}) == 4
+    assert {row.event_id for row in rows if row.status == "completed"} == {"$first", "$second"}
+    assert [row.event_id for row in rows if row.status == "failed"] == [None, None]
 
 
 @pytest.mark.asyncio

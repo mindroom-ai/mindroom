@@ -238,7 +238,7 @@ class LockedTurns:
         source_event_ids: Sequence[str],
         requester_id: str | None,
         started_at: datetime | None,
-    ) -> Callable[[float | None], None]:
+    ) -> Callable[[float | None, bool], None]:
         """Return the callback that lets automations verify their runs and budgets add the reply's cost.
 
         ``requester_id`` is the requester the turn ran for, which its stored run names and whose spend the cost adds to.
@@ -246,9 +246,9 @@ class LockedTurns:
         """
         orchestrator = self.deps.runtime.orchestrator
 
-        def notify(cost_usd: float | None) -> None:
+        def notify(cost_usd: float | None, succeeded: bool) -> None:
             try:
-                orchestrator.automations.response_finished(source_event_ids)
+                orchestrator.automations.response_finished(source_event_ids, succeeded=succeeded)
             finally:
                 orchestrator.budgets.response_finished(requester_id, cost_usd, started_at)
 

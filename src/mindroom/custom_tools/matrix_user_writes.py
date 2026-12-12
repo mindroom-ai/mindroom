@@ -207,7 +207,7 @@ async def write_as_person(
                 actor.agent_name,
                 actor.person_user_id,
                 written.room_id,
-                turn.target.resolved_thread_id if turn.target.room_id == written.room_id else None,
+                write.thread_id if write.action == "send" else None,
                 written.event_id or write.event_id,
                 (turn.transport_agent_name,) if turn.transport_agent_name else (),
             ),

@@ -29,6 +29,9 @@ from mindroom.config.personal_agents import PersonalAgentRoster, PersonalAgentRo
 from mindroom.constants import ROUTER_AGENT_NAME, resolve_runtime_paths
 from mindroom.custom_tools import matrix_api, matrix_message
 from mindroom.custom_tools.github import GithubTools
+from mindroom.custom_tools.google_calendar import GoogleCalendarTools
+from mindroom.custom_tools.google_docs import GoogleDocsTools
+from mindroom.custom_tools.google_drive import GoogleDriveTools
 from mindroom.entity_resolution import current_entity_id, persist_offline_entity_accounts
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.matrix.history_visibility import RoomHistory, read_room_history
@@ -347,6 +350,38 @@ async def test_native_tool_categories_and_refused_write_in_audit(
             detail = audit.get(f"/{item['action_id']}").json()
             assert detail["redacted_error_preview"] == "Tool reported an error"
             assert detail["redacted_result_preview"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("toolkit", "provider", "arguments"),
+    [
+        ("google_drive", GoogleDriveTools, {"action": "upload"}),
+        ("google_calendar", GoogleCalendarTools, {"action": "add_attendees"}),
+        ("google_docs", GoogleDocsTools, {"action": "insert_text"}),
+    ],
+)
+async def test_native_google_write_refusals_are_audit_failures(
+    audit: AuditAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    toolkit: str,
+    provider: type[GoogleDriveTools | GoogleCalendarTools | GoogleDocsTools],
+    arguments: dict[str, object],
+) -> None:
+    """Tool-specific validation errors are recorded without leaking the error object."""
+    native = provider(runtime_paths=audit.paths, credentials_manager=MagicMock())
+    monkeypatch.setattr(native, "_ensure_structured_auth", MagicMock(return_value=None))
+    if isinstance(native, GoogleDriveTools):
+        monkeypatch.setattr(native, "_write_scope_upgrade_result", MagicMock(return_value=None))
+    function = toolkit_function(native, f"{toolkit}_write", registered=toolkit)
+    assert function is not None
+    [result] = await _run_audited_calls(audit, (function, arguments))
+    assert result.status == "ok", result.failure_text
+    assert set(json.loads(str(result.value))) == {"error"}
+    [item] = audit.get(category="external_write", status="failed").json()["items"]
+    detail = audit.get(f"/{item['action_id']}").json()
+    assert detail["redacted_error_preview"] == "Tool reported an error"
+    assert detail["redacted_result_preview"] is None
 
 
 def test_both_transports_admit_only_client_sessions_and_never_cache(audit: AuditAPI) -> None:

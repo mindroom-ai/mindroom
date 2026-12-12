@@ -245,11 +245,11 @@ class AutomationRunner:
         """Stop the schedule loop; prompts already posted keep their state until the process exits."""
         await self._loop.stop()
 
-    def response_finished(self, source_event_ids: Sequence[str]) -> None:
+    def response_finished(self, source_event_ids: Sequence[str], *, succeeded: bool) -> None:
         """Continue an automation once the response its prompt started is final."""
         for event_id in source_event_ids:
             if (pending := self._pending.pop(event_id, None)) is not None:
-                self._continue(pending, timed_out=False)
+                self._continue(pending, succeeded=succeeded, timed_out=False)
 
     async def _tick(self, now: datetime) -> None:
         """Fire every automation that is due at ``now`` and continue prompts whose run never reported back."""
@@ -281,10 +281,13 @@ class AutomationRunner:
         for event_id, pending in list(self._pending.items()):
             if pending.deadline <= now:
                 del self._pending[event_id]
-                self._continue(pending, timed_out=True)
+                self._continue(pending, succeeded=False, timed_out=True)
 
-    def _continue(self, pending: _PendingRun, *, timed_out: bool) -> None:
-        create_background_task(self._advance(pending, timed_out), name=f"automation_step:{pending.chain.key}")
+    def _continue(self, pending: _PendingRun, *, succeeded: bool, timed_out: bool) -> None:
+        create_background_task(
+            self._advance(pending, succeeded=succeeded, timed_out=timed_out),
+            name=f"automation_step:{pending.chain.key}",
+        )
 
     def _release(self, instance: _Instance) -> None:
         self._active.discard(instance)
@@ -387,18 +390,21 @@ class AutomationRunner:
             if not posted:
                 self._release(instance)
 
-    async def _advance(self, pending: _PendingRun, timed_out: bool) -> None:
+    async def _advance(self, pending: _PendingRun, *, succeeded: bool, timed_out: bool) -> None:
         """Run the continuation of a prompt whose run ended, then post its next prompt or its notice."""
         chain = pending.chain
         posted = False
         config = None
-        failed = timed_out
+        failed = not succeeded
         try:
             config = self.config_provider()
-            bot = self.bot_provider(chain.agent_name)
-            if pending.ask.then is None or bot is None:
+            if pending.ask.then is None:
                 return
-            if chain.uses_personal_default and not await self._can_continue_in_personal_room(config, bot, chain):
+            bot = self.bot_provider(chain.agent_name)
+            if bot is None or (
+                chain.uses_personal_default and not await self._can_continue_in_personal_room(config, bot, chain)
+            ):
+                failed = True
                 return
             name = chain.settings.name
             try:
@@ -422,6 +428,7 @@ class AutomationRunner:
                     await self._tag_thread(bot, chain, thread_id, RESOLVED_THREAD_TAG)
                 return
             posted = await self._post(config, bot, chain, pending.thread_id, step, timedelta(0))
+            failed = failed or not posted
         except BaseException:
             failed = True
             raise

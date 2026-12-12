@@ -1810,7 +1810,8 @@ class _MultiAgentOrchestrator:
             "Tool approval requested" if pending else "Tool approval decided",
             tool_name=tool,
             timestamp_ms=int(timestamp.timestamp() * 1000),
-            arguments=arguments if isinstance(arguments, dict) else None,
+            # An expiry can beat the initial Matrix ACK, and a decided card won't emit ShownCard on that ACK.
+            arguments=arguments if card.card_event_id and isinstance(arguments, dict) else None,
             render_arguments=tool_args_chat_preview,
             raw_status="pending_approval" if pending else card.status,
         )

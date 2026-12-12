@@ -719,14 +719,32 @@ class _ToolBridgeTiming:
         )
 
 
+# These write functions reserve a singleton {"error": <text>} for failures, instead of a tool/status envelope.
+_ERROR_OBJECT_WRITERS = frozenset(
+    {
+        ("google_calendar", "google_calendar_write"),
+        ("google_docs", "google_docs_write"),
+        ("google_drive", "google_drive_write"),
+        ("google_sheets", "google_sheets_write"),
+        ("google_tasks", "google_tasks_write"),
+        ("gmail", "gmail_draft"),
+        ("gmail", "gmail_send"),
+        ("gmail", "gmail_send_to_self"),
+        ("gmail", "gmail_manage"),
+        ("gmail", "gmail_filters"),
+    },
+)
+
+
 def _native_tool_reported_error(function: ToolFunction, result: object) -> bool:
     """Recognize native failure envelopes without interpreting arbitrary plugin output."""
     toolkit = function.registered_toolkit
     if toolkit is None:
         return False
-    is_github = toolkit == "github"
+    # GitHub's existing contract applies to both its reads and writes.
+    uses_error_object = toolkit == "github" or (toolkit, function.name) in _ERROR_OBJECT_WRITERS
     if isinstance(result, str):
-        if '"error"' not in result or (not is_github and '"status"' not in result):
+        if '"error"' not in result or (not uses_error_object and '"status"' not in result):
             return False
         try:
             result = json.loads(result)
@@ -734,10 +752,9 @@ def _native_tool_reported_error(function: ToolFunction, result: object) -> bool:
             return False
     if not isinstance(result, dict):
         return False
-    # GitHub's read and write functions reserve the singleton error object for failures.
-    github_error = is_github and result.keys() == {"error"} and isinstance(result["error"], str)
+    object_error = uses_error_object and result.keys() == {"error"} and isinstance(result["error"], str)
     status_error = result.get("status") == "error" and isinstance(result.get("tool"), str)
-    return (github_error or status_error) and toolkit in builtin_tool_registry().entries
+    return (object_error or status_error) and toolkit in builtin_tool_registry().entries
 
 
 def _record_activity_answer(
