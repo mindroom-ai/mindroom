@@ -95,6 +95,7 @@ from mindroom.llm.request_context import bind_request_headers
 from mindroom.logging_config import get_logger
 from mindroom.mcp.errors import MCPConnectionError, MCPError
 from mindroom.mcp.toolkit import mcp_server_manager_scope
+from mindroom.memory.runtime import bind_memory, retire_memory
 from mindroom.orchestration.agent_state_migration import (
     agent_state_prerequisites_error,
     migrate_agent_state,
@@ -115,6 +116,7 @@ from mindroom.tool_jobs.detached import DetachedJobTurn, DetachedSessionJobs
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.output_files import tool_workdir
+from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.tool_system.runtime_context import (
     DetachedRequesterContext,
     DetachedToolRuntime,
@@ -516,21 +518,26 @@ async def _requester_context(
 ) -> AsyncIterator[DetachedRequesterContext]:
     requester = identity.requester_id
     assert requester is not None
-    lifetime = HookRegistryState(plugins.hooks).lifetime()
-    authority = DetachedRequesterContext(
-        requester_id=requester,
-        config=validated,
-        runtime_paths=runtime_paths,
-        agent_reply_memberships=AgentReplyMembershipIndex(),
-        config_provider=lambda: validated,
-        budget_monitor=None,
-        plugins=plugins,
-        hooks=HookBindings(registry=lifetime.registry, registry_state=lifetime),
-    )
     try:
-        yield authority
-    finally:
-        lifetime.end()
+        serving = await bind_memory(validated, plugins)
+    except PluginValidationError as exc:
+        raise HeadlessConfigError([str(exc)]) from exc
+    async with AsyncExitStack() as stack:
+        # With no enabled plugins the loader may have returned a view of the primary publisher.
+        if serving.generation.memory is not None and serving.generation.memory is not plugins.generation.memory:
+            stack.push_async_callback(retire_memory, serving.generation)
+        lifetime = HookRegistryState(serving.hooks).lifetime()
+        stack.callback(lifetime.end)
+        yield DetachedRequesterContext(
+            requester_id=requester,
+            config=validated,
+            runtime_paths=runtime_paths,
+            agent_reply_memberships=AgentReplyMembershipIndex(),
+            config_provider=lambda: validated,
+            budget_monitor=None,
+            plugins=serving,
+            hooks=HookBindings(registry=lifetime.registry, registry_state=lifetime),
+        )
 
 
 def _headers_scope(

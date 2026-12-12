@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import threading
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from functools import partial
 from itertools import count
@@ -68,6 +68,7 @@ from mindroom.matrix.rooms import is_dm_room
 from mindroom.matrix.state import update_matrix_state
 from mindroom.mcp_gateway.toolkits import run_toolkit_operation
 from mindroom.mcp_gateway.tools import may_need_approval
+from mindroom.memory.runtime import bind_memory, retire_memory
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration.plugin_http_runtime import bind_room_members
 from mindroom.requester_identity import is_human_requester_id, resolve_human_requester_alias
@@ -75,7 +76,13 @@ from mindroom.room_steward import membership_observers
 from mindroom.runtime_env_policy import COMPUTER_ALLOWED_ORIGINS_ENV
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.invocation import CallResult, ToolCallContext, run_tool_call
-from mindroom.tool_system.plugins import config_plugins, dispose_plugins, prepare_plugins, publish_plugins
+from mindroom.tool_system.plugins import (
+    ConfigPlugins,
+    config_plugins,
+    dispose_plugins,
+    prepare_plugins,
+    publish_plugins,
+)
 from mindroom.tool_system.runtime_context import (
     ToolRuntimeContext,
     custom_event_scope,
@@ -632,9 +639,15 @@ def load_plugin(
     if errors := [*(plugin.error for plugin in generation.skipped), *filter(None, partly)]:
         dispose_plugins(generation)
         raise errors[0]
-    publish_plugins(generation)
-    try:
-        with start_blocking_portal() as portal:
-            yield LoadedPlugin(validated, runtime_paths, portal)
-    finally:
-        publish_plugins(published)
+    with ExitStack() as stack:
+        try:
+            portal = stack.enter_context(start_blocking_portal())
+            plugins = ConfigPlugins.of(generation, validated, runtime_paths)
+            serving = portal.call(bind_memory, validated, plugins)
+            stack.callback(portal.call, retire_memory, serving.generation)
+            publish_plugins(serving.generation)
+        except BaseException:
+            dispose_plugins(generation)
+            raise
+        stack.callback(publish_plugins, published)
+        yield LoadedPlugin(validated, runtime_paths, portal)

@@ -9,6 +9,7 @@ import json
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 
@@ -486,3 +487,47 @@ def rooms_probe_tools() -> type[RoomsProbeTools]:
         "resolved": None,
         "error": "Unknown room '#unknown:localhost'; pass a room ID, alias, or configured room name.",
     }
+
+
+def test_memory_runs_on_portal_and_restores_previous_publisher(tmp_path: Path) -> None:
+    """Nested loads own independent portal loops, even when the inner load fails."""
+    root = tmp_path / "notes"
+    root.mkdir()
+    (root / "mindroom.plugin.json").write_text('{"name":"notes","memory_module":"memory.py"}')
+    (root / "memory.py").write_text("""\
+import asyncio
+from pathlib import Path
+
+async def create_memory_backend(settings, paths):
+    loop = asyncio.get_running_loop()
+    class Backend:
+        async def aclose(self):
+            assert asyncio.get_running_loop() is loop
+            Path(__file__).with_name(settings['name']).touch()
+    return Backend()
+""")
+    config = {"memory": {"backend": "plugin:notes"}}
+    with load_plugin(root, tmp_path / "outer", config=config, settings={"name": "outer"}) as outer:
+        previous = config_plugins(outer.config, outer.runtime_paths).generation
+        assert previous.memory is not None
+        with (
+            patch("mindroom.plugin_testing.LoadedPlugin", side_effect=RuntimeError("setup")),
+            pytest.raises(RuntimeError, match="setup"),
+            load_plugin(root, tmp_path / "inner", config=config, settings={"name": "inner"}),
+        ):
+            pytest.fail("unreachable")
+        assert (root / "inner").exists()
+        assert not (root / "outer").exists()
+        assert config_plugins(outer.config, outer.runtime_paths).generation is previous
+        assert not previous.memory.retired
+        with (
+            patch("mindroom.plugin_testing.start_blocking_portal", side_effect=RuntimeError("portal")),
+            patch("mindroom.plugin_testing.dispose_plugins") as dispose,
+            pytest.raises(RuntimeError, match="portal"),
+            load_plugin(root, tmp_path / "failed", config=config),
+        ):
+            pytest.fail("unreachable")
+        dispose.assert_called_once()
+        assert config_plugins(outer.config, outer.runtime_paths).generation is previous
+    assert (root / "outer").exists()
+    assert previous.memory.retired

@@ -7088,7 +7088,7 @@ depends_on = [
     "mindroom.tool_system.plugin_imports",
     "mindroom.tool_system.plugins",
 ]
-visibility = ["mindroom.orchestrator"]
+visibility = ["mindroom.headless", "mindroom.orchestrator", "mindroom.plugin_testing"]
 
 [[modules]]
 path = "mindroom.memory._policy"
@@ -10162,6 +10162,7 @@ visibility = []
 [[modules]]
 path = "mindroom.plugin_testing"
 depends_on = [
+    "mindroom.memory.runtime",
     "mindroom.api.app_state",
     "mindroom.api.client_sessions",
     "mindroom.api.config_lifecycle",
@@ -21066,6 +21067,8 @@ depends_on = ["mindroom.constants"]
 [[modules]]
 path = "mindroom.headless"
 depends_on = [
+    "mindroom.memory.runtime",
+    "mindroom.tool_system.plugin_imports",
     "mindroom._headless_approvals",
     "mindroom._headless_config",
     "mindroom._headless_gateway",
