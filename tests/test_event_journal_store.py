@@ -6608,11 +6608,10 @@ class TestApprovalContinuations:
         assert claimed is not None
         assert claimed.memory_exposures == (recall,)
         checkpoint = reopened.approvals.checkpoint_memory_exposures
-        assert not await checkpoint(replace(claimed, claim_span_id="other"), (read,))
-        assert not await checkpoint(replace(claimed, generation=claimed.generation + 1), (read,))
-        assert (
-            not await journal_database().principal("agent@bob").approvals.checkpoint_memory_exposures(claimed, (read,))
-        )
+        assert not await checkpoint(replace(claimed, claim_span_id="other"), (read,), "plugin:notes")
+        assert not await checkpoint(replace(claimed, generation=claimed.generation + 1), (read,), "plugin:notes")
+        bob = journal_database().principal("agent@bob")
+        assert not await bob.approvals.checkpoint_memory_exposures(claimed, (read,), "plugin:notes")
         advanced = await advance_continuation(
             reopened,
             "approval-1",
@@ -6623,7 +6622,7 @@ class TestApprovalContinuations:
             memory_exposures=(recall, read, read),
         )
         assert advanced is not None
-        assert not await checkpoint(claimed, (read,))
+        assert not await checkpoint(claimed, (read,), "plugin:notes")
         saved = await journal_database().principal("agent@alice").approvals.approval_continuation("approval-1")
         assert saved is not None
         assert saved.memory_exposures == (recall, read, read)
@@ -6636,6 +6635,7 @@ class TestApprovalContinuations:
         loaded = await alice.approvals.approval_continuation("approval-1")
         assert loaded is not None
         assert loaded.memory_exposures == ()
+        assert loaded.memory_destination is None
 
     async def test_runtime_attachment_ids_survive_reopen_and_chained_pause(
         self,

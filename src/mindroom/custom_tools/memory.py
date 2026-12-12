@@ -59,7 +59,9 @@ def _numbered_rows(results: Sequence[MemoryResult], *, show_mode: bool = False) 
         mid = mem.get("id", "?")
         metadata = mem.get("metadata") if show_mode else None
         search_mode = metadata.get("search_mode") if isinstance(metadata, dict) else None
-        mode_label = f" [{search_mode}]" if search_mode in {"keyword", "semantic"} else ""
+        mode_label = (
+            f" [{search_mode}]" if isinstance(search_mode, str) and search_mode in {"keyword", "semantic"} else ""
+        )
         yield f"{i}. [id={mid}]{mode_label} {mem.get('memory', '')}"
 
 

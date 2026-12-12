@@ -302,6 +302,8 @@ class ApprovalContinuation:
     # Files registered by tools this turn, not incoming attachments or Matrix reply metadata.
     runtime_attachment_ids: tuple[str, ...] = ()
     memory_exposures: tuple[tuple[str, str], ...] = ()
+    # None until FINAL is checkpointed; "none" explicitly forbids a conversation write.
+    memory_destination: str | None = None
     mentioned_agents: tuple[str, ...] = ()
     hook_source: str | None = None
     message_received_depth: int = 0
@@ -374,6 +376,11 @@ def _context(continuation: ApprovalContinuation) -> dict[str, object]:
         "attachment_ids": list(continuation.attachment_ids),
         "runtime_attachment_ids": list(continuation.runtime_attachment_ids),
         **({"memory_exposures": continuation.memory_exposures} if continuation.memory_exposures else {}),
+        **(
+            {"memory_destination": continuation.memory_destination}
+            if continuation.memory_destination is not None
+            else {}
+        ),
         "mentioned_agents": list(continuation.mentioned_agents),
         "hook_source": continuation.hook_source,
         "message_received_depth": continuation.message_received_depth,
@@ -522,13 +529,14 @@ def _from_rows(
         # Handling: absence reads as empty, never inferring access from the paused call's arguments.
         # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_legacy_continuation_has_no_runtime_attachments.
         runtime_attachment_ids=tuple(cast("list[str]", stored.get("runtime_attachment_ids", []))),
-        # LEGACY_COMPAT: Approval continuations without memory references.
-        # Legacy format: context_json has no memory_exposures key.
-        # Last legacy release: v2026.12.387, newest when written; the first release with this change stores
-        #   nonempty snapshots as ordered selector/token pairs.
-        # Handling: absence reads as empty, never inferring contributions from history or tool traces.
+        # LEGACY_COMPAT: Approval continuations without a memory checkpoint.
+        # Legacy format: context_json has no memory_exposures or memory_destination key.
+        # Last legacy release: v2026.12.390, newest when written; the first release with this change stores
+        #   ordered selector/token pairs and the intended conversation destination before FINAL.
+        # Handling: missing references read as empty; an uncheckpointed FINAL retains live destination selection.
         # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_legacy_continuation_has_no_memory_exposures.
         memory_exposures=tuple((str(backend), str(token)) for backend, token in stored.get("memory_exposures", ())),
+        memory_destination=cast("str | None", stored.get("memory_destination")),
         mentioned_agents=tuple(cast("list[str]", stored["mentioned_agents"])),
         hook_source=cast("str | None", stored["hook_source"]),
         message_received_depth=int(stored["message_received_depth"]),
@@ -733,8 +741,9 @@ def checkpoint_memory_exposures(
     principal_id: str,
     continuation: ApprovalContinuation,
     exposures: tuple[tuple[str, str], ...],
+    destination: str,
 ) -> bool:
-    """Save the last reads before FINAL without rewriting any other part of the paused context."""
+    """Save the last reads and intended write destination together before FINAL."""
     row = transaction.fetchone(
         "SELECT context_json FROM approval_continuations WHERE principal_id = ? AND approval_id = ?",
         (principal_id, continuation.approval_id),
@@ -743,6 +752,7 @@ def checkpoint_memory_exposures(
         return False
     context = json.loads(str(row["context_json"]))
     context["memory_exposures"] = exposures
+    context["memory_destination"] = destination
     updated = transaction.fetchone(
         """
         UPDATE approval_continuations SET context_json = ?
@@ -804,6 +814,7 @@ class ApprovalAdvance:
             runtime_attachment_ids=runtime_attachment_ids,
             # The resumed tool context already includes every earlier contribution, including repeats.
             memory_exposures=self.memory_exposures,
+            memory_destination=None,
         )
         updated = transaction.fetchone(
             """

@@ -152,6 +152,7 @@ if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager
 
     from mindroom.active_runs import ActiveRunPublisher
+    from mindroom.config.main import Config
     from mindroom.delivery_gateway import ResponseIdentity
     from mindroom.event_journal.approval_signals import EndedApproval
     from mindroom.event_journal.models import MatrixDelivery
@@ -201,6 +202,27 @@ def _exposure_pairs(exposures: Iterable[MemoryExposure]) -> tuple[tuple[str, str
 
 def _restore_exposures(continuation: ApprovalContinuation) -> list[MemoryExposure]:
     return [MemoryExposure(backend, token) for backend, token in continuation.memory_exposures]
+
+
+@dataclass(slots=True)
+class _ResumeMemory:
+    """The same resumed tool context drives both the pre-FINAL checkpoint and the live write."""
+
+    context: ToolRuntimeContext | None = None
+
+    def capture(self, context: ToolRuntimeContext) -> None:
+        self.context = context
+
+
+def _approval_memory_scope(
+    continuation: ApprovalContinuation,
+    config: Config,
+) -> tuple[str | list[str], str | None] | None:
+    if continuation.entity_kind == "agent":
+        return continuation.entity_name, None
+    if continuation.entity_name not in config.teams:
+        return None
+    return list(continuation.team_member_names), continuation.entity_name
 
 
 def _paused_answer() -> PausedAnswer:
@@ -913,19 +935,31 @@ class ApprovalContinuationRunner:
         approval_id: str,
         claim_span_id: str | None,
         identity: ResponseIdentity,
+        tool_context: ToolRuntimeContext | None,
     ) -> ApprovalContinuation | None:
-        """Keep post-pause reads for FINAL recovery, or yield to the reply's new owner."""
+        """Keep post-pause reads and the intended destination for FINAL recovery, or yield to the new owner."""
         # An in-place CLI wait can advance the generation within the same span. Only that span can
         # checkpoint the latest pause, and the write fences its generation again before delivery.
         current = await self.deps.approval_store.approval_continuation(approval_id)
         if current is None or current.state != "claimed" or current.claim_span_id != claim_span_id:
             return None
         exposures = _exposure_pairs(identity._memory_exposures)
-        if exposures == current.memory_exposures:
-            return current
-        if not await self.deps.approval_store.checkpoint_memory_exposures(current, exposures):
+        destination = None
+        if tool_context is not None and (scope := _approval_memory_scope(current, tool_context.config)) is not None:
+            agent_name, team_name = scope
+            destination = self.locked.conversation_memory_destination(
+                agent_name=agent_name,
+                team_name=team_name,
+                config=tool_context.config,
+                plugins=tool_context.plugins,
+                hook_source=current.hook_source,
+                origin=current.origin,
+            )
+        # Even with no new reads, recovery must distinguish a deliberate no-write from a legacy FINAL.
+        destination = destination or "none"
+        if not await self.deps.approval_store.checkpoint_memory_exposures(current, exposures, destination):
             return None
-        return replace(current, memory_exposures=exposures)
+        return replace(current, memory_exposures=exposures, memory_destination=destination)
 
     async def _execute_claimed_approval(
         self,
@@ -934,10 +968,11 @@ class ApprovalContinuationRunner:
         request: ResponseRequest,
         target: MessageTarget,
         identity: ResponseIdentity,
-        on_tool_context: Callable[[ToolRuntimeContext], None] | None = None,
+        resume_memory: _ResumeMemory | None = None,
         recorder: TurnRecorder | None = None,
     ) -> tuple[FinalDeliveryOutcome, ApprovalContinuation]:
         """Deliver execution output against the latest native continuation generation."""
+        resume_memory = resume_memory or _ResumeMemory()
         tool_trace: list[ToolTraceEntry] = []
         provisional_ai_run: dict[str, Any] | None = None
         if claimed.runtime_model_name is not None:
@@ -973,12 +1008,17 @@ class ApprovalContinuationRunner:
                 target=target,
                 tool_trace_collector=tool_trace,
                 memory_exposures=identity._memory_exposures,
-                on_tool_context=on_tool_context,
+                on_tool_context=resume_memory.capture,
                 recorder=recorder,
                 progress=progress,
             )
         if isinstance(result, CompletedApprovalRun):
-            current = await self.checkpoint_final_exposures(claimed.approval_id, claimed.claim_span_id, identity)
+            current = await self.checkpoint_final_exposures(
+                claimed.approval_id,
+                claimed.claim_span_id,
+                identity,
+                resume_memory.context,
+            )
             if current is None:
                 return FinalDeliveryOutcome(ending=AwaitingApproval()), claimed
             outcome = await self.deps.delivery_gateway.deliver_final(
@@ -1062,11 +1102,7 @@ class ApprovalContinuationRunner:
             )
             recorder = TurnRecorder(telemetry=telemetry)
             post_effect_continuation = claimed
-            resume_context: ToolRuntimeContext | None = None
-
-            def capture_context(context: ToolRuntimeContext) -> None:
-                nonlocal resume_context
-                resume_context = context
+            resume_memory = _ResumeMemory()
 
             # A FINAL the resume queued is owed: the approval finishes it once Matrix has it, so the turn has answered.
             owed = FinalDeliveryOutcome(ending=Owed())
@@ -1079,7 +1115,7 @@ class ApprovalContinuationRunner:
                         request=request,
                         target=target,
                         identity=lifecycle.identity,
-                        on_tool_context=capture_context,
+                        resume_memory=resume_memory,
                         recorder=recorder,
                     )
                 except (asyncio.CancelledError, Exception):
@@ -1114,7 +1150,7 @@ class ApprovalContinuationRunner:
                 post_response_deps=lambda: self._approval_post_response_deps(
                     post_effect_continuation,
                     lifecycle.identity._memory_exposures,
-                    resume_context=resume_context,
+                    resume_context=resume_memory.context,
                 ),
             )
             ending = outcome.ending
@@ -1202,6 +1238,12 @@ class ApprovalContinuationRunner:
         delivery, _span_outcome = await self._read_final(continuation)
         if delivery is None:
             return False
+        if continuation.memory_destination is None:
+            # A failed resume can still hold the claim it read before checkpointing FINAL.
+            current = await self.deps.approval_store.approval_continuation(continuation.approval_id)
+            if current is None:
+                return False
+            continuation = current
         recovered_outcome = await self._approval_outcome_from_delivery(delivery)
         request = self.approval_response_request(continuation, target=target)
         lifecycle = self.locked.build_lifecycle(
@@ -1345,15 +1387,12 @@ class ApprovalContinuationRunner:
             hooks = self.deps.tool_runtime.hook_context.bindings()
         else:
             config, plugins, hooks = resume_context.config, resume_context.plugins, resume_context.hooks
-        if continuation.entity_kind == "agent":
-            agent_name: str | list[str] = continuation.entity_name
-            team_name = None
-        elif continuation.entity_name in config.teams:
-            agent_name = list(continuation.team_member_names)
-            team_name = continuation.entity_name
-        else:
+        scope = _approval_memory_scope(continuation, config)
+        if scope is None:
             return None
+        agent_name, team_name = scope
         return self.locked.memory_persistence(
+            expected_destination=continuation.memory_destination if resume_context is None else None,
             agent_name=agent_name,
             team_name=team_name,
             config=config,

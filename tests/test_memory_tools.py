@@ -915,6 +915,20 @@ async def test_plugin_add_limits_similar_matches(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_plugin_matches_ignore_non_string_search_modes(tmp_path: Path) -> None:
+    """Unrecognized provider metadata must not hide otherwise usable matches."""
+    async with memory_turn(tmp_path) as turn:
+        backend = memory_provider(turn.plugins)
+        rows = [{"memory": "tea", "metadata": {"search_mode": mode}} for mode in ([], {})]
+        backend.result = MemoryAddResult("similar", tuple(rows))
+        backend.search = AsyncMock(return_value=MemorySearchOutcome(rows))
+        tools = MemoryTools("general", turn.config, turn.runtime_paths)
+        expected = ["1. [id=?] tea", "2. [id=?] tea"]
+        assert (await tools.memory("add", content="tea")).splitlines()[-2:] == expected
+        assert (await tools.memory("search", query="tea")).splitlines()[-2:] == expected
+
+
+@pytest.mark.asyncio
 async def test_malformed_plugin_add_result_reports_failure(tmp_path: Path) -> None:
     """A missing add result is a provider failure, not a disabled-memory no-op."""
     async with memory_turn(tmp_path) as turn:

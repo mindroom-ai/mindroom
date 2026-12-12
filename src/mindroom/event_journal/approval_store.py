@@ -333,9 +333,15 @@ class ApprovalStore(PrincipalRows):
         self,
         continuation: ApprovalContinuation,
         exposures: tuple[tuple[str, str], ...],
+        destination: str,
     ) -> bool:
-        """Checkpoint a resumed reply's contributions only while its span still owns this generation."""
-        return await self._write(approval_continuations.checkpoint_memory_exposures, continuation, exposures)
+        """Checkpoint a resumed reply's memory only while its span still owns this generation."""
+        return await self._write(
+            approval_continuations.checkpoint_memory_exposures,
+            continuation,
+            exposures,
+            destination,
+        )
 
     async def claim_approval_resume(
         self,

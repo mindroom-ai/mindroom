@@ -138,6 +138,22 @@ async def test_delegated_memory_keeps_the_root_reply_ledger_and_turn_id(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_delegated_memory_without_a_reply_ledger_uses_the_child_turn_id(tmp_path: Path) -> None:
+    """A background child has no reply ledger whose ID it should inherit."""
+    async with memory_turn(tmp_path) as turn:
+        parent = replace(turn, turn_id="parent")
+        child = replace(job_child(), caller_agent_name=parent.agent_name, child_agent_name="helper")
+        observation = ChildRunObservation(child, MagicMock())
+        with bind_child_run(observation):
+            delegated = child_tool_runtime_context(parent, child, config=turn.config)
+            with tool_runtime_context(delegated):
+                await memory.get_agent_memory("note", "helper", turn.config, turn.runtime_paths)
+        [(_, ctx, _)] = memory_provider(turn.plugins).calls
+        assert ctx.turn_id == observation.turn_id
+        assert ctx.exposures is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "result",
     [

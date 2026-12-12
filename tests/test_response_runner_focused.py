@@ -4144,9 +4144,16 @@ def _resume_with_memory(bot: AgentBot, runner: ResponseRunner) -> Iterator[None]
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stores_conversations", "recovered_backend"),
+    [(True, "plugin:notes"), (True, "plugin:other"), (False, "plugin:notes")],
+)
 async def test_frozen_final_recovery_pairs_resumed_exposures_with_acknowledged_id(
     tmp_path: Path,
     journal_database: Callable[[], EventJournalStore],
+    *,
+    stores_conversations: bool,
+    recovered_backend: str,
 ) -> None:
     """Crash between FINAL and ack: the next bot needs neither a tool runtime nor a replay of the reads."""
     bot = _bot(tmp_path, journal_store=journal_database())
@@ -4155,7 +4162,7 @@ async def test_frozen_final_recovery_pairs_resumed_exposures_with_acknowledged_i
     target = _target(thread_id="$thread", reply_to_event_id="$source")
     prefix = (("plugin:notes", "recall"), ("plugin:notes", "get"))
     expected = (*prefix, ("plugin:notes", "get"))
-    async with memory_turn(tmp_path, stores_conversations=True) as provider:
+    async with memory_turn(tmp_path, stores_conversations=stores_conversations) as provider:
         publish_plugins(provider.plugins.generation)
         _configure_memory_bot(bot, provider)
 
@@ -4163,6 +4170,7 @@ async def test_frozen_final_recovery_pairs_resumed_exposures_with_acknowledged_i
             saved = await store.approvals.approval_continuation(claimed.approval_id)
             assert saved is not None
             assert saved.memory_exposures == expected
+            assert saved.memory_destination == ("plugin:notes" if stores_conversations else "none")
             await freeze_resume_final(store, claimed, text="done", payload={"body": "done"})
             return FinalDeliveryOutcome(ending=Owed())
 
@@ -4175,8 +4183,10 @@ async def test_frozen_final_recovery_pairs_resumed_exposures_with_acknowledged_i
             async with _resumed_streamable_approval(bot, requester_online=False, memory_exposures=prefix) as claimed:
                 assert await runner.approvals._run_claimed_approval_lifecycle(claimed, target=target) == Owed()
 
+        notes = memory_provider(provider.plugins)
+        notes.capabilities = replace(notes.capabilities, stores_conversations=True)
         restarted = _bot(tmp_path, journal_store=journal_database())
-        _configure_memory_bot(restarted, provider)
+        _configure_memory_bot(restarted, provider, backend=recovered_backend)
         _, delivered = record_reply_hooks(restarted)
         recovery = unwrap_extracted_collaborator(restarted._response_runner)
         reopened = recovery.deps.replies.store
@@ -4194,16 +4204,26 @@ async def test_frozen_final_recovery_pairs_resumed_exposures_with_acknowledged_i
             patch.object(recovery.deps.tool_runtime, "build_turn_context") as build,
             patch.object(DeliveryGateway, "deliver_final") as deliver,
         ):
-            assert await recovery.approvals._finalize_frozen_final(restored, target=target)
+            # A failure in the original process can reach recovery with the pre-checkpoint claim.
+            assert await recovery.approvals._finalize_frozen_final(
+                restored if stores_conversations else claimed,
+                target=target,
+            )
         build.assert_not_called()
         deliver.assert_not_called()
         assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS, owner=recovery.deps.runtime)
-        (read, live, _), (write, frozen, _) = memory_provider(provider.plugins).calls
-        assert (read, write) == ("get", "store")
         [context] = delivered
-        assert live.turn_id == frozen.turn_id == context.turn_id == claimed.turn_id
-        assert frozen._exposures is None
-        assert frozen.exposures == context.memory_exposures
+        (read, live, _), *writes = notes.calls
+        assert read == "get"
+        assert live.turn_id == context.turn_id == claimed.turn_id
+        assert not memory_provider(provider.plugins, "other").calls
+        if stores_conversations and recovered_backend == "plugin:notes":
+            [(write, frozen, _)] = writes
+            assert (write, frozen.turn_id) == ("store", claimed.turn_id)
+            assert frozen._exposures is None
+            assert frozen.exposures == context.memory_exposures
+        else:
+            assert not writes
         # FINAL edited the paused reply. The visible event is its target, not the edit receipt.
         assert context.result.delivery_kind == "edited"
         assert context.result.response_event_id == claimed.response_event_id
@@ -4212,11 +4232,11 @@ async def test_frozen_final_recovery_pairs_resumed_exposures_with_acknowledged_i
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("changed", [False, True])
-async def test_resume_checkpoints_only_changed_exposures_and_never_delivers_after_losing_claim(
+async def test_resume_checkpoints_destination_even_without_new_reads_and_stops_after_losing_claim(
     tmp_path: Path,
     changed: bool,
 ) -> None:
-    """An unchanged prefix needs no write; a refused checkpoint leaves the reply to its current owner."""
+    """The intended destination must be durable even when the exposure prefix is unchanged."""
     bot = _bot(tmp_path)
     runner = unwrap_extracted_collaborator(bot._response_runner)
     prefix = (("plugin:notes", "recall"),)
@@ -4233,8 +4253,9 @@ async def test_resume_checkpoints_only_changed_exposures_and_never_delivers_afte
             patch.object(DeliveryGateway, "deliver_final", return_value=completed_outcome()) as deliver,
         ):
             await runner.approvals._execute_claimed_approval(claimed, request=request, target=target, identity=identity)
-        assert save.await_count == int(changed)
-        assert deliver.await_count == int(not changed)
+        save.assert_awaited_once()
+        assert save.await_args.args[2] == "none"
+        deliver.assert_not_awaited()
 
 
 async def _acknowledge_resume_final(store: PrincipalStore, claimed: ApprovalContinuation) -> None:
@@ -4246,6 +4267,28 @@ async def _acknowledge_resume_final(store: PrincipalStore, claimed: ApprovalCont
         event_id="$final",
         delivered_projections=(),
     )
+
+
+@pytest.mark.parametrize("backend", ["file", "mem0"])
+def test_recovered_team_approval_requires_the_checkpointed_destination(tmp_path: Path, backend: str) -> None:
+    """A team may still save to the same shared backend, never to a replacement."""
+    bot = _bot(tmp_path)
+    bot.config.memory.backend = backend
+    bot.config.teams["crew"] = TeamConfig(display_name="Crew", role="Help", agents=["general"])
+    continuation = approval_continuation(
+        entity_kind="team",
+        entity_name="crew",
+        team_member_names=("general",),
+        memory_destination=backend,
+    )
+    persistence = bot._response_runner.approvals._approval_memory_persistence
+    assert persistence(continuation, []) is not None
+    replacement = "file" if backend == "mem0" else "mem0"
+    bot.config.agents["helper"] = AgentConfig(display_name="Helper", memory_backend=replacement)
+    bot.config.teams["crew"].agents = ["helper"]
+    assert persistence(continuation, []) is None
+    bot.config.memory.backend = replacement
+    assert persistence(continuation, []) is None
 
 
 @pytest.mark.asyncio

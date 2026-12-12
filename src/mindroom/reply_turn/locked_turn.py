@@ -291,6 +291,47 @@ class LockedTurns:
             return None
         return selector
 
+    def _report_memory_failure(self, selector: str) -> None:
+        self.deps.logger.warning("memory_persistence_failed", selector=selector, operation="store_conversation")
+
+    def conversation_memory_destination(
+        self,
+        *,
+        agent_name: str | list[str],
+        team_name: str | None,
+        config: Config,
+        plugins: ConfigPlugins,
+        hook_source: str | None,
+        origin: TurnOrigin,
+        expected_destination: str | None = None,
+    ) -> str | None:
+        """Resolve the eligible write destination, never redirecting a checkpointed FINAL."""
+        # Drafts and automated maintenance are not memory; a job follow-up prompt is an instruction to collect results.
+        if (
+            origin.restrictions.no_tools
+            or is_automation_hook_source(hook_source)
+            or origin.intent is TurnIntent.JOB_FOLLOW_UP
+        ):
+            return None
+        selector = self._conversation_memory_selector(config, agent_name, team_name)
+        if selector is None or (expected_destination is not None and selector != expected_destination):
+            return None
+        if expected_destination is not None and team_name is not None:
+            # Recovery must agree with both the original members and the team's current roster.
+            team = config.teams.get(team_name)
+            if team is None or (
+                team.agents != agent_name
+                and self._conversation_memory_selector(config, team.agents, team_name) != selector
+            ):
+                return None
+
+        try:
+            capabilities = memory_capabilities(agent_name, config, self.deps.runtime_paths, plugins=plugins)
+        except (MemoryPolicyError, MemoryBackendUnavailableError):
+            self._report_memory_failure(selector)
+            return None
+        return selector if capabilities.stores_conversations else None
+
     def memory_persistence(
         self,
         *,
@@ -308,28 +349,19 @@ class LockedTurns:
         user_id: str | None,
         hook_source: str | None,
         origin: TurnOrigin,
+        expected_destination: str | None = None,
     ) -> Callable[[], None] | None:
         """Build the completed-turn memory handoff, or None for a turn whose prompt is not memory."""
-        # Drafts and automated maintenance are not memory; a job follow-up prompt is an instruction to collect results.
-        if (
-            origin.restrictions.no_tools
-            or is_automation_hook_source(hook_source)
-            or origin.intent is TurnIntent.JOB_FOLLOW_UP
-        ):
-            return None
-        selector = self._conversation_memory_selector(config, agent_name, team_name)
+        selector = self.conversation_memory_destination(
+            agent_name=agent_name,
+            team_name=team_name,
+            config=config,
+            plugins=plugins,
+            hook_source=hook_source,
+            origin=origin,
+            expected_destination=expected_destination,
+        )
         if selector is None:
-            return None
-
-        def report_failure() -> None:
-            self.deps.logger.warning("memory_persistence_failed", selector=selector, operation="store_conversation")
-
-        try:
-            capabilities = memory_capabilities(agent_name, config, self.deps.runtime_paths, plugins=plugins)
-        except (MemoryPolicyError, MemoryBackendUnavailableError):
-            report_failure()
-            return None
-        if not capabilities.stores_conversations:
             return None
 
         async def save(source: MemorySource) -> None:
@@ -352,7 +384,7 @@ class LockedTurns:
                         source=source,
                     )
                 except (MemoryPolicyError, MemoryBackendUnavailableError):
-                    report_failure()
+                    self._report_memory_failure(selector)
 
         def queue() -> None:
             # Preparation precedes recall and tools. Freeze only at completion, before the background task starts.

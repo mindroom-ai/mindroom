@@ -2598,6 +2598,7 @@ class ResponseRunner:
         self,
         request: FinalDeliveryRequest,
         progress: TurnProgress,
+        tool_context: ToolRuntimeContext | None,
     ) -> FinalDeliveryOutcome:
         # A live CLI wait resumes in place, so the original turn (not a resume span) can own an approval's FINAL.
         handle = current_span()
@@ -2606,6 +2607,7 @@ class ResponseRunner:
                 handle.reply.approval_id,
                 handle.span_id,
                 request.identity,
+                tool_context,
             )
             if claimed is None:
                 return FinalDeliveryOutcome(ending=AwaitingApproval())
@@ -2687,6 +2689,7 @@ class ResponseRunner:
                         allow_new_terminal_message=None if participation is None else lambda: participation.approved,
                     ),
                     progress,
+                    runtime.tool_context if request.contact is None else None,
                 )
                 self._note_final_delivery_timing(request, delivery)
         except asyncio.CancelledError as exc:
@@ -2777,6 +2780,7 @@ class ResponseRunner:
                 empty_reply_text=empty_reply_text(),
             ),
             progress,
+            runtime.tool_context if request.contact is None else None,
         )
         self._note_final_delivery_timing(request, delivery)
         return delivery
