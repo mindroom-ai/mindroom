@@ -43,6 +43,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "RUN_SUCCEEDED_RESULT_KEY",
+    "WITHHELD_RESULT_KEY",
     "acknowledge",
     "claim",
     "claim_active_delivery_ownership",
@@ -56,6 +57,7 @@ __all__ = [
     "matrix_delivery_payload",
     "record_matrix_delivery_device",
     "record_permanent_failure",
+    "record_withheld_delivery",
     "retire",
     "retire_unattempted_intent",
     "turn_ownership",
@@ -65,6 +67,7 @@ __all__ = [
 
 # The recorded model outcome and the delivery's visible shape are separate facts.
 RUN_SUCCEEDED_RESULT_KEY = "run_succeeded"
+WITHHELD_RESULT_KEY = "withheld_reason"
 
 _OUTBOX_COLUMNS = """
     delivery_id, stage, event_type, room_id, membership_epoch, thread_id, transaction_id,
@@ -498,6 +501,29 @@ def record_matrix_delivery_device(
         WHERE principal_id = ? AND delivery_id = ? AND stage = ?
         """,
         (device_id, principal_id, delivery_id, stage.value),
+    )
+
+
+def record_withheld_delivery(
+    transaction: Transaction,
+    principal_id: str,
+    delivery: MatrixDelivery,
+    *,
+    reason: str,
+) -> None:
+    """Forbid another send without settling the still-unknown outcome of an earlier PUT."""
+    transaction.execute(
+        """
+        UPDATE matrix_delivery_outbox SET result_json = ?
+        WHERE principal_id = ? AND delivery_id = ? AND stage = ? AND attempted = 1
+          AND acknowledged_event_id IS NULL AND retired = 0 AND permanent_failure_reason IS NULL
+        """,
+        (
+            _canonical_json({**(delivery.result or {}), WITHHELD_RESULT_KEY: reason}),
+            principal_id,
+            delivery.delivery_id,
+            delivery.stage.value,
+        ),
     )
 
 

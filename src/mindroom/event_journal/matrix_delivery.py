@@ -18,6 +18,7 @@ from weakref import WeakValueDictionary
 
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.event_journal.models import UnreadableMatrixDelivery
+from mindroom.event_journal.outbox import WITHHELD_RESULT_KEY
 from mindroom.logging_config import get_logger
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
@@ -35,6 +36,14 @@ logger = get_logger(__name__)
 
 class PermanentDeliveryError(RuntimeError):
     """A definitive refusal that must not remain ordinary recovery work."""
+
+
+class ReconcileDeliveryError(RuntimeError):
+    """A send could not proceed, but an earlier attempt may already be visible."""
+
+    def __init__(self, reason: str, *, withheld: bool = False) -> None:
+        super().__init__(reason)
+        self.withheld = withheld
 
 
 type SendDelivery = Callable[[MatrixDelivery], Awaitable[str]]
@@ -188,8 +197,7 @@ class MatrixDeliveryWorker:
     # namespace its frozen ID belongs to.
     sending_device_id: str | None = None
     # How to find out whether an answer this process cannot vouch for is
-    # already in the room. Only consulted when the transaction ID has stopped
-    # being proof, which is the one case where resending blind duplicates.
+    # already in the room, when retrying the transaction is unsafe or forbidden.
     resolve_delivered: ResolveDelivered | None = None
     # Where a turn stops being the journal's work and becomes the outbox's: a
     # FINAL answer's enqueue settles the turn's journal sources, and this hears
@@ -609,6 +617,9 @@ class MatrixDeliveryWorker:
         cancellation: _DeliveryPass,
     ) -> _FlushOutcome:
         """Reconcile or send one delivery owned by the current membership."""
+        reason = (claimed.result or {}).get(WITHHELD_RESULT_KEY)
+        if isinstance(reason, str):
+            return await self._reconcile_blocked_send(claimed, withheld_reason=reason)
         if not self._transaction_id_still_deduplicates(claimed):
             already_delivered = await self._resolve_delivered_event(claimed)
             if already_delivered is not None:
@@ -663,9 +674,28 @@ class MatrixDeliveryWorker:
             return _FlushOutcome(event_id=None)
         try:
             event_id = await self.send(claimed)
+        except ReconcileDeliveryError as error:
+            reason = str(error) if error.withheld else None
+            if reason is not None:
+                await self.store.record_withheld_matrix_delivery(claimed, reason=reason)
+            return await self._reconcile_blocked_send(claimed, withheld_reason=reason)
         except PermanentDeliveryError as error:
             return await self._record_permanent_failure(claimed, error)
         return await self._acknowledge(claimed, event_id)
+
+    async def _reconcile_blocked_send(self, claimed: MatrixDelivery, *, withheld_reason: str | None) -> _FlushOutcome:
+        """Adopt a receipt without another PUT, even after an authorization denial."""
+        try:
+            already_delivered = await self._resolve_delivered_event(claimed)
+        except Exception:
+            # The denial (if any) is already durable. A failed read only defers settlement.
+            logger.warning("matrix_delivery_reconciliation_deferred", delivery_id=claimed.delivery_id)
+            return _FlushOutcome(event_id=None, retry_reason="retry_required")
+        if already_delivered is not None:
+            return await self._acknowledge(claimed, already_delivered)
+        if withheld_reason is not None:
+            return await self._record_permanent_failure(claimed, PermanentDeliveryError(withheld_reason))
+        return _FlushOutcome(event_id=None, retry_reason="retry_required")
 
     async def _record_permanent_failure(self, delivery: MatrixDelivery, error: PermanentDeliveryError) -> _FlushOutcome:
         failure = await self.store.record_permanent_matrix_delivery_failure(
@@ -896,6 +926,7 @@ class MatrixDeliveryWorker:
 __all__ = [
     "MatrixDeliveryWorker",
     "PermanentDeliveryError",
+    "ReconcileDeliveryError",
     "RecoveryOutcome",
     "RecoveryReason",
     "ReplyRowDelivery",

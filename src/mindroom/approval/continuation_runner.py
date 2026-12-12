@@ -1157,7 +1157,7 @@ class ApprovalContinuationRunner:
         request = self.approval_response_request(claimed, target=target)
         lease_cm = (
             self.active_runs.track(request.room_id, request.thread_id)
-            if self.active_runs is not None and not request.quiet
+            if self.active_runs is not None and not request.quiet and not claimed.protected_reply
             else nullcontext()
         )
         async with lease_cm:
@@ -1644,7 +1644,7 @@ class ApprovalContinuationRunner:
                 self.locked.client(),
                 request,
                 response_run_id=continuation.run_id,
-                active_runs=self.active_runs,
+                active_runs=self.active_runs if not continuation.protected_reply else None,
             ):
                 if continuation.entity_kind == "team":
                     team_model_name = continuation_model(

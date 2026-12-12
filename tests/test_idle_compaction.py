@@ -1362,7 +1362,7 @@ async def test_non_human_turn_waiting_on_idle_compaction_does_not_publish_workin
     scheduled_origin = replace(base_req.response_envelope.origin, intent=TurnIntent.SCHEDULED_FIRE)
     assert bot_origin.active_human_requester_id is None
     assert all(
-        runner._lock_wait_indicator(req) is None
+        runner._lock_wait_indicator(req, ()) is None
         for req in (
             bot_req,
             replace(base_req, participation=ParticipationConfig()),

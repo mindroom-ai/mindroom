@@ -236,10 +236,11 @@ def _check_reply_binding(
     identity: ToolExecutionIdentity | None,
     *,
     required: bool,
+    voice_transcript: bool,
 ) -> None:
     turn = get_tool_runtime_context()
     if turn is None:
-        if required and identity is not None and identity.channel == "matrix":
+        if required and not voice_transcript and identity is not None and identity.channel == "matrix":
             raise MemoryPolicyError
         return
     if turn._voice_call:
@@ -283,6 +284,7 @@ async def _memory_call(
     team_name: str | None = None,
     scope: str | None = None,
     source: MemorySource | None = None,
+    voice_transcript: bool = False,
 ) -> AsyncIterator[tuple[MemoryProvider, MemoryCallContext] | None]:
     """Borrow before suspension; keep only provider calls inside the failure boundary."""
     selector, backend, owner = _resolve(caller, config, runtime_paths, source.plugins if source is not None else None)
@@ -295,6 +297,7 @@ async def _memory_call(
                     selector,
                     execution_identity or current_execution_identity(),
                     required=backend is not None and backend.capabilities.requires_delivery_authorization,
+                    voice_transcript=voice_transcript,
                 )
         if scope is not None:
             with _provider_errors(selector, operation=operation):
@@ -333,8 +336,9 @@ async def add_agent_memory(
     *,
     source: MemorySource | None = None,
     scope: str | None = None,
+    _voice_transcript: bool = False,
 ) -> MemoryAddResult | None:
-    """Add a memory for an agent."""
+    """Add a memory for an agent. Call teardown writes a transcript reference, not a reply."""
     async with _memory_call(
         "add",
         agent_name,
@@ -343,6 +347,7 @@ async def add_agent_memory(
         execution_identity,
         source=source,
         scope=scope,
+        voice_transcript=_voice_transcript,
     ) as call:
         if call is None:
             return None

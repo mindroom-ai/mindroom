@@ -427,6 +427,11 @@ async def _memory_gateway(
     gateway = replace(gateway, deps=replace(gateway.deps, runtime_paths=memory.runtime_paths))
     gateway.deps.runtime.config = memory.config
     persist_entity_accounts(memory.config, memory.runtime_paths)
+
+    async def plaintext_state(_request: web.Request) -> web.Response:
+        return web.json_response({"errcode": "M_NOT_FOUND", "error": "no encryption state"}, status=404)
+
+    app.router.add_get("/{path:.*}/state/m.room.encryption", plaintext_state)
     async with TestServer(app) as server:
         client = MindRoomAsyncClient(str(server.make_url("")), _AGENT_USER_ID)
         client.restore_login(_AGENT_USER_ID, "CURRENT-DEVICE", "test-token")
@@ -438,7 +443,12 @@ async def _memory_gateway(
             await client.close()
 
 
-async def test_protected_final_rechecks_before_the_http_retry(tmp_path: Path, journal_store: EventJournalStore) -> None:
+@pytest.mark.parametrize("receipt", ["missing", "accepted", "lookup-outage"])
+async def test_protected_final_rechecks_before_the_http_retry(  # noqa: PLR0915 - exercise denial and receipt recovery at the same HTTP seam
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+    receipt: str,
+) -> None:
     """Revocation after the first Matrix PUT blocks aiohttp's retry of the already-frozen FINAL."""
     principal = journal_store.principal(f"agent@{_AGENT_USER_ID}")
     request = _protected_final()
@@ -465,6 +475,30 @@ async def test_protected_final_rechecks_before_the_http_retry(tmp_path: Path, jo
             http.transport.close()
         return web.json_response({"event_id": "$accepted"})
 
+    history_reads = 0
+
+    async def history(_request: web.Request) -> web.Response:
+        nonlocal history_reads
+        history_reads += 1
+        if receipt == "lookup-outage" and history_reads == 1:
+            return web.json_response({"errcode": "M_UNKNOWN", "error": "try again"}, status=503)
+        return web.json_response(
+            {
+                "start": "latest",
+                "chunk": []
+                if receipt == "missing"
+                else [
+                    {
+                        "type": "m.room.message",
+                        "sender": _AGENT_USER_ID,
+                        "event_id": "$accepted",
+                        "origin_server_ts": 2,
+                        "content": puts[0][1],
+                    },
+                ],
+            },
+        )
+
     async def authorize(ctx: MemoryDeliveryAuthorizationContext) -> None:
         checks.append(ctx)
         snapshot = await ctx.query_room_state_snapshot(("test.audience",))
@@ -476,12 +510,19 @@ async def test_protected_final_rechecks_before_the_http_retry(tmp_path: Path, jo
 
     app = web.Application()
     app.router.add_get("/{path:.*}/state", state)
+    app.router.add_get("/{path:.*}/messages", history)
     app.router.add_put("/{path:.*}/send/{event_type}/{tx}", receive)
     async with memory_turn(tmp_path / "memory", requires_delivery_authorization=True) as memory:
         publish_plugins(memory.plugins.generation)
         memory_provider(memory.plugins).authorize_delivery = authorize
         async with _memory_gateway(tmp_path, principal, memory, app) as gateway:
             await final_in_span(gateway, principal, request)
+            if receipt == "lookup-outage":
+                assert not (await _turn_row(principal, DeliveryStage.FINAL)).resolved
+                # Even a later allow cannot revive a denied send; only the receipt is still owed.
+                memory_provider(memory.plugins).authorize_delivery = AsyncMock()
+                assert await replace(gateway).recover_deliveries() == RecoveryOutcome(recovered=1)
+                memory_provider(memory.plugins).authorize_delivery.assert_not_awaited()
 
     row = await _turn_row(principal, DeliveryStage.FINAL)
     assert len(puts) == 1
@@ -493,9 +534,75 @@ async def test_protected_final_rechecks_before_the_http_retry(tmp_path: Path, jo
     assert checks[1].turn_id == request.identity.turn_id
     assert row.result is not None
     assert row.result[RUN_SUCCEEDED_RESULT_KEY] is True
-    assert row.acknowledged_event_id is None
-    assert row.permanent_failure_reason is not None
-    assert "provider-private" not in row.permanent_failure_reason
+    if receipt == "missing":
+        assert row.acknowledged_event_id is None
+        assert row.permanent_failure_reason is not None
+        assert "provider-private" not in row.permanent_failure_reason
+    else:
+        assert row.acknowledged_event_id == "$accepted"
+        assert row.permanent_failure_reason is None
+
+
+@pytest.mark.parametrize("enable_during_authorization", [False, True], ids=["recovery", "during-authorization"])
+async def test_protected_final_preserves_its_plaintext_endpoint(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+    *,
+    enable_during_authorization: bool,
+) -> None:
+    """New encryption state cannot reuse the transaction on another endpoint or allow a late plaintext PUT."""
+    principal = journal_store.principal(f"agent@{_AGENT_USER_ID}")
+    puts: list[tuple[str, dict[str, object]]] = []
+    reservations: list[object] = []
+
+    async def receive(http: web.Request) -> web.Response:
+        row = await _turn_row(principal, DeliveryStage.FINAL)
+        reservations.append((row.result or {}).get("memory_delivery_wire_type"))
+        puts.append((http.match_info["event_type"], await http.json()))
+        # Treat the first PUT as accepted but with no usable acknowledgement.
+        return web.json_response({"errcode": "M_UNKNOWN", "error": "response lost"}, status=503)
+
+    async def history(_request: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "start": "latest",
+                "chunk": [
+                    {
+                        "type": "m.room.message",
+                        "sender": _AGENT_USER_ID,
+                        "event_id": "$accepted",
+                        "origin_server_ts": 2,
+                        "content": content,
+                    }
+                    for _, content in puts
+                ],
+            },
+        )
+
+    app = web.Application()
+    app.router.add_get("/{path:.*}/messages", history)
+    app.router.add_put("/{path:.*}/send/{event_type}/{tx}", receive)
+    async with memory_turn(tmp_path / "memory", requires_delivery_authorization=True) as memory:
+        publish_plugins(memory.plugins.generation)
+        provider = memory_provider(memory.plugins)
+        async with _memory_gateway(tmp_path, principal, memory, app) as gateway:
+            client = gateway._ready_client()
+            room = client.rooms[_ROOM_ID]
+
+            async def authorize(_ctx: MemoryDeliveryAuthorizationContext) -> None:
+                room.encrypted = True
+
+            if enable_during_authorization:
+                provider.authorize_delivery = authorize
+            await final_in_span(gateway, principal, _protected_final())
+            if enable_during_authorization:
+                assert not puts
+            else:
+                room.encrypted = True
+                assert await replace(gateway).recover_deliveries() == RecoveryOutcome(recovered=1)
+                assert [event_type for event_type, _ in puts] == reservations == ["m.room.message"]
+                assert len(provider.authorizations) == 1
+                assert (await _turn_row(principal, DeliveryStage.FINAL)).acknowledged_event_id == "$accepted"
 
 
 @pytest.mark.parametrize("recovery", ["create", "edit", "missing", "device-change", "device-switch"])
@@ -621,6 +728,10 @@ async def test_protected_final_does_not_start_an_oversized_publisher(
     """Neither oversized delivery strategy starts an independent publication for protected text."""
     principal = journal_store.principal(f"agent@{_AGENT_USER_ID}")
     gateway = _gateway(tmp_path, principal, large_message_strategy=strategy)
+    gateway.deps.runtime.client.room_get_state_event.return_value = nio.RoomGetStateEventError(
+        "not found",
+        "M_NOT_FOUND",
+    )
     request = replace(_protected_final(), response_text="private draft " * 9_000)
     with patch("mindroom.delivery_gateway.prepare_large_message", new=AsyncMock()) as upload:
         await final_in_span(gateway, principal, request)

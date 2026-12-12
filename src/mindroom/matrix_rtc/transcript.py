@@ -340,6 +340,7 @@ class CallTranscript:
                     runtime_paths,
                     metadata={"source": "matrix_rtc_call", "transcript_path": transcript_path},
                     execution_identity=self.execution_identity,
+                    _voice_transcript=True,
                     source=MemorySource(
                         plugins or config_plugins(config, runtime_paths),
                         room_state_events_querier,

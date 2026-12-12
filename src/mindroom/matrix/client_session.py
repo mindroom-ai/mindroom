@@ -64,6 +64,7 @@ _SCOPED_TO_DEVICE_SEND: ContextVar[_ScopedToDeviceSend | None] = ContextVar("mat
 class _ScopedRoomSend:
     client: MindRoomAsyncClient
     endpoint: str
+    room_id: str
     tx_id: str
     authorize: Callable[[], bool] | None
     wire_event_type: str | None
@@ -114,6 +115,10 @@ class MatrixToDeviceSendAbortedError(RuntimeError):
 
 class MatrixRoomSendAbortedError(RuntimeError):
     """The room-event PUT lost live authorization or would change its reserved transaction scope."""
+
+
+class MatrixRoomSendEncryptionChangedError(MatrixRoomSendAbortedError):
+    """The client learned that a reserved plaintext PUT now targets an encrypted room."""
 
 
 class MatrixDeliveryAuthorizationError(RuntimeError):
@@ -326,6 +331,7 @@ class MindRoomAsyncClient(nio.AsyncClient):
         scope = _ScopedRoomSend(
             self,
             f"/rooms/{quote(room_id, safe='')}/send",
+            room_id,
             quote(tx_id, safe=""),
             authorize,
             wire_event_type,
@@ -572,10 +578,13 @@ class MindRoomAsyncClient(nio.AsyncClient):
             url = target
             remaining_redirects -= 1
 
-    @staticmethod
-    def _assert_room_scope_active(scope: _ScopedRoomSend) -> None:
+    def _assert_room_scope_active(self, scope: _ScopedRoomSend) -> None:
         if not scope.active or (scope.authorize is not None and not scope.authorize()):
             raise MatrixRoomSendAbortedError
+        if scope.authorize_attempt is not None and scope.wire_event_type == "m.room.message":
+            room = self.rooms.get(scope.room_id)
+            if scope.room_id in self.encrypted_rooms or (room is not None and room.encrypted):
+                raise MatrixRoomSendEncryptionChangedError
 
     def _refuse_redirect(self, response: aiohttp.ClientResponse, *, limit_exceeded: bool) -> aiohttp.ClientResponse:
         """Keep the response for custom-header clients; fail permanently for strict registration."""
@@ -783,6 +792,7 @@ async def login_flows(
 __all__ = [
     "MatrixDeliveryAuthorizationError",
     "MatrixRoomSendAbortedError",
+    "MatrixRoomSendEncryptionChangedError",
     "MatrixToDeviceSendAbortedError",
     "MindRoomAsyncClient",
     "PermanentMatrixStartupError",

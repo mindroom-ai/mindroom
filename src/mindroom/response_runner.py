@@ -199,6 +199,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.models import JournalEvent
     from mindroom.history.types import CompactionLifecycle, HistoryScope
+    from mindroom.hooks.context import MessageEnvelope
     from mindroom.hooks.types import EnrichmentItem
     from mindroom.knowledge.search import AgentKnowledge
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
@@ -719,7 +720,7 @@ class ResponseRunner:
                             # Contacts are excluded, and a hosted ad hoc team does not write the host's history.
                             notify_response_finished=request.contact is None
                             and (response_kind != "team" or self.deps.agent_name in self.deps.runtime.config.teams),
-                            on_lock_wait=self._lock_wait_indicator(request),
+                            on_lock_wait=self._lock_wait_indicator(request, tuple(member_names)),
                         )
             finally:
                 gate.response_identities.remove(identity)
@@ -728,6 +729,7 @@ class ResponseRunner:
     def _lock_wait_indicator(
         self,
         request: ResponseRequest,
+        member_names: tuple[str, ...],
     ) -> Callable[[], AbstractAsyncContextManager[object]] | None:
         """Show Working only while a visible human reply waits on a busy conversation lock."""
         if (
@@ -738,7 +740,10 @@ class ResponseRunner:
             or request.response_envelope.origin.active_human_requester_id is None
         ):
             return None
-        return partial(self.active_runs.track, request.room_id, request.thread_id)
+        track = partial(self.active_runs.track, request.room_id, request.thread_id)
+        return lambda: (
+            track() if self.allows_pre_final_progress(request.response_envelope, member_names) else nullcontext()
+        )
 
     async def _run_locked_ending_span(
         self,
@@ -1977,19 +1982,28 @@ class ResponseRunner:
         except Exception:
             self.deps.logger.warning("contact_turn_receipt_failed", room_id=request.room_id, exc_info=True)
 
-    def _protected_reply(self, request: ResponseRequest, member_names: tuple[str, ...]) -> MemoryReplyBinding | None:
+    def allows_pre_final_progress(self, envelope: MessageEnvelope, member_names: tuple[str, ...] = ()) -> bool:
+        """Allow a pre-reply Working indicator or acknowledgement only for ordinary replies."""
+        try:
+            return not self._protected_memory_callers(envelope, member_names, user_id=envelope.requester_id)
+        except (MemoryBackendUnavailableError, MemoryPolicyError):
+            return False
+
+    def _protected_memory_callers(
+        self,
+        envelope: MessageEnvelope,
+        member_names: tuple[str, ...],
+        *,
+        user_id: str | None,
+    ) -> dict[str, str]:
         if not memory_plugin_selectors(self.deps.runtime.config):
-            return None
-        context = self.deps.tool_runtime.build_turn_context(
-            request.response_envelope.target,
-            user_id=request.user_id,
-            source_envelope=request.response_envelope,
-            turn_id=request.turn_id,
-        )
-        callers = member_names or (self.deps.agent_name,)
-        selected = {
+            return {}
+        context = self.deps.tool_runtime.build_context(envelope.target, user_id=user_id, source_envelope=envelope)
+        if context is None:
+            raise MemoryBackendUnavailableError
+        return {
             caller: selector
-            for caller in reply_memory_participants(context, callers)
+            for caller in reply_memory_participants(context, member_names or (self.deps.agent_name,))
             if (
                 selector := protected_memory_selector(
                     caller,
@@ -2000,6 +2014,9 @@ class ResponseRunner:
             )
             is not None
         }
+
+    def _protected_reply(self, request: ResponseRequest, member_names: tuple[str, ...]) -> MemoryReplyBinding | None:
+        selected = self._protected_memory_callers(request.response_envelope, member_names, user_id=request.user_id)
         if not selected:
             return None
         selectors = set(selected.values())
@@ -2010,8 +2027,8 @@ class ResponseRunner:
             caller=self.deps.agent_name,
             members=member_names,
             sender_id=self.deps.matrix_full_id,
-            room_id=context.room_id,
-            thread_id=context.resolved_thread_id,
+            room_id=request.room_id,
+            thread_id=request.thread_id,
             turn_id=request.turn_id,
             origin=request.response_envelope.origin,
             protected_callers=tuple(sorted(selected)),
@@ -2133,9 +2150,9 @@ class ResponseRunner:
             if team is not None or request.requires_model_loop or not (has_planner or replay)
             else None,
         )
-        activate_run(participation)
         new_placeholder_event_id = None
         if binding is None:
+            activate_run(participation)
             new_placeholder_event_id = await self._send_placeholder(
                 request,
                 history_scope=history_scope,
@@ -2803,6 +2820,7 @@ class ResponseRunner:
         request = turn.request
         runtime = turn.runtime
         label = "Non-streaming" if turn.response_kind == "ai" else "Team non-streaming"
+        binding = runtime.tool_context._memory_reply_binding
 
         async def collect() -> str:
             # Hidden tool calls still separate the text around them, as a streamed reply shows it.
@@ -2832,9 +2850,8 @@ class ResponseRunner:
                 participation=runtime.participation,
                 # A contact turn never streams, so only this collected delivery shows its receipt.
                 contact_receipt=lambda: self._send_contact_receipt(request),
-                active_runs=self.active_runs,
+                active_runs=self.active_runs if binding is None else None,
             ):
-                binding = runtime.tool_context._memory_reply_binding
                 with (
                     guarded_room(request.room_id) if binding is not None else nullcontext(),
                     tool_runtime_context(runtime.tool_context),

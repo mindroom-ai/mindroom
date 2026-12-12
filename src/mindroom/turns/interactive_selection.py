@@ -170,7 +170,9 @@ class InteractiveSelections:
             try:
                 on_lock_wait = (
                     partial(self.deps.active_runs.track, room.room_id, response_target.resolved_thread_id)
-                    if self.deps.active_runs is not None and self.deps.can_publish_active_run(room.room_id)
+                    if self.deps.active_runs is not None
+                    and self.deps.can_publish_active_run(room.room_id)
+                    and self.deps.response_runner.allows_pre_final_progress(response_envelope)
                     else None
                 )
                 with response_lifecycle_reservation_context(reservation):
@@ -330,39 +332,39 @@ class InteractiveSelections:
             await self._require_durable_interactive_selection(room.room_id, source_event_id)
             return False
         selection_handled_turn = pending_turn.record
+        envelope = self._interactive_selection_response_envelope(
+            target=response_target,
+            facts=facts,
+            source_event_id=source_event_id,
+            selected_value=selection.selected_value,
+        )
+        show_progress = self.deps.response_runner.allows_pre_final_progress(envelope)
         lease_cm = (
             self.deps.active_runs.track(room.room_id, response_target.resolved_thread_id)
-            if self.deps.active_runs is not None and self.deps.can_publish_active_run(room.room_id)
+            if show_progress and self.deps.active_runs is not None and self.deps.can_publish_active_run(room.room_id)
             else nullcontext()
         )
         async with lease_cm:
-            # This acknowledgement is the placeholder the selection's answer then
-            # edits, which is what its `interactive_span_id` below says, so it
-            # is the turn's initial delivery and not its answer. Staging it that way
-            # also keeps it from settling the journal source: a placeholder
-            # discharges nothing, and a crash before the model finished would
-            # otherwise leave "Thinking..." in the room with
-            # nothing pending to replay.
-            ack_event_id, interactive_span_id = await self.deps.visible_responses.deliver_selection_acknowledgement(
-                selection_handled_turn,
-                target=response_target,
-                # The answered question card already shows the choice, so this is the
-                # Thinking placeholder every reply starts with.
-                response_text=PROGRESS_PLACEHOLDER,
-                delivery_turn_id=source_event_id,
-                # The answer sends no placeholder of its own, so this one names the model as that placeholder would.
-                ai_run_content=self.deps.response_runner.placeholder_ai_run_content(
-                    response_target,
-                    requester_id=facts.run_requester_id,
-                ),
-                turn_restrictions=facts.restrictions,
-            )
-            if not ack_event_id:
-                self.deps.logger.error(
-                    "Failed to send acknowledgment for interactive selection",
-                    source_event_id=source_event_id,
+            ack_event_id = interactive_span_id = None
+            if show_progress:
+                # This INITIAL is the placeholder the answer adopts, not an answer that settles the selection.
+                ack_event_id, interactive_span_id = await self.deps.visible_responses.deliver_selection_acknowledgement(
+                    selection_handled_turn,
+                    target=response_target,
+                    response_text=PROGRESS_PLACEHOLDER,
+                    delivery_turn_id=source_event_id,
+                    ai_run_content=self.deps.response_runner.placeholder_ai_run_content(
+                        response_target,
+                        requester_id=facts.run_requester_id,
+                    ),
+                    turn_restrictions=facts.restrictions,
                 )
-                raise self._interactive_selection_retry_error(source_event_id)
+                if not ack_event_id:
+                    self.deps.logger.error(
+                        "Failed to send acknowledgment for interactive selection",
+                        source_event_id=source_event_id,
+                    )
+                    raise self._interactive_selection_retry_error(source_event_id)
             pending_event_ids = tuple(dict.fromkeys((source_event_id, *selection_handled_turn.source_event_ids)))
             try:
                 # The selection has no inbound attachments. Its reply builds those from the final thread history.
@@ -381,12 +383,7 @@ class InteractiveSelections:
                     existing_event_id=ack_event_id,
                     interactive_span_id=interactive_span_id,
                     user_id=facts.run_requester_id,
-                    response_envelope=self._interactive_selection_response_envelope(
-                        target=response_target,
-                        facts=facts,
-                        source_event_id=source_event_id,
-                        selected_value=selection.selected_value,
-                    ),
+                    response_envelope=envelope,
                     matrix_run_metadata=self.deps.turn_store.build_run_metadata(selection_handled_turn),
                     prepare_source_turn=lambda history: self.deps.turn_store.prepare_pending_response_source(
                         target=response_target,
@@ -395,6 +392,8 @@ class InteractiveSelections:
                     ),
                 )
             except Exception as error:
+                if ack_event_id is None:
+                    raise
                 response_event_id = await self._finalize_dispatch_failure(
                     target=response_target,
                     error=error,

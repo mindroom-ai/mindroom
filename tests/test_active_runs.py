@@ -1224,6 +1224,7 @@ async def test_interactive_selection_active_run_coverage_skip_and_bot_wiring(
                     "Any",
                     SimpleNamespace(
                         placeholder_ai_run_content=lambda *_a, **_kw: None,
+                        allows_pre_final_progress=lambda _envelope: not kw.get("protected", False),
                         generate_response=AsyncMock(side_effect=kw.get("generate", generate_response)),
                     ),
                 ),
@@ -1282,6 +1283,7 @@ async def test_interactive_selection_active_run_coverage_skip_and_bot_wiring(
 
     before_skip = len(client.puts)
     skip_gen = AsyncMock(return_value=Owned())
+    protected_ack = AsyncMock()
     for sel in (
         build_selections(
             can_publish=lambda _r: False,
@@ -1293,6 +1295,7 @@ async def test_interactive_selection_active_run_coverage_skip_and_bot_wiring(
             ack=AsyncMock(return_value=("$ack", "sp")),
             generate=skip_gen,
         ),
+        build_selections(protected=True, ack=protected_ack, generate=skip_gen),
         build_selections(terminal=True),
     ):
         await sel._execute_admitted_interactive_selection(
@@ -1304,6 +1307,7 @@ async def test_interactive_selection_active_run_coverage_skip_and_bot_wiring(
         )
     await _wait_workers_done(publisher)
     assert len(client.puts) == before_skip
+    protected_ack.assert_not_awaited()
 
     bot = _bot(tmp_path / "agent-bot")
     assert bot._interactive_selections.deps.active_runs is bot._active_runs

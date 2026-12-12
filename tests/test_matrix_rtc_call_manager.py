@@ -4247,6 +4247,36 @@ async def test_plugin_call_memory_pins_before_origin_resolution_and_preserves_wr
 
 
 @pytest.mark.asyncio
+async def test_call_transcript_writes_back_to_opted_in_provider(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Normal hangup writes a reference with the original Matrix call identity, not a reply permit."""
+    _patch_call_writeback(monkeypatch)
+    async with memory_turn(tmp_path, requires_delivery_authorization=True) as turn:
+        config = _config()
+        config.plugins = turn.config.plugins
+        config.agents["helper"].memory_backend = "plugin:notes"
+        publish_plugins(turn.plugins.generation)
+        client, bridge = _client(), FakeBridge()
+        client.room_get_state.return_value = _state_response(_remote_member_event(), _agent_call_state_event())
+        manager = _manager(client, bridge, tmp_path, config=config, tool_support=_origin_tool_support())
+        with tool_runtime_context(None):
+            await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
+            await _talk_then_hang_up(manager, client, bridge)
+        await manager.shutdown()
+
+        provider = memory_provider(turn.plugins)
+        [(action, ctx, content, metadata)] = provider.calls
+        assert action == "add"
+        assert ctx.identity.channel == "matrix"
+        assert ctx.identity.requester_id == "@alice:example.org"
+        assert ctx.identity.session_id.startswith(f"{ROOM_ID}:call:")
+        assert content.endswith(f"Transcript: {metadata['transcript_path']}")
+        assert not provider.authorizations
+
+
+@pytest.mark.asyncio
 async def test_call_transcript_memory_is_charged_to_the_callers_call(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

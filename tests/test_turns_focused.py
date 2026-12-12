@@ -303,6 +303,7 @@ class _RecordingResponseRunner:
     deferred_sync_restart_error: asyncio.CancelledError | None = None
     # Participation declined the turn before any reply existed, leaving its caller to record and settle it.
     complete_without_response: bool = False
+    show_pre_final_progress: bool = True
     requests: list[ResponseRequest] = field(default_factory=list)
     model_responses_started: int = 0
     fixed_replies: list[tuple[ResponseRequest, FixedReply]] = field(default_factory=list)
@@ -353,6 +354,10 @@ class _RecordingResponseRunner:
         """Await every runner-owned response task, surfacing its failures."""
         for task in self.inbox_tasks:
             await task
+
+    def allows_pre_final_progress(self, _envelope: MessageEnvelope) -> bool:
+        """Stand in for the runner's protected-reply classification."""
+        return self.show_pre_final_progress
 
     def placeholder_ai_run_content(self, target: MessageTarget, *, requester_id: str | None) -> dict[str, Any]:  # noqa: ARG002
         """Name no model on a selection's acknowledgement; these tests follow its sources, not its content."""
@@ -7335,9 +7340,16 @@ async def test_same_turn_after_restart_produces_exactly_one_response(config: Con
 
 
 @pytest.mark.asyncio
-async def test_interactive_selection_acks_generates_and_records_once(config: Config, tmp_path: Path) -> None:
-    """The interactive selection path acks, runs generation, and records the turn."""
+@pytest.mark.parametrize("protected", [False, True], ids=["ordinary", "protected"])
+async def test_interactive_selection_acks_generates_and_records_once(
+    config: Config,
+    tmp_path: Path,
+    *,
+    protected: bool,
+) -> None:
+    """Interactive selections run and settle once, without a placeholder for a protected reply."""
     harness = _build_harness(config, tmp_path)
+    harness.runner.show_pre_final_progress = not protected
     room = nio.MatrixRoom(_ROOM_ID, _entity_user_id(config, "general"))
     selection = InteractiveSelection(
         question_event_id="$question:localhost",
@@ -7356,18 +7368,21 @@ async def test_interactive_selection_acks_generates_and_records_once(config: Con
         response_target=harness.selections._interactive_selection_target(room.room_id, selection),
     )
 
-    assert len(harness.gateway.sent) == 1
-    ack_request = harness.gateway.sent[0]
-    assert ack_request.response_text == "Thinking..."
-    assert ack_request.target.resolved_thread_id == selection.thread_id
-    assert ack_request.target.reply_to_event_id == selection.question_event_id
-    assert ack_request.reply_write is not None
-    assert ack_request.reply_write.span.delivery_id == "$selection:localhost"
+    if protected:
+        assert not harness.gateway.sent
+    else:
+        assert len(harness.gateway.sent) == 1
+        ack_request = harness.gateway.sent[0]
+        assert ack_request.response_text == "Thinking..."
+        assert ack_request.target.resolved_thread_id == selection.thread_id
+        assert ack_request.target.reply_to_event_id == selection.question_event_id
+        assert ack_request.reply_write is not None
+        assert ack_request.reply_write.span.delivery_id == "$selection:localhost"
 
     assert len(harness.runner.requests) == 1
     request = harness.runner.requests[0]
     assert request.prompt == interactive.build_selection_prompt(selection)
-    assert request.existing_event_id == "$sent-1:localhost"
+    assert request.existing_event_id == (None if protected else "$sent-1:localhost")
     assert request.response_envelope.target.reply_to_event_id == selection.question_event_id
     assert request.response_envelope.target.resolved_thread_id == selection.thread_id
     # The selection queued as a barrier, but its answer replies to a message.

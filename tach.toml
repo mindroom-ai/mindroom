@@ -12616,6 +12616,11 @@ from = ["mindroom.matrix.client_session"]
 visibility = ["mindroom.delivery_gateway", "mindroom.matrix.client_delivery"]
 
 [[interfaces]]
+expose = ["MatrixRoomSendEncryptionChangedError"]
+from = ["mindroom.matrix.client_session"]
+visibility = ["mindroom.matrix.client_delivery"]
+
+[[interfaces]]
 expose = ["MatrixToDeviceSendAbortedError"]
 from = ["mindroom.matrix.client_session"]
 visibility = ["mindroom.matrix.olm_to_device"]

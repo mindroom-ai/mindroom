@@ -3752,6 +3752,7 @@ async def test_buffered_pause_preserves_consent_without_publishing(  # noqa: PLR
         assert paused_answer.text == paused.response_text
         assert tool_context.execution_identity.requester_id == request.user_id
         assert tool_context._memory_reply_binding == binding
+        assert not restarted._active_runs.active_thread_ids_for_room(target.room_id)
         with tool_runtime_context(tool_context):
             await memory.get_agent_memory("m", "general", restarted.config, recovery.deps.runtime_paths)
         return CompletedApprovalRun("complete answer", {})
@@ -6565,13 +6566,24 @@ async def test_opt_in_reply_collects_before_any_matrix_write(tmp_path: Path, *, 
         async with bound_memory_plugins(bot.config, plugins.runtime_paths) as serving:
             publish_plugins(serving.generation)
             final = AsyncMock(return_value=completed_outcome("$final", body="one two"))
+            target = _target()
+            typing: list[str] = []
+
+            @asynccontextmanager
+            async def show_typing(_client: object, room_id: str, **_kwargs: object) -> AsyncIterator[None]:
+                typing.append(room_id)
+                assert not bot._active_runs.active_thread_ids_for_room(room_id)
+                yield
+
             with (
                 _agent_turn(streamed_answer(AsyncMock(return_value="one two")), streaming=True),
+                patch("mindroom.reply_turn.request.typing_indicator", show_typing),
                 patch.object(DeliveryGateway, "deliver_final", new=final),
                 patch.object(DeliveryGateway, "deliver_stream", new=AsyncMock(side_effect=AssertionError("streamed"))),
             ):
-                await runner.generate_response(_plain_request(_target()))
+                await runner.generate_response(_plain_request(target))
                 runner.deps.delivery_gateway.send_text.assert_not_awaited()
+            assert typing == [target.room_id]
             assert final.await_args.args[0].response_text == "one two"
 
 

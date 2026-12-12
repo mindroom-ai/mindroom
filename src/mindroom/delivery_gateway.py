@@ -29,6 +29,7 @@ from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.matrix_delivery import (
     MatrixDeliveryWorker,
     PermanentDeliveryError,
+    ReconcileDeliveryError,
     RecoveryOutcome,
     ReplyRowDelivery,
     ReplyRowEnqueuer,
@@ -429,6 +430,7 @@ def _shown_before(reply: rl.Reply, handle: SpanHandle | None) -> Presentation:
 
 
 _MEMORY_DELIVERY_KEY = "memory_delivery"
+_MEMORY_DELIVERY_WIRE_TYPE_KEY = "memory_delivery_wire_type"
 _INVALID_MEMORY_DELIVERY = "Invalid protected Matrix reply metadata"
 _UNSUPPORTED_MEMORY_DELIVERY = "Protected Matrix replies require one inline text event"
 
@@ -698,7 +700,6 @@ _PERMANENT_MATRIX_DELIVERY_FAILURES = frozenset(
     {
         MatrixDeliveryFailureKind.PAYLOAD_TOO_LARGE,
         MatrixDeliveryFailureKind.ENCRYPTION_REFUSED,
-        MatrixDeliveryFailureKind.AUTHORIZATION_DENIED,
     },
 )
 
@@ -895,12 +896,17 @@ class DeliveryGateway:
         client = self._ready_client()
         guard = None
         fence = None
+        wire_event_type = None
         if _requires_memory_authorization(claimed):
             _require_inline_text(content, claimed, claimed.edits_event_id)
             if transaction_id != claimed.transaction_id:
                 raise PermanentDeliveryError(_INVALID_MEMORY_DELIVERY)
             ctx = await self._memory_delivery_context(claimed, client, edits_event_id=claimed.edits_event_id)
             guard = partial(self._authorize_memory_attempt, claimed, ctx)
+            reserved_type = (claimed.result or {}).get(_MEMORY_DELIVERY_WIRE_TYPE_KEY)
+            if not isinstance(reserved_type, str) or reserved_type not in ("m.room.message", "m.room.encrypted"):
+                raise ReconcileDeliveryError(_INVALID_MEMORY_DELIVERY)
+            wire_event_type = reserved_type
 
             def fence() -> bool:
                 # The worker reconciled (or first claimed) this transaction in the recorded device namespace.
@@ -919,11 +925,16 @@ class DeliveryGateway:
             message_type=claimed.event_type,
             transaction_id=transaction_id,
             transient_failure_recoverable=True,
+            wire_event_type=wire_event_type,
             authorize_attempt=guard,
             write_allowed=fence,
         )
         if isinstance(outcome, MatrixDeliveryFailure):
             detail = _matrix_delivery_failure_reason(outcome)
+            if outcome.kind is MatrixDeliveryFailureKind.AUTHORIZATION_DENIED:
+                raise ReconcileDeliveryError(detail, withheld=True)
+            if guard is not None and outcome.kind is MatrixDeliveryFailureKind.ENCRYPTION_GUARD:
+                raise ReconcileDeliveryError(detail)
             if outcome.kind in _PERMANENT_MATRIX_DELIVERY_FAILURES:
                 raise PermanentDeliveryError(detail)
             msg = f"Matrix refused {what} for turn {claimed.delivery_id!r} stage {claimed.stage.value!r}: {detail}"
@@ -1069,7 +1080,7 @@ class DeliveryGateway:
             delivery_content=_reply_row_wire_content(claimed),
             delivery_event_type=claimed.event_type,
         )
-        if event_id is not None:
+        if event_id is not None and not _requires_memory_authorization(claimed):
             await self._deliver_missing_continuations(claimed)
         return event_id
 
@@ -3019,7 +3030,13 @@ class DeliveryGateway:
         intent = cast("_ResponseIntent", pending.response_intent)
         client = self._ready_client()
         room_id = pending.room_id
-        encryption = await resolve_room_encryption_outcome(client, room_id, operation="prepare_durable_delivery")
+        protected = _requires_memory_authorization(pending)
+        encryption = await resolve_room_encryption_outcome(
+            client,
+            room_id,
+            operation="prepare_durable_delivery",
+            verify_plaintext=protected,
+        )
         if isinstance(encryption, MatrixDeliveryFailure):
             if on_failure is not None:
                 on_failure(encryption)
@@ -3037,7 +3054,6 @@ class DeliveryGateway:
             room_id,
             room_encrypted=encryption,
         )
-        protected = _requires_memory_authorization(pending)
         split = not protected and self.deps.runtime.config.defaults.large_message_strategy == "split"
         wire_content = fit_reasoning_to_ordinary_event(
             client,
@@ -3063,6 +3079,10 @@ class DeliveryGateway:
             if not fits_one_event(client, room_id, wire_content, room_encrypted=True):
                 raise PermanentDeliveryError(_UNSUPPORTED_MEMORY_DELIVERY)
             prepared = wire_content
+            result = {
+                **(result or {}),
+                _MEMORY_DELIVERY_WIRE_TYPE_KEY: "m.room.encrypted" if encryption else pending.event_type,
+            }
         elif segmented is not None:
             prepared = segmented.first
             result = {**(result or {}), _SEGMENT_PAYLOADS_RESULT_KEY: list(segmented.continuations)}

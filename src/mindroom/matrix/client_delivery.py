@@ -21,6 +21,7 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.client_session import (
     MatrixDeliveryAuthorizationError,
     MatrixRoomSendAbortedError,
+    MatrixRoomSendEncryptionChangedError,
     MindRoomAsyncClient,
 )
 from mindroom.matrix.guarded_rooms import send_refused
@@ -233,7 +234,7 @@ async def _send_prepared_room_message(
             ignore_unverified_devices=True,
             **({"tx_id": transaction_id} if transaction_id is not None else {}),
         )
-    except MatrixDeliveryAuthorizationError:
+    except (MatrixDeliveryAuthorizationError, MatrixRoomSendEncryptionChangedError):
         raise
     except MatrixRoomSendAbortedError:
         pass
@@ -497,10 +498,7 @@ async def send_frozen_outcome(
         return room_encrypted
     current_event_type = "m.room.encrypted" if room_encrypted and message_type != "m.reaction" else message_type
     if wire_event_type is not None and current_event_type != wire_event_type:
-        return MatrixDeliveryFailure(
-            MatrixDeliveryFailureKind.ENCRYPTION_GUARD,
-            "Room encryption changed the event type of the reserved transaction",
-        )
+        return _wire_event_type_changed()
     if authorize_attempt is not None and (not isinstance(client, MindRoomAsyncClient) or not transaction_id):
         return MatrixDeliveryFailure(MatrixDeliveryFailureKind.AUTHORIZATION_UNAVAILABLE, "Unfenced Matrix transport")
     cache_bypass = client.rooms.get(room_id) is None and not room_encrypted
@@ -516,6 +514,13 @@ async def send_frozen_outcome(
         authorize_attempt=authorize_attempt,
         write_allowed=write_allowed,
         transient_failure_recoverable=transient_failure_recoverable,
+    )
+
+
+def _wire_event_type_changed() -> MatrixDeliveryFailure:
+    return MatrixDeliveryFailure(
+        MatrixDeliveryFailureKind.ENCRYPTION_GUARD,
+        "Room encryption changed the event type of the reserved transaction",
     )
 
 
@@ -615,6 +620,8 @@ async def _deliver_prepared_message(
                 transaction_id=transaction_id,
                 write_allowed=write_allowed,
             )
+    except MatrixRoomSendEncryptionChangedError:
+        return _wire_event_type_changed()
     except MatrixDeliveryAuthorizationError as error:
         kind = (
             MatrixDeliveryFailureKind.AUTHORIZATION_DENIED
