@@ -2062,7 +2062,13 @@ depends_on = [
     "mindroom.config.approval",
     "mindroom.constants",
     "mindroom.tool_system.approval_exemptions",
+    "mindroom.tool_system.context_scope",
+    "mindroom.tool_system.filters",
+    "mindroom.tool_system.runtime_context",
+    "mindroom.tool_system.worker_routing",
     "mindroom.logging_config",
+    "mindroom.mcp.config",
+    "mindroom.mcp.toolkit",
     "mindroom.requester_identity",
     "mindroom.tool_approval_grants",
 ]
@@ -7510,6 +7516,7 @@ depends_on = [
 ]
 visibility = [
     "mindroom.agents",
+    "mindroom.approval.tool_approval",
     "mindroom.approval.tool_owners",
     "mindroom.headless",
     "mindroom.mcp.registry",
@@ -9950,6 +9957,7 @@ visibility = [
     "mindroom.workflow_runs.peer_delivery",
     "mindroom.agent_loop",
     "mindroom.approval.plugin_decisions",
+    "mindroom.approval.tool_approval",
     "mindroom.providers.registry",
     "mindroom.reply_scope",
     "mindroom.tool_system.invocation",
@@ -10096,6 +10104,7 @@ depends_on = [
 path = "mindroom.tool_system.filters"
 depends_on = []
 visibility = [
+    "mindroom.approval.tool_approval",
     "mindroom.mcp.manager",
     "mindroom.mcp.toolkit",
     "mindroom.tool_jobs.authorization",

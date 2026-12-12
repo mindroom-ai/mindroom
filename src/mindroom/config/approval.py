@@ -55,6 +55,13 @@ def _canonical_arguments_json(arguments: Mapping[str, Any] | None) -> str:
     return json.dumps(arguments, sort_keys=True, separators=(",", ":"))
 
 
+def _validate_mcp_read_only(value: object) -> object:
+    if value is not None and type(value) is not bool:
+        msg = "mcp_read_only must be a boolean or null"
+        raise ValueError(msg)
+    return value
+
+
 class ApprovalRuleConfig(BaseModel):
     """One ordered tool-approval rule."""
 
@@ -76,6 +83,14 @@ class ApprovalRuleConfig(BaseModel):
         description=(
             "Optional mapping of top-level argument names to scalar matchers or non-empty lists of matchers; "
             "every listed key must match"
+        ),
+    )
+    mcp_read_only: bool | None = Field(
+        default=None,
+        description=(
+            "True matches only MCP tools whose trusted, current catalog declares readOnlyHint: true. "
+            "False matches everything else, including non-MCP tools and tools with false, missing, stale, "
+            "or uncached hints. Tool, agent, and argument filters still apply."
         ),
     )
     action: _ApprovalAction | None = Field(
@@ -140,6 +155,8 @@ class ApprovalRuleConfig(BaseModel):
             msg = "tool_approval.rules[].script must not be empty"
             raise ValueError(msg)
         return value
+
+    _validate_mcp_read_only = field_validator("mcp_read_only", mode="before")(_validate_mcp_read_only)
 
     @field_validator("timeout_days", mode="before")
     @classmethod

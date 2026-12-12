@@ -220,6 +220,10 @@ class MindRoomMCPToolkit(Toolkit):
                     "input_schema": tool.input_schema,
                     "output_schema": tool.output_schema,
                     "title": tool.title,
+                    "read_only_hint": tool.read_only_hint,
+                    "destructive_hint": tool.destructive_hint,
+                    "idempotent_hint": tool.idempotent_hint,
+                    "open_world_hint": tool.open_world_hint,
                 }
                 for tool in self._filtered_catalog_tools(catalog)
             ],
