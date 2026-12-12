@@ -7180,6 +7180,9 @@ visibility = ["mindroom.memory.functions", "mindroom.ai", "mindroom.loop_hooks"]
 [[modules]]
 path = "mindroom.memory.functions"
 depends_on = [
+    "mindroom.tool_system.context_scope",
+    "mindroom.tool_system.plugins",
+    "mindroom.tool_system.runtime_context",
     "mindroom.ai_policy",
     "mindroom.background_tasks",
     "mindroom.preload_cap",
@@ -9913,6 +9916,7 @@ depends_on = [
 path = "mindroom.tool_system.context_scope"
 depends_on = []
 visibility = [
+    "mindroom.memory.functions",
     "mindroom.execution_preparation",
     "mindroom.owner_run_options",
     "mindroom.workflow_runs.peer_delivery",

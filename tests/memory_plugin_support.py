@@ -2,12 +2,28 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from contextlib import asynccontextmanager
+from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock, MagicMock
 
+import nio
+
+from mindroom.config.main import Config
+from mindroom.hooks.context import HookBindings
+from mindroom.hooks.state import build_hook_room_state_events_querier
+from mindroom.memory.runtime import bind_memory, retire_memory
+from mindroom.message_target import MessageTarget
+from mindroom.tool_system.plugins import ConfigPlugins, prepare_plugins
+from mindroom.tool_system.runtime_context import tool_runtime_context
+from tests.authorization_helpers import make_test_tool_runtime_context
+from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.test_plugin_check import _write_plugin
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
     from pathlib import Path
+
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 
 _MEMORY_SOURCE = """\
@@ -58,6 +74,126 @@ async def create_memory_backend(settings, runtime_paths: RuntimePaths) -> Memory
         raise RuntimeError('private-value')
     return Backend(name, settings, runtime_paths)
 """
+
+
+PROVIDER_SOURCE = """\
+from mindroom.plugin_api import (
+    MemoryAddResult, MemoryCapabilities, MemoryEntrypointContext, MemorySearchOutcome,
+)
+
+class Backend:
+    context_label = 'notebook'
+    failure = degraded = None
+    read_state = closed = False
+    entrypoint = MemoryEntrypointContext()
+    result = MemoryAddResult('created')
+
+    def __init__(self, settings):
+        self.settings = settings
+        self.capabilities = MemoryCapabilities(**settings.get('capabilities', {}))
+        self.calls = []
+        self.states = []
+
+    def record(self, action, ctx, *data):
+        assert not self.closed
+        self.calls.append((action, ctx, *data))
+        if self.failure:
+            raise self.failure
+
+    async def search(self, ctx, query, *, limit, editable=False, recall=False):
+        self.record('recall' if recall else 'search', ctx, query, limit, editable)
+        rows = [{'id': 'm', 'memory': 'safe note'}]
+        if self.read_state:
+            state = await ctx.query_room_state_events(ctx.room_id, 'notes')
+            rows = [{'memory': event.content['note']} for event in state.values()] if state is not None else []
+            self.states.append(state)
+        return MemorySearchOutcome(rows[:limit], self.degraded)
+
+    async def add(self, ctx, content, *, metadata=None):
+        self.record('add', ctx, content, metadata)
+        return self.result
+
+    async def list_all(self, ctx, *, limit):
+        self.record('list', ctx, limit)
+        return []
+
+    async def get(self, ctx, memory_id):
+        self.record('get', ctx, memory_id)
+
+    async def update(self, ctx, memory_id, content):
+        self.record('update', ctx, memory_id, content)
+
+    async def delete(self, ctx, memory_id):
+        self.record('delete', ctx, memory_id)
+
+    async def load_entrypoint_context(self, ctx):
+        self.record('entrypoint', ctx)
+        return self.entrypoint
+
+    async def store_conversation(self, ctx, messages):
+        self.record('store', ctx, messages)
+
+    async def aclose(self):
+        self.closed = True
+
+async def create_memory_backend(settings, runtime_paths):
+    return Backend(settings)
+"""
+
+
+def note_state(note: str) -> nio.RoomGetStateResponse:
+    """Current notes event at the Matrix state boundary."""
+    event = {"type": "notes", "state_key": "", "sender": "@user:test", "content": {"note": note}}
+    return nio.RoomGetStateResponse([event], "!room:test")
+
+
+def memory_provider(plugins: ConfigPlugins, name: str = "notes") -> Any:  # noqa: ANN401
+    """Inspect the instance of the temporary plugin, not the module or its factory."""
+    assert plugins.generation.memory is not None
+    return plugins.generation.memory.backend(name, plugins)
+
+
+@asynccontextmanager
+async def memory_turn(tmp_path: Path, **capabilities: bool) -> AsyncIterator[ToolRuntimeContext]:
+    """Serve a private plugin view inside an ordinary Matrix turn."""
+    paths = test_runtime_paths(tmp_path)
+    config = Config.model_validate(
+        {
+            "models": {"default": {"provider": "openai", "id": "test-model"}},
+            "agents": {
+                "general": {"display_name": "General"},
+                "helper": {"display_name": "Helper"},
+                "other": {"display_name": "Other", "memory_backend": "plugin:other"},
+            },
+            "plugins": [
+                {
+                    "path": str(write_memory_plugin(tmp_path / name, PROVIDER_SOURCE)),
+                    "settings": {"capabilities": capabilities},
+                }
+                for name in ("notes", "other")
+            ],
+            "memory": {"backend": "plugin:notes"},
+        },
+    )
+    plugins = await bind_memory(config, ConfigPlugins.of(prepare_plugins(config, paths), config, paths))
+    client = AsyncMock(spec=nio.AsyncClient)
+    turn = make_test_tool_runtime_context(
+        agent_name="general",
+        config=config,
+        runtime_paths=paths,
+        plugins=plugins,
+        client=client,
+        target=MessageTarget("!room:test", "$src", "$resolved", None, "session"),
+        requester_id="@user:test",
+        conversation_reader=MagicMock(),
+        relations=MagicMock(),
+        hooks=HookBindings(room_state_events_querier=build_hook_room_state_events_querier(client)),
+    )
+    try:
+        with tool_runtime_context(turn):
+            yield turn
+    finally:
+        await retire_memory(plugins.generation)
 
 
 def memory_events(tmp_path: Path) -> list[str]:

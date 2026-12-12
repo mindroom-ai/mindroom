@@ -16,7 +16,9 @@ from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.embeddings.errors import EmbedderRequestError, openai_embedder_error
 from mindroom.embeddings.health_state import capture_embedder_health_recorder, get_embedder_failure
+from mindroom.memory import functions as memory
 from mindroom.memory.config import _Mem0Embedder, _Mem0StrictOpenAIEmbedder, mem0_chroma_path
+from mindroom.memory.contracts import MemoryCapabilities
 from mindroom.memory.functions import MemoryPromptParts
 from mindroom.memory.functions import add_agent_memory as public_add_agent_memory
 from mindroom.memory.functions import build_memory_prompt_parts as public_build_memory_prompt_parts
@@ -1029,3 +1031,23 @@ class TestMemoryFacade:
         assert "Quarterly numbers are due Friday" in team_file.read_text(encoding="utf-8")
         assert from_general is not None
         assert from_general["memory"] == "Quarterly numbers are due Friday"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selector", ["file", "mem0", "none"])
+async def test_builtin_capabilities_and_scope_rejection_need_no_store_or_view(tmp_path: Path, selector: str) -> None:
+    config = _test_config(tmp_path)
+    config.memory.backend = selector
+    paths = runtime_paths_for(config)
+    with (
+        patch("mindroom.memory._backend.create_memory_instance") as store,
+        patch.object(memory, "current_plugins") as view,
+    ):
+        assert memory.memory_capabilities("general", config, paths) == MemoryCapabilities(
+            stores_conversations=selector != "none",
+            supports_entrypoint_context=selector == "file",
+        )
+        with pytest.raises(ValueError, match="scope"):
+            await public_search_agent_memories("question", "general", config, paths, scope="notes")
+        store.assert_not_called()
+        view.assert_not_called()

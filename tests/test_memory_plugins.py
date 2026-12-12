@@ -6,8 +6,9 @@ import asyncio
 import json
 from dataclasses import replace
 from typing import TYPE_CHECKING
-from unittest.mock import patch
+from unittest.mock import AsyncMock, call, patch
 
+import nio
 import pytest
 from typer.testing import CliRunner
 
@@ -17,11 +18,16 @@ from mindroom.config.main import Config, ConfigRuntimeValidationError
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.config.worker_projection import worker_config_data
 from mindroom.headless import HeadlessConfigError, run_turn
+from mindroom.hooks.state import chain_hook_room_state_events_queriers
+from mindroom.memory import functions as memory
 from mindroom.memory.contracts import MemoryBackendUnavailableError
+from mindroom.memory.entrypoint_snapshots import ConversationRef
 from mindroom.memory.runtime import bind_memory, retire_memory
+from mindroom.memory.shared import MemoryEntrypointContext
 from mindroom.plugin_check import check_plugin
 from mindroom.tool_system import plugins as plugins_module
 from mindroom.tool_system.agent_tools import resolve_agent_tools
+from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.tool_system.plugins import (
@@ -30,9 +36,19 @@ from mindroom.tool_system.plugins import (
     load_headless_plugins,
     preload_plugins,
     prepare_plugins,
+    publish_plugins,
     refresh_plugins,
 )
-from tests.memory_plugin_support import LIFECYCLE_SOURCE, memory_events, write_memory_plugin
+from mindroom.tool_system.runtime_context import DetachedRequesterContext, detached_tool_scope, tool_runtime_context
+from tests.authorization_helpers import isolated_membership_index
+from tests.memory_plugin_support import (
+    LIFECYCLE_SOURCE,
+    memory_events,
+    memory_provider,
+    memory_turn,
+    note_state,
+    write_memory_plugin,
+)
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.support.config_reload import initialize_from_config_file
 from tests.test_headless_mcp_minimal import _config
@@ -415,3 +431,230 @@ async def test_cancelled_startup_before_publication_retires_candidate(tmp_path: 
         await initialize_from_config_file(paths)
     assert plugins_module._PUBLISHED is previous
     assert memory_events(tmp_path) == ["import:a", "open:a", "close:a"]
+
+
+@pytest.mark.asyncio
+async def test_plugin_recall_reads_live_state_and_never_warms_a_dynamic_prefix(tmp_path: Path) -> None:
+    """A repeated conversation cannot retain a note or a degradation notice in its static prefix."""
+    async with memory_turn(tmp_path) as turn:
+        backend = memory_provider(turn.plugins)
+        backend.read_state = True
+        backend.degraded = "partial results"
+        ref = ConversationRef((None, None), tmp_path / "snapshot.json")
+        args = ("general", turn.config, turn.runtime_paths)
+        with patch.object(
+            turn.client,
+            "room_get_state",
+            side_effect=[note_state("first-note"), note_state("second")],
+        ) as read:
+            first = await memory.build_memory_prompt_parts("q", *args, conversation=ref)
+            second = await memory.build_memory_prompt_parts("q", *args, conversation=ref)
+            assert await memory.conversation_entrypoint_preamble(*args, None, conversation=ref) == ""
+        assert first.session_preamble == second.session_preamble == ""
+        assert "first-note" in first.transient_turn_context
+        assert "partial results" in first.transient_turn_context
+        assert "first-note" not in second.transient_turn_context
+        assert "second" in second.transient_turn_context
+        assert not ref.snapshot.exists()
+        assert read.await_args_list == [call(turn.room_id), call(turn.room_id)]
+        assert [op for op, *_ in backend.calls] == ["recall", "recall"]
+        assert backend.calls[0][1].execution_identity == turn.execution_identity
+        assert backend.calls[0][1].backend == "plugin:notes"
+        assert backend.calls[0][1] is not backend.calls[1][1]
+
+
+@pytest.mark.asyncio
+async def test_plugin_reader_preserves_empty_fallback_missing_and_transport_failure(tmp_path: Path) -> None:
+    """Only Matrix error responses consult the steward. Transport failures are not healthy misses."""
+    async with memory_turn(tmp_path) as turn:
+        backend = memory_provider(turn.plugins)
+        backend.read_state = True
+        fallback = AsyncMock(return_value=None)
+        reader = chain_hook_room_state_events_queriers(turn.client, fallback)
+        hooks = replace(turn.hooks, room_state_events_querier=reader)
+        responses = [
+            nio.RoomGetStateResponse([], turn.room_id),
+            nio.RoomGetStateError("forbidden"),
+            OSError("private"),
+            asyncio.CancelledError(),
+        ]
+        args = ("q", "general", turn.config, turn.runtime_paths)
+        with (
+            tool_runtime_context(replace(turn, hooks=hooks)),
+            patch.object(turn.client, "room_get_state", side_effect=responses),
+        ):
+            await memory.search_agent_memories(*args)
+            await memory.search_agent_memories(*args)
+            assert backend.states == [{}, None]
+            with pytest.raises(MemoryBackendUnavailableError) as error:
+                await memory.search_agent_memories(*args)
+            assert error.value.__suppress_context__
+            assert "private" not in str(error.value)
+            with pytest.raises(asyncio.CancelledError):
+                await memory.search_agent_memories(*args)
+            fallback.assert_awaited_once_with(turn.room_id, "notes")
+
+
+@pytest.mark.asyncio
+async def test_plugin_handoff_never_inherits_ambient_turn_facts(tmp_path: Path) -> None:
+    """An explicit source is authoritative even when it has no identity or reader."""
+    async with memory_turn(tmp_path, stores_conversations=True) as turn:
+        backend = memory_provider(turn.plugins)
+        source = memory.MemorySource(turn.plugins, None)
+        config, paths = turn.config, turn.runtime_paths
+        await memory.add_agent_memory("note", "general", config, paths, source=source)
+        ctx = backend.calls[-1][1]
+        assert ctx.execution_identity is ctx.requester_id is ctx.session_id is ctx.room_state_events_querier is None
+        await memory.store_conversation_memory(
+            "hello",
+            ["helper", "general"],
+            "original",
+            config,
+            paths,
+            user_id="@original:test",
+            team_name="team",
+            execution_identity=turn.execution_identity,
+            source=source,
+        )
+        op, ctx, messages = backend.calls[-1]
+        assert op == "store"
+        assert messages == [{"role": "user", "content": "hello"}]
+        assert ctx.caller == ("general", "helper")
+        assert ctx.team_name == "team"
+        assert (ctx.session_id, ctx.requester_id, ctx.thread_id) == ("original", "@original:test", "$resolved")
+        assert ctx.room_state_events_querier is None
+        detached = DetachedRequesterContext(
+            "@detached:test",
+            config,
+            paths,
+            isolated_membership_index(),
+            lambda: config,
+            None,
+            plugins=turn.plugins,
+            hooks=turn.hooks,
+        )
+        with detached_requester_context(detached), detached_tool_scope(None):
+            await memory.get_agent_memory("m", "general", config.model_copy(), paths)
+        ctx = backend.calls[-1][1]
+        assert ctx.requester_id == "@detached:test"
+        assert ctx.room_id is ctx.session_id is None
+        assert ctx.room_state_events_querier is turn.hooks.room_state_events_querier
+
+
+@pytest.mark.asyncio
+async def test_plugin_static_snapshot_tracks_selector_and_compaction(tmp_path: Path) -> None:
+    """Providers using one file cannot accidentally reuse each other's cached preambles."""
+    async with memory_turn(tmp_path, supports_entrypoint_context=True) as turn:
+        path = tmp_path / "shared.md"
+        path.write_text("old")
+        backend = memory_provider(turn.plugins)
+        backend.entrypoint = MemoryEntrypointContext(path, path.read_text())
+        ref = ConversationRef((None, None), tmp_path / "snapshots" / "copy.json")
+        args = (turn.config, turn.runtime_paths)
+        first = await memory.build_memory_prompt_parts("q", "general", *args, conversation=ref)
+        assert "old" in first.session_preamble
+        assert "safe note" not in first.session_preamble
+        path.write_text("old\nnew")
+        backend.entrypoint = MemoryEntrypointContext(path, path.read_text())
+        assert (
+            await memory.conversation_entrypoint_preamble("general", *args, None, conversation=ref)
+            == first.session_preamble
+        )
+        other = memory_provider(turn.plugins, "other")
+        other.entrypoint = backend.entrypoint
+        assert "new" in await memory.conversation_entrypoint_preamble("other", *args, None, conversation=ref)
+        other.entrypoint = MemoryEntrypointContext(path, "old\nnew\nlatest")
+        compacted = replace(ref, compaction=("summary", None))
+        assert "latest" in await memory.conversation_entrypoint_preamble("other", *args, None, conversation=compacted)
+        other.entrypoint = MemoryEntrypointContext(text="unsafe")
+        with pytest.raises(MemoryBackendUnavailableError):
+            await memory.build_memory_prompt_parts("q", "other", *args, conversation=ref)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed_settings", [False, True])
+async def test_retired_primary_rebinds_the_same_selector_only_between_operations(
+    tmp_path: Path,
+    *,
+    changed_settings: bool,
+) -> None:
+    """A full reload can replace any module, never the implementation halfway through a recall."""
+    async with memory_turn(tmp_path, supports_entrypoint_context=True) as turn:
+        config, paths = turn.config, turn.runtime_paths
+        old = memory_provider(turn.plugins)
+        old.read_state = True
+        publish_plugins(turn.plugins.generation)
+        replacement = config.model_copy(deep=True)
+        if changed_settings:
+            replacement.plugins[0].settings["capabilities"] = {"stores_conversations": True}
+        else:
+            module = tmp_path / "other" / "memory.py"
+            module.write_text(module.read_text() + "\nversion = 2\n")
+        fresh = await bind_memory(
+            replacement,
+            ConfigPlugins.of(prepare_plugins(replacement, paths), replacement, paths),
+        )
+        new = memory_provider(fresh)
+        try:
+
+            async def reload_during_search(room_id: str) -> nio.RoomGetStateResponse:
+                assert room_id == turn.room_id
+                publish_plugins(fresh.generation)
+                await retire_memory(turn.plugins.generation)
+                assert not old.closed
+                return note_state("before")
+
+            with patch.object(turn.client, "room_get_state", side_effect=reload_during_search):
+                await memory.build_memory_prompt_parts("q", "general", config, paths)
+            assert [op for op, *_ in old.calls] == ["recall", "entrypoint"]
+            assert old.closed
+            assert memory.memory_capabilities("general", config, paths) == new.capabilities
+            await memory.get_agent_memory("m", "general", config, paths)
+            source = memory.MemorySource(turn.plugins, turn.hooks.room_state_events_querier)
+            with tool_runtime_context(None):
+                await memory.store_conversation_memory("q", "general", "s", config, paths, source=source)
+            assert [op for op, *_ in new.calls] == (["get", "store"] if changed_settings else ["get"])
+            assert new.calls[0][1].config is config
+            assert new.calls[0][1].room_state_events_querier is turn.hooks.room_state_events_querier
+        finally:
+            await retire_memory(fresh.generation)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["removed", "stopping", "wrong_paths", "nonprimary", "detached", "unbound", "active"])
+async def test_no_rebind_on_removal_shutdown_other_paths_or_detached_views(tmp_path: Path, case: str) -> None:
+    """An open replacement is not by itself authority to use it."""
+    async with memory_turn(tmp_path) as turn:
+        config, paths = turn.config, turn.runtime_paths
+        replacement = config.model_copy(deep=True)
+        if case == "removed":
+            replacement.memory.backend = "plugin:other"
+        generation = prepare_plugins(replacement, paths)
+        fresh = await bind_memory(
+            replacement,
+            ConfigPlugins.of(replace(generation, primary_owned=case != "nonprimary"), replacement, paths),
+        )
+        assert fresh.generation.memory is not None
+        fresh.generation.memory.stopping = case == "stopping"
+        publish_plugins(fresh.generation)
+        try:
+            pinned = turn.plugins
+            if case == "active":
+                await memory.get_agent_memory("m", "general", config, paths)
+                assert len(memory_provider(pinned).calls) == 1
+            else:
+                await retire_memory(pinned.generation)
+                if case == "wrong_paths":
+                    paths = test_runtime_paths(tmp_path / "other-runtime")
+                if case == "detached":
+                    pinned = replace(pinned, generation=replace(pinned.generation, primary_owned=False))
+                if case == "unbound":
+                    pinned = replace(pinned, generation=generation)
+                with tool_runtime_context(replace(turn, plugins=pinned)):
+                    with pytest.raises(MemoryBackendUnavailableError):
+                        await memory.get_agent_memory("m", "general", config, paths)
+                    with pytest.raises(MemoryBackendUnavailableError):
+                        memory.memory_capabilities("general", config, paths)
+            assert not memory_provider(fresh, "other" if case == "removed" else "notes").calls
+        finally:
+            await retire_memory(fresh.generation)

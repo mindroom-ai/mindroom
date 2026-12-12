@@ -39,7 +39,8 @@ def resolve_memory_backend(
     if backend == "mem0":
         return Mem0MemoryBackend(create_memory=create_memory_instance)
     if backend.startswith("plugin:"):
-        del plugins, runtime_paths  # Plugin bindings are not available yet.
-        raise MemoryBackendUnavailableError
+        if plugins is None or plugins.runtime_paths != runtime_paths or (owner := plugins.generation.memory) is None:
+            raise MemoryBackendUnavailableError
+        return owner.backend(backend.removeprefix("plugin:"), plugins)
     msg = f"Unknown memory backend: {backend}"
     raise ValueError(msg)
