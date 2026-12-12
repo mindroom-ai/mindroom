@@ -737,7 +737,7 @@ _EMAIL_SENDERS = frozenset(
 
 def _gmail_text_error(function_name: str, result: str) -> bool:
     """Recognize Gmail's legacy plain-text errors, but not successful label edits or empty searches."""
-    return result.startswith(("HTTP Error ", "Error ", "Unexpected error ")) or (
+    return result.startswith(("HTTP Error ", "Error ", "Unexpected error ", "Unexpected error:")) or (
         function_name == "gmail_manage"
         and (
             result.startswith(("LABEL DELETION REQUIRES CONFIRMATION.", "Cannot delete system label "))

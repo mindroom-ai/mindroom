@@ -328,6 +328,34 @@ async def test_gmail_send_outcomes_in_audit(
 
 
 @pytest.mark.asyncio
+async def test_gmail_apply_label_unexpected_error_is_audit_failure(
+    audit: AuditAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gmail's colon-delimited unexpected provider error is a failed external write."""
+    gmail = GmailTools(
+        runtime_paths=audit.paths,
+        credentials_manager=MagicMock(),
+        creds=GoogleOAuthCredentials("fixture-token"),
+    )
+    service = MagicMock()
+    service.users.return_value.messages.return_value.list.return_value.execute.side_effect = RuntimeError("test error")
+    monkeypatch.setattr(gmail, "_build_service", lambda _creds: service)
+    function = toolkit_function(gmail, "gmail_manage", key="gmail", registered="gmail")
+    assert function is not None
+    [result] = await _run_audited_calls(
+        audit,
+        (function, {"action": "apply_label", "query": "subject:notes", "label_name": "Notes"}),
+    )
+    assert result.status == "ok", result.failure_text
+    assert result.value == "Unexpected error: RuntimeError: test error"
+    [item] = audit.get().json()["items"]
+    assert (item["category"], item["status"]) == ("external_write", "failed")
+    detail = audit.get(f"/{item['action_id']}").json()
+    assert detail["redacted_error_preview"] == "Tool reported an error"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("toolkit", "tool_name", "output", "expected"),
     [
