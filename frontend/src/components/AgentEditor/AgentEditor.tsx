@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useState, useMemo, type ReactNode } from "react";
 import { useConfigStore } from "@/store/configStore";
 import { useSwipeBack } from "@/hooks/useSwipeBack";
+import { MemoryBackendSelect } from "@/components/MemoryBackendSelect";
 import { ParsedInput } from "@/components/shared/ParsedInput";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -26,7 +27,6 @@ import {
   Agent,
   AgentPrivateConfig,
   AgentPrivateKnowledgeConfig,
-  MemoryBackend,
   ThreadMode,
   getDefaultPrivateConfig,
   resolveEffectiveAgentTools,
@@ -569,34 +569,13 @@ export function AgentEditor() {
         </Select>
       </FieldGroup>
 
-      {/* Memory Backend */}
-      <FieldGroup
-        label="Memory Backend"
-        helperText={`Inherit global backend (${globalMemoryBackend}) or override for this agent.`}
-        htmlFor="memory_backend"
-      >
-        <Select
-          value={selectedAgent.memory_backend ?? "inherit"}
-          onValueChange={(value) =>
-            handleFieldChange(
-              "memory_backend",
-              value === "inherit" ? undefined : (value as MemoryBackend),
-            )
-          }
-        >
-          <SelectTrigger id="memory_backend">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="inherit">
-              Inherit global ({globalMemoryBackend})
-            </SelectItem>
-            <SelectItem value="mem0">Mem0 (vector memory)</SelectItem>
-            <SelectItem value="file">File (markdown memory)</SelectItem>
-            <SelectItem value="none">Disabled (stateless)</SelectItem>
-          </SelectContent>
-        </Select>
-      </FieldGroup>
+      <MemoryBackendSelect
+        key={selectedAgent.id}
+        id="memory_backend"
+        value={selectedAgent.memory_backend}
+        inheritFrom={globalMemoryBackend}
+        onChange={(backend) => handleFieldChange("memory_backend", backend)}
+      />
 
       {/* Thread Mode */}
       <FieldGroup

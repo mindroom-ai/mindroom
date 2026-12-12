@@ -1561,6 +1561,48 @@ describe("AgentEditor", () => {
     );
   });
 
+  it("saves a plugin override, edits it, and returns to the global plugin", async () => {
+    const { store } = await loadRealStore(
+      { ...mockAgentConfig, memory_backend: "plugin:notes" },
+      { memory: { ...mockConfig.memory, backend: "plugin:shared" } },
+    );
+    render(<AgentEditor />);
+    const input = screen.getByLabelText("Memory plugin name");
+    expect(input).toHaveValue("notes");
+    fireEvent.change(screen.getByLabelText("Display Name"), {
+      target: { value: "Writer" },
+    });
+    const save = async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Save/i }));
+      await waitFor(() => expect(store.getState().isDirty).toBe(false));
+      return store.getState().loadedConfig!.agents.test_agent;
+    };
+    expect((await save()).memory_backend).toBe("plugin:notes");
+    fireEvent.change(input, { target: { value: "file" } });
+    expect((await save()).memory_backend).toBe("plugin:file");
+
+    const trigger = screen.getByLabelText("Memory Backend");
+    fireEvent.click(trigger);
+    const name = "Inherit global (plugin:shared)";
+    fireEvent.click(screen.getByRole("option", { name }));
+    expect(trigger).toHaveTextContent(name);
+    expect(input).not.toBeInTheDocument();
+    expect((await save()).memory_backend).toBeUndefined();
+  });
+
+  it("drops an invalid draft when switching agents with the same backend", () => {
+    const agent = { ...mockAgent, memory_backend: "plugin:notes" as const };
+    mockStoreWith(agent);
+    const { rerender } = render(<AgentEditor />);
+    const input = screen.getByLabelText("Memory plugin name");
+    fireEvent.change(input, { target: { value: "" } });
+    expect(input).toBeInvalid();
+    expect(mockStore.updateAgent).not.toHaveBeenCalled();
+    mockStoreWith({ ...agent, id: "other" }, { selectedAgentId: "other" });
+    rerender(<AgentEditor />);
+    expect(screen.getByLabelText("Memory plugin name")).toHaveValue("notes");
+  });
+
   describe("worker_tools inheritance", () => {
     const twoToolAgent = { ...mockAgent, tools: ["calculator", "file"] };
 

@@ -2,9 +2,9 @@ import { Brain } from "lucide-react";
 
 import type {
   Config as MindRoomConfig,
-  MemoryBackend,
   MemorySearchMode,
 } from "@/types/config";
+import { MemoryBackendSelect } from "@/components/MemoryBackendSelect";
 import { EditorPanel } from "@/components/shared/EditorPanel";
 import { FieldGroup } from "@/components/shared/FieldGroup";
 import { ParsedInput } from "@/components/shared/ParsedInput";
@@ -25,12 +25,6 @@ const EMBEDDER_PROVIDERS = [
   { value: "openai", label: "OpenAI" },
   { value: "ollama", label: "Ollama" },
   { value: "sentence_transformers", label: "Sentence Transformers" },
-];
-
-const MEMORY_BACKENDS = [
-  { value: "mem0", label: "Mem0 (vector)" },
-  { value: "file", label: "File (markdown)" },
-  { value: "none", label: "Disabled (stateless)" },
 ];
 
 const DEFAULT_MODELS: Record<string, string> = {
@@ -313,36 +307,13 @@ export function MemoryConfig() {
         </div>
 
         <div className="space-y-4">
-          <FieldGroup
-            label="Memory Backend"
-            helperText="Choose vector memory, file-based markdown memory, or disabled memory."
-            required
-            htmlFor="memory-backend"
-          >
-            <Select
-              value={memory.backend || "mem0"}
-              onValueChange={(value) =>
-                updateMemoryConfig({
-                  ...memory,
-                  backend: value as MemoryBackend,
-                })
-              }
-            >
-              <SelectTrigger
-                id="memory-backend"
-                className="transition-colors hover:border-ring"
-              >
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {MEMORY_BACKENDS.map((backend) => (
-                  <SelectItem key={backend.value} value={backend.value}>
-                    {backend.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </FieldGroup>
+          <MemoryBackendSelect
+            id="memory-backend"
+            value={memory.backend ?? "mem0"}
+            onChange={(backend) =>
+              updateMemoryConfig({ ...(config?.memory ?? memory), backend })
+            }
+          />
 
           <FieldGroup
             label="Embedder Provider"
