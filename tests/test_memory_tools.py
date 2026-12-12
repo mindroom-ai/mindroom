@@ -17,7 +17,7 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.memory import MemoryTools
 from mindroom.embeddings.errors import EmbedderRequestError, openai_embedder_error
 from mindroom.embeddings.ollama_embedder import OllamaEmbedder
-from mindroom.memory.contracts import MemoryAccessDeniedError, MemoryAddResult, MemoryBackendUnavailableError
+from mindroom.memory.contracts import MemoryAddResult, MemoryBackendUnavailableError, MemoryPolicyError
 from mindroom.memory.functions import build_memory_prompt_parts, search_agent_memories
 from mindroom.memory.shared import MemoryNotFoundError, MemorySearchOutcome
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -889,7 +889,7 @@ async def test_plugin_add_never_searches_and_reports_no_write_honestly(
         result = await tools.memory("add", content="green tea", scope=" notes ")
         [(operation, ctx, content, metadata)] = backend.calls
         assert (operation, ctx.scope, content, metadata) == ("add", " notes ", "green tea", {"source": "explicit_tool"})
-        assert ctx.execution_identity == turn.execution_identity
+        assert ctx.identity == turn.execution_identity
         if status == "similar":
             assert result.startswith(expected)
             assert "[id=s] safe match" in result
@@ -963,7 +963,7 @@ async def test_plugin_denial_and_outage_are_not_misses_or_credential_repairs(
     async with memory_turn(tmp_path, supports_scope_hint=True) as turn:
         backend = memory_provider(turn.plugins)
         tools = MemoryTools("general", turn.config, turn.runtime_paths)
-        for failure in (MemoryAccessDeniedError(), MemoryBackendUnavailableError(), RuntimeError("private")):
+        for failure in (MemoryPolicyError(), MemoryBackendUnavailableError(), RuntimeError("private")):
             backend.failure = failure
             with (
                 patch("mindroom.custom_tools.memory.logger") as log,
@@ -971,9 +971,7 @@ async def test_plugin_denial_and_outage_are_not_misses_or_credential_repairs(
             ):
                 result = await tools.memory(**kwargs)  # type: ignore[arg-type]
             detail = (
-                "Memory access denied."
-                if isinstance(failure, MemoryAccessDeniedError)
-                else "Memory backend unavailable."
+                "Memory access denied." if isinstance(failure, MemoryPolicyError) else "Memory backend unavailable."
             )
             assert result == f"Failed to {prefix}: {detail}"
             classify.assert_not_called()

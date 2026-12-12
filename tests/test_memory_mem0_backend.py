@@ -1114,7 +1114,7 @@ async def test_a_memory_both_scopes_return_appears_once_per_scope_ranked_within_
 
     backend = Mem0MemoryBackend(create_memory=create_memory)
 
-    outcome = await backend.search(memory_context(config, "general"), "shared", limit=4)
+    outcome = await backend.search(memory_context(config, "general", "search"), "shared", limit=4)
 
     assert [(result["id"], result["score"]) for result in outcome.results] == [
         ("team-shared", 0.9),
@@ -1162,7 +1162,7 @@ async def test_a_team_store_s_embedder_failure_degrades_search_but_keeps_the_age
     backend = Mem0MemoryBackend(create_memory=create_memory)
 
     try:
-        outcome = await backend.search(memory_context(config, "general"), "fact", limit=3)
+        outcome = await backend.search(memory_context(config, "general", "search"), "fact", limit=3)
         assert get_embedder_failure() == failure_detail
     finally:
         capture_embedder_health_recorder().record(None)
@@ -1191,9 +1191,9 @@ async def test_a_record_of_another_scope_in_an_agents_store_is_not_that_agents_m
     await agent_store.add([{"role": "user", "content": "Left team copy"}], user_id=_TEAM_ID, metadata={})
     (left,) = (await agent_store.get_all(filters={"user_id": _TEAM_ID}))["results"]
 
-    assert await backend.get(memory_context(config, "general"), left["id"]) is None
+    assert await backend.get(memory_context(config, "general", "get"), left["id"]) is None
     with pytest.raises(MemoryNotFoundError):
-        await backend.update(memory_context(config, "general"), left["id"], "Edited")
+        await backend.update(memory_context(config, "general", "update"), left["id"], "Edited")
     assert await _scope_entries(stores[agent_scope_root_path(storage_path / "agent_state", "general")], _TEAM_ID) == [
         "Left team copy",
     ]
@@ -1215,7 +1215,7 @@ async def test_each_store_is_released_before_the_next_one_is_built(storage_path:
 
     backend = Mem0MemoryBackend(create_memory=create_memory)
 
-    await backend.search(memory_context(config, "general"), "fact", limit=3)
-    assert await backend.get(memory_context(config, "general"), "unknown-id") is None
+    await backend.search(memory_context(config, "general", "search"), "fact", limit=3)
+    assert await backend.get(memory_context(config, "general", "get"), "unknown-id") is None
 
     assert alive_at_build == [0, 0, 0, 0]

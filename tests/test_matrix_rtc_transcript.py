@@ -280,7 +280,8 @@ async def test_plugin_rtc_receives_reference_and_live_reader_not_full_transcript
             )
         [(action, ctx, content, metadata)] = memory_provider(turn.plugins).calls
         assert action == "add"
-        assert ctx.execution_identity is identity
+        assert ctx.operation == "add"
+        assert ctx.identity is identity
         assert ctx.room_id == ROOM_ID
         assert ctx.requester_id == identity.requester_id
         assert await ctx.query_room_state_events(ctx.room_id, "notes") == {}

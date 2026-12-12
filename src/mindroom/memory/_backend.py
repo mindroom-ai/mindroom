@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.plugins import ConfigPlugins
 
-    from .contracts import MemoryBackend
+    from .contracts import MemoryProvider
 
 __all__ = ["resolve_memory_backend"]
 
@@ -29,7 +29,7 @@ def resolve_memory_backend(
     runtime_paths: RuntimePaths,
     *,
     plugins: ConfigPlugins | None = None,
-) -> MemoryBackend | None:
+) -> MemoryProvider | None:
     """Resolve the backend of an agent, or of the team its members form; None disables memory."""
     backend = caller_memory_backend(config, caller)
     if backend == "none":

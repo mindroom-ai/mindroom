@@ -504,7 +504,7 @@ def _agent_scope(
 
 def _call_scope(ctx: MemoryCallContext) -> MemoryScope:
     assert ctx.agent_name is not None
-    return _agent_scope(ctx.agent_name, ctx.config, ctx.runtime_paths, ctx.execution_identity)
+    return _agent_scope(ctx.agent_name, ctx.config, ctx.runtime_paths, ctx.identity)
 
 
 def _visible_scopes(ctx: MemoryCallContext) -> list[MemoryScope]:
@@ -870,7 +870,7 @@ class FileMemoryBackend:
         assert ctx.agent_name is not None
         scope = await run_blocking_until_complete(_call_scope, ctx)
         await run_blocking_until_complete(_append_scope_memory_entry, scope, content)
-        _schedule_semantic_refresh(ctx.agent_name, scope, ctx.config, ctx.runtime_paths, ctx.execution_identity)
+        _schedule_semantic_refresh(ctx.agent_name, scope, ctx.config, ctx.runtime_paths, ctx.identity)
         logger.info("File memory added", agent=ctx.agent_name)
         return MemoryAddResult("created")
 
@@ -934,7 +934,7 @@ class FileMemoryBackend:
                     runtime_paths=ctx.runtime_paths,
                     search_config=search_config,
                     limit=candidate_limit,
-                    execution_identity=ctx.execution_identity,
+                    execution_identity=ctx.identity,
                     agent_name=agent_name,
                 )
             except AIPolicyError as exc:
@@ -1010,7 +1010,7 @@ class FileMemoryBackend:
         if scope == scopes[0]:
             # Semantic search indexes the agent's own scope only.
             assert ctx.agent_name is not None
-            _schedule_semantic_refresh(ctx.agent_name, scope, ctx.config, ctx.runtime_paths, ctx.execution_identity)
+            _schedule_semantic_refresh(ctx.agent_name, scope, ctx.config, ctx.runtime_paths, ctx.identity)
 
     async def store_conversation(self, ctx: MemoryCallContext, messages: list[dict[str, str]]) -> None:
         """Append only the condensed current prompt to the agent's scope or the team's."""

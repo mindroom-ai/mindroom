@@ -746,7 +746,7 @@ class TestMemoryFacade:
         assert ctx.caller == ("calculator", "finance")
         assert ctx.team_name == "pair"
         assert ctx.agent_name is None
-        assert ctx.execution_identity is identity
+        assert ctx.identity is identity
         assert ctx.session_id == "handoff"
         assert ctx.requester_id == "@alice:example.org"
         assert messages[0] == {"role": "assistant", "content": "Previous answer"}

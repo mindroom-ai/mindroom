@@ -497,6 +497,6 @@ async def test_file_memory_write_reuses_trust_zone_refresh_gate(
         lambda **kwargs: refreshed.append((kwargs["scope_user_id"], kwargs["agent_name"])) or True,
     )
 
-    await FileMemoryBackend().add(memory_context(config, "alpha"), "Private note")
+    await FileMemoryBackend().add(memory_context(config, "alpha", "add"), "Private note")
 
     assert refreshed == ([] if embedder_tags == ["remote"] else [(agent_scope_user_id("alpha"), "alpha")])

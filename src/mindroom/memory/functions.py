@@ -26,7 +26,7 @@ from mindroom.tool_system.runtime_context import current_execution_identity, cur
 
 from ._backend import resolve_memory_backend
 from ._policy import caller_memory_backend
-from .contracts import MemoryAccessDeniedError, MemoryBackendUnavailableError, MemoryCallContext, MemoryCapabilities
+from .contracts import MemoryBackendUnavailableError, MemoryCallContext, MemoryCapabilities, MemoryPolicyError
 from .entrypoint_snapshots import stable_entrypoint_preamble
 from .file_backend import append_agent_daily_file_memory
 from .prompting import build_memory_messages, format_memories_as_context
@@ -43,7 +43,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
-    from .contracts import MemoryAddResult, MemoryBackend, MemoryExposure
+    from .contracts import MemoryAddResult, MemoryExposure, MemoryOperation, MemoryProvider
     from .entrypoint_snapshots import ConversationRef
     from .shared import MemoryEntrypointContext, MemoryResult
 
@@ -108,7 +108,7 @@ def _resolve(
     config: Config,
     runtime_paths: RuntimePaths,
     plugins: ConfigPlugins | None,
-) -> tuple[str, MemoryBackend | None, ConfigPlugins | None]:
+) -> tuple[str, MemoryProvider | None, ConfigPlugins | None]:
     selector = caller_memory_backend(config, caller)
     view = None
     if selector.startswith("plugin:"):
@@ -121,7 +121,7 @@ def _provider_errors(selector: str) -> Iterator[None]:
     """Never expose an unexpected provider exception to a model or failure log."""
     try:
         yield
-    except (MemoryAccessDeniedError, MemoryBackendUnavailableError, MemoryNotFoundError, AIPolicyError):
+    except (MemoryPolicyError, MemoryBackendUnavailableError, MemoryNotFoundError, AIPolicyError):
         raise
     except Exception:
         if not selector.startswith("plugin:"):
@@ -144,6 +144,7 @@ def memory_capabilities(
 
 @asynccontextmanager
 async def _memory_call(
+    operation: MemoryOperation,
     caller: str | Sequence[str],
     config: Config,
     runtime_paths: RuntimePaths,
@@ -154,7 +155,7 @@ async def _memory_call(
     team_name: str | None = None,
     scope: str | None = None,
     source: MemorySource | None = None,
-) -> AsyncIterator[tuple[MemoryBackend, MemoryCallContext] | None]:
+) -> AsyncIterator[tuple[MemoryProvider, MemoryCallContext] | None]:
     """Borrow before suspension; keep only provider calls inside the failure boundary."""
     selector, backend, view = _resolve(caller, config, runtime_paths, source.plugins if source is not None else None)
     if view is not None:
@@ -200,7 +201,8 @@ async def _memory_call(
             caller=caller if isinstance(caller, str) else tuple(sorted(caller)),
             config=config,
             runtime_paths=runtime_paths,
-            execution_identity=execution_identity,
+            identity=execution_identity,
+            operation=operation,
             session_id=session_id,
             requester_id=user_id,
             team_name=None if isinstance(caller, str) else team_name,
@@ -228,7 +230,15 @@ async def add_agent_memory(
     scope: str | None = None,
 ) -> MemoryAddResult | None:
     """Add a memory for an agent."""
-    async with _memory_call(agent_name, config, runtime_paths, execution_identity, source=source, scope=scope) as call:
+    async with _memory_call(
+        "add",
+        agent_name,
+        config,
+        runtime_paths,
+        execution_identity,
+        source=source,
+        scope=scope,
+    ) as call:
         if call is None:
             return None
         backend, ctx = call
@@ -255,7 +265,7 @@ def append_agent_daily_memory(
 
 @timed("system_prompt_assembly.memory_search")
 async def _search(
-    backend: MemoryBackend,
+    backend: MemoryProvider,
     ctx: MemoryCallContext,
     query: str,
     *,
@@ -284,7 +294,7 @@ async def search_agent_memories(
 
     ``recall`` marks the per-turn recall, which semantic file memory narrows by score gap and token budget.
     """
-    async with _memory_call(agent_name, config, runtime_paths, execution_identity, scope=scope) as call:
+    async with _memory_call("search", agent_name, config, runtime_paths, execution_identity, scope=scope) as call:
         if call is None:
             return MemorySearchOutcome(results=[])
         return await _search(*call, query, limit=limit, editable=editable, recall=recall)
@@ -301,7 +311,7 @@ async def list_all_agent_memories(
     scope: str | None = None,
 ) -> list[MemoryResult]:
     """List all memories for an agent."""
-    async with _memory_call(agent_name, config, runtime_paths, execution_identity, scope=scope) as call:
+    async with _memory_call("list_all", agent_name, config, runtime_paths, execution_identity, scope=scope) as call:
         if call is None:
             return []
         backend, ctx = call
@@ -317,7 +327,7 @@ async def get_agent_memory(
     execution_identity: ToolExecutionIdentity | None = None,
 ) -> MemoryResult | None:
     """Get a single memory of a scope the agent reads by ID."""
-    async with _memory_call(agent_name, config, runtime_paths, execution_identity) as call:
+    async with _memory_call("get", agent_name, config, runtime_paths, execution_identity) as call:
         if call is None:
             return None
         backend, ctx = call
@@ -334,7 +344,7 @@ async def update_agent_memory(
     execution_identity: ToolExecutionIdentity | None = None,
 ) -> None:
     """Update a single memory of a scope the agent reads by ID."""
-    async with _memory_call(agent_name, config, runtime_paths, execution_identity) as call:
+    async with _memory_call("update", agent_name, config, runtime_paths, execution_identity) as call:
         if call is not None:
             backend, ctx = call
             await backend.update(ctx, memory_id, content)
@@ -349,7 +359,7 @@ async def delete_agent_memory(
     execution_identity: ToolExecutionIdentity | None = None,
 ) -> None:
     """Delete a single memory of a scope the agent reads by ID."""
-    async with _memory_call(agent_name, config, runtime_paths, execution_identity) as call:
+    async with _memory_call("delete", agent_name, config, runtime_paths, execution_identity) as call:
         if call is not None:
             backend, ctx = call
             await backend.delete(ctx, memory_id)
@@ -424,7 +434,7 @@ async def conversation_entrypoint_preamble(
     conversation: ConversationRef,
 ) -> str:
     """Return the `MEMORY.md` preamble for ``conversation``, loading the file again when its history was compacted."""
-    async with _memory_call(agent_name, config, runtime_paths, execution_identity) as call:
+    async with _memory_call("load_entrypoint_context", agent_name, config, runtime_paths, execution_identity) as call:
         if call is None:
             return ""
         backend, ctx = call
@@ -450,14 +460,14 @@ async def build_memory_prompt_parts(
     anywhere in a file within its preload limit, and its prompt cache may be warm.
     """
     logger.debug("Building enhanced prompt", agent=agent_name)
-    async with _memory_call(agent_name, config, runtime_paths, execution_identity) as call:
+    async with _memory_call("search", agent_name, config, runtime_paths, execution_identity) as call:
         if call is None:
             return MemoryPromptParts()
         backend, ctx = call
         search_outcome = await _search(backend, ctx, prompt, recall=True)
         label = backend.context_label
         entrypoint = (
-            await backend.load_entrypoint_context(replace(ctx))
+            await backend.load_entrypoint_context(replace(ctx, operation="load_entrypoint_context"))
             if backend.capabilities.supports_entrypoint_context
             else None
         )
@@ -514,6 +524,7 @@ async def store_conversation_memory(
         return
     messages = build_memory_messages(prompt, thread_history, user_id)
     async with _memory_call(
+        "store_conversation",
         caller,
         config,
         runtime_paths,

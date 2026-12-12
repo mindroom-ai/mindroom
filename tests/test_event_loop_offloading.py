@@ -641,7 +641,9 @@ async def test_file_memory_entrypoint_cancellation_drains_the_read(
         assert release.wait(timeout=5)
 
     monkeypatch.setattr(file_backend_module, "_load_scope_entrypoint_context", blocked_read)
-    task = asyncio.create_task(FileMemoryBackend().load_entrypoint_context(memory_context(config, "general")))
+    task = asyncio.create_task(
+        FileMemoryBackend().load_entrypoint_context(memory_context(config, "general", "load_entrypoint_context")),
+    )
     try:
         assert await asyncio.to_thread(started.wait, 5)
         task.cancel()
@@ -682,7 +684,7 @@ async def test_file_memory_keyword_search_runs_off_event_loop(
     monkeypatch.setattr(file_backend_module, "_agent_keyword_results", gated_scan)
     backend = FileMemoryBackend()
     search_task = asyncio.get_running_loop().create_task(
-        backend.search(memory_context(config, "general"), "query", limit=5),
+        backend.search(memory_context(config, "general", "search"), "query", limit=5),
     )
     await asyncio.to_thread(scan_started.wait, 5.0)
 

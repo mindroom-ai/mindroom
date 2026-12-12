@@ -694,10 +694,18 @@ async def test_both_members_find_and_edit_the_merged_team_memories(storage: Path
 
     with patch("mindroom.embeddings.factory.create_configured_embedder", return_value=_RecordedEmbedder()):
         for member in ("general", "calculator"):
-            outcome = await backend.search(memory_context(config, member), "The team standup is at 9am", limit=1)
+            outcome = await backend.search(
+                memory_context(config, member, "search"),
+                "The team standup is at 9am",
+                limit=1,
+            )
             assert [(result["id"], result["user_id"]) for result in outcome.results] == [(standup["id"], _TEAM)]
-        await backend.update(memory_context(config, "calculator"), standup["id"], "The team standup is at 10am")
-        found = await backend.get(memory_context(config, "general"), standup["id"])
+        await backend.update(
+            memory_context(config, "calculator", "update"),
+            standup["id"],
+            "The team standup is at 10am",
+        )
+        found = await backend.get(memory_context(config, "general", "get"), standup["id"])
 
     assert found is not None
     assert found["memory"] == "The team standup is at 10am"
@@ -711,7 +719,7 @@ async def test_both_file_members_find_the_merged_team_entries(storage: Path) -> 
     backend = FileMemoryBackend()
 
     for member in ("general", "calculator"):
-        outcome = await backend.search(memory_context(config, member), "standup retro Fridays", limit=10)
+        outcome = await backend.search(memory_context(config, member, "search"), "standup retro Fridays", limit=10)
         assert sorted(result["memory"] for result in outcome.results if result["user_id"] == _TEAM) == [
             "Retro is the last Thursday.",
             "Standup is at 9am.",

@@ -35,11 +35,11 @@ if TYPE_CHECKING:
 
 _MEMORY_SOURCE = """\
 from pathlib import Path
-from mindroom.plugin_api import MemoryBackend, RuntimePaths
+from mindroom.plugin_api import MemoryProvider, RuntimePaths
 
 Path(__file__).with_name('imported').touch()
 
-async def create_memory_backend(settings, runtime_paths: RuntimePaths) -> MemoryBackend:
+async def create_memory_backend(settings, runtime_paths: RuntimePaths) -> MemoryProvider:
     Path(__file__).with_name('opened').touch()
     raise AssertionError('validation opened storage')
 """
@@ -48,7 +48,7 @@ async def create_memory_backend(settings, runtime_paths: RuntimePaths) -> Memory
 LIFECYCLE_SOURCE = """\
 import asyncio
 from pathlib import Path
-from mindroom.plugin_api import MemoryBackend, RuntimePaths
+from mindroom.plugin_api import MemoryCapabilities, MemoryProvider, RuntimePaths
 
 root = Path(__file__).parent
 closing = asyncio.Event()
@@ -60,7 +60,10 @@ def record(action, name):
 
 record('import', root.name)
 
-class Backend:
+class Backend(MemoryProvider):
+    context_label = 'notes'
+    capabilities = MemoryCapabilities()
+
     def __init__(self, name, settings, paths):
         self.name, self.settings, self.paths = name, settings, paths
         self.loop = asyncio.get_running_loop()
@@ -76,15 +79,22 @@ class Backend:
         if self.settings.get('cancel_child'):
             self.child.cancel()
             await self.child
+        if self.settings.get('cancel_self'):
+            asyncio.current_task().cancel()
         if self.settings.get('fail_close'):
             raise RuntimeError('private-value')
 
-async def create_memory_backend(settings, runtime_paths: RuntimePaths) -> MemoryBackend:
+async def create_memory_backend(settings, runtime_paths: RuntimePaths) -> MemoryProvider:
     name = settings.get('name', root.name)
     record('open', name)
     if settings.get('fail'):
         raise RuntimeError('private-value')
-    return Backend(name, settings, runtime_paths)
+    if settings.get('missing_return'):
+        return None
+    backend = Backend(name, settings, runtime_paths)
+    if settings.get('invalid'):
+        backend.search = None
+    return backend
 """
 
 
@@ -92,7 +102,7 @@ PROVIDER_SOURCE = """\
 from uuid import uuid4
 
 from mindroom.plugin_api import (
-    MemoryAddResult, MemoryBackend, MemoryCapabilities, MemoryEntrypointContext,
+    MemoryAddResult, MemoryProvider, MemoryCapabilities, MemoryEntrypointContext,
     MemoryNotFoundError, MemorySearchOutcome, RuntimePaths,
 )
 
@@ -195,7 +205,7 @@ class Backend:
     async def aclose(self):
         self.closed = True
 
-async def create_memory_backend(settings, runtime_paths: RuntimePaths) -> MemoryBackend:
+async def create_memory_backend(settings, runtime_paths: RuntimePaths) -> MemoryProvider:
     return Backend(settings)
 """
 

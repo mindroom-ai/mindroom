@@ -5,12 +5,12 @@ from __future__ import annotations
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, get_args
 
-from mindroom.background_tasks import run_coroutine_until_complete
+from mindroom.background_tasks import run_coroutine_until_complete, wait_for_future_until_complete
 from mindroom.config.resolution import memory_plugin_selectors
 from mindroom.logging_config import get_logger
-from mindroom.memory.contracts import MemoryBackendUnavailableError
+from mindroom.memory.contracts import MemoryBackendUnavailableError, MemoryCapabilities, MemoryOperation
 from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.tool_system.plugins import validate_memory_plugins
 
@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.config.plugin import PluginEntryConfig
-    from mindroom.memory.contracts import MemoryBackend
+    from mindroom.memory.contracts import MemoryProvider
     from mindroom.tool_system.plugins import ConfigPlugins, MemoryFactory, PluginGeneration
 
 __all__ = ["MemoryRuntime", "bind_memory", "retire_memory"]
@@ -29,22 +29,27 @@ logger = get_logger(__name__)
 
 @dataclass(slots=True, repr=False)
 class _Instance:
-    backend: MemoryBackend
+    backend: MemoryProvider
     factory: MemoryFactory
     entry_state: tuple[str, bool, bool, object]
     references: int = 0
 
+    def acquire(self, stack: AsyncExitStack) -> None:
+        self.references += 1
+        stack.push_async_callback(self.release)
+
     async def release(self) -> None:
         self.references -= 1
         if not self.references:
-            await run_coroutine_until_complete(self._close())
+            # Gather turns even a self-cancelled close task into a result. Cancellation of
+            # the waiter still propagates after the provider has finished closing.
+            close = asyncio.gather(self._close(), return_exceptions=True)
+            (result,) = await wait_for_future_until_complete(close)
+            if isinstance(result, BaseException):
+                logger.warning("Memory provider close failed")
 
     async def _close(self) -> None:
-        # This task is shielded from caller cancellation. A provider may await a child it just cancelled.
-        try:
-            await self.backend.aclose()
-        except (Exception, asyncio.CancelledError):
-            logger.warning("Memory provider close failed")
+        await self.backend.aclose()
 
 
 class MemoryRuntime:
@@ -63,7 +68,7 @@ class MemoryRuntime:
             raise MemoryBackendUnavailableError
         return self._instances[name]
 
-    def backend(self, name: str, plugins: ConfigPlugins) -> MemoryBackend:
+    def backend(self, name: str, plugins: ConfigPlugins) -> MemoryProvider:
         """Look up only the exact provider this view was bound to."""
         instance = self._instance(name)
         if plugins.generation.memory is not self or plugins.runtime_paths != self.runtime_paths:
@@ -83,6 +88,23 @@ class MemoryRuntime:
         finally:
             await instance.release()
 
+    async def _open(self, entry: PluginEntryConfig, factory: MemoryFactory) -> _Instance:
+        state = entry.reload_state()
+        backend = await factory(entry.settings, self.runtime_paths)
+        if backend is None or isinstance(backend, type) or not callable(backend.aclose):
+            raise TypeError
+        # Own the result before inspecting the remaining provider attributes so a
+        # malformed but closable instance is released on activation failure too.
+        instance = _Instance(backend, factory, state)
+        instance.acquire(self._stack)
+        if (
+            not isinstance(backend.capabilities, MemoryCapabilities)
+            or not isinstance(backend.context_label, str)
+            or not all(callable(getattr(backend, method)) for method in get_args(MemoryOperation))
+        ):
+            raise TypeError
+        return instance
+
     async def activate(
         self,
         selected: set[str],
@@ -97,16 +119,13 @@ class MemoryRuntime:
             if retain is not None and name in retain._instances:
                 retain.backend(name, plugins)
                 instance = retain._instances[name]
+                instance.acquire(self._stack)
             else:
-                state = entry.reload_state()
                 try:
-                    backend = await factory(entry.settings, self.runtime_paths)
+                    instance = await self._open(entry, factory)
                 except Exception:
                     msg = f"Could not activate memory backend plugin:{name}"
                     raise PluginValidationError(msg) from None
-                instance = _Instance(backend, factory, state)
-            instance.references += 1
-            self._stack.push_async_callback(instance.release)
             self._instances[name] = instance
 
     async def retire(self) -> None:

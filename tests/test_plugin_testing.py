@@ -504,10 +504,14 @@ def test_memory_runs_on_portal_and_restores_previous_publisher(tmp_path: Path) -
     (root / "memory.py").write_text("""\
 import asyncio
 from pathlib import Path
+from mindroom.plugin_api import MemoryCapabilities, MemoryProvider
 
 async def create_memory_backend(settings, paths):
     loop = asyncio.get_running_loop()
-    class Backend:
+    class Backend(MemoryProvider):
+        context_label = "notes"
+        capabilities = MemoryCapabilities()
+
         async def aclose(self):
             assert asyncio.get_running_loop() is loop
             Path(__file__).with_name(settings['name']).touch()

@@ -2648,4 +2648,4 @@ async def test_file_backend_refuses_an_agent_without_file_memory(config: Config)
     backend = FileMemoryBackend()
 
     with pytest.raises(ValueError, match="did not resolve a file-memory root"):
-        await backend.list_all(memory_context(config, "general"), limit=5)
+        await backend.list_all(memory_context(config, "general", "list_all"), limit=5)

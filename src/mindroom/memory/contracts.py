@@ -15,13 +15,14 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = [
-    "MemoryAccessDeniedError",
     "MemoryAddResult",
-    "MemoryBackend",
     "MemoryBackendUnavailableError",
     "MemoryCallContext",
     "MemoryCapabilities",
     "MemoryExposure",
+    "MemoryOperation",
+    "MemoryPolicyError",
+    "MemoryProvider",
 ]
 
 
@@ -50,15 +51,28 @@ class MemoryExposure:
     token: str
 
 
+MemoryOperation = Literal[
+    "add",
+    "search",
+    "list_all",
+    "get",
+    "update",
+    "delete",
+    "store_conversation",
+    "load_entrypoint_context",
+]
+
+
 @dataclass(frozen=True, kw_only=True)
 class MemoryCallContext:
     """Facts supplied for one operation, separate from the shared backend instance."""
 
     backend: str
     caller: str | tuple[str, ...]
+    operation: MemoryOperation
     config: Config
     runtime_paths: RuntimePaths
-    execution_identity: ToolExecutionIdentity | None
+    identity: ToolExecutionIdentity | None
     session_id: str | None
     requester_id: str | None
     team_name: str | None = None
@@ -82,13 +96,12 @@ class MemoryCallContext:
     @property
     def room_id(self) -> str | None:
         """Return the execution room, if known."""
-        return self.execution_identity.room_id if self.execution_identity is not None else None
+        return self.identity.room_id if self.identity is not None else None
 
     @property
     def thread_id(self) -> str | None:
         """Prefer the resolved thread over the source thread."""
-        identity = self.execution_identity
-        return (identity.resolved_thread_id or identity.thread_id) if identity is not None else None
+        return (self.identity.resolved_thread_id or self.identity.thread_id) if self.identity is not None else None
 
     async def query_room_state_events(self, room_id: str, event_type: str) -> dict[str, RoomStateEvent] | None:
         """Read current state; absence of a reader is distinct from an empty result."""
@@ -112,7 +125,7 @@ class MemoryCallContext:
             self._exposures.append(MemoryExposure(self.backend, token))
 
 
-class MemoryBackend(Protocol):
+class MemoryProvider(Protocol):
     """A ready, concurrent-use memory provider."""
 
     @property
@@ -165,7 +178,7 @@ class MemoryBackend(Protocol):
         """Release this instance's resources."""
 
 
-class MemoryAccessDeniedError(RuntimeError):
+class MemoryPolicyError(RuntimeError):
     """The provider refused the operation."""
 
     def __init__(self) -> None:

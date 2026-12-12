@@ -43,7 +43,7 @@ from mindroom.final_delivery import (
 )
 from mindroom.judgment.conversation import conversation_context_before_sources
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
-from mindroom.memory.contracts import MemoryAccessDeniedError, MemoryBackendUnavailableError
+from mindroom.memory.contracts import MemoryBackendUnavailableError, MemoryPolicyError
 from mindroom.memory.functions import MemorySource, memory_capabilities, store_conversation_memory
 from mindroom.providers.login_notices import (
     connections_model_accounts_url,
@@ -327,7 +327,7 @@ class LockedTurns:
 
         try:
             capabilities = memory_capabilities(agent_name, config, self.deps.runtime_paths, plugins=plugins)
-        except (MemoryAccessDeniedError, MemoryBackendUnavailableError):
+        except (MemoryPolicyError, MemoryBackendUnavailableError):
             report_failure()
             return None
         if not capabilities.stores_conversations:
@@ -352,7 +352,7 @@ class LockedTurns:
                         team_name=team_name,
                         source=source,
                     )
-                except (MemoryAccessDeniedError, MemoryBackendUnavailableError):
+                except (MemoryPolicyError, MemoryBackendUnavailableError):
                     report_failure()
 
         def queue() -> None:

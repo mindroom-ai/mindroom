@@ -132,15 +132,15 @@ _EXPORTS = [
     "JudgmentCompletedContext",
     "JudgmentSummary",
     "ManagedEntity",
-    "MemoryAccessDeniedError",
     "MemoryAddResult",
-    "MemoryBackend",
     "MemoryBackendUnavailableError",
     "MemoryCallContext",
     "MemoryCapabilities",
     "MemoryEntrypointContext",
     "MemoryExposure",
     "MemoryNotFoundError",
+    "MemoryPolicyError",
+    "MemoryProvider",
     "MemoryResult",
     "MemorySearchOutcome",
     "MessageEnrichContext",
@@ -359,13 +359,13 @@ _SIGNATURES = {
         "provider_calls)"
     ),
     "ManagedEntity": "(name, kind, display_name, tool_names)",
-    "MemoryAccessDeniedError": "()",
     "MemoryAddResult": "(status, similar)",
     "MemoryBackendUnavailableError": "()",
     "MemoryCapabilities": "(stores_conversations, supports_entrypoint_context, supports_scope_hint)",
     "MemoryEntrypointContext": "(source_path, text)",
     "MemoryExposure": "(backend, token)",
     "MemoryNotFoundError": "(memory_id)",
+    "MemoryPolicyError": "()",
     "MemorySearchOutcome": "(results, degraded_reason)",
     "MessageEnrichContext": f"({_HOOK}, envelope, target_entity_name, target_member_names, *, {_HOOK_HELPERS})",
     "MessageEnvelope": (
@@ -621,7 +621,7 @@ _SEND_MESSAGE = (
     "(self, room_id, text, *, thread_id, extra_content, trigger_dispatch, mentions, wake_mentioned, requester_id)"
 )
 _MEMBERS = {
-    "mindroom.plugin_api.MemoryBackend": {
+    "mindroom.plugin_api.MemoryProvider": {
         "context_label": "property",
         "capabilities": "property",
         "add": "(self, ctx, content, *, metadata)",
@@ -917,7 +917,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 67), "369e42e114c92c8e79bcb72fb10ed2894e854cca855cae3ecff9ae8ef265a5df")
+_PINNED_VERSION = ((1, 67), "550576222cb69b798f58ad2ab20b1d08f2d6e1d5841b102cbc25b456d360939a")
 
 
 def _is_enum(obj: object) -> bool:
@@ -989,15 +989,18 @@ async def test_memory_api_preserves_identity_and_records_opaque_tokens() -> None
         caller="writer",
         config=MagicMock(),
         runtime_paths=MagicMock(),
-        execution_identity=identity,
+        identity=identity,
+        operation="get",
         session_id=identity.session_id,
         requester_id=identity.requester_id,
         scope=None,
         room_state_events_querier=reader,
         _exposures=records,
     )
+    assert ctx.identity is identity
+    assert ctx.operation == "get"
     assert (ctx.agent_name, ctx.team_name, ctx.room_id, ctx.thread_id) == ("writer", None, "!room:x", "$root")
-    assert replace(ctx, execution_identity=replace(identity, resolved_thread_id=None)).thread_id == "$source"
+    assert replace(ctx, identity=replace(identity, resolved_thread_id=None)).thread_id == "$source"
     assert await ctx.query_room_state_events("!room:x", "state") == {}
     reader.assert_awaited_once_with("!room:x", "state")
     assert await ctx.query_room_state_events("!room:x", "state") is None
@@ -1015,7 +1018,7 @@ async def test_memory_api_preserves_identity_and_records_opaque_tokens() -> None
     assert records == [plugin_api.MemoryExposure("plugin:notes", "ref-A")] * 2
     assert "ref-A" not in repr(ctx)
     assert ctx == replace(ctx, _exposures=None)
-    detached = replace(ctx, execution_identity=None, room_state_events_querier=None, _exposures=None)
+    detached = replace(ctx, identity=None, room_state_events_querier=None, _exposures=None)
     assert detached.room_id is detached.thread_id is detached.turn_id is detached.exposures is None
     assert await detached.query_room_state_events("!room:x", "state") is None
     detached.expose("ignored")
@@ -1026,7 +1029,7 @@ def test_memory_api_safe_defaults() -> None:
     """A provider opts into capabilities; typed failures disclose no provider details."""
     assert plugin_api.MemoryCapabilities() == plugin_api.MemoryCapabilities(False, False, False)
     assert plugin_api.MemoryAddResult("created").similar == ()
-    assert str(plugin_api.MemoryAccessDeniedError()) == "Memory access denied."
+    assert str(plugin_api.MemoryPolicyError()) == "Memory access denied."
     assert str(plugin_api.MemoryBackendUnavailableError()) == "Memory backend unavailable."
 
 

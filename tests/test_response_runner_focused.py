@@ -4358,7 +4358,8 @@ async def test_approval_memory_uses_live_bot_reader_even_for_recovered_final(
         assert ctx.turn_id == result.turn_id == claimed.turn_id
         assert ctx.exposures == result.memory_exposures == expected
         assert ctx._exposures is ctx.team_name is None
-        assert ctx.execution_identity == claimed.execution_identity
+        assert ctx.operation == "store_conversation"
+        assert ctx.identity == claimed.execution_identity
         client = runner.locked.client()
         client.room_get_state.return_value = note_state("after resume")
         state = await ctx.query_room_state_events(ctx.room_id, "notes")

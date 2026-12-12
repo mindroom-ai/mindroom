@@ -60,7 +60,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.hooks.types import HookCallback
     from mindroom.mcp.config import MCPServerConfig
-    from mindroom.memory.contracts import MemoryBackend
+    from mindroom.memory.contracts import MemoryProvider
     from mindroom.memory.runtime import MemoryRuntime
     from mindroom.oauth.providers import OAuthProvider
     from mindroom.plugin_lifecycle import PluginLifespan
@@ -103,7 +103,7 @@ _PLUGIN_LOCK = threading.RLock()
 _CANDIDATE_NAMESPACES = itertools.count()
 _EMPTY_HOOKS = HookRegistry.empty()
 
-type MemoryFactory = Callable[[dict[str, Any], RuntimePaths], Awaitable[MemoryBackend]]
+type MemoryFactory = Callable[[dict[str, Any], RuntimePaths], Awaitable[MemoryProvider]]
 type _HookKey = tuple[tuple[Path, int, Hashable], ...]
 
 

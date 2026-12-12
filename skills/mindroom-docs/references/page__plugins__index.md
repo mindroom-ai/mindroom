@@ -1716,11 +1716,11 @@ from uuid import uuid4
 
 from mindroom.plugin_api import (
     MemoryAddResult,
-    MemoryBackend,
     MemoryCallContext,
     MemoryCapabilities,
     MemoryEntrypointContext,
     MemoryNotFoundError,
+    MemoryProvider,
     MemoryResult,
     MemorySearchOutcome,
     RuntimePaths,
@@ -1804,7 +1804,7 @@ class Notes:
         self._notes.clear()
 
 
-async def create_memory_backend(settings: dict[str, Any], runtime_paths: RuntimePaths) -> MemoryBackend:
+async def create_memory_backend(settings: dict[str, Any], runtime_paths: RuntimePaths) -> MemoryProvider:
     return Notes(str(settings.get("label", "Notes")))
 ```
 
@@ -1813,7 +1813,8 @@ async def create_memory_backend(settings: dict[str, Any], runtime_paths: Runtime
 `create_memory_backend` receives the enabled entry's `plugins[].settings` and this runtime's `RuntimePaths`, in that order.
 Treat settings as read-only and never log or expose them as capabilities, errors, or tool output.
 Load dependencies with module-level imports, but open connections in the async factory, not at import time or in `lifespan`.
-Return a ready instance safe for overlapping calls and clean up any partial initialization if the factory raises.
+Return a ready `MemoryProvider` instance safe for overlapping calls and clean up any partial initialization if the factory raises.
+A missing return or incomplete provider fails activation, even for an optional plugin selected as a backend.
 MindRoom opens each selected provider once for the serving runtime, even if multiple agents share it, and awaits `backend.aclose()` once no runtime or in-flight call uses it.
 
 `mindroom config validate` and `mindroom plugins check` import the declared module and check that the factory is async and accepts two positional arguments without calling it or checking connectivity.
@@ -1832,8 +1833,9 @@ Workers do not activate memory providers.
 ### Calls and results
 
 Each operation gets a fresh `MemoryCallContext`; `ctx.backend` is the full selector and `ctx.caller` is an agent name or, on a team save, a sorted tuple of member names.
+`ctx.operation` names the provider method being called, such as `search` (including automatic recall), `load_entrypoint_context`, or `store_conversation`.
 `ctx.team_name` is the configured team name supplied for a team save, not inferred from the roster, and is `None` for an agent's own operations, including member tools.
-Use `ctx.agent_name` for a solo caller and `ctx.execution_identity`, `ctx.requester_id`, `ctx.room_id`, `ctx.thread_id`, and `ctx.session_id` for the supplied execution facts.
+Use `ctx.agent_name` for a solo caller and `ctx.identity`, `ctx.requester_id`, `ctx.room_id`, `ctx.thread_id`, and `ctx.session_id` for the supplied execution facts.
 The requester is not necessarily the calling agent, and absent facts are `None`, not values to infer from the session ID.
 Treat `ctx.config` and `ctx.runtime_paths` as read-only.
 
@@ -1842,7 +1844,7 @@ Use [`await ctx.query_room_state_snapshot(room_id, event_types)`](https://docs.m
 Headless calls have no Matrix reader, and other detached calls may lack one too.
 If your policy needs live state, deny the operation or report unavailability when you cannot establish that state rather than treating a missing reader as permission.
 
-All eight `MemoryBackend` operations are async, in addition to `aclose()`:
+All eight `MemoryProvider` operations are async, in addition to `aclose()`:
 
 | Operation | Contract |
 | --- | --- |
@@ -1871,7 +1873,7 @@ Set `context_label` to label recalled notes in the prompt and declare capabiliti
 `scope` is an advisory provider input, not an access grant, and the tool rejects it when unsupported.
 Implement unused optional methods as no-ops, returning `None` or `MemoryEntrypointContext()` as appropriate.
 
-An empty result or missing read is not a refusal; raise `MemoryNotFoundError(memory_id)` for a missing mutation target, `MemoryAccessDeniedError()` to refuse access, and `MemoryBackendUnavailableError()` for an outage.
+An empty result or missing read is not a refusal; raise `MemoryNotFoundError(memory_id)` for a missing mutation target, `MemoryPolicyError()` to refuse access, and `MemoryBackendUnavailableError()` for an outage.
 The last two report `Memory access denied.` and `Memory backend unavailable.`, respectively; unexpected provider errors are reported as unavailable without their raw details.
 A refusal during automatic recall or entrypoint loading stops the reply before model dispatch, whereas a failed automatic save does not undo a delivered reply.
 Only put a safe partial-search notice in `MemorySearchOutcome.degraded_reason`, never a denial or a raw provider error.

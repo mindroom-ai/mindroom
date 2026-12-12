@@ -29,7 +29,7 @@ from mindroom.hooks.state import chain_hook_room_state_events_queriers
 from mindroom.knowledge.file_memory_knowledge import resolve_agent_file_memory_knowledge
 from mindroom.memory import functions as memory
 from mindroom.memory.auto_flush import _FlushPlan
-from mindroom.memory.contracts import MemoryAccessDeniedError, MemoryBackendUnavailableError, MemoryExposure
+from mindroom.memory.contracts import MemoryBackendUnavailableError, MemoryExposure, MemoryPolicyError
 from mindroom.memory.entrypoint_snapshots import ConversationRef
 from mindroom.memory.runtime import bind_memory, retire_memory
 from mindroom.memory.shared import MemoryEntrypointContext
@@ -278,7 +278,7 @@ def _two_providers(tmp_path: Path, **settings: bool) -> Config:
         write_memory_plugin(tmp_path / name, LIFECYCLE_SOURCE)
     return Config.model_validate(
         {
-            "plugins": [{"path": "./a"}, {"path": "./b", "settings": settings}],
+            "plugins": [{"path": "./a"}, {"path": "./b", "required": True, "settings": settings}],
             "memory": {"backend": "plugin:b"},
             "agents": {"writer": {"display_name": "Writer", "memory_backend": "plugin:a"}},
         },
@@ -286,10 +286,11 @@ def _two_providers(tmp_path: Path, **settings: bool) -> Config:
 
 
 @pytest.mark.asyncio
-async def test_failed_binding_unwinds_ready_siblings(tmp_path: Path) -> None:
+@pytest.mark.parametrize("failure", ["fail", "missing_return"])
+async def test_failed_binding_unwinds_ready_siblings(tmp_path: Path, failure: str) -> None:
     """Only the candidate releases its references, whether its first instance was fresh or retained."""
     paths = test_runtime_paths(tmp_path)
-    config = _two_providers(tmp_path, fail=True)
+    config = _two_providers(tmp_path, **{failure: True})
     raw = ConfigPlugins.of(prepare_plugins(config, paths), config, paths)
     with pytest.raises(PluginValidationError, match="plugin:b") as exc:
         await bind_memory(config, raw)
@@ -305,6 +306,16 @@ async def test_failed_binding_unwinds_ready_siblings(tmp_path: Path) -> None:
     assert owner.backend("a", first)
     assert memory_events(tmp_path)[-2:] == ["open:a", "open:b"]
     await retire_memory(first.generation)
+
+
+@pytest.mark.asyncio
+async def test_invalid_provider_is_closed_before_ready_siblings(tmp_path: Path) -> None:
+    """A closable but incomplete provider is never published or leaked."""
+    paths = test_runtime_paths(tmp_path)
+    config = _two_providers(tmp_path, invalid=True)
+    with pytest.raises(PluginValidationError, match="plugin:b"):
+        await bind_memory(config, ConfigPlugins.of(prepare_plugins(config, paths), config, paths))
+    assert memory_events(tmp_path)[-4:] == ["open:a", "open:b", "close:b", "close:a"]
 
 
 @pytest.mark.asyncio
@@ -352,10 +363,11 @@ async def test_retirement_drains_the_instance_across_selector_copies(tmp_path: P
 
 
 @pytest.mark.asyncio
-async def test_retirement_survives_provider_awaiting_its_cancelled_child(tmp_path: Path) -> None:
+@pytest.mark.parametrize("cancellation", ["cancel_child", "cancel_self"])
+async def test_retirement_survives_provider_cancellation(tmp_path: Path, cancellation: str) -> None:
     """Cancellation from inside a closer is a close failure, not cancellation of the host."""
     paths = test_runtime_paths(tmp_path)
-    config = _two_providers(tmp_path, cancel_child=True)
+    config = _two_providers(tmp_path, **{cancellation: True})
     bound = await bind_memory(config, ConfigPlugins.of(prepare_plugins(config, paths), config, paths))
     with patch("mindroom.memory.runtime.logger.warning") as warning:
         await retire_memory(bound.generation)
@@ -364,10 +376,11 @@ async def test_retirement_survives_provider_awaiting_its_cancelled_child(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_retire_drains_failed_close_on_cancellation(tmp_path: Path) -> None:
+@pytest.mark.parametrize("failure", ["fail_close", "cancel_self"])
+async def test_retire_drains_failed_close_on_cancellation(tmp_path: Path, failure: str) -> None:
     """Cancellation waits for even a failing closer and the rest of the stack."""
     paths = test_runtime_paths(tmp_path)
-    config = _two_providers(tmp_path, block_close=True, fail_close=True)
+    config = _two_providers(tmp_path, block_close=True, **{failure: True})
     generation = prepare_plugins(config, paths)
     bound = await bind_memory(config, ConfigPlugins.of(generation, config, paths))
     module = next(m for m in generation.modules.values() if vars(m).get("root") == tmp_path / "b")
@@ -509,6 +522,37 @@ async def test_cancelled_startup_before_publication_retires_candidate(tmp_path: 
 
 
 @pytest.mark.asyncio
+async def test_provider_receives_identity_and_method_name_on_every_dispatch(tmp_path: Path) -> None:
+    """Policy helpers can use the same context fields across tools, prompts, and completed turns."""
+    async with memory_turn(tmp_path, supports_entrypoint_context=True, stores_conversations=True) as turn:
+        args = ("general", turn.config, turn.runtime_paths)
+        await memory.add_agent_memory("note", *args)
+        await memory.search_agent_memories("note", *args)
+        [note] = await memory.list_all_agent_memories(*args)
+        await memory.get_agent_memory(note["id"], *args)
+        await memory.update_agent_memory(note["id"], "edited", *args)
+        await memory.delete_agent_memory(note["id"], *args)
+        await memory.build_memory_prompt_parts("note", *args)
+        ref = ConversationRef((None, None), tmp_path / "snapshot.json")
+        await memory.conversation_entrypoint_preamble(*args, None, conversation=ref)
+        await memory.store_conversation_memory("hello", "general", "session", turn.config, turn.runtime_paths)
+        contexts = [ctx for _, ctx, *_ in memory_provider(turn.plugins).calls]
+        assert [ctx.operation for ctx in contexts] == [
+            "add",
+            "search",
+            "list_all",
+            "get",
+            "update",
+            "delete",
+            "search",
+            "load_entrypoint_context",
+            "load_entrypoint_context",
+            "store_conversation",
+        ]
+        assert all(ctx.identity == turn.execution_identity and ctx.caller == "general" for ctx in contexts)
+
+
+@pytest.mark.asyncio
 async def test_plugin_recall_reads_live_state_and_never_warms_a_dynamic_prefix(tmp_path: Path) -> None:
     """A repeated conversation cannot retain a note or a degradation notice in its static prefix."""
     async with memory_turn(tmp_path) as turn:
@@ -533,7 +577,7 @@ async def test_plugin_recall_reads_live_state_and_never_warms_a_dynamic_prefix(t
         assert not ref.snapshot.exists()
         assert read.await_args_list == [call(turn.room_id), call(turn.room_id)]
         assert [op for op, *_ in backend.calls] == ["recall", "recall"]
-        assert backend.calls[0][1].execution_identity == turn.execution_identity
+        assert backend.calls[0][1].identity == turn.execution_identity
         assert backend.calls[0][1].backend == "plugin:notes"
         assert backend.calls[0][1] is not backend.calls[1][1]
 
@@ -598,7 +642,7 @@ async def test_plugin_handoff_never_inherits_ambient_turn_facts(tmp_path: Path) 
         config, paths = turn.config, turn.runtime_paths
         await memory.add_agent_memory("note", "general", config, paths, source=source)
         ctx = backend.calls[-1][1]
-        assert ctx.execution_identity is ctx.requester_id is ctx.session_id is ctx.room_state_events_querier is None
+        assert ctx.identity is ctx.requester_id is ctx.session_id is ctx.room_state_events_querier is None
         await memory.store_conversation_memory(
             "hello",
             ["helper", "general"],
@@ -612,6 +656,8 @@ async def test_plugin_handoff_never_inherits_ambient_turn_facts(tmp_path: Path) 
         )
         op, ctx, messages = backend.calls[-1]
         assert op == "store"
+        assert ctx.operation == "store_conversation"
+        assert ctx.identity == turn.execution_identity
         assert messages == [{"role": "user", "content": "hello"}]
         assert ctx.caller == ("general", "helper")
         assert ctx.team_name == "team"
@@ -847,7 +893,7 @@ async def test_completed_plugin_turn_keeps_origin_across_reload(tmp_path: Path, 
                 [(action, ctx, _)] = memory_provider(fresh).calls
                 assert action == "store"
                 assert ctx.config is turn.config
-                assert ctx.execution_identity == turn.execution_identity
+                assert ctx.identity == turn.execution_identity
                 assert ctx.team_name == ("research" if team else None)
                 assert ctx.caller == (("general", "helper") if team else "general")
                 assert (ctx.session_id, ctx.requester_id) == ("original-session", "@original:test")
@@ -880,7 +926,7 @@ async def test_plugin_conversation_save_gates_and_failures(tmp_path: Path, case:
                 await pending
             locked.deps.logger.warning.assert_not_called()
         else:
-            provider.failure = MemoryAccessDeniedError()
+            provider.failure = MemoryPolicyError()
             await pending
             locked.deps.logger.warning.assert_called_once_with(
                 "memory_persistence_failed",

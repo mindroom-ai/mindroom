@@ -134,7 +134,7 @@ async def _search_mem0_store(
 
 def _agent_scope(ctx: MemoryCallContext) -> MemoryScope:
     assert ctx.agent_name is not None
-    storage = resolve_agent_storage(ctx.agent_name, ctx.config, ctx.runtime_paths, ctx.execution_identity)
+    storage = resolve_agent_storage(ctx.agent_name, ctx.config, ctx.runtime_paths, ctx.identity)
     return MemoryScope(agent_scope_user_id(ctx.agent_name), storage.state_root)
 
 
@@ -313,7 +313,7 @@ class Mem0MemoryBackend:
                         caller,
                         ctx.config,
                         ctx.runtime_paths,
-                        execution_identity=ctx.execution_identity,
+                        execution_identity=ctx.identity,
                     ),
                     session_id=ctx.session_id,
                 )

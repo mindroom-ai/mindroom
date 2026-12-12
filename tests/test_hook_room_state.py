@@ -294,7 +294,7 @@ def snapshot_context(request: pytest.FixtureRequest, tmp_path: Path) -> HookCont
     """Both plugin interfaces must distinguish absent, unreadable and empty state."""
     if request.param == "hook":
         return _hook_context(tmp_path)
-    return memory_context(_config(tmp_path), "general")
+    return memory_context(_config(tmp_path), "general", "search")
 
 
 _STATE = {"type": "a", "state_key": "", "sender": "@alice:localhost", "content": {"name": "A"}}

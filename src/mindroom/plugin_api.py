@@ -140,13 +140,13 @@ from mindroom.llm.provider import ModelProvider
 from mindroom.llm.usage import ProviderCall, TokenCounts
 from mindroom.logging_config import get_logger
 from mindroom.memory.contracts import (
-    MemoryAccessDeniedError,
     MemoryAddResult,
-    MemoryBackend,
     MemoryBackendUnavailableError,
     MemoryCallContext,
     MemoryCapabilities,
     MemoryExposure,
+    MemoryPolicyError,
+    MemoryProvider,
 )
 from mindroom.memory.shared import MemoryEntrypointContext, MemoryNotFoundError, MemoryResult, MemorySearchOutcome
 from mindroom.message_target import MessageTarget
@@ -317,15 +317,15 @@ __all__ = [
     "JudgmentCompletedContext",
     "JudgmentSummary",
     "ManagedEntity",
-    "MemoryAccessDeniedError",
     "MemoryAddResult",
-    "MemoryBackend",
     "MemoryBackendUnavailableError",
     "MemoryCallContext",
     "MemoryCapabilities",
     "MemoryEntrypointContext",
     "MemoryExposure",
     "MemoryNotFoundError",
+    "MemoryPolicyError",
+    "MemoryProvider",
     "MemoryResult",
     "MemorySearchOutcome",
     "MessageEnrichContext",

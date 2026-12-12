@@ -48,7 +48,7 @@ agents:
   Use the manifest name alphabet `[a-z0-9_-]+`, disallow the reserved local-hook name `__headless__`, and do not trim, case-fold or guess misspellings in a selector.
   The namespace permits a plugin named `file` without overriding `file`.
 - `memory_module` is an optional relative module path, parsed and resolved like `oauth_module`.
-  The entry point is **`async def create_memory_backend(settings: dict[str, Any], runtime_paths: RuntimePaths) -> MemoryBackend`**.
+  The entry point is **`async def create_memory_backend(settings: dict[str, Any], runtime_paths: RuntimePaths) -> MemoryProvider`**.
   Look up that named function on the loaded module, not on every import and not on `tools_module` by default.
   Its arguments are the matching enabled entry's existing `plugins[].settings` and this runtime's paths, in that order.
   Treat settings as read-only input; do not put them in capabilities, another config block, errors, telemetry or worker projections.
@@ -161,7 +161,7 @@ At the **facade** in `memory/functions.py`, before lookup/borrow, handle just on
 ## Public API 1.67
 
 Export the following from `mindroom.plugin_api`, with one minor bump from `(1, 66)` to `(1, 67)`.
-`MemoryBackend` here is the **protocol**, not the config module's identically named selector type.
+`MemoryProvider` is the protocol; the config module's `MemoryBackend` remains the selector type.
 Put the lightweight protocol, context, capabilities, exposure, add outcome and failures beside the backend-neutral types, not in `_backend.py` with the concrete storage imports.
 Use the existing `MemoryResult`, `MemorySearchOutcome`, `MemoryEntrypointContext` and `MemoryNotFoundError` from `memory/shared.py` unchanged.
 Importing either submodule first runs `memory/__init__.py`, which eagerly imports `file_backend` today.
@@ -191,7 +191,8 @@ class MemoryCallContext:
     caller: str | tuple[str, ...]
     config: Config
     runtime_paths: RuntimePaths
-    execution_identity: ToolExecutionIdentity | None
+    identity: ToolExecutionIdentity | None
+    operation: Literal["add", "search", "list_all", "get", "update", "delete", "store_conversation", "load_entrypoint_context"]
     session_id: str | None
     requester_id: str | None
     team_name: str | None = None
@@ -215,7 +216,7 @@ class MemoryCallContext:
     async def query_room_state_snapshot(self, room_id: str, event_types: Sequence[str]) -> dict[str, dict[str, RoomStateEvent]] | None: ...
     def expose(self, token: str) -> None: ...
 
-class MemoryBackend(Protocol):
+class MemoryProvider(Protocol):
     @property
     def context_label(self) -> str: ...
     @property
@@ -230,7 +231,7 @@ class MemoryBackend(Protocol):
     async def load_entrypoint_context(self, ctx: MemoryCallContext) -> MemoryEntrypointContext: ...
     async def aclose(self) -> None: ...
 
-class MemoryAccessDeniedError(RuntimeError): ...
+class MemoryPolicyError(RuntimeError): ...
 class MemoryBackendUnavailableError(RuntimeError): ...
 ```
 
@@ -244,6 +245,7 @@ Disabled memory retains its empty/no-op facade results and is excluded from the 
 - Core constructs a fresh context for each operation, never a mutable field on a shared backend or agent build.
   `_exposures` is internal plumbing, not a plugin input; call `expose` rather than retaining or mutating the list.
   `backend` is the full selector; `caller` is a single agent name or a sorted immutable tuple of team members for a team save.
+  `operation` is the provider method name (`search` also covers `recall=True`).
   `agent_name` returns the single name or `None`, never an arbitrary first member.
   `team_name` is the configured team name supplied at a team save, never inferred from the members; it is `None` for single-agent operations, including member tools.
   Entity membership and private storage identity remain distinct from the requester and the account that posts a reply.
@@ -311,7 +313,7 @@ Keep the existing built-in success text, limits and correction advice.
 
 | Result | Required behavior |
 | --- | --- |
-| `MemoryAccessDeniedError()` / `MemoryBackendUnavailableError()` | Fixed safe messages `Memory access denied.` / `Memory backend unavailable.`; no raw provider detail, row, scope hint or credentials. A missing instance or a retired binding without an eligible same-name primary replacement is unavailable, not disabled. |
+| `MemoryPolicyError()` / `MemoryBackendUnavailableError()` | Fixed safe messages `Memory access denied.` / `Memory backend unavailable.`; no raw provider detail, row, scope hint or credentials. A missing instance or a retired binding without an eligible same-name primary replacement is unavailable, not disabled. |
 | Automatic recall or static entrypoint refusal | Propagate the typed failure before model dispatch; no partial prompt, retry against another store, or conversion to a healthy miss. A provider deliberately allowing a memory-free turn returns a healthy empty outcome instead. |
 | Explicit tool refusal | `_memory_tool_failure` handles the typed errors before embedder classification, logs the operation and safe category, and returns the corresponding existing action-specific failure prefix and fixed message. Never continue a refused add. |
 | Post-response store or RTC failure | The facade raises; the owned background/RTC boundary records a safe failure with operation and selector, not the prompt. No secondary write, retry via Mem0 or reversal of an already delivered answer. Cancellation still propagates. |

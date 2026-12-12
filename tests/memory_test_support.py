@@ -14,10 +14,16 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.config.main import Config
+    from mindroom.memory.contracts import MemoryOperation
     from mindroom.memory.shared import MemoryResult
 
 
-def memory_context(config: Config, caller: str | tuple[str, ...], session_id: str | None = None) -> MemoryCallContext:
+def memory_context(
+    config: Config,
+    caller: str | tuple[str, ...],
+    operation: MemoryOperation,
+    session_id: str | None = None,
+) -> MemoryCallContext:
     """Construct a direct adapter call, independent of the facade's context builder."""
     return MemoryCallContext(
         backend=caller_memory_backend(config, caller),
@@ -25,7 +31,8 @@ def memory_context(config: Config, caller: str | tuple[str, ...], session_id: st
         config=config,
         runtime_paths=runtime_paths_for(config),
         session_id=session_id,
-        execution_identity=None,
+        identity=None,
+        operation=operation,
         requester_id=None,
         room_state_events_querier=None,
         scope=None,

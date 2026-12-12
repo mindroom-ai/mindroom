@@ -22,7 +22,7 @@ from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.types import HistoryScope, ScopeSummary
 from mindroom.hooks.enrichment import render_transient_context
 from mindroom.llm.prompt_cache import PromptCachePolicy
-from mindroom.memory.contracts import MemoryAccessDeniedError
+from mindroom.memory.contracts import MemoryPolicyError
 from mindroom.memory.entrypoint_snapshots import ConversationRef, entrypoint_snapshot_path
 from mindroom.memory.functions import MemoryPromptParts, search_agent_memories
 from mindroom.providers.identity import model_identity
@@ -366,10 +366,10 @@ async def test_denied_recall_never_calls_model_or_fallback(tmp_path: Path, monke
     model = ScriptedModel([answer("unexpected")])
     install_model_providers(monkeypatch, {"default": model})
     async with memory_turn(tmp_path) as turn:
-        memory_provider(turn.plugins).failure = MemoryAccessDeniedError()
+        memory_provider(turn.plugins).failure = MemoryPolicyError()
         with (
             patch("mindroom.memory._backend.create_memory_instance") as fallback,
-            pytest.raises(MemoryAccessDeniedError),
+            pytest.raises(MemoryPolicyError),
         ):
             await _prepare_agent_and_prompt(
                 replace(make_turn_context("general"), prompt="hello"),

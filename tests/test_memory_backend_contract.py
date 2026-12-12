@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
-    from mindroom.memory.contracts import MemoryBackend, MemoryCallContext
+    from mindroom.memory.contracts import MemoryCallContext, MemoryProvider
     from mindroom.tool_system.plugins import ConfigPlugins
     from tests.memory_test_support import FakeMem0ScopedMemory
 
@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 class BackendEnv:
     """One backend and the config it serves."""
 
-    backend: MemoryBackend
+    backend: MemoryProvider
     config: Config
 
 
@@ -73,7 +73,7 @@ def _contract_config(tmp_path: Path, memory_backend: str) -> Config:
 def _builtin_env(tmp_path: Path, selector: str) -> _BuiltinEnv:
     config = _contract_config(tmp_path, selector)
     stores, create_memory = fake_mem0_stores()
-    backend: MemoryBackend = (
+    backend: MemoryProvider = (
         FileMemoryBackend() if selector == "file" else Mem0MemoryBackend(create_memory=create_memory)
     )
     return _BuiltinEnv(backend, config, stores)
@@ -101,7 +101,7 @@ async def backend_env(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIt
 
 def _team_context(config: Config, team: str) -> MemoryCallContext:
     caller = tuple(sorted(config.teams[team].agents))
-    return replace(memory_context(config, caller, f"session-{team}"), team_name=team)
+    return replace(memory_context(config, caller, "store_conversation", f"session-{team}"), team_name=team)
 
 
 @pytest.mark.asyncio
@@ -113,14 +113,14 @@ async def test_public_memory_plugin_conforms_without_private_imports(backend_env
     backend, config, view = backend_env.backend, backend_env.config, backend_env.plugins
     assert view.generation.memory is not None
     assert backend is view.generation.memory.backend("notes", view)
-    alpha, beta = (memory_context(config, name) for name in ("alpha", "beta"))
+    alpha = memory_context(config, "alpha", "add")
     await backend.add(alpha, "Alpha fact")
-    [result] = await backend.list_all(alpha, limit=1)
+    [result] = await backend.list_all(replace(alpha, operation="list_all"), limit=1)
     saved_id = result["id"]
-    saved = await backend.get(alpha, saved_id)
+    saved = await backend.get(replace(alpha, operation="get"), saved_id)
     assert saved is not None
     assert saved["memory"] == "Alpha fact"
-    assert await backend.get(beta, saved_id) is None
+    assert await backend.get(memory_context(config, "beta", "get"), saved_id) is None
 
 
 @pytest.mark.asyncio
@@ -128,45 +128,47 @@ async def test_add_search_get_update_delete_roundtrip(backend_env: BackendEnv) -
     backend, config = backend_env.backend, backend_env.config
 
     assert backend.capabilities.stores_conversations
-    added = await backend.add(memory_context(config, "alpha"), "Prefers green tea in the morning")
+    added = await backend.add(memory_context(config, "alpha", "add"), "Prefers green tea in the morning")
     assert added.status == "created"
-    results = (await backend.search(memory_context(config, "alpha"), "green tea", limit=5, editable=True)).results
+    results = (
+        await backend.search(memory_context(config, "alpha", "search"), "green tea", limit=5, editable=True)
+    ).results
     assert [result["memory"] for result in results] == ["Prefers green tea in the morning"]
     memory_id = results[0]["id"]
 
-    loaded = await backend.get(memory_context(config, "alpha"), memory_id)
+    loaded = await backend.get(memory_context(config, "alpha", "get"), memory_id)
     assert loaded is not None
     assert loaded["memory"] == "Prefers green tea in the morning"
 
-    await backend.update(memory_context(config, "alpha"), memory_id, "Prefers black coffee instead")
-    updated = await backend.get(memory_context(config, "alpha"), memory_id)
+    await backend.update(memory_context(config, "alpha", "update"), memory_id, "Prefers black coffee instead")
+    updated = await backend.get(memory_context(config, "alpha", "get"), memory_id)
     assert updated is not None
     assert updated["memory"] == "Prefers black coffee instead"
 
-    await backend.delete(memory_context(config, "alpha"), memory_id)
-    assert await backend.get(memory_context(config, "alpha"), memory_id) is None
-    assert (await backend.search(memory_context(config, "alpha"), "black coffee", limit=5)).results == []
+    await backend.delete(memory_context(config, "alpha", "delete"), memory_id)
+    assert await backend.get(memory_context(config, "alpha", "get"), memory_id) is None
+    assert (await backend.search(memory_context(config, "alpha", "search"), "black coffee", limit=5)).results == []
     with pytest.raises(MemoryNotFoundError):
-        await backend.delete(memory_context(config, "alpha"), memory_id)
+        await backend.delete(memory_context(config, "alpha", "delete"), memory_id)
     with pytest.raises(MemoryNotFoundError):
-        await backend.update(memory_context(config, "alpha"), memory_id, "Missing note")
+        await backend.update(memory_context(config, "alpha", "update"), memory_id, "Missing note")
 
 
 @pytest.mark.asyncio
 async def test_list_all_returns_only_agent_scope(backend_env: BackendEnv) -> None:
     backend, config = backend_env.backend, backend_env.config
 
-    await backend.add(memory_context(config, "alpha"), "Alpha fact one")
-    await backend.add(memory_context(config, "alpha"), "Alpha fact two")
-    await backend.add(memory_context(config, "beta"), "Beta fact")
+    await backend.add(memory_context(config, "alpha", "add"), "Alpha fact one")
+    await backend.add(memory_context(config, "alpha", "add"), "Alpha fact two")
+    await backend.add(memory_context(config, "beta", "add"), "Beta fact")
 
-    alpha_memories = await backend.list_all(memory_context(config, "alpha"), limit=10)
+    alpha_memories = await backend.list_all(memory_context(config, "alpha", "list_all"), limit=10)
     assert sorted(memory["memory"] for memory in alpha_memories) == ["Alpha fact one", "Alpha fact two"]
-    [limited] = await backend.list_all(memory_context(config, "alpha"), limit=1)
+    [limited] = await backend.list_all(memory_context(config, "alpha", "list_all"), limit=1)
     assert limited in alpha_memories
-    [limited_search] = (await backend.search(memory_context(config, "alpha"), "Alpha fact", limit=1)).results
+    [limited_search] = (await backend.search(memory_context(config, "alpha", "search"), "Alpha fact", limit=1)).results
     assert limited_search["id"] in {memory["id"] for memory in alpha_memories}
-    beta_memories = await backend.list_all(memory_context(config, "beta"), limit=10)
+    beta_memories = await backend.list_all(memory_context(config, "beta", "list_all"), limit=10)
     assert [memory["memory"] for memory in beta_memories] == ["Beta fact"]
 
 
@@ -174,15 +176,15 @@ async def test_list_all_returns_only_agent_scope(backend_env: BackendEnv) -> Non
 async def test_agent_scope_memories_invisible_to_other_agents(backend_env: BackendEnv) -> None:
     backend, config = backend_env.backend, backend_env.config
 
-    await backend.add(memory_context(config, "alpha"), "Alpha secret preference")
-    assert (await backend.search(memory_context(config, "beta"), "Alpha secret", limit=5)).results == []
+    await backend.add(memory_context(config, "alpha", "add"), "Alpha secret preference")
+    assert (await backend.search(memory_context(config, "beta", "search"), "Alpha secret", limit=5)).results == []
 
-    alpha_results = (await backend.search(memory_context(config, "alpha"), "Alpha secret", limit=5)).results
+    alpha_results = (await backend.search(memory_context(config, "alpha", "search"), "Alpha secret", limit=5)).results
     assert len(alpha_results) == 1
     memory_id = alpha_results[0]["id"]
-    assert await backend.get(memory_context(config, "beta"), memory_id) is None
+    assert await backend.get(memory_context(config, "beta", "get"), memory_id) is None
     with pytest.raises(MemoryNotFoundError):
-        await backend.update(memory_context(config, "beta"), memory_id, "Hijacked by beta")
+        await backend.update(memory_context(config, "beta", "update"), memory_id, "Hijacked by beta")
 
 
 @pytest.mark.asyncio
@@ -190,13 +192,13 @@ async def test_single_agent_conversation_memory_stays_member_scoped(backend_env:
     backend, config = backend_env.backend, backend_env.config
 
     await backend.store_conversation(
-        memory_context(config, "alpha", "session-solo"),
+        memory_context(config, "alpha", "store_conversation", "session-solo"),
         [{"role": "user", "content": "Alpha solo reflection"}],
     )
 
-    alpha_results = (await backend.search(memory_context(config, "alpha"), "Alpha solo", limit=5)).results
+    alpha_results = (await backend.search(memory_context(config, "alpha", "search"), "Alpha solo", limit=5)).results
     assert [result["memory"] for result in alpha_results] == ["Alpha solo reflection"]
-    assert (await backend.search(memory_context(config, "beta"), "Alpha solo", limit=5)).results == []
+    assert (await backend.search(memory_context(config, "beta", "search"), "Alpha solo", limit=5)).results == []
 
 
 @pytest.mark.asyncio
@@ -211,24 +213,24 @@ async def test_a_team_turn_writes_once_to_the_one_store_every_member_reads_and_e
     found = {
         result["memory"]: result["id"]
         for result in (
-            await backend.search(memory_context(config, "alpha"), "Quarterly", limit=5, editable=True)
+            await backend.search(memory_context(config, "alpha", "search"), "Quarterly", limit=5, editable=True)
         ).results
     }
 
     await backend.update(
-        memory_context(config, "alpha"),
+        memory_context(config, "alpha", "update"),
         found["Quarterly metrics reviewed"],
         "Quarterly metrics reviewed twice",
     )
-    await backend.delete(memory_context(config, "beta"), found["Quarterly budget approved"])
+    await backend.delete(memory_context(config, "beta", "delete"), found["Quarterly budget approved"])
 
     for member in ("alpha", "beta"):
-        results = (await backend.search(memory_context(config, member), "Quarterly", limit=5)).results
+        results = (await backend.search(memory_context(config, member, "search"), "Quarterly", limit=5)).results
         assert sorted(result["memory"] for result in results) == [
             "Quarterly hiring paused",
             "Quarterly metrics reviewed twice",
         ]
-        assert await backend.list_all(memory_context(config, member), limit=10) == []
+        assert await backend.list_all(memory_context(config, member, "list_all"), limit=10) == []
 
 
 @pytest.mark.asyncio
@@ -237,7 +239,7 @@ async def test_builtin_memory_scopes_and_store_layout(builtin_env: _BuiltinEnv) 
     assert backend.capabilities.supports_entrypoint_context is isinstance(backend, FileMemoryBackend)
     assert not backend.capabilities.supports_scope_hint
     await backend.store_conversation(_team_context(config, "pair"), [{"role": "user", "content": "Shared note"}])
-    [result] = (await backend.search(memory_context(config, "alpha"), "Shared note", limit=5)).results
+    [result] = (await backend.search(memory_context(config, "alpha", "search"), "Shared note", limit=5)).results
     assert result["user_id"] == "team_alpha+beta"
 
     storage_path = runtime_paths_for(config).storage_root
@@ -249,9 +251,9 @@ async def test_builtin_memory_scopes_and_store_layout(builtin_env: _BuiltinEnv) 
     holding = {root for root, store in builtin_env.stores.items() if (await store.get_all())["results"]}
     assert holding == ({team_store} if is_mem0 else set())
 
-    alpha = memory_context(config, "alpha", "session-solo")
+    alpha = memory_context(config, "alpha", "store_conversation", "session-solo")
     await backend.store_conversation(alpha, [{"role": "user", "content": "Personal note"}])
-    [personal] = (await backend.search(alpha, "Personal", limit=5)).results
+    [personal] = (await backend.search(replace(alpha, operation="search"), "Personal", limit=5)).results
     assert personal["user_id"] == "agent_alpha"
 
 
@@ -268,21 +270,21 @@ async def test_a_member_never_sees_edits_or_deletes_another_teams_memories(backe
         _team_context(config, "other"),
         [{"role": "user", "content": "Other roadmap drafted"}],
     )
-    (other,) = (await backend.search(memory_context(config, "gamma"), "roadmap", limit=5)).results
+    (other,) = (await backend.search(memory_context(config, "gamma", "search"), "roadmap", limit=5)).results
 
-    alpha_results = (await backend.search(memory_context(config, "alpha"), "roadmap", limit=5)).results
+    alpha_results = (await backend.search(memory_context(config, "alpha", "search"), "roadmap", limit=5)).results
     assert [result["memory"] for result in alpha_results] == ["Pair roadmap drafted"]
-    assert await backend.get(memory_context(config, "alpha"), other["id"]) is None
+    assert await backend.get(memory_context(config, "alpha", "get"), other["id"]) is None
     with pytest.raises(MemoryNotFoundError):
-        await backend.update(memory_context(config, "alpha"), other["id"], "Other roadmap rewritten")
+        await backend.update(memory_context(config, "alpha", "update"), other["id"], "Other roadmap rewritten")
     with pytest.raises(MemoryNotFoundError):
-        await backend.delete(memory_context(config, "alpha"), other["id"])
+        await backend.delete(memory_context(config, "alpha", "delete"), other["id"])
 
-    beta_results = (await backend.search(memory_context(config, "beta"), "roadmap", limit=5)).results
+    beta_results = (await backend.search(memory_context(config, "beta", "search"), "roadmap", limit=5)).results
     assert sorted(result["memory"] for result in beta_results) == ["Other roadmap drafted", "Pair roadmap drafted"]
     assert [
         result["memory"]
-        for result in (await backend.search(memory_context(config, "gamma"), "roadmap", limit=5)).results
+        for result in (await backend.search(memory_context(config, "gamma", "search"), "roadmap", limit=5)).results
     ] == [
         "Other roadmap drafted",
     ]
@@ -292,13 +294,14 @@ async def test_a_member_never_sees_edits_or_deletes_another_teams_memories(backe
 async def test_builtin_reads_create_no_team_store(builtin_env: _BuiltinEnv) -> None:
     backend, config = builtin_env.backend, builtin_env.config
 
-    await backend.add(memory_context(config, "alpha"), "Alpha keeps notes")
+    await backend.add(memory_context(config, "alpha", "add"), "Alpha keeps notes")
     assert [
-        result["memory"] for result in (await backend.search(memory_context(config, "alpha"), "Alpha", limit=5)).results
+        result["memory"]
+        for result in (await backend.search(memory_context(config, "alpha", "search"), "Alpha", limit=5)).results
     ] == [
         "Alpha keeps notes",
     ]
-    assert await backend.get(memory_context(config, "alpha"), "unknown-id") is None
+    assert await backend.get(memory_context(config, "alpha", "get"), "unknown-id") is None
 
     assert not (runtime_paths_for(config).storage_root / "team_memory").exists()
 
@@ -315,7 +318,7 @@ async def test_a_member_still_reads_its_teams_store_after_a_teammate_turns_memor
 
     config.agents["beta"].memory_backend = "none"
 
-    results = (await backend.search(memory_context(config, "alpha"), "Quarterly", limit=5)).results
+    results = (await backend.search(memory_context(config, "alpha", "search"), "Quarterly", limit=5)).results
     assert [result["memory"] for result in results] == ["Quarterly metrics reviewed"]
 
 

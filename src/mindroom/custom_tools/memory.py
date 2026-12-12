@@ -23,7 +23,7 @@ from mindroom.config.resolution import memory_backend
 from mindroom.embeddings.errors import classified_embedder_error, is_embedder_auth_failure_detail
 from mindroom.failure_text import failure_text
 from mindroom.logging_config import get_logger
-from mindroom.memory.contracts import MemoryAccessDeniedError, MemoryBackendUnavailableError
+from mindroom.memory.contracts import MemoryBackendUnavailableError, MemoryPolicyError
 from mindroom.memory.functions import (
     add_agent_memory,
     delete_agent_memory,
@@ -122,8 +122,8 @@ def _memory_tool_failure(exc: Exception, *, action: str, **context: object) -> s
     A classified embedder failure becomes its fixed detail. Policy denials and missing IDs log without a traceback.
     Other failures keep their text with credentials redacted, because a memory LLM error can quote the rejected key.
     """
-    if isinstance(exc, (MemoryAccessDeniedError, MemoryBackendUnavailableError)):
-        detail = "Memory access denied." if isinstance(exc, MemoryAccessDeniedError) else "Memory backend unavailable."
+    if isinstance(exc, (MemoryPolicyError, MemoryBackendUnavailableError)):
+        detail = "Memory access denied." if isinstance(exc, MemoryPolicyError) else "Memory backend unavailable."
         logger.warning(f"Failed to {action} memory via tool", error=detail)
         return detail
     if (detail := classified_embedder_error(exc)) is not None:
