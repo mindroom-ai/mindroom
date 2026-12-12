@@ -626,8 +626,8 @@ All contexts include these fields:
 | --- | --- |
 | `MessageReceivedContext` | `envelope`, `suppress` |
 | `MessageEnrichContext`, `SystemEnrichContext` | `envelope`, `target_entity_name`, `target_member_names` (team members, or `None` for an agent) |
-| `BeforeResponseContext`, `FinalResponseTransformContext` | `draft` |
-| `AfterResponseContext` | `result`, `run` |
+| `BeforeResponseContext`, `FinalResponseTransformContext` | `draft`, `memory_exposures` |
+| `AfterResponseContext` | `result`, `run`, `memory_exposures` |
 | `CancelledResponseContext` | `info` with `envelope`, `visible_response_event_id`, `response_kind`, `failure_reason`; `run` |
 | `TurnPlanContext` | `envelope`, `agent_name`, `session_id`, `prompt`, `has_media`, `default_model_name`, `model_source`, `model_locked`, `default_agent_mode`, `mode_locked`, `available_models`, `available_tools`, `available_workflows`, `minimal_mode_available`, `prompt_cache_idle_estimate` (estimated from idle time, not an observed hit), `is_regeneration`, `is_rerun`, `rerun_of_event_id` |
 | `TurnLifecycleContext` | `envelope`, `outcome` (a `TurnOutcome` on `turn:ended`, otherwise `None`), `run`, `routing_metadata` (the winning plan's metadata keyed by plugin name, on `turn:ended` when available) |
@@ -656,6 +656,15 @@ Calls report false in [voice calls](voice-calls.md), [listening](configuration/a
 The call a [pre-approved scheduled call](scheduling.md#pre-approved-tool-calls) stores also reports false, since its reply shows only `run_scheduled_call`.
 Direct workflow replies also report `shown=False` for their workflow start, since they show no tool trace.
 `chat_preview()` returns the call's arguments as that reply's tool trace previews them, with secrets redacted, each value and the whole preview capped by [`defaults.tool_trace_preview`](configuration/agents.md#defaults) (2,000 and 2,500 characters by default), or `None` when `shown` is false, so a plugin that mirrors tool activity elsewhere shows no more than the chat does.
+
+### Reply memory exposures
+
+In plugin API `1.67`, `BeforeResponseContext`, `FinalResponseTransformContext`, and `AfterResponseContext` expose `ctx.memory_exposures`, an immutable `tuple[MemoryExposure, ...]` captured at each hook dispatch, or `()` if none were recorded.
+Each `MemoryExposure` has a `backend` selector and an opaque `token` recorded by a [memory provider](plugins.md#prompt-reuse-and-reply-references).
+These are the contributions recorded for this reply, in recording order with repetitions preserved, not a deduplicated log of provenance for the reply text or its history.
+In `message:after_response`, `ctx.result.response_event_id` identifies the delivered message; for an edit it is the original visible event's ID, not the Matrix edit receipt.
+A reply that pauses for tool approval retains these references when it resumes, and MindRoom can store them in the approval continuation in plaintext until the continuation is deleted.
+Tokens must therefore be non-secret references, never memory text, credentials, or permission to read a record.
 
 ### Message objects
 
