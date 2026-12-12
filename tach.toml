@@ -3625,7 +3625,7 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
-    "mindroom.api.room_files",
+    "mindroom.api.room_files_access",
     "mindroom.api.room_triggers",
     "mindroom.orchestration.plugin_http_runtime",
 ]
@@ -3633,13 +3633,34 @@ visibility = [
 [[modules]]
 path = "mindroom.api.room_files"
 depends_on = [
-    "mindroom.api.client_sessions",
+    "mindroom.api.room_files_access",
+    "mindroom.api.room_files_transfer",
+    "mindroom.matrix.http_protocol",
+    "mindroom.room_files.models",
+    "mindroom.room_files.operations",
+    "mindroom.room_files.trash",
+]
+visibility = ["mindroom.api.client_api", "mindroom.api.main"]
+
+[[modules]]
+path = "mindroom.api.room_files_access"
+depends_on = [
     "mindroom.api.config_lifecycle",
     "mindroom.api.room_reads",
+    "mindroom.plugin_http",
+    "mindroom.room_files.access",
+    "mindroom.room_files.models",
+]
+visibility = ["mindroom.api.room_files", "mindroom.api.room_files_transfer"]
+
+[[modules]]
+path = "mindroom.api.room_files_transfer"
+depends_on = [
+    "mindroom.api.client_sessions",
+    "mindroom.api.room_files_access",
     "mindroom.api.workspace_files",
     "mindroom.bounded_bytes",
     "mindroom.logging_config",
-    "mindroom.matrix.http_protocol",
     "mindroom.plugin_http",
     "mindroom.room_files.access",
     "mindroom.room_files.models",
@@ -3647,7 +3668,7 @@ depends_on = [
     "mindroom.room_files.store",
     "mindroom.workspace_files.raw",
 ]
-visibility = ["mindroom.api.client_api", "mindroom.api.main"]
+visibility = ["mindroom.api.room_files"]
 
 [[modules]]
 path = "mindroom.room_files"
@@ -3663,11 +3684,20 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.room_files.operations"
-depends_on = ["mindroom.room_files.access", "mindroom.room_files.models", "mindroom.room_files.store", "mindroom.sqlite_utils"]
+depends_on = ["mindroom.room_files.access", "mindroom.room_files.models", "mindroom.room_files.store", "mindroom.room_files.tree"]
 
 [[modules]]
 path = "mindroom.room_files.store"
 depends_on = ["mindroom.atomic_file", "mindroom.path_confinement", "mindroom.room_files.models", "mindroom.sqlite_utils"]
+
+[[modules]]
+path = "mindroom.room_files.trash"
+depends_on = ["mindroom.room_files.access", "mindroom.room_files.models", "mindroom.room_files.store", "mindroom.room_files.tree", "mindroom.sqlite_utils"]
+
+[[modules]]
+path = "mindroom.room_files.tree"
+depends_on = ["mindroom.room_files.models", "mindroom.room_files.store", "mindroom.sqlite_utils"]
+visibility = ["mindroom.room_files.operations", "mindroom.room_files.trash"]
 
 [[modules]]
 path = "mindroom.api.room_triggers"
@@ -20182,6 +20212,7 @@ depends_on = [
     "mindroom.room_files.access",
     "mindroom.room_files.models",
     "mindroom.room_files.operations",
+    "mindroom.room_files.trash",
     "mindroom.tool_system.authoring",
 ]
 visibility = ["mindroom.tools.room_files"]

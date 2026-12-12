@@ -12,7 +12,7 @@ import nio
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
 from mindroom.matrix.joined_members import read_joined_members
 from mindroom.requester_identity import equivalent_requester_ids, is_access_checked_requester_id
-from mindroom.room_files import operations
+from mindroom.room_files import operations, trash
 from mindroom.room_files.access import authorize_room_access, encryption_state_unavailable
 from mindroom.room_files.models import (
     DEFAULT_PAGE_LIMIT,
@@ -214,7 +214,7 @@ class RoomFilesTools(Toolkit):
             entry = operations.resolve_path(root, access.room_id, path)
             return {
                 "entry": asdict(
-                    operations.trash_entry(root, access, entry_id=entry.entry_id, expected_etag=expected_etag),
+                    trash.trash_entry(root, access, entry_id=entry.entry_id, expected_etag=expected_etag),
                 ),
             }
 

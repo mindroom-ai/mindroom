@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
 from typing import TYPE_CHECKING
 
 from mindroom.matrix.client_session import _RoomStateResponse
+from mindroom.room_files import operations, trash
+from mindroom.room_files.models import RoomAccess
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     import nio
+
+    from mindroom.room_files.models import EntryInfo, TrashedEntryInfo
 
 ROOM = "!files:example.org"
 OTHER_ROOM = "!other:example.org"
@@ -36,3 +43,20 @@ def plaintext(room_id: str = ROOM, *, power: dict[str, object] | None = None) ->
     )
     assert isinstance(response, _RoomStateResponse)
     return response
+
+
+ALICE_WRITER = RoomAccess(ROOM, ALICE, True, False)
+BOB_WRITER = RoomAccess(ROOM, BOB, True, False)
+OTHER_WRITER = RoomAccess(OTHER_ROOM, ALICE, True, False)
+
+
+def blob_path(root: Path, data: bytes) -> Path:
+    """Locate the immutable storage object for a payload."""
+    digest = hashlib.sha256(data).hexdigest()
+    return root / "tracking/room_files/blobs" / digest[:2] / digest
+
+
+def trash_latest(root: Path, entry: EntryInfo, access: RoomAccess = ALICE_WRITER) -> TrashedEntryInfo:
+    """Trash an entry using its current ETag after any setup changes."""
+    latest = operations.get_entry(root, access.room_id, entry.entry_id)
+    return trash.trash_entry(root, access, entry_id=entry.entry_id, expected_etag=latest.etag)

@@ -16,7 +16,7 @@ from mindroom.matrix.conversation_reads import ConversationReader
 from mindroom.matrix.relation_lookup import RelationLookup
 from mindroom.message_target import MessageTarget
 from mindroom.requester_identity import is_access_checked_requester_id
-from mindroom.room_files import operations
+from mindroom.room_files import operations, trash
 from mindroom.room_files.models import MAX_MIME_TYPE_BYTES, RoomAccess
 from mindroom.tool_system.authoring import tool_mark
 from mindroom.tool_system.context_scope import tool_runtime_context
@@ -126,8 +126,8 @@ async def test_tools_round_trip_requires_etag_and_preserves_versions(context: To
         assert deleted["entry"]["original_path"] == "Notes.md"
         assert json.loads(await toolkit.read_room_file("Notes.md"))["code"] == "entry_not_found"
     assert context.client.member_requests == context.client.state_requests == [ROOM] * 12
-    trash = operations.list_trash(context.runtime_paths.storage_root, RoomAccess(ROOM, ALICE, True, False))[0]
-    assert trash[0].total_bytes == 17
+    trashed, _ = trash.list_trash(context.runtime_paths.storage_root, RoomAccess(ROOM, ALICE, True, False))
+    assert trashed[0].total_bytes == 17
 
 
 @pytest.mark.asyncio

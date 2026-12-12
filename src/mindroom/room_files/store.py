@@ -9,7 +9,7 @@ import stat
 from contextlib import closing, contextmanager, nullcontext, suppress
 from datetime import UTC, datetime
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
 from time import time_ns
 from typing import TYPE_CHECKING
 
@@ -41,6 +41,7 @@ __all__ = [
 
 _SUBDIR = Path("tracking/room_files")
 _DB_NAME = "index.sqlite3"
+_INDEX_CREATION_LOCK = Lock()
 _HOUR_MS = 3600_000
 TRASH_RETENTION_MS = TRASH_RETENTION_DAYS * 24 * _HOUR_MS
 _BLOB_NAME = re.compile(r"[0-9a-f]{64}")
@@ -96,12 +97,32 @@ def storage_unavailable() -> RoomAccessUnavailableError:
     return RoomAccessUnavailableError("storage_unavailable", "Room-file storage is unavailable.")
 
 
+def _ensure_index_file(directory: int, *, create: bool) -> None:
+    # Don't let another thread open SQLite on a new inode before we close the creation FD.
+    with _INDEX_CREATION_LOCK:
+        try:
+            info = os.stat(_DB_NAME, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            if not create:
+                raise
+            try:
+                fd = open_regular_file_at(directory, _DB_NAME, os.O_RDWR | os.O_CREAT | os.O_EXCL, mode=0o600)
+            except FileExistsError:
+                info = os.stat(_DB_NAME, dir_fd=directory, follow_symlinks=False)
+            else:
+                os.close(fd)
+                return
+        # Closing any FD for an existing index would release this process's POSIX SQLite locks.
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+            raise storage_unavailable()
+
+
 @contextmanager
 def database(storage_root: Path, *, create: bool = True) -> Iterator[sqlite3.Connection]:
     """Open a short-lived connection in the primary's private storage directory."""
     index = storage_root / _SUBDIR / _DB_NAME
     try:
-        missing = create and not index.is_file()
+        missing = create and not index.exists(follow_symlinks=False)
         if missing:
             storage_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         directory_context = (
@@ -110,7 +131,7 @@ def database(storage_root: Path, *, create: bool = True) -> Iterator[sqlite3.Con
             else open_directory_within_root(storage_root, _SUBDIR)
         )
         with directory_context as directory:
-            os.close(open_regular_file_at(directory, _DB_NAME, os.O_RDWR | (os.O_CREAT if missing else 0), mode=0o600))
+            _ensure_index_file(directory, create=create)
             # SQLite opens the companion rollback journal by name; this directory is runtime-owned.
             with closing(sqlite3.connect(index, isolation_level=None)) as conn:
                 conn.row_factory = sqlite3.Row
