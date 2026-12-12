@@ -901,13 +901,14 @@ class DeliveryGateway:
                 raise PermanentDeliveryError(_INVALID_MEMORY_DELIVERY)
             ctx = await self._memory_delivery_context(claimed, client, edits_event_id=claimed.edits_event_id)
             guard = partial(self._authorize_memory_attempt, claimed, ctx)
-            device_id = client.device_id
 
             def fence() -> bool:
+                # The worker reconciled (or first claimed) this transaction in the recorded device namespace.
                 return (
                     self.deps.runtime.client is client
                     and client.user_id == ctx.sender_id
-                    and client.device_id == device_id
+                    and claimed.sending_device_id is not None
+                    and client.device_id == claimed.sending_device_id
                 )
 
         outcome = await send_frozen_outcome(

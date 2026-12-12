@@ -121,6 +121,7 @@ from mindroom.matrix_content_keys import (
 from mindroom.media_inputs import MediaInputs
 from mindroom.memory import functions as memory
 from mindroom.memory.contracts import MemoryAddResult, MemoryExposure, MemoryReplyBinding
+from mindroom.memory.reply_binding import decode_reply_binding
 from mindroom.message_target import MessageTarget, ResponseLifecycleKey
 from mindroom.mid_turn import MidTurnGate, MidTurnOutcome, QueuedMessage
 from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome, apply_post_response_effects
@@ -227,7 +228,7 @@ from tests.memory_plugin_support import (
     note_state,
     record_reply_hooks,
 )
-from tests.reply_span_helpers import paused_for_approval, response_span
+from tests.reply_span_helpers import paused_for_approval, response_span, seed_finished_reply
 from tests.reply_turn_helpers import runner_for
 from tests.response_runner_helpers import (
     _bot,
@@ -274,6 +275,7 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.bot_runtime_view import BotRuntimeView
+    from mindroom.event_journal.backend import Transaction
     from mindroom.event_journal.store import EventJournalStore, PrincipalStore
     from mindroom.hooks.context import (
         AfterResponseContext,
@@ -3624,14 +3626,28 @@ async def test_automatic_pause_without_visible_event_sends_ordered_tools(tmp_pat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("needs_human", [True, False], ids=["withhold", "ready"])
-async def test_buffered_pause_preserves_consent_without_publishing(tmp_path: Path, needs_human: bool) -> None:
-    """A protected pause may persist only a decided call; it never publishes its partial answer or arguments."""
-    runner = unwrap_extracted_collaborator(_bot(tmp_path)._response_runner)
+@pytest.mark.parametrize("mode", ["withhold", "resume", "missing-ledger"])
+async def test_buffered_pause_preserves_consent_without_publishing(  # noqa: PLR0915
+    tmp_path: Path,
+    journal_database: Callable[[], EventJournalStore],
+    mode: str,
+) -> None:
+    """Restart a private pause with its original actor and ledger, or fail it unshown if that ledger is lost."""
+    runner = unwrap_extracted_collaborator(_bot(tmp_path, journal_store=journal_database())._response_runner)
     store = runner.deps.replies.store
     await _admit_approval_source(store)
-    target = _target(thread_id="$thread")
+    target = _target(thread_id="$thread", reply_to_event_id="$source")
     request = _plain_request(target, source_event_id="$source")
+    if mode == "missing-ledger":
+        request = replace(request, existing_event_id="$prior", edit_regeneration=True)
+        await seed_finished_reply(
+            store,
+            "$prior",
+            sources=request.sources,
+            room_id=target.room_id,
+            thread_id=request.thread_id,
+            entity_name=runner.deps.agent_name,
+        )
     paused = _ordered_pause(
         PausedAttempt(
             session_id="session-1",
@@ -3661,7 +3677,10 @@ async def test_buffered_pause_preserves_consent_without_publishing(tmp_path: Pat
     exposures = [MemoryExposure("plugin:other", "record-1")] * 2
     with (
         patch("mindroom.approval.response.resolve_tool_approval_approver", return_value="@approver:localhost"),
-        patch("mindroom.approval.response.evaluate_tool_approval", new=AsyncMock(return_value=(needs_human, 60.0))),
+        patch(
+            "mindroom.approval.response.evaluate_tool_approval",
+            new=AsyncMock(return_value=(mode == "withhold", 60.0)),
+        ),
     ):
         async with _in_reply_span(runner, request, placeholder_event_id=None) as (edit, send):
             outcome = await runner.approvals.suspend_for_approval(
@@ -3681,18 +3700,95 @@ async def test_buffered_pause_preserves_consent_without_publishing(tmp_path: Pat
             send.assert_not_awaited()
             edit.assert_not_awaited()
     saved = await store.approvals.approval_continuation_for_source("$source")
-    if needs_human:
+    if mode == "withhold":
         assert isinstance(outcome.ending, Failed)
         assert saved is None
-    else:
-        assert isinstance(outcome.ending, AwaitingApproval)
-        assert saved is not None
-        assert saved.state == "ready"
-        assert saved.response_event_id is None
-        assert saved.memory_reply_binding == binding
-        assert saved.memory_exposures == (("plugin:other", "record-1"),) * 2
-        assert saved.buffered_presentation is not None
-        assert paused.response_text in json.loads(saved.buffered_presentation)["segments"][-1]["text"]
+        return
+    assert isinstance(outcome.ending, AwaitingApproval)
+    assert saved is not None
+    assert saved.state == "ready"
+    assert saved.response_event_id == request.existing_event_id
+    assert saved.memory_reply_binding == binding
+    assert saved.memory_exposures == (("plugin:other", "record-1"),) * 2
+    assert saved.buffered_presentation is not None
+    assert paused.response_text in json.loads(saved.buffered_presentation)["segments"][-1]["text"]
+
+    if mode == "missing-ledger":
+
+        def remove_ledger(transaction: Transaction) -> None:
+            row = transaction.fetchone(
+                "SELECT context_json FROM approval_continuations WHERE approval_id = ?",
+                (saved.approval_id,),
+            )
+            assert row is not None
+            context = json.loads(str(row["context_json"]))
+            del context["memory_exposures"]
+            transaction.execute(
+                "UPDATE approval_continuations SET context_json = ? WHERE approval_id = ?",
+                (json.dumps(context), saved.approval_id),
+            )
+
+        await store._backend.write(remove_ledger)
+
+    restarted = _bot(tmp_path, journal_store=journal_database())
+    recovery = unwrap_extracted_collaborator(restarted._response_runner)
+    reopened = recovery.deps.replies.store
+    restored = await reopened.approvals.approval_continuation(saved.approval_id)
+    assert restored is not None
+    assert restored.invalid_memory_reply is (mode == "missing-ledger")
+
+    async def resume(
+        _execution: object,
+        continuation: ApprovalContinuation,
+        *,
+        paused_answer: PausedAnswer,
+        tool_context: ToolRuntimeContext,
+        progress: ProgressPublisher | None,
+        **_kwargs: object,
+    ) -> CompletedApprovalRun:
+        assert mode == "resume"
+        assert continuation.calls == saved.calls
+        assert progress is None
+        assert paused_answer.text == paused.response_text
+        assert tool_context.execution_identity.requester_id == request.user_id
+        assert tool_context._memory_reply_binding == binding
+        with tool_runtime_context(tool_context):
+            await memory.get_agent_memory("m", "general", restarted.config, recovery.deps.runtime_paths)
+        return CompletedApprovalRun("complete answer", {})
+
+    async with memory_turn(tmp_path, requires_delivery_authorization=True) as provider:
+        publish_plugins(provider.plugins.generation)
+        _configure_memory_bot(restarted, provider)
+        persist_entity_accounts(restarted.config, recovery.deps.runtime_paths)
+        client = recovery.locked.client()
+        client.device_id = restarted._sending_device_id = "RESTARTED"
+        with (
+            tool_runtime_context(None),
+            patch("mindroom.reply_turn.request.typing_indicator", _noop_typing),
+            patch(
+                "mindroom.approval.manager.get_approval_store",
+                return_value=MagicMock(
+                    expire_continuation_cards=AsyncMock(return_value=True),
+                ),
+            ),
+            patch.object(type(recovery.approvals._approval_execution), "continue_run", new=resume),
+        ):
+            async with resumed_approval(restarted, restored) as claimed:
+                await recovery.approvals._run_owned_approval_continuation(claimed, target=target)
+        final = await reopened.load_matrix_delivery(delivery_id=saved.final_delivery_id, stage=DeliveryStage.FINAL)
+        client.room_send.assert_not_awaited()
+        if mode == "missing-ledger":
+            assert final is None
+            assert await reopened.approvals.approval_continuation(saved.approval_id) is None
+            assert not await reopened.is_pending("$source")
+        else:
+            # The unspecialized mock Matrix client must not send; the real gateway still freezes the protected debt.
+            assert final is not None
+            assert final.result is not None
+            assert not final.resolved
+            metadata = final.result["memory_delivery"]
+            assert decode_reply_binding(metadata["binding"]) == binding
+            assert metadata["exposures"] == [["plugin:other", "record-1"]] * 2 + [["plugin:notes", "get"]]
 
 
 @pytest.mark.parametrize(

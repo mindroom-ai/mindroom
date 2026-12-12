@@ -1150,6 +1150,10 @@ class ApprovalContinuationRunner:
         target: MessageTarget,
     ) -> TurnEnding:
         """Run one claimed pause through the normal stoppable response lifecycle; return how it ended."""
+        if claimed.invalid_memory_reply:
+            ending = Failed(FailureCause.ERROR)
+            await self._settle_claimed_resume_ending(claimed, ending, target=target)
+            return ending
         request = self.approval_response_request(claimed, target=target)
         lease_cm = (
             self.active_runs.track(request.room_id, request.thread_id)
@@ -2038,6 +2042,8 @@ class ApprovalContinuationRunner:
         failure: ApprovalFailure,
     ) -> ApprovalContinuation | None:
         """Fence exactly the state a failed lifecycle observed and wake settlement."""
+        if continuation.protected_reply and failure.kind is ApprovalFailureKind.ERROR:
+            failure = ApprovalFailure(ApprovalFailureKind.ERROR)
         failing = await self.deps.approval_store.request_approval_failure(
             continuation.approval_id,
             failure,
@@ -2066,17 +2072,16 @@ class ApprovalContinuationRunner:
             return False
         if await self.deps.replies.finish_approval(current.approval_id):
             return True
-        if current.response_event_id is None:
+        if current.response_event_id is None or current.protected_reply:
             return False
-        protected = current.memory_reply_binding is not None or current.invalid_memory_reply
         written = await self.deps.delivery_gateway.write_approval_failure_note(
             current.response_event_id,
             approval_id=current.approval_id,
             note=_FAILURE_NOTES.get(failure.kind, NoteKind.ERROR),
-            text="The reply could not be delivered." if protected else failure.reason,
+            text=failure.reason,
             target=continuation_target(current),
             model_name=current.runtime_model_name,
-            error_info=failure.error_info if not protected and failure.kind is ApprovalFailureKind.ERROR else None,
+            error_info=failure.error_info if failure.kind is ApprovalFailureKind.ERROR else None,
             turn_restrictions=current.origin.restrictions,
             silent_schedule=current.silent_schedule,
         )

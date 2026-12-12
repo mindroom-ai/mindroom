@@ -498,7 +498,7 @@ async def test_protected_final_rechecks_before_the_http_retry(tmp_path: Path, jo
     assert "provider-private" not in row.permanent_failure_reason
 
 
-@pytest.mark.parametrize("recovery", ["create", "edit", "missing", "device-change"])
+@pytest.mark.parametrize("recovery", ["create", "edit", "missing", "device-change", "device-switch"])
 async def test_protected_final_recovers_only_its_frozen_write(  # noqa: PLR0915
     tmp_path: Path,
     journal_store: EventJournalStore,
@@ -506,7 +506,7 @@ async def test_protected_final_recovers_only_its_frozen_write(  # noqa: PLR0915
 ) -> None:
     """A replacement authorizes the same debt, but a missing receipt or non-deduplicating retry cannot send it."""
     principal = journal_store.principal(f"agent@{_AGENT_USER_ID}")
-    edited = "$prior" if recovery in {"edit", "device-change"} else None
+    edited = "$prior" if recovery in {"edit", "device-change", "device-switch"} else None
     request = _protected_final(existing_event_id=edited, source_kind=SILENT_SCHEDULE_SOURCE_KIND)
     request.identity._memory_exposures.extend([MemoryExposure("plugin:other", "item")] * 2)
     puts: dict[str, dict[str, object]] = {}
@@ -559,12 +559,20 @@ async def test_protected_final_recovers_only_its_frozen_write(  # noqa: PLR0915
             async with bound_memory_plugins(memory.config, memory.runtime_paths) as replacement:
                 publish_plugins(replacement.generation)
                 current = memory_provider(replacement)
+                if recovery in {"device-change", "device-switch"}:
+                    gateway.deps.runtime.client.device_id = "NEW-DEVICE"
+                if recovery == "device-switch":
+                    # The worker still holds the old device namespace, but its client has switched.
+                    await gateway.recover_deliveries()
+                    assert not (await _turn_row(principal, DeliveryStage.FINAL)).resolved
+                    assert not current.authorizations
+                    assert not puts
                 restarted = (
                     replace(gateway, deps=replace(gateway.deps, sending_device_id=lambda: "NEW-DEVICE"))
-                    if recovery == "device-change"
+                    if recovery in {"device-change", "device-switch"}
                     else replace(gateway)
                 )
-                if recovery == "device-change":
+                if recovery in {"device-change", "device-switch"}:
                     with patch.object(
                         DeliveryGateway,
                         "_delivered_under_a_previous_device",
@@ -589,7 +597,7 @@ async def test_protected_final_recovers_only_its_frozen_write(  # noqa: PLR0915
                     assert not puts
                 else:
                     assert resolved.acknowledged_event_id == "$accepted"
-                    if recovery == "device-change":
+                    if recovery in {"device-change", "device-switch"}:
                         assert not current.authorizations
                         assert not puts
                     else:

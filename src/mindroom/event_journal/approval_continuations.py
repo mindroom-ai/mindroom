@@ -283,6 +283,11 @@ class ApprovalContinuation:
         """Return the captured pending sources owned by this continuation."""
         return self.sources.pending_event_ids
 
+    @property
+    def protected_reply(self) -> bool:
+        """Keep the reply private even when its saved binding cannot be decoded."""
+        return self.memory_reply_binding is not None or self.invalid_memory_reply
+
 
 def _context(continuation: ApprovalContinuation) -> dict[str, object]:
     """Return the opaque response snapshot stored beside normalized routing facts."""
@@ -947,28 +952,30 @@ def fence(
 def may_finish(transaction: Transaction, principal_id: str, *, approval_id: str) -> ApprovalContinuation | None:
     """Lock a paused run that may end: its FINAL was acknowledged or refused for good.
 
-    A failed run whose reply went with its deleted message ends without one,
-    since nothing is left to show it. The caller applies the finish to the
-    reply it paused while the run still holds that reply, then deletes the run
-    with ``delete``.
+    A failed run with a deleted reply or a protected pause may end without
+    publishing a failure note. The caller applies the finish to the reply it
+    paused while the run still holds that reply, then deletes the run.
     """
     continuation = get_locked(transaction, principal_id, approval_id=approval_id)
     if continuation is None:
         return None
     if (
         continuation.state == "failing"
+        and not continuation.protected_reply
         and _paused_reply_state(transaction, principal_id, continuation) is ReplyState.GONE
     ):
         return continuation
     delivered = transaction.fetchone(
         """
-        SELECT 1 AS present FROM matrix_delivery_outbox
+        SELECT acknowledged_event_id IS NOT NULL OR permanent_failure_reason IS NOT NULL AS settled
+        FROM matrix_delivery_outbox
         WHERE principal_id = ? AND delivery_id = ? AND stage = ?
-          AND (acknowledged_event_id IS NOT NULL OR permanent_failure_reason IS NOT NULL)
         """,
         (principal_id, continuation.final_delivery_id, DeliveryStage.FINAL.value),
     )
-    return None if delivered is None else continuation
+    if delivered is None:
+        return continuation if continuation.protected_reply and continuation.state == "failing" else None
+    return continuation if delivered["settled"] else None
 
 
 def _paused_reply_state(
