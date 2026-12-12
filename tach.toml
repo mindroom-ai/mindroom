@@ -9016,6 +9016,7 @@ depends_on = [
 path = "mindroom.matrix.projected_thread_membership"
 depends_on = [
     "mindroom.matrix.conversation_reads",
+    "mindroom.matrix.event_types",
     "mindroom.matrix.thread_membership",
     "mindroom.logging_config",
 ]
@@ -12660,6 +12661,7 @@ expose = [
     "replace_visible_message",
     "resolve_visible_event_source",
     "resolve_latest_visible_messages",
+    "resolve_latest_visible_polls",
     "room_timeline_event_source",
     "thread_root_body_preview",
     "trusted_visible_sender_ids",

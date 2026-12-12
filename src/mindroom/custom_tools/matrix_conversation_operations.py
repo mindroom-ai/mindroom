@@ -27,10 +27,11 @@ from mindroom.matrix.client_visible_messages import (
     is_visible_room_message,
     message_preview,
     resolve_latest_visible_messages,
+    resolve_latest_visible_polls,
     trusted_visible_sender_ids,
 )
 from mindroom.matrix.conversation_reads import complete_thread_history
-from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
+from mindroom.matrix.event_types import POLL_START_EVENT_TYPES, VISIBLE_MESSAGE_EVENT_TYPES
 from mindroom.matrix.guarded_rooms import allowed_send
 from mindroom.matrix.inline_media import strip_inline_media_from_content
 from mindroom.matrix.mentions import room_message_formatter
@@ -604,7 +605,7 @@ class MatrixMessageOperations:
             room_id,
             limit=read_limit,
             direction=nio.MessageDirection.back,
-            message_filter={"types": ["m.room.message", "m.room.encrypted"]},
+            message_filter={"types": [*VISIBLE_MESSAGE_EVENT_TYPES, "m.room.encrypted"]},
         )
         if not isinstance(response, nio.RoomMessagesResponse):
             return self._result(
@@ -621,11 +622,13 @@ class MatrixMessageOperations:
         # handed all three reads one corrected sentence as three near-identical
         # ones. Ordered by the original's timestamp, because an edit corrects a
         # message rather than moving it to the end of the room.
+        timeline = list(reversed(response.chunk))
         resolved = await resolve_latest_visible_messages(
-            [event for event in reversed(response.chunk) if is_visible_room_message(event)],
+            [event for event in timeline if is_visible_room_message(event)],
             context.client,
             trusted_sender_ids=trusted_visible_sender_ids(context.config, context.runtime_paths),
         )
+        resolved.update(resolve_latest_visible_polls(timeline, context.client, room_id))
         window = history_window or await read_room_history_window(context, room_id)
         messages = sorted(
             [message for message in resolved.values() if await window.allows_message(message)],

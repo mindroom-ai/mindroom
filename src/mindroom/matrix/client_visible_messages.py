@@ -558,6 +558,49 @@ def _resolved_poll_message(
     return message
 
 
+def resolve_latest_visible_polls(
+    events: Sequence[nio.Event | BadEventType],
+    client: nio.AsyncClient,
+    room_id: str,
+) -> dict[str, ResolvedVisibleMessage]:
+    """Fold a room page's readable poll starts and their standalone and bundled edits."""
+    roots: dict[str, tuple[PollRelationEvent, dict[str, Any]]] = {}
+    edits: dict[str, list[tuple[PollRelationEvent, dict[str, Any]]]] = {}
+    for event in events:
+        if (
+            (source := room_timeline_event_source(event, room_id)) is None
+            or source.get("type") not in POLL_START_EVENT_TYPES
+            or (poll := PollRelationEvent.from_source(source)) is None
+        ):
+            continue
+        info = EventInfo.from_event(source)
+        if not info.is_edit:
+            roots.setdefault(poll.event_id, (poll, source))
+        elif info.original_event_id is not None:
+            edits.setdefault(info.original_event_id, []).append((poll, source))
+
+    messages: dict[str, ResolvedVisibleMessage] = {}
+    for root, source in roots.values():
+        edit, unreadable = decrypt_bundled_replacement(
+            client,
+            source,
+            sender=root.sender,
+            event_type=root.event_type,
+            room_id=room_id,
+            poll_root=root,
+        )
+        if unreadable:
+            continue
+        for candidate, candidate_source in edits.get(root.event_id, ()):
+            if (edit is None or candidate.order > (edit["origin_server_ts"], edit["event_id"])) and (
+                parse_poll_replacement(root, candidate) is not None
+            ):
+                edit = candidate_source
+        if (message := _resolved_poll_message(source, edit, room_id)) is not None:
+            messages[root.event_id] = message
+    return messages
+
+
 async def thread_root_body_preview(
     event: nio.Event | nio.BadEvent,
     *,
@@ -941,6 +984,7 @@ __all__ = [
     "message_preview",
     "replace_visible_message",
     "resolve_latest_visible_messages",
+    "resolve_latest_visible_polls",
     "resolve_visible_event_source",
     "room_timeline_event_source",
     "thread_root_body_preview",
