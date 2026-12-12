@@ -20,7 +20,7 @@ from mindroom.config.auth import AuthorizationConfig
 from mindroom.config.reload_status import ConfigReloadStatus
 from mindroom.response_admission import ResponseAdmissionGate
 from mindroom.sharing import matrix_access as delivery
-from mindroom.sharing.models import DEDUP_SECONDS, LEASE_SECONDS, ShareStatus
+from mindroom.sharing.models import DAY, DEDUP_SECONDS, LEASE_SECONDS, ShareStatus
 from tests.runtime_fakes import bind_test_embedded_runtime
 from tests.sharing.conftest import ALIAS, BOT, DRAFT, OTHER, OTHER_TARGET, OWNER, SOURCE, TARGET
 from tests.support.matrix_http import matrix_http_client, matrix_identity
@@ -196,11 +196,47 @@ def test_foreign_records_and_authentication(app: FastAPI, client: TestClient) ->
     _check(matrix_http_client(create_client_api_app(app), matrix_identity(BOT)).get(_ITEMS), 403)
 
 
+def test_share_checks_draft_revision_but_not_receipt_revision(client: TestClient, matrix: Matrix) -> None:
+    """An edit needs fresh review, while a retry of a completed share returns the same receipt."""
+    draft = _check(client.post(_ITEMS, json=_DRAFT), 201).json()
+    url = f"{_ITEMS}/{draft['item_id']}"
+    share = {"target_room_id": TARGET, "expected_revision": draft["revision"]}
+    assert share["expected_revision"] >= 1
+    edited = _check(client.patch(url, json={"content_markdown": "Revised notes"}), 200).json()
+    stale = _check(client.post(f"{url}/share", json=share), 409).json()
+    assert stale["detail"] == {
+        "code": "conflict",
+        "message": "This draft changed after it was opened; reload and review it before sharing.",
+    }
+    assert not matrix.attempts
+    fresh = share | {"expected_revision": edited["revision"]}
+    receipt = _check(client.post(f"{url}/share", json=fresh), 200).json()
+    assert receipt["shared_event_id"]
+    assert _check(client.post(f"{url}/share", json=share), 200).json() == receipt
+    assert len(matrix.attempts) == 1
+
+
+def test_item_reads_hide_retention_expired_drafts_and_dismissals(client: TestClient, clock: Clock) -> None:
+    """Both read routes enforce retention even when nobody writes to the queue."""
+    draft = _check(client.post(_ITEMS, json=_DRAFT | {"expires_in_days": 1}), 201).json()
+    discard = _check(client.post(_ITEMS, json=_DRAFT), 201).json()
+    _check(client.post(f"{_ITEMS}/{discard['item_id']}/dismiss"), 200)
+    clock.now = draft["expires_at"] + DAY
+    _check(client.get(f"{_ITEMS}/{draft['item_id']}"), 404)
+    assert [item["item_id"] for item in _check(client.get(_ITEMS), 200).json()["items"]] == [discard["item_id"]]
+    clock.now = discard["updated_at"] + 30 * DAY
+    _check(client.get(f"{_ITEMS}/{discard['item_id']}"), 404)
+    assert _check(client.get(_ITEMS), 200).json() == {"items": [], "next_cursor": None}
+
+
 def test_strict_body_validation(client: TestClient) -> None:
     """Consent, encryption and rule controls cannot be smuggled as strings or extra fields."""
     item = _check(client.post(_ITEMS, json=_DRAFT), 201).json()
     for name in ("confirm_encryption_downgrade", "confirm_possible_duplicate"):
         _check(client.post(f"{_ITEMS}/{item['item_id']}/share", json={"target_room_id": TARGET, name: "true"}), 422)
+    for revision in (True, "1", 0):
+        target = {"target_room_id": TARGET, "expected_revision": revision}
+        _check(client.post(f"{_ITEMS}/{item['item_id']}/share", json=target), 422)
     for key, value in (
         ("enabled", 1),
         ("allow_encryption_downgrade", "true"),
@@ -542,9 +578,10 @@ def test_revoked_session_cannot_admit_put_after_final_encryption_lookup(app: Fas
 
 def test_refused_transport_retry_retains_transaction(client: TestClient, matrix: Matrix, clock: Clock) -> None:
     """A 403 from a retried PUT cannot rule out delivery by the first PUT."""
-    item_id = _check(client.post(_ITEMS, json=_DRAFT), 201).json()["item_id"]
+    draft = _check(client.post(_ITEMS, json=_DRAFT), 201).json()
+    item_id = draft["item_id"]
     url = f"{_ITEMS}/{item_id}"
-    target = {"target_room_id": TARGET}
+    target = {"target_room_id": TARGET, "expected_revision": draft["revision"]}
     send = matrix.client.room_send.side_effect
     matrix.lost_response = True
 

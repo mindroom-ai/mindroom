@@ -50,7 +50,7 @@ _WRITE = _REQUIRED | {
     "update_item": "item_id title content_markdown",
     "create_rule": _REQUIRED["create_rule"] + " source_match target_thread_id",
 }
-_PRIVATE_ROOM = "Use a private DM or /api/sharing for this action."
+_PRIVATE_ROOM = "Use a private DM with invited or joined history visibility, or /api/sharing, for this action."
 _ENCRYPTED_REPLY = "Read this draft in an encrypted private DM or via /api/sharing."
 _CURSOR = TypeAdapter(Cursor)
 

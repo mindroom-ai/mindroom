@@ -129,23 +129,60 @@ def test_rule_keywords_round_trip_at_normalized_unicode_limit() -> None:
         SourceMatch(keywords=(at_limit + "A",))
 
 
-def test_cleanup_is_bounded_owner_scoped_and_write_only(tmp_path: Path, clock: Clock) -> None:
-    """Expired drafts are retained briefly, then removed in write batches of at most 100."""
+def test_cleanup_is_bounded_cross_owner_and_write_only(tmp_path: Path, clock: Clock) -> None:
+    """Reads hide expired items without pruning; writes prune up to 100 across all owners."""
     store = ShareStore(tmp_path, OWNER, set())
     other = ShareStore(tmp_path, OTHER, set())
+    foreign = other.add_item(DRAFT, source_encrypted=False)
+    clock.now += 1
     for _ in range(105):
         store.add_item(DRAFT, source_encrypted=False)
-    foreign = other.add_item(DRAFT, source_encrypted=False)
     clock.now += (_DEFAULT_EXPIRY_DAYS + 2) * DAY
-    items, _ = store.list_items(None, 110)
-    assert len(items) == 105
-    store.add_item(DRAFT, source_encrypted=False)
-    items, _ = store.list_items(None, 110)
-    assert len(items) == 6
+    assert store.list_items(None, 110) == ([], None)
+    with pytest.raises(NotFoundError):
+        other.get_item(foreign.item_id)
+    with closing(sqlite3.connect(store.path)) as conn:
+        assert conn.execute("SELECT count(*) FROM share_items").fetchone() == (106,)
+        store.add_item(DRAFT, source_encrypted=False)
+        assert conn.execute("SELECT count(*) FROM share_items").fetchone() == (7,)
+        assert conn.execute("SELECT item_id FROM share_items WHERE item_id = ?", (foreign.item_id,)).fetchone() is None
+        store.add_item(DRAFT, source_encrypted=False)
+        assert conn.execute("SELECT count(*) FROM share_items").fetchone() == (2,)
+
+
+def test_terminal_quota_keeps_only_the_newest_per_owner(tmp_path: Path, clock: Clock) -> None:
+    """Repeated stage and dismiss loops cannot grow retained terminal rows indefinitely."""
+    store = ShareStore(tmp_path, OWNER, set())
+    other = ShareStore(tmp_path, OTHER, set())
+    foreign = other.dismiss_item(other.add_item(DRAFT, source_encrypted=False).item_id)
+    dismissed = []
+    for _ in range(MAX_ITEMS + 2):
+        clock.now += 1
+        item = store.add_item(DRAFT, source_encrypted=False)
+        dismissed.append(store.dismiss_item(item.item_id))
+    items, next_cursor = store.list_items(None, MAX_ITEMS + 2)
+    assert next_cursor is None
+    assert items == sorted(dismissed[-MAX_ITEMS:], key=lambda item: item.item_id)
     assert other.get_item(foreign.item_id) == foreign
-    store.add_item(DRAFT, source_encrypted=False)
-    items, _ = store.list_items(None, 110)
-    assert len(items) == 2
+
+
+def test_item_pages_are_bounded_by_utf8_content_bytes(tmp_path: Path) -> None:
+    """Walk large drafts across size-limited pages without losing or duplicating any."""
+    store = ShareStore(tmp_path, OWNER, set())
+    draft = DRAFT.model_copy(update={"content_markdown": "é" * (16 * 1024)})
+    ids = sorted(store.add_item(draft, source_encrypted=False).item_id for _ in range(35))
+    seen = []
+    cursor = None
+    while True:
+        page, next_cursor = store.list_items(cursor, 20)
+        assert 0 < sum(len(item.content_markdown.encode()) for item in page) <= 512 * 1024
+        seen.extend(item.item_id for item in page)
+        if next_cursor is None:
+            break
+        assert next_cursor == seen[-1]
+        assert cursor is None or next_cursor > cursor
+        cursor = next_cursor
+    assert seen == ids
 
 
 def test_terminal_items_are_retained_from_their_last_update(tmp_path: Path, clock: Clock) -> None:
@@ -168,11 +205,14 @@ def test_terminal_items_are_retained_from_their_last_update(tmp_path: Path, cloc
         assert store.claim(first, DESTINATION, _INTENT) == shared  # Even with the original pre-claim revision.
         assert store.get_item(dismissed.item_id) == dismissed
 
-    clock.now = shared.updated_at + 30 * DAY + 1
-    store.add_item(DRAFT, source_encrypted=False)
+    clock.now = shared.updated_at + 30 * DAY
     for item in (shared, dismissed):
         with pytest.raises(NotFoundError):
             store.get_item(item.item_id)
+    with closing(sqlite3.connect(store.path)) as conn:
+        assert conn.execute("SELECT count(*) FROM share_items WHERE status IN ('shared', 'dismissed')").fetchone() == (
+            2,
+        )
 
 
 def test_one_atomic_claim_and_no_mutations_during_lease(tmp_path: Path, clock: Clock) -> None:
@@ -247,3 +287,18 @@ def test_expired_draft_cannot_renew_unresolved_delivery(tmp_path: Path, clock: C
     with pytest.raises(ConflictError, match="cannot be shared"):
         store.claim(claimed, DESTINATION, pin)
     assert store.get_item(item.item_id) == claimed  # Includes the original pinned payload and claimed_at.
+
+
+def test_late_success_can_finish_a_retention_expired_intent(tmp_path: Path, clock: Clock) -> None:
+    """The finisher preserves a late authoritative Matrix receipt while the pin still exists."""
+    store = ShareStore(tmp_path, OWNER, set())
+    item = store.add_item(DRAFT, source_encrypted=False)
+    clock.now = item.expires_at - 1
+    claim = store.claim(item, DESTINATION, _INTENT)
+    clock.now = item.expires_at + DAY
+    with pytest.raises(NotFoundError):
+        store.get_item(item.item_id)
+    shared = store.finish(claim, item, event_id="$late_receipt")
+    assert shared.status == ShareStatus.SHARED
+    assert shared.shared_event_id == "$late_receipt"
+    assert store.get_item(item.item_id) == shared

@@ -391,11 +391,13 @@ async def test_definite_refusal_and_confirmed_retry_after_dedup_window(matrix: M
     assert service.store.get_item(item.item_id).status == ShareStatus.SENDING
     assert matrix.attempts[1]["tx_id"] == matrix.attempts[2]["tx_id"] != matrix.attempts[0]["tx_id"]
     clock.now += DEDUP_SECONDS
+    failed = service.store.get_item(item.item_id)
+    assert failed.status == ShareStatus.FAILED
+    target = ShareRequest(target_room_id=TARGET, expected_revision=failed.revision)
     with pytest.raises(PossibleDuplicateError):
-        await service.share(item.item_id, DESTINATION)
-    assert service.store.get_item(item.item_id).status == ShareStatus.FAILED
+        await service.share(item.item_id, target)
     matrix.refused_status = None
-    shared = await service.share(item.item_id, ShareRequest(target_room_id=TARGET, confirm_possible_duplicate=True))
+    shared = await service.share(item.item_id, target.model_copy(update={"confirm_possible_duplicate": True}))
     assert shared.status == ShareStatus.SHARED
     assert len(matrix.events) == 2
 
@@ -433,6 +435,7 @@ async def test_structured_match_dual_consent_and_invalidation(matrix: Matrix, cl
     stage = await service.stage(draft)
     assert stage.status == ShareStatus.PENDING
     assert "plaintext" in (stage.downgrade_reason or "")
+    assert (stage.target_room_id, stage.target_thread_id) == (TARGET, THREAD)
     assert not matrix.attempts
     await service.save_rule(RulePatch(confirm_auto_share=True, allow_encryption_downgrade=True), rule_id=rule.rule_id)
     for changes in (
@@ -490,6 +493,23 @@ async def test_matching_review_rule_blocks_auto_share_to_same_destination(matrix
     assert not matrix.attempts
 
 
+async def test_review_rule_suggests_a_destination_without_pinning_it(matrix: Matrix) -> None:
+    """A suggested room and thread are visible on the draft but do not constrain manual sharing."""
+    service = matrix.sharing()
+    await service.save_rule(_auto_rule(delivery_mode=DeliveryMode.QUEUE_FOR_REVIEW))
+    item = await service.stage(DRAFT.model_copy(update={"source_room_id": SOURCE, "source_ref": "notes/test"}))
+
+    assert item.status == ShareStatus.PENDING
+    assert item.view()["target_room_id"] == TARGET
+    assert item.view()["target_thread_id"] == THREAD
+    assert item.view(compact=True).keys() == {"item_id", "source_kind", "status", "expires_at"}
+    assert not matrix.attempts
+    shared = await service.share(item.item_id, ShareRequest(target_room_id=OTHER_TARGET))
+    assert shared.status == ShareStatus.SHARED
+    assert (shared.target_room_id, shared.target_thread_id) == (OTHER_TARGET, None)
+    assert matrix.attempts[0]["room_id"] == OTHER_TARGET
+
+
 @pytest.mark.parametrize(
     "failure",
     ["member", "offline", "conflict", "second_auto", "lost_response", "unreadable_source", "refused"],
@@ -497,7 +517,7 @@ async def test_matching_review_rule_blocks_auto_share_to_same_destination(matrix
 async def test_automatic_delivery_downgrades_safely(matrix: Matrix, failure: str) -> None:
     """Live authorization and unambiguous rules are checked at use, not just when consenting."""
     service = matrix.sharing()
-    await service.save_rule(_auto_rule(allow_encryption_downgrade=True))
+    rule = await service.save_rule(_auto_rule(allow_encryption_downgrade=True))
     if failure == "member":
         matrix.roster = {OTHER: None}
     elif failure == "offline":
@@ -520,8 +540,22 @@ async def test_automatic_delivery_downgrades_safely(matrix: Matrix, failure: str
         assert item.status == ShareStatus.PENDING
         assert item.intent is None
         assert len(matrix.attempts) == int(failure == "refused")
+    if failure == "conflict":
+        assert (item.target_room_id, item.target_thread_id) == (None, None)
     assert item.downgrade_reason
     assert service.store.get_item(item.item_id) == item
+    if failure == "refused":
+        suggestion = (rule.target_room_id, rule.target_thread_id)
+        assert (item.target_room_id, item.target_thread_id) == suggestion
+        override = ShareRequest(target_room_id=OTHER_TARGET)
+        with pytest.raises(DeliveryUnavailableError, match="refused"):
+            await service.share(item.item_id, override)
+        restored = service.store.get_item(item.item_id)
+        assert (restored.target_room_id, restored.target_thread_id) == suggestion
+        matrix.refused_status = None
+        shared = await service.share(item.item_id, override)
+        assert shared.status == ShareStatus.SHARED
+        assert (shared.target_room_id, shared.target_thread_id) == (OTHER_TARGET, None)
 
 
 async def test_rule_revocation_before_claim_prevents_send(matrix: Matrix, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -146,7 +146,16 @@ class SharingService:
         elif turn_room_id is not None and review_reason is None and auto[0].source_match.source_room_id != turn_room_id:
             review_reason = "Automatic sharing from an agent requires a rule matching the turn's verified source room."
         if review_reason is not None:
-            return await run_blocking_until_complete(self.store.note_downgrade, item, review_reason)
+            suggested_room, suggested_thread = next(iter(targets)) if len(targets) == 1 else (None, None)
+            return await run_blocking_until_complete(
+                partial(
+                    self.store.note_downgrade,
+                    item,
+                    review_reason,
+                    target_room_id=suggested_room,
+                    target_thread_id=suggested_thread,
+                ),
+            )
 
         rule = auto[0]
         target = ShareRequest(
@@ -241,6 +250,13 @@ class SharingService:
             raise ConflictError(msg)
         if item.status == ShareStatus.SHARED:
             return item
+        if (
+            item.status in {ShareStatus.PENDING, ShareStatus.FAILED}
+            and target.expected_revision is not None
+            and item.revision != target.expected_revision
+        ):
+            msg = "This draft changed after it was opened; reload and review it before sharing."
+            raise ConflictError(msg)
         if item.status == ShareStatus.DISMISSED or item.expires_at <= time.time():
             msg = "This item can no longer be shared."
             raise ConflictError(msg)
@@ -295,7 +311,15 @@ class SharingService:
             if rules is None or claim is not None:
                 raise
             # Before a claim, only the original draft revision belongs to this attempt.
-            return await run_blocking_until_complete(self.store.note_downgrade, item, str(error))
+            return await run_blocking_until_complete(
+                partial(
+                    self.store.note_downgrade,
+                    item,
+                    str(error),
+                    target_room_id=target.target_room_id,
+                    target_thread_id=target.target_thread_id,
+                ),
+            )
 
     async def _send(self, room: DeliveryRoom, claim: ShareItem, *, previous: ShareItem, automatic: bool) -> ShareItem:
         pin = claim.intent

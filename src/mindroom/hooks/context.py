@@ -1111,6 +1111,7 @@ class ToolBeforeCallContext(HookContext):
             return None
         return tool_args_chat_preview(
             self.arguments,
+            tool_name=self.tool_name,
             preview_limits=self.config.defaults.tool_trace_preview.to_limits(),
         )
 
@@ -1146,6 +1147,7 @@ class ToolAfterCallContext(HookContext):
             return None
         return tool_args_chat_preview(
             self.arguments,
+            tool_name=self.tool_name,
             preview_limits=self.config.defaults.tool_trace_preview.to_limits(),
         )
 

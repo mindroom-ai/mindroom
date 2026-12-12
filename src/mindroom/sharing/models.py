@@ -12,6 +12,7 @@ from pydantic import (
     ConfigDict,
     Field,
     StrictBool,
+    StrictInt,
     StringConstraints,
     field_validator,
     model_validator,
@@ -178,6 +179,7 @@ class ShareRequest(ShareTarget):
 
     confirm_encryption_downgrade: StrictBool = False
     confirm_possible_duplicate: StrictBool = False
+    expected_revision: StrictInt | None = Field(default=None, ge=1)
 
 
 class RulePatch(_SharingInput):
@@ -276,6 +278,7 @@ class ShareItem:
             "target_room_id": self.target_room_id,
             "target_thread_id": self.target_thread_id,
             "shared_event_id": self.shared_event_id,
+            "revision": self.revision,
         }
 
     def targets(self, target: ShareTarget) -> bool:

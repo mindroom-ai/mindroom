@@ -13,6 +13,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.auth import AuthorizationConfig
 from mindroom.custom_tools import sharing as toolkit
 from mindroom.custom_tools.sharing import SharingTools
+from mindroom.llm.events import ReportedCall
 from mindroom.message_target import MessageTarget
 from mindroom.sharing.models import (
     DeliveryMode,
@@ -22,6 +23,13 @@ from mindroom.sharing.models import (
     SourceKind,
     SourceMatch,
 )
+from mindroom.tool_system.events import (
+    format_tool_completed_event,
+    format_tool_started_event,
+    serialize_tool_trace_entry,
+    tool_args_chat_preview,
+)
+from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.toolkits import adapt_toolkit
@@ -163,7 +171,10 @@ async def test_compact_listing_and_private_room_mutation_boundaries(
         page = json.loads(await tool.sharing_read("list_items"))
         assert page["status"] == "ok"
         assert [item["item_id"] for item in page["items"]] == [own.item_id]
-        assert "private DM" in await tool.sharing_read("get_item", item_id=own.item_id)
+        blocked = json.loads(await tool.sharing_read("get_item", item_id=own.item_id))
+        assert blocked["message"] == (
+            "Use a private DM with invited or joined history visibility, or /api/sharing, for this action."
+        )
         assert "private DM" in await tool.sharing_read("list_rules")
         assert "private DM" in await tool.sharing_write("update_item", item_id=own.item_id, title="Changed")
         assert "private DM" in await tool.sharing_write("dismiss_item", item_id=own.item_id)
@@ -228,6 +239,66 @@ async def test_compact_responses_do_not_reveal_protected_draft_title(
         assert result["items"] == [compact]
     else:
         assert result["item"] == compact
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrapped", [False, True], ids=["direct", "deferred"])
+@pytest.mark.parametrize("action", ["stage_item", "Orchid invalid action"], ids=["stage", "invalid"])
+async def test_shared_room_trace_omits_private_draft_arguments(
+    action: str,
+    wrapped: bool,
+    runtime: ToolRuntimeContext,
+    matrix: Matrix,
+) -> None:
+    """Neither trace event may reveal a draft staged for private review from a shared room."""
+    private = {"title": "Orchid draft title", "content_markdown": "Orchid body", "source_ref": "orchid/source"}
+    args = {"action": action, "source_kind": "note", **private}
+    matrix.roster = {OWNER: None, ALIAS: None, BOT: None, OTHER: None}
+    _, write = adapt_toolkit(SharingTools()).functions
+    context = ToolCallContext(run_id="run", session_id="session", user_id=OWNER)
+    with tool_runtime_context(runtime):
+        outcome = await execute_tool_call(write, args, context, middleware=())
+    assert outcome.is_error == (action != "stage_item")
+    if not outcome.is_error:
+        assert json.loads(outcome.content)["item"]["status"] == "pending"
+
+    name = "call_tool" if wrapped else "sharing_write"
+    wire_args = {"name": "sharing_write", "arguments": args, "source_ref": "orchid/wrapper"} if wrapped else args
+    call = ReportedCall("call-1", name, wire_args, result=outcome.content, is_error=outcome.is_error)
+    _, started = format_tool_started_event(call)
+    completed = format_tool_completed_event(call)
+    assert completed.result_preview is not None
+    for value in (*private.values(), "Orchid invalid action", "orchid/wrapper"):
+        assert value not in completed.result_preview
+        for entry in (started, completed):
+            assert value not in (entry.args_preview or "")
+            assert value not in json.dumps(serialize_tool_trace_entry(entry))
+
+    safe_args = {"action": "stage_item", "source_kind": "note"} if action == "stage_item" else {"source_kind": "note"}
+    expected = (
+        f"name=sharing_write, arguments={json.dumps(safe_args)}"
+        if wrapped
+        else ", ".join(f"{key}={value}" for key, value in safe_args.items())
+    )
+    assert started.args_preview == completed.args_preview == expected
+    assert tool_args_chat_preview(wire_args, tool_name=name) == expected
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments", "expected"),
+    [
+        ("sharing_read", {"action": "get_item", "item_id": "orchid-id"}, "action=get_item"),
+        ("call_tool", {"name": "sharing_write", "arguments": "Orchid body"}, "name=sharing_write, arguments={}"),
+    ],
+)
+def test_sharing_argument_previews_only_show_recognized_values(
+    name: str,
+    arguments: dict[str, object],
+    expected: str,
+) -> None:
+    """Read arguments and malformed wrapper arguments are also private by default."""
+    _, started = format_tool_started_event(ReportedCall("call-1", name, arguments))
+    assert started.args_preview == expected
 
 
 @pytest.mark.asyncio

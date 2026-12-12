@@ -62,6 +62,7 @@ _SCHEMA = (
 )
 _PIN_COLUMNS = tuple(field.name for field in fields(DeliveryIntent))
 _EDIT_CONFLICT = "Only an unexpired, unclaimed pending item can be edited."
+_MAX_LIST_CONTENT_BYTES = 512 * 1024
 
 
 def _item(row: sqlite3.Row) -> ShareItem:
@@ -72,6 +73,7 @@ def _item(row: sqlite3.Row) -> ShareItem:
         source_kind=SourceKind(row["source_kind"]),
         source_encrypted=bool(row["source_encrypted"]),
         intent=None if row["delivery_txn_id"] is None else DeliveryIntent(**intent),
+        revision=row["revision"] + 1,  # Expose one-based revisions without rewriting stored counters.
     )
     return ShareItem(**data)
 
@@ -94,6 +96,22 @@ def _expired_intent(item: ShareItem, now: float) -> bool:
         item.status == ShareStatus.SENDING
         and pin is not None
         and now >= max(pin.claimed_at + LEASE_SECONDS, pin.delivery_started_at + DEDUP_SECONDS)
+    )
+
+
+def _visible_item(item: ShareItem, now: float) -> ShareItem:
+    if _expired_intent(item, now):
+        # Project the same revision that delivery_item will persist for the failed send.
+        return replace(item, status=ShareStatus.FAILED, revision=item.revision + 1)
+    return item
+
+
+def _retention_expired(now: float) -> tuple[str, tuple[float, float, float]]:
+    return (
+        """((status NOT IN ('shared', 'dismissed') AND expires_at <= ?
+            AND (status != 'sending' OR claimed_at IS NULL OR claimed_at <= ?))
+            OR (status IN ('shared', 'dismissed') AND updated_at <= ?))""",
+        (now - DAY, now - DEDUP_SECONDS, now - 30 * DAY),
     )
 
 
@@ -122,27 +140,37 @@ class ShareStore:
             for statement in _SCHEMA:
                 conn.execute(statement)
             with begun(conn, write=write):
+                yield conn
                 if write:
                     self._cleanup(conn, keep)
-                yield conn
 
     def _cleanup(self, conn: sqlite3.Connection, keep: str) -> None:
-        now = time.time()
+        expired, cutoffs = _retention_expired(time.time())
         conn.execute(
             f"""DELETE FROM share_items WHERE item_id IN (
-                SELECT item_id FROM share_items WHERE {self._scope} AND item_id != ? AND (
-                    (status NOT IN ('shared', 'dismissed') AND expires_at <= ?
-                        AND (status != 'sending' OR claimed_at IS NULL OR claimed_at <= ?))
-                    OR (status IN ('shared', 'dismissed') AND updated_at <= ?)
-                ) ORDER BY expires_at, item_id LIMIT 100
+                SELECT item_id FROM share_items WHERE item_id != ? AND {expired}
+                ORDER BY expires_at, item_id LIMIT 100
+            )""",  # noqa: S608 - fixed retention predicate
+            (keep, *cutoffs),
+        )
+        # The current operation's item, if terminal, counts toward the cap but cannot be pruned.
+        conn.execute(
+            f"""DELETE FROM share_items WHERE item_id IN (
+                SELECT item_id FROM share_items WHERE {self._scope} AND status IN ('shared', 'dismissed')
+                ORDER BY (item_id = ?) DESC, updated_at DESC, item_id DESC LIMIT -1 OFFSET ?
             )""",  # noqa: S608 - scope substitutes placeholders only
-            (*self.aliases, keep, now - DAY, now - DEDUP_SECONDS, now - 30 * DAY),
+            (*self.aliases, keep, MAX_ITEMS),
         )
 
-    def _get_item(self, conn: sqlite3.Connection, item_id: str) -> ShareItem:
+    def _get_item(self, conn: sqlite3.Connection, item_id: str, *, include_expired: bool = False) -> ShareItem:
+        retention = ""
+        cutoffs: tuple[float, ...] = ()
+        if not include_expired:
+            expired, cutoffs = _retention_expired(time.time())
+            retention = f" AND NOT {expired}"
         row = conn.execute(
-            f"SELECT * FROM share_items WHERE {self._scope} AND item_id = ?",  # noqa: S608
-            (*self.aliases, item_id),
+            f"SELECT * FROM share_items WHERE {self._scope} AND item_id = ?{retention}",  # noqa: S608
+            (*self.aliases, item_id, *cutoffs),
         ).fetchone()
         if row is None:
             msg = "Share item not found."
@@ -152,12 +180,12 @@ class ShareStore:
     def _update(self, conn: sqlite3.Connection, item: ShareItem, **changes: object) -> ShareItem:
         # Only fixed internal column names or validated patch fields reach this helper.
         assignments = ", ".join(f"{key} = ?" for key in changes)
-        conn.execute(
+        row = conn.execute(
             f"UPDATE share_items SET {assignments}, revision = revision + 1, updated_at = ?"  # noqa: S608
-            f" WHERE {self._scope} AND item_id = ?",
+            f" WHERE {self._scope} AND item_id = ? RETURNING *",
             (*changes.values(), time.time(), *self.aliases, item.item_id),
-        )
-        return self._get_item(conn, item.item_id)
+        ).fetchone()
+        return _item(row)
 
     def _check_capacity(self, conn: sqlite3.Connection, now: float) -> None:
         # Unconfirmed sends reserve a slot so a definitive refusal can return to the queue.
@@ -200,25 +228,34 @@ class ShareStore:
     def get_item(self, item_id: str) -> ShareItem:
         """Read the item, showing an exhausted intent as failed without writing on a read."""
         with self._transaction() as conn:
-            item = self._get_item(conn, item_id)
-            return replace(item, status=ShareStatus.FAILED) if _expired_intent(item, time.time()) else item
+            return _visible_item(self._get_item(conn, item_id), time.time())
 
     def _page(self, *, rules: bool, cursor: str | None, limit: int) -> tuple[list[sqlite3.Row], str | None]:
         table, key = ("sharing_rules", "rule_id") if rules else ("share_items", "item_id")
+        retention = ""
+        cutoffs: tuple[float, ...] = ()
+        if not rules:
+            expired, cutoffs = _retention_expired(time.time())
+            retention = f" AND NOT {expired}"
         with self._transaction() as conn:
             rows = conn.execute(
-                f"SELECT * FROM {table} WHERE {self._scope} AND {key} > ? ORDER BY {key} LIMIT ?",  # noqa: S608
-                (*self.aliases, cursor or "", limit + 1),
+                f"SELECT * FROM {table} WHERE {self._scope} AND {key} > ?{retention} ORDER BY {key} LIMIT ?",  # noqa: S608
+                (*self.aliases, cursor or "", *cutoffs, limit + 1),
             ).fetchall()
         return rows[:limit], rows[limit - 1][key] if len(rows) > limit else None
 
     def list_items(self, cursor: str | None, limit: int) -> tuple[list[ShareItem], str | None]:
-        """Return a page of items in stable ID order and the next cursor, if any."""
-        now = time.time()
+        """Return a byte-bounded page in stable ID order and the next cursor, if any."""
         rows, next_cursor = self._page(rules=False, cursor=cursor, limit=limit)
-        items = map(_item, rows)
-        visible = [replace(item, status=ShareStatus.FAILED) if _expired_intent(item, now) else item for item in items]
-        return visible, next_cursor
+        now = time.time()
+        kept: list[ShareItem] = []
+        content_bytes = 0
+        for item in map(_item, rows):
+            content_bytes += len(item.content_markdown.encode())
+            if kept and content_bytes > _MAX_LIST_CONTENT_BYTES:
+                return kept, kept[-1].item_id
+            kept.append(_visible_item(item, now))
+        return kept, next_cursor
 
     def edit_item(self, item_id: str, patch: ItemPatch, *, encrypted_edit: bool = False) -> ShareItem:
         """Edit pending drafts and retain any encryption protection required by the new content."""
@@ -332,7 +369,7 @@ class ShareStore:
     ) -> ShareItem:
         """Finalize a known delivery or restore the pre-claim state after a definite refusal."""
         with self._transaction(write=True, keep=claim.item_id) as conn:
-            item = self._get_item(conn, claim.item_id)
+            item = self._get_item(conn, claim.item_id, include_expired=True)
             assert claim.intent is not None
             if event_id is not None:
                 # A late success is still authoritative for this intent, even if its lease was renewed.
@@ -351,22 +388,39 @@ class ShareStore:
                     )
             elif item.revision == claim.revision and previous.status != ShareStatus.SENDING:
                 # A refusal on replay cannot disprove delivery by an earlier attempt with an unknown outcome.
+                # Keep the rule's destination as a suggestion, but discard a failed manual override.
+                destination = previous if downgrade_reason is None else claim
                 return self._update(
                     conn,
                     item,
                     status=previous.status,
-                    target_room_id=previous.target_room_id,
-                    target_thread_id=previous.target_thread_id,
+                    target_room_id=destination.target_room_id,
+                    target_thread_id=destination.target_thread_id,
                     downgrade_reason=previous.downgrade_reason if downgrade_reason is None else downgrade_reason,
                     **(dict.fromkeys(_PIN_COLUMNS) if previous.intent is None else vars(previous.intent)),
                 )
             return item
 
-    def note_downgrade(self, expected: ShareItem, reason: str) -> ShareItem:
-        """Record why a standing rule could not send, without changing an intervening edit or decision."""
+    def note_downgrade(
+        self,
+        expected: ShareItem,
+        reason: str,
+        *,
+        target_room_id: str | None = None,
+        target_thread_id: str | None = None,
+    ) -> ShareItem:
+        """Record a rule's downgrade and optional suggestion without overriding a newer decision."""
         with self._transaction(write=True, keep=expected.item_id) as conn:
             item = self._get_item(conn, expected.item_id)
             if item.revision == expected.revision and item.status in {ShareStatus.PENDING, ShareStatus.SENDING}:
+                if item.status == ShareStatus.PENDING and target_room_id is not None:
+                    return self._update(
+                        conn,
+                        item,
+                        downgrade_reason=reason,
+                        target_room_id=target_room_id,
+                        target_thread_id=target_thread_id,
+                    )
                 return self._update(conn, item, downgrade_reason=reason)
             return item
 

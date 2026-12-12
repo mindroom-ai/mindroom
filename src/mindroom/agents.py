@@ -177,6 +177,7 @@ _NO_OUTPUT_REDIRECT_TOOLKITS = frozenset(
         "report_publishing",
         "room_files",
         "shared_directories",
+        "sharing",
         "skill_manage",
         "sleep",
         "stop_reply",
