@@ -549,10 +549,10 @@ def detached_team_token_counts(record: TeamRunRecord) -> tuple[int, int]:
 
 
 def detached_team_cost_usd(record: TeamRunRecord | None, config: Config) -> float | None:
-    """Report fully priced team-turn spend; neither partial spend nor a missing record means zero."""
+    """Report team-turn budget spend, treating unpriced models as free only for a completed turn."""
     if record is None:
         return None
-    usage = project_turn_usage(record, config, scope="turn")
+    usage = project_turn_usage(record, config, scope="turn", unpriced_as_zero=record.status is RunStatus.completed)
     return None if usage.cost_unknown else (usage.cost_usd or 0.0)
 
 

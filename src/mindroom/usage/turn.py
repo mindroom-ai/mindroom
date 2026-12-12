@@ -133,6 +133,7 @@ def project_turn_usage(
     scope: UsageScope,
     model_name: str | None = None,
     live_elapsed_seconds: float | None = None,
+    unpriced_as_zero: bool = False,
 ) -> TurnUsage:
     """Quote one run or its full turn. Live elapsed time already includes paused legs of the same run."""
     members = turn_members(record) if scope == "turn" else ()
@@ -158,6 +159,7 @@ def project_turn_usage(
         model_id=record.model or (identity.id if identity else None),
         prices=model_prices(config),
         attempts_complete=evidence.complete,
+        unpriced_as_zero=unpriced_as_zero,
     )
     elapsed = live_elapsed_seconds if live_elapsed_seconds is not None else (metrics.duration if metrics else None)
     return TurnUsage(metrics, elapsed, cost, unknown, tuple(sorted(calls, key=dispatch_order)))

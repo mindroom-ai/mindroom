@@ -1024,6 +1024,32 @@ def test_reconciled_interrupted_request_exports_with_incomplete_coverage() -> No
     assert not complete
 
 
+def test_retained_fallback_exports_proven_request_but_not_its_dispatch_remainder() -> None:
+    key = ("Anthropic", "claude-sonnet-5-5")
+    run = _requested_run("partly-split", (NOW, key, 160))
+    totals = TokenCounts(**_counters(160))
+    proven = TokenCounts(**_counters(60))
+    matched = ProviderCall(
+        provider_attempt_id="partly-split",
+        provider=key[0],
+        model_id=key[1],
+        outcome="completed",
+        started_at=NOW.timestamp() - 1,
+        duration_ms=1_000,
+        tokens=totals,
+        request_tokens=(proven,),
+    )
+    # Extra spend prevents reconciliation from the attempts alone, so exports fall back to the retained rows.
+    extra = replace(matched, provider_attempt_id="extra", outcome="interrupted", tokens=proven, request_tokens=None)
+    logical = BillableEvidence(totals, ((key, totals),))
+    evidence = retained_evidence(replace(run, provider_calls=(matched, extra)), logical)
+
+    (request,), complete = evidence.exportable_requests()
+    assert (request.created_at, request.tokens) == (NOW.timestamp(), proven)
+    assert not complete
+    assert sum((piece.tokens for piece in evidence.dated_totals), TokenCounts()) == totals
+
+
 @pytest.mark.parametrize("provider", ["Anthropic", "VertexAI", "AwsBedrock"])
 def test_reconciled_retained_claude_requests_keep_matched_proof(
     tmp_path: Path,

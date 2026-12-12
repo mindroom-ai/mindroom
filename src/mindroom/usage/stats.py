@@ -169,6 +169,7 @@ class UsageModelBreakdownRow:
     run_count: int
     cost_usd: float | None = dataclass_field(default=None, compare=False)
     cache_savings_usd: float | None = dataclass_field(default=None, compare=False)
+    cache_savings_incomplete: bool = dataclass_field(default=False, compare=False)
 
     def to_dict(self) -> dict[str, object]:
         """Return the public model breakdown row."""
@@ -386,6 +387,7 @@ class _Aggregate:
     count: int = 0
     cost_usd: float | None = None
     cache_savings_usd: float | None = None
+    cache_savings_incomplete: bool = False
 
     def add(self, totals: TokenCounts, *, count: int = 1) -> None:
         self.totals += totals
@@ -500,7 +502,9 @@ class _DailyUsageAccumulator:
             self.buckets.setdefault(day, _Aggregate())
             bucket = self.model_buckets.setdefault(day, {}).setdefault(piece.model, _Aggregate())
             bucket.cost_usd = (bucket.cost_usd or 0.0) + amount
-            if savings is not None:
+            if savings is None:
+                bucket.cache_savings_incomplete = True
+            else:
                 bucket.cache_savings_usd = (bucket.cache_savings_usd or 0.0) + savings
 
     def rows(self) -> tuple[UsageDailyBreakdownRow, ...]:
@@ -1141,7 +1145,8 @@ def _model_breakdown(buckets: Mapping[tuple[str, str], _Aggregate]) -> tuple[Usa
             aggregate.totals,
             aggregate.count,
             cost_usd=aggregate.cost_usd,
-            cache_savings_usd=aggregate.cache_savings_usd,
+            cache_savings_usd=None if aggregate.cache_savings_incomplete else aggregate.cache_savings_usd,
+            cache_savings_incomplete=aggregate.cache_savings_incomplete,
         )
         for (provider, model), aggregate in _largest_first(buckets)
     )

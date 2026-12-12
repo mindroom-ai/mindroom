@@ -325,13 +325,13 @@ def interpret_evidence(
         if observed == models and pieces and all(p.created_at is not None for p in pieces):
             dated_totals = pieces
         elif retained_reconciles:
-            # Use the retained totals, but don't lose exact request boundaries proved by their matched completions.
+            # A matched attempt's pieces sum to its retained row, including any aggregate remainder.
             proven = {
                 index: attempt.pieces
                 for attempt in normalized
                 if (index := matched.get(attempt.call.provider_attempt_id)) is not None
                 and attempt.call.request_tokens is not None
-                and all(piece.boundary == "request" for piece in attempt.pieces)
+                and any(piece.boundary == "request" for piece in attempt.pieces)
             }
             groups = (proven.get(index, (piece,)) for index, piece in enumerate(retained))
             dated_totals = tuple(chain.from_iterable(groups))

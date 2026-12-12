@@ -342,6 +342,7 @@ def attribute_7d_usage(
     agent_buckets: dict[str, _RollupBucket] = defaultdict(_RollupBucket)
     days_by_date: dict[str, _DayAccumulator] = {}
     total_mix, cache_savings, unattributed_tokens, unattributed_cost = TokenMix(), 0.0, 0, None
+    cache_savings_incomplete = False
 
     # Evaluate each (entity, date, provider, model) row once when entity rows are present so non-additive
     # clamps (such as max(0, input - cache_read - cache_write)) agree identically across accounts, models, and agents.
@@ -363,6 +364,7 @@ def attribute_7d_usage(
             day_acc.accounted_tokens += tokens
             total_mix = total_mix.add(row_mix)
             cache_savings += mrow.cache_savings_usd or 0.0
+            cache_savings_incomplete |= mrow.cache_savings_incomplete
             row_entity_cost = _add_opt(row_entity_cost, row_cost)
             row_entity_mix = row_entity_mix.add(row_mix)
             model_buckets[ukey].record(row.date, tokens, row_cost, mrow.run_count, row_mix)
@@ -389,18 +391,17 @@ def attribute_7d_usage(
             )
 
     unattributed_tokens += _apply_daily_remainders(daily_breakdown, valid_days, days_by_date)
-    daily_rows = tuple(days_by_date[day].to_daily_usage(day) for day in sorted(days_by_date))
-    day_order = tuple(row.day for row in daily_rows)
+    day_order = tuple(sorted(days_by_date))
     rounded_savings = round(cache_savings, 4)
     return UsageAttribution(
         tokens_by_account=dict(tokens_by_account),
         cost_by_account={k: _round_opt(v) for k, v in cost_by_account.items()},
         mix_by_account={k: mix for k, v in mix_by_account.items() if (mix := _non_zero_mix(v)) is not None},
-        daily_7d=daily_rows,
+        daily_7d=tuple(days_by_date[day].to_daily_usage(day) for day in day_order),
         unattributed_tokens_7d=unattributed_tokens,
         unattributed_cost_usd_7d=_round_opt(unattributed_cost),
         token_mix_7d=_non_zero_mix(total_mix),
-        cache_savings_usd_7d=rounded_savings if rounded_savings > 0.0 else None,
+        cache_savings_usd_7d=rounded_savings if not cache_savings_incomplete and rounded_savings > 0.0 else None,
         top_models_7d=_build_top_models(model_buckets, owners_by_key, day_order),
         top_agents_7d=_build_top_agents(agent_buckets, day_order),
     )
