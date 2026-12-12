@@ -207,6 +207,7 @@ class SharingService:
         if rule.delivery_mode == DeliveryMode.AUTO_SHARE:
             return await self._save_auto_share_rule(rule, previous, edit, agent=agent)
         rule = replace(rule, consent_granted_at=None, allow_encryption_downgrade=False)
+        self._recheck_authority()
         return await run_blocking_until_complete(self.store.save_rule, rule, previous)
 
     async def _save_auto_share_rule(
@@ -240,6 +241,7 @@ class SharingService:
             raise ForbiddenError(msg)
         if not rule.enabled or changed:
             rule = replace(rule, consent_granted_at=None, allow_encryption_downgrade=False)
+        self._recheck_authority()
         return await run_blocking_until_complete(self.store.save_rule, rule, previous)
 
     async def share(self, item_id: str, target: ShareRequest) -> ShareItem:

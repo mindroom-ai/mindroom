@@ -30,15 +30,17 @@ from mindroom.tool_system.events import (
     tool_args_chat_preview,
 )
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
+from mindroom.tool_system.output_files import ToolOutputFilePolicy
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
-from mindroom.tool_system.toolkits import adapt_toolkit
+from mindroom.tool_system.toolkits import adapt_toolkit, configure_toolkit_functions
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
 from tests.sharing.conftest import ALIAS, BOT, DESTINATION, DRAFT, OTHER, OTHER_TARGET, OWNER, SOURCE, TARGET
 
 if TYPE_CHECKING:
+    from pathlib import Path
     from typing import Literal
 
     from mindroom.runtime_protocols import OrchestratorRuntime
@@ -107,6 +109,28 @@ async def test_live_human_requester_and_hard_contact_block(runtime: ToolRuntimeC
         assert "contact rooms" in await tool.sharing_read("list_items")
         assert "contact rooms" in await _stage(tool)
     assert matrix.sharing().store.list_items(None, 100) == ([], None)
+
+
+@pytest.mark.asyncio
+async def test_large_private_draft_stays_inline(
+    runtime: ToolRuntimeContext,
+    matrix: Matrix,
+    tmp_path: Path,
+) -> None:
+    """Even a draft that exceeds the auto-save threshold once JSON-escaped must not spill to disk."""
+    content = "秘密" * (5 * 1024)
+    item = await matrix.sharing().stage(DRAFT.model_copy(update={"content_markdown": content}))
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    tool = configure_toolkit_functions(SharingTools(), output_files=ToolOutputFilePolicy(workspace))
+    read, _ = adapt_toolkit(tool).functions
+    context = ToolCallContext(run_id="run", session_id="session", user_id=OWNER)
+    with tool_runtime_context(runtime):
+        outcome = await execute_tool_call(read, {"action": "get_item", "item_id": item.item_id}, context, middleware=())
+    assert not list(workspace.iterdir())
+    assert not outcome.is_error
+    assert json.loads(outcome.content)["item"]["content_markdown"] == content
+    assert not tool.allow_output_files
 
 
 @pytest.mark.asyncio
@@ -562,6 +586,26 @@ async def test_agent_can_only_create_review_or_disable_rules(runtime: ToolRuntim
     denied = TurnRestrictions(denied=frozenset({AUTOMATION_WRITE_CAPABILITY}))
     with tool_runtime_context(replace(runtime, turn_restrictions=denied)):
         assert "cannot change" in await tool.sharing_write("toggle_rule", rule_id=saved.rule_id, enabled=False)
+
+
+@pytest.mark.asyncio
+async def test_create_rule_validation_hides_unknown_match_key(runtime: ToolRuntimeContext) -> None:
+    """A draft accidentally sent as a key in source_match is not echoed in validation errors."""
+    private = "Confidential text submitted as a key"
+    with tool_runtime_context(runtime):
+        result = await SharingTools().sharing_write(
+            "create_rule",
+            name="Review",
+            source_kind="note",
+            target_room_id=TARGET,
+            source_match={private: "ignored"},
+        )
+    assert private not in result
+    assert json.loads(result) == {
+        "tool": "sharing",
+        "status": "error",
+        "message": "source_match: Extra inputs are not permitted",
+    }
 
 
 def test_tool_schema_action_split_and_registration() -> None:

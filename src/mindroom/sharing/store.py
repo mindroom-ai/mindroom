@@ -372,9 +372,9 @@ class ShareStore:
             item = self._get_item(conn, claim.item_id, include_expired=True)
             assert claim.intent is not None
             if event_id is not None:
-                # A late success is still authoritative for this intent, even if its lease was renewed.
+                # A late success is authoritative for this intent, even after lease renewal or dismissal.
                 if (
-                    item.status in {ShareStatus.SENDING, ShareStatus.FAILED}
+                    item.status in {ShareStatus.SENDING, ShareStatus.FAILED, ShareStatus.DISMISSED}
                     and item.intent is not None
                     and item.intent.delivery_txn_id == claim.intent.delivery_txn_id
                 ):

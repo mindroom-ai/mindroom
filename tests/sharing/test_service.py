@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from typing import Any, Literal
 
     from mindroom.matrix.provenance import FrozenContent
+    from mindroom.matrix.room_reconciliation import RoomStateSnapshot
     from tests.sharing.conftest import Clock, Matrix
 
 pytestmark = pytest.mark.asyncio
@@ -243,6 +244,36 @@ async def test_target_needs_both_event_powers_on_a_joined_alias(matrix: Matrix) 
     assert (await service.share(item.item_id, DESTINATION)).status == ShareStatus.SHARED
 
 
+@pytest.mark.parametrize("membership", ["leave", None], ids=["left", "missing"])
+async def test_target_rejects_stale_joined_roster(
+    matrix: Matrix,
+    monkeypatch: pytest.MonkeyPatch,
+    membership: str | None,
+) -> None:
+    """A requester with sufficient power must still be joined in the power-level snapshot."""
+    matrix.powers = {"users": {OWNER: 100}, "events": {"m.room.message": 50}}
+    state = matrix.state
+
+    async def read_state(room_id: str) -> RoomStateSnapshot:
+        snapshot = await state(room_id)
+        assert snapshot is not None
+        events = dict(snapshot.events)
+        key = ("m.room.member", OWNER)
+        if membership is None:
+            del events[key]
+        else:
+            events[key] = {"membership": membership}
+        return replace(snapshot, events=events)
+
+    monkeypatch.setattr(matrix, "state", read_state)
+    service = matrix.sharing()
+    item = await service.stage(DRAFT)
+    with pytest.raises(ForbiddenError):
+        await service.share(item.item_id, DESTINATION)
+    assert not matrix.attempts
+    assert service.store.get_item(item.item_id) == item
+
+
 async def test_contact_rooms_and_unavailable_live_checks(matrix: Matrix) -> None:
     """Contact rooms are forbidden even to otherwise authorized owners; missing live state fails closed."""
     service = matrix.sharing()
@@ -415,6 +446,22 @@ async def test_plaintext_intent_cannot_be_replayed_as_encrypted(matrix: Matrix, 
     with pytest.raises(DeliveryUnavailableError, match="replay the pinned transaction"):
         await service.share(item.item_id, DESTINATION)
     assert len(matrix.attempts) == 1
+
+
+@pytest.mark.parametrize("mode", [DeliveryMode.QUEUE_FOR_REVIEW, DeliveryMode.AUTO_SHARE])
+async def test_rule_edit_without_confirmation_rechecks_authority(matrix: Matrix, mode: DeliveryMode) -> None:
+    """An unconfirmed update cannot persist after the caller loses authority."""
+    service = matrix.sharing()
+    original = await service.save_rule(_auto_rule(delivery_mode=mode))
+
+    def deny() -> None:
+        msg = "Caller authority was revoked."
+        raise ForbiddenError(msg)
+
+    service.recheck_user = deny
+    with pytest.raises(ForbiddenError, match="authority was revoked"):
+        await service.save_rule(RulePatch(name="Updated"), rule_id=original.rule_id)
+    assert service.store.get_rule(original.rule_id) == original
 
 
 async def test_structured_match_dual_consent_and_invalidation(matrix: Matrix, clock: Clock) -> None:

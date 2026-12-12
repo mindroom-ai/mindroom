@@ -27,7 +27,9 @@ from mindroom.sharing.models import (
     NotFoundError,
     PossibleDuplicateError,
     QuotaExceededError,
+    RulePatch,
     ShareItem,
+    ShareRequest,
     ShareStatus,
     SharingRule,
     SourceKind,
@@ -117,6 +119,13 @@ def test_draft_input_bounds(change: dict[str, object]) -> None:
     """Multibyte text is quota checked by bytes, not only characters."""
     with pytest.raises(ValidationError):
         ItemCreate.model_validate(DRAFT.model_dump() | change)
+
+
+def test_thread_targets_accept_matrix_v3_base64() -> None:
+    """A v3 event ID can contain a standard Base64 slash."""
+    thread_id = "$abc/def+ghi"
+    assert ShareRequest(target_room_id=TARGET, target_thread_id=thread_id).target_thread_id == thread_id
+    assert RulePatch(target_thread_id=thread_id).target_thread_id == thread_id
 
 
 def test_rule_keywords_round_trip_at_normalized_unicode_limit() -> None:
@@ -298,6 +307,24 @@ def test_late_success_can_finish_a_retention_expired_intent(tmp_path: Path, cloc
     clock.now = item.expires_at + DAY
     with pytest.raises(NotFoundError):
         store.get_item(item.item_id)
+    shared = store.finish(claim, item, event_id="$late_receipt")
+    assert shared.status == ShareStatus.SHARED
+    assert shared.shared_event_id == "$late_receipt"
+    assert store.get_item(item.item_id) == shared
+
+
+def test_late_success_preserves_matching_receipt_after_dismissal(tmp_path: Path, clock: Clock) -> None:
+    """Once Matrix confirms the pinned transaction, dismissal cannot hide the send."""
+    store = ShareStore(tmp_path, OWNER, set())
+    item = store.add_item(DRAFT, source_encrypted=False)
+    claim = store.claim(item, DESTINATION, _INTENT)
+    assert claim.intent is not None
+    clock.now += LEASE_SECONDS
+    dismissed = store.dismiss_item(item.item_id)
+    assert dismissed.status == ShareStatus.DISMISSED
+
+    unrelated = replace(claim, intent=replace(claim.intent, delivery_txn_id="OTHER"))
+    assert store.finish(unrelated, item, event_id="$unrelated") == dismissed
     shared = store.finish(claim, item, event_id="$late_receipt")
     assert shared.status == ShareStatus.SHARED
     assert shared.shared_event_id == "$late_receipt"

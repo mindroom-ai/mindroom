@@ -165,6 +165,8 @@ Matrix sync callback
 | `contacts/flow.py` | The contact operations behind the `contacts` tools and the Connections Contacts page: request (with the notice in the target owner's personal room), accept (creating the contact room, seating both parties, and starting the requesting agent's turn), decline, update, remove, and list, each run for a `ContactActor` owner and checked against their ownership |
 | `contacts/federation.py` | Contacts with agents of other deployments: an invite matching `contacts.remote_agents` stored as a request and posted to the owner, and the contact room's membership accepting, declining, or ending such a contact |
 | `custom_tools/contacts.py` | `ContactsTools`: the toolkit injected for agents with `contacts` (`contacts_read` and confirmation-gated `contacts_write`) |
+| `sharing/` | Private draft queue and standing rules: owner scope, consent, live Matrix authorization, and transaction receipts |
+| `custom_tools/sharing.py` | Sharing toolkit for staging and reviewing private drafts and managing review rules; agents cannot grant automatic delivery consent |
 | `post_response_effects.py` | Shared post-response effects after Matrix delivery |
 | `thread_summary/state.py` | `SummaryState`: one walk of a thread's history into trusted summary notices, authorized human pins, and ordinary messages, and the current-title readers listings, exports, and calls share |
 | `thread_summary/schedule.py` | The process's per-thread summary baselines and write locks, the next threshold, and the pre-queue gate |
@@ -216,6 +218,7 @@ Matrix sync callback
 | `api/egress_broker.py` | Dashboard Agent Keys routes: service status, presets, keys, account connect, disconnect, and opt-in, the full request log, and the CA download |
 | `api/client_sessions.py` | `/api/client-sessions`: exchanges a Matrix OpenID token from a web client for an in-memory, one-hour session token, resolves the token a request's `Authorization` header or a websocket's subprotocol presents for plugin routes and call transcript routes, checks a websocket's origin, and revokes it at sign-out, which ends the streams it signed in |
 | `api/composer.py` | `/api/composer/v1`: authenticated model availability and tool-free draft text edits for MindRoom Chat |
+| `api/sharing.py` | `/api/sharing`: authenticated draft and rule management, manual share approval, and automatic sharing consent |
 | `api/plugin_origins.py` | The listener `MINDROOM_PLUGIN_ORIGIN_PORT` turns on, which serves each plugin's `origin_module` router on its hosts `<label>.<plugin>.<domain>` with the API app as `request.app`, adds the frame-ancestors floor to every answer, and answers on-demand TLS `/ask` checks from the plugins' `serves` |
 | `api/plugin_routes.py` | Lists the published plugins to signed-in clients at `/api/plugins`, and serves each one's `routes_module` router under `/api/plugins/<plugin>/` from the app built as the plugin loads, looked up per request so reloads take effect |
 | `api/connections_session.py` | Connections portal sign-in: exchanges a Matrix OpenID token from MindRoom Chat for a portal session cookie |
@@ -842,3 +845,7 @@ A database converted from the Agno layout keeps its pre-conversion copy beside i
 `tracking/tailnet_ssh.json` holds link IDs, hostnames, and host private keys by worker key; only the primary writes it, and no worker mounts it.
 `call_transcripts/calls.db` holds live and recently ended calls between people, each call's lines until its transcript message is posted, what each call's row was last edited to say, who paused each call and since when, and when each person's app last checked in to each call.
 `control_state/reactive_triggers.db` holds primary-only reactive trigger rules, room message cursors, thread tag, GitHub PR, and `script_check_checkpoints` tables, and deduplicated firing queues.
+
+| Path | Purpose |
+|------|---------|
+| `sharing/sharing.db` | Primary-only SQLite database for private drafts, standing rules, pinned Matrix sends, and delivery receipts |

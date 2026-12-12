@@ -258,7 +258,8 @@ class MatrixSharingAccess:
         event_types = ("m.room.message", "m.room.encrypted") if encrypted else ("m.room.message",)
         levels = tuple(send_power_level(powers, event_type) for event_type in event_types)
         if not any(
-            all(level is not None and user_power_level(powers, alias, state.creators) >= level for level in levels)
+            state.events.get(("m.room.member", alias), {}).get("membership") == "join"
+            and all(level is not None and user_power_level(powers, alias, state.creators) >= level for level in levels)
             for alias in joined
         ):
             msg = "You are not allowed to send messages to the target room."

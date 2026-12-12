@@ -87,7 +87,7 @@ class DeliveryMode(StrEnum):
 
 
 _RoomID = Annotated[str, StringConstraints(pattern=r"^![^\s/?#%\\\x00-\x1f\x7f]+$", max_length=255)]
-_ThreadID = Annotated[str, StringConstraints(pattern=r"^\$[^\s/?#%\\\x00-\x1f\x7f]+$", max_length=255)]
+_ThreadID = Annotated[str, StringConstraints(pattern=r"^\$[^\s?#%\\\x00-\x1f\x7f]+$", max_length=255)]
 _Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
 _Content = Annotated[str, StringConstraints(min_length=1, max_length=_MAX_CONTENT_BYTES)]
 _SourceRef = Annotated[str, StringConstraints(min_length=1, max_length=1024)]

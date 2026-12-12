@@ -61,7 +61,15 @@ def _payload(status: str, **fields: object) -> str:
 
 def _validation_error(error: ValidationError) -> str:
     # Do not echo private content or user-provided values in a tool error.
-    return "; ".join(f"{'.'.join(map(str, detail['loc']))}: {detail['msg']}" for detail in error.errors())
+    messages = []
+    for detail in error.errors(include_input=False):
+        loc = detail["loc"]
+        if detail["type"] == "extra_forbidden":
+            loc = loc[:-1]
+        path = ".".join(map(str, loc))
+        message = detail["msg"]
+        messages.append(f"{path}: {message}" if path else message)
+    return "; ".join(messages)
 
 
 async def _require_private(context: ToolRuntimeContext, service: SharingService) -> None:
@@ -127,7 +135,7 @@ async def _scope() -> tuple[ToolRuntimeContext, SharingService] | str:
 class SharingTools(Toolkit):
     """Read the requester's private queue and stage content for client review."""
 
-    offer_output_path = False
+    allow_output_files = False
 
     def __init__(self) -> None:
         super().__init__(name="sharing", tools=[self.sharing_read, self.sharing_write])

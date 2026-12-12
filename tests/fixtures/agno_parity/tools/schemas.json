@@ -12548,7 +12548,7 @@
             "action"
           ]
         },
-        "strict": false,
+        "strict": null,
         "gate": null,
         "stop_after_tool_call": false
       },
@@ -12648,7 +12648,7 @@
             "action"
           ]
         },
-        "strict": false,
+        "strict": null,
         "gate": null,
         "stop_after_tool_call": false
       }
