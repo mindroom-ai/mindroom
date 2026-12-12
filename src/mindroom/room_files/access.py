@@ -115,8 +115,8 @@ def authorize_room_access(
     return access
 
 
-def require_purge_permission(access: RoomAccess, subtree_creators: Collection[str]) -> None:
-    """Only a moderator or the creator of every entry may permanently purge a subtree."""
-    if not access.is_moderator and set(subtree_creators) != {access.actor_id}:
+def require_purge_permission(access: RoomAccess, subtree_actors: Collection[str]) -> None:
+    """Allow moderators or the sole author of all entries and revisions to purge a subtree."""
+    if not access.is_moderator and set(subtree_actors) != {access.actor_id}:
         msg = "purge_forbidden"
         raise RoomAccessForbiddenError(msg, "You may not permanently delete this trash entry.")

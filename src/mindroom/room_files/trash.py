@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import sqlite3
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.room_files import store
@@ -15,6 +17,7 @@ from mindroom.room_files.models import (
     InvalidPathError,
     NameConflictError,
     RoomAccessForbiddenError,
+    RoomFilesError,
     TrashedEntryInfo,
     normalize_name,
 )
@@ -22,7 +25,6 @@ from mindroom.room_files.tree import SUBTREE, Tree, check_etag, entry_etag, open
 from mindroom.sqlite_utils import begun
 
 if TYPE_CHECKING:
-    import sqlite3
     from pathlib import Path
     from types import EllipsisType
 
@@ -30,13 +32,19 @@ if TYPE_CHECKING:
 
 __all__ = ["list_trash", "purge_trash", "restore_trash", "trash_entry"]
 
+logger = logging.getLogger(__name__)
+
 
 def _require_purge(tree: Tree, access: RoomAccess, entry_id: str) -> None:
     if access.is_moderator:
         return
     rows = tree.conn.execute(
-        "SELECT DISTINCT created_by FROM entries WHERE room_id = ? AND trash_root_id = ?",
-        (tree.room_id, entry_id),
+        """SELECT created_by FROM entries WHERE room_id = ? AND trash_root_id = ?
+           UNION
+           SELECT v.actor_id FROM versions AS v
+           JOIN entries AS e ON e.room_id = v.room_id AND e.entry_id = v.entry_id
+           WHERE e.room_id = ? AND e.trash_root_id = ?""",
+        (tree.room_id, entry_id, tree.room_id, entry_id),
     )
     require_purge_permission(access, [row[0] for row in rows])
 
@@ -203,4 +211,8 @@ def purge_trash(storage_root: Path, access: RoomAccess, *, entry_id: str, expect
             _require_purge(tree, access, entry_id)
             check_etag(row, expected_etag)
             candidates = store.delete_trash_root(conn, tree.room_id, entry_id)
-        store.collect_blobs(storage_root, conn, candidates)
+        try:
+            store.collect_blobs(storage_root, conn, candidates)
+        except (OSError, sqlite3.Error, RoomFilesError):
+            # The purge is committed; the orphan sweep can reclaim any remaining blobs.
+            logger.warning("Failed to collect blobs after purging room-file trash entry %s", entry_id, exc_info=True)

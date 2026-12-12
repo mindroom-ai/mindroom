@@ -209,13 +209,11 @@ def test_blob_gc_requires_durable_index(tmp_path: Path, monkeypatch: pytest.Monk
         fsync(fd)
 
     monkeypatch.setattr(os, "fsync", fail_index_sync)
-    sync_error = pytest.raises(RoomAccessUnavailableError, match="storage is unavailable")
     if mode == "manual":
         assert trashed is not None
-        with sync_error:
-            trash.purge_trash(tmp_path, ALICE_WRITER, entry_id=trashed.entry_id, expected_etag=trashed.etag)
+        trash.purge_trash(tmp_path, ALICE_WRITER, entry_id=trashed.entry_id, expected_etag=trashed.etag)
     else:
-        with sync_error:
+        with pytest.raises(RoomAccessUnavailableError, match="storage is unavailable"):
             store.purge_expired_trash(tmp_path, now_ms=now)
     assert files.get_room_quota(tmp_path, ROOM).entry_count == 0
     assert blob.read_bytes() == payload

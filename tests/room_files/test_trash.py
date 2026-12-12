@@ -11,6 +11,7 @@ import pytest
 
 from mindroom.room_files import operations as files
 from mindroom.room_files import store, trash, tree
+from mindroom.room_files.access import authorize_room_access
 from mindroom.room_files.models import (
     MAX_ENTRIES_PER_ROOM,
     MAX_FILE_BYTES,
@@ -25,7 +26,16 @@ from mindroom.room_files.models import (
     RoomAccessForbiddenError,
     StaleEtagError,
 )
-from tests.room_files.support import ALICE_WRITER, BOB_WRITER, OTHER_ROOM, OTHER_WRITER, ROOM, blob_path, trash_latest
+from tests.room_files.support import (
+    ALICE_WRITER,
+    BOB_WRITER,
+    OTHER_ROOM,
+    OTHER_WRITER,
+    ROOM,
+    blob_path,
+    plaintext,
+    trash_latest,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -173,6 +183,52 @@ def test_trash_purge_permission_and_usage_cover_every_child_and_version(tmp_path
     assert files.get_room_quota(tmp_path, ROOM).entry_count == 0
     assert not blob_path(tmp_path, b"abc").exists()
     assert not blob_path(tmp_path, b"d").exists()
+
+
+@pytest.mark.parametrize("in_folder", [False, True], ids=["file", "folder"])
+def test_purge_requires_moderator_for_another_actors_revision(tmp_path: Path, in_folder: bool) -> None:
+    """An older revision by another actor blocks purge of the file or its enclosing folder."""
+    folder = files.create_folder(tmp_path, ALICE_WRITER, name="folder") if in_folder else None
+    entry = files.create_file(
+        tmp_path,
+        ALICE_WRITER,
+        name="note",
+        parent_id=folder.entry_id if folder else None,
+        content_bytes=b"v1",
+    )
+    second = files.update_file(
+        tmp_path,
+        BOB_WRITER,
+        entry_id=entry.entry_id,
+        expected_etag=entry.etag,
+        content_bytes=b"v2",
+    )
+    files.update_file(tmp_path, ALICE_WRITER, entry_id=entry.entry_id, expected_etag=second.etag, content_bytes=b"v3")
+    dead = trash_latest(tmp_path, folder or entry)
+
+    assert not trash.list_trash(tmp_path, ALICE_WRITER)[0][0].can_purge
+    with pytest.raises(RoomAccessForbiddenError) as blocked:
+        trash.purge_trash(tmp_path, ALICE_WRITER, entry_id=dead.entry_id, expected_etag=dead.etag)
+    assert blocked.value.code == "purge_forbidden"
+
+    mod_id = _MOD.actor_id
+    moderator = authorize_room_access(ROOM, mod_id, {mod_id: object()}, plaintext(power={"users": {mod_id: 50}}))
+    assert trash.list_trash(tmp_path, moderator)[0][0].can_purge
+    trash.purge_trash(tmp_path, moderator, entry_id=dead.entry_id, expected_etag=dead.etag)
+    assert trash.list_trash(tmp_path, moderator) == ([], None)
+
+
+def test_purge_succeeds_when_post_commit_blob_cleanup_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Deferred blob reclamation does not turn a committed purge into an error."""
+    entry = files.create_file(tmp_path, ALICE_WRITER, name="note", content_bytes=b"data")
+    dead = trash_latest(tmp_path, entry)
+
+    def fail_cleanup(*_args: object) -> None:
+        raise store.storage_unavailable()
+
+    monkeypatch.setattr(store, "collect_blobs", fail_cleanup)
+    trash.purge_trash(tmp_path, ALICE_WRITER, entry_id=dead.entry_id, expected_etag=dead.etag)
+    assert trash.list_trash(tmp_path, ALICE_WRITER) == ([], None)
 
 
 def test_trash_keyset_pages_break_timestamp_ties(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

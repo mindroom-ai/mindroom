@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from contextlib import suppress
 from dataclasses import replace
 from typing import TYPE_CHECKING
@@ -269,6 +270,33 @@ async def test_tool_refuses_unverified_or_missing_context_even_with_power(contex
         assert json.loads(await toolkit.write_room_file("no", "no"))["code"] == "not_joined"
     assert context.client.member_requests == []
     assert context.client.state_requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("lookup", "code"),
+    [("joined_members", "room_access_unavailable"), ("room_get_state", "encryption_state_unavailable")],
+)
+async def test_tool_logs_room_authorization_lookup_failures(
+    context: ToolRuntimeContext,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    lookup: str,
+    code: str,
+) -> None:
+    """Operators get a traceback while the tool still returns the existing structured error."""
+    failure = RuntimeError("Room lookup failed")
+    monkeypatch.setattr(context.client, lookup, AsyncMock(side_effect=failure))
+    with tool_runtime_context(context):
+        error = json.loads(await RoomFilesTools().list_room_files())
+    assert (error["status"], error["code"]) == ("error", code)
+    assert any(
+        record.name == "mindroom.custom_tools.room_files"
+        and record.levelno == logging.WARNING
+        and record.exc_info
+        and record.exc_info[1] is failure
+        for record in caplog.records
+    )
 
 
 @pytest.mark.asyncio

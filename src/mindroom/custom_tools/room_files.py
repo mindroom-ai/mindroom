@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import asdict
 from functools import partial
 from typing import TYPE_CHECKING
@@ -35,6 +36,8 @@ if TYPE_CHECKING:
 
 __all__ = ["RoomFilesTools"]
 
+logger = logging.getLogger(__name__)
+
 _READ_TIMEOUT_SECONDS = 20
 _MAX_TEXT_CHARS = 65_536
 _payload = partial(custom_tool_payload, "room_files")
@@ -56,6 +59,7 @@ async def _authorize(context: ToolRuntimeContext, *, write: bool) -> RoomAccess:
         async with asyncio.timeout(_READ_TIMEOUT_SECONDS):
             response = await read_joined_members(client, room_id)
     except Exception:
+        logger.warning("Failed to read joined members for room files in %s", room_id, exc_info=True)
         raise _membership_unavailable() from None
     if not isinstance(response, nio.JoinedMembersResponse) or response.room_id != room_id:
         raise _membership_unavailable()
@@ -68,6 +72,7 @@ async def _authorize(context: ToolRuntimeContext, *, write: bool) -> RoomAccess:
         async with asyncio.timeout(_READ_TIMEOUT_SECONDS):
             state = await client.room_get_state(room_id)
     except Exception:
+        logger.warning("Failed to read room state for room files in %s", room_id, exc_info=True)
         raise encryption_state_unavailable() from None
     return authorize_room_access(room_id, actor, members, state, require_write=write)
 
