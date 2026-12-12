@@ -5,14 +5,12 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal
 
-import nio
 import pytest
 
 from mindroom.matrix.conversation_hydration import _projected_from_event, _reduce_current_revision
 from mindroom.matrix.event_types import STABLE_POLL_START_TYPE, UNSTABLE_POLL_START_TYPE
-from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.matrix.polls import PollStart, build_poll_edit_content, build_poll_start_content
-from tests.polls.conftest import wire_event
+from tests.polls.conftest import admit_live, wire_event
 from tests.test_conversation_hydration import BOT, ROOM, FakeClient, hydrator, parse, raw, redaction
 
 if TYPE_CHECKING:
@@ -60,15 +58,7 @@ async def test_live_projection_requires_exact_replacement_type(
     root, matching, mismatched = replacements
     sources = {"live": [root, mismatched], "held": [mismatched, root], "held-with-match": [matching, mismatched, root]}
     store = journal_store.principal("live")
-    for source in sources[order]:
-        views = ingestion_timeline_views(
-            room_id=ROOM,
-            source=source,
-            self_sender=BOT,
-            provenance=nio.TimelineEventProvenance.LIVE,
-        )
-        assert views is not None
-        await store.admit(*views)
+    await admit_live(store, *sources[order], room_id=ROOM, self_sender=BOT)
     [message] = (await store.read_conversation(room_id=ROOM, thread_id=None, limit=10)).messages
     assert message.logical_event_id == "$root"
     assert message.revision_event_id == ("$match" if order == "held-with-match" else "$root")
@@ -101,15 +91,7 @@ async def test_refetch_requires_exact_event_type(journal_store: EventJournalStor
     root = wire_event("$poll", content)
     edit = wire_event("$edit", build_poll_edit_content("$poll", replace(draft, question="Dinner?")), ts=12)
     store = journal_store.principal("refresh")
-    for source in (root, edit, redaction("$redaction", "$edit", ts=14)):
-        views = ingestion_timeline_views(
-            room_id=ROOM,
-            source=source,
-            self_sender=BOT,
-            provenance=nio.TimelineEventProvenance.LIVE,
-        )
-        assert views is not None
-        await store.admit(*views)
+    await admit_live(store, root, edit, redaction("$redaction", "$edit", ts=14), room_id=ROOM, self_sender=BOT)
     [request] = (await store.read_conversation(room_id=ROOM, thread_id=None, limit=10)).refresh_pending
     assert (
         await store.install_refetched_revision(

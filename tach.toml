@@ -853,7 +853,7 @@ depends_on = [
     "mindroom.event_journal.history_recovery",
 ]
 visibility = [
-    "mindroom.custom_tools.polls",
+    "mindroom.custom_tools.poll_snapshot",
     "mindroom.bot",
     "mindroom.conversation_resolver",
     "mindroom.matrix.conversation_reads",
@@ -4881,28 +4881,47 @@ depends_on = [
 ]
 
 [[modules]]
-path = "mindroom.custom_tools.polls"
+path = "mindroom.custom_tools.poll_snapshot"
 depends_on = [
-    "mindroom.constants",
-    "mindroom.custom_tools.attachment_helpers",
-    "mindroom.custom_tools.matrix_helpers",
+    "mindroom.custom_tools.poll_write",
     "mindroom.custom_tools.room_read_history",
-    "mindroom.custom_tools.tool_payloads",
-    "mindroom.delegation.lifecycle",
-    "mindroom.matrix.client_delivery",
     "mindroom.matrix.client_visible_messages",
     "mindroom.matrix.conversation_hydration",
     "mindroom.matrix.event_info",
     "mindroom.matrix.event_types",
+    "mindroom.matrix.polls",
+]
+visibility = ["mindroom.custom_tools.polls"]
+
+[[modules]]
+path = "mindroom.custom_tools.poll_write"
+depends_on = [
+    "mindroom.constants",
+    "mindroom.matrix.client_delivery",
+    "mindroom.matrix.event_types",
     "mindroom.matrix.joined_members",
     "mindroom.matrix.large_messages",
-    "mindroom.matrix.message_builder",
-    "mindroom.matrix.polls",
     "mindroom.matrix.provenance",
     "mindroom.matrix.room_power",
     "mindroom.matrix.room_reconciliation",
-    "mindroom.matrix_identifiers",
     "mindroom.requester_identity",
+]
+visibility = ["mindroom.custom_tools.poll_snapshot", "mindroom.custom_tools.polls"]
+
+[[modules]]
+path = "mindroom.custom_tools.polls"
+depends_on = [
+    "mindroom.custom_tools.attachment_helpers",
+    "mindroom.custom_tools.matrix_helpers",
+    "mindroom.custom_tools.poll_snapshot",
+    "mindroom.custom_tools.poll_write",
+    "mindroom.custom_tools.room_read_history",
+    "mindroom.custom_tools.tool_payloads",
+    "mindroom.delegation.lifecycle",
+    "mindroom.matrix.event_types",
+    "mindroom.matrix.message_builder",
+    "mindroom.matrix.polls",
+    "mindroom.matrix_identifiers",
     "mindroom.tool_system.authoring",
 ]
 
@@ -4921,6 +4940,7 @@ depends_on = [
     "mindroom.matrix.conversation_reads",
 ]
 visibility = [
+    "mindroom.custom_tools.poll_snapshot",
     "mindroom.custom_tools.polls",
     "mindroom.custom_tools.matrix_api",
     "mindroom.custom_tools.matrix_conversation_operations",
@@ -5211,6 +5231,7 @@ depends_on = [
     "mindroom.matrix.media",
     "mindroom.matrix.member_display_names",
     "mindroom.matrix.message_builder",
+    "mindroom.matrix.polls",
     "mindroom.matrix.provenance",
     "mindroom.matrix.sidecar_content",
     "mindroom.requester_identity",
@@ -7732,7 +7753,7 @@ depends_on = [
     "mindroom.timing",
 ]
 visibility = [
-    "mindroom.custom_tools.polls",
+    "mindroom.custom_tools.poll_write",
     "mindroom.reactive_triggers.notices",
     "mindroom.commands.encryption_commands",
     "mindroom.bot_room_lifecycle",
@@ -7791,7 +7812,7 @@ visibility = [
 path = "mindroom.matrix.room_reconciliation"
 depends_on = ["mindroom.matrix.room_power", "mindroom.matrix.state_failures", "mindroom.logging_config"]
 visibility = [
-    "mindroom.custom_tools.polls",
+    "mindroom.custom_tools.poll_write",
     "mindroom.api.matrix_room_policies",
     "mindroom.custom_tools.triggers",
     "mindroom.email_invites.policy",
@@ -7812,7 +7833,7 @@ visibility = [
 path = "mindroom.matrix.room_power"
 depends_on = []
 visibility = [
-    "mindroom.custom_tools.polls",
+    "mindroom.custom_tools.poll_write",
     "mindroom.call_transcripts.call_room",
     "mindroom.email_invites.policy",
     "mindroom.matrix.client_room_admin",
@@ -8561,7 +8582,7 @@ depends_on = [
     "mindroom.tool_system.events",
 ]
 visibility = [
-    "mindroom.custom_tools.polls",
+    "mindroom.custom_tools.poll_snapshot",
     "mindroom.response_payload_preparation",
     "mindroom.api.openai_request_parsing",
     "mindroom.approval.continuation_runner",
@@ -20433,7 +20454,6 @@ expose = [
     "PollState",
     "build_poll_edit_content",
     "build_poll_end_content",
-    "build_poll_response_content",
     "build_poll_start_content",
     "derive_poll_state",
     "format_poll_context_summary",
@@ -20474,15 +20494,13 @@ expose = [
     "UNSTABLE_POLL_END_TYPE",
     "UNSTABLE_POLL_RESPONSE_TYPE",
     "UNSTABLE_POLL_START_TYPE",
+    "VISIBLE_MESSAGE_EVENT_TYPES",
     "WORKFLOW_ANSWER_EVENT_TYPE",
     "WORKFLOW_ANSWER_REJECTED_EVENT_TYPE",
     "WORKFLOW_CONTROL_EVENT_TYPE",
     "WORKFLOW_FRAME_EVENT_TYPE",
     "WORKFLOW_QUESTION_CONTENT_KEY",
     "WORKFLOW_RUN_CONTENT_KEY",
-    "is_poll_end_type",
-    "is_poll_response_type",
-    "is_poll_start_type",
     "is_timeline_event",
 ]
 

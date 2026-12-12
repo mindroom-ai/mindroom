@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import cast
 
-from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
+from mindroom.matrix.event_types import VISIBLE_MESSAGE_EVENT_TYPES
 from mindroom.matrix_identifiers import storable_matrix_id
 
 __all__ = [
@@ -21,7 +21,7 @@ __all__ = [
     "reply_to_event_id_from_content",
 ]
 
-_THREAD_RELATION_EVENT_TYPES = frozenset({"m.room.encrypted", "m.room.message", *POLL_START_EVENT_TYPES})
+_THREAD_RELATION_EVENT_TYPES = frozenset({"m.room.encrypted", *VISIBLE_MESSAGE_EVENT_TYPES})
 
 # The m.relates_to key a room-level MindRoom reply names its source under, so clients do not quote the source.
 UNQUOTED_REPLY_RELATION_KEY = "io.mindroom.in_reply_to"

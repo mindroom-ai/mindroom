@@ -13,7 +13,7 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.conversation_hydration import readable_event
 from mindroom.matrix.conversation_reads import complete_thread_history
 from mindroom.matrix.event_info import EventInfo
-from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
+from mindroom.matrix.event_types import VISIBLE_MESSAGE_EVENT_TYPES
 from mindroom.matrix.history_visibility import (
     RoomHistoryState,
     filter_event_ids,
@@ -405,7 +405,7 @@ class RoomReadHistoryWindow:
     async def _original_root_content(self, thread_id: str) -> dict[str, Any] | None:
         """An edit can omit the fork marker; only readable original content can prove it was absent."""
         source = await self._read_replacement_original(thread_id)
-        if source is None or source.get("type") not in ("m.room.message", *POLL_START_EVENT_TYPES):
+        if source is None or source.get("type") not in VISIBLE_MESSAGE_EVENT_TYPES:
             return None
         content = source.get("content")
         return content if isinstance(content, dict) and content else None

@@ -30,6 +30,7 @@ from mindroom.matrix.inline_media import copy_referenced_inline_media, register_
 from mindroom.matrix.media import is_matrix_media_msgtype
 from mindroom.matrix.member_display_names import room_member_display_names
 from mindroom.matrix.message_builder import build_thread_relation
+from mindroom.matrix.polls import format_poll_context_summary, parse_poll_start_content
 from mindroom.matrix.provenance import TurnOutput, stamped
 from mindroom.matrix.sidecar_content import holds_unresolved_sidecar
 from mindroom.matrix_content_keys import (
@@ -37,6 +38,7 @@ from mindroom.matrix_content_keys import (
     MEMBER_NOTIFICATION_CONTENT_KEY,
     TOOL_TRACE_CONTENT_KEY,
     UNFINISHED_REPLY_STATUSES,
+    UNREADABLE_EDIT_NOTICE,
     is_member_notification,
 )
 from mindroom.requester_identity import is_historical_managed_entity_id
@@ -92,7 +94,11 @@ def _copy_message_content(
 ) -> dict[str, Any] | None:
     if message.is_poll:
         # A moved poll is a definition snapshot, not a second live poll in the target room.
-        return {"msgtype": "m.text", "body": message.body}
+        start = parse_poll_start_content(message.content, message.event_type)
+        if start is None:
+            return {"msgtype": "m.text", "body": message.body}
+        notice = f"\n\n{UNREADABLE_EDIT_NOTICE}" if message.body.endswith(UNREADABLE_EDIT_NOTICE) else ""
+        return {"msgtype": "m.text", "body": format_poll_context_summary(start) + notice}
     if message.content.get("msgtype") == "m.notice" or message.stream_status in UNFINISHED_REPLY_STATUSES:
         return None
     content = {key: message.content[key] for key in _COPIED_CONTENT_KEYS if key in message.content}

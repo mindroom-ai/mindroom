@@ -13,11 +13,10 @@ from mindroom.matrix.polls import (
     PollStart,
     build_poll_edit_content,
     build_poll_end_content,
-    build_poll_response_content,
     build_poll_start_content,
     derive_poll_state,
 )
-from tests.polls.conftest import wire_event
+from tests.polls.conftest import build_poll_response_content, wire_event
 
 
 @pytest.fixture
@@ -105,9 +104,9 @@ def test_latest_same_sender_valid_edit_and_earliest_authorized_end(root: PollRel
     )
     assert tally.start.question == "Winning edit"
     assert tally.start.kind is PollKind.UNDISCLOSED
-    assert (tally.ended, tally.end_ts, tally.end_event_id) == (True, 14, "$a")
-    assert tally.counts == {"a": 1, "b": 0, "c": 0}
-    assert tally.winner_ids == ("a",)
+    assert (tally.ended, tally.end_event_id) == (True, "$a")
+    assert tally.counts == {"a": 1, "b": 1, "c": 0}
+    assert tally.winner_ids == ("a", "b")
     assert tally.total_voters == 1
     assert tally.show_results
     assert (tally.unreadable_count, tally.unreadable_edit, tally.complete) == (3, True, False)
@@ -130,8 +129,16 @@ def test_redacted_and_contentless_wire_events_do_not_vote_or_end() -> None:
         (
             UNSTABLE_POLL_END_TYPE,
             {"org.matrix.msc1767.text": "Closed"},
-            {"org.matrix.msc1767.text": "Closed", UNSTABLE_POLL_END_TYPE: {}},
+            {"org.matrix.msc1767.text": "Closed", UNSTABLE_POLL_END_TYPE: {"extension": True}},
         ),
+        *[
+            (
+                UNSTABLE_POLL_END_TYPE,
+                {"org.matrix.msc1767.text": "Closed", UNSTABLE_POLL_END_TYPE: non_mapping},
+                {"org.matrix.msc1767.text": "Closed", UNSTABLE_POLL_END_TYPE: {}},
+            )
+            for non_mapping in ([], "end", None)
+        ],
         (
             UNSTABLE_POLL_END_TYPE,
             {UNSTABLE_POLL_END_TYPE: {}},

@@ -51,6 +51,7 @@ from mindroom.matrix_content_keys import (
     STREAM_STATUS_PENDING,
     STREAM_STATUS_STREAMING,
     TOOL_TRACE_CONTENT_KEY,
+    UNREADABLE_EDIT_NOTICE,
 )
 from mindroom.message_target import MessageTarget
 from mindroom.reactive_triggers.matching import is_reactive_trigger_event_content
@@ -952,6 +953,8 @@ async def test_move_thread_sends_poll_definition_as_valid_text(tmp_path: Path, i
     content = build_poll_start_content(draft)
     if index == 1:
         content = {"m.poll": content["m.poll"]}
+    else:
+        content["body"] = f"{content['body']}\n\n{UNREADABLE_EDIT_NOTICE}"
     event_id = history[index].event_id
     history[index] = ResolvedVisibleMessage.from_message_data(
         {"sender": move.ids["general"], "timestamp": index, "event_id": event_id, "content": content},
@@ -959,6 +962,7 @@ async def test_move_thread_sends_poll_definition_as_valid_text(tmp_path: Path, i
         latest_event_id=event_id,
         event_type=event_type,
     )
+    assert 'call polls(action="get", event_id=' in history[index].body
     room_send, send = _real_sends(move)
     with _matrix(move, history, send=send) as mocks:
         payload = await _run()
@@ -979,7 +983,10 @@ async def test_move_thread_sends_poll_definition_as_valid_text(tmp_path: Path, i
         },
     )
     assert isinstance(event, nio.RoomMessageText)
-    assert event.body.startswith("[poll, disclosed, choose up to 1]\nLunch?\n1. Pizza (ID: a)\n2. Tacos (ID: b)")
+    snapshot = "[poll, disclosed, choose up to 1]\nLunch?\n1. Pizza (ID: a)\n2. Tacos (ID: b)"
+    if index == 0:
+        snapshot += f"\n\n{UNREADABLE_EDIT_NOTICE}"
+    assert event.body == snapshot
     assert "m.poll" not in copied
     assert UNSTABLE_POLL_START_TYPE not in copied
     assert copied["m.mentions"] == {}

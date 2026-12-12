@@ -6,17 +6,15 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 
-import nio
 import pytest
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.event_journal.models import ConversationCursor, RoomPage
-from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.matrix.polls import build_poll_start_content
 from mindroom.reactive_triggers.models import RoomCursor
 from mindroom.reactive_triggers.service import ReactiveTriggerService
 from mindroom.reactive_triggers.store import ReactiveTriggerStore
-from tests.polls.conftest import wire_event
+from tests.polls.conftest import admit_live, wire_event
 from tests.test_listening import ALICE, ROOM, T0, _listening, _ms
 from tests.test_reactive_triggers_service import (
     _OTHER,
@@ -50,14 +48,7 @@ async def test_listening_skips_poll_and_advances_marker(
     await listening.service._poll_once(T0)
     content = build_poll_start_content(draft)
     source = wire_event("$poll", {**content, "m.poll": {}}, sender=ALICE, ts=_ms(10))
-    views = ingestion_timeline_views(
-        room_id=ROOM,
-        source=source,
-        self_sender=listening.bot.matrix_id.full_id,
-        provenance=nio.TimelineEventProvenance.LIVE,
-    )
-    assert views is not None
-    await listening.journal.admit(*views)
+    await admit_live(listening.journal, source, room_id=ROOM, self_sender=listening.bot.matrix_id.full_id)
     await listening.service._poll_once(T0 + 100)
     assert listening.turns.contexts == []
     assert listening.marker_event() == "$poll"
@@ -70,14 +61,7 @@ async def test_listening_skips_poll_and_advances_marker(
         sender=ALICE,
         ts=_ms(110),
     )
-    views = ingestion_timeline_views(
-        room_id=ROOM,
-        source=later,
-        self_sender=listening.bot.matrix_id.full_id,
-        provenance=nio.TimelineEventProvenance.LIVE,
-    )
-    assert views is not None
-    await listening.journal.admit(*views)
+    await admit_live(listening.journal, later, room_id=ROOM, self_sender=listening.bot.matrix_id.full_id)
     await listening.service._poll_once(T0 + 200)
     assert listening.turns.heard_in(ROOM) == [["$later"]]
 

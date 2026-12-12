@@ -470,6 +470,4 @@ _._validate_attachment  # Pydantic model validator.
 _._only_one_body  # Pydantic model validator.
 _._validate_error  # Pydantic model validator.
 _._validate_response  # Pydantic model validator.
-end_ts  # Public PollState end timestamp (src/mindroom/matrix/polls.py)
-build_poll_response_content  # Public MSC3381 response builder (src/mindroom/matrix/polls.py)
 _.polls  # Toolkit method discovered via @tool (src/mindroom/custom_tools/polls.py)

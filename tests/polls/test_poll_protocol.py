@@ -21,7 +21,6 @@ from mindroom.matrix.polls import (
     PollStart,
     build_poll_edit_content,
     build_poll_end_content,
-    build_poll_response_content,
     build_poll_start_content,
     format_poll_context_summary,
     new_answer_id,
@@ -29,6 +28,7 @@ from mindroom.matrix.polls import (
     parse_poll_start_content,
     validate_poll_draft,
 )
+from tests.polls.conftest import build_poll_response_content
 
 if TYPE_CHECKING:
     from typing import Any

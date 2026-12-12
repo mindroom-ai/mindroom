@@ -28,15 +28,13 @@ __all__ = [
     "UNSTABLE_POLL_END_TYPE",
     "UNSTABLE_POLL_RESPONSE_TYPE",
     "UNSTABLE_POLL_START_TYPE",
+    "VISIBLE_MESSAGE_EVENT_TYPES",
     "WORKFLOW_ANSWER_EVENT_TYPE",
     "WORKFLOW_ANSWER_REJECTED_EVENT_TYPE",
     "WORKFLOW_CONTROL_EVENT_TYPE",
     "WORKFLOW_FRAME_EVENT_TYPE",
     "WORKFLOW_QUESTION_CONTENT_KEY",
     "WORKFLOW_RUN_CONTENT_KEY",
-    "is_poll_end_type",
-    "is_poll_response_type",
-    "is_poll_start_type",
     "is_timeline_event",
 ]
 
@@ -85,20 +83,7 @@ POLL_RESPONSE_EVENT_TYPES = (STABLE_POLL_RESPONSE_TYPE, UNSTABLE_POLL_RESPONSE_T
 POLL_END_EVENT_TYPES = (STABLE_POLL_END_TYPE, UNSTABLE_POLL_END_TYPE)
 POLL_EVENT_TYPES = (*POLL_START_EVENT_TYPES, *POLL_RESPONSE_EVENT_TYPES, *POLL_END_EVENT_TYPES)
 
-
-def is_poll_start_type(event_type: str | None) -> bool:
-    """Whether this is either wire spelling of a poll start."""
-    return event_type in POLL_START_EVENT_TYPES
-
-
-def is_poll_response_type(event_type: str | None) -> bool:
-    """Whether this is either wire spelling of a poll response."""
-    return event_type in POLL_RESPONSE_EVENT_TYPES
-
-
-def is_poll_end_type(event_type: str | None) -> bool:
-    """Whether this is either wire spelling of a poll end."""
-    return event_type in POLL_END_EVENT_TYPES
+VISIBLE_MESSAGE_EVENT_TYPES = ("m.room.message", *POLL_START_EVENT_TYPES)
 
 
 def is_timeline_event(source: Mapping[str, object]) -> bool:

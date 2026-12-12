@@ -9,19 +9,19 @@ from secrets import token_hex
 from typing import TYPE_CHECKING
 
 from mindroom.matrix.event_types import (
+    POLL_RESPONSE_EVENT_TYPES,
+    POLL_START_EVENT_TYPES,
     STABLE_POLL_END_TYPE,
     STABLE_POLL_RESPONSE_TYPE,
     STABLE_POLL_START_TYPE,
     UNSTABLE_POLL_END_TYPE,
     UNSTABLE_POLL_RESPONSE_TYPE,
     UNSTABLE_POLL_START_TYPE,
-    is_poll_response_type,
-    is_poll_start_type,
     is_timeline_event,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import Callable, Iterable
 
 __all__ = [
     "PollAnswer",
@@ -31,7 +31,6 @@ __all__ = [
     "PollState",
     "build_poll_edit_content",
     "build_poll_end_content",
-    "build_poll_response_content",
     "build_poll_start_content",
     "derive_poll_state",
     "format_poll_context_summary",
@@ -122,7 +121,6 @@ class PollState:
     start: PollStart
     ended: bool
     end_event_id: str | None
-    end_ts: int | None
     show_results: bool
     has_responses: bool
     total_voters: int
@@ -156,7 +154,7 @@ def _read_text(content: object, *, stable: bool) -> str:
 
 def parse_poll_start_content(content: Mapping[str, object], event_type: str) -> PollStart | None:
     """Parse the event's wire namespace, reading at most twenty options."""
-    if not is_poll_start_type(event_type):
+    if event_type not in POLL_START_EVENT_TYPES:
         return None
     record = content.get("m.poll" if event_type == STABLE_POLL_START_TYPE else UNSTABLE_POLL_START_TYPE)
     return _parse_start(record, event_type) if isinstance(record, Mapping) else None
@@ -209,9 +207,7 @@ def parse_poll_response_content(content: Mapping[str, object], event_type: str) 
         answers = record.get("answers")
     else:
         return None
-    if isinstance(answers, list) and all(isinstance(answer, str) for answer in answers):
-        return list(answers)
-    return None
+    return list(answers) if isinstance(answers, list) and all(isinstance(answer, str) for answer in answers) else None
 
 
 def validate_poll_draft(draft: PollStart) -> None:
@@ -288,21 +284,6 @@ def build_poll_edit_content(poll_id: str, draft: PollStart) -> dict[str, object]
     }
 
 
-def build_poll_response_content(
-    poll_id: str,
-    answer_ids: Sequence[str],
-    *,
-    event_type: str = UNSTABLE_POLL_RESPONSE_TYPE,
-) -> dict[str, object]:
-    """Build a reference response, preserving an explicit empty retraction."""
-    content: dict[str, object] = {"m.relates_to": {"rel_type": "m.reference", "event_id": poll_id}}
-    if event_type == STABLE_POLL_RESPONSE_TYPE:
-        content["m.selections"] = list(answer_ids)
-    else:
-        content[UNSTABLE_POLL_RESPONSE_TYPE] = {"answers": list(answer_ids)}
-    return content
-
-
 def build_poll_end_content(
     poll_id: str,
     body: str = "Poll closed.",
@@ -337,7 +318,7 @@ def is_poll_end_for(event: PollRelationEvent, poll_id: str) -> bool:
         return bool(_read_text(event.content, stable=True))
     return (
         event.event_type == UNSTABLE_POLL_END_TYPE
-        and event.content.get(UNSTABLE_POLL_END_TYPE) == {}
+        and isinstance(event.content.get(UNSTABLE_POLL_END_TYPE), Mapping)
         and bool(_read_text(event.content, stable=False))
     )
 
@@ -387,7 +368,7 @@ def derive_poll_state(
     latest: dict[str, PollRelationEvent] = {}
     for response in responses:
         if (
-            is_poll_response_type(response.event_type)
+            response.event_type in POLL_RESPONSE_EVENT_TYPES
             and poll_relation_type(response.content, root_event.event_id) == "m.reference"
             and (end is None or response.origin_server_ts <= end.origin_server_ts)
             and ((prior := latest.get(response.sender)) is None or response.order > prior.order)
@@ -399,14 +380,13 @@ def derive_poll_state(
         ids = parse_poll_response_content(response.content, response.event_type)
         if ids and all(answer_id in counts for answer_id in ids):
             total += 1
-            for answer_id in dict.fromkeys(ids[: start.max_selections]):
+            for answer_id in list(dict.fromkeys(ids))[: start.max_selections]:
                 counts[answer_id] += 1
     highest = max(counts.values())
     return PollState(
         start=start,
         ended=end is not None,
         end_event_id=end.event_id if end else None,
-        end_ts=end.origin_server_ts if end else None,
         show_results=end is not None or start.kind is PollKind.DISCLOSED,
         has_responses=bool(latest),
         total_voters=total,
