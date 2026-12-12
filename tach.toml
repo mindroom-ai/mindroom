@@ -3515,6 +3515,7 @@ visibility = ["mindroom.api.client_api"]
 [[modules]]
 path = "mindroom.api.client_api"
 depends_on = [
+    "mindroom.api.room_files",
     "mindroom.api.agent_profiles",
     "mindroom.api.agent_terminals",
     "mindroom.api.app_state",
@@ -3536,6 +3537,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.api.main"
 depends_on = [
+    "mindroom.api.room_files",
     "mindroom.api.shared_model_accounts",
     "mindroom.api.client_api",
     "mindroom.api.app_state",
@@ -3623,9 +3625,47 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
+    "mindroom.api.room_files",
     "mindroom.api.room_triggers",
     "mindroom.orchestration.plugin_http_runtime",
 ]
+
+[[modules]]
+path = "mindroom.api.room_files"
+depends_on = [
+    "mindroom.api.config_lifecycle",
+    "mindroom.api.room_reads",
+    "mindroom.api.workspace_files",
+    "mindroom.bounded_bytes",
+    "mindroom.logging_config",
+    "mindroom.plugin_http",
+    "mindroom.room_files.access",
+    "mindroom.room_files.models",
+    "mindroom.room_files.operations",
+    "mindroom.room_files.store",
+    "mindroom.workspace_files.raw",
+]
+visibility = ["mindroom.api.client_api", "mindroom.api.main"]
+
+[[modules]]
+path = "mindroom.room_files"
+depends_on = []
+
+[[modules]]
+path = "mindroom.room_files.access"
+depends_on = ["mindroom.plugin_http", "mindroom.room_files.models"]
+
+[[modules]]
+path = "mindroom.room_files.models"
+depends_on = []
+
+[[modules]]
+path = "mindroom.room_files.operations"
+depends_on = ["mindroom.room_files.access", "mindroom.room_files.models", "mindroom.room_files.store", "mindroom.sqlite_utils"]
+
+[[modules]]
+path = "mindroom.room_files.store"
+depends_on = ["mindroom.atomic_file", "mindroom.path_confinement", "mindroom.room_files.models", "mindroom.sqlite_utils"]
 
 [[modules]]
 path = "mindroom.api.room_triggers"
@@ -7757,6 +7797,7 @@ visibility = [
 path = "mindroom.matrix.room_reconciliation"
 depends_on = ["mindroom.matrix.room_power", "mindroom.matrix.state_failures", "mindroom.logging_config"]
 visibility = [
+    "mindroom.plugin_http",
     "mindroom.api.matrix_room_policies",
     "mindroom.custom_tools.triggers",
     "mindroom.email_invites.policy",
@@ -14923,6 +14964,7 @@ depends_on = [
     "mindroom.matrix.history_visibility",
     "mindroom.matrix.reserved_content",
     "mindroom.matrix.room_power",
+    "mindroom.matrix.room_reconciliation",
     "mindroom.oauth.credential_lifecycle",
     "mindroom.origins",
     "mindroom.plugin_context",
@@ -19172,6 +19214,10 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.tools.room_files"
+depends_on = ["mindroom.custom_tools.room_files", "mindroom.tool_system.declarations", "mindroom.tool_system.registration"]
+
+[[modules]]
 path = "mindroom.tools.reddit"
 depends_on = [
     "mindroom.tool_system.authoring",
@@ -20126,6 +20172,19 @@ path = "mindroom.custom_tools.reasoning"
 depends_on = ["mindroom.tool_system.authoring", "mindroom.logging_config", "mindroom.tool_system.context_scope"]
 
 [[modules]]
+path = "mindroom.custom_tools.room_files"
+depends_on = [
+    "mindroom.custom_tools.tool_payloads",
+    "mindroom.matrix.joined_members",
+    "mindroom.requester_identity",
+    "mindroom.room_files.access",
+    "mindroom.room_files.models",
+    "mindroom.room_files.operations",
+    "mindroom.tool_system.authoring",
+]
+visibility = ["mindroom.tools.room_files"]
+
+[[modules]]
 path = "mindroom.custom_tools.scheduler"
 depends_on = [
     "mindroom.scheduling.tasks",
@@ -20277,6 +20336,7 @@ visibility = ["mindroom.custom_tools.todo"]
 path = "mindroom.custom_tools.tool_payloads"
 depends_on = ["mindroom.tool_system.context_scope"]
 visibility = [
+    "mindroom.custom_tools.room_files",
     "mindroom.agents",
     "mindroom.custom_tools.atlassian",
     "mindroom.custom_tools.attachments",

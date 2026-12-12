@@ -61,6 +61,7 @@ from mindroom.api.provider_setup import router as provider_setup_router
 from mindroom.api.report_publishing import public_router as report_publishing_public_router
 from mindroom.api.request_body_limit import RequestBodyLimitMiddleware
 from mindroom.api.response_activity import router as response_activity_router
+from mindroom.api.room_files import room_files_maintenance
 from mindroom.api.schedules import router as schedules_router
 from mindroom.api.script_gateway import bind_script_tool_broker
 from mindroom.api.script_gateway import router as script_gateway_router
@@ -431,7 +432,7 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
         _worker_cleanup_loop(stop_event, _app, touch_live_workers=runtime.script_worker_keepalive),
     )
 
-    async with gateway_lifespan(_app):
+    async with gateway_lifespan(_app), room_files_maintenance(lambda: _app_runtime_paths(_app)):
         yield
 
     withdraw_computer_runtime(_app)
