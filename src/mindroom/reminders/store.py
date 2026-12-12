@@ -118,6 +118,10 @@ def _stage_legacy_db(sources: list[Path], staged_db: Path) -> None:
         if busy != 0 or (log > 0 and checkpointed < log):
             msg = "Could not checkpoint the legacy reminder database."
             raise sqlite3.OperationalError(msg)
+        # A successful checkpoint does not verify pages outside the WAL.
+        if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+            msg = "Legacy reminder database failed its integrity check."
+            raise sqlite3.DatabaseError(msg)
     with staged_db.open("r+b") as db_file:
         os.fchmod(db_file.fileno(), 0o600)
         os.fsync(db_file.fileno())

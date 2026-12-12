@@ -191,6 +191,36 @@ async def test_corrupt_legacy_database_is_not_published(store: ReminderStore, le
     assert not list(store.path.parent.glob(".reminders-migrate-*"))
 
 
+async def test_legacy_database_with_damaged_table_page_is_not_published(
+    store: ReminderStore,
+    legacy_path: Path,
+    clock: Clock,
+    tmp_path: Path,
+) -> None:
+    """A readable schema and recoverable WAL do not mean all table pages are intact."""
+    seed = ReminderStore(make_paths(tmp_path / "seed"), clock=clock)
+    await seed.create(ALICE, request_body(clock))
+    legacy_path.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(seed.path)) as connection:
+        page_size = connection.execute("PRAGMA page_size").fetchone()[0]
+        root_page = connection.execute("SELECT rootpage FROM sqlite_schema WHERE name = 'reminders'").fetchone()[0]
+        # Leave committed DM data in the WAL without replacing the reminders table page.
+        await seed.remember_dm(BOT, ALICE, _DM)
+        for suffix in ("", "-wal", "-shm"):
+            shutil.copyfile(f"{seed.path}{suffix}", f"{legacy_path}{suffix}")
+    with legacy_path.open("r+b") as db_file:
+        db_file.seek((root_page - 1) * page_size)
+        db_file.write(b"\x00")  # Invalidate the table's B-tree page type.
+    original_files = {path: path.read_bytes() for path in legacy_path.parent.glob(f"{legacy_path.name}*")}
+
+    with pytest.raises(sqlite3.DatabaseError):
+        await store.dm_room_ids()
+    for path, contents in original_files.items():
+        assert path.read_bytes() == contents
+    assert not store.path.exists()
+    assert not list(store.path.parent.glob(".reminders-migrate-*"))
+
+
 async def test_dm_room_ids_without_database_does_not_create_tracking(
     store: ReminderStore,
     paths: RuntimePaths,
