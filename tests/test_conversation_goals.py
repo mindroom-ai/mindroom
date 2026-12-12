@@ -1,0 +1,154 @@
+"""Exercise the shared conversation slot through the real journal and reply transactions."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import TYPE_CHECKING
+
+import pytest
+
+from mindroom.event_journal.store import EventJournalStore
+from tests.test_reply_store import PRINCIPAL, ROOM, _claimed
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from mindroom.goals.state import Goal
+
+pytestmark = pytest.mark.asyncio
+
+
+async def start(
+    store: EventJournalStore,
+    invocation: str = "first",
+    *,
+    thread: str | None = "$thread",
+    agent: str = "agent",
+    objective: str = "  finish this  ",
+    reply_id: str = "reply-1",
+) -> Goal | None:
+    """Start as one authorized requester."""
+    return await store.goals.start(
+        ROOM,
+        thread,
+        owner_entity=agent,
+        owner_entity_kind="agent",
+        requester_id="@human:test",
+        objective=objective,
+        invocation=invocation,
+        reply_id=reply_id,
+    )
+
+
+async def test_one_slot_across_principals(journal_store: EventJournalStore) -> None:
+    """A simultaneous approved proposal cannot replace another agent's new goal."""
+    goals = journal_store.goals
+    results = await asyncio.gather(start(journal_store), start(journal_store, "second", agent="other"))
+    assert results.count(None) == 1
+    goal = await journal_store.principal(PRINCIPAL).goals.get(ROOM, "$thread")
+    assert goal is not None
+    assert goal in results
+    assert goal.objective == "finish this"
+    assert goal == await start(journal_store, goal.origin_invocation, agent=goal.owner_entity)
+    assert await goals.get(ROOM, None) is None
+    assert await goals.get("!other:test", "$thread") is None
+    room = await start(journal_store, thread=None)
+    assert room
+    assert room.thread_id == ""
+    assert room.goal_id != goal.goal_id
+    assert room == await goals.get(ROOM, None)
+    assert await goals.change(goal, "resume") is None
+    assert await goals.change(goal, "wait", " ") is None
+    assert await goals.change(goal, "complete") is None
+    assert await goals.change(goal, "edit", "x" * 4001) is None
+    assert await goals.get(ROOM, "$thread") == goal
+
+
+async def test_stale_writes_and_slot_reuse(journal_store: EventJournalStore) -> None:
+    """Neither an edit nor a replacement with a matching revision can be closed by a stale tool."""
+    goals = journal_store.goals
+    assert await start(journal_store, objective=" ") is None
+    assert await start(journal_store, objective="x" * 4001) is None
+    goal = await start(journal_store, objective="x" * 4000)
+    assert goal
+    edited = await goals.change(goal, "edit", "updated")
+    assert edited
+    assert edited.revision == 2
+    assert not await goals.clear(goal)
+    assert not await goals.change(goal, "complete", outcome="blocked")
+    completed = await goals.change(edited, "complete", "all done", outcome="achieved")
+    assert completed
+    assert completed.completed_at
+    assert completed.reason == "all done"
+    assert completed == await goals.get(ROOM, "$thread")
+    assert not await goals.change(completed, "resume")
+    assert not await start(journal_store)
+    replacement = await start(journal_store, "new")
+    assert replacement
+    assert replacement.goal_id != goal.goal_id
+    assert replacement.revision == 1
+    assert not await goals.change(goal, "pause", "stale")
+    assert await goals.clear(replacement)
+    assert await goals.get(ROOM, "$thread") is None
+
+
+@pytest.mark.parametrize("waiting", [True, False])
+async def test_stop_fences_goal_and_old_tools(journal_store: EventJournalStore, *, waiting: bool) -> None:
+    """The committed Stop covers parked tasks too; duplicate receipts cannot pause a resumed task."""
+    principal = journal_store.principal(PRINCIPAL)
+    reply, _ = await _claimed(principal)
+    goal = await start(journal_store, reply_id=reply.reply_id)
+    assert goal
+    assert goal.thread_id == reply.thread_id
+    if waiting:
+        goal = await principal.goals.change(goal, "wait", "monitor")
+        assert goal
+    await principal.replies.stop(reply.reply_id, receipt_order=9, now_ns=100)
+    paused = await principal.goals.get(ROOM, reply.thread_id)
+    assert paused
+    assert paused.status == "paused"
+    assert paused.reason == "stopped_by_user"
+    assert paused.revision == goal.revision + 1
+    assert not await principal.goals.change(goal, "complete", outcome="partial")
+    assert not await principal.goals.change(paused, "wake")
+    resumed = await principal.goals.change(paused, "resume", reply_id="other")
+    assert resumed
+    assert resumed.status == "active"
+    await principal.replies.stop(reply.reply_id, receipt_order=9, now_ns=200)
+    assert await principal.goals.get(ROOM, reply.thread_id) == resumed
+    assert await principal.goals.clear(resumed)
+    assert not await start(journal_store, reply_id=reply.reply_id)
+
+
+async def test_wait_survives_restart(tmp_path: Path) -> None:
+    """The journal alone keeps a wait alive and resets counters only on explicit resume."""
+    path = tmp_path / "goals.sqlite"
+    store = EventJournalStore.open_sqlite(path)
+    try:
+        goal = await start(store)
+        assert goal
+        waiting = await store.goals.change(goal, "wait", "check again tomorrow")
+        assert waiting
+        assert waiting.status == "waiting"
+    finally:
+        await store.close()
+    store = EventJournalStore.open_sqlite(path)
+    try:
+        assert waiting == await store.goals.get(ROOM, "$thread")
+        assert not await start(store, "conflict")
+        wake = await store.goals.change(waiting, "wake", reply_id="next")
+        assert wake
+        assert wake.last_wake_at
+        assert wake.auto_wake_count == 1
+        assert wake.status == "active"
+        assert not wake.reason
+        limited = await store.goals.change(wake, "wake", max_wakes=1)
+        assert limited
+        assert limited.status == "paused"
+        assert limited.reason == "wake_limit"
+        resumed = await store.goals.change(limited, "resume")
+        assert resumed
+        assert resumed.auto_wake_count == 0
+        assert resumed.reason is None
+    finally:
+        await store.close()

@@ -302,6 +302,31 @@ APPROVAL_TABLES = (
 
 _TABLES = (
     """
+    CREATE TABLE IF NOT EXISTS conversation_goals (
+        room_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        goal_id TEXT NOT NULL UNIQUE,
+        owner_entity TEXT NOT NULL,
+        owner_entity_kind TEXT NOT NULL CHECK (owner_entity_kind IN ('agent', 'team')),
+        requester_id TEXT NOT NULL,
+        objective TEXT NOT NULL CHECK (length(objective) BETWEEN 1 AND 4000),
+        origin_invocation TEXT NOT NULL,
+        bound_reply_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('active', 'waiting', 'paused', 'completed')),
+        revision INTEGER NOT NULL DEFAULT 1,
+        outcome TEXT CHECK (outcome IN ('achieved', 'partial', 'blocked')),
+        reason TEXT,
+        auto_wake_count INTEGER NOT NULL DEFAULT 0,
+        consecutive_empty_replies INTEGER NOT NULL DEFAULT 0,
+        last_wake_at TEXT,
+        completed_at TEXT,
+        CHECK ((status='completed') = (outcome IS NOT NULL)),
+        PRIMARY KEY (room_id, thread_id)
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS approval_grant_locks (
         principal_id TEXT PRIMARY KEY
     )
@@ -751,6 +776,7 @@ _TABLES = (
 
 
 _INDEXES = (
+    "CREATE INDEX IF NOT EXISTS reply_stop_by_id ON reply_messages (reply_id) WHERE stop_receipt_order IS NOT NULL",
     """
     CREATE INDEX IF NOT EXISTS approval_card_scopes_scope ON approval_card_scopes (principal_id, scope_key)
     """,

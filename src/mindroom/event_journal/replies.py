@@ -24,7 +24,7 @@ from mindroom.reply_lifecycle import (
     Transition,
 )
 
-from . import approval_continuations, journal, outbox, reply_messages, reply_spans, turn_rows
+from . import approval_continuations, goals, journal, outbox, reply_messages, reply_spans, turn_rows
 from .identity import agent_of_principal
 from .membership_state import claim_membership_epoch
 from .models import EventKind
@@ -349,6 +349,8 @@ def approval_finished(
     reply = lock_paused_reply(transaction, principal_id, continuation)
     assert reply is not None, "a continuation's paused reply exists while the continuation does"
     assert continuation.span_id is not None
+    if continuation.failure is not None and continuation.failure.kind is rl.ApprovalFailureKind.USER_STOP:
+        goals.pause_stopped(transaction, reply.room_id, reply.thread_id)
     return apply(
         transaction,
         principal_id,
@@ -513,6 +515,7 @@ def _apply_stop(
     applied = apply(transaction, principal_id, rl.stop(reply, span, facts, now_ns=now_ns))
     if not applied.transition.applied:
         return applied
+    goals.pause_stopped(transaction, reply.room_id, reply.thread_id)
     return replace(applied, post_commit=(ReplyStopped(reply.reply_id), *applied.post_commit))
 
 

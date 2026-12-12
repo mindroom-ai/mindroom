@@ -623,8 +623,13 @@ expose = [
 ]
 
 [[modules]]
+path = "mindroom.goals.state"
+depends_on = []
+
+[[modules]]
 path = "mindroom.event_journal"
 depends_on = [
+    "mindroom.goals.state",
     "mindroom.postgres_utils",
     "mindroom.dispatch_source",
     "mindroom.constants",
