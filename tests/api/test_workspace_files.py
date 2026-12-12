@@ -976,7 +976,7 @@ async def test_raw_response_closes_fd_on_disconnect_or_early_eof(
     path = tmp_path / "file"
     path.write_bytes(b"short" + b"\0" * 100_000)
     opened = operations.open_raw_file(tmp_path, "file")
-    response = workspace_files._RawResponse(opened.fd, 0, opened.size, 200, {})
+    response = workspace_files.RawResponse(opened.fd, 0, opened.size, 200, {})
     path.write_bytes(b"short")
     scope: Scope = {"type": "http", "asgi": {"spec_version": "2.4"}}
     chunks: list[bytes] = []

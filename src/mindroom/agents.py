@@ -176,6 +176,7 @@ _NO_OUTPUT_REDIRECT_TOOLKITS = frozenset(
         "react",
         "reminders",
         "report_publishing",
+        "room_files",
         "shared_directories",
         "skill_manage",
         "sleep",
