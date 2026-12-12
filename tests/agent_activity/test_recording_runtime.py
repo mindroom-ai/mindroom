@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from datetime import timedelta
 from typing import TYPE_CHECKING
@@ -13,7 +14,7 @@ from mindroom.agent_activity.classify import action_id
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.automations.registry import AutomationDefinition
 from mindroom.automations.runner import AutomationRunner, _Chain
-from mindroom.automations.steps import Ask
+from mindroom.automations.steps import Ask, Done
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.agent import AgentConfig
 from mindroom.config.automations import PluginAutomation
@@ -28,6 +29,7 @@ from mindroom.external_triggers.store import ExternalTriggerTarget, TriggerDeliv
 from mindroom.final_delivery import Completed, Failed, FailureCause, FinalDeliveryOutcome, Owed
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
+from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome, apply_post_response_effects
 from mindroom.reactive_triggers import dispatch
 from mindroom.reactive_triggers.models import (
@@ -50,6 +52,8 @@ from tests.support.common import SETTLE_TIMEOUT_SECONDS
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from mindroom.orchestration.entity_fleet import _FleetShutdown
 
 
 @pytest.mark.asyncio
@@ -255,6 +259,55 @@ async def test_automation_records_agent_outcome_and_follow_up_post_failure(
     budgets.response_finished.assert_called_once()
     [row] = await recorder.store.read("1", (), 2)
     assert (row.detail.source_kind, row.detail.event_id, row.detail.status) == ("automation", "$prompt", expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("follow_up", [True, False], ids=["blocked-follow-up", "no-follow-up"])
+async def test_automation_settles_reply_finished_during_shutdown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    follow_up: bool,
+) -> None:
+    """Settle a run reported by the fleet during shutdown, before the recorder unbinds."""
+    paths, config = runtime_paths_for(tmp_path), activity_config()
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=paths, config=config, api_enabled=False)
+    runner = orchestrator.automations
+    sender = AsyncMock(return_value="$prompt")
+    bot = Mock(client=None, hook_context=Mock(send_message=sender))
+    monkeypatch.setattr(runner, "bot_provider", lambda _name: bot)
+    chain = _Chain("helper:check", ("helper", None), None, PluginAutomation(name="check", cron="0 0 * * *"), ROOM)
+    ask = Ask("Review notes", new_thread=False, then=Mock(return_value=Done("Finished")) if follow_up else None)
+    sending, release_send = asyncio.Event(), asyncio.Event()
+    stop_fleet = orchestrator.fleet.stop_all
+
+    async def blocked_send(*_args: object) -> None:
+        sending.set()
+        await release_send.wait()
+
+    async def stop_with_response() -> _FleetShutdown:
+        stopped = await stop_fleet()
+        runner.response_finished(["$prompt"], succeeded=True)
+        if follow_up:
+            async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+                await sending.wait()
+        return stopped
+
+    monkeypatch.setattr(orchestrator.fleet, "stop_all", stop_with_response)
+    try:
+        await orchestrator._bind_event_journal()
+        store = orchestrator.embedded_runtime().activity_store
+        assert store is not None
+        assert await runner._post(config, bot, chain, "$thread", ask, timedelta(0))
+        sender.side_effect = blocked_send
+    finally:
+        try:
+            await orchestrator.stop()
+        finally:
+            release_send.set()
+            assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS)
+    [row] = await store.read("1", (), 2)
+    assert (row.detail.event_id, row.detail.status) == ("$prompt", "failed" if follow_up else "completed")
 
 
 @pytest.mark.asyncio

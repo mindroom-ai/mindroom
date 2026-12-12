@@ -1959,6 +1959,7 @@ class _MultiAgentOrchestrator:
         await run_shutdown_step("mcp_manager", self._stop_mcp_manager())
 
         fleet_shutdown = await self.fleet.stop_all()
+        await run_shutdown_step("automation_continuations", self.automations.drain_continuations())
         # No bot owns the grant refresh, and after the last bot stopped no sync frame asks for another.
         await run_shutdown_step("reply_membership_refresh", self.agent_reply_membership_sync.close())
         await run_shutdown_step("plugin_lifespans", self._plugin_lifespans.stop())

@@ -230,6 +230,7 @@ class AutomationRunner:
     # never overlap, because each one's run can change the memory files the other measures or applies to.
     _active: set[_Instance] = field(default_factory=set, init=False)
     _pending: dict[str, _PendingRun] = field(default_factory=dict, init=False)
+    _continuations: set[asyncio.Task[None]] = field(default_factory=set, init=False)
     _wake: asyncio.Event = field(default_factory=asyncio.Event, init=False)
     _loop: SupervisedLoop = field(init=False)
 
@@ -244,6 +245,15 @@ class AutomationRunner:
     async def stop(self) -> None:
         """Stop the schedule loop; prompts already posted keep their state until the process exits."""
         await self._loop.stop()
+
+    async def drain_continuations(self) -> None:
+        """Cancel and join continuation tasks while the activity recorder still accepts settlements."""
+        while tasks := tuple(self._continuations):
+            # Let newly scheduled tasks enter _advance so cancellation runs its settlement finally block.
+            await asyncio.sleep(0)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     def response_finished(self, source_event_ids: Sequence[str], *, succeeded: bool) -> None:
         """Continue a live automation or settle its audit entry after recovery."""
@@ -293,10 +303,12 @@ class AutomationRunner:
                 self._continue(pending, succeeded=False, timed_out=True)
 
     def _continue(self, pending: _PendingRun, *, succeeded: bool, timed_out: bool) -> None:
-        create_background_task(
+        task = create_background_task(
             self._advance(pending, succeeded=succeeded, timed_out=timed_out),
             name=f"automation_step:{pending.chain.key}",
         )
+        self._continuations.add(task)
+        task.add_done_callback(self._continuations.discard)
 
     def _release(self, instance: _Instance) -> None:
         self._active.discard(instance)
