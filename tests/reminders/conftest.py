@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
@@ -57,6 +58,14 @@ def clock() -> Clock:
 def store(paths: RuntimePaths, clock: Clock) -> ReminderStore:
     """Point every SQLite connection at this test's DB file."""
     return ReminderStore(paths, clock=clock)
+
+
+def mkdir_group_writable(path: Path, mode: int) -> None:
+    """Create a test mount with explicit group permissions."""
+    path.mkdir(parents=True)
+    # A filesystem may strip setgid if the test process is not in the inherited group.
+    os.chown(path, -1, os.getegid())
+    path.chmod(mode)
 
 
 def request_body(clock: Clock, **fields: object) -> ReminderCreateRequest:

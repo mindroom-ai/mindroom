@@ -26,6 +26,7 @@ from mindroom.memory.legacy_team_memory import migrate_team_memory
 from mindroom.oauth.spotify import migrate_legacy_spotify_credentials
 from mindroom.orchestration.agent_state_migration import migrate_agent_state, needs_agent_state_migration
 from mindroom.private_storage.legacy_private_storage import migrate_private_storage
+from mindroom.reminders.legacy_migration import migrate_legacy_reminders_database
 from mindroom.session_storage.agent_storage import prepare_configured_conversation_storage, session_database_settings
 from mindroom.session_storage.legacy_agno3_conversion import migrate_conversation_storage
 from mindroom.slack.legacy_watch_migration import migrate_startup_slack_watches
@@ -56,7 +57,7 @@ def _unreadable_env_copies(runtime_paths: RuntimePaths) -> bool:
         return True
 
 
-async def prepare_runtime_storage(
+async def prepare_runtime_storage(  # noqa: C901 - one ordered startup migration sequence
     runtime_paths: RuntimePaths,
     *,
     start_probes: Callable[[], None] | None = None,
@@ -97,6 +98,11 @@ async def prepare_runtime_storage(
     except (OSError, sqlite3.Error) as exc:
         blockers.append(f"mcp_gateway_oauth: {type(exc).__name__}")
         logger.warning("MCP gateway OAuth migration skipped", error_type=type(exc).__name__)
+    try:
+        await run_blocking_until_complete(migrate_legacy_reminders_database, runtime_paths.storage_root)
+    except (OSError, sqlite3.Error) as exc:
+        blockers.append(f"reminders: {type(exc).__name__}")
+        logger.warning("Reminders database migration skipped", error_type=type(exc).__name__)
     await run_blocking_until_complete(
         partial(migrate_legacy_sync_continuity_files, runtime_paths.storage_root, blockers=blockers),
     )

@@ -2,26 +2,22 @@
 
 from __future__ import annotations
 
-import logging
 import os
 import re
-import shutil
 import sqlite3
 import stat
-import tempfile
-import threading
 from contextlib import closing, nullcontext, suppress
-from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 from mindroom.background_tasks import run_blocking_until_complete
-from mindroom.durable_write import fsync_directory_durable
+from mindroom.reminders.legacy_migration import migrate_legacy_reminders_database
 from mindroom.reminders.models import DeliveryError, ReminderRecord, due_at_ms, room_id, user_id, utc_now_ms
 from mindroom.sqlite_utils import begun, enter_wal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
 
     from mindroom.constants import RuntimePaths
     from mindroom.reminders.models import PublicStatus, ReminderCreateRequest, ReminderUpdateRequest
@@ -39,8 +35,6 @@ _LEASE_MS = 120_000
 RETENTION_MS = 90 * 86_400_000
 _ACTIVE_LIMIT = 100
 _BUSY_TIMEOUT_MS = 5_000
-_LEGACY_MIGRATION_LOCK = threading.Lock()
-_LOGGER = logging.getLogger(__name__)
 _CURSOR_PATTERN = re.compile(r"([0-9]{1,15}):([0-9a-f]{32})")
 _SCHEMA = (
     """CREATE TABLE reminders (
@@ -80,10 +74,6 @@ def _record(row: sqlite3.Row | None) -> ReminderRecord:
     return ReminderRecord.model_validate(dict(row))
 
 
-def _sidecars(path: Path) -> tuple[Path, ...]:
-    return tuple(path.with_name(path.name + suffix) for suffix in ("-wal", "-shm", "-journal"))
-
-
 def _require_regular(mode: int, kind: Literal["path", "sidecar"]) -> None:
     if not stat.S_ISREG(mode):
         msg = f"Reminder database {kind} must be a regular file."
@@ -91,7 +81,8 @@ def _require_regular(mode: int, kind: Literal["path", "sidecar"]) -> None:
 
 
 def _secure_sidecars(path: Path) -> None:
-    for sidecar in _sidecars(path):
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = path.with_name(path.name + suffix)
         # Another connection may finish and remove the sidecar while we check it.
         with suppress(FileNotFoundError):
             mode = sidecar.lstat().st_mode
@@ -100,99 +91,8 @@ def _secure_sidecars(path: Path) -> None:
                 sidecar.chmod(0o600)
 
 
-def _lstat_if_present(path: Path) -> os.stat_result | None:
-    with suppress(FileNotFoundError):
-        return os.lstat(path)
-    return None
-
-
-def _stage_legacy_db(sources: list[Path], staged_db: Path) -> None:
-    for source in sources:
-        if source.name.endswith("-shm"):  # SQLite rebuilds the WAL index locally.
-            continue
-        staged = staged_db.with_name(source.name)
-        shutil.copyfile(source, staged)
-        staged.chmod(0o600)
-    with closing(sqlite3.connect(staged_db, isolation_level=None, timeout=_BUSY_TIMEOUT_MS / 1000)) as db:
-        busy, log, checkpointed = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-        if busy != 0 or (log > 0 and checkpointed < log):
-            msg = "Could not checkpoint the legacy reminder database."
-            raise sqlite3.OperationalError(msg)
-        # A successful checkpoint does not verify pages outside the WAL.
-        if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
-            msg = "Legacy reminder database failed its integrity check."
-            raise sqlite3.DatabaseError(msg)
-    with staged_db.open("r+b") as db_file:
-        os.fchmod(db_file.fileno(), 0o600)
-        os.fsync(db_file.fileno())
-
-
-def _publish_staged_db(staged_db: Path, path: Path, *, created_tracking_dir: bool) -> bool:
-    # SQLite could replay a leftover journal against the newly published database.
-    for sidecar in _sidecars(path):
-        if _lstat_if_present(sidecar) is not None:
-            if _lstat_if_present(path) is not None:
-                return False  # Another process already published and opened the database.
-            msg = f"Cannot migrate the reminder database: orphaned destination sidecar {sidecar.name} exists."
-            raise OSError(msg)
-    try:
-        os.link(staged_db, path)
-    except FileExistsError:
-        return False
-    fsync_directory_durable(path.parent)
-    if created_tracking_dir:
-        fsync_directory_durable(path.parent.parent)
-    return True
-
-
-# LEGACY_COMPAT: Reminders database in the storage root instead of tracking/.
-# Legacy format: Same SQLite schema, with the DB and its journals directly under storage_root.
-# Last legacy release: v2026.12.401; the next writer uses tracking/.
-# Handling: Recover a private copy on the destination filesystem, then publish and remove the old files.
-# Coverage: tests/reminders/test_store.py::test_legacy_wal_migrates
-def _migrate_legacy_file(path: Path, legacy_path: Path) -> None:
-    if _lstat_if_present(path) is not None or _lstat_if_present(legacy_path) is None:
-        return
-    with _LEGACY_MIGRATION_LOCK:
-        if _lstat_if_present(path) is not None or (legacy := _lstat_if_present(legacy_path)) is None:
-            return
-        _require_regular(legacy.st_mode, "path")
-        sidecars = _sidecars(legacy_path)
-        sources = [legacy_path]
-        for sidecar in sidecars:
-            if (entry := _lstat_if_present(sidecar)) is not None:
-                _require_regular(entry.st_mode, "sidecar")
-                sources.append(sidecar)
-
-        # tracking/ may be on a different mount. Never take SQLite WAL locks on the legacy filesystem.
-        created_tracking_dir = _lstat_if_present(path.parent) is None
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        staging_dir = Path(tempfile.mkdtemp(prefix=".reminders-migrate-", dir=path.parent))
-        staged_db = staging_dir / path.name
-        try:
-            try:
-                _stage_legacy_db(sources, staged_db)
-            except FileNotFoundError:
-                if _lstat_if_present(path) is not None:
-                    return  # Another process published and cleaned up before we finished copying.
-                raise
-            if not _publish_staged_db(staged_db, path, created_tracking_dir=created_tracking_dir):
-                return
-            for source in (legacy_path, *sidecars):
-                try:
-                    source.unlink(missing_ok=True)
-                except OSError:
-                    _LOGGER.warning(
-                        "Could not remove legacy reminder database file %s after migration.",
-                        source.name,
-                        exc_info=True,
-                    )
-        finally:
-            shutil.rmtree(staging_dir, ignore_errors=True)
-
-
-def _open(path: Path, legacy_path: Path) -> sqlite3.Connection:
-    _migrate_legacy_file(path, legacy_path)
+def _open(path: Path, storage_root: Path) -> sqlite3.Connection:
+    migrate_legacy_reminders_database(storage_root)
     tracking_dir = path.parent
     if not tracking_dir.is_dir():
         # Apply the private mode to both new directories without changing existing mounts.
@@ -255,13 +155,13 @@ class ReminderStore:
     """Use a private database shared by the scheduler, client routes and agent tools."""
 
     def __init__(self, runtime_paths: RuntimePaths, *, clock: Callable[[], int] = utc_now_ms) -> None:
-        self.path = runtime_paths.storage_root / "tracking" / "reminders.sqlite3"
-        self._legacy_path = runtime_paths.storage_root / "reminders.sqlite3"
+        self._storage_root = runtime_paths.storage_root
+        self.path = self._storage_root / "tracking" / "reminders.sqlite3"
         self.clock = clock
 
     async def _run[T](self, op: Callable[[sqlite3.Connection], T], *, write: bool = False) -> T:
         def run() -> T:
-            with closing(_open(self.path, self._legacy_path)) as db, begun(db, write=True) if write else nullcontext():
+            with closing(_open(self.path, self._storage_root)) as db, begun(db, write=True) if write else nullcontext():
                 return op(db)
 
         return await run_blocking_until_complete(run)
@@ -523,8 +423,10 @@ class ReminderStore:
         """Read recorded DM room IDs, relocating a legacy database if needed."""
 
         def read() -> set[str]:
-            _migrate_legacy_file(self.path, self._legacy_path)
-            if (entry := _lstat_if_present(self.path)) is None:
+            migrate_legacy_reminders_database(self._storage_root)
+            try:
+                entry = self.path.lstat()
+            except FileNotFoundError:
                 return set()
             _require_regular(entry.st_mode, "path")
             # Read-only mode cannot recreate a DB that disappears after the path check.
