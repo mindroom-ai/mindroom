@@ -185,6 +185,8 @@ class PluginGeneration:
     module_cache: Mapping[str, plugin_imports.ModuleCacheEntry] = field(default_factory=lambda: MappingProxyType({}))
     primary_owned: bool = False
     memory: MemoryRuntime | None = field(default=None, repr=False)
+    # Worker snapshots extend the primary publication without taking over its ownership.
+    _primary_publication: PluginGeneration | None = field(default=None, repr=False, kw_only=True)
     _hooks: weakref.WeakValueDictionary[_HookKey, HookRegistry] = field(
         default_factory=weakref.WeakValueDictionary,
         repr=False,
@@ -617,6 +619,7 @@ def _installed_generation(
     *,
     primary_owned: bool = False,
     memory: MemoryRuntime | None = None,
+    primary_publication: PluginGeneration | None = None,
 ) -> PluginGeneration:
     """Return a generation of ``plugins`` holding the canonical plugin modules and module cache installed now."""
     return PluginGeneration(
@@ -626,6 +629,7 @@ def _installed_generation(
         module_cache=MappingProxyType(dict(plugin_imports.MODULE_IMPORT_CACHE)),
         primary_owned=primary_owned,
         memory=memory,
+        _primary_publication=primary_publication,
     )
 
 
@@ -715,9 +719,9 @@ def publish_plugins(generation: PluginGeneration) -> PluginReloadResult:
 
 
 def release_plugins(generation: PluginGeneration) -> None:
-    """Unpublish this generation on shutdown, unless another publisher already replaced it."""
+    """Unpublish this generation or its worker snapshot, leaving newer primary publications alone."""
     with _PLUGIN_LOCK:
-        if _PUBLISHED is generation:
+        if _PUBLISHED is generation or _PUBLISHED._primary_publication is generation:
             publish_plugins(PluginGeneration())
 
 
@@ -785,6 +789,7 @@ def _refresh_plugins_locked(
             },
             primary_owned=published.primary_owned,
             memory=published.memory,
+            primary_publication=(published._primary_publication or published) if published.primary_owned else None,
         )
         if changed:
             _log_loaded_plugins(generation)
