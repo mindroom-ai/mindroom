@@ -1,0 +1,213 @@
+"""Admission, native receipts and cost boundaries for persistent Matrix goals."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from typing import TYPE_CHECKING
+
+import pytest
+
+from mindroom.dispatch_source import ScheduledHistoryBudget
+from mindroom.final_delivery import Cancelled, Completed, Failed, FailureCause
+from mindroom.goal_mode import GOAL_INSTRUCTIONS
+from mindroom.goals.admission import admit_goal, finish_goal_turn
+from mindroom.history.turn_recorder import TurnRecorder
+from mindroom.owner_run_options import restore_owner_run
+from mindroom.turn_origin import SenderKind, TurnIntent, TurnTrust
+from mindroom.turn_record import SourceDisposition
+from mindroom.turn_restrictions import DENY_ALL
+from tests.fakes.scripted_model import answer, calls, tool_call
+from tests.goal_helpers import goal_context
+from tests.response_runner_helpers import _plain_request, _target
+from tests.test_reply_endings_characterization import _turn
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from mindroom.event_journal.store import EventJournalStore
+    from mindroom.reply_turn.request import ResponseRequest
+    from mindroom.turn_record import FixedReply
+
+pytestmark = pytest.mark.asyncio
+
+
+def _request(intent: TurnIntent, thread: str | None = "$thread") -> ResponseRequest:
+    request = _plain_request(_target(thread_id=thread))
+    envelope = request.response_envelope
+    origin = replace(envelope.origin, intent=intent, trust=TurnTrust.TRUSTED_INTERNAL, silent=True)
+    return replace(request, response_envelope=replace(envelope, origin=origin))
+
+
+async def _admit(
+    store: EventJournalStore,
+    request: ResponseRequest,
+    reply_id: str,
+    entity: str = "general",
+) -> tuple[ResponseRequest, FixedReply | None]:
+    return await admit_goal(store.goals, request, reply_id=reply_id, entity=entity, kind="agent", max_wakes=1)
+
+
+async def _wait(store: EventJournalStore, request: ResponseRequest) -> None:
+    goal = await store.goals.start(
+        request.room_id,
+        request.thread_id,
+        owner_entity="general",
+        owner_entity_kind="agent",
+        requester_id="@user:localhost",
+        objective="original task",
+        invocation="earlier",
+        reply_id="start",
+    )
+    assert goal
+    assert await store.goals.change(goal, "wait", "pending")
+
+
+@pytest.mark.parametrize("intent", [TurnIntent.SCHEDULED_FIRE, TurnIntent.EXTERNAL_TRIGGER, TurnIntent.JOB_FOLLOW_UP])
+async def test_automatic_wake_budget_and_crash_replay(journal_store: EventJournalStore, intent: TurnIntent) -> None:
+    """Silent wakes spend a slot exactly once; the next attempt after exhaustion costs no tokens."""
+    request = _request(intent)
+    await _wait(journal_store, request)
+    active, notice = await _admit(journal_store, request, "fire")
+    assert notice is None
+    assert active.owner_run
+    assert active.owner_run.objective == "original task"
+    replay, notice = await _admit(journal_store, active, "fire")
+    assert notice is None
+    assert replay.owner_run == active.owner_run
+    goal = await journal_store.goals.get(request.room_id, request.thread_id)
+    assert goal
+    assert goal.auto_wake_count == 1
+    assert goal.last_wake_at
+    assert await journal_store.goals.change(goal, "wait", "still pending")
+    denied, notice = await _admit(journal_store, request, "second")
+    assert denied.owner_run is None
+    assert notice
+    assert "/goal resume" in notice.text
+    paused = await journal_store.goals.get(request.room_id, request.thread_id)
+    assert paused
+    assert (paused.status, paused.reason) == ("paused", "wake_limit")
+    assert (await _admit(journal_store, request, "third"))[0].owner_run is None
+    human = _request(TurnIntent.USER_MESSAGE)
+    resumed, notice = await _admit(journal_store, replace(human, disposition=SourceDisposition.GOAL_RESUME), "resume")
+    assert notice is None
+    assert resumed.owner_run
+    assert resumed.owner_run.goal_id == goal.goal_id
+    fresh = await journal_store.goals.get(request.room_id, request.thread_id)
+    assert fresh
+    assert fresh.auto_wake_count == 0
+
+
+async def test_rejected_wakes_never_touch_the_slot(journal_store: EventJournalStore) -> None:
+    """Deny on any mismatch, even when the model sees an apparently valid wake prompt."""
+    request = _request(TurnIntent.EXTERNAL_TRIGGER)
+    await _wait(journal_store, request)
+    envelope = request.response_envelope
+    goal = await journal_store.goals.get(request.room_id, request.thread_id)
+    assert goal
+    for origin in [
+        replace(envelope.origin, restrictions=DENY_ALL),
+        replace(envelope.origin, restrictions=replace(DENY_ALL, no_tools=True)),
+        replace(envelope.origin, requester_kind=SenderKind.MANAGED_ENTITY),
+        replace(envelope.origin, requester_id="@another:test"),
+        replace(envelope.origin, trust=TurnTrust.EXTERNAL),
+        replace(envelope.origin, automation_origin="script_check_health"),
+        *(
+            replace(envelope.origin, intent=intent)
+            for intent in (
+                TurnIntent.HOOK_DISPATCH,
+                TurnIntent.HOOK_MESSAGE,
+                TurnIntent.MANAGED_MESSAGE,
+                TurnIntent.ROUTER_NOTICE,
+            )
+        ),
+    ]:
+        changed = replace(request, response_envelope=replace(envelope, origin=origin))
+        denied, notice = await _admit(journal_store, changed, "wake")
+        assert notice is None
+        assert denied.owner_run is None, origin
+        assert denied.goal_open
+    cron = replace(
+        _request(TurnIntent.SCHEDULED_FIRE),
+        scheduled_history_budget=ScheduledHistoryBudget(limit=0, source_event_id="$fire"),
+    )
+    assert (await _admit(journal_store, cron, "cron"))[0].owner_run is None
+    assert (await _admit(journal_store, replace(request, trigger_health=True), "health"))[0].owner_run is None
+    assert (await _admit(journal_store, request, "other", "another"))[0].owner_run is None
+    assert goal == await journal_store.goals.get(request.room_id, request.thread_id)
+    room = _request(TurnIntent.JOB_FOLLOW_UP, None)
+    await _wait(journal_store, room)
+    assert (await _admit(journal_store, room, "room"))[0].owner_run is None
+
+
+async def test_clean_steer_then_empty_replies(journal_store: EventJournalStore) -> None:
+    """Restart, steer and progress must not be mistaken for a failed or empty reply."""
+    request = _request(TurnIntent.USER_MESSAGE)
+    await _wait(journal_store, request)
+    active, _ = await _admit(journal_store, request, "first")
+    store = journal_store.goals
+    initial = await store.get(request.room_id, request.thread_id)
+    assert initial
+    assert initial.auto_wake_count == 0
+    empty = Failed(FailureCause.NOTHING_TO_SHOW)
+    await finish_goal_turn(store, active, "first", TurnRecorder(), Cancelled("sync_restart"), steered=False)
+    await finish_goal_turn(store, active, "first", TurnRecorder(), empty, steered=True)
+    assert await store.get(request.room_id, request.thread_id) == initial
+    for reply in ("second", "third"):
+        active, _ = await _admit(journal_store, request, reply)
+        assert active.owner_run
+        assert active.owner_run.goal_id == initial.goal_id
+        await finish_goal_turn(store, active, reply, TurnRecorder(), empty, steered=False)
+    paused = await store.get(request.room_id, request.thread_id)
+    assert paused
+    assert paused.reason == "empty_replies"
+    assert await store.change(paused, "resume")
+    await finish_goal_turn(
+        store,
+        active,
+        "third",
+        TurnRecorder(model_call_limit_reached=True),
+        Completed(),
+        steered=False,
+    )
+    limited = await store.get(request.room_id, request.thread_id)
+    assert limited
+    assert limited.reason == "budget_limit"
+
+
+async def test_native_wait_must_be_solo_and_is_not_replayed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A rejected batch cannot park a goal, and a successful wait closes its tools and volatile instructions."""
+    wait = tool_call("wait_goal", "wait", reason="watch check")
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        scripts={
+            "default": [
+                calls(tool_call("wait_goal", "early", reason="not ready"), tool_call("unavailable", "other")),
+                calls(wait),
+                answer("Waiting."),
+            ],
+        },
+    )
+    request = replace(_plain_request(_target()), prompt="/goal check <deployment>", disposition=SourceDisposition.GOAL)
+    await turn.runner.generate_response(request)
+    first, second, final = turn.models["default"].requests
+    assert "Call wait_goal alone" in " ".join(m.get_content_string() for m in second.messages)
+    assert GOAL_INSTRUCTIONS in goal_context(first.messages)
+    assert "&lt;objective&gt;" in goal_context(first.messages)
+    assert first.messages[-2].ephemeral
+    names = {tool.name for tool in first.tools}
+    assert {"wait_goal", "pause_goal", "complete_goal"} <= names
+    assert "start_goal" not in names
+    assert not any(tool.name.endswith("_goal") for tool in final.tools)
+    [run] = turn.agent_runs()
+    assert GOAL_INSTRUCTIONS not in goal_context(run.messages or [])
+    owner = restore_owner_run(run)
+    assert owner
+    assert owner.fulfilled
+    assert owner.goal_action == "wait"
+    goal = await turn.bot.journal_principal().goals.get(request.room_id, None)
+    assert goal
+    assert goal.goal_id == owner.goal_id
+    assert goal.status == "waiting"
+    assert goal.reason == "watch check"

@@ -1593,6 +1593,7 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
+    "mindroom.approval.continuation_runner",
     "mindroom.ai",
     "mindroom.tool_jobs.runtime",
     "mindroom.loop_hooks",
@@ -1953,6 +1954,8 @@ visibility = [
 [[modules]]
 path = "mindroom.approval.continuation_runner"
 depends_on = [
+    "mindroom.ai_runtime",
+    "mindroom.goals.admission",
     "mindroom.memory.contracts",
     "mindroom.tool_system.plugins",
     "mindroom.ai_policy",
@@ -6669,6 +6672,7 @@ expose = ["InboxResponses"]
 [[modules]]
 path = "mindroom.response_runner"
 depends_on = [
+    "mindroom.goals.admission",
     "mindroom.owner_run_options",
     "mindroom.matrix.provenance",
     "mindroom.teams.formation",
@@ -10816,6 +10820,8 @@ depends_on = [
 [[modules]]
 path = "mindroom.owner_run_options"
 depends_on = [
+    "mindroom.llm",
+    "mindroom.reply_scope",
     "mindroom.approval.tool_approval",
     "mindroom.tool_jobs.control",
     "mindroom.agent_loop",
@@ -10833,6 +10839,7 @@ depends_on = [
     "mindroom.usage.turn",
 ]
 visibility = [
+    "mindroom.goals.admission",
     "mindroom.response_runner",
     "mindroom.agent_cli.cli_approval_recovery",
     "mindroom.ai",
@@ -10847,6 +10854,7 @@ visibility = [
 [[modules]]
 path = "mindroom.goal_mode"
 depends_on = [
+    "mindroom.goals.state",
     "mindroom.run_metadata_keys",
     "mindroom.tool_system.owner_tools",
     "mindroom.tool_system.tool_function",
@@ -11487,6 +11495,7 @@ visibility = ["mindroom.turns.ingress"]
 [[modules]]
 path = "mindroom.response_payload_preparation"
 depends_on = [
+    "mindroom.goals.state",
     "mindroom.turns.facts",
     "mindroom.matrix.agent_authored",
     "mindroom.matrix.client_visible_messages",
@@ -22458,4 +22467,14 @@ depends_on = [
     "mindroom.custom_tools.sharing",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
+]
+
+[[modules]]
+path = "mindroom.goals.admission"
+depends_on = [
+    "mindroom.goals.state",
+    "mindroom.owner_run_options",
+    "mindroom.turn_origin",
+    "mindroom.turn_record",
+    "mindroom.final_delivery",
 ]

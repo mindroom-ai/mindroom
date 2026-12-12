@@ -8,7 +8,7 @@ from dataclasses import dataclass, field, replace
 from time import monotonic
 from typing import TYPE_CHECKING, Any, cast
 
-from mindroom.goal_mode import is_goal_start
+from mindroom.goal_mode import is_goal_action, is_goal_start
 from mindroom.llm.events import ToolProgress
 from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT, Message
 from mindroom.llm.runs import FailingTool, ToolExecution
@@ -383,6 +383,9 @@ def plan_tool_batch(
             outcome = turn_restrictions_refusal(function, denial)
             calls.append(_refused(call_id, function.name, outcome.content, arguments, counts=True))
             continue
+        if is_goal_action(function) and function.name == "wait_goal" and len(tool_calls) != 1:
+            calls.append(_refused(call_id, function.name, "Call wait_goal alone.", arguments, counts=True))
+            continue
         if is_goal_start(function) and (refusal := _goal_start_refusal(function, arguments or {}, len(tool_calls))):
             calls.append(_refused(call_id, function.name, refusal, arguments, counts=True))
             continue
@@ -532,7 +535,7 @@ async def _run_call(
         )
         execution.result = outcome.content
         execution.is_error = outcome.is_error
-        if call.function.direct_only and not outcome.is_error:
+        if call.function.direct_only and is_goal_action(call.function) and not outcome.is_error:
             execution.owner_run_option = call.function.owner_run_option
         execution.counts_as_tool_failure = outcome.counts_as_tool_failure
         execution.stop_after_call = outcome.stop_after_call

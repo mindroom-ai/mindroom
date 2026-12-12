@@ -101,7 +101,10 @@ def checkpoint_hooks(
 
     async def checkpoint(state: LoopState) -> None:
         # The run's task waits here, so nothing changes the live record and messages the copy shares.
-        run = replace(state.record, messages=[message.for_history() for message in state.history_messages])
+        run = replace(
+            state.record,
+            messages=[message.for_history() for message in state.history_messages if not message.ephemeral],
+        )
         try:
             outcome = await save_run_checkpoint(store, session, run)
         except Exception:
@@ -356,6 +359,7 @@ def recover_interrupted_turn(
                     fulfilled=owner_run.fulfilled or restored.fulfilled,
                     objective=owner_run.objective or restored.objective,
                     goal_status=owner_run.goal_status if owner_run.fulfilled else restored.goal_status,
+                    goal_action=owner_run.goal_action if owner_run.fulfilled else restored.goal_action,
                 )
             )
         # Reruns can have only the original sources in storage. Source overlap can recover history, not consent.

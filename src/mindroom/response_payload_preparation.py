@@ -19,6 +19,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Protocol
 
 from mindroom.attachments.ids import merge_attachment_ids
+from mindroom.goals.state import is_goal_cancellation
 from mindroom.inbound_turn_normalizer import (
     BatchMediaAttachmentRequest,
     DispatchPayloadWithAttachmentsRequest,
@@ -254,7 +255,7 @@ class ResponsePayloadPreparer:
             turn_id=request.turn_id,
         )
         model_prompt = prepared_payload.payload.model_prompt
-        if preparation.dispatch.stopped_reply:
+        if preparation.dispatch.stopped_reply and not is_goal_cancellation(prepared_payload.payload.prompt):
             # The message ended the running reply, or arrived while its final text was written; the model carries on.
             model_prompt = _steered_follow_up_prompt(
                 model_prompt if model_prompt is not None else prepared_payload.payload.prompt,

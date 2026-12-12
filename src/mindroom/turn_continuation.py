@@ -121,7 +121,7 @@ def continuation_decision_from_tools(
         prefix = f"{original_prompt}\n\n" if original_prompt else ""
         return _TurnContinuationDecision(
             continuation=AttemptContinuation(
-                prompt=f"{prefix}[SYSTEM NOTICE - GOAL MODE ACTIVATED]\nProceed until calling `complete_goal`.",
+                prompt=f"{prefix}[SYSTEM NOTICE - GOAL MODE ACTIVATED]\nFollow the current goal instructions.",
             ),
         )
     if not switched:

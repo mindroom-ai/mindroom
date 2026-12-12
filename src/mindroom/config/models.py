@@ -758,6 +758,12 @@ class DefaultsConfig(BaseModel):
             "and the turn ends with its text so far after this many plus two model requests"
         ),
     )
+    max_automatic_wakes: int = Field(
+        default=10,
+        ge=0,
+        strict=True,
+        description="Automatic goal wakes allowed per explicit start or resume",
+    )
     max_model_calls_per_turn: int | None = Field(
         default=None,
         ge=1,

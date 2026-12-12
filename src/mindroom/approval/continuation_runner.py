@@ -16,6 +16,7 @@ from mindroom import reply_lifecycle as rl
 from mindroom.agent_cli.cli_approval_waits import CliApprovalWaits, CliWaiters
 from mindroom.ai_policy import entity_ai_policy_scope, with_ai_policy_scope
 from mindroom.ai_run_metadata import model_payload, streaming_ai_run_content
+from mindroom.ai_runtime import reply_ended_for_follow_up
 from mindroom.approval import manager as approval_manager
 from mindroom.approval.continuation_rules import (
     CliExit,
@@ -84,6 +85,7 @@ from mindroom.final_delivery import (
     approval_failure,
     model_call_limit_notice,
 )
+from mindroom.goals.admission import finish_goal_turn
 from mindroom.history.session_context import create_scope_session_storage, resolve_bound_team_scope
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import HistoryScope
@@ -1155,6 +1157,15 @@ class ApprovalContinuationRunner:
                 ),
             )
             ending = outcome.ending
+            if (handle := current_span()) is not None:
+                await finish_goal_turn(
+                    handle.runtime.store.goals,
+                    request,
+                    handle.reply_id,
+                    recorder,
+                    ending,
+                    steered=reply_ended_for_follow_up(),
+                )
             await self._settle_claimed_resume_ending(post_effect_continuation, ending, target=target)
         if not claimed.participation_turn:
             self.locked.queue_fallback_login_notice(request, outcome)

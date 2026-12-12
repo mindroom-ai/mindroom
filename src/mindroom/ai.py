@@ -1121,7 +1121,6 @@ async def _prepare_agent_and_prompt(
         runtime_model, build = await build_agent_off_loop(_build_agent, agent_name=agent_name)
         _mark_pipeline_timing(pipeline_timing, "agent_build_ready")
 
-    system_ctx = ctx
     if build.surface.mode == "minimal":
         minimal = minimal_turn(
             build,
@@ -1129,7 +1128,6 @@ async def _prepare_agent_and_prompt(
             transient_memory=prompt_parts.transient_turn_context,
             system_enrichment=ctx.system_enrichment_items,
             transient_enrichment=ctx.transient_enrichment_items,
-            owner_enrichment=owner_effects.enrichment,
         )
         system_messages, transient_turn_context, cli_context = (
             minimal.system_messages,
@@ -1137,11 +1135,13 @@ async def _prepare_agent_and_prompt(
             minimal.context_documents,
         )
     else:
-        system_ctx = replace(ctx, system_enrichment_items=(*ctx.system_enrichment_items, *owner_effects.enrichment))
         system_messages, transient_turn_context, cli_context = (
-            _turn_system_messages(build, system_ctx, prompt_parts.session_preamble),
+            _turn_system_messages(build, ctx, prompt_parts.session_preamble),
             render_transient_context(
-                (prompt_parts.transient_turn_context, render_enrichment_block(list(ctx.transient_enrichment_items))),
+                (
+                    prompt_parts.transient_turn_context,
+                    render_enrichment_block(list(ctx.transient_enrichment_items)),
+                ),
             ),
             {},
         )
@@ -1152,7 +1152,10 @@ async def _prepare_agent_and_prompt(
         build=presented_build(build) if build.surface.mode == "minimal" else build,
         system_messages=system_messages,
         prompt=current_turn_prompt,
-        transient_context_messages=transient_turn_messages(ctx, transient_turn_context),
+        transient_context_messages=(
+            *owner_effects.context_messages(),
+            *transient_turn_messages(ctx, transient_turn_context),
+        ),
         thread_history=ctx.thread_history,
         runtime_paths=runtime_paths,
         config=config,
@@ -1168,7 +1171,7 @@ async def _prepare_agent_and_prompt(
     system_messages = await _system_messages_after_compaction(
         system_messages,
         build,
-        system_ctx,
+        ctx,
         config,
         runtime_paths,
         scope_context,

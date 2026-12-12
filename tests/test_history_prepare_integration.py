@@ -57,6 +57,7 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
 from tests.fakes.scripted_model import ScriptedModel, answer, tool_call
 from tests.fakes.token_counter import quarter_tokens
+from tests.goal_helpers import goal_context
 from tests.history_helpers import (
     _ALL_HISTORY_SETTINGS,
     _completed_run,
@@ -1378,8 +1379,9 @@ async def test_memory_md_reload_after_compaction_preserves_active_goal_enrichmen
 
     first = await conversation.system_prompt_of_turn("First prompt", owner_run=owner)
     assert "Fact one." in first
-    assert GOAL_INSTRUCTIONS in first
-    assert objective in first
+    assert objective not in first
+    assert GOAL_INSTRUCTIONS in goal_context(provider.model.requests[-1].messages)
+    assert objective in goal_context(provider.model.requests[-1].messages)
     with conversation.memory_path.open("a", encoding="utf-8") as memory_file:
         memory_file.write("Fact two.\n")
     assert await conversation.system_prompt_of_turn("Second prompt", owner_run=owner) == first
@@ -1392,8 +1394,9 @@ async def test_memory_md_reload_after_compaction_preserves_active_goal_enrichmen
     compacted_turn = await conversation.system_prompt_of_turn("Third prompt", owner_run=owner)
     assert any(is_compaction_summary(message) for message in provider.model.requests[-1].messages)
     assert "Fact two." in compacted_turn
-    assert GOAL_INSTRUCTIONS in compacted_turn
-    assert objective in compacted_turn
+    assert objective not in compacted_turn
+    assert GOAL_INSTRUCTIONS in goal_context(provider.model.requests[-1].messages)
+    assert objective in goal_context(provider.model.requests[-1].messages)
 
     with conversation.memory_path.open("a", encoding="utf-8") as memory_file:
         memory_file.write("Fact three.\n")

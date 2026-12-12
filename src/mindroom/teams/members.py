@@ -403,7 +403,6 @@ def build_team_spec(
     configured_team_name: str | None,
     timezone: str,
     system_enrichment: str = "",
-    owner_enrichment: str = "",
     owner_tool_offers: tuple[OwnerToolOffer, ...] = (),
 ) -> BuiltTeam:
     """Build the team the leader loop runs: its model, prompt, job controls, call budget, and members.
@@ -443,10 +442,7 @@ def build_team_spec(
         max_model_calls_per_turn=team_scope.max_model_calls_per_turn,
     )
     channel = execution_channel(execution_identity)
-    turn_context = appended_context(
-        appended_context(render_session_context(config, timezone), system_enrichment),
-        owner_enrichment,
-    )
+    turn_context = appended_context(render_session_context(config, timezone), system_enrichment)
     team_config = config.teams.get(configured_team_name) if configured_team_name is not None else None
     system_messages = render_leader_system_messages(
         team_members,

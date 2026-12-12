@@ -1,0 +1,144 @@
+"""Revalidate the conversation slot under the reply lock, after source and restriction refresh."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import replace
+from typing import TYPE_CHECKING, Literal
+
+from mindroom.final_delivery import Completed, Failed, FailureCause, Suppressed, Suppression
+from mindroom.goals.state import MAX_OBJECTIVE, is_goal_cancellation
+from mindroom.owner_run_options import OwnerRun
+from mindroom.turn_origin import SenderKind, TurnIntent, TurnTrust
+from mindroom.turn_record import FixedReply, SourceDisposition
+
+if TYPE_CHECKING:
+    from mindroom.event_journal.goals import GoalStore
+    from mindroom.final_delivery import TurnEnding
+    from mindroom.history.turn_recorder import TurnRecorder
+    from mindroom.reply_turn.request import ResponseRequest
+    from mindroom.turn_origin import TurnOrigin
+
+__all__ = ["admit_goal", "finish_goal_turn"]
+
+
+def _goal_eligible(origin: TurnOrigin, thread_id: str | None, history_limit: int | None) -> bool:
+    """Only trusted threaded automation may spend a human's wake allowance."""
+    if (
+        origin.requester_kind is not SenderKind.USER
+        or origin.restrictions.no_tools
+        or origin.restrictions.denies_all
+        or origin.acts_for_requester
+    ):
+        return False
+    if origin.may_answer_interactive_prompt:
+        return True
+    if not thread_id or origin.automation_origin in {"script_check_health", "thread_summary", "trigger_health"}:
+        return False
+    return origin.intent is TurnIntent.JOB_FOLLOW_UP or (
+        origin.trust is TurnTrust.TRUSTED_INTERNAL
+        and (
+            origin.intent is TurnIntent.EXTERNAL_TRIGGER
+            or (origin.intent is TurnIntent.SCHEDULED_FIRE and history_limit != 0)
+        )
+    )
+
+
+async def admit_goal(  # noqa: C901, PLR0911, PLR0912 - start, replay, resume and implicit wake share one ownership check
+    store: GoalStore,
+    request: ResponseRequest,
+    *,
+    entity: str,
+    kind: Literal["agent", "team"],
+    reply_id: str,
+    max_wakes: int,
+) -> tuple[ResponseRequest, FixedReply | None]:
+    """Return an authorized projection or a zero-model refusal; never trust a checkpoint by itself."""
+    origin = request.response_envelope.origin
+    room, thread = request.room_id, request.thread_id
+    invocation = request.owner_run_invocation
+    recovered = request.recovered_owner_run
+    goal = await store.get(room, thread)
+    start = request.disposition is SourceDisposition.GOAL
+    resume = request.disposition is SourceDisposition.GOAL_RESUME
+    request = replace(request, recovered_owner_run=None, goal_open=goal is not None and goal.status != "completed")
+    budget = request.scheduled_history_budget
+    if request.trigger_health or not _goal_eligible(origin, thread, budget.limit if budget else None):
+        return request, FixedReply("Goal mode is unavailable on this turn.") if start or resume else None
+    if recovered and recovered.goal_id and recovered.invocation == invocation:
+        if not goal or goal.goal_id != recovered.goal_id or goal.status != "active" or goal.bound_reply_id != reply_id:
+            return request, FixedReply("Goal no longer active for this reply. Check /goal.")
+    elif start:
+        match = re.search(r"(?:^|\s)[/!]goal\s+(.+)", request.prompt, re.IGNORECASE | re.DOTALL)
+        objective = match[1].strip() if match else ""
+        if not objective or len(objective) > MAX_OBJECTIVE:
+            return request, FixedReply(f"Provide a goal of 1-{MAX_OBJECTIVE} characters.")
+        goal = await store.start(
+            room,
+            thread,
+            owner_entity=entity,
+            owner_entity_kind=kind,
+            requester_id=origin.requester_id,
+            objective=objective,
+            invocation=invocation,
+            reply_id=reply_id,
+        )
+        if not goal:
+            return request, FixedReply("Goal not started. Check the existing goal with /goal.")
+    if not goal or (goal.owner_entity, goal.owner_entity_kind, goal.requester_id) != (
+        entity,
+        kind,
+        origin.requester_id,
+    ):
+        return request, FixedReply("Only the requester can resume their goal here.") if resume else None
+    if resume and not (goal.status == "active" and goal.bound_reply_id == reply_id):
+        goal = await store.change(goal, "resume", reply_id=reply_id)
+        if not goal:
+            return request, FixedReply("No paused or waiting goal to resume.")
+    if goal.status not in {"active", "waiting"}:
+        return request, None
+    if origin.may_answer_interactive_prompt and is_goal_cancellation(request.prompt):
+        paused = await store.change(goal, "pause", "user_cancelled")
+        return request, FixedReply(
+            "Goal paused. Use /goal resume to continue." if paused else "Goal changed. Check /goal.",
+        )
+    if goal.bound_reply_id != reply_id:
+        action = "bind" if origin.may_answer_interactive_prompt else "wake"
+        goal = await store.change(goal, action, reply_id=reply_id, max_wakes=max_wakes)
+        if not goal:
+            return request, FixedReply("Goal changed. Check /goal.")
+        if goal.status == "paused":
+            return request, FixedReply("Goal paused: automatic wake limit reached. Use /goal resume to continue.")
+    elif goal.status != "active":
+        return request, FixedReply("Goal already waiting. Check /goal.")
+    return replace(request, recovered_owner_run=OwnerRun.project(invocation, goal)), None
+
+
+async def finish_goal_turn(
+    store: GoalStore,
+    request: ResponseRequest,
+    reply_id: str,
+    recorder: TurnRecorder,
+    ending: TurnEnding,
+    *,
+    steered: bool,
+) -> None:
+    """Only settle the active slot still bound to this exact reply. A clean steer or shutdown is not failure."""
+    if steered or not isinstance(ending, Completed | Failed | Suppressed):
+        return
+    goal = await store.get(request.room_id, request.thread_id)
+    if not goal or goal.bound_reply_id != reply_id or goal.status != "active":
+        return
+    if recorder.model_call_limit_reached or recorder.goal_limit:
+        await store.change(goal, "pause", recorder.goal_limit or "budget_limit")
+    elif ending in (Failed(FailureCause.NOTHING_TO_SHOW), Suppressed(Suppression.SILENT_NO_REPORT)) or (
+        isinstance(ending, Completed) and not recorder.assistant_text.strip() and not recorder.completed_tools
+    ):
+        if not request.response_envelope.origin.may_answer_interactive_prompt:
+            await store.change(goal, "pause", "empty_replies")
+        else:
+            await store.change(goal, "empty")
+    elif isinstance(ending, Failed):
+        await store.change(goal, "pause", "turn_error")
+    elif goal.consecutive_empty_replies:
+        await store.change(goal, "progress")

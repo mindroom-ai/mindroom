@@ -50,6 +50,7 @@ from mindroom.final_delivery import (
     TurnProgress,
     model_call_limit_notice,
 )
+from mindroom.goals.admission import admit_goal, finish_goal_turn
 from mindroom.history.manual import resolve_manual_compaction_plan
 from mindroom.history.reply_compactions import ReplyCompactionLifecycle, ReplyCompactions
 from mindroom.history.runtime import compact_scope_now
@@ -1437,7 +1438,10 @@ class ResponseRunner:
             include_interactive_questions=request.contact is None,
             supports_native_tool_approval=request.contact is None,
             goal_start_invocation=request.owner_run_invocation
-            if can_offer_goal_start(
+            if not request.response_envelope.origin.restrictions.no_tools
+            and not request.response_envelope.origin.restrictions.denies_all
+            and not request.goal_open
+            and can_offer_goal_start(
                 self.deps.runtime.config,
                 self.deps.runtime_paths,
                 owner_run=shared.owner_run,
@@ -1974,7 +1978,7 @@ class ResponseRunner:
         except Exception:
             self.deps.logger.warning("contact_turn_receipt_failed", room_id=request.room_id, exc_info=True)
 
-    async def _prepare_locked_turn(  # noqa: C901 - ordered gates shared by fixed, agent, and team turns
+    async def _prepare_locked_turn(  # noqa: C901, PLR0915 - ordered gates shared by fixed, agent, and team turns
         self,
         request: ResponseRequest,
         *,
@@ -2106,6 +2110,18 @@ class ResponseRunner:
                 )
                 if not isinstance(prepared, ResponseRequest):
                     return prepared
+                if handle is not None:
+                    prepared, notice = await admit_goal(
+                        self.deps.replies.store.goals,
+                        prepared,
+                        entity=self.deps.agent_name,
+                        kind="team" if response_kind == "team" else "agent",
+                        reply_id=handle.reply_id,
+                        max_wakes=self.deps.runtime.config.defaults.max_automatic_wakes,
+                    )
+                    if notice is not None:
+                        await self._settle_fixed_reply(prepared, notice, response_kind=response_kind)
+                        return Owned()
                 prepared = await self.deps.request_preparer.with_system_enrichment(
                     prepared,
                     target_member_names=member_names or None,
@@ -2463,6 +2479,15 @@ class ResponseRunner:
                 participation=dispatched.runtime.participation,
                 reply_session=ReplySession(dispatched.history_scope, dispatched.runtime.tool_context),
             )
+            if request.owner_run is not None and (handle := current_span()) is not None:
+                await finish_goal_turn(
+                    self.deps.replies.store.goals,
+                    request,
+                    handle.reply_id,
+                    recorder,
+                    outcome.ending,
+                    steered=reply_ended_for_follow_up(),
+                )
         self.locked.queue_fallback_login_notice(request, outcome)
 
     @asynccontextmanager

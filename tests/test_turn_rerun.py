@@ -22,15 +22,14 @@ from mindroom.hooks.decorators import hook
 from mindroom.hooks.types import EVENT_REACTION_RECEIVED, EVENT_TURN_RESOLVE_PLAN, TurnPlan
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.matrix.users import AgentMatrixUser
-from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_run
 from mindroom.reply_lifecycle import ReplyState, SpanOutcome
-from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY
 from mindroom.skill_learning.transcript import build_session_digest
 from mindroom.tool_system.runtime_context import require_tool_runtime_context
 from mindroom.turn_record import SourceDisposition, SourceEventMetadata, TurnRecord
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, UNRESTRICTED, GitHubPRScope, TurnRestrictions
 from tests.bot_helpers import dispatch_reaction_durably, make_test_agent_bot
 from tests.fakes.scripted_model import Await, answer, calls, tool_call
+from tests.goal_helpers import assert_completed
 from tests.identity_helpers import persist_entity_accounts
 from tests.journal_helpers import admit_dispatch_event
 from tests.response_runner_helpers import _plain_request, _target
@@ -292,10 +291,10 @@ async def test_reaction_rerun_has_its_own_goal_completion(
         streaming=False,
         scripts={
             "default": [
-                calls(tool_call("complete_goal", "finish-original")),
+                calls(tool_call("complete_goal", "finish-original", status="achieved")),
                 answer("Original."),
                 [Await(check_policy), *answer("Checking.")],
-                [Await(check_policy), *calls(tool_call("complete_goal", "finish-rerun"))],
+                [Await(check_policy), *calls(tool_call("complete_goal", "finish-rerun", status="achieved"))],
                 *([[_blocks(writing_final)]] if restart else []),
                 [Await(check_policy), *answer("Rerun.")],
             ],
@@ -313,7 +312,6 @@ async def test_reaction_rerun_has_its_own_goal_completion(
     inbox = turn.runner.inbox
     principal = turn.bot.journal_principal()
     rerun_id = "rerun:$reaction"
-    owner = OwnerRun(OwnerRunOption.GOAL, rerun_id, fulfilled=True)
     session_id = _target(thread_id="$root").session_id
     if restart:
         await asyncio.wait_for(writing_final.wait(), SETTLE_TIMEOUT_SECONDS)
@@ -321,7 +319,7 @@ async def test_reaction_rerun_has_its_own_goal_completion(
         assert await inbox.finish_process_shutdown_recovery(timeout_seconds=SETTLE_TIMEOUT_SECONDS)
         assert await principal.is_pending(rerun_id)
         _, interrupted = stored_runs(turn.bot.config, turn.bot.runtime_paths, session_id)
-        assert restore_owner_run(interrupted) == owner
+        assert_completed(interrupted, rerun_id, "Summarize the report")
 
         turn.bot._reply_runtime.generation += "-replacement"
         await turn.bot._reply_runtime.start()
@@ -333,17 +331,14 @@ async def test_reaction_rerun_has_its_own_goal_completion(
     assert [result.status for result in results] == ["scheduled"]
     assert not await principal.is_pending(rerun_id)
     original_run, *rerun_runs = stored_runs(turn.bot.config, turn.bot.runtime_paths, session_id)
-    assert restore_owner_run(original_run) == OwnerRun(OwnerRunOption.GOAL, "$event", fulfilled=True)
-    assert len(rerun_runs) == (2 if restart else 1)
-    assert all(restore_owner_run(run) == owner for run in rerun_runs)
+    original_id = assert_completed(original_run, "$event", "Summarize the report")
+    [rerun_run] = rerun_runs
+    assert assert_completed(rerun_run, rerun_id, "Summarize the report") != original_id
     requests = turn.models["default"].requests
     assert "complete_goal" in {tool.name for tool in requests[2].tools}
     assert task in requests[2].messages[-1].get_content_string()
-    if restart:
-        assert (rerun_runs[-1].metadata or {})[CONTINUED_RUNS_METADATA_KEY] == [rerun_runs[0].run_id]
-        assert "complete_goal" not in {tool.name for tool in requests[-1].tools}
-    assert checked == [restrictions.derived()] * 3
-    assert any("Rerun." in body for body in turn.homeserver.bodies)
+    assert checked == [restrictions.derived()] * (2 if restart else 3)
+    assert any(("Check /goal" if restart else "Rerun.") in body for body in turn.homeserver.bodies)
     final = turn.homeserver.writes[-1]
     assert (
         final[TURN_RESTRICTIONS_KEY]

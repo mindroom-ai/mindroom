@@ -189,6 +189,8 @@ class Message:
     created_at: int = field(default_factory=_now)
     from_history: bool = False
     is_turn_context: bool = False
+    # Standing owner instructions are reconstructed from journal authority, never serialized or replayed.
+    ephemeral: bool = False
     # An otherwise model-only prompt augmentation should not enter the next turn's history.
     history_content: str | None = field(default=None, repr=False)
     # Only the live batch's hooks need the typed file receipt; the stored message has its presentation text.

@@ -25,7 +25,6 @@ from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.types import EVENT_REACTION_RECEIVED
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
-from mindroom.owner_run_options import restore_owner_run
 from mindroom.reply_scope import current_span
 from mindroom.response_sources import Owned
 from mindroom.turn_origin import classify_turn_origin
@@ -36,6 +35,7 @@ from mindroom.turns.dispatch import run_response_action
 from mindroom.turns.facts import source_disposition_for
 from tests.access_schema_support import with_responder_access
 from tests.fakes.scripted_model import Await, answer, calls, tool_call
+from tests.goal_helpers import assert_completed
 from tests.journal_helpers import admit_dispatch_event
 from tests.response_runner_helpers import _plain_request
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
@@ -147,7 +147,7 @@ async def test_recovery_does_not_apply_a_goal_receipt_to_a_newer_routed_revision
         tmp_path,
         monkeypatch,
         streaming=False,
-        scripts={"default": [calls(tool_call("complete_goal", "finish")), [_blocks(reached)]]},
+        scripts={"default": [calls(tool_call("complete_goal", "finish", status="achieved")), [_blocks(reached)]]},
     )
     target = _target()
     store = turn.bot._turn_store
@@ -179,14 +179,13 @@ async def test_recovery_does_not_apply_a_goal_receipt_to_a_newer_routed_revision
     with pytest.raises(asyncio.CancelledError):
         await task
     [run] = turn.agent_runs()
-    assert request.owner_run is not None
-    assert restore_owner_run(run) == replace(request.owner_run, fulfilled=True)
+    assert_completed(run, request.owner_run_invocation, "inspect the draft")
 
     edited = _held("$first", "/goal inspect the revised report", revision="$edit")
     refreshed = await turn.bot._request_payload_preparer.refresh_route(replace(request, thread_history=[edited]))
     assert refreshed.prompt == edited.body
     assert refreshed.sources.delivery_id == request.sources.delivery_id
-    assert refreshed.owner_run is not None
+    assert refreshed.owner_run is None
     recovery = await turn.runner.deps.state_writer.recover_interrupted_turn(
         execution_identity=None,
         scope=turn.runner.deps.state_writer.history_scope(),
@@ -197,7 +196,7 @@ async def test_recovery_does_not_apply_a_goal_receipt_to_a_newer_routed_revision
     )
     assert recovery.attempts == [run.run_id]
     assert recovery.owner_run is None
-    assert refreshed.owner_run.invocation != request.owner_run.invocation
+    assert refreshed.owner_run_invocation != request.owner_run_invocation
 
 
 @pytest.mark.asyncio
@@ -272,7 +271,7 @@ async def test_a_route_edited_from_bare_goal_installs_its_mid_turn_judge(
         show_tool_calls=False,
         scripts={
             "default": [
-                [Await(observe_active_reply), *calls(tool_call("complete_goal", "finish"))],
+                [Await(observe_active_reply), *calls(tool_call("complete_goal", "finish", status="achieved"))],
                 answer("Report checked."),
             ],
         },

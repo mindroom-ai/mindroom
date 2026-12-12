@@ -52,7 +52,7 @@ from mindroom.loop_hooks import HookTurn, leader_loop_hooks, offered_tool_output
 from mindroom.media_inputs import MediaInputs
 from mindroom.metadata_merge import deep_merge_metadata
 from mindroom.model_usage import context_input_tokens_from_counts
-from mindroom.owner_run_options import resolve_owner_run, restore_owner_run
+from mindroom.owner_run_options import NO_OWNER_EFFECTS, resolve_owner_run, restore_owner_run
 from mindroom.response_turn import (
     AttemptResolved,
     CompletedAttempt,
@@ -119,7 +119,7 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ModelSelected
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
-    from mindroom.owner_run_options import OwnerRun
+    from mindroom.owner_run_options import OwnerRun, OwnerRunEffects
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
     from mindroom.response_turn import TurnRunState
     from mindroom.run_storage import RunStorage
@@ -192,6 +192,7 @@ async def _prepare_materialized_team_execution(
     compaction_lifecycle: CompactionLifecycle | None = None,
     thread_history_render_limits: ThreadHistoryRenderLimits | None = None,
     pipeline_timing: DispatchPipelineTiming | None = None,
+    owner_effects: OwnerRunEffects = NO_OWNER_EFFECTS,
 ) -> _PreparedTeamExecution:
     """Prepare one built team's turn: its prompt and unseen context, the scope's history, and the run metadata."""
     spec = built.spec
@@ -208,7 +209,10 @@ async def _prepare_materialized_team_execution(
         leader_tools=leader_tool_specs(spec),
         model=leader.model,
         prompt=message,
-        transient_context_messages=transient_turn_messages(ctx, transient_turn_context),
+        transient_context_messages=(
+            *owner_effects.context_messages(),
+            *transient_turn_messages(ctx, transient_turn_context),
+        ),
         thread_history=thread_history,
         runtime_paths=runtime_paths,
         config=config,
@@ -334,7 +338,6 @@ async def _build_detached_team(
     models: TeamTurnModelSelection,
     correlation_id: str | None = None,
     inline_tool_approval: InlineToolApproval | None = None,
-    owner_enrichment: str = "",
     owner_tool_offers: tuple[OwnerToolOffer, ...] = (),
 ) -> BuiltTeam:
     """Build one configured team, whose members build on their first delegation.
@@ -367,7 +370,6 @@ async def _build_detached_team(
             model_name=models.team_model_name,
             configured_team_name=team_name,
             timezone=entity_timezone(config, team_name),
-            owner_enrichment=owner_enrichment,
             owner_tool_offers=owner_tool_offers,
         ),
     )
@@ -432,7 +434,6 @@ async def detached_team_events(
                 models=team_models,
                 correlation_id=ctx.correlation_id,
                 inline_tool_approval=inline_tool_approval,
-                owner_enrichment=render_system_enrichment_block(owner_effects.enrichment),
                 owner_tool_offers=owner_effects.owner_tool_offers,
             ),
         )
@@ -445,7 +446,10 @@ async def detached_team_events(
         )
         ctx = replace(
             ctx,
-            transient_enrichment_items=append_knowledge_availability_enrichment((), unavailable_bases),
+            transient_enrichment_items=append_knowledge_availability_enrichment(
+                (),
+                unavailable_bases,
+            ),
             preserve_raw_prompt=model_prompt is not None,
             owner_run=owner_run,
         )
@@ -453,6 +457,7 @@ async def detached_team_events(
             ctx,
             scope_context=scope_context,
             built=built,
+            owner_effects=owner_effects,
             message=ctx.prompt if model_prompt is None else model_prompt,
             thread_history=ctx.thread_history,
             config=config,
@@ -695,7 +700,6 @@ class _TeamTurn:
                 configured_team_name=self.configured_team_name,
                 timezone=self.timezone,
                 system_enrichment=render_system_enrichment_block(self.ctx.system_enrichment_items),
-                owner_enrichment=render_system_enrichment_block(owner_effects.enrichment),
                 owner_tool_offers=owner_effects.owner_tool_offers,
             ),
         )
@@ -707,6 +711,7 @@ class _TeamTurn:
             ),
             scope_context=run.scope,
             built=built,
+            owner_effects=owner_effects,
             message=continuation_state.active_prompt,
             thread_history=self.ctx.thread_history,
             config=config,

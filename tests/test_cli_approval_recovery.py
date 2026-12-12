@@ -113,6 +113,7 @@ from tests.bot_helpers import make_test_agent_bot
 from tests.delegation_helpers import ScriptedAgents, default_delegation_executor
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
+from tests.goal_helpers import goal_context
 from tests.history_helpers import SummaryCalls, store_fold
 from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a pytest fixture
@@ -1843,7 +1844,7 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
     assert all(request.messages[: len(first.messages)] == first.messages for request in provider.requests[1:])
     assert [len(receipts(request)) for request in provider.requests] == [1] * len(provider.requests)
     assert offered_tools(first) == ["bash", *(["complete_goal"] if goal == "active" else [])]
-    assert (GOAL_INSTRUCTIONS in system_text(first.messages)) is (goal == "active")
+    assert (GOAL_INSTRUCTIONS in goal_context(first.messages)) is (goal == "active")
     if goal == "active":
         notice = provider.requests[1].messages[-1]
         assert is_continuation_notice(notice)
@@ -1868,7 +1869,7 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
     assert restore_owner_run(saved) == owner
     if owner is not None:
         [follow_up_run] = [run for run in store.list_runs(runtime.session_id) if run.run_id != saved.run_id]
-        assert restore_owner_run(follow_up_run) == replace(owner, fulfilled=True)
+        assert restore_owner_run(follow_up_run) == replace(owner, fulfilled=True, goal_action="complete")
     assert saved.metadata["mindroom_replay_state"] == "interrupted"
     assert all(not message.tool_calls for message in saved.messages)
     assert "turn stopped before completion" in saved.messages[-1].get_content_string()

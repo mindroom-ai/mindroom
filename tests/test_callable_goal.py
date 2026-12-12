@@ -407,7 +407,7 @@ async def test_minimal_native_goal_resume_respects_tool_policy(
         if no_tools
         else [
             calls(tool_call("bash", "bash", command="verify")),
-            calls(tool_call("complete_goal", "receipt")),
+            calls(tool_call("complete_goal", "receipt", status="achieved")),
             answer("Done."),
         ]
     )
@@ -504,7 +504,7 @@ async def test_live_minimal_cli_approval_can_advance_to_native_goal(
         [
             calls(tool_call("bash", "bash", command="verify")),
             calls(tool_call("start_goal", "goal", goal="Check the total.")),
-            calls(tool_call("complete_goal", "receipt")),
+            calls(tool_call("complete_goal", "receipt", status="achieved")),
             answer("Done."),
         ],
     )
@@ -938,7 +938,7 @@ async def test_native_goal_proposal_resume(  # noqa: C901 - follow one reply acr
                 if decision == "approve" and mode == "standard"
                 else []
             ),
-            calls(tool_call("complete_goal", "receipt")),
+            calls(tool_call("complete_goal", "receipt", status="achieved")),
             answer("Done."),
         ]
     )
@@ -1090,7 +1090,11 @@ async def test_native_goal_proposal_resume(  # noqa: C901 - follow one reply acr
     assert later_approvals == (["calculate"] if decision == "approve" and mode == "standard" else [])
     after = model.requests[1:]
     assert all(("complete_goal" in offered_tools(request)) is (decision != "deny") for request in after)
-    assert all((objective in system_text(request.messages)) is (decision != "deny") for request in after)
+    assert all(
+        (any(objective in m.get_content_string() for m in request.messages if m.is_turn_context))
+        is (decision != "deny")
+        for request in after
+    )
     if mode == "minimal":
         assert all(
             "bash" in offered_tools(request) and "run_shell_command" not in offered_tools(request) for request in after

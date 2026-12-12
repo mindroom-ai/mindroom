@@ -105,7 +105,7 @@ async def test_model_sees_authored_goal_verbatim(tmp_path: Path, monkeypatch: py
         monkeypatch,
         streaming=False,
         seed_source=False,
-        scripts={"default": [calls(tool_call("complete_goal", "finish")), answer("Done.")]},
+        scripts={"default": [calls(tool_call("complete_goal", "finish", status="achieved")), answer("Done.")]},
     )
     await _dispatch_room_message(turn, _SOURCE, 2, {"msgtype": "m.text", "body": task})
     await drain_coalescing(turn.bot)

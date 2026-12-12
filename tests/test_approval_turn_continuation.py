@@ -108,6 +108,7 @@ from tests.approval_continuation_helpers import (
 from tests.delegation_helpers import turn_tool_context
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
+from tests.goal_helpers import goal_context
 from tests.history_helpers import SummaryCalls
 from tests.providers.golden_support import pipeline_provider
 from tests.reply_span_helpers import response_span
@@ -1522,7 +1523,7 @@ async def test_cold_approval_rebuild_restores_the_goal_tool_and_loop(
             natively=False,
             owner_run_invocation=owner.invocation,
         )
-        assert replay.owner_run == replace(owner, fulfilled=True)
+        assert replay.owner_run == replace(owner, fulfilled=True, goal_action="complete")
 
     model = _CheckedModel(
         [
@@ -1545,8 +1546,8 @@ async def test_cold_approval_rebuild_restores_the_goal_tool_and_loop(
     assert result.response_text == "Checked the result.\n\nVerified the calculation.\n\nDone."
     assert len(model.requests) == 5
     assert all("complete_goal" in {tool.name for tool in request.tools} for request in model.requests[1:])
-    assert GOAL_INSTRUCTIONS in system_text(model.requests[1].messages)
-    assert owner.objective in system_text(model.requests[1].messages)
+    assert GOAL_INSTRUCTIONS in goal_context(model.requests[1].messages)
+    assert owner.objective in goal_context(model.requests[1].messages)
     third, fourth = model.requests[2:4]
     for notice in (third.messages[-1], fourth.messages[-2]):
         assert is_continuation_notice(notice)
@@ -1556,7 +1557,7 @@ async def test_cold_approval_rebuild_restores_the_goal_tool_and_loop(
     assert is_context_gauge_message(fourth.messages[-1])
     run = store.get_run(paused.run_id)
     assert run is not None
-    assert restore_owner_run(run) == replace(owner, fulfilled=True)
+    assert restore_owner_run(run) == replace(owner, fulfilled=True, goal_action="complete")
     receipt = next(message for message in run.messages if message.tool_call_id == "goal-receipt")
     assert (receipt.role, receipt.tool_call_error) == ("tool", False)
 

@@ -34,7 +34,7 @@ from mindroom.llm.provider import ModelRequest, RequestOverrides
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.loop_hooks import HookTurn, leader_loop_hooks
 from mindroom.matrix_content_keys import is_silent_schedule_no_report_response, without_no_report_lines
-from mindroom.owner_run_options import resolve_owner_run
+from mindroom.owner_run_options import resume_owner_run
 from mindroom.response_turn import CompletedApprovalRun, pause_without_approval_error, paused_attempt_from_response
 from mindroom.run_storage import scope_run_storage
 from mindroom.teams.attempt import TeamAttempt
@@ -464,7 +464,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
         )
         if team_name is None:
             entity_name = materialized_team_label(members.display_names)
-        owner_effects = resolve_owner_run(record=persisted)
+        owner_effects = await resume_owner_run(persisted)
         built = await run_blocking_until_complete(
             partial(
                 build_team_spec,

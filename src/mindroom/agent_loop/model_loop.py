@@ -38,6 +38,7 @@ from mindroom.agent_loop.tools import (
     tool_result_message,
 )
 from mindroom.background_tasks import wait_for_future_until_complete
+from mindroom.goal_mode import is_goal_action, observed_goal_owner
 from mindroom.llm.errors import (
     ContextWindowExceeded,
     ModelOutputLimitError,
@@ -663,6 +664,10 @@ async def _before_request(hooks: LoopHooks, state: LoopState) -> RequestDecision
             assert budget is not None
             budget.stop_if_exhausted(entity=_entity(state.record))
         return EndRun(limit)
+    if (owner := observed_goal_owner(state.record)) and owner.get("goal_id") and owner.get("fulfilled"):
+        remaining = {name: fn for name, fn in state.offered.functions.items() if not is_goal_action(fn)}
+        state.offered = PreparedTools(functions=remaining)
+        state.tools = tuple(tool for tool in state.tools if tool.name in remaining)
     for hook in hooks.before_request:
         decision = await hook(state)
         if isinstance(decision, EndRun):

@@ -154,7 +154,6 @@ def minimal_turn(
     transient_memory: str,
     system_enrichment: Sequence[EnrichmentItem],
     transient_enrichment: Sequence[EnrichmentItem],
-    owner_enrichment: Sequence[EnrichmentItem] = (),
 ) -> MinimalTurn:
     """Keep optional current context discoverable and trusted runtime assignments inline.
 
@@ -173,7 +172,7 @@ def minimal_turn(
             sandbox_note=_minimal_sandbox_note(build),
             subagent_context=surface.subagent_context,
         )
-        turn = join_sections((build.prompt.turn_context, render_system_enrichment_block(owner_enrichment)))
+        turn = build.prompt.turn_context or ""
         return MinimalTurn(
             system_messages=_minimal_system_messages(bootstrap, turn),
             transient_context="",
@@ -193,11 +192,15 @@ def minimal_turn(
         subagent_context=surface.subagent_context,
     )
     required = [item for item in system_enrichment if item.minimal_required]
-    turn = join_sections((build.prompt.turn_context, render_system_enrichment_block((*required, *owner_enrichment))))
+    turn = join_sections((build.prompt.turn_context, render_system_enrichment_block(required)))
     return MinimalTurn(
         system_messages=_minimal_system_messages(bootstrap, turn),
         transient_context=render_transient_context(
-            (render_enrichment_block([item for item in transient_enrichment if item.minimal_required]),),
+            (
+                render_enrichment_block(
+                    [item for item in transient_enrichment if item.minimal_required],
+                ),
+            ),
         ),
         context_documents=minimal_context_documents(
             build,

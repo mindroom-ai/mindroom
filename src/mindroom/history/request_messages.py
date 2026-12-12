@@ -52,7 +52,12 @@ class TurnMessages:
 
     def in_request_order(self) -> tuple[Message, ...]:
         """Return the turn's messages as a request sends them: the context, the prompt, then the transient context."""
-        return (*self.context, self.prompt, *self.transient)
+        return (
+            *self.context,
+            *(m for m in self.transient if m.ephemeral),
+            self.prompt,
+            *(m for m in self.transient if not m.ephemeral),
+        )
 
 
 def scope_history_messages(

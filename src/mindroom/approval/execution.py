@@ -57,8 +57,8 @@ from mindroom.owner_run_options import (
     can_offer_goal_start,
     owner_run_invocation,
     owner_run_metadata,
-    resolve_owner_run,
     restore_owner_run,
+    resume_owner_run,
 )
 from mindroom.providers.login_notices import FallbackLoginCapture
 from mindroom.reply_scope import current_reply_event_id, current_span, current_span_stopped
@@ -203,7 +203,12 @@ def _approved_goal_start(
     return OwnerRun(OwnerRunOption.GOAL, invocation, objective=goal.strip()), call
 
 
-def _stamp_goal_start(owner: OwnerRun, call: ApprovalCall, record: AnyRunRecord) -> None:
+async def _stamp_goal_start(
+    continuation: ApprovalContinuation,
+    owner: OwnerRun,
+    call: ApprovalCall,
+    record: AnyRunRecord,
+) -> None:
     """Persist goal activation only with the successful native tool receipt."""
     if (
         record.parent_run_id is None
@@ -219,6 +224,23 @@ def _stamp_goal_start(owner: OwnerRun, call: ApprovalCall, record: AnyRunRecord)
             for tool in record.tools or ()
         )
     ):
+        if (span := current_span()) is not None:
+            assert owner.objective
+            assert continuation.requester_id
+            goal = await span.runtime.store.goals.start(
+                continuation.room_id,
+                continuation.thread_id,
+                owner_entity=continuation.entity_name,
+                owner_entity_kind="agent",
+                requester_id=continuation.requester_id,
+                objective=owner.objective,
+                invocation=owner.invocation,
+                reply_id=span.reply_id,
+            )
+            if goal is None:
+                msg = "Goal not started: the reply stopped or another goal is already open. Check /goal."
+                raise RuntimeError(msg)
+            owner = OwnerRun.project(owner.invocation, goal)
         record.metadata = owner_run_metadata(record.metadata, owner)
 
 
@@ -372,7 +394,7 @@ async def _continue_persisted_agent(  # noqa: C901, PLR0912, PLR0915 - settle th
     login_fallback = FallbackLoginCapture()
     cli_enabled = ctx.agent_mode == "minimal" and not tool_context.turn_restrictions.no_tools
     if proposal is not None:
-        storage = replace(storage, before_persist=partial(_stamp_goal_start, *proposal))
+        storage = replace(storage, before_persist=partial(_stamp_goal_start, continuation, *proposal))
     runner = ResumeRunner(
         build=build,
         config=config,
@@ -470,7 +492,7 @@ async def _continue_persisted_agent(  # noqa: C901, PLR0912, PLR0915 - settle th
         # call: nothing can resume it, so the resume fails naming that call, as a live turn does.
         raise pause_without_approval_error(response, entity_label="agent")
     owner = restore_owner_run(response)
-    goal_started = proposal is not None and owner == proposal[0]
+    goal_started = proposal is not None and owner is not None and owner.invocation == proposal[0].invocation
     stopped = reload_stop_text(controls)
     text = append_stream_text(collected.terminal_content, stopped, separate=True)
     attempt = CompletedAttempt(
@@ -778,7 +800,7 @@ class AgentApprovalExecution:
         if telemetry is not None:
             telemetry.model_name = model.model_name
             telemetry.observe(persisted)
-        owner_effects = resolve_owner_run(record=persisted)
+        owner_effects = await resume_owner_run(persisted)
         build = await asyncio.to_thread(
             create_agent,
             continuation.entity_name,

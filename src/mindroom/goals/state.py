@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Literal
 
-__all__ = ["MAX_OBJECTIVE", "Action", "Change", "Goal", "Outcome"]
+__all__ = ["MAX_OBJECTIVE", "Action", "Change", "Goal", "Outcome", "is_goal_cancellation"]
 
 MAX_OBJECTIVE = 4000
 
@@ -76,3 +76,14 @@ class Goal:
                 new = replace(new, consecutive_empty_replies=count)
                 return replace(new, status="paused", reason="empty_replies") if count >= 2 else new
         return None
+
+
+def is_goal_cancellation(text: str) -> bool:
+    """Only whole, unambiguous cancellation messages, never substrings or task edits."""
+    return text.strip().casefold().rstrip(".!") in {
+        "stop",
+        "cancel goal",
+        "cancel the goal",
+        "stop the goal",
+        "never mind",
+    }

@@ -547,6 +547,7 @@ def _end(record: AnyRunRecord, messages: Sequence[Message], started: float, stat
         message.for_history()
         for message in messages
         if not message.from_history
+        and not message.ephemeral
         and (
             not message.is_turn_context
             or not stopped

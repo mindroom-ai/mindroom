@@ -55,6 +55,7 @@ from mindroom.matrix_content_keys import (
     SCHEDULED_HISTORY_LIMIT_KEY,
     SCHEDULED_MODEL_KEY,
     SILENT_SCHEDULE_RUN_CONTENT_KEY,
+    TRIGGER_HEALTH_KEY,
 )
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_admission import ResponseAdmissionRefusedError
@@ -1413,6 +1414,7 @@ class TurnDispatcher:
                 member_display_names=room_member_display_names(room),
                 prompt=prompt,
                 disposition=None if too_large else handled_turn.disposition_for(),
+                trigger_health=TRIGGER_HEALTH_KEY in event.source.get("content", {}),
                 sources=ResponseSources(
                     pending_event_ids=tuple(
                         dict.fromkeys((event.event_id, *handled_turn.source_event_ids)),
