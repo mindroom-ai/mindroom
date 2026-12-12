@@ -8,7 +8,7 @@ only; with multiple rows it fails with `computer_required` and lists choices.
 ## Roster and writes
 
 The primary's `desktop` credential retains `REQUESTER_AGENT` placement under
-`primary_runtime_scoped_credentials/`. The v2 document has `v: 2`,
+`private_oauth/`. The v2 document has `v: 2`,
 `legacy_untargeted_ok`, and `devices`. Each row contains the exact Matrix user
 ID, device ID, pinned Ed25519 key, an opaque `pairing_ref`, and pairing/update
 timestamps (milliseconds). Display label, hostname, platform, and a timeout
@@ -50,14 +50,17 @@ An empty tombstone, unreadable or invalid document, or failed scoped selection n
 Desktop and desktop-Browser replies identify the chosen computer with the
 canonical selector, and recovery calls use that same selector. Shell reports it
 in metadata and errors, not in the stdout/stderr streams or saved output bytes.
+In V1, Matrix-level timed approval grants are intentionally unavailable for paired-computer calls (`desktop_read`, `desktop_control`, `run_desktop_shell`, and desktop-targeted `browser_*`).
+This prevents a timed grant from carrying over to a different computer or a rotated pairing.
+Local per-controller shell approvals on each paired Mac are unchanged.
+
 Sequence streams are independent for each exact Matrix pin.
 A managed Desktop shell job records the selected pairing generation before sending its first request, so removing or replacing that computer cancels its work without affecting jobs on other computers.
 
 ## Olm compatibility
 
 `setup_offer.v1` adds `multi_computer: true`. `pairing_claim.v1` (payload v2)
-accepts optional hostname, platform, and label (and the helper can include its
-local display name). `pairing_confirm.v1` adds a
+accepts optional hostname, platform, and label. `pairing_confirm.v1` adds a
 user-chosen alias and fallback device metadata for older helpers. All other
 pairing fields, token binding, sender authentication, and replies are unchanged.
 The requester-scoped RPCs are:
@@ -70,5 +73,6 @@ The requester-scoped RPCs are:
 
 A legacy client may use untargeted `disconnect_request.v1` while the scope has a single pairing and `legacy_untargeted_ok` is true.
 Re-pairing the same Matrix user ID and device ID in place preserves that flag so deployed clients can still disconnect until they support `disconnect_request.v2`.
-Adding a second computer, replacing it with a different identity, or removing any device disables untargeted disconnect permanently.
-Removing the last device leaves an empty v2 tombstone with the flag false: the tool and revocation admission see **no pairing**, and re-pairing cannot restore untargeted disconnect.
+Adding a second computer, replacing it with a different identity, or removing any device disables untargeted disconnect for the remaining roster.
+Removing the last device leaves an empty v2 tombstone with the flag false: the tool and revocation admission see **no pairing**.
+An untargeted disconnect of an empty roster succeeds without changing it, and the first pairing onto an empty roster enables untargeted disconnect again.

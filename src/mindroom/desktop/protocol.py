@@ -903,14 +903,10 @@ class DesktopPairingClaim:
 
     token: str
     metadata: DesktopPairingMetadata = DesktopPairingMetadata()
-    computer_name: str | None = None
 
     def to_content(self) -> dict[str, object]:
         """Serialize one pairing claim without duplicating device identity fields."""
-        content = {"v": _DESKTOP_PROTOCOL_VERSION, "token": self.token, **self.metadata.to_content()}
-        if self.computer_name is not None:
-            content["computer_name"] = self.computer_name
-        return content
+        return {"v": _DESKTOP_PROTOCOL_VERSION, "token": self.token, **self.metadata.to_content()}
 
     @classmethod
     def from_content(cls, raw: object) -> DesktopPairingClaim:
@@ -920,7 +916,6 @@ class DesktopPairingClaim:
         return cls(
             token=_bounded_str(content, "token", "pairing claim", max_length=256),
             metadata=DesktopPairingMetadata.from_content(content),
-            computer_name=desktop_metadata_text(content.get("computer_name"), "computer_name"),
         )
 
 

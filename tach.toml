@@ -2225,6 +2225,7 @@ visibility = [
     "mindroom.slack.integration",
     "mindroom.slack.oauth",
     "mindroom.thread_workflow",
+    "mindroom.tool_approval_grants",
     "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.settings",
     "mindroom.tool_system.toolkit_builder",
@@ -21621,9 +21622,14 @@ depends_on = ["mindroom.logging_config"]
 path = "mindroom.tool_approval_grants"
 depends_on = [
     "mindroom.browser.call_limit",
+    "mindroom.config.authored_overrides",
+    "mindroom.config.models",
     "mindroom.config.tool_aliases",
+    "mindroom.credentials.manager",
     "mindroom.mcp.config",
     "mindroom.reactive_triggers.authoring",
+    "mindroom.tool_system.placement",
+    "mindroom.tool_system.worker_routing",
 ]
 
 [[modules]]

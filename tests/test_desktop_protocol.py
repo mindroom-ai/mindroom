@@ -862,7 +862,10 @@ async def test_gui_control_action_contract_matches_across_standalone_batch_and_h
 def test_pairing_metadata_is_additive_and_sanitized() -> None:
     """Old payloads still parse; new optional display strings are bounded and cannot carry control characters."""
     old = DesktopPairingClaim("code").to_content()
-    claim = DesktopPairingClaim.from_content({**old, "hostname": " mac.local ", "platform": "darwin", "label": "Desk"})
+    claim = DesktopPairingClaim.from_content(
+        {**old, "hostname": " mac.local ", "platform": "darwin", "label": "Desk", "computer_name": "unused"},
+    )
+    assert "computer_name" not in claim.to_content()
     assert claim.metadata == DesktopPairingMetadata(label="Desk", hostname="mac.local", platform="darwin")
     for invalid in ("a\nb", "a" * 256, 1, "  "):
         with pytest.raises(DesktopProtocolError, match="hostname"):

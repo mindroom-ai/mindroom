@@ -75,7 +75,7 @@ async def _run_pairing_claim(
     """Retry one claim until its pinned controller authenticates and acknowledges it."""
     device = native_computer_metadata()
     metadata = DesktopPairingMetadata.from_content({**device, "label": label})
-    claim = DesktopPairingClaim(code, metadata, computer_name=device["computer_name"])
+    claim = DesktopPairingClaim(code, metadata)
     verification = desktop_pairing_verification(code, client_ed25519_fingerprint(client))
     received = asyncio.Event()
     accepted = asyncio.Event() if source is not None else received

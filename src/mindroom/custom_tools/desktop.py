@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 import time
 from collections import defaultdict
@@ -545,7 +544,7 @@ class DesktopTools(Toolkit):
                 settle_ms=resolved_settle_ms,
                 timeout_seconds=transport_timeout,
             )
-            result = await _tool_result_from_response(
+            return await _tool_result_from_response(
                 action,
                 client=context.client,
                 response=response,
@@ -559,25 +558,16 @@ class DesktopTools(Toolkit):
                 notice=notice,
             )
         except DesktopRequestError as exc:
-            result = ToolValue(
-                content=custom_tool_payload(
-                    "desktop",
-                    "error",
-                    action=action,
-                    message=f"{exc} Recover with {row.recovery_call(exc.request_id)}."
-                    if exc.request_id is not None
-                    else str(exc),
-                    request_id=exc.request_id,
-                    action_outcome=exc.action_outcome,
-                    recovery_action="request_status" if exc.request_id is not None else None,
-                ),
+            return _error_result(
+                action,
+                f"{exc} Recover with {row.recovery_call(exc.request_id)}." if exc.request_id is not None else str(exc),
+                computer=row.receipt(),
+                request_id=exc.request_id,
+                action_outcome=exc.action_outcome,
+                recovery_action="request_status" if exc.request_id is not None else None,
             )
         except (DesktopMediaError, DesktopProtocolError, OlmToDeviceError, ValueError) as exc:
-            result = _error_result(action, str(exc))
-        return replace(
-            result,
-            content=json.dumps({**json.loads(result.content), "computer": row.receipt()}, sort_keys=True),
-        )
+            return _error_result(action, str(exc), computer=row.receipt())
 
     @tool
     async def run_desktop_shell(
@@ -919,6 +909,7 @@ def _downgrade_notice(downgraded_flags: tuple[str, ...], *, helper_version: str 
 def _failed_response_error(
     action: str,
     response: DesktopResponse,
+    computer: dict[str, object],
     *,
     requested_mode: DesktopObservationMode,
     requested_settle_ms: int | None,
@@ -938,6 +929,7 @@ def _failed_response_error(
                 action,
                 f"The paired desktop helper is an older version that does not support action={action!r}. "
                 f"No action was executed; {fallback_hint} or update the desktop helper.",
+                computer=computer,
             )
         legacy_option: str | None = None
         if requested_mode == "none" and error == "Desktop observation must be tree, screenshot, or both.":
@@ -953,31 +945,30 @@ def _failed_response_error(
                 action,
                 f"The paired desktop helper is an older version that does not support {legacy_option}. "
                 f"No action was executed; retry without {legacy_option} or update the desktop helper.",
+                computer=computer,
             )
     if response.result.get("interrupted_by_user") is True:
-        return ToolValue(
-            content=custom_tool_payload(
-                "desktop",
-                "error",
-                action=action,
-                message=error or "Control interrupted by user pressing Esc — re-observe before asking to resume",
-                interrupted_by_user=True,
-                requires_requery=bool(response.result.get("requires_requery", True)),
-                **{
-                    key: response.result[key]
-                    for key in ("action_outcome", "completed_steps", "total_steps")
-                    if key in response.result
-                },
-            ),
+        return _error_result(
+            action,
+            error or "Control interrupted by user pressing Esc — re-observe before asking to resume",
+            computer=computer,
+            interrupted_by_user=True,
+            requires_requery=bool(response.result.get("requires_requery", True)),
+            **{
+                key: response.result[key]
+                for key in ("action_outcome", "completed_steps", "total_steps")
+                if key in response.result
+            },
         )
     if response.result.get("refusal_reason") == "blocking_sheet":
         return _error_result(
             action,
             error or "A blocking sheet prevented input. Request get_app_state before acting.",
+            computer=computer,
             refusal_reason="blocking_sheet",
             action_outcome="not_sent",
         )
-    return _error_result(action, error or "Desktop device rejected the request.")
+    return _error_result(action, error or "Desktop device rejected the request.", computer=computer)
 
 
 async def _tool_result_from_response(
@@ -994,30 +985,33 @@ async def _tool_result_from_response(
     requested_parameters: dict[str, object] | None = None,
     notice: str | None = None,
 ) -> ToolValue:
+    receipt = computer.receipt()
     if not response.ok:
         return _failed_response_error(
             action,
             response,
+            computer=receipt,
             requested_mode=requested_mode,
             requested_settle_ms=requested_settle_ms,
             requested_parameters=requested_parameters,
         )
-    if action == "request_status" or action in _LOCAL_ACTIONS:
-        return (
-            await _receipt_result(client, response.result, timeout_seconds=timeout_seconds, computer=computer)
-            if action == "request_status"
-            else _ok_result(action, response.result)
+    if action == "request_status":
+        return await _receipt_result(
+            client,
+            response.result,
+            timeout_seconds=timeout_seconds,
+            computer=computer,
+            receipt=receipt,
         )
+    if action in _LOCAL_ACTIONS:
+        return _ok_result(action, response.result, computer=receipt)
     outcome = response.result.get("action_outcome")
     is_partial = isinstance(outcome, str) and outcome in {"partial", "unknown"}
-    fields: dict[str, object] = {"action": action, "result": response.result}
-    if notice is not None:
-        fields["notice"] = notice
     if response.screenshot is None:
         return _result_without_screenshot(
             action,
             response=response,
-            content=custom_tool_payload("desktop", "ok", **fields),
+            computer=receipt,
             is_partial=is_partial,
             requested_mode=requested_mode,
             notice=notice,
@@ -1032,12 +1026,16 @@ async def _tool_result_from_response(
         return _screenshot_decryption_error_result(
             action,
             exc,
+            computer=receipt,
             result=response.result,
             is_partial=is_partial,
             notice=notice,
         )
     image = Image(content=image_bytes, mime_type=response.screenshot.mime_type)
     partial = is_partial or _app_state_omitted(action, response.result)
+    fields: dict[str, object] = {"action": action, "result": response.result, "computer": receipt}
+    if notice is not None:
+        fields["notice"] = notice
     if partial:
         fields["message"] = _partial_warning(response.result)
     if return_attachment:
@@ -1066,6 +1064,7 @@ def _screenshot_decryption_error_result(
     action: str,
     exc: DesktopMediaError,
     *,
+    computer: dict[str, object],
     result: dict[str, object],
     is_partial: bool,
     notice: str | None = None,
@@ -1074,6 +1073,7 @@ def _screenshot_decryption_error_result(
     if _app_state_omitted(action, result):
         return _partial_result(
             action,
+            computer=computer,
             result=partial_payload,
             message=f"{_partial_warning(result)} The screenshot could not be decrypted; request get_app_state again before acting.",
             notice=notice,
@@ -1081,6 +1081,7 @@ def _screenshot_decryption_error_result(
     if action in {"get_app_state", "wait_for"}:
         return _partial_result(
             action,
+            computer=computer,
             result=partial_payload,
             message=(
                 "Accessibility state was returned, but its app screenshot could not be decrypted; "
@@ -1103,20 +1104,20 @@ def _screenshot_decryption_error_result(
             f"do not repeat the action automatically. {follow_up}"
         )
     )
-    return _partial_result(action, result=partial_payload, message=message, notice=notice)
+    return _partial_result(action, computer=computer, result=partial_payload, message=message, notice=notice)
 
 
 def _result_without_screenshot(
     action: str,
     *,
     response: DesktopResponse,
-    content: str,
+    computer: dict[str, object],
     is_partial: bool,
     requested_mode: DesktopObservationMode = "both",
     notice: str | None = None,
 ) -> ToolValue:
     if action in {"status", "list_apps"}:
-        return ToolValue(content=content)
+        return _ok_result(action, response.result, computer=computer, notice=notice)
     observation = response.result.get("observation")
     if (
         requested_mode == "none"
@@ -1126,16 +1127,17 @@ def _result_without_screenshot(
         and "warning" not in response.result
         and "state" not in response.result
     ):
-        return ToolValue(content=content)
+        return _ok_result(action, response.result, computer=computer, notice=notice)
     if (
         observation == {"mode": "tree"}
         and isinstance(response.result.get("state"), dict)
         and "warning" not in response.result
     ):
-        return ToolValue(content=content)
+        return _ok_result(action, response.result, computer=computer, notice=notice)
     if action in {"get_app_state", "wait_for"} and isinstance(response.result.get("warning"), str):
         return _partial_result(
             action,
+            computer=computer,
             result=response.result,
             message=_partial_warning(response.result),
             notice=notice,
@@ -1144,11 +1146,12 @@ def _result_without_screenshot(
     if action in DESKTOP_CONTROL_ACTIONS and action_may_have_run:
         return _partial_result(
             action,
+            computer=computer,
             result=response.result,
             message=_partial_warning(response.result),
             notice=notice,
         )
-    return _error_result(action, "Desktop response did not include the required app screenshot.")
+    return _error_result(action, "Desktop response did not include the required app screenshot.", computer=computer)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1519,6 +1522,7 @@ def _partial_warning(result: dict[str, object]) -> str:
 def _partial_result(
     action: str,
     *,
+    computer: dict[str, object],
     result: dict[str, object],
     message: str,
     images: tuple[Image, ...] = (),
@@ -1530,6 +1534,7 @@ def _partial_result(
             "desktop",
             "partial",
             action=action,
+            computer=computer,
             result=result,
             message=message,
             **notice_fields,
@@ -1544,12 +1549,13 @@ async def _receipt_result(
     *,
     timeout_seconds: float,
     computer: DesktopComputer,
+    receipt: dict[str, object],
 ) -> ToolValue:
     """Expand shell output and screenshots inside a recovered reply without leaking encrypted media keys."""
     raw_response = result.get("response")
     recorded = DesktopResponse.from_content(raw_response) if raw_response is not None else None
     if recorded is None:
-        return _ok_result("request_status", result)
+        return _ok_result("request_status", result, computer=receipt)
 
     def sanitized(shown_result: dict[str, object]) -> dict[str, object]:
         response_content = {key: value for key, value in recorded.to_content().items() if key != "screenshot"}
@@ -1564,6 +1570,7 @@ async def _receipt_result(
         except (DesktopMediaError, DesktopProtocolError):
             return _partial_result(
                 "request_status",
+                computer=receipt,
                 result=sanitized(recorded.result),
                 message=(
                     "The recorded reply was found, but its full output could not be downloaded. "
@@ -1572,7 +1579,7 @@ async def _receipt_result(
             )
     sanitized_result = sanitized(shown)
     if recorded.screenshot is None:
-        return _ok_result("request_status", sanitized_result)
+        return _ok_result("request_status", sanitized_result, computer=receipt)
     try:
         image_bytes = await download_encrypted_screenshot(
             client,
@@ -1588,6 +1595,7 @@ async def _receipt_result(
         )
         return _partial_result(
             "request_status",
+            computer=receipt,
             result=sanitized(partial_shown),
             message=(
                 f"The recorded reply was found, but its screenshot could not be downloaded or decrypted. {guidance}"
@@ -1597,12 +1605,19 @@ async def _receipt_result(
     if _app_state_omitted(shown.get("action"), shown):
         return _partial_result(
             "request_status",
+            computer=receipt,
             result=sanitized_result,
             message=_partial_warning(shown),
             images=images,
         )
     return ToolValue(
-        content=custom_tool_payload("desktop", "ok", action="request_status", result=sanitized_result),
+        content=custom_tool_payload(
+            "desktop",
+            "ok",
+            action="request_status",
+            computer=receipt,
+            result=sanitized_result,
+        ),
         images=images,
     )
 
@@ -1647,8 +1662,17 @@ def _without_attachment(result: dict[str, object]) -> dict[str, object]:
     return {key: value for key, value in result.items() if key not in {"output_attachment", "stderr_attachment"}}
 
 
-def _ok_result(action: str, result: dict[str, object]) -> ToolValue:
-    return ToolValue(content=custom_tool_payload("desktop", "ok", action=action, result=result))
+def _ok_result(
+    action: str,
+    result: dict[str, object],
+    *,
+    computer: dict[str, object],
+    notice: str | None = None,
+) -> ToolValue:
+    notice_fields: dict[str, object] = {"notice": notice} if notice is not None else {}
+    return ToolValue(
+        content=custom_tool_payload("desktop", "ok", action=action, result=result, computer=computer, **notice_fields),
+    )
 
 
 __all__ = ["DesktopTools", "desktop_configuration_for_scope", "desktop_credential_scope"]

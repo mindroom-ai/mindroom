@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from threading import Barrier
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -13,12 +14,14 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from mindroom.config.main import Config
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.credentials.manager import (
     _ENCRYPTED_CREDENTIALS_MAGIC,
     CredentialsManager,
     CredentialsUnreadableError,
     get_runtime_credentials_manager,
+    get_runtime_shared_credentials_manager,
 )
 from mindroom.custom_tools.browser import BrowserTools
 from mindroom.custom_tools.desktop import DesktopTools
@@ -214,8 +217,8 @@ def _claim(
     return pending.token, desktop_pairing_verification(pending.token, key)
 
 
-def test_roster_mutations_preserve_identity_metadata_and_revoke_legacy_disconnect(tmp_path: Path) -> None:
-    """Rename lazily upgrades; re-pair rotates a ref without losing the alias; tombstones stay revoked after re-pair."""
+def test_roster_mutations_preserve_identity_metadata_and_restore_legacy_disconnect(tmp_path: Path) -> None:
+    """Rename lazily upgrades; re-pair rotates the ref and restores v1 compatibility on an empty roster."""
     paths = test_runtime_paths(tmp_path)
     manager = get_runtime_credentials_manager(paths)
     seed_desktop_document(manager, {**_FLAT, "timeout_seconds": 42}, **_SCOPE)
@@ -257,10 +260,11 @@ def test_roster_mutations_preserve_identity_metadata_and_revoke_legacy_disconnec
     assert load_desktop_credentials(manager, **_SCOPE) == _TOMBSTONE
     token, verification = _claim(paths, "TWO", "other-key")
     pair_desktop_computer(paths, **_SCOPE, token=token, verification=verification)
-    with pytest.raises(DesktopComputerError, match="targeted disconnect"):
-        mutate_desktop_computer(manager, **_SCOPE, target=None)
-    (survivor,) = desktop_configuration_state(load_desktop_credentials(manager, **_SCOPE)).devices
-    assert survivor.pin.device_id == "TWO"
+    state = desktop_configuration_state(load_desktop_credentials(manager, **_SCOPE))
+    assert [row.pin.device_id for row in state.devices] == ["TWO"]
+    assert state.legacy_untargeted_ok
+    mutate_desktop_computer(manager, **_SCOPE, target=None)
+    assert load_desktop_credentials(manager, **_SCOPE) == _TOMBSTONE
 
 
 @pytest.mark.parametrize("replace_device", [False, True], ids=["add", "replace"])
@@ -517,18 +521,94 @@ def test_computer_targeted_tools_do_not_offer_timed_grants(
 
 
 @pytest.mark.parametrize(("tool_name", "action"), [("browser_read", "tabs"), ("browser_control", "open")])
-def test_browser_timed_grants_require_explicit_host(tmp_path: Path, tool_name: str, action: str) -> None:
-    """A browser call without a target may use a desktop default set outside the authored config."""
-    config = validate_config_with_runtime({"defaults": {"tools": ["browser"]}}, test_runtime_paths(tmp_path))
+def test_browser_timed_grants_use_host_default(tmp_path: Path, tool_name: str, action: str) -> None:
+    """A host-only Browser offer can omit target and still get an action-scoped timed grant."""
+    paths = test_runtime_paths(tmp_path)
+    config = validate_config_with_runtime({"defaults": {"tools": ["browser"]}}, paths)
     registry = builtin_tool_registry()
 
     def operation(**routing: object) -> ApprovalOperation | None:
         return grant_operation(config, tool_name, {"action": action, **routing}, tools=registry, toolkit_name="browser")
 
-    assert operation() is None
-    assert operation(target=None) is None
-    assert operation(target="host", computer="Office") is None
     host = operation(target="host")
     assert isinstance(host, ApprovalOperation)
     assert (host.mcp_server_id, host.mcp_tool_name) == ("browser", action)
-    assert operation(target=" HOST ", computer=None) == host
+    assert operation() == operation(target=None) == operation(target=" HOST ", computer=None) == host
+    assert operation(target="host", computer="Office") is None
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        {"defaults": {"tools": [{"browser": {"default_target": "desktop"}}]}},
+        {"agents": {"computer": {"display_name": "Computer", "tools": [{"browser": {"default_target": "desktop"}}]}}},
+        {
+            "personal_agents": {
+                "mind": {"agent": {"display_name": "Mind", "tools": [{"browser": {"default_target": "desktop"}}]}},
+            },
+        },
+        {
+            "personal_agents": {
+                "mind": {
+                    "agent": {"display_name": "Mind"},
+                    "users": {_USER: {"tools": [{"browser": {"default_target": "desktop"}}]}},
+                },
+            },
+        },
+    ],
+    ids=["defaults", "agent", "personal-template", "personal-user"],
+)
+def test_browser_timed_grants_reject_authored_desktop_default(raw: dict[str, object]) -> None:
+    """An omitted target cannot receive a grant when YAML can route the call to a desktop."""
+    config = Config.model_validate(raw)
+    assert grant_operation(config, "browser_read", {"action": "tabs"}) is None
+    assert isinstance(grant_operation(config, "browser_read", {"action": "tabs", "target": "host"}), ApprovalOperation)
+
+
+@pytest.mark.parametrize("placement", ["global", "shared", "agent", "user", "user_agent"])
+@pytest.mark.parametrize("unreadable", [False, True], ids=["desktop-default", "unreadable"])
+def test_browser_timed_grants_check_dashboard_default(tmp_path: Path, placement: str, *, unreadable: bool) -> None:
+    """Dashboard settings can route an omitted target to a desktop without an authored config change."""
+    paths = test_runtime_paths(tmp_path)
+    paths = replace(
+        paths,
+        process_env={**paths.process_env, "MINDROOM_SHARED_CREDENTIALS_PATH": str(tmp_path / "shared")},
+    )
+    scope = {"agent": "shared", "user": "user", "user_agent": "user_agent"}.get(placement)
+    agent = {"display_name": "Computer", "tools": ["browser"], **({"worker_scope": scope} if scope else {})}
+    config = validate_config_with_runtime(
+        {"models": {"default": {"provider": "openai", "id": "test-model"}}, "agents": {"computer": agent}},
+        paths,
+    )
+    manager = get_runtime_credentials_manager(paths)
+    if placement == "shared":
+        store = get_runtime_shared_credentials_manager(paths)
+        assert store.base_path != manager.base_path
+    elif placement == "agent":
+        store = manager.for_primary_runtime_agent_scope("computer")
+    elif placement in {"user", "user_agent"}:
+        store = manager.for_primary_runtime_scope(_USER, "computer" if placement == "user_agent" else None)
+    else:
+        store = manager
+    store.save_credentials("browser", {"default_target": "host"})
+    registry = builtin_tool_registry()
+
+    def operation(**routing: object) -> ApprovalOperation | None:
+        return grant_operation(
+            config,
+            "browser_read",
+            {"action": "tabs", **routing},
+            tools=registry,
+            toolkit_name="browser",
+            runtime_paths=paths,
+            **_SCOPE,
+        )
+
+    host = operation()
+    assert isinstance(host, ApprovalOperation)
+    if unreadable:
+        store.get_credentials_path("browser").write_text("not JSON")
+    else:
+        store.save_credentials("browser", {"default_target": "desktop"})
+    assert operation() is None
+    assert operation(target="host") == host

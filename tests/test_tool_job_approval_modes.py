@@ -27,6 +27,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig
+from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.custom_tools.egress_credentials import EgressCredentialsTools
 from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
@@ -1579,12 +1580,24 @@ def test_service_edit_keeps_separate_operator_policy_approval_in_the_reply(tmp_p
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("browser_default", [None, "host", "desktop"])
 async def test_job_cards_offer_timed_approval_only_for_calls_the_policy_gated(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    browser_default: str | None,
 ) -> None:
-    """As on a paused reply, a background child's call that asked for confirmation itself is approved only once."""
-    config = Config(tool_approval=ToolApprovalConfig(default="require_approval"))
+    """Like a paused reply, a job cannot offer timed approval for native confirmation or Desktop calls."""
+    config = Config(
+        tool_approval=ToolApprovalConfig(default="require_approval"),
+        agents={"child": AgentConfig(display_name="Child", worker_scope="user_agent", tools=["browser"])},
+    )
+    owner = job_owner()
+    paths = _runtime_paths(tmp_path)
+    if browser_default is not None:
+        assert owner.requester_id is not None
+        store = get_runtime_credentials_manager(paths).for_primary_runtime_scope(owner.requester_id, "child")
+        store.save_credentials("browser", {"default_target": browser_default})
+    tool_name, toolkit_name = ("write_report", "reports") if browser_default is None else ("browser_read", "browser")
     runtime = await tool_job_runtime(tmp_path)
     cards = _Cards(asyncio.get_running_loop().create_future(), runtime.journal)
     cards.decision.set_result(BackgroundApprovalDecision("approved", None))
@@ -1592,8 +1605,8 @@ async def test_job_cards_offer_timed_approval_only_for_calls_the_policy_gated(
     tools = [
         ToolExecution(
             tool_call_id=call_id,
-            tool_name="write_report",
-            tool_args={"title": call_id},
+            tool_name=tool_name,
+            tool_args={"title": call_id} if browser_default is None else {"action": "tabs"},
             requires_confirmation=True,
             approval_type=approval_type,
         )
@@ -1606,14 +1619,13 @@ async def test_job_cards_offer_timed_approval_only_for_calls_the_policy_gated(
     calls = [
         ApprovalCall(
             tool_call_id=str(tool.tool_call_id),
-            tool_name="write_report",
+            tool_name=tool_name,
             invoking_agent="child",
-            toolkit_name="reports",
+            toolkit_name=toolkit_name,
             expires_at_ns=time.time_ns() + 60_000_000_000,
         )
         for tool in tools
     ]
-    owner = job_owner()
     decided: list[tuple[bool, str | None]] = []
 
     async def operation() -> BackgroundOutcome:
@@ -1625,7 +1637,7 @@ async def test_job_cards_offer_timed_approval_only_for_calls_the_policy_gated(
                 calls,
                 owner=owner,
                 config=config,
-                runtime_paths=_runtime_paths(tmp_path),
+                runtime_paths=paths,
                 response_event_id=None,
             ),
         )
@@ -1637,9 +1649,14 @@ async def test_job_cards_offer_timed_approval_only_for_calls_the_policy_gated(
     finally:
         await runtime.shutdown()
     assert decided == [(True, None)] * 3
-    assert cards.grants == [
-        ("parent", grant_operation(config, "write_report", {"title": "policy"})),
-        ("parent", None),
-        ("parent", None),
-    ]
+    (entity, grant), *one_call_only = cards.grants
+    assert entity == "parent"
+    assert one_call_only == [("parent", None), ("parent", None)]
+    if browser_default == "desktop":
+        assert grant is None
+    elif browser_default == "host":
+        assert grant is not None
+        assert (grant.mcp_server_id, grant.mcp_tool_name) == ("browser", "tabs")
+    else:
+        assert grant == grant_operation(config, "write_report", {"title": "policy"})
     assert cards.explicit_confirmations == [False, False, True]

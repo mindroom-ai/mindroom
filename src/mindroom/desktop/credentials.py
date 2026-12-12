@@ -123,8 +123,8 @@ def pair_desktop_computer(
             alias = DesktopPairingMetadata.from_content(metadata.to_content()) if metadata else DesktopPairingMetadata()
             devices, row = _upsert_desktop_computer(state, pending, alias)
         # The token is now consumed. If file publication fails, a new setup code is required.
-        # A true legacy flag implies one row. Refreshing its pin does not change its identity.
-        legacy = state.never_paired or (state.legacy_untargeted_ok and state.devices[0].identity == row.identity)
+        # An empty roster can start a new legacy cycle. Refreshing the sole legacy row preserves its identity.
+        legacy = not state.devices or (state.legacy_untargeted_ok and state.devices[0].identity == row.identity)
         _write_roster(store, devices, legacy=legacy)
         return row
 
@@ -188,6 +188,8 @@ def mutate_desktop_computer(
     ):
         devices = list(state.devices)
         if target is None and not update_label:
+            if not devices:
+                return
             if not state.legacy_untargeted_ok or len(devices) > 1:
                 msg = "Use targeted disconnect (disconnect_request.v2 or /desktop disconnect --computer <selector>)."
                 code = "computer_required"

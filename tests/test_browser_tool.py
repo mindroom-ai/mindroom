@@ -1190,7 +1190,14 @@ def test_desktop_browser_failure_reports_only_safe_recovery_details(
     result.update(expected, status="error" if case == "batch" else "ok", kind="batch" if is_batch else "start")
     if progress:
         result["failedStep"] = {"index": completed, "kind": "click", "error": "private fixture"}
-    failure = _desktop_browser_failure(result, is_act_batch=is_batch, wire_ok=case not in {"wire-error", "escape"})
+    computer = {"selector": "pair:ref", "device_id": "DESKTOP"}
+    failure = _desktop_browser_failure(
+        result,
+        is_act_batch=is_batch,
+        wire_ok=case not in {"wire-error", "escape"},
+        computer=computer,
+        selector="pair:ref",
+    )
     assert failure is not None
     assert failure.is_error
     assert not failure.counts_as_tool_failure
@@ -1199,6 +1206,8 @@ def test_desktop_browser_failure_reports_only_safe_recovery_details(
     warning = payload.pop("warning")
     assert detail in warning
     assert "snapshot" in warning
+    assert warning.endswith('Use computer="pair:ref" for follow-up reads.')
+    assert payload.pop("computer") == computer
     if is_batch:
         assert "Do not retry the batch" in warning
         assert "snapshot(diff=False) with the original targetId" in warning
@@ -1233,11 +1242,14 @@ def test_desktop_browser_batch_failure_keeps_only_valid_progress(
         },
         is_act_batch=True,
         wire_ok=True,
+        computer={"selector": "pair:ref"},
+        selector="pair:ref",
     )
     assert failure is not None
     payload = json.loads(failure.content)
     assert payload.pop("action_outcome") == "unknown"
     assert payload.pop("warning")
+    assert payload.pop("computer") == {"selector": "pair:ref"}
     assert payload == ({} if safe is None else {"completedSteps": 1, "totalSteps": 3, "failedStep": safe})
 
 

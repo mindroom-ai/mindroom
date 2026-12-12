@@ -1089,13 +1089,18 @@ class CredentialLayers:
     # Why saves and deletes are refused when there is no store.
     refusal: str
 
-    def load(self, service: str) -> dict[str, Any] | None:
+    def load(self, service: str, *, saved_only: bool = False) -> dict[str, Any] | None:
         """Return the service's document: the store's fields over the shared layer's."""
-        shared = self.shared.load_credentials(service) if self.shared is not None else None
+
+        def read(manager: CredentialsManager | None) -> dict[str, Any] | None:
+            if manager is None:
+                return None
+            return manager.read_saved_credentials(service) if saved_only else manager.load_credentials(service)
+
+        shared = read(self.shared)
         if self.granted_only:
             shared = _grantable_document(shared)
-        own = self.store.load_credentials(service) if self.store is not None else None
-        return _merge_credential_layers(shared, own)
+        return _merge_credential_layers(shared, read(self.store))
 
     def writable_store(self) -> CredentialsManager:
         """Return the store saves and deletes go to, refusing a target that has none."""
@@ -1202,15 +1207,19 @@ def load_scoped_credentials(
     worker_target: ResolvedWorkerTarget | None,
     allowed_shared_services: frozenset[str] | None = None,
     primary_built_tool: bool = False,
+    saved_only: bool = False,
 ) -> dict[str, Any] | None:
-    """Load the service's scoped store over its permitted shared layer."""
+    """Load the service's scoped store over its permitted shared layer.
+
+    ``saved_only`` ignores environment declarations and raises if a saved document is unreadable.
+    """
     return credential_layers(
         service,
         credentials_manager=credentials_manager,
         worker_target=worker_target,
         allowed_shared_services=allowed_shared_services,
         primary_built_tool=primary_built_tool,
-    ).load(service)
+    ).load(service, saved_only=saved_only)
 
 
 def save_scoped_credentials(

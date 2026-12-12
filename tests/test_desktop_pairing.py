@@ -1176,6 +1176,52 @@ async def test_olm_pairing_confirm_rejects_mismatched_device_key_or_verification
 
 
 @pytest.mark.asyncio
+async def test_olm_legacy_disconnect_survives_repairing_an_empty_roster(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Deployed Chat can disconnect, pair again, and disconnect again using its v1 RPC."""
+    paths = test_runtime_paths(tmp_path)
+    user = "@alice:example.org"
+    devices = {user: {"CHAT1": _olm_device("chat1-key"), "HELPER1": _olm_device("helper1-key")}}
+    receiver, sent = _olm_receiver(paths, monkeypatch, devices=devices)
+    manager = get_runtime_credentials_manager(paths)
+
+    for attempt in range(2):
+        offer, verification = await _start_and_claim_olm_pairing(receiver, sent)
+        assert offer.code is not None
+        confirm = DesktopPairingConfirm(
+            f"confirm-round-{attempt:05}",
+            offer.code,
+            verification,
+            "HELPER1",
+            "helper1-key",
+        )
+        await receiver.on_event(
+            _olm_event(
+                sender=user,
+                device_id="CHAT1",
+                ed25519="chat1-key",
+                event_type=DESKTOP_PAIRING_CONFIRM_EVENT_TYPE,
+                content=confirm.to_content(),
+            ),
+        )
+        assert DesktopPairingConfirmed.from_content(sent.pop()[2]).ok
+        disconnect = DesktopDisconnectRequest(f"disconnect-round-{attempt:05}", "computer")
+        await receiver.on_event(
+            _olm_event(
+                sender=user,
+                device_id="CHAT1",
+                ed25519="chat1-key",
+                event_type=DESKTOP_DISCONNECT_REQUEST_EVENT_TYPE,
+                content=disconnect.to_content(),
+            ),
+        )
+        assert DesktopDisconnectConfirmed.from_content(sent.pop()[2]).ok
+        assert load_desktop_credentials(manager, requester_id=user, agent_name="computer") == _TOMBSTONE
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("generated", [False, True], ids=["static", "former-owner"])
 async def test_olm_disconnect_writes_tombstone(
     tmp_path: Path,
@@ -2446,12 +2492,10 @@ async def test_olm_roster_rpcs_are_exact_scoped_and_revoke_legacy_disconnect(
         assert DesktopRosterResult.from_content(failure, version=2).code == "computer_not_found"
 
     legacy = DesktopDisconnectRequest(nonce, "computer").to_content()
-    for remaining in (2, 1, 0):
+    for remaining in (2, 1):
         _, refused = await call(DESKTOP_DISCONNECT_REQUEST_EVENT_TYPE, legacy)
         assert "targeted disconnect" in (DesktopDisconnectConfirmed.from_content(refused).error or "")
         assert len(desktop_configuration_state(load_desktop_credentials(manager, **scope)).devices) == remaining
-        if not remaining:
-            break
         row = one if remaining == 2 else two
         if remaining == 2:
             for label in ("Office", None):
@@ -2469,6 +2513,13 @@ async def test_olm_roster_rpcs_are_exact_scoped_and_revoke_legacy_disconnect(
         disconnect = DesktopTargetedDeviceRequest(nonce, "computer", row.device_id, row.pairing_ref)
         _, result = await call(DESKTOP_DISCONNECT_REQUEST_V2_EVENT_TYPE, disconnect.to_content())
         assert DesktopRosterResult.from_content(result, version=2).ok
+    # Repeating an untargeted disconnect after the last row is removed is an idempotent v1 success.
+    _, already_disconnected = await call(DESKTOP_DISCONNECT_REQUEST_EVENT_TYPE, legacy)
+    assert DesktopDisconnectConfirmed.from_content(already_disconnected) == DesktopDisconnectConfirmed(
+        nonce,
+        "computer",
+        ok=True,
+    )
     assert load_desktop_credentials(manager, **scope) == _TOMBSTONE
 
 

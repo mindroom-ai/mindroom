@@ -395,7 +395,14 @@ def _safe_failed_batch_progress(result: Mapping[str, object]) -> dict[str, objec
     return {"completedSteps": completed, "totalSteps": total, "failedStep": step}
 
 
-def _desktop_browser_failure(result: Mapping[str, object], *, is_act_batch: bool, wire_ok: bool) -> ToolOutcome | None:
+def _desktop_browser_failure(
+    result: Mapping[str, object],
+    *,
+    is_act_batch: bool,
+    wire_ok: bool,
+    computer: dict[str, object],
+    selector: str,
+) -> ToolOutcome | None:
     """Translate execution failures without exposing driver diagnostics or implying safe replay."""
     outcome = result.get("action_outcome")
     if outcome != "unknown" and not (is_act_batch and (not wire_ok or result.get("status") == "error")):
@@ -423,8 +430,9 @@ def _desktop_browser_failure(result: Mapping[str, object], *, is_act_batch: bool
     if interrupted:
         payload.update({flag: True for flag in ("interrupted_by_user", "requires_requery") if result.get(flag) is True})
         warning = f"Interrupted by Esc. {warning}"
+    warning += f' Use computer="{selector}" for follow-up reads.'
     return ToolOutcome(
-        content=json.dumps({**payload, "warning": warning, **progress}),
+        content=json.dumps({**payload, "warning": warning, **progress, "computer": computer}),
         is_error=True,
         counts_as_tool_failure=False,
     )
@@ -1615,11 +1623,15 @@ class BrowserTools(Toolkit):
                 )
             return _browser_desktop_error(error_message, computer=receipt)
         if (
-            failure := _desktop_browser_failure(response.result, is_act_batch=is_act_batch, wire_ok=response.ok)
+            failure := _desktop_browser_failure(
+                response.result,
+                is_act_batch=is_act_batch,
+                wire_ok=response.ok,
+                computer=receipt,
+                selector=computer.summary.selector,
+            )
         ) is not None:
-            payload = json.loads(failure.content)
-            payload["warning"] += f' Use computer="{computer.summary.selector}" for follow-up reads.'
-            return replace(failure, content=json.dumps({**payload, "computer": receipt}))
+            return failure
         result_payload = {**response.result, "computer": receipt}
         if response.screenshot is None:
             return json.dumps(result_payload, sort_keys=True, ensure_ascii=False)

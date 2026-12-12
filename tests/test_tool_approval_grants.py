@@ -25,6 +25,7 @@ from mindroom.config.runtime import (
     validate_config_with_runtime_tools,
     validate_tool_registry,
 )
+from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.event_journal import approval_calls, approval_grants
 from mindroom.event_journal.approval_calls import ApprovalCall, BackgroundApprovalDecision, CallKey
 from mindroom.event_journal.approval_cards import ApprovalCardView, ApprovalDecisionMetadata
@@ -150,24 +151,38 @@ async def test_origin_expiring_during_decision_does_not_advertise_a_nonexistent_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("approval_type", ["mindroom_policy", "tool_authored"])
+@pytest.mark.parametrize(
+    ("approval_type", "browser_default"),
+    [("mindroom_policy", None), ("tool_authored", None), ("mindroom_policy", "host"), ("mindroom_policy", "desktop")],
+)
 async def test_only_policy_pause_offers_timed_approval(
     journal_database: Callable[[], EventJournalStore],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     approval_type: str,
+    browser_default: str | None,
 ) -> None:
-    """Native confirmation remains per-call through the actual pause publisher."""
+    """Only policy-gated calls that do not route to Desktop get a timed approval on a paused reply."""
     journal = journal_database()
     manager = _manager(journal, tmp_path)
     monkeypatch.setattr("mindroom.approval.manager._MANAGER", manager)
     responder = journal.principal("agent@code")
-    config = Config(tool_approval=ToolApprovalConfig(default="require_approval"))
     runtime_paths = test_runtime_paths(tmp_path)
+    config = validate_config_with_runtime(
+        {
+            "models": {"default": {"provider": "openai", "id": "test-model"}},
+            "tool_approval": {"default": "require_approval"},
+            "agents": {"code": {"display_name": "Code", "worker_scope": "user_agent", "tools": ["browser"]}},
+        },
+        runtime_paths,
+    )
+    if browser_default is not None:
+        store = get_runtime_credentials_manager(runtime_paths).for_primary_runtime_scope("@human:test", "code")
+        store.save_credentials("browser", {"default_target": browser_default})
     tool = ToolExecution(
         tool_call_id="call-authored",
-        tool_name="shell",
-        tool_args={"command": "true"},
+        tool_name="shell" if browser_default is None else "browser_read",
+        tool_args={"command": "true"} if browser_default is None else {"action": "tabs"},
         requires_confirmation=True,
         approval_type=approval_type,
     )
@@ -176,7 +191,7 @@ async def test_only_policy_pause_offers_timed_approval(
         config=config,
         runtime_paths=runtime_paths,
         requester_id="@human:test",
-        toolkit_owners={("code", "shell"): "test_toolkit"},
+        toolkit_owners={("code", "shell"): "test_toolkit", ("code", "browser_read"): "browser"},
         room_id="!room:test",
         thread_id="$thread",
     )
@@ -228,14 +243,14 @@ async def test_only_policy_pause_offers_timed_approval(
             card_event_id="$authored-0-0",
         )
         assert card is not None
-        if approval_type == "mindroom_policy":
-            assert (await card_content(journal.principal("router@shared"), card))["auto_approve_options"] == [
-                300,
-                600,
-                1800,
-            ]
+        content = await card_content(journal.principal("router@shared"), card)
+        if approval_type == "mindroom_policy" and browser_default != "desktop":
+            assert content["auto_approve_options"] == [300, 600, 1800]
+            if browser_default == "host":
+                assert content["approval_scope"]["operation"]["mcp_tool_name"] == "tabs"
         else:
-            assert "auto_approve_options" not in (await card_content(journal.principal("router@shared"), card))
+            assert "auto_approve_options" not in content
+        if approval_type == "tool_authored":
             await _approve(manager, "$authored-0-0")
             current = await responder.approvals.approval_continuation("authored")
             assert current is not None
@@ -1008,10 +1023,9 @@ def test_action_dispatched_grant_operation_binds_to_action(
     """Timed grants for unified action-dispatched tools must be scoped per action."""
     config = Config()
     registry = builtin_tool_registry()
-    routing = {"target": "host"} if toolkit_name == "browser" else {}
 
-    def operation(arguments: dict[str, object], toolkit: str | None = toolkit_name) -> ApprovalOperation | None:
-        return grant_operation(config, tool_name, {**arguments, **routing}, tools=registry, toolkit_name=toolkit)
+    def operation(arguments: dict[str, object]) -> ApprovalOperation | None:
+        return grant_operation(config, tool_name, arguments, tools=registry, toolkit_name=toolkit_name)
 
     ops = [operation({"action": action}) for action in actions]
     assert all(op is not None for op in ops)
@@ -1019,7 +1033,7 @@ def test_action_dispatched_grant_operation_binds_to_action(
     assert ops[0] is not None
     assert ops[0].mcp_server_id == (toolkit_name or tool_name)
     assert ops[0].mcp_tool_name == actions[0]
-    other = operation({"action": actions[0]}, "other_toolkit")
+    other = grant_operation(config, tool_name, {"action": actions[0]}, tools=registry, toolkit_name="other_toolkit")
     if toolkit_name is None:
         assert other == ops[0]
     else:
@@ -1060,14 +1074,11 @@ def test_action_dispatched_scheduled_calls_never_offer_any_arguments(
     from mindroom.approval.tool_approval import scheduled_call_offers_any_arguments  # noqa: PLC0415
 
     config = Config.model_validate({"tool_approval": {"scheduled_any_arguments": True}})
-    arguments = {"action": action}
-    if toolkit_name == "browser":
-        arguments["target"] = "host"
     assert (
         scheduled_call_offers_any_arguments(
             config,
             tool_name,
-            arguments,
+            {"action": action},
             requester_id="@alice:example.org",
             approver_id="@alice:example.org",
             authored_confirmation=False,
@@ -5823,21 +5834,21 @@ def test_preset_and_alias_toolkits_preserve_action_scoped_grant_operations() -> 
     open_preset = grant_operation(
         config,
         "browser_control",
-        {"action": "open", "target": "host"},
+        {"action": "open"},
         tools=registry,
         toolkit_name="openclaw_compat",
     )
     close_preset = grant_operation(
         config,
         "browser_control",
-        {"action": "close", "target": "host"},
+        {"action": "close"},
         tools=registry,
         toolkit_name="openclaw_compat",
     )
     open_direct = grant_operation(
         config,
         "browser_control",
-        {"action": "open", "target": "host"},
+        {"action": "open"},
         tools=registry,
         toolkit_name="browser",
     )
@@ -5854,14 +5865,14 @@ def test_preset_and_alias_toolkits_preserve_action_scoped_grant_operations() -> 
     tabs_preset = grant_operation(
         config,
         "browser_read",
-        {"action": "tabs", "target": "host"},
+        {"action": "tabs"},
         tools=registry,
         toolkit_name="openclaw_compat",
     )
     shot_preset = grant_operation(
         config,
         "browser_read",
-        {"action": "screenshot", "target": "host"},
+        {"action": "screenshot"},
         tools=registry,
         toolkit_name="openclaw_compat",
     )

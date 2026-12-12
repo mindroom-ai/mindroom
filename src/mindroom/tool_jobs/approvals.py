@@ -274,7 +274,14 @@ async def _decide(
         timeout_seconds=max(0.0, (call.expires_at_ns - time.time_ns()) / 1_000_000_000),
         # Timed approvals bind to the conversation the job's reply answered, exactly as a paused reply's do.
         entity_name=owner.recipient,
-        grant_operation=timed_grant_operation(config, tool, call, runtime_paths=runtime_paths),
+        grant_operation=timed_grant_operation(
+            config,
+            tool,
+            call,
+            runtime_paths=runtime_paths,
+            agent_name=call.invoking_agent,
+            requester_id=owner.requester_id,
+        ),
         response_event_id=response_event_id,
         explicit_confirmation=tool.approval_type == EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
     )

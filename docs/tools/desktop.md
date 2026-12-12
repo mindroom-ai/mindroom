@@ -517,6 +517,8 @@ tool_approval:
 Observation and read-only folder access (`desktop_read`) stay immediate while matched app-control actions (`desktop_control`) wait for the original requester's approval in Matrix.
 Matrix approval does not replace an absent or expired local lease, and it does not cover the separate `browser` tool.
 Adding a rule matching `run_desktop_shell` adds a chat confirmation before a shell request is sent, and the command still waits for approval on the computer.
+Matrix-level timed approval grants are unavailable for `desktop_read`, `desktop_control`, `run_desktop_shell`, and desktop-targeted `browser_*` calls so that a grant cannot carry over to another computer or a rotated pairing.
+Local per-controller shell approvals on each paired Mac are unchanged.
 
 ## Operations
 

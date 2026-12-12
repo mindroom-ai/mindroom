@@ -88,6 +88,10 @@ def _not_started(message: str, *, has_output_path: bool = False) -> _Result:
     return ToolOutputFileHandled(message) if has_output_path else message
 
 
+def _computer_prefix(computer: DesktopComputer) -> str:
+    return f"[{computer.summary.selector}]"
+
+
 def _with_truncation_notice(message: str, *, truncated: bool) -> str:
     if not truncated:
         return message
@@ -439,7 +443,7 @@ class _DesktopShellRunner:
             )
             message = unconfirmed + message.removeprefix(f"Stopped after {timeout_seconds:g}s.")
         notice = _with_truncation_notice(
-            f"[{self.computer.summary.selector}] {message}",
+            f"{_computer_prefix(self.computer)} {message}",
             truncated=finished and self.truncated,
         )
         return self._interrupt_or_return(notice, exit_code)
@@ -456,10 +460,10 @@ class _DesktopShellRunner:
                 return self._interrupt_or_return(self.warning or fallback, exit_code)
             return ToolOutputFileHandled(json.dumps(self.capture.publish(exit_code)))
         if exit_code is None:
-            return f"Error: [{self.computer.summary.selector}] Desktop shell command ended without an exit code."
+            return f"Error: {_computer_prefix(self.computer)} Desktop shell command ended without an exit code."
         if exit_code != 0:
             errors = self.buffers[1].render() if self.buffers[1] else None
-            body = f"[{self.computer.summary.selector}] " + format_shell_completion(
+            body = f"{_computer_prefix(self.computer)} " + format_shell_completion(
                 self.buffers[0].render(tail=tail),
                 errors,
                 return_code=exit_code,
@@ -542,7 +546,7 @@ async def run_desktop_shell_command(
         )
         return _not_started(f"Error: {detail}", has_output_path=has_output_path)
     report_tool_metadata(computer=row.receipt())
-    identifier = f"[{row.summary.selector}]"
+    identifier = _computer_prefix(row)
     if context is None:
         return _not_started(
             f"Error: {identifier} Desktop shell requires a live Matrix runtime context.",
