@@ -32,6 +32,11 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 
+@pytest.fixture(autouse=True)
+def _clear_inherited_desktop_grants_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("MINDROOM_PROVISIONING_DESKTOP_PAIRING_GRANTS_FILE", raising=False)
+
+
 class _FrozenClock:
     """Pin the provisioning service's wall clock until the test advances it."""
 
@@ -2473,7 +2478,6 @@ def _set_base_service_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "MINDROOM_GOOGLE_OAUTH_CLIENT_SECRET_FILE",
         "MINDROOM_PROVISIONING_REQUIRED_ROOM",
         "MINDROOM_PROVISIONING_HOMESERVER_API_URL",
-        "MINDROOM_PROVISIONING_DESKTOP_PAIRING_GRANTS_FILE",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -2575,6 +2579,17 @@ def test_desktop_pairing_grants_reject_invalid_operator_file(desktop_grants_file
         desktop_grants_file.write_text(raw, encoding="utf-8")
     with pytest.raises(ValueError, match="MINDROOM_PROVISIONING_DESKTOP_PAIRING_GRANTS_FILE"):
         provisioning.create_app()
+
+
+def test_desktop_pairing_grants_reject_duplicate_human_keys(desktop_grants_file: Path) -> None:
+    """A second entry cannot silently restore a grant removed from the first entry."""
+    desktop_grants_file.write_text(
+        '{"@alice:example.org": [], "@alice:example.org": ["@mindroom_lark:example.org"]}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=r"MINDROOM_PROVISIONING_DESKTOP_PAIRING_GRANTS_FILE.*duplicate") as exc:
+        provisioning.create_app()
+    assert "@" not in str(exc.value)
 
 
 def _example_config(

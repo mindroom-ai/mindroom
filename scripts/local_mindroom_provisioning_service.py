@@ -563,13 +563,24 @@ def _grant_localpart(user_id: object, matrix_server_name: str) -> str:
     raise ValueError(msg)
 
 
+def _unique_desktop_grant_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    grants = dict(pairs)
+    if len(grants) != len(pairs):
+        msg = f"{_DESKTOP_PAIRING_GRANTS_FILE_ENV} must not contain duplicate human keys"
+        raise ValueError(msg)
+    return grants
+
+
 def _read_desktop_pairing_grants(raw: str | None, *, matrix_server_name: str) -> dict[str, tuple[str, ...]]:
     """Load and validate the operator's private mapping of human to agent MXIDs."""
     if not raw or not raw.strip():
         return {}
     try:
-        data = json.loads(Path(raw.strip()).expanduser().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        data = json.loads(
+            Path(raw.strip()).expanduser().read_text(encoding="utf-8"),
+            object_pairs_hook=_unique_desktop_grant_keys,
+        )
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         msg = f"{_DESKTOP_PAIRING_GRANTS_FILE_ENV} must point to a readable JSON file"
         raise ValueError(msg) from None
 
