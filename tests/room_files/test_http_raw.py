@@ -17,7 +17,7 @@ from mindroom.api import main, room_files, room_files_transfer
 from mindroom.api.client_sessions import client_session_store
 from mindroom.constants import resolve_runtime_paths
 from mindroom.matrix.client_session import _RoomStateResponse
-from mindroom.room_files import operations, store, trash
+from mindroom.room_files import maintenance, operations, store, trash
 from mindroom.room_files.models import MAX_INLINE_BYTES, RoomAccess
 from mindroom.workspace_files import raw
 from tests.room_files.http_support import BASE
@@ -283,7 +283,7 @@ async def test_maintenance_retries_after_index_probe_error(web: Web, monkeypatch
         return stat(path, follow_symlinks=follow_symlinks)
 
     monkeypatch.setattr(Path, "stat", probe)
-    monkeypatch.setattr(room_files_transfer, "_MAINTENANCE_SECONDS", 0.01)
+    monkeypatch.setattr(maintenance, "_MAINTENANCE_SECONDS", 0.01)
     with capture_logs() as logs:
         async with room_files.room_files_maintenance(lambda: web.paths):
             await asyncio.wait_for(retried.wait(), timeout=5)

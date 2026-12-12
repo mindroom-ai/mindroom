@@ -1,4 +1,4 @@
-"""Direct HTTP room-file transfers and background retention maintenance."""
+"""Direct HTTP room-file transfers."""
 
 from __future__ import annotations
 
@@ -6,9 +6,7 @@ import asyncio
 import hmac
 import os
 import secrets
-from contextlib import asynccontextmanager, closing, suppress
 from functools import partial
-from threading import Event
 from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -19,28 +17,25 @@ from mindroom.api.client_sessions import presented_session
 from mindroom.api.room_files_access import ReadAccess, RoomFileRoute, WriteAccess, refresh_access
 from mindroom.api.workspace_files import RawResponse, RawTicket, file_io
 from mindroom.bounded_bytes import ByteLimitExceededError, collect_bounded_bytes
-from mindroom.logging_config import get_logger
 from mindroom.plugin_http import ClientUser
-from mindroom.room_files import operations, store
+from mindroom.room_files import operations
 from mindroom.room_files.access import require_write_permission
 from mindroom.room_files.models import MAX_FILE_BYTES, EntryInfo, FileTooLargeError, RoomFilesError
 from mindroom.workspace_files import raw
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable
+    from collections.abc import Awaitable, Callable
     from pathlib import Path
 
     from starlette.types import Receive, Scope, Send
 
     from mindroom.api.room_files_access import AuthorizedRoom
-    from mindroom.constants import RuntimePaths
     from mindroom.room_files.models import VersionInfo
 
 __all__ = [
     "create_raw_ticket",
     "head_raw_file",
     "read_raw_file",
-    "room_files_maintenance",
     "router",
     "upload_file",
     "upload_file_version",
@@ -51,8 +46,6 @@ router = APIRouter(route_class=RoomFileRoute)
 _RAW_TICKET_KEY = secrets.token_bytes(32)
 _TICKET_SCOPE = "room-files:v1"
 _RECHECK_SECONDS = 15
-_MAINTENANCE_SECONDS = 3600
-logger = get_logger(__name__)
 
 
 class _SelectVersion(BaseModel):
@@ -276,29 +269,3 @@ async def read_raw_file(request: Request, room_id: str, entry_id: str, ticket: s
 async def head_raw_file(request: Request, room_id: str, entry_id: str, ticket: str | None = None) -> Response:
     """Return full raw download headers, ignoring Range."""
     return await _raw_file(request, room_id, entry_id, ticket)
-
-
-@asynccontextmanager
-async def room_files_maintenance(get_runtime_paths: Callable[[], RuntimePaths]) -> AsyncIterator[None]:
-    """Start hourly trash maintenance and stop and join its worker at shutdown."""
-    stop = asyncio.Event()
-    stop_worker = Event()
-
-    async def maintain() -> None:
-        with closing(store.OrphanSweep()) as sweep:
-            purge = partial(store.purge_expired_trash, stop=stop_worker, sweep=sweep)
-            while not stop.is_set():
-                try:
-                    await file_io(purge, get_runtime_paths().storage_root)
-                except (RoomFilesError, HTTPException) as error:
-                    logger.warning("Room-file maintenance failed", error_type=type(error).__name__)
-                with suppress(TimeoutError):
-                    await asyncio.wait_for(stop.wait(), timeout=_MAINTENANCE_SECONDS)
-
-    task = asyncio.create_task(maintain())
-    try:
-        yield
-    finally:
-        stop_worker.set()
-        stop.set()
-        await task

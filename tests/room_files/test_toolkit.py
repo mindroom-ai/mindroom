@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+from contextlib import suppress
 from dataclasses import replace
 from typing import TYPE_CHECKING
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from mindroom import orchestrator
 from mindroom.config.main import Config
 from mindroom.custom_tools.room_files import RoomFilesTools
 from mindroom.matrix.client_session import _RoomStateResponse
@@ -16,15 +19,16 @@ from mindroom.matrix.conversation_reads import ConversationReader
 from mindroom.matrix.relation_lookup import RelationLookup
 from mindroom.message_target import MessageTarget
 from mindroom.requester_identity import is_access_checked_requester_id
-from mindroom.room_files import operations, trash
+from mindroom.room_files import operations, store, trash
 from mindroom.room_files.models import MAX_MIME_TYPE_BYTES, RoomAccess
 from mindroom.tool_system.authoring import tool_mark
 from mindroom.tool_system.context_scope import tool_runtime_context
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import ToolRuntimeContext
 from tests.access_schema_support import joined_members_response
-from tests.room_files.support import ALICE, BOB, OTHER_ROOM, ROOM, event, plaintext
+from tests.room_files.support import ALICE, BOB, OTHER_ROOM, ROOM, blob_path, event, plaintext
 from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -128,6 +132,45 @@ async def test_tools_round_trip_requires_etag_and_preserves_versions(context: To
     assert context.client.member_requests == context.client.state_requests == [ROOM] * 12
     trashed, _ = trash.list_trash(context.runtime_paths.storage_root, RoomAccess(ROOM, ALICE, True, False))
     assert trashed[0].total_bytes == 17
+
+
+@pytest.mark.asyncio
+async def test_headless_startup_purges_expired_toolkit_trash(
+    context: ToolRuntimeContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Starting without an API listener still reclaims the toolkit's expired trash and quota."""
+    paths = context.runtime_paths
+    toolkit = RoomFilesTools()
+    expired = store.timestamp_ms() - store.TRASH_RETENTION_MS - 1_000
+    with tool_runtime_context(context), monkeypatch.context() as patch:
+        created = json.loads(await toolkit.write_room_file("old.txt", "old bytes"))["entry"]
+        patch.setattr(store, "timestamp_ms", lambda: expired)
+        deleted = json.loads(await toolkit.delete_room_file("old.txt", created["etag"]))
+        assert deleted["status"] == "ok"
+    blob = blob_path(paths.storage_root, b"old bytes")
+    assert blob.exists()
+    assert operations.get_room_quota(paths.storage_root, ROOM).used_bytes == len(b"old bytes")
+
+    async def block_matrix(**_kwargs: object) -> None:
+        await asyncio.Future()
+
+    monkeypatch.setattr(orchestrator, "wait_for_matrix_homeserver", block_matrix)
+    monkeypatch.setattr(orchestrator, "setup_logging", MagicMock())
+    api_server = AsyncMock(side_effect=AssertionError("the API listener must remain disabled"))
+    monkeypatch.setattr(orchestrator, "_run_api_server", api_server)
+    run = asyncio.create_task(orchestrator.main("INFO", paths, api=False))
+    try:
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+            while blob.exists() and not run.done():  # noqa: ASYNC110 - poll cleanup owned by the runtime
+                await asyncio.sleep(0.01)
+    finally:
+        run.cancel()
+        with suppress(asyncio.CancelledError):
+            await run
+    api_server.assert_not_called()
+    assert not blob.exists()
+    assert operations.get_room_quota(paths.storage_root, ROOM).used_bytes == 0
 
 
 @pytest.mark.asyncio

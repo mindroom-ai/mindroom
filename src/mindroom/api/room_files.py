@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter
 from mindroom.api import room_files_transfer
 from mindroom.api.room_files_access import ReadAccess, RoomFileRoute, RoomMembership, WriteAccess, authorize
 from mindroom.matrix.http_protocol import MAX_MXC_BODY_BYTES
-from mindroom.room_files import operations, trash
+from mindroom.room_files import maintenance, operations, trash
 from mindroom.room_files.models import (
     DEFAULT_PAGE_LIMIT,
     MAX_PAGE_LIMIT,
@@ -332,4 +332,4 @@ DIRECT_HTTP_ONLY_ENDPOINTS: frozenset[object] = frozenset(
 
 def room_files_maintenance(get_runtime_paths: Callable[[], RuntimePaths]) -> AbstractAsyncContextManager[None]:
     """Provide the room-file maintenance lifecycle to the API app."""
-    return room_files_transfer.room_files_maintenance(get_runtime_paths)
+    return maintenance.room_files_maintenance(get_runtime_paths)

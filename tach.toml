@@ -3636,6 +3636,7 @@ depends_on = [
     "mindroom.api.room_files_access",
     "mindroom.api.room_files_transfer",
     "mindroom.matrix.http_protocol",
+    "mindroom.room_files.maintenance",
     "mindroom.room_files.models",
     "mindroom.room_files.operations",
     "mindroom.room_files.trash",
@@ -3660,12 +3661,10 @@ depends_on = [
     "mindroom.api.room_files_access",
     "mindroom.api.workspace_files",
     "mindroom.bounded_bytes",
-    "mindroom.logging_config",
     "mindroom.plugin_http",
     "mindroom.room_files.access",
     "mindroom.room_files.models",
     "mindroom.room_files.operations",
-    "mindroom.room_files.store",
     "mindroom.workspace_files.raw",
 ]
 visibility = ["mindroom.api.room_files"]
@@ -3677,6 +3676,11 @@ depends_on = []
 [[modules]]
 path = "mindroom.room_files.access"
 depends_on = ["mindroom.plugin_http", "mindroom.room_files.models"]
+
+[[modules]]
+path = "mindroom.room_files.maintenance"
+depends_on = ["mindroom.background_tasks", "mindroom.logging_config", "mindroom.room_files.models", "mindroom.room_files.store"]
+visibility = ["mindroom.api.room_files", "mindroom.orchestrator"]
 
 [[modules]]
 path = "mindroom.room_files.models"
@@ -6385,6 +6389,7 @@ depends_on = [
     "mindroom.plugin_lifecycle",
     "mindroom.response_activity",
     "mindroom.response_admission",
+    "mindroom.room_files.maintenance",
     "mindroom.room_steward",
     "mindroom.scheduling.runtime",
     "mindroom.thread_export.workspace_sync",
