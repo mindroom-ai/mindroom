@@ -883,6 +883,7 @@ depends_on = [
     "mindroom.matrix.agent_message_snapshot",
     "mindroom.matrix.client_visible_messages",
     "mindroom.matrix.conversation_hydration",
+    "mindroom.matrix.event_types",
     "mindroom.matrix.thread_diagnostics",
     "mindroom.matrix.thread_history_result",
     "mindroom.logging_config",
@@ -4896,7 +4897,6 @@ visibility = ["mindroom.custom_tools.polls"]
 [[modules]]
 path = "mindroom.custom_tools.poll_write"
 depends_on = [
-    "mindroom.constants",
     "mindroom.matrix.client_delivery",
     "mindroom.matrix.event_types",
     "mindroom.matrix.joined_members",
@@ -12482,6 +12482,11 @@ visibility = ["mindroom.matrix.olm_to_device"]
 [[interfaces]]
 expose = ["OutboundProvenance", "PROVENANCE_CONTENT_KEYS", "TurnOutput", "UNRESTRICTED_OUTPUT", "stamped"]
 from = ["mindroom.matrix.provenance"]
+
+[[interfaces]]
+expose = ["read_acting_requester"]
+from = ["mindroom.matrix.provenance"]
+visibility = ["mindroom.custom_tools.poll_write"]
 
 [[interfaces]]
 expose = ["FrozenContent"]
@@ -20454,6 +20459,7 @@ expose = [
     "PollState",
     "build_poll_edit_content",
     "build_poll_end_content",
+    "format_poll_end_summary",
     "build_poll_start_content",
     "derive_poll_state",
     "format_poll_context_summary",

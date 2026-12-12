@@ -46,6 +46,14 @@ if TYPE_CHECKING:
             [{"m.id": "a", "m.text": [{"body": " Pizza "}]}, {"m.id": "b", "m.text": [{"body": "Tacos"}]}],
         ),
         (
+            "m.poll.start",
+            "m.poll.start",
+            "id",
+            "m.poll.disclosed",
+            "m.message",
+            [{"id": "a", "m.text": " Pizza "}, {"id": "b", "m.text": "Tacos"}],
+        ),
+        (
             "org.matrix.msc3381.poll.start",
             "org.matrix.msc3381.poll.start",
             "id",

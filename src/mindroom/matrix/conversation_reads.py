@@ -21,6 +21,7 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.agent_message_snapshot import AgentMessageSnapshot
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage, replace_visible_message
 from mindroom.matrix.conversation_hydration import HYDRATED_PROMPT_WINDOW_MESSAGES, ConversationReadError
+from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
 from mindroom.matrix.thread_diagnostics import (
     THREAD_HISTORY_DEGRADED_DIAGNOSTIC,
     THREAD_HISTORY_SOURCE_DEGRADED,
@@ -300,6 +301,7 @@ class ConversationReader:
         thread_id: str | None,
         limit: int,
         before: ConversationCursor | None = None,
+        exclude_event_types: tuple[str, ...] = (),
     ) -> ConversationPage:
         """Return a bounded page without waiting for anything.
 
@@ -311,6 +313,7 @@ class ConversationReader:
             thread_id=thread_id,
             limit=limit,
             before=before,
+            exclude_event_types=exclude_event_types,
         )
 
     async def read_room_after(
@@ -320,12 +323,18 @@ class ConversationReader:
         limit: int,
         until_ts: int,
     ) -> RoomPage:
-        """Return up to ``limit`` visible messages of a whole room after a cursor, oldest first, stamped by ``until_ts``.
+        """Page room-message work after a cursor and through ``until_ts``, oldest first.
 
         Every thread and the room level are read together, without waiting for
-        a hydration or a refetch: a message owing one is left out.
+        hydration or refetch. Passive polls stay in history but do not take dispatch page slots.
         """
-        return await self.store.read_room_after(room_id=room_id, after=after, limit=limit, until_ts=until_ts)
+        return await self.store.read_room_after(
+            room_id=room_id,
+            after=after,
+            limit=limit,
+            until_ts=until_ts,
+            exclude_event_types=POLL_START_EVENT_TYPES,
+        )
 
     async def latest_room_cursor(self, room_id: str) -> ConversationCursor | None:
         """Return the position of a room's newest visible message, in any thread, or nothing when it has none."""
@@ -454,10 +463,15 @@ async def consecutive_agent_messages(
 ) -> int:
     """Count the newest messages in one conversation that agents or teams wrote, looking back at most ``limit``.
 
-    ``agent_ids`` are agents this deployment does not run that count too. Any other sender, the router included, ends
-    the run: it writes only for a person.
+    Passive polls are not replies. ``agent_ids`` are agents this deployment does not run that count too. Any other
+    sender, the router included, ends the run: it writes only for a person.
     """
-    page = await reader.read(room_id=room_id, thread_id=thread_id, limit=limit)
+    page = await reader.read(
+        room_id=room_id,
+        thread_id=thread_id,
+        limit=limit,
+        exclude_event_types=POLL_START_EVENT_TYPES,
+    )
     registry = entity_identity_registry(config, runtime_paths)
     count = 0
     for message in reversed(page.messages):

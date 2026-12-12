@@ -22,9 +22,10 @@ __all__ = ["polls_tools"]
     status=ToolStatus.AVAILABLE,
     setup_type=SetupType.NONE,
     icon="LayoutList",
-    docs_url="https://docs.mindroom.chat/tools/matrix-and-attachments/#tool-runtime-context",
+    docs_url="https://docs.mindroom.chat/tools/polls/",
     requires_room_context=True,
     function_names=("polls",),
+    action_scoped_grants=("polls",),
 )
 def polls_tools() -> type[PollsTools]:
     """Return the native Matrix polls toolkit."""

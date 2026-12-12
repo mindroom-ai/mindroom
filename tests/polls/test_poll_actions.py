@@ -38,7 +38,7 @@ pytestmark = pytest.mark.asyncio
 async def test_create_stamps_requester_and_thread_fallback(room: _Room) -> None:
     """Send a single native poll in the inherited thread and return its generated answer IDs."""
     room.context.conversation_reader.latest_thread_event_id = AsyncMock(return_value="$latest")
-    result = await room.run("create", question="Pick lunch", answers=["Pizza", "Tacos"], max_selections=2)
+    result = await room.run("create", question="Pick lunch", answers=[" Pizza ", "Tacos"], max_selections=2)
     assert result["status"] == "ok"
     assert result["event_id"] == "$sent1"
     assert result["room_id"] == room.context.room_id
@@ -52,7 +52,8 @@ async def test_create_stamps_requester_and_thread_fallback(room: _Room) -> None:
         "is_falling_back": True,
         "m.in_reply_to": {"event_id": "$latest"},
     }
-    assert [answer["id"] for answer in content[kind]["answers"]] == [answer["id"] for answer in result["answers"]]
+    assert result["answers"] == [{"id": answer["id"], "text": answer["m.text"]} for answer in content[kind]["answers"]]
+    assert [answer["text"] for answer in result["answers"]] == ["Pizza", "Tacos"]
     assert room.reads == ["state", "m.room.power_levels", "m.room.create", "joined_members", "m.room.encryption"]
 
 
@@ -142,7 +143,7 @@ async def test_get_paginates_and_decrypts_before_tally(room: _Room, draft: PollS
     ]
     result = await room.run("get")
     assert result["has_responses"]
-    assert result["total_voters"] == 1
+    assert "total_voters" not in result
     assert result["complete"]
     assert result["results_hidden"]
     assert "counts" not in result
@@ -155,6 +156,7 @@ async def test_get_paginates_and_decrypts_before_tally(room: _Room, draft: PollS
     assert result["ended"]
     assert result["end_event_id"] == "$end"
     assert result["winner_ids"] == ["a"]
+    assert result["total_voters"] == 1
     assert result["counts"] == {"a": 1, "b": 0, "c": 0}
     assert "m.room.power_levels" not in room.reads  # Root sender's end needs no current powers.
 
@@ -203,7 +205,8 @@ async def test_get_and_close_standard_name_poll(room: _Room, stable_content: dic
     [(event_type, content)] = room.sent
     assert event_type == STABLE_POLL_END_TYPE
     assert content["m.relates_to"] == relation
-    assert content["m.text"] == [{"body": "Poll closed."}]
+    assert content["body"] == "Poll closed. Top answer: Tacos (1 vote)."
+    assert content["m.text"] == [{"body": content["body"]}]
     assert UNSTABLE_POLL_END_TYPE not in content
     assert STABLE_POLL_END_TYPE not in content
 
@@ -238,7 +241,10 @@ async def test_edit_fails_with_existing_activity(room: _Room, unreadable: bool) 
         room.pages = [[_vote("$retracted", [])]]
     result = await room.run("get")
     assert result["unreadable_count"] == int(unreadable)
-    assert result["has_responses"] is not unreadable
+    if unreadable:
+        assert "has_responses" not in result
+    else:
+        assert result["has_responses"]
     result = await room.run("edit", question="Dinner?", answers=["Pizza", "Tacos"])
     assert result["status"] == "error"
     assert not room.sent
@@ -265,8 +271,10 @@ async def test_unreadable_retraction_withholds_stale_tally_but_does_not_block_cl
     assert result["status"] == "ok"
     assert not result["complete"]
     assert result["unreadable_count"] == 1
-    assert "counts" not in result
+    assert {"counts", "winner_ids", "total_voters", "has_responses"}.isdisjoint(result)
     assert (await room.run("close"))["status"] == "ok"
+    [(_, content)] = room.sent
+    assert content["body"] == content["m.text"] == "Poll closed."
 
 
 async def test_single_event_size_and_encryption_guards(room: _Room) -> None:

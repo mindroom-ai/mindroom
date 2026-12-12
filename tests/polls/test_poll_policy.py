@@ -36,6 +36,8 @@ from tests.support.turn_mocks import make_visible_message
 if TYPE_CHECKING:
     from typing import Any, Literal
 
+    import nio
+
     from mindroom.matrix.polls import PollStart
     from tests.polls.toolkit_harness import _Room
 
@@ -55,12 +57,30 @@ async def test_history_window_on_root_and_relations(room: _Room) -> None:
     room.pages = [[room.encrypt(hidden, with_key=True)]]
     result = await room.run("get")
     assert result["status"] == "ok"
-    assert not result["has_responses"]
-    assert result["total_voters"] == 0
+    assert {"has_responses", "total_voters"}.isdisjoint(result)
     assert result["unreadable_count"] == 0
     assert not result["complete"]
     assert (await room.run("close"))["status"] == "error"
     assert not room.sent
+
+
+async def test_configured_bot_requester_reads_its_own_joined_history(room: _Room) -> None:
+    """Use the bot requester's join cutoff, not the audience cutoff of an unattended call."""
+    config = room.context.config.model_copy(update={"bot_accounts": [_BOB]})
+    room.context = replace(room.context, config=config, requester_id=_BOB)
+    _restrict_history(room)
+    room.additional_state.append(
+        {"type": "m.room.member", "state_key": _BOB, "origin_server_ts": 12, "content": {"membership": "join"}},
+    )
+    denied = await room.run("get")
+    assert denied["status"] == "error"
+    assert "readable room history" in denied["message"]
+
+    room.context = replace(room.context, requester_id=None)
+    assert (await room.run("get"))["status"] == "ok"
+    room.context = replace(room.context, requester_id=_BOB)
+    room.root["origin_server_ts"] = 12
+    assert (await room.run("get"))["status"] == "ok"
 
 
 async def test_matrix_message_read_does_not_advertise_poll_edits(room: _Room) -> None:
@@ -257,6 +277,32 @@ async def test_encrypted_poll_requires_requester_power_for_encrypted_envelope(ro
     denied = await room.run("create", thread_id="room", question="Q?", answers=["A", "B"])
     assert denied["status"] == "error"
     assert denied["message"] == "Requester lacks permission to send m.room.encrypted in this room."
+    assert not room.sent
+
+
+async def test_encryption_cache_update_enforces_power_and_size(room: _Room, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The cache can become encrypted while the verified plaintext state request is in flight."""
+    client, room_id = room.context.client, room.context.room_id
+    cached = client.rooms[room_id]
+    read_state = client.room_get_state_event
+
+    async def update_cache(room_id: str, event_type: str) -> nio.RoomGetStateEventResponse | nio.RoomGetStateEventError:
+        result = await read_state(room_id, event_type)
+        if event_type == "m.room.encryption":
+            cached.encrypted = True
+        return result
+
+    monkeypatch.setattr(client, "room_get_state_event", update_cache)
+    room.powers = {"events": {"m.room.encrypted": 50}, "users": {room.bot: 50}}
+    denied = await room.run("create", thread_id="room", question="Q?", answers=["A", "B"])
+    assert denied["status"] == "error"
+    assert denied["message"] == "Requester lacks permission to send m.room.encrypted in this room."
+
+    cached.encrypted = False
+    room.powers["users"][_ALICE] = 50
+    oversized = await room.run("create", thread_id="room", question="x" * 10_200, answers=["A", "B"])
+    assert oversized["status"] == "error"
+    assert oversized["message"] == "Poll payload exceeds the size of one Matrix event."
     assert not room.sent
 
 

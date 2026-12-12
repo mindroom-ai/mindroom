@@ -556,7 +556,7 @@
       "dependencies": null,
       "description": "Create, read, edit, and close native Matrix polls",
       "display_name": "Matrix Polls",
-      "docs_url": "https://docs.mindroom.chat/tools/matrix-and-attachments/#tool-runtime-context",
+      "docs_url": "https://docs.mindroom.chat/tools/polls/",
       "executes_code": false,
       "file_access": "none",
       "function_names": [

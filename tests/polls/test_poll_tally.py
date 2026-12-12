@@ -8,6 +8,7 @@ import pytest
 
 from mindroom.matrix.event_types import STABLE_POLL_END_TYPE, UNSTABLE_POLL_END_TYPE, UNSTABLE_POLL_RESPONSE_TYPE
 from mindroom.matrix.polls import (
+    PollAnswer,
     PollKind,
     PollRelationEvent,
     PollStart,
@@ -111,6 +112,24 @@ def test_latest_same_sender_valid_edit_and_earliest_authorized_end(root: PollRel
     assert tally.show_results
     assert (tally.unreadable_count, tally.unreadable_edit, tally.complete) == (3, True, False)
     assert not derive_poll_state(root, edits, [], [], may_close=lambda _: False).show_results
+
+
+def test_closed_poll_uses_only_edits_before_first_authorized_end(root: PollRelationEvent, draft: PollStart) -> None:
+    """Post-close edits, including one that sorts after the end on a tie, cannot invalidate ballots."""
+    before = replace(draft, question="Dinner?")
+    after = replace(before, answers=(PollAnswer("d", "Pasta"), draft.answers[1]), max_selections=2)
+    edits = [
+        replace(root, event_id=event_id, origin_server_ts=ts, content=build_poll_edit_content(root.event_id, start))
+        for event_id, ts, start in [("$edit", 14, after), ("$z-edit", 13, after), ("$a-edit", 13, before)]
+    ]
+    ends = [
+        PollRelationEvent(event_id, sender, ts, UNSTABLE_POLL_END_TYPE, build_poll_end_content(root.event_id))
+        for event_id, sender, ts in [("$later", root.sender, 15), ("$end", root.sender, 13), ("$fake", "bob", 11)]
+    ]
+    tally = derive_poll_state(root, edits, [vote("$vote", "bob", 12, "a")], ends, may_close=lambda s: s == root.sender)
+    assert tally.end_event_id == "$end"
+    assert tally.start == before
+    assert tally.winner_ids == ("a",)
 
 
 def test_redacted_and_contentless_wire_events_do_not_vote_or_end() -> None:

@@ -34,6 +34,7 @@ __all__ = [
     "build_poll_start_content",
     "derive_poll_state",
     "format_poll_context_summary",
+    "format_poll_end_summary",
     "is_poll_end_for",
     "new_answer_id",
     "parse_poll_replacement",
@@ -156,8 +157,10 @@ def parse_poll_start_content(content: Mapping[str, object], event_type: str) -> 
     """Parse the event's wire namespace, reading at most twenty options."""
     if event_type not in POLL_START_EVENT_TYPES:
         return None
-    record = content.get("m.poll" if event_type == STABLE_POLL_START_TYPE else UNSTABLE_POLL_START_TYPE)
-    return _parse_start(record, event_type) if isinstance(record, Mapping) else None
+    # Besides the MSC3381 blocks, Matrix JS SDK clients use the older payload under the named event type.
+    stable_blocks = event_type == STABLE_POLL_START_TYPE and "m.poll" in content
+    record = content.get("m.poll" if stable_blocks else event_type)
+    return _parse_start(record, event_type, stable_blocks=stable_blocks) if isinstance(record, Mapping) else None
 
 
 def parse_poll_start_event_content(content: Mapping[str, object], event_type: str) -> PollStart | None:
@@ -173,29 +176,30 @@ def parse_poll_start_event_content(content: Mapping[str, object], event_type: st
     return parse_poll_start_content(content, event_type)
 
 
-def _parse_start(record: Mapping[str, object], event_type: str) -> PollStart | None:
-    stable = event_type == STABLE_POLL_START_TYPE
-    question = _read_text(record.get("question"), stable=stable)
+def _parse_start(record: Mapping[str, object], event_type: str, *, stable_blocks: bool) -> PollStart | None:
+    question = _read_text(record.get("question"), stable=stable_blocks)
     if not question or not isinstance(options := record.get("answers"), list) or not options:
         return None
     answers: list[PollAnswer] = []
     ids: set[str] = set()
-    id_key = "m.id" if stable else "id"
+    id_key = "m.id" if stable_blocks else "id"
     for option in options[:_MAX_INCOMING_ANSWERS]:
         if (
             not isinstance(option, Mapping)
             or not isinstance(answer_id := option.get(id_key), str)
             or not answer_id
             or answer_id in ids
-            or not (text := _read_text(option, stable=stable))
+            or not (text := _read_text(option, stable=stable_blocks))
         ):
             return None
         answers.append(PollAnswer(answer_id, text))
         ids.add(answer_id)
     maximum = record.get("max_selections")
     limit = min(maximum, len(answers)) if type(maximum) is int and 0 < maximum <= _MAX_SAFE_INTEGER else 1
-    disclosed = "m.disclosed" if stable else "org.matrix.msc3381.poll.disclosed"
-    kind = PollKind.DISCLOSED if record.get("kind") == disclosed else PollKind.UNDISCLOSED
+    namespace = (
+        "m" if stable_blocks else "m.poll" if event_type == STABLE_POLL_START_TYPE else "org.matrix.msc3381.poll"
+    )
+    kind = PollKind.DISCLOSED if record.get("kind") == f"{namespace}.disclosed" else PollKind.UNDISCLOSED
     return PollStart(question, tuple(answers), kind, limit, event_type)
 
 
@@ -335,14 +339,22 @@ def parse_poll_replacement(root: PollRelationEvent, edit: PollRelationEvent) -> 
     return parse_poll_start_event_content(edit.content, edit.event_type)
 
 
-def _effective_start(root: PollRelationEvent, edits: Iterable[PollRelationEvent]) -> PollStart:
+def _effective_start(
+    root: PollRelationEvent,
+    edits: Iterable[PollRelationEvent],
+    end: PollRelationEvent | None,
+) -> PollStart:
     start = parse_poll_start_content(root.content, root.event_type)
     if start is None:
         msg = "Expected a readable poll start."
         raise ValueError(msg)
     order = root.order
     for edit in edits:
-        if edit.order > order and (parsed := parse_poll_replacement(root, edit)) is not None:
+        if (
+            edit.order > order
+            and (end is None or edit.order < end.order)
+            and (parsed := parse_poll_replacement(root, edit)) is not None
+        ):
             start, order = parsed, edit.order
     return start
 
@@ -359,12 +371,12 @@ def derive_poll_state(
     complete: bool = True,
 ) -> PollState:
     """Reduce a snapshot without I/O; select each sender's newest vote before validating it."""
-    start = _effective_start(root_event, edits)
     end = min(
         (event for event in ends if is_poll_end_for(event, root_event.event_id) and may_close(event.sender)),
         key=lambda event: event.order,
         default=None,
     )
+    start = _effective_start(root_event, edits, end)
     latest: dict[str, PollRelationEvent] = {}
     for response in responses:
         if (
@@ -382,7 +394,6 @@ def derive_poll_state(
             total += 1
             for answer_id in list(dict.fromkeys(ids))[: start.max_selections]:
                 counts[answer_id] += 1
-    highest = max(counts.values())
     return PollState(
         start=start,
         ended=end is not None,
@@ -391,11 +402,36 @@ def derive_poll_state(
         has_responses=bool(latest),
         total_voters=total,
         counts=counts,
-        winner_ids=tuple(key for key, count in counts.items() if count == highest) if end and highest else (),
+        winner_ids=_top_answer_ids(counts) if end else (),
         unreadable_count=unreadable_count,
         unreadable_edit=unreadable_edit,
         complete=complete,
     )
+
+
+def _top_answer_ids(counts: Mapping[str, int]) -> tuple[str, ...]:
+    highest = max(counts.values())
+    return tuple(key for key, count in counts.items() if count == highest) if highest else ()
+
+
+def format_poll_end_summary(state: PollState) -> str:
+    """Summarize the final tally for clients that only render the fallback text."""
+    if not state.complete:
+        return "Poll closed."
+    winners = _top_answer_ids(state.counts)
+    if not winners:
+        return "Poll closed. No votes."
+    labels = []
+    for answer in state.start.answers:
+        if answer.id in winners:
+            label = " ".join(answer.text.split())
+            # A poll may have long answers; keep the fallback small enough to send on its own.
+            labels.append(label if len(label) <= 80 else f"{label[:79]}…")
+    count = state.counts[winners[0]]
+    votes = "vote" if count == 1 else "votes"
+    if len(labels) == 1:
+        return f"Poll closed. Top answer: {labels[0]} ({count} {votes})."
+    return f"Poll closed. Tied top answers: {', '.join(labels)} ({count} {votes} each)."
 
 
 def format_poll_context_summary(start: PollStart, event_id: str | None = None) -> str:

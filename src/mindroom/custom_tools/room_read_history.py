@@ -81,7 +81,7 @@ async def _membership_cutoffs(
 ) -> tuple[int | None, int | None]:
     config, paths = context.current_config, context.runtime_paths
     requester = context.requester_id
-    requester_scoped = for_requester or is_human_requester_id(requester, config, paths)
+    requester_scoped = for_requester or (requester is not None and is_human_requester_id(requester, config, paths))
     if requester_scoped:
         members = (
             state.joined_members.keys() & equivalent_requester_ids(requester, config, paths) if requester else set()

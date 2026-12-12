@@ -29,6 +29,7 @@ from mindroom.matrix.polls import (
     build_poll_edit_content,
     build_poll_end_content,
     build_poll_start_content,
+    format_poll_end_summary,
     new_answer_id,
     validate_poll_draft,
 )
@@ -72,10 +73,10 @@ def _poll_draft(
     explicit_ids = {answer.get("id") for answer in answers or () if isinstance(answer, dict)} if original else set()
     options: list[PollAnswer] = []
     for answer in answers or ():
-        text = answer if isinstance(answer, str) else answer.get("text", "")
+        text = (answer if isinstance(answer, str) else answer.get("text", "")).strip()
         answer_id = answer.get("id") if original and isinstance(answer, dict) else None
         if answer_id is None:
-            previous = old_ids.get(text.strip().casefold())
+            previous = old_ids.get(text.casefold())
             answer_id = previous if previous is not None and previous not in explicit_ids else new_answer_id()
         options.append(PollAnswer(answer_id, text))
     poll_kind = PollKind(kind) if kind is not None else base.kind
@@ -95,14 +96,14 @@ def _get_fields(poll: LoadedPoll) -> dict[str, object]:
         "max_selections": state.start.max_selections,
         "ended": state.ended,
         "end_event_id": state.end_event_id,
-        "total_voters": state.total_voters,
-        "has_responses": state.has_responses,
         "complete": state.complete,
         "unreadable_count": state.unreadable_count,
     }
-    # Do not present a stale tally or a winner if any known part of the poll is missing.
+    # A complete undisclosed poll can report response presence, not numeric turnout.
+    if state.complete:
+        result["has_responses"] = state.has_responses
     if state.show_results and state.complete:
-        result.update(counts=dict(state.counts), winner_ids=state.winner_ids)
+        result.update(counts=dict(state.counts), winner_ids=state.winner_ids, total_voters=state.total_voters)
     else:
         result["results_hidden"] = True
     return result
@@ -224,7 +225,7 @@ async def _dispatch(
     else:
         _require_close_allowed(context, poll)
         event_type = STABLE_POLL_END_TYPE if poll.root.event_type == STABLE_POLL_START_TYPE else UNSTABLE_POLL_END_TYPE
-        content = build_poll_end_content(event_id, event_type=event_type)
+        content = build_poll_end_content(event_id, format_poll_end_summary(poll.state), event_type=event_type)
     sent = await send_poll_event(context, room_id, event_type, content, power=poll.power, root=poll.root)
     return {"event_id": sent, "poll_event_id": event_id}
 

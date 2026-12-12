@@ -179,7 +179,7 @@ async def load_poll(
     ):
         msg = "No readable poll start at event_id."
         raise PollToolError(msg)
-    window = await read_room_history_window(context, room_id)
+    window = await read_room_history_window(context, room_id, for_requester=context.requester_id is not None)
     if not await window.allows_raw_event(source):
         msg = "Poll is outside the requester's readable room history."
         raise PollToolError(msg)

@@ -499,7 +499,7 @@ class ListeningService:
         observed_room = bot.client.rooms.get(room_id) if bot.client is not None else None
         heard: list[HeardMessage] = []
         for index, message in enumerate(messages):
-            if message.is_poll or message.sender == bot.matrix_id.full_id or is_member_notification(message.content):
+            if message.sender == bot.matrix_id.full_id or is_member_notification(message.content):
                 continue
             facts = bot.ingress_validator.classify_source(message.sender, {"content": message.content}, room_id=room_id)
             if facts.sender_entity_name is None and carries_agent_authored_marker(message.content):

@@ -8,12 +8,11 @@ from typing import TYPE_CHECKING
 import nio
 from aiohttp import ClientError
 
-from mindroom.constants import ACTING_REQUESTER_KEY
 from mindroom.matrix.client_delivery import cached_room, resolve_room_encryption_outcome, send_room_event_result
 from mindroom.matrix.event_types import POLL_END_EVENT_TYPES
 from mindroom.matrix.joined_members import read_joined_members
 from mindroom.matrix.large_messages import fits_one_event
-from mindroom.matrix.provenance import TurnOutput, stamped
+from mindroom.matrix.provenance import TurnOutput, read_acting_requester, stamped
 from mindroom.matrix.room_power import send_power_level, user_power_level
 from mindroom.matrix.room_reconciliation import read_room_creators
 from mindroom.requester_identity import equivalent_requester_ids, is_persisted_managed_entity_id
@@ -78,7 +77,7 @@ def _management_requesters(
 ) -> set[str]:
     sender, author = context.client.user_id, root.sender
     if not requesters or (
-        root.content.get(ACTING_REQUESTER_KEY) == context.requester_id
+        read_acting_requester(root.content) == context.requester_id
         and (author == sender or is_persisted_managed_entity_id(author, context.current_config, context.runtime_paths))
     ):
         return requesters
@@ -162,6 +161,8 @@ async def send_poll_event(
     if not isinstance(encrypted, bool) or (encrypted and (room is None or not room.encrypted)):
         msg = "Cannot safely send a poll: room encryption is unavailable or unverified."
         raise ValueError(msg)
+    # Sync may have installed encryption while the plaintext state lookup was in flight.
+    encrypted = encrypted or (room is not None and room.encrypted)
     if encrypted:
         # Both event thresholds use the same power levels: the strongest eligible ID must clear both.
         _require_send_power(client.user_id, requesters, power, "m.room.encrypted")
