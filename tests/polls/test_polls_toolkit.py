@@ -15,6 +15,7 @@ import pytest_asyncio
 from nio.crypto import InboundGroupSession, OlmAccount, OutboundGroupSession
 from nio.responses import RoomEventRelationsResponse
 
+from mindroom.config.auth import AuthorizationConfig
 from mindroom.constants import ACTING_REQUESTER_KEY
 from mindroom.custom_tools import polls as polls_module
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
@@ -32,6 +33,7 @@ from mindroom.matrix.event_types import (
 from mindroom.matrix.polls import (
     PollKind,
     PollStart,
+    build_poll_edit_content,
     build_poll_end_content,
     build_poll_response_content,
     build_poll_start_content,
@@ -50,6 +52,7 @@ pytestmark = pytest.mark.asyncio
 _POLL = "$poll"
 _ALICE = "@alice:localhost"
 _BOB = "@bob:localhost"
+_BRIDGE = "@bridge_alice:localhost"
 
 
 @dataclass
@@ -60,6 +63,7 @@ class _Room:
     sent: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
     reads: list[str] = field(default_factory=list)
     powers: dict[str, Any] | None = field(default_factory=dict)
+    joined: set[str] | None = field(default_factory=lambda: {_ALICE, _BOB})
     create: dict[str, Any] = field(default_factory=dict)
     additional_state: list[dict[str, Any]] = field(default_factory=list)
     thread_events: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -119,8 +123,22 @@ class _Room:
                 ],
                 self.context.room_id,
             )
+        return self.room_state_or_members(response, unquote(url.path), response_data)
+
+    def room_state_or_members(
+        self,
+        response: type[nio.Response],
+        path: str,
+        response_data: tuple[str, ...],
+    ) -> nio.Response:
+        """Serve single state events and the roster used for poll write authorization."""
+        if response is nio.JoinedMembersResponse:
+            self.reads.append("joined_members")
+            if self.joined is None:
+                return nio.JoinedMembersError("Unavailable", "M_FORBIDDEN", room_id=self.context.room_id)
+            return response.from_dict({"joined": {user_id: {} for user_id in self.joined | {self.bot}}}, *response_data)
         assert response is nio.RoomGetStateEventResponse
-        key = unquote(url.path).rstrip("/").split("/")[-1]
+        key = path.rstrip("/").split("/")[-1]
         self.reads.append(key)
         content = {
             "m.room.create": self.create,
@@ -195,7 +213,7 @@ async def test_create_stamps_requester_and_thread_fallback(room: _Room) -> None:
         "m.in_reply_to": {"event_id": "$latest"},
     }
     assert [answer["id"] for answer in content[kind]["answers"]] == [answer["id"] for answer in result["answers"]]
-    assert room.reads == ["state", "m.room.power_levels", "m.room.create", "m.room.encryption"]
+    assert room.reads == ["state", "m.room.power_levels", "m.room.create", "joined_members", "m.room.encryption"]
 
 
 @pytest.mark.parametrize("visibility", ["joined", "invited"])
@@ -344,6 +362,21 @@ async def test_get_and_close_standard_name_poll(room: _Room, stable_content: dic
     assert content["m.text"] == [{"body": "Poll closed."}]
     assert UNSTABLE_POLL_END_TYPE not in content
     assert STABLE_POLL_END_TYPE not in content
+
+
+async def test_edit_preserves_the_effective_poll_settings_unless_explicitly_changed(
+    room: _Room,
+    draft: PollStart,
+) -> None:
+    """Omitting settings preserves the latest definition, not the root's disclosed single-select defaults."""
+    updated = replace(draft, kind=PollKind.UNDISCLOSED, max_selections=2)
+    room.pages = [[wire_event("$edit", build_poll_edit_content(_POLL, updated), sender=room.bot, ts=12)]]
+    fields = {"question": "Dinner?", "answers": ["Pizza", "Tacos"]}
+    assert (await room.run("edit", **fields))["status"] == "ok"
+    assert (await room.run("edit", **fields, kind="disclosed", max_selections=1))["status"] == "ok"
+    first, second = [content["m.new_content"][event_type] for event_type, content in room.sent]
+    assert (first["kind"], first["max_selections"]) == ("org.matrix.msc3381.poll.undisclosed", 2)
+    assert (second["kind"], second["max_selections"]) == ("org.matrix.msc3381.poll.disclosed", 1)
 
 
 @pytest.mark.parametrize("unreadable", [False, True], ids=["retraction", "undecryptable-edit"])
@@ -622,6 +655,71 @@ async def test_encrypted_poll_requires_requester_power_for_encrypted_envelope(ro
     denied = await room.run("create", thread_id="room", question="Q?", answers=["A", "B"])
     assert denied["status"] == "error"
     assert denied["message"] == "Requester lacks permission to send m.room.encrypted in this room."
+    assert not room.sent
+
+
+@pytest.mark.parametrize(
+    ("action", "event_type"),
+    [("create", UNSTABLE_POLL_START_TYPE), ("edit", UNSTABLE_POLL_START_TYPE), ("close", UNSTABLE_POLL_END_TYPE)],
+)
+async def test_poll_write_uses_only_the_power_of_joined_requester_ids(
+    room: _Room,
+    action: Literal["create", "edit", "close"],
+    event_type: str,
+) -> None:
+    """An alias can't lend its membership to a non-joined canonical account with retained power."""
+    config = room.context.config.model_copy(update={"authorization": AuthorizationConfig(aliases={_ALICE: [_BRIDGE]})})
+    room.context = replace(room.context, config=config)
+    room.joined = {_BRIDGE}
+    room.powers = {"events": {event_type: 50}, "users": {room.bot: 50, _ALICE: 100}}
+    kwargs = {"question": "Q?", "answers": ["A", "B"]} if action != "close" else {}
+    denied = await room.run(action, **kwargs)
+    assert denied["status"] == "error"
+    assert denied["message"] == f"Requester lacks permission to send {event_type} in this room."
+    assert not room.sent
+
+    room.powers["users"] = {room.bot: 50, _BRIDGE: 50}
+    assert (await room.run(action, **kwargs))["status"] == "ok"
+
+
+@pytest.mark.parametrize("action", ["edit", "close"])
+async def test_poll_moderation_requires_a_joined_requester(room: _Room, action: Literal["edit", "close"]) -> None:
+    """A non-joined account's power cannot authorize an edit or close even if the joined alias can send."""
+    config = room.context.config.model_copy(update={"authorization": AuthorizationConfig(aliases={_ALICE: [_BRIDGE]})})
+    room.context = replace(room.context, config=config)
+    room.joined = {_BRIDGE}
+    room.root["content"][ACTING_REQUESTER_KEY] = _BOB
+    room.powers = {"users": {_ALICE: 100, _BRIDGE: 10}}
+    kwargs = {"question": "Q?", "answers": ["A", "B"]} if action == "edit" else {}
+    assert (await room.run(action, **kwargs))["message"] == f"Requester is not authorized to {action} this poll."
+    assert not room.sent
+
+    room.powers["users"] = {_BRIDGE: 50}
+    assert (await room.run(action, **kwargs))["status"] == "ok"
+
+
+async def test_poll_close_cannot_split_ownership_and_send_power_between_joined_ids(room: _Room) -> None:
+    """The join, close authority, and power to send must belong to the same requester account."""
+    config = room.context.config.model_copy(update={"authorization": AuthorizationConfig(aliases={_ALICE: [_BRIDGE]})})
+    room.context = replace(room.context, config=config)
+    room.joined = {_ALICE, _BRIDGE}
+    room.root["sender"] = _BRIDGE
+    room.powers = {"events": {UNSTABLE_POLL_END_TYPE: 40}, "users": {room.bot: 50, _ALICE: 40}}
+    denied = await room.run("close")
+    assert denied["message"] == f"Requester lacks permission to send {UNSTABLE_POLL_END_TYPE} in this room."
+    assert not room.sent
+
+    room.powers["users"][_BRIDGE] = 40
+    assert (await room.run("close"))["status"] == "ok"
+
+
+@pytest.mark.parametrize("joined", [None, {_BOB}], ids=["unreadable", "not-joined"])
+async def test_poll_write_requires_verified_requester_membership(room: _Room, joined: set[str] | None) -> None:
+    """The current conversation alone doesn't prove the requester is joined."""
+    room.joined = joined
+    result = await room.run("create", question="Q?", answers=["A", "B"])
+    assert result["status"] == "error"
+    assert "membership" in result["message"]
     assert not room.sent
 
 

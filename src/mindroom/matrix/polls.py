@@ -15,7 +15,6 @@ from mindroom.matrix.event_types import (
     UNSTABLE_POLL_END_TYPE,
     UNSTABLE_POLL_RESPONSE_TYPE,
     UNSTABLE_POLL_START_TYPE,
-    is_poll_end_type,
     is_poll_response_type,
     is_poll_start_type,
     is_timeline_event,
@@ -36,6 +35,7 @@ __all__ = [
     "build_poll_start_content",
     "derive_poll_state",
     "format_poll_context_summary",
+    "is_poll_end_for",
     "new_answer_id",
     "parse_poll_replacement",
     "parse_poll_response_content",
@@ -329,6 +329,19 @@ def poll_relation_type(content: Mapping[str, object], poll_id: str) -> str | Non
     return None
 
 
+def is_poll_end_for(event: PollRelationEvent, poll_id: str) -> bool:
+    """Check the reference and required end payload, independent of the sender's authority."""
+    if poll_relation_type(event.content, poll_id) != "m.reference":
+        return False
+    if event.event_type == STABLE_POLL_END_TYPE:
+        return bool(_read_text(event.content, stable=True))
+    return (
+        event.event_type == UNSTABLE_POLL_END_TYPE
+        and event.content.get(UNSTABLE_POLL_END_TYPE) == {}
+        and bool(_read_text(event.content, stable=False))
+    )
+
+
 def parse_poll_replacement(root: PollRelationEvent, edit: PollRelationEvent) -> PollStart | None:
     """Return the replacement definition only for a valid edit of this original."""
     if (
@@ -367,13 +380,7 @@ def derive_poll_state(
     """Reduce a snapshot without I/O; select each sender's newest vote before validating it."""
     start = _effective_start(root_event, edits)
     end = min(
-        (
-            event
-            for event in ends
-            if is_poll_end_type(event.event_type)
-            and poll_relation_type(event.content, root_event.event_id) == "m.reference"
-            and may_close(event.sender)
-        ),
+        (event for event in ends if is_poll_end_for(event, root_event.event_id) and may_close(event.sender)),
         key=lambda event: event.order,
         default=None,
     )

@@ -11039,11 +11039,11 @@
                 "disclosed",
                 "undisclosed"
               ],
-              "description": "Whether votes are visible before close, for create or edit."
+              "description": "Whether votes are visible before close. Defaults to disclosed on create; unchanged on edit if omitted."
             },
             "max_selections": {
               "type": "integer",
-              "description": "Maximum choices per voter, for create or edit."
+              "description": "Maximum choices per voter. Defaults to 1 on create; unchanged on edit if omitted."
             }
           },
           "required": [

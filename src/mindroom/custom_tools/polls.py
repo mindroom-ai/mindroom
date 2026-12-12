@@ -41,6 +41,7 @@ from mindroom.matrix.event_types import (
     is_poll_end_type,
     is_poll_response_type,
 )
+from mindroom.matrix.joined_members import read_joined_members
 from mindroom.matrix.large_messages import fits_one_event
 from mindroom.matrix.message_builder import build_thread_relation
 from mindroom.matrix.polls import (
@@ -52,6 +53,7 @@ from mindroom.matrix.polls import (
     build_poll_end_content,
     build_poll_start_content,
     derive_poll_state,
+    is_poll_end_for,
     new_answer_id,
     parse_poll_start_content,
     poll_relation_type,
@@ -61,7 +63,7 @@ from mindroom.matrix.provenance import TurnOutput, stamped
 from mindroom.matrix.room_power import send_power_level, user_power_level
 from mindroom.matrix.room_reconciliation import read_room_creators
 from mindroom.matrix_identifiers import storable_matrix_id
-from mindroom.requester_identity import is_persisted_managed_entity_id
+from mindroom.requester_identity import equivalent_requester_ids, is_persisted_managed_entity_id
 from mindroom.tool_system.authoring import Toolkit, tool
 
 if TYPE_CHECKING:
@@ -170,7 +172,7 @@ class _PollRelations:
             return
         relation = poll_relation_type(parsed.content, root.event_id)
         is_edit = relation == "m.replace" and parsed.event_type == root.event_type and parsed.sender == root.sender
-        is_end = relation == "m.reference" and is_poll_end_type(parsed.event_type)
+        is_end = is_poll_end_for(parsed, root.event_id)
         is_response = relation == "m.reference" and is_poll_response_type(parsed.event_type)
         if not (is_edit or is_end or is_response):
             return
@@ -288,8 +290,8 @@ async def _load_poll(
 def _poll_draft(
     question: str | None,
     answers: list[str | dict[str, str]] | None,
-    kind: str,
-    max_selections: int,
+    kind: str | None,
+    max_selections: int | None,
     *,
     original: PollStart | None = None,
 ) -> PollStart:
@@ -303,11 +305,13 @@ def _poll_draft(
             previous = old_ids.get(text.strip().casefold())
             answer_id = previous if previous is not None and previous not in explicit_ids else new_answer_id()
         options.append(PollAnswer(answer_id, text))
+    default_kind = original.kind if original else PollKind.DISCLOSED
+    default_limit = original.max_selections if original else 1
     draft = PollStart(
         question or "",
         tuple(options),
-        PollKind(kind),
-        max_selections,
+        PollKind(kind) if kind is not None else default_kind,
+        max_selections if max_selections is not None else default_limit,
         original.event_type if original else UNSTABLE_POLL_START_TYPE,
     )
     validate_poll_draft(draft)
@@ -337,14 +341,37 @@ def _get_fields(poll: _LoadedPoll) -> dict[str, object]:
     return result
 
 
-def _require_send_power(context: ToolRuntimeContext, power: _PollPower | None, event_type: str) -> None:
+async def _joined_requester_ids(context: ToolRuntimeContext, room_id: str) -> set[str]:
+    requester = context.requester_id
+    if not requester:
+        return set()
+    try:
+        response = await read_joined_members(context.client, room_id)
+    except _MATRIX_READ_ERRORS:
+        response = None
+    if not isinstance(response, nio.JoinedMembersResponse) or response.room_id != room_id:
+        msg = "Cannot verify requester membership in the target room."
+        raise _PollToolError(msg)
+    joined = {member.user_id for member in response.members}
+    if not (requesters := joined & equivalent_requester_ids(requester, context.current_config, context.runtime_paths)):
+        msg = "Requester needs current room membership to write polls."
+        raise _PollToolError(msg)
+    return requesters
+
+
+def _require_send_power(
+    sender: str,
+    requesters: set[str],
+    power: _PollPower | None,
+    event_type: str,
+) -> None:
     if power is None or (required := send_power_level(power.levels, event_type)) is None:
         msg = "Cannot safely send a poll: required room power levels are unavailable."
         raise _PollToolError(msg)
-    if context.requester_id and power.level(context.requester_id) < required:
+    if requesters and not any(power.level(requester) >= required for requester in requesters):
         msg = f"Requester lacks permission to send {event_type} in this room."
         raise _PollToolError(msg)
-    if power.level(context.client.user_id) < required:
+    if power.level(sender) < required:
         msg = f"The sending account lacks permission to send {event_type} in this room."
         raise _PollToolError(msg)
 
@@ -356,10 +383,14 @@ async def _send_poll_event(
     content: dict[str, object],
     *,
     power: _PollPower | None,
-    acting_requester: str | None = None,
+    root: PollRelationEvent | None = None,
 ) -> str:
-    _require_send_power(context, power, event_type)
     client = context.client
+    requesters = await _joined_requester_ids(context, room_id)
+    if root is not None:
+        requesters = _management_requesters(context, requesters, root, power, closing=is_poll_end_type(event_type))
+    _require_send_power(client.user_id, requesters, power, event_type)
+    acting_requester = (context.requester_id or None) if root is None else None
     provenance = TurnOutput(context.turn_restrictions, acting_requester=acting_requester)
     try:
         encrypted = await resolve_room_encryption_outcome(client, room_id, operation="polls", verify_plaintext=True)
@@ -371,8 +402,8 @@ async def _send_poll_event(
         msg = "Cannot safely send a poll: room encryption is unavailable or unverified."
         raise ValueError(msg)
     if encrypted:
-        # Matrix checks the outer event type, so both actors must also be allowed to send the envelope.
-        _require_send_power(context, power, "m.room.encrypted")
+        # Both event thresholds use the same power levels: the strongest eligible ID must clear both.
+        _require_send_power(client.user_id, requesters, power, "m.room.encrypted")
     if not fits_one_event(
         client,
         room_id,
@@ -445,7 +476,6 @@ async def _create_poll(
         draft.event_type,
         content,
         power=await _read_poll_power(context.client, room_id),
-        acting_requester=context.requester_id or None,
     )
     return {"event_id": event_id, "thread_id": thread_id, "answers": [asdict(answer) for answer in draft.answers]}
 
@@ -455,6 +485,28 @@ def _is_acting_requester(context: ToolRuntimeContext, root: PollRelationEvent, r
         root.sender == context.client.user_id
         or is_persisted_managed_entity_id(root.sender, context.current_config, context.runtime_paths)
     )
+
+
+def _management_requesters(
+    context: ToolRuntimeContext,
+    requesters: set[str],
+    root: PollRelationEvent,
+    power: _PollPower | None,
+    *,
+    closing: bool,
+) -> set[str]:
+    if not requesters or _is_acting_requester(context, root, context.requester_id):
+        return requesters
+    owners = {context.client.user_id}
+    if closing:
+        owners.add(root.sender)
+    # Filter first so the ID whose power authorizes the send can also manage this poll.
+    allowed = {uid for uid in requesters if uid in owners or (power is not None and power.allows_redaction(uid))}
+    if not allowed:
+        action = "close" if closing else "edit"
+        msg = f"Requester is not authorized to {action} this poll."
+        raise _PollToolError(msg)
+    return allowed
 
 
 def _require_edit_allowed(context: ToolRuntimeContext, poll: _LoadedPoll) -> None:
@@ -469,15 +521,6 @@ def _require_edit_allowed(context: ToolRuntimeContext, poll: _LoadedPoll) -> Non
     ):
         msg = "Only the poll sender can edit a fully readable, open poll with no responses."
         raise ValueError(msg)
-    requester = context.requester_id
-    if (
-        requester
-        and requester != context.client.user_id
-        and not _is_acting_requester(context, poll.root, requester)
-        and (poll.power is None or not poll.power.allows_redaction(requester))
-    ):
-        msg = "Requester is not authorized to edit this poll."
-        raise ValueError(msg)
 
 
 def _require_close_allowed(context: ToolRuntimeContext, poll: _LoadedPoll) -> None:
@@ -488,17 +531,9 @@ def _require_close_allowed(context: ToolRuntimeContext, poll: _LoadedPoll) -> No
     if state.ended:
         msg = "Poll is already closed."
         raise ValueError(msg)
-    client_id, requester = context.client.user_id, context.requester_id
+    client_id = context.client.user_id
     if client_id != poll.root.sender and not power.allows_redaction(client_id):
         msg = "The sending account is not authorized to close this poll."
-        raise ValueError(msg)
-    if (
-        requester
-        and requester not in {client_id, poll.root.sender}
-        and not _is_acting_requester(context, poll.root, requester)
-        and not power.allows_redaction(requester)
-    ):
-        msg = "Requester is not authorized to close this poll."
         raise ValueError(msg)
 
 
@@ -520,8 +555,8 @@ class PollsTools(Toolkit):
         event_id: str | None = None,
         question: str | None = None,
         answers: list[str | dict[str, str]] | None = None,
-        kind: Literal["disclosed", "undisclosed"] = "disclosed",
-        max_selections: int = 1,
+        kind: Literal["disclosed", "undisclosed"] | None = None,
+        max_selections: int | None = None,
     ) -> str:
         """Create, read, replace, or close a native Matrix poll. Undisclosed counts stay hidden until close.
 
@@ -532,8 +567,8 @@ class PollsTools(Toolkit):
             event_id: Poll start event ID, required for get, edit, and close.
             question: Full question for create or edit.
             answers: 2-10 options for create or edit. Use strings, or {id, text} objects to retain IDs on edit.
-            kind: Whether votes are visible before close, for create or edit.
-            max_selections: Maximum choices per voter, for create or edit.
+            kind: Whether votes are visible before close. Defaults to disclosed on create; unchanged on edit if omitted.
+            max_selections: Maximum choices per voter. Defaults to 1 on create; unchanged on edit if omitted.
 
         """
         context = tool_context_or_error(_payload, "Matrix polls")
@@ -581,8 +616,8 @@ class PollsTools(Toolkit):
         event_id: str | None,
         question: str | None,
         answers: list[str | dict[str, str]] | None,
-        kind: str,
-        max_selections: int,
+        kind: str | None,
+        max_selections: int | None,
     ) -> dict[str, object]:
         if action == "create":
             if event_id is not None:
@@ -593,8 +628,7 @@ class PollsTools(Toolkit):
             msg = "Unsupported poll action."
             raise ValueError(msg)
         if thread_id is not None or (
-            action != "edit"
-            and (question is not None or answers is not None or kind != "disclosed" or max_selections != 1)
+            action != "edit" and any(value is not None for value in (question, answers, kind, max_selections))
         ):
             msg = "Unexpected fields for this poll action."
             raise ValueError(msg)
@@ -622,5 +656,5 @@ class PollsTools(Toolkit):
                 STABLE_POLL_END_TYPE if poll.root.event_type == STABLE_POLL_START_TYPE else UNSTABLE_POLL_END_TYPE
             )
             content = build_poll_end_content(event_id, event_type=event_type)
-        sent = await _send_poll_event(context, room_id, event_type, content, power=poll.power)
+        sent = await _send_poll_event(context, room_id, event_type, content, power=poll.power, root=poll.root)
         return {"event_id": sent, "poll_event_id": event_id}

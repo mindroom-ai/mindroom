@@ -120,3 +120,42 @@ def test_redacted_and_contentless_wire_events_do_not_vote_or_end() -> None:
     redacted["unsigned"] = {"redacted_because": {}}
     assert PollRelationEvent.from_source(redacted) is None
     assert PollRelationEvent.from_source(wire_event("$end", {}, event_type=STABLE_POLL_END_TYPE)) is None
+
+
+@pytest.mark.parametrize(
+    ("event_type", "malformed_text", "valid_payload"),
+    [
+        (STABLE_POLL_END_TYPE, {}, {"m.text": [{"body": "Closed"}]}),
+        (STABLE_POLL_END_TYPE, {"m.text": "Closed"}, {"m.text": [{"body": "Closed"}]}),
+        (
+            UNSTABLE_POLL_END_TYPE,
+            {"org.matrix.msc1767.text": "Closed"},
+            {"org.matrix.msc1767.text": "Closed", UNSTABLE_POLL_END_TYPE: {}},
+        ),
+        (
+            UNSTABLE_POLL_END_TYPE,
+            {UNSTABLE_POLL_END_TYPE: {}},
+            {"org.matrix.msc1767.text": "Closed", UNSTABLE_POLL_END_TYPE: {}},
+        ),
+    ],
+)
+def test_malformed_end_does_not_reveal_results_or_cut_off_votes(
+    root: PollRelationEvent,
+    draft: PollStart,
+    event_type: str,
+    malformed_text: dict[str, object],
+    valid_payload: dict[str, object],
+) -> None:
+    """A reference and an authorized sender are not a valid end without the wire payload."""
+    root = replace(root, content=build_poll_start_content(replace(draft, kind=PollKind.UNDISCLOSED)))
+    relation = {"m.relates_to": {"rel_type": "m.reference", "event_id": root.event_id}}
+    malformed = PollRelationEvent("$malformed", root.sender, 11, event_type, {**relation, **malformed_text})
+    valid = PollRelationEvent("$valid", root.sender, 13, event_type, {**relation, **valid_payload})
+    responses = [vote("$between", "bob", 12, "b")]
+    open_state = derive_poll_state(root, [], responses, [malformed], may_close=lambda _: True)
+    assert not open_state.ended
+    assert not open_state.show_results
+    closed_state = derive_poll_state(root, [], responses, [malformed, valid], may_close=lambda _: True)
+    assert closed_state.end_event_id == "$valid"
+    assert closed_state.show_results
+    assert closed_state.winner_ids == ("b",)
