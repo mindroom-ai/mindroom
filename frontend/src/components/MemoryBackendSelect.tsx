@@ -45,11 +45,7 @@ export function MemoryBackendSelect({
   const pluginId = `${id}-plugin`;
 
   function select(next: string) {
-    if (next === "plugin") {
-      setDraft("");
-      return;
-    }
-    setDraft(undefined);
+    setDraft(next === "plugin" ? "" : undefined);
     if (next === "inherit" && inheritFrom !== undefined) onChange(undefined);
     if (next === "mem0" || next === "file" || next === "none") onChange(next);
   }

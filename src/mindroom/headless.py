@@ -524,9 +524,7 @@ async def _requester_context(
     except PluginValidationError as exc:
         raise HeadlessConfigError([str(exc)]) from exc
     async with AsyncExitStack() as stack:
-        # With no enabled plugins the loader may have returned a view of the primary publisher.
-        if serving.generation.memory is not None and serving.generation.memory is not plugins.generation.memory:
-            stack.push_async_callback(retire_memory, serving.generation)
+        stack.push_async_callback(retire_memory, serving.generation)
         lifetime = HookRegistryState(serving.hooks).lifetime()
         stack.callback(lifetime.end)
         yield DetachedRequesterContext(

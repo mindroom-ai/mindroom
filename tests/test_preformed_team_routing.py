@@ -703,8 +703,6 @@ async def test_only_mem0_built_in_agent_saves_each_conversation(
     queue = bot._response_runner.locked.memory_persistence(
         config=config,
         plugins=config_plugins(config, runtime_paths),
-        room_state_events_querier=None,
-        room_state_snapshot_querier=None,
         turn_id="turn",
         memory_exposures=[],
         agent_name="a1",
@@ -757,8 +755,6 @@ async def test_job_follow_up_hands_no_prompt_to_memory(
         return bot._response_runner.locked.memory_persistence(
             config=config,
             plugins=config_plugins(config, runtime_paths),
-            room_state_events_querier=None,
-            room_state_snapshot_querier=None,
             turn_id="turn",
             memory_exposures=[],
             agent_name=agent_name,

@@ -51,28 +51,18 @@ def strip_user_turn_time_prefix(text: str) -> str:
     return _USER_TURN_TIME_PREFIX_RE.sub("", text, count=1)
 
 
-def _build_conversation_messages(
-    thread_history: Sequence[ResolvedVisibleMessage],
-    current_prompt: str,
-    user_id: str,
-) -> list[dict[str, str]]:
-    messages: list[dict[str, str]] = []
-    for message in thread_history:
-        role = "user" if message.sender == user_id else "assistant"
-        body = redact_memory_text(body_without_tool_markers(message.body, message.content)).strip()
-        if not body:
-            continue
-        messages.append({"role": role, "content": body})
-    messages.append({"role": "user", "content": redact_memory_text(current_prompt)})
-    return messages
-
-
 def build_memory_messages(
     prompt: str,
     thread_history: Sequence[ResolvedVisibleMessage] | None,
     user_id: str | None,
 ) -> list[dict[str, str]]:
     """Redact automatic writes, keeping the current prompt as the final user message."""
+    messages: list[dict[str, str]] = []
     if thread_history and user_id:
-        return _build_conversation_messages(thread_history, prompt, user_id)
-    return [{"role": "user", "content": redact_memory_text(prompt)}]
+        for message in thread_history:
+            role = "user" if message.sender == user_id else "assistant"
+            body = redact_memory_text(body_without_tool_markers(message.body, message.content)).strip()
+            if body:
+                messages.append({"role": role, "content": body})
+    messages.append({"role": "user", "content": redact_memory_text(prompt)})
+    return messages

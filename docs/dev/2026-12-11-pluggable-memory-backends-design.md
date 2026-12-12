@@ -87,7 +87,7 @@ Only add a rule for plugin participation:
 
 | Effective selectors | Team writer |
 | --- | --- |
-| Only built-ins | Preserve `config/resolution.py:204–207` exactly: a single distinct value stays itself, otherwise `mem0`, including `file` plus `none`. |
+| Only built-ins | Preserve existing resolution: a single distinct value stays itself, otherwise `mem0`, including `file` plus `none`. |
 | All `plugin:notes` | `plugin:notes`, regardless of which members inherited it. |
 | `plugin:notes` plus **any** different selector | Reject, including `none`, a built-in with storage or another plugin. Never route this mixture to Mem0. |
 
@@ -132,7 +132,7 @@ Watcher roots are already scanned as trees.
 
 `publish_plugins` compares module identities, so the selector-only copy cancels zero module tasks.
 Keep the prior watcher baseline for unchanged code and let `PluginLifespans._apply_published` adopt the copy without restarting services or closing websockets when the loaded-plugin mapping is identical.
-On a **full** code reload `publish_plugins` requests cancellation at commit of unfinished tasks held by replaced plugin modules (globals and one-level containers, subject to the existing process-state exemption; `tool_system/plugins.py:683–692,1464–1514`).
+On a **full** code reload `publish_plugins` requests cancellation at commit of unfinished tasks held by replaced plugin modules (globals and one-level containers, subject to the existing process-state exemption).
 It does not scan every running coroutine by source file.
 Providers must not depend on module-owned background tasks surviving a code reload; own resources on the returned instance and clean them up in `aclose()`.
 
@@ -160,80 +160,13 @@ At the **facade** in `memory/functions.py`, before lookup/borrow, handle just on
 
 ## Public API 1.67
 
-Export the following from `mindroom.plugin_api`, with one minor bump from `(1, 66)` to `(1, 67)`.
+See the [plugin guide](../plugins.md) for the public memory contract.
 `MemoryProvider` is the protocol; the config module's `MemoryBackend` remains the selector type.
 Put the lightweight protocol, context, capabilities, exposure, add outcome and failures beside the backend-neutral types, not in `_backend.py` with the concrete storage imports.
 Use the existing `MemoryResult`, `MemorySearchOutcome`, `MemoryEntrypointContext` and `MemoryNotFoundError` from `memory/shared.py` unchanged.
 Importing either submodule first runs `memory/__init__.py`, which eagerly imports `file_backend` today.
 Resolve its two documented file helpers lazily, retaining their signatures and keeping storage out of `plugin_api` and the loader.
 Also export the existing `ToolExecutionIdentity` as an annotation type; `Config`, `RuntimePaths` and `RoomStateEvent` are already public.
-
-```python
-@dataclass(frozen=True)
-class MemoryCapabilities:
-    stores_conversations: bool = False
-    supports_entrypoint_context: bool = False
-    supports_scope_hint: bool = False
-
-@dataclass(frozen=True)
-class MemoryAddResult:
-    status: Literal["created", "updated", "duplicate", "similar"]
-    similar: tuple[MemoryResult, ...] = ()
-
-@dataclass(frozen=True)
-class MemoryExposure:
-    backend: str
-    token: str
-
-@dataclass(frozen=True, kw_only=True)
-class MemoryCallContext:
-    backend: str
-    caller: str | tuple[str, ...]
-    config: Config
-    runtime_paths: RuntimePaths
-    identity: ToolExecutionIdentity | None
-    operation: Literal["add", "search", "list_all", "get", "update", "delete", "store_conversation", "load_entrypoint_context"]
-    session_id: str | None
-    requester_id: str | None
-    team_name: str | None = None
-    scope: str | None
-    room_state_events_querier: HookRoomStateEventsQuerier | None
-    room_state_snapshot_querier: HookRoomStateSnapshotQuerier | None = None
-    turn_id: str | None = None
-    _exposures: list[MemoryExposure] | None = field(default=None, repr=False, compare=False)
-    _frozen_exposures: tuple[MemoryExposure, ...] | None = field(default=None, repr=False, compare=False)
-
-    @property
-    def exposures(self) -> tuple[MemoryExposure, ...] | None: ...
-
-    @property
-    def agent_name(self) -> str | None: ...
-    @property
-    def room_id(self) -> str | None: ...
-    @property
-    def thread_id(self) -> str | None: ...
-    async def query_room_state_events(self, room_id: str, event_type: str) -> dict[str, RoomStateEvent] | None: ...
-    async def query_room_state_snapshot(self, room_id: str, event_types: Sequence[str]) -> dict[str, dict[str, RoomStateEvent]] | None: ...
-    def expose(self, token: str) -> None: ...
-
-class MemoryProvider(Protocol):
-    @property
-    def context_label(self) -> str: ...
-    @property
-    def capabilities(self) -> MemoryCapabilities: ...
-    async def add(self, ctx: MemoryCallContext, content: str, *, metadata: dict[str, Any] | None = None) -> MemoryAddResult: ...
-    async def search(self, ctx: MemoryCallContext, query: str, *, limit: int, editable: bool = False, recall: bool = False) -> MemorySearchOutcome: ...
-    async def list_all(self, ctx: MemoryCallContext, *, limit: int) -> list[MemoryResult]: ...
-    async def get(self, ctx: MemoryCallContext, memory_id: str) -> MemoryResult | None: ...
-    async def update(self, ctx: MemoryCallContext, memory_id: str, content: str) -> None: ...
-    async def delete(self, ctx: MemoryCallContext, memory_id: str) -> None: ...
-    async def store_conversation(self, ctx: MemoryCallContext, messages: list[dict[str, str]]) -> None: ...
-    async def load_entrypoint_context(self, ctx: MemoryCallContext) -> MemoryEntrypointContext: ...
-    async def aclose(self) -> None: ...
-
-class MemoryPolicyError(RuntimeError): ...
-class MemoryBackendUnavailableError(RuntimeError): ...
-```
 
 All operations are async, including entrypoint loading; move the existing blocking file read into the file adapter's `run_blocking_until_complete` call.
 Keep `memory/functions.py`'s named arguments for its AI-policy decorators and callers, but replace the long internal `ResolvedMemoryBackend` surface rather than maintaining parallel protocols or a forwarding adapter per operation.
@@ -286,8 +219,8 @@ Pin the destination, not an authorization decision: retained work still runs und
 | --- | --- |
 | `ai._prepare_turn_memory`, entrypoint refresh, all six explicit actions | Resolve `current_plugins(config, runtime_paths)` and take both readers from `get_tool_runtime_context().hooks` at invocation time. `ToolRuntimeSupport.build_context` pins the view and `HookBindings`; streaming binds it through `stream_in_context`, collected answers through `tool_runtime_context`. The constructor of `MemoryTools` gets identity, **not** a state reader. |
 | Member, delegated, listening, minimal CLI and live voice tools | Use the actual rebound execution identity and the same turn's hook bindings where present. `member_tool_scope` keeps the transport and bindings. `detached_tool_scope` intentionally clears Matrix context. Do not fetch a different bot's ambient client. |
-| Completed Matrix agent or configured team | At `response_runner.py:2312,2977` capture config, plugin view, identity and both live readers from `runtime.tool_context`; pass `configured_team_name` for the team and `None` for a solo agent. Replace the `!= "mem0"` gate/return in `reply_turn/locked_turn.py:289–290` with solo-file/disabled exclusions and `stores_conversations`. Preserve contact, automation, no-tools, job-follow-up, completion and configured-team-only gates. |
-| Resumed approval tools | `approval/continuation_runner.py:1379–1399` in `_continue_entity_call` uses `self.deps.tool_runtime.build_turn_context(...)`. `ToolRuntimeSupport.build_turn_context` delegates to `build_context`, which sets `hooks=replace(self.hook_context.bindings(), registry=plugins.hooks)` at `tool_system/runtime_context.py:588`. Use both readers from `tool_context.hooks` during the resumed call. |
+| Completed Matrix agent or configured team | Capture config, plugin view, identity and both live readers from `runtime.tool_context`; pass `configured_team_name` for the team and `None` for a solo agent. Replace the `!= "mem0"` gate/return in `LockedTurns.memory_persistence` with solo-file/disabled exclusions and `stores_conversations`. Preserve contact, automation, no-tools, job-follow-up, completion and configured-team-only gates. |
+| Resumed approval tools | Use both readers from `tool_context.hooks` during the resumed call. |
 | Approval save and recovered FINAL | Take the plugin view and both readers from the serving bot, and the turn ID and final ledger from the continued reply. Recovery runs no model and must not require a rebuilt tool context. |
 | RTC transcript reference | Pass the pinned plugin view and both readers bound to the call's client, with no turn ID or ledger. Preserve `source=matrix_rtc_call`, relative path and identity. Only file uses the workspace; plugins keep private-state/shared storage and receive the reference summary, not Mem0's full transcript. |
 | Headless, OpenAI-compatible, MCP, direct facade and other detached work | Use the admitted detached plugin view when present, otherwise the matching serving view, and only the identity and optional reader actually supplied. A headless session has no Matrix reader. With no serving binding a plugin call is unavailable. File auto-flush is a file-only list/append caller and needs no reader. |
@@ -353,11 +286,11 @@ For a resumed or recovered FINAL, use the delivery ledger rather than the prefix
 Share the same list through `replace` views, parallel branches and member calls contributing to the answer; independent top-level replies get distinct lists.
 Synchronous child work contributing through the same reply context shares the answer's list; independent later jobs and follow-ups get their own reply context, not a session-wide union.
 Pass the reference to frozen `ResponseIdentity` when constructing the lifecycle; collected delivery has already left `tool_runtime_context`.
-Declare `_memory_exposures: list[MemoryExposure] = field(default_factory=list, compare=False, hash=False, repr=False)` so mutation cannot affect identity comparison or hashing.
+Keep the mutable ledger out of identity comparison and hashing.
 `BeforeResponseContext`, `FinalResponseTransformContext` and `AfterResponseContext` each gain keyword-only `memory_exposures: tuple[MemoryExposure, ...] = ()`.
-`ResponseHookService` sets `memory_exposures=tuple(identity._memory_exposures)` at each actual dispatch (`response_lifecycle.py:963,986,1028`).
+`ResponseHookService` snapshots exposures at each actual dispatch.
 Whole and streamed answers retain their respective transform paths; `_emit_after_response` pairs the snapshot with the delivered Matrix ID at `ctx.result.response_event_id`, for sends and edits, without sidecar storage.
-Keep `ResponseLifecycle.finalize`'s completion/visibility gate (`:1267–1281`); do not manufacture events or infer references from optional tool traces.
+Keep `ResponseLifecycle.finalize`'s completion/visibility gate; do not manufacture events or infer references from optional tool traces.
 
 An approval resume keeps the same turn ID.
 Snapshot the list beside retained attachments in native and CLI `PausedAttempt` creation, carry the full snapshot through `ApprovalContinuation` and `ApprovalAdvance`, and restore it into the list shared by the resumed tool context and delivery identity.

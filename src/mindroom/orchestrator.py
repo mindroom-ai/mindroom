@@ -213,7 +213,10 @@ type _PluginWatchCapture = tuple[tuple[Path, ...], dict[Path, dict[Path, int]]]
 
 @dataclass(frozen=True)
 class _StagedPlugins:
-    """Plugins a config reload loaded before anything stopped, with the watcher baselines taken first."""
+    """Candidate plugins and pre-load watcher baselines.
+
+    With ``watch=None``, a selector-only copy shares installed code that must not be disposed on unwind.
+    """
 
     generation: PluginGeneration
     watch: _PluginWatchCapture | None
@@ -994,22 +997,17 @@ class _MultiAgentOrchestrator:
         """End the journal replies of removed entities; no bot remains to finish them."""
         await self.event_journal_store().end_entity_replies(entity_names.__contains__, now_ns=time.time_ns())
 
-    def _commit_plugins(
-        self,
-        generation: PluginGeneration,
-        config: Config,
-        watch: _PluginWatchCapture | None,
-    ) -> PluginReloadResult:
-        """Publish ``generation``, make its hooks for ``config`` live, and adopt the watcher baselines taken before it loaded."""
+    def _commit_plugins(self, staged: _StagedPlugins, config: Config) -> PluginReloadResult:
+        """Publish the staged plugins, hooks and watcher baselines together."""
         if self._stopping:
             msg = "Cannot publish plugins during shutdown."
             raise RuntimeError(msg)
-        result = publish_plugins(generation)
-        self._plugin_generation = generation
+        result = publish_plugins(staged.generation)
+        self._plugin_generation = staged.generation
         self.config = config
         self.hook_registry_state.registry = config_plugins(config, self.runtime_paths).hooks
-        if watch is not None:
-            self.plugin_watch.replace_snapshots(*watch)
+        if staged.watch is not None:
+            self.plugin_watch.replace_snapshots(*staged.watch)
         reset_worker_launch_config()
         for skipped in result.skipped:
             logger.warning("Plugin skipped", plugin_path=skipped.path, error=str(skipped.error))
@@ -1061,7 +1059,7 @@ class _MultiAgentOrchestrator:
             watch = self.plugin_watch.capture(config)
             try:
                 try:
-                    generation = await self._prepare_serving_plugins(config)
+                    staged = await self._prepare_serving_plugins(config, watch)
                 except Exception as exc:
                     logger.warning(
                         "Plugin reload failed; the previous plugins stay active",
@@ -1069,8 +1067,8 @@ class _MultiAgentOrchestrator:
                         error=str(exc),
                     )
                     raise
-                async with self._plugin_publication(_StagedPlugins(generation, watch)):
-                    result = self._commit_plugins(generation, config, watch)
+                async with self._plugin_publication(staged):
+                    result = self._commit_plugins(staged, config)
                 await self._plugin_lifespans.apply_published()
                 logger.info(
                     "Plugin reload complete",
@@ -1105,19 +1103,19 @@ class _MultiAgentOrchestrator:
             self.plugin_watch.sync_roots(new_config)
             reset_worker_launch_config()
         else:
-            self._commit_plugins(staged.generation, new_config, staged.watch)
+            self._commit_plugins(staged, new_config)
         if plan.reply_membership_policy_changed:
             self.agent_reply_membership_sync.invalidate(new_config, reason="config_reload")
         for bot in self.agent_bots.values():
             bot.apply_published_config()
 
-    async def _prepare_serving_plugins(self, config: Config) -> PluginGeneration:
+    async def _prepare_serving_plugins(self, config: Config, watch: _PluginWatchCapture) -> _StagedPlugins:
         """Prepare fresh code under the import lock, then activate its providers outside the lock."""
         generation = prepare_plugins(config, self.runtime_paths)
         try:
             plugins = ConfigPlugins.of(generation, config, self.runtime_paths)
             validate_tool_registry(config, plugins.tools)
-            return (await bind_memory(config, plugins)).generation
+            return _StagedPlugins((await bind_memory(config, plugins)).generation, watch)
         except BaseException:
             dispose_plugins(generation)
             raise
@@ -1127,14 +1125,15 @@ class _MultiAgentOrchestrator:
         config = plan.new_config
         if plan.plugin_changes:
             watch = self.plugin_watch.capture(config)
-            return _StagedPlugins(await self._prepare_serving_plugins(config), watch)
+            return await self._prepare_serving_plugins(config, watch)
         old = self._plugin_generation
         if old is None:
             validate_memory_plugins(config, ())
             return None
         plugins = ConfigPlugins.of(old, config, self.runtime_paths)
-        if set(memory_plugin_selectors(config).values()) == set(memory_plugin_selectors(self.config).values()):
-            validate_memory_plugins(config, plugins.memory_factories())
+        selectors = memory_plugin_selectors(config)
+        if set(selectors.values()) == set(memory_plugin_selectors(self.config).values()):
+            validate_memory_plugins(config, plugins.memory_factories(), selectors=selectors)
             return None
         serving = await bind_memory(config, plugins, retain=old.memory)
         return _StagedPlugins(serving.generation, None)
@@ -1169,11 +1168,11 @@ class _MultiAgentOrchestrator:
         freeze_startup_heap()
         watch = self.plugin_watch.capture(config)
         try:
-            generation = await self._prepare_serving_plugins(config)
+            staged = await self._prepare_serving_plugins(config, watch)
         except PluginValidationError as exc:
             # Only invalid contracts or configuration are permanent; provider outages must allow retries.
             raise PermanentStartupError(str(exc)) from exc
-        async with self._plugin_publication(_StagedPlugins(generation, watch)):
+        async with self._plugin_publication(staged):
             entity_names = configured_entity_names(config)
             entity_users = await prepare_managed_accounts(
                 config,
@@ -1186,7 +1185,7 @@ class _MultiAgentOrchestrator:
             if not self._journal_held:
                 await self._bind_event_journal()
             await self._tool_job_runtime.initialize()
-            self._commit_plugins(generation, config, watch)
+            self._commit_plugins(staged, config)
         await self._plugin_lifespans.apply_published()
         warn_about_config_risks(config, self.runtime_paths)
         if sync_mcp:
@@ -1902,24 +1901,24 @@ class _MultiAgentOrchestrator:
         await run_shutdown_step("attachment_cleanup", wait_for_attachment_cleanup_tasks())
         # Last, because every bot borrows it: closing it earlier would pull the
         # store out from under a bot still draining its outbox.
-        journal_failures: list[BaseException] = []
+        failures: list[BaseException] = list(fleet_shutdown.failures)
+
+        async def release(name: str, operation: Awaitable[None]) -> None:
+            results, cancellation = await run_shutdown_step(name, gather_shutdown_phase(operation))
+            if cancellation is not None:
+                failures.append(cancellation)
+            failures.extend(result for result in results if isinstance(result, BaseException))
+
         if not fleet_shutdown.owns_resources:
             try:
                 await run_shutdown_step("tool_job_runtime", self._tool_job_runtime.stop())
             except Exception:
                 logger.exception("Background tool job runtime shutdown failed")
-            await self._release_plugins()
+            await release("plugins", self._release_plugins())
             if self._open_journal is not None:
                 journal, self._open_journal = self._open_journal, None
                 self._journal_held = False
-                close_results, cancellation = await run_shutdown_step(
-                    "event_journal",
-                    gather_shutdown_phase(journal.close()),
-                )
-                if cancellation is not None:
-                    journal_failures.append(cancellation)
-                journal_failures.extend(result for result in close_results if isinstance(result, BaseException))
-        failures = [*fleet_shutdown.failures, *journal_failures]
+                await release("event_journal", journal.close())
         if failures:
             raise failures[0]
         self.agent_reply_membership_sync.invalidate(self.config, reason="shutdown")

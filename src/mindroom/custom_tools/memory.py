@@ -54,15 +54,17 @@ _SIMILAR_MEMORY_LIMIT = 3
 _UNSUPPORTED_SCOPE = "Error: this memory backend does not support scope."
 
 
-def _memory_result_lines(results: Sequence[MemoryResult]) -> list[str]:
-    lines = [f"Found {len(results)} memory(ies):"]
+def _numbered_rows(results: Sequence[MemoryResult], *, show_mode: bool = False) -> Iterator[str]:
     for i, mem in enumerate(results, 1):
         mid = mem.get("id", "?")
-        metadata = mem.get("metadata")
+        metadata = mem.get("metadata") if show_mode else None
         search_mode = metadata.get("search_mode") if isinstance(metadata, dict) else None
         mode_label = f" [{search_mode}]" if search_mode in {"keyword", "semantic"} else ""
-        lines.append(f"{i}. [id={mid}]{mode_label} {mem.get('memory', '')}")
-    return lines
+        yield f"{i}. [id={mid}]{mode_label} {mem.get('memory', '')}"
+
+
+def _memory_result_lines(results: Sequence[MemoryResult]) -> list[str]:
+    return [f"Found {len(results)} memory(ies):", *_numbered_rows(results, show_mode=True)]
 
 
 def _with_matches(message: str, results: Sequence[MemoryResult]) -> str:
@@ -110,10 +112,7 @@ def _degraded_search_text(outcome: MemorySearchOutcome, config: Config) -> str:
     lines = [failure_line]
     if is_embedder_auth_failure_detail(outcome.degraded_reason):
         lines.append(_embedder_credential_advice(config))
-    if outcome.results:
-        lines.append("")
-        lines.extend(_memory_result_lines(outcome.results))
-    return "\n".join(lines)
+    return _with_matches("\n".join(lines), outcome.results)
 
 
 def _memory_tool_failure(exc: Exception, *, action: str, **context: object) -> str:
@@ -137,13 +136,13 @@ def _memory_tool_failure(exc: Exception, *, action: str, **context: object) -> s
     return detail
 
 
-_ALLOWED_MEMORY_PARAMS: dict[str, frozenset[str]] = {
-    "add": frozenset({"content", "scope"}),
-    "search": frozenset({"query", "limit", "scope"}),
-    "list": frozenset({"limit", "scope"}),
-    "get": frozenset({"memory_id"}),
-    "update": frozenset({"memory_id", "content"}),
-    "delete": frozenset({"memory_id"}),
+_MEMORY_ACTION_SPECS: dict[str, tuple[tuple[str, ...], frozenset[str]]] = {
+    "add": (("content",), frozenset({"scope"})),
+    "search": (("query",), frozenset({"limit", "scope"})),
+    "list": ((), frozenset({"limit", "scope"})),
+    "get": (("memory_id",), frozenset()),
+    "update": (("memory_id", "content"), frozenset()),
+    "delete": (("memory_id",), frozenset()),
 }
 
 
@@ -157,34 +156,22 @@ def _validate_memory_params(
     scope: str | None,
 ) -> str | None:
     """Validate required and allowed parameters for ``action``."""
-    allowed = _ALLOWED_MEMORY_PARAMS.get(action)
-    if allowed is None:
-        return f"Error: unsupported memory action {action!r}. Expected one of: add, search, list, get, update, delete."
-    provided = {
-        name: value is not None
-        for name, value in (
-            ("content", content),
-            ("query", query),
-            ("memory_id", memory_id),
-            ("limit", limit),
-            ("scope", scope),
-        )
-    }
-    unexpected = [name for name, is_set in provided.items() if is_set and name not in allowed]
+    if action not in _MEMORY_ACTION_SPECS:
+        actions = ", ".join(_MEMORY_ACTION_SPECS)
+        return f"Error: unsupported memory action {action!r}. Expected one of: {actions}."
+    required, optional = _MEMORY_ACTION_SPECS[action]
+    fields = {"content": content, "query": query, "memory_id": memory_id}
+    provided = {**fields, "limit": limit, "scope": scope}
+    unexpected = [
+        name for name, value in provided.items() if value is not None and name not in required and name not in optional
+    ]
     if unexpected:
         names = ", ".join(f"`{name}`" for name in unexpected)
         return f"Error: parameter(s) {names} cannot be used with action={action!r}."
     if scope is not None and not scope.strip():
         return "Error: `scope` cannot be blank."
-    required = {
-        "add": (("content", content),),
-        "search": (("query", query),),
-        "list": (),
-        "get": (("memory_id", memory_id),),
-        "update": (("memory_id", memory_id), ("content", content)),
-        "delete": (("memory_id", memory_id),),
-    }[action]
-    for name, value in required:
+    for name in required:
+        value = fields[name]
         if value is None or not value.strip():
             return f"Error: `{name}` is required for action={action!r}."
     return None
@@ -343,8 +330,7 @@ class MemoryTools(Toolkit):
         if not similar:
             return f"Memorized: {content}"
         lines = [f"Memorized: {content}", "", "Similar existing memories:"]
-        for i, mem in enumerate(similar, 1):
-            lines.append(f"{i}. [id={mem.get('id', '?')}] {mem.get('memory', '')}")
+        lines.extend(_numbered_rows(similar))
         lines.append(
             'If the new memory corrects one of these, rewrite that entry with memory(action="update", ...), '
             "keeping its other details, so no stored memory contradicts the correction.",
@@ -409,11 +395,7 @@ class MemoryTools(Toolkit):
             if not results:
                 return "No memories stored yet."
 
-            lines = [f"All memories ({len(results)}):"]
-            for i, mem in enumerate(results, 1):
-                mid = mem.get("id", "?")
-                lines.append(f"{i}. [id={mid}] {mem.get('memory', '')}")
-            return "\n".join(lines)
+            return "\n".join([f"All memories ({len(results)}):", *_numbered_rows(results)])
         except Exception as e:
             detail = _memory_tool_failure(e, action="list", agent=self._agent_name)
             return f"Failed to list memories: {detail}"

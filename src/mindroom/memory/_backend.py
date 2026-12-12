@@ -7,14 +7,11 @@ from typing import TYPE_CHECKING
 from mindroom.memory.config import create_memory_instance
 
 from ._mem0_backend import Mem0MemoryBackend
-from ._policy import caller_memory_backend
 from .contracts import MemoryBackendUnavailableError
 from .file_backend import FileMemoryBackend
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-
-    from mindroom.config.main import Config
+    from mindroom.config.memory import MemoryBackend
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.plugins import ConfigPlugins
 
@@ -24,14 +21,12 @@ __all__ = ["resolve_memory_backend"]
 
 
 def resolve_memory_backend(
-    caller: str | Sequence[str],
-    config: Config,
+    backend: MemoryBackend,
     runtime_paths: RuntimePaths,
     *,
     plugins: ConfigPlugins | None = None,
 ) -> MemoryProvider | None:
     """Resolve the backend of an agent, or of the team its members form; None disables memory."""
-    backend = caller_memory_backend(config, caller)
     if backend == "none":
         return None
     if backend == "file":

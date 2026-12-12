@@ -4127,6 +4127,22 @@ async def test_approval_continuation_streams_into_its_reply_only_for_streaming_r
     assert _approval_reply_edits(runner.locked.client()) == [*progress_edits, (STREAM_STATUS_COMPLETED, body)]
 
 
+def _configure_memory_bot(bot: AgentBot, turn: ToolRuntimeContext, *, backend: str = "plugin:notes") -> None:
+    bot.config.plugins = turn.config.plugins
+    bot.config.memory.backend = backend
+
+
+@contextmanager
+def _resume_with_memory(bot: AgentBot, runner: ResponseRunner) -> Iterator[None]:
+    async def resume(*_args: object, tool_context: ToolRuntimeContext, **_kwargs: object) -> CompletedApprovalRun:
+        with tool_runtime_context(tool_context):
+            await memory.get_agent_memory("m", "general", bot.config, runner.deps.runtime_paths)
+        return CompletedApprovalRun(response_text="done", metadata_content={})
+
+    with patch.object(type(runner.approvals._approval_execution), "continue_run", new=resume):
+        yield
+
+
 @pytest.mark.asyncio
 async def test_frozen_final_recovery_pairs_resumed_exposures_with_acknowledged_id(
     tmp_path: Path,
@@ -4141,13 +4157,7 @@ async def test_frozen_final_recovery_pairs_resumed_exposures_with_acknowledged_i
     expected = (*prefix, ("plugin:notes", "get"))
     async with memory_turn(tmp_path, stores_conversations=True) as provider:
         publish_plugins(provider.plugins.generation)
-        bot.config.plugins = provider.config.plugins
-        bot.config.memory.backend = "plugin:notes"
-
-        async def resume(*_args: object, tool_context: ToolRuntimeContext, **_kwargs: object) -> CompletedApprovalRun:
-            with tool_runtime_context(tool_context):
-                await memory.get_agent_memory("m", "general", bot.config, runner.deps.runtime_paths)
-            return CompletedApprovalRun(response_text="done", metadata_content={})
+        _configure_memory_bot(bot, provider)
 
         async def freeze(_request: object) -> FinalDeliveryOutcome:
             saved = await store.approvals.approval_continuation(claimed.approval_id)
@@ -4159,22 +4169,15 @@ async def test_frozen_final_recovery_pairs_resumed_exposures_with_acknowledged_i
         with (
             tool_runtime_context(None),
             patch("mindroom.reply_turn.request.typing_indicator", _noop_typing),
-            patch.object(type(runner.approvals._approval_execution), "continue_run", new=resume),
+            _resume_with_memory(bot, runner),
             patch.object(DeliveryGateway, "deliver_final", new=AsyncMock(side_effect=freeze)),
         ):
             async with _resumed_streamable_approval(bot, requester_online=False, memory_exposures=prefix) as claimed:
                 assert await runner.approvals._run_claimed_approval_lifecycle(claimed, target=target) == Owed()
 
-        delivered: list[AfterResponseContext] = []
-
-        @hook(EVENT_MESSAGE_AFTER_RESPONSE)
-        async def after(ctx: AfterResponseContext) -> None:
-            delivered.append(ctx)
-
         restarted = _bot(tmp_path, journal_store=journal_database())
-        restarted.config.plugins = provider.config.plugins
-        restarted.config.memory.backend = "plugin:notes"
-        restarted.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("refs", [after])])
+        _configure_memory_bot(restarted, provider)
+        _, delivered = record_reply_hooks(restarted)
         recovery = unwrap_extracted_collaborator(restarted._response_runner)
         reopened = recovery.deps.replies.store
         restored = await reopened.approvals.approval_continuation(claimed.approval_id)
@@ -4263,9 +4266,8 @@ async def test_team_approval_keeps_reply_link_when_old_roster_loses_shared_memor
     target = _target(thread_id="$thread", reply_to_event_id="$source")
     async with memory_turn(tmp_path, stores_conversations=True) as turn:
         publish_plugins(turn.plugins.generation)
+        _configure_memory_bot(bot, turn, backend="mem0" if removed else "plugin:notes")
         config = bot.config
-        config.plugins = turn.config.plugins
-        config.memory.backend = "mem0" if removed else "plugin:notes"
         config.agents["helper"] = AgentConfig(display_name="Helper")
         config.agents["other"] = AgentConfig(display_name="Other")
         config.teams["crew"] = TeamConfig(display_name="Crew", role="Help", agents=["general", "helper"])
@@ -4318,13 +4320,7 @@ async def test_approval_memory_uses_live_bot_reader_even_for_recovered_final(
     drafts, delivered = record_reply_hooks(bot)
     async with memory_turn(tmp_path, stores_conversations=True) as turn:
         publish_plugins(turn.plugins.generation)
-        bot.config.plugins = turn.config.plugins
-        bot.config.memory.backend = "plugin:notes"
-
-        async def resume(*_args: object, tool_context: ToolRuntimeContext, **_kwargs: object) -> CompletedApprovalRun:
-            with tool_runtime_context(tool_context):
-                await memory.get_agent_memory("m", "general", bot.config, runner.deps.runtime_paths)
-            return CompletedApprovalRun(response_text="done", metadata_content={})
+        _configure_memory_bot(bot, turn)
 
         with tool_runtime_context(None), patch("mindroom.reply_turn.request.typing_indicator", _noop_typing):
             async with _resumed_streamable_approval(bot, requester_online=False, memory_exposures=prefix) as claimed:
@@ -4334,7 +4330,7 @@ async def test_approval_memory_uses_live_bot_reader_even_for_recovered_final(
                         assert await runner.approvals._finalize_frozen_final(claimed, target=target)
                     build.assert_not_called()
                 else:
-                    with patch.object(type(runner.approvals._approval_execution), "continue_run", new=resume):
+                    with _resume_with_memory(bot, runner):
                         assert (
                             await runner.approvals._run_claimed_approval_lifecycle(claimed, target=target)
                             == Completed()
@@ -9537,8 +9533,6 @@ async def test_queued_mixed_team_memory_keeps_mem0_but_rechecks_live_policy(*, t
     queue = locked.memory_persistence(
         config=config,
         plugins=MagicMock(),
-        room_state_events_querier=None,
-        room_state_snapshot_querier=None,
         turn_id="turn",
         memory_exposures=[],
         agent_name=["a", "b"],
@@ -9585,8 +9579,6 @@ def test_an_automation_turn_is_not_queued_for_memory(hook_source: str | None, fl
     queue = locked.memory_persistence(
         config=locked.deps.runtime.config,
         plugins=MagicMock(),
-        room_state_events_querier=None,
-        room_state_snapshot_querier=None,
         turn_id="turn",
         memory_exposures=[],
         agent_name="mind",
@@ -9616,8 +9608,6 @@ def test_only_ordinary_turns_queue_team_or_mem0_memory(backend: str, *, no_tools
     queue = locked.memory_persistence(
         config=locked.deps.runtime.config,
         plugins=MagicMock(),
-        room_state_events_querier=None,
-        room_state_snapshot_querier=None,
         turn_id="turn",
         memory_exposures=[],
         agent_name=["mind"] if team else "mind",

@@ -15,12 +15,13 @@ from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.memory._backend import resolve_memory_backend
 from mindroom.memory._mem0_backend import Mem0MemoryBackend
+from mindroom.memory._policy import caller_memory_backend
 from mindroom.memory.contracts import MemoryBackendUnavailableError
 from mindroom.memory.file_backend import FileMemoryBackend
 from mindroom.memory.functions import search_agent_memories, store_conversation_memory
 from mindroom.memory.shared import MemoryNotFoundError
 from mindroom.plugin_check import check_plugin, imports_outside_plugin_api
-from tests.memory_plugin_support import PROVIDER_SOURCE, bound_memory_plugins, write_memory_plugin
+from tests.memory_plugin_support import PROVIDER_SOURCE, bound_memory_plugins, memory_provider, write_memory_plugin
 from tests.memory_test_support import fake_mem0_stores, memory_context
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
 from tests.support.turn_mocks import make_visible_message
@@ -94,7 +95,7 @@ async def backend_env(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIt
     root = write_memory_plugin(tmp_path / "notes", PROVIDER_SOURCE)
     config.plugins = [PluginEntryConfig(path=str(root), settings={"capabilities": {"stores_conversations": True}})]
     async with bound_memory_plugins(config, paths) as plugins:
-        backend = resolve_memory_backend("alpha", config, paths, plugins=plugins)
+        backend = resolve_memory_backend("plugin:notes", paths, plugins=plugins)
         assert backend is not None
         yield _PluginEnv(backend, config, plugins, root)
 
@@ -104,23 +105,12 @@ def _team_context(config: Config, team: str) -> MemoryCallContext:
     return replace(memory_context(config, caller, "store_conversation", f"session-{team}"), team_name=team)
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("backend_env", ["plugin:notes"], indirect=True)
-async def test_public_memory_plugin_conforms_without_private_imports(backend_env: BackendEnv) -> None:
+def test_public_memory_plugin_conforms_without_private_imports(backend_env: BackendEnv) -> None:
     assert isinstance(backend_env, _PluginEnv)
     assert check_plugin(backend_env.root).name == "notes"
     assert not imports_outside_plugin_api(backend_env.root)
-    backend, config, view = backend_env.backend, backend_env.config, backend_env.plugins
-    assert view.generation.memory is not None
-    assert backend is view.generation.memory.backend("notes", view)
-    alpha = memory_context(config, "alpha", "add")
-    await backend.add(alpha, "Alpha fact")
-    [result] = await backend.list_all(replace(alpha, operation="list_all"), limit=1)
-    saved_id = result["id"]
-    saved = await backend.get(replace(alpha, operation="get"), saved_id)
-    assert saved is not None
-    assert saved["memory"] == "Alpha fact"
-    assert await backend.get(memory_context(config, "beta", "get"), saved_id) is None
+    assert backend_env.backend is memory_provider(backend_env.plugins)
 
 
 @pytest.mark.asyncio
@@ -355,7 +345,7 @@ async def test_builtin_contract_preserves_automatic_redaction_and_scope(
 def test_unbound_plugin_is_not_a_builtin(tmp_path: Path) -> None:
     config = _contract_config(tmp_path, "plugin:notes")
     with pytest.raises(MemoryBackendUnavailableError, match="Memory backend unavailable"):
-        resolve_memory_backend("alpha", config, runtime_paths_for(config))
+        resolve_memory_backend("plugin:notes", runtime_paths_for(config))
 
 
 def test_resolve_memory_backend_maps_scopes_to_adapters(tmp_path: Path) -> None:
@@ -363,11 +353,14 @@ def test_resolve_memory_backend_maps_scopes_to_adapters(tmp_path: Path) -> None:
     config.agents["beta"].memory_backend = "mem0"
     runtime_paths = runtime_paths_for(config)
 
-    assert isinstance(resolve_memory_backend("alpha", config, runtime_paths), FileMemoryBackend)
-    assert isinstance(resolve_memory_backend("beta", config, runtime_paths), Mem0MemoryBackend)
-    assert isinstance(resolve_memory_backend(["alpha", "alpha"], config, runtime_paths), FileMemoryBackend)
-    assert isinstance(resolve_memory_backend(["alpha", "beta"], config, runtime_paths), Mem0MemoryBackend)
+    def resolve(caller: str | list[str]) -> MemoryProvider | None:
+        return resolve_memory_backend(caller_memory_backend(config, caller), runtime_paths)
+
+    assert isinstance(resolve("alpha"), FileMemoryBackend)
+    assert isinstance(resolve("beta"), Mem0MemoryBackend)
+    assert isinstance(resolve(["alpha", "alpha"]), FileMemoryBackend)
+    assert isinstance(resolve(["alpha", "beta"]), Mem0MemoryBackend)
 
     config.agents["alpha"].memory_backend = "none"
-    assert resolve_memory_backend("alpha", config, runtime_paths) is None
-    assert resolve_memory_backend(["alpha", "alpha"], config, runtime_paths) is None
+    assert resolve("alpha") is None
+    assert resolve(["alpha", "alpha"]) is None

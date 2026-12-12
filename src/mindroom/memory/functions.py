@@ -45,6 +45,7 @@ if TYPE_CHECKING:
 
     from .contracts import MemoryAddResult, MemoryExposure, MemoryOperation, MemoryProvider
     from .entrypoint_snapshots import ConversationRef
+    from .runtime import MemoryRuntime
     from .shared import MemoryEntrypointContext, MemoryResult
 
 __all__ = [
@@ -108,12 +109,13 @@ def _resolve(
     config: Config,
     runtime_paths: RuntimePaths,
     plugins: ConfigPlugins | None,
-) -> tuple[str, MemoryProvider | None, ConfigPlugins | None]:
+) -> tuple[str, MemoryProvider | None, MemoryRuntime | None]:
     selector = caller_memory_backend(config, caller)
     view = None
     if selector.startswith("plugin:"):
         view = _dispatch_plugins(plugins or current_plugins(config, runtime_paths), config, runtime_paths)
-    return selector, resolve_memory_backend(caller, config, runtime_paths, plugins=view), view
+    backend = resolve_memory_backend(selector, runtime_paths, plugins=view)
+    return selector, backend, view.generation.memory if view is not None else None
 
 
 @contextmanager
@@ -142,6 +144,62 @@ def memory_capabilities(
         return backend.capabilities if backend is not None else MemoryCapabilities()
 
 
+def _build_call_context(
+    selector: str,
+    operation: MemoryOperation,
+    caller: str | Sequence[str],
+    config: Config,
+    runtime_paths: RuntimePaths,
+    execution_identity: ToolExecutionIdentity | None,
+    *,
+    session_id: str | None,
+    user_id: str | None,
+    team_name: str | None,
+    scope: str | None,
+    source: MemorySource | None,
+) -> MemoryCallContext:
+    if source is not None:
+        reader = source.room_state_events_querier
+        snapshot_reader = source.room_state_snapshot_querier
+        turn_id = source.turn_id
+        exposures_sink = None
+        frozen_exposures = source.exposures
+    else:
+        execution_identity = execution_identity or current_execution_identity()
+        turn = get_tool_runtime_context()
+        exposures_sink = turn._memory_exposures if turn is not None else None
+        frozen_exposures = None
+        turn_id = turn.turn_id if turn is not None else None
+        runtime = turn or get_detached_requester_context()
+        hooks = runtime.hooks if runtime is not None else None
+        reader = hooks.room_state_events_querier if hooks is not None else None
+        snapshot_reader = hooks.room_state_snapshot_querier if hooks is not None else None
+        if execution_identity is None and user_id is None and runtime is not None:
+            user_id = runtime.requester_id
+    if execution_identity is not None:
+        if session_id is None:
+            session_id = execution_identity.session_id
+        if user_id is None:
+            user_id = execution_identity.requester_id
+    return MemoryCallContext(
+        backend=selector,
+        caller=caller if isinstance(caller, str) else tuple(sorted(caller)),
+        config=config,
+        runtime_paths=runtime_paths,
+        identity=execution_identity,
+        operation=operation,
+        session_id=session_id,
+        requester_id=user_id,
+        team_name=None if isinstance(caller, str) else team_name,
+        scope=scope,
+        room_state_events_querier=reader,
+        room_state_snapshot_querier=snapshot_reader,
+        turn_id=turn_id,
+        _exposures=exposures_sink,
+        _frozen_exposures=frozen_exposures,
+    )
+
+
 @asynccontextmanager
 async def _memory_call(
     operation: MemoryOperation,
@@ -157,13 +215,8 @@ async def _memory_call(
     source: MemorySource | None = None,
 ) -> AsyncIterator[tuple[MemoryProvider, MemoryCallContext] | None]:
     """Borrow before suspension; keep only provider calls inside the failure boundary."""
-    selector, backend, view = _resolve(caller, config, runtime_paths, source.plugins if source is not None else None)
-    if view is not None:
-        owner = view.generation.memory
-        assert owner is not None
-        borrow = owner.borrow(selector.removeprefix("plugin:"))
-    else:
-        borrow = nullcontext()
+    selector, backend, owner = _resolve(caller, config, runtime_paths, source.plugins if source is not None else None)
+    borrow = owner.borrow(selector.removeprefix("plugin:")) if owner is not None else nullcontext()
     async with borrow:
         if scope is not None:
             with _provider_errors(selector):
@@ -174,44 +227,18 @@ async def _memory_call(
         if backend is None:
             yield None
             return
-        if source is not None:
-            reader = source.room_state_events_querier
-            snapshot_reader = source.room_state_snapshot_querier
-            turn_id = source.turn_id
-            exposures_sink = None
-            frozen_exposures = source.exposures
-        else:
-            execution_identity = execution_identity or current_execution_identity()
-            turn = get_tool_runtime_context()
-            exposures_sink = turn._memory_exposures if turn is not None else None
-            frozen_exposures = None
-            turn_id = turn.turn_id if turn is not None else None
-            runtime = turn or get_detached_requester_context()
-            reader = runtime.hooks.room_state_events_querier if runtime and runtime.hooks else None
-            snapshot_reader = runtime.hooks.room_state_snapshot_querier if runtime and runtime.hooks else None
-            if execution_identity is None and user_id is None and runtime is not None:
-                user_id = runtime.requester_id
-        if execution_identity is not None:
-            if session_id is None:
-                session_id = execution_identity.session_id
-            if user_id is None:
-                user_id = execution_identity.requester_id
-        ctx = MemoryCallContext(
-            backend=selector,
-            caller=caller if isinstance(caller, str) else tuple(sorted(caller)),
-            config=config,
-            runtime_paths=runtime_paths,
-            identity=execution_identity,
-            operation=operation,
+        ctx = _build_call_context(
+            selector,
+            operation,
+            caller,
+            config,
+            runtime_paths,
+            execution_identity,
             session_id=session_id,
-            requester_id=user_id,
-            team_name=None if isinstance(caller, str) else team_name,
+            user_id=user_id,
+            team_name=team_name,
             scope=scope,
-            room_state_events_querier=reader,
-            room_state_snapshot_querier=snapshot_reader,
-            turn_id=turn_id,
-            _exposures=exposures_sink,
-            _frozen_exposures=frozen_exposures,
+            source=source,
         )
         with _provider_errors(selector):
             yield backend, ctx

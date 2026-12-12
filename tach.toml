@@ -7142,7 +7142,6 @@ path = "mindroom.memory._backend"
 depends_on = [
     "mindroom.memory.file_backend",
     "mindroom.memory._mem0_backend",
-    "mindroom.memory._policy",
     "mindroom.memory.config",
     "mindroom.memory.contracts",
 ]
@@ -9385,6 +9384,7 @@ visibility = ["mindroom.cli.config", "mindroom.cli.main"]
 [[modules]]
 path = "mindroom.cli.doctor"
 depends_on = [
+    "mindroom.tool_system.plugin_imports",
     "mindroom.storage_format",
     "mindroom.ai_policy",
     "mindroom.cli.config",

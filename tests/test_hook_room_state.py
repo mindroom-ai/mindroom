@@ -31,6 +31,7 @@ from mindroom.hooks.types import (
     RoomStateEvent,
 )
 from mindroom.logging_config import get_logger
+from mindroom.matrix.client_session import _RoomStateResponse
 from tests.memory_test_support import memory_context
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 
@@ -342,16 +343,32 @@ async def test_snapshot_groups_one_read_by_type_and_key(snapshot_context: HookCo
         [_STATE, _STATE],
     ],
 )
-async def test_snapshot_rejects_entire_malformed_read(
-    snapshot_context: HookContext | MemoryCallContext,
-    events: object,
-) -> None:
+async def test_snapshot_rejects_entire_malformed_read(events: object) -> None:
     """Neither malformed envelopes nor ambiguous requested events can look like usable partial state."""
     client = AsyncMock(spec=nio.AsyncClient)
     client.room_get_state.return_value = MagicMock(spec=nio.RoomGetStateResponse, events=events)
-    ctx = replace(snapshot_context, room_state_snapshot_querier=build_hook_room_state_snapshot_querier(client))
-    assert await ctx.query_room_state_snapshot("!room:localhost", ("a", "b")) is None
+    assert await build_hook_room_state_snapshot_querier(client)("!room:localhost", ("a", "b")) is None
     client.room_get_state.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dropped", [None, {}, {"type": 42}, {"type": "a"}, {"type": "b"}])
+async def test_snapshot_retries_when_client_dropped_potentially_requested_events(dropped: object) -> None:
+    """Client-side filtering must not turn a partial read into a successful snapshot."""
+    room, types = "!room:localhost", ("a", "b")
+    client, steward = (AsyncMock(spec=nio.AsyncClient) for _ in range(2))
+    valid = {**_STATE, "event_id": "$a", "origin_server_ts": 1}
+    client.room_get_state.return_value = _RoomStateResponse.from_dict([valid, dropped], room)
+    steward.room_get_state.return_value = _RoomStateResponse.from_dict([], room)
+    assert await build_hook_room_state_snapshot_querier(client)(room, types) is None
+    query = chain_hook_room_state_snapshot_queriers(client, build_hook_room_state_snapshot_querier(steward))
+    assert await query(room, types) == {"a": {}, "b": {}}
+    client.room_get_state.return_value = _RoomStateResponse.from_dict([valid, {"type": "ignored"}], room)
+    assert await query(room, types) == {
+        "a": {"": RoomStateEvent("a", "", "@alice:localhost", {"name": "A"}, "$a", 1)},
+        "b": {},
+    }
+    steward.room_get_state.assert_awaited_once_with(room)
 
 
 @pytest.mark.asyncio

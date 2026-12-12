@@ -88,13 +88,16 @@ class MemoryRuntime:
 
     def backend(self, name: str, plugins: ConfigPlugins) -> MemoryProvider:
         """Look up only the exact provider this view was bound to."""
+        return self._bound_instance(name, plugins).backend
+
+    def _bound_instance(self, name: str, plugins: ConfigPlugins) -> _Instance:
         instance = self._instance(name)
         if plugins.generation.memory is not self or plugins.runtime_paths != self.runtime_paths:
             raise MemoryBackendUnavailableError
         pair = plugins.memory_factories().get(name)
         if pair is None or pair[1] is not instance.factory or pair[0].reload_state() != instance.entry_state:
             raise MemoryBackendUnavailableError
-        return instance.backend
+        return instance
 
     @asynccontextmanager
     async def borrow(self, name: str) -> AsyncIterator[None]:
@@ -138,8 +141,7 @@ class MemoryRuntime:
             if name not in selected:
                 continue
             if retain is not None and name in retain._instances:
-                retain.backend(name, plugins)
-                instance = retain._instances[name]
+                instance = retain._bound_instance(name, plugins)
                 instance.acquire(self._stack)
             else:
                 instance = await self._open(name, entry, factory)
@@ -159,16 +161,16 @@ async def bind_memory(
     retain: MemoryRuntime | None = None,
 ) -> ConfigPlugins:
     """Bind storage to a serving copy, sharing code and optionally unchanged provider instances."""
-    selected = set(memory_plugin_selectors(config).values())
-    if not selected:
+    selectors = memory_plugin_selectors(config)
+    if not selectors:
         if plugins.generation.memory is None:
             return plugins
         return replace(plugins, generation=replace(plugins.generation, memory=None))
     factories = plugins.memory_factories()
-    validate_memory_plugins(config, factories)
+    validate_memory_plugins(config, factories, selectors=selectors)
     owner = MemoryRuntime(plugins)
     try:
-        await owner.activate(selected, factories, plugins, retain)
+        await owner.activate(set(selectors.values()), factories, plugins, retain)
         return replace(plugins, generation=replace(plugins.generation, memory=owner))
     except BaseException:
         await owner.retire()

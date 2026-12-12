@@ -392,13 +392,12 @@ def _iter_scope_id_entries(
             yield result, memory_file
 
 
-def _load_scope_id_entries(scope: MemoryScope) -> tuple[list[MemoryResult], dict[str, _ScopeMemoryFile]]:
-    results: list[MemoryResult] = []
-    id_to_file: dict[str, _ScopeMemoryFile] = {}
-    for result, memory_file in _iter_scope_id_entries(scope):
-        results.append(result)
-        id_to_file.setdefault(result["id"], memory_file)
-    return results, id_to_file
+def _load_scope_id_entries(scope: MemoryScope) -> list[MemoryResult]:
+    return [result for result, _ in _iter_scope_id_entries(scope)]
+
+
+def _find_scope_id_entry(scope: MemoryScope, memory_id: str) -> tuple[MemoryResult, _ScopeMemoryFile] | None:
+    return next((pair for pair in _iter_scope_id_entries(scope) if pair[0]["id"] == memory_id), None)
 
 
 def _iter_scope_unstructured_lines(scope_path: Path) -> Iterator[tuple[str, int, str]]:
@@ -437,8 +436,7 @@ def _load_scope_unstructured_entries(scope: MemoryScope, existing_memory_text: s
 
 def _load_scope_all_entries(scope: MemoryScope, limit: int) -> list[MemoryResult]:
     if limit <= 0:
-        results, _ = _load_scope_id_entries(scope)
-        return results[:limit]
+        return _load_scope_id_entries(scope)[:limit]
 
     unmatched_files: dict[str, list[str]] = {}
     results: list[MemoryResult] = []
@@ -462,7 +460,7 @@ def _load_scope_all_entries(scope: MemoryScope, limit: int) -> list[MemoryResult
 
 
 @timed("system_prompt_assembly.memory_search.file.id_entries_load")
-def _load_scope_entries_for_search(scope: MemoryScope) -> tuple[list[MemoryResult], dict[str, _ScopeMemoryFile]]:
+def _load_scope_entries_for_search(scope: MemoryScope) -> list[MemoryResult]:
     return _load_scope_id_entries(scope)
 
 
@@ -580,7 +578,7 @@ def _append_scope_memory_entry(
 
 
 def _search_scope_memory_entries(scope: MemoryScope, query: str, *, limit: int) -> list[MemoryResult]:
-    id_entries, _ = _load_scope_entries_for_search(scope)
+    id_entries = _load_scope_entries_for_search(scope)
     query_tokens = _extract_query_tokens(query)
 
     scored_entries: list[MemoryResult] = []
@@ -659,21 +657,17 @@ def _get_scope_memory_by_path_id(scope: MemoryScope, memory_id: str) -> MemoryRe
 def _get_scope_memory_by_id(scope: MemoryScope, memory_id: str) -> MemoryResult | None:
     if path_result := _get_scope_memory_by_path_id(scope, memory_id):
         return path_result
-    entries, _ = _load_scope_id_entries(scope)
-    for entry in entries:
-        if entry["id"] == memory_id:
-            return entry
-    return None
+    match = _find_scope_id_entry(scope, memory_id)
+    return match[0] if match is not None else None
 
 
 def _replace_scope_memory_entry(scope: MemoryScope, memory_id: str, content: str | None) -> bool:
     if FILE_MEMORY_PATH_ID_PATTERN.match(memory_id):
         return _replace_scope_path_memory_entry(scope, memory_id, content)
 
-    _entries, id_to_file = _load_scope_id_entries(scope)
-    if (memory_file := id_to_file.get(memory_id)) is None:
+    if (entry := _find_scope_id_entry(scope, memory_id)) is None:
         return False
-
+    _, memory_file = entry
     new_lines: list[str] = []
     for raw_line in memory_file.text.splitlines():
         stripped = raw_line.strip()

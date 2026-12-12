@@ -496,15 +496,16 @@ def rooms_probe_tools() -> type[RoomsProbeTools]:
     }
 
 
-def test_memory_runs_on_portal_and_restores_previous_publisher(tmp_path: Path) -> None:
-    """Nested loads own independent portal loops, even when the inner load fails."""
+@pytest.fixture
+def notes_plugin(tmp_path: Path) -> Path:
+    """A provider bound to the event loop that opened it."""
     root = tmp_path / "notes"
     root.mkdir()
     (root / "mindroom.plugin.json").write_text('{"name":"notes","memory_module":"memory.py"}')
     (root / "memory.py").write_text("""\
 import asyncio
 from pathlib import Path
-from mindroom.plugin_api import MemoryCapabilities, MemoryProvider
+from mindroom.plugin_api import MemoryAddResult, MemoryCapabilities, MemoryProvider, MemorySearchOutcome
 
 async def create_memory_backend(settings, paths):
     loop = asyncio.get_running_loop()
@@ -515,7 +516,16 @@ async def create_memory_backend(settings, paths):
         async def _unexpected(self, *args, **kwargs):
             raise AssertionError("Lifecycle test should not access memory")
 
-        add = search = list_all = get = update = delete = _unexpected
+        async def add(self, ctx, content, *, metadata=None):
+            assert asyncio.get_running_loop() is loop
+            self.note = content
+            return MemoryAddResult("created")
+
+        async def search(self, ctx, query, **kwargs):
+            assert asyncio.get_running_loop() is loop
+            return MemorySearchOutcome([{"memory": self.note}])
+
+        list_all = get = update = delete = _unexpected
         store_conversation = load_entrypoint_context = _unexpected
 
         async def aclose(self):
@@ -523,6 +533,29 @@ async def create_memory_backend(settings, paths):
             Path(__file__).with_name(settings['name']).touch()
     return Backend()
 """)
+    return root
+
+
+@pytest.mark.asyncio
+async def test_memory_tool_runs_on_provider_loop(tmp_path: Path, notes_plugin: Path) -> None:
+    """Tool calls share loop-bound resources with the factory and closer."""
+    config = {
+        "agents": {"helper": {"display_name": "Helper", "tools": ["memory"], "access": {"users": [ALICE]}}},
+        "memory": {"backend": "plugin:notes"},
+    }
+    with load_plugin(notes_plugin, tmp_path / "runtime", config=config, settings={"name": "closed"}) as plugin:
+        plugin.add_room(ROOM, members={ALICE: "Alice"})
+        call = {"agent": "helper", "sender": ALICE, "room": ROOM}
+        added = await plugin.call_tool("memory", "memory", {"action": "add", "content": "tea"}, **call)
+        assert added.value == "Memorized: tea"
+        found = await plugin.call_tool("memory", "memory", {"action": "search", "query": "tea"}, **call)
+        assert "tea" in found.value
+    assert (notes_plugin / "closed").exists()
+
+
+def test_memory_runs_on_portal_and_restores_previous_publisher(tmp_path: Path, notes_plugin: Path) -> None:
+    """Nested loads own independent portal loops, even when the inner load fails."""
+    root = notes_plugin
     config = {"memory": {"backend": "plugin:notes"}}
     with load_plugin(root, tmp_path / "outer", config=config, settings={"name": "outer"}) as outer:
         previous = config_plugins(outer.config, outer.runtime_paths).generation

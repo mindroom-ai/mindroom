@@ -64,8 +64,8 @@ class Backend(MemoryProvider):
     context_label = 'notes'
     capabilities = MemoryCapabilities()
 
-    def __init__(self, name, settings, paths):
-        self.name, self.settings, self.paths = name, settings, paths
+    def __init__(self, name, settings):
+        self.name, self.settings = name, settings
         self.loop = asyncio.get_running_loop()
         if settings.get('cancel_child'):
             self.child = asyncio.create_task(asyncio.Event().wait())
@@ -97,7 +97,7 @@ async def create_memory_backend(settings, runtime_paths: RuntimePaths) -> Memory
         raise RuntimeError('private-value')
     if settings.get('missing_return'):
         return None
-    backend = Backend(name, settings, runtime_paths)
+    backend = Backend(name, settings)
     if settings.get('invalid'):
         backend.search = None
     return backend
@@ -120,7 +120,6 @@ class Backend:
     result = None
 
     def __init__(self, settings):
-        self.settings = settings
         self.capabilities = MemoryCapabilities(**settings.get('capabilities', {}))
         self.calls = []
         self.states = []
@@ -174,16 +173,18 @@ class Backend:
             if (caller, team_name) == (ctx.caller, ctx.team_name)
         ][:limit]
 
+    def visible_note(self, ctx, memory_id):
+        note = self.notes.get(memory_id)
+        return note if note is not None and self.visible(ctx, *note[:2]) else None
+
     async def get(self, ctx, memory_id):
         self.record('get', ctx, memory_id)
-        note = self.notes.get(memory_id)
-        if note is not None and self.visible(ctx, *note[:2]):
-            return {'id': memory_id, 'memory': note[2]}
-        return None
+        note = self.visible_note(ctx, memory_id)
+        return {'id': memory_id, 'memory': note[2]} if note is not None else None
 
     def editable_note(self, ctx, memory_id):
-        note = self.notes.get(memory_id)
-        if note is None or not self.visible(ctx, *note[:2]):
+        note = self.visible_note(ctx, memory_id)
+        if note is None:
             raise MemoryNotFoundError(memory_id)
         return note
 
@@ -245,10 +246,15 @@ def memory_provider(plugins: ConfigPlugins, name: str = "notes") -> Any:  # noqa
     return plugins.generation.memory.backend(name, plugins)
 
 
+def loaded_plugins(config: Config, paths: RuntimePaths) -> ConfigPlugins:
+    """Load plugin code without opening storage."""
+    return ConfigPlugins.of(prepare_plugins(config, paths), config, paths)
+
+
 @asynccontextmanager
 async def bound_memory_plugins(config: Config, paths: RuntimePaths) -> AsyncIterator[ConfigPlugins]:
     """Load real modules and own their selected provider instances for the test."""
-    plugins = await bind_memory(config, ConfigPlugins.of(prepare_plugins(config, paths), config, paths))
+    plugins = await bind_memory(config, loaded_plugins(config, paths))
     try:
         yield plugins
     finally:

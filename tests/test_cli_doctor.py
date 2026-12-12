@@ -40,6 +40,7 @@ from mindroom.providers.anthropic import messages as claude_messages
 from mindroom.providers.key_checks import _RUNTIME_ENDPOINT_VARIABLES, PROVIDER_KEY_CHECKS, model_uses_probe_endpoint
 from mindroom.providers.key_checks import provider_endpoint_variables as _endpoint_variables
 from mindroom.providers.openai.build import ENDPOINT_VARIABLES
+from tests.memory_plugin_support import write_memory_plugin
 from tests.providers.anthropic_family_support import ROUTE_CONFIGS, provider_for
 from tests.providers.golden_support import Wire
 
@@ -2101,3 +2102,20 @@ def test_homeserver_check_requires_advertised_sliding_support(
     )
     expected = (1, 0, 0) if advertised is True else (0, 1, 0)
     assert _check_matrix_homeserver(_doctor_runtime_paths(tmp_path), config=config) == expected
+
+
+def test_doctor_reports_invalid_memory_factory_and_keeps_loaded_config(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An invalid selected plugin fails validation without preventing other diagnostics."""
+    write_memory_plugin(tmp_path / "notes", "async def create_memory_backend(settings): pass\n")
+    paths = _doctor_runtime_paths(tmp_path)
+    paths.config_path.write_text("plugins: [./notes]\nmemory: {backend: 'plugin:notes'}\n")
+    config, passed, failed, warnings = _check_config_valid(paths)
+    assert config is not None
+    assert config.memory.backend == "plugin:notes"
+    assert (passed, failed, warnings) == (0, 1, 0)
+    output = capsys.readouterr().out
+    assert "Config invalid:" in output
+    assert "plugin:notes" in output

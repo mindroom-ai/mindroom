@@ -7,6 +7,7 @@ MindRoom itself never imports this module.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -426,8 +427,11 @@ class LoadedPlugin:
                 middleware=(policy,),
             )
 
-        with tool_runtime_context(context):
-            return await run_toolkit_operation(gateway, entry, None, call)
+        async def run() -> CallResult:
+            with tool_runtime_context(context):
+                return await run_toolkit_operation(gateway, entry, None, call)
+
+        return await asyncio.wrap_future(self._portal.start_task_soon(run))
 
     async def fire(self, event: str, *, agent: str, sender: str, room: str, body: str = "", **fields: Any) -> object:  # noqa: ANN401
         """Run the plugins' hooks for ``event`` on ``sender``'s message ``body`` to ``agent`` in ``room``.

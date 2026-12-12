@@ -21,7 +21,7 @@ from dataclasses import dataclass, field, replace
 from functools import cached_property
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 
 from mindroom.automations.registry import iter_module_automations
 from mindroom.command_registry import BUILTIN_COMMAND_REGISTRY, CommandRegistry, iter_module_commands
@@ -673,14 +673,7 @@ def staged_plugins(config: Config, runtime_paths: RuntimePaths) -> Iterator[Plug
         try:
             _install_canonical_modules({}, {})
             plugin_imports.PLUGIN_CACHE.clear()
-            plugins, skipped, _ = _load_plugins(
-                config,
-                runtime_paths,
-                previous=None,
-                primary_modules=True,
-                memory_modules=True,
-                raise_on_required_skipped=True,
-            )
+            plugins, skipped, _ = _load_plugins(config, runtime_paths, previous=None, mode="primary")
             generation = _installed_generation(plugins, skipped, primary_owned=True)
             _log_loaded_plugins(generation)
             yield generation
@@ -746,7 +739,7 @@ def refresh_plugins(config: Config, runtime_paths: RuntimePaths) -> ConfigPlugin
     lifecycle modules themselves.
     """
     with _PLUGIN_LOCK:
-        return _refresh_plugins_locked(config, runtime_paths, memory_modules=False)
+        return _refresh_plugins_locked(config, runtime_paths, mode="worker")
 
 
 def load_headless_plugins(config: Config, runtime_paths: RuntimePaths) -> ConfigPlugins:
@@ -760,25 +753,17 @@ def load_headless_plugins(config: Config, runtime_paths: RuntimePaths) -> Config
                 "Cannot run headless with enabled plugins inside a running MindRoom process; run in a separate process."
             )
             raise HeadlessPluginOwnershipError(msg)
-        return _refresh_plugins_locked(config, runtime_paths, memory_modules=True, raise_on_required_skipped=True)
+        return _refresh_plugins_locked(config, runtime_paths, mode="headless")
 
 
 def _refresh_plugins_locked(
     config: Config,
     runtime_paths: RuntimePaths,
     *,
-    memory_modules: bool,
-    raise_on_required_skipped: bool = False,
+    mode: Literal["headless", "worker"],
 ) -> ConfigPlugins:
     published = _PUBLISHED
-    plugins, skipped, replaced = _load_plugins(
-        config,
-        runtime_paths,
-        previous=published,
-        primary_modules=False,
-        memory_modules=memory_modules,
-        raise_on_required_skipped=raise_on_required_skipped,
-    )
+    plugins, skipped, replaced = _load_plugins(config, runtime_paths, previous=published, mode=mode)
     failed_roots = {plugin.root for plugin in skipped} & published.plugins.keys()
     changed = any(published.plugins.get(root) is not plugin for root, plugin in plugins.items())
     if changed or failed_roots:
@@ -826,21 +811,22 @@ def preload_plugins(config: Config, runtime_paths: RuntimePaths) -> bool:
     Returns False when one of them did not load, which leaves this process unfit to fork from.
     """
     with _PLUGIN_LOCK:
-        plugins, skipped, _ = _load_plugins(
-            config,
-            runtime_paths,
-            previous=None,
-            primary_modules=False,
-            memory_modules=False,
-        )
+        plugins, skipped, _ = _load_plugins(config, runtime_paths, previous=None, mode="worker")
         if not skipped:
             publish_plugins(_installed_generation(plugins))
     return not skipped
 
 
-def validate_memory_plugins(config: Config, available: Collection[str]) -> None:
+def validate_memory_plugins(
+    config: Config,
+    available: Collection[str],
+    *,
+    selectors: Mapping[str, str] | None = None,
+) -> None:
     """A selected provider is mandatory even when its plugin is optional."""
-    for field_name, name in memory_plugin_selectors(config).items():
+    if selectors is None:
+        selectors = memory_plugin_selectors(config)
+    for field_name, name in selectors.items():
         if name not in available:
             msg = (
                 f"{field_name}: plugin:{name} requires an enabled, loadable plugin named '{name}' with a memory_module"
@@ -1050,13 +1036,11 @@ def _load_plugins(
     runtime_paths: RuntimePaths,
     *,
     previous: PluginGeneration | None,
-    primary_modules: bool,
-    memory_modules: bool,
-    raise_on_required_skipped: bool = False,
+    mode: Literal["primary", "headless", "worker"],
 ) -> tuple[dict[Path, _LoadedPlugin], tuple[SkippedPlugin, ...], dict[str, ModuleType]]:
     """Load ``config``'s enabled plugins through the canonical module cache, skipping each one that fails.
 
-    Their routes, origin, and lifecycle modules are imported only with ``primary_modules``. Also returns the modules
+    Their routes, origin, and lifecycle modules are imported only in primary mode. Also returns the modules
     that the plugins loading afresh replaced. A structural error raises with the canonical modules as they were before
     the load and stops what it executed.
     """
@@ -1069,13 +1053,12 @@ def _load_plugins(
             config,
             runtime_paths,
             previous=previous,
-            primary_modules=primary_modules,
-            memory_modules=memory_modules,
+            primary_modules=mode == "primary",
+            memory_modules=mode != "worker",
         )
         _compile_commands(plugins.values())
-        if raise_on_required_skipped:
+        if mode != "worker":
             raise_if_required_plugin_skipped(config, skipped)
-        if memory_modules:
             validate_memory_plugins(config, {p.name for p in plugins.values() if p.memory_factory is not None})
     except BaseException:
         installed = {id(module) for module in installed_modules.values()}

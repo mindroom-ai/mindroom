@@ -16,13 +16,13 @@ from mindroom.config.models import EmbedderConfig, normalize_api_key_setting
 from mindroom.config.schema_hints import dashboard_hint
 from mindroom.path_globs import validate_safe_relative_pattern
 from mindroom.providers.names import normalized_provider_name
-from mindroom.tool_system.plugin_identity import LOCAL_HOOK_PLUGIN_NAME, validate_plugin_name
+from mindroom.tool_system.plugin_identity import LOCAL_HOOK_PLUGIN_NAME
 
 __all__ = ["AgentMemorySearchConfig", "MemoryAutoFlushConfig", "MemoryBackend", "MemoryConfig", "MemorySearchConfig"]
 
 
 def _validate_plugin_selector(selector: str) -> str:
-    if validate_plugin_name(selector.removeprefix("plugin:")) == LOCAL_HOOK_PLUGIN_NAME:
+    if selector == f"plugin:{LOCAL_HOOK_PLUGIN_NAME}":
         msg = f"{selector} is reserved for local hooks"
         raise ValueError(msg)
     return selector

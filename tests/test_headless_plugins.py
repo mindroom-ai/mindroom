@@ -19,7 +19,7 @@ from mindroom.headless import HeadlessConfigError, run_turn, run_workflow, valid
 from mindroom.hooks.decorators import hook
 from mindroom.memory.contracts import MemoryBackendUnavailableError
 from mindroom.orchestration.entity_fleet import _FleetShutdown
-from mindroom.orchestrator import _MultiAgentOrchestrator
+from mindroom.orchestrator import _MultiAgentOrchestrator, _StagedPlugins
 from mindroom.shell.supervisor import background_script_supervision_supported
 from mindroom.tool_system import plugin_imports, plugins
 from mindroom.tool_system.authoring import Toolkit
@@ -562,7 +562,7 @@ async def test_orchestrator_shutdown_releases_plugin_ownership(
     config = validate_config(data, agent="coder", storage=tmp_path)
     daemon = _MultiAgentOrchestrator(paths, config=config)
     generation = plugins.prepare_plugins(config, paths)
-    daemon._commit_plugins(generation, config, daemon.plugin_watch.capture(config))
+    daemon._commit_plugins(_StagedPlugins(generation, daemon.plugin_watch.capture(config)), config)
     assert plugins._PUBLISHED is generation
 
     during_stop = []

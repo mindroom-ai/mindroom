@@ -1825,8 +1825,8 @@ MindRoom opens each selected provider once for the serving runtime, even if mult
 Every configured selector, including an overridden global choice, must name an enabled, compatible, loadable provider, even if its plugin is optional.
 MindRoom does not fall back to Mem0 or an empty store.
 If activation fails, MindRoom closes the providers already opened for the candidate, fails startup or rejects the reload, and leaves any running config and providers in place.
-An invalid provider or a factory that raises `PluginValidationError` signals a permanent contract or configuration error and stops startup retries.
-Other factory failures, including `MemoryBackendUnavailableError`, are treated as transient and allow startup to retry.
+Returning an invalid or incomplete provider signals a permanent contract error and stops startup retries.
+Factory exceptions, including `MemoryBackendUnavailableError`, are treated as transient and allow startup to retry.
 
 Changing just which providers are selected keeps the instances still selected, opens additions, and retires removals without re-importing plugin code or cancelling module tasks.
 A full plugin reload calls `create_memory_backend()` for the new generation before calling `aclose()` on the retiring instance.
