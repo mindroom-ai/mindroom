@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, get_args
@@ -37,14 +38,14 @@ class _Instance:
 
     def register(self, stack: AsyncExitStack) -> None:
         backend = self.backend
-        if backend is None or isinstance(backend, type) or not callable(backend.aclose):
+        if backend is None or isinstance(backend, type) or not inspect.iscoroutinefunction(backend.aclose):
             raise TypeError
         # Own a closable result before checking the rest of its contract.
         self.acquire(stack)
         if (
             not isinstance(backend.capabilities, MemoryCapabilities)
             or not isinstance(backend.context_label, str)
-            or not all(callable(getattr(backend, method)) for method in get_args(MemoryOperation))
+            or not all(inspect.iscoroutinefunction(getattr(backend, method)) for method in get_args(MemoryOperation))
         ):
             raise TypeError
 
@@ -116,8 +117,8 @@ class MemoryRuntime:
             backend = await factory(entry.settings, self.runtime_paths)
         except PluginValidationError:
             raise PluginValidationError(msg) from None
-        except Exception:
-            # The public exception takes no provider-supplied detail; only name the plugin here.
+        except Exception as exc:
+            logger.warning("Memory provider activation failed", plugin=name, error_type=type(exc).__name__)
             error = MemoryBackendUnavailableError()
             error.args = (msg,)
             raise error from None
@@ -125,7 +126,8 @@ class MemoryRuntime:
         instance = _Instance(name, backend, factory, state)
         try:
             instance.register(self._stack)
-        except Exception:
+        except Exception as exc:
+            logger.warning("Memory provider activation failed", plugin=name, error_type=type(exc).__name__)
             raise PluginValidationError(msg) from None
         return instance
 

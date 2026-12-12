@@ -53,8 +53,14 @@ async def test_failed_binding_unwinds_ready_siblings(tmp_path: Path, failure: st
     paths = test_runtime_paths(tmp_path)
     config = _two_providers(tmp_path, **{failure: True})
     raw = loaded_plugins(config, paths)
-    with pytest.raises(error, match="plugin:b") as exc:
+    with patch("mindroom.memory.runtime.logger.warning") as warning, pytest.raises(error, match="plugin:b") as exc:
         await bind_memory(config, raw)
+    warning.assert_called_once_with(
+        "Memory provider activation failed",
+        plugin="b",
+        error_type="RuntimeError" if failure == "fail" else "TypeError",
+    )
+    assert "private-value" not in str(warning.mock_calls)
     assert "private-value" not in str(exc.value)
     assert memory_events(tmp_path)[-3:] == ["open:a", "open:b", "close:a"]
     config.memory.backend = "plugin:a"
@@ -81,6 +87,21 @@ async def test_required_provider_cannot_inherit_a_mutation_stub(tmp_path: Path, 
     with pytest.raises(MemoryBackendUnavailableError, match="plugin:b"):
         await bind_memory(config, raw)
     assert memory_events(tmp_path)[-3:] == ["open:a", "open:b", "close:a"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["update", "aclose"])
+async def test_synchronous_provider_method_rejected_before_publication(tmp_path: Path, method: str) -> None:
+    """Reject sync methods without invoking them; only an async closer grants cleanup ownership."""
+    paths = test_runtime_paths(tmp_path)
+    config = _two_providers(tmp_path)
+    (tmp_path / "b" / "memory.py").write_text(
+        LIFECYCLE_SOURCE + f"\nBackend.{method} = lambda self, *args: record('sync', self.name)\n",
+    )
+    with pytest.raises(PluginValidationError, match="plugin:b"):
+        await bind_memory(config, loaded_plugins(config, paths))
+    closes = ["close:b", "close:a"] if method == "update" else ["close:a"]
+    assert memory_events(tmp_path)[2:] == ["open:a", "open:b", *closes]
 
 
 @pytest.mark.asyncio

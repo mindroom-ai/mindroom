@@ -30,7 +30,14 @@ def _validate_plugin_selector(selector: str) -> str:
 
 MemoryBackend = (
     Literal["mem0", "file", "none"]
-    | Annotated[str, Field(pattern=r"^plugin:[a-z0-9_-]+$"), AfterValidator(_validate_plugin_selector)]
+    | Annotated[
+        str,
+        Field(
+            pattern=r"^plugin:[a-z0-9_-]+$",
+            json_schema_extra={"not": {"const": f"plugin:{LOCAL_HOOK_PLUGIN_NAME}"}},
+        ),
+        AfterValidator(_validate_plugin_selector),
+    ]
 )
 _MemorySearchMode = Literal["keyword", "semantic"]
 

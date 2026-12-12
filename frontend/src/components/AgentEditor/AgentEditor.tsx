@@ -203,6 +203,7 @@ export function AgentEditor() {
     getAgentToolOverrides,
   } = useConfigStore();
 
+  const [memoryBackendInvalid, setMemoryBackendInvalid] = useState(false);
   const [activeToolName, setActiveToolName] = useState<string | null>(null);
   const selectedAgent = agents.find((a) => a.id === selectedAgentId);
   const defaultShowToolCalls = config?.defaults?.show_tool_calls ?? true;
@@ -507,7 +508,7 @@ export function AgentEditor() {
       isBusy={toolsLoading || skillsLoading}
       onSave={saveConfig}
       onDelete={handleDelete}
-      disableSave={isLoading}
+      disableSave={isLoading || memoryBackendInvalid}
       onBack={() => selectAgent(null)}
     >
       {agentRootError && (
@@ -574,6 +575,7 @@ export function AgentEditor() {
         id="memory_backend"
         value={selectedAgent.memory_backend}
         inheritFrom={globalMemoryBackend}
+        onValidationChange={setMemoryBackendInvalid}
         onChange={(backend) => handleFieldChange("memory_backend", backend)}
       />
 

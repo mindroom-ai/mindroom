@@ -899,6 +899,32 @@ async def test_plugin_add_never_searches_and_reports_no_write_honestly(
 
 
 @pytest.mark.asyncio
+async def test_plugin_add_limits_similar_matches(tmp_path: Path) -> None:
+    """A provider cannot flood the tool response with additional matches."""
+    async with memory_turn(tmp_path) as turn:
+        matches = tuple({"memory": f"match {i}"} for i in range(5))
+        memory_provider(turn.plugins).result = MemoryAddResult("similar", matches)
+        tools = MemoryTools("general", turn.config, turn.runtime_paths)
+        result = await tools.memory("add", content="green tea")
+        assert result.splitlines()[2:] == [
+            "Found 3 memory(ies):",
+            "1. [id=?] match 0",
+            "2. [id=?] match 1",
+            "3. [id=?] match 2",
+        ]
+
+
+@pytest.mark.asyncio
+async def test_malformed_plugin_add_result_reports_failure(tmp_path: Path) -> None:
+    """A missing add result is a provider failure, not a disabled-memory no-op."""
+    async with memory_turn(tmp_path) as turn:
+        memory_provider(turn.plugins).add = AsyncMock(return_value=None)
+        tools = MemoryTools("general", turn.config, turn.runtime_paths)
+        result = await tools.memory("add", content="green tea")
+        assert result == "Failed to store memory: Memory backend unavailable."
+
+
+@pytest.mark.asyncio
 async def test_memory_scope_rejected_before_lookup_and_disabled_add_is_not_a_write(tmp_path: Path) -> None:
     """Neither a plugin without hints nor a built-in can silently broaden the requested scope."""
     async with memory_turn(tmp_path) as turn:

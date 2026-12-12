@@ -165,6 +165,7 @@ if TYPE_CHECKING:
     from mindroom.session_storage.store import ConversationStore
     from mindroom.streaming import ProgressPublisher, ProgressStream
     from mindroom.tool_system.events import ToolTraceEntry
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = ["ApprovalContinuationRunner"]
@@ -933,6 +934,7 @@ class ApprovalContinuationRunner:
         request: ResponseRequest,
         target: MessageTarget,
         identity: ResponseIdentity,
+        on_tool_context: Callable[[ToolRuntimeContext], None] | None = None,
         recorder: TurnRecorder | None = None,
     ) -> tuple[FinalDeliveryOutcome, ApprovalContinuation]:
         """Deliver execution output against the latest native continuation generation."""
@@ -971,6 +973,7 @@ class ApprovalContinuationRunner:
                 target=target,
                 tool_trace_collector=tool_trace,
                 memory_exposures=identity._memory_exposures,
+                on_tool_context=on_tool_context,
                 recorder=recorder,
                 progress=progress,
             )
@@ -1059,6 +1062,12 @@ class ApprovalContinuationRunner:
             )
             recorder = TurnRecorder(telemetry=telemetry)
             post_effect_continuation = claimed
+            resume_context: ToolRuntimeContext | None = None
+
+            def capture_context(context: ToolRuntimeContext) -> None:
+                nonlocal resume_context
+                resume_context = context
+
             # A FINAL the resume queued is owed: the approval finishes it once Matrix has it, so the turn has answered.
             owed = FinalDeliveryOutcome(ending=Owed())
 
@@ -1070,6 +1079,7 @@ class ApprovalContinuationRunner:
                         request=request,
                         target=target,
                         identity=lifecycle.identity,
+                        on_tool_context=capture_context,
                         recorder=recorder,
                     )
                 except (asyncio.CancelledError, Exception):
@@ -1104,6 +1114,7 @@ class ApprovalContinuationRunner:
                 post_response_deps=lambda: self._approval_post_response_deps(
                     post_effect_continuation,
                     lifecycle.identity._memory_exposures,
+                    resume_context=resume_context,
                 ),
             )
             ending = outcome.ending
@@ -1281,12 +1292,18 @@ class ApprovalContinuationRunner:
         self,
         continuation: ApprovalContinuation,
         memory_exposures: list[MemoryExposure],
+        *,
+        resume_context: ToolRuntimeContext | None = None,
     ) -> PostResponseEffectsDeps:
         """Build normal post-response dependencies for a continued run."""
         return self.deps.post_response_effects.build_deps(
             room_id=continuation.room_id,
             membership_turn_id=continuation.source_event_ids[0],
-            queue_memory_persistence=self._approval_memory_persistence(continuation, memory_exposures),
+            queue_memory_persistence=self._approval_memory_persistence(
+                continuation,
+                memory_exposures,
+                resume_context=resume_context,
+            ),
             # A continuation keeps its turn's source events, so a run paused for approval is verified when it ends.
             # The resumed reply reports the whole turn's cost, but the usage stored before the pause may already be in a
             # scan, possibly of an earlier month, so its cost is not dated and budgets recount instead.
@@ -1317,9 +1334,17 @@ class ApprovalContinuationRunner:
         self,
         continuation: ApprovalContinuation,
         memory_exposures: list[MemoryExposure],
+        *,
+        resume_context: ToolRuntimeContext | None = None,
     ) -> Callable[[], None] | None:
         """Return the normal memory handoff for a completed continuation."""
-        config = self.deps.runtime.config
+        if resume_context is None:
+            # A recovered acknowledged FINAL has no resumed tool context in this process.
+            config = self.deps.runtime.config
+            plugins = config_plugins(config, self.deps.runtime_paths)
+            hooks = self.deps.tool_runtime.hook_context.bindings()
+        else:
+            config, plugins, hooks = resume_context.config, resume_context.plugins, resume_context.hooks
         if continuation.entity_kind == "agent":
             agent_name: str | list[str] = continuation.entity_name
             team_name = None
@@ -1328,13 +1353,11 @@ class ApprovalContinuationRunner:
             team_name = continuation.entity_name
         else:
             return None
-        # Recovery of an acknowledged FINAL runs no tools, so bind the bot's readers here too.
-        hooks = self.deps.tool_runtime.hook_context.bindings()
         return self.locked.memory_persistence(
             agent_name=agent_name,
             team_name=team_name,
             config=config,
-            plugins=config_plugins(config, self.deps.runtime_paths),
+            plugins=plugins,
             hooks=hooks,
             turn_id=continuation.turn_id,
             memory_exposures=memory_exposures,
@@ -1433,6 +1456,7 @@ class ApprovalContinuationRunner:
         target: MessageTarget,
         tool_trace_collector: list[ToolTraceEntry],
         memory_exposures: list[MemoryExposure] | None = None,
+        on_tool_context: Callable[[ToolRuntimeContext], None] | None = None,
         recorder: TurnRecorder | None = None,
         progress: ProgressPublisher | None,
     ) -> CompletedApprovalRun | PausedAttempt:
@@ -1467,6 +1491,8 @@ class ApprovalContinuationRunner:
             tool_calls_shown=continuation.show_tool_calls and not request.quiet,
             _matrix_reply_available=request.contact is None and not request.quiet,
         )
+        if on_tool_context is not None:
+            on_tool_context(tool_context)
         # The agent's or team's new runs get the hook's instructions and, after them, a silent schedule's quiet-delivery
         # guidance, as its turn did; a run that paused keeps the system prompt it stored.
         request = await self.deps.request_preparer.with_system_enrichment(

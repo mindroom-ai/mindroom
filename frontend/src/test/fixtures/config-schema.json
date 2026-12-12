@@ -421,6 +421,9 @@
               "type": "string"
             },
             {
+              "not": {
+                "const": "plugin:__headless__"
+              },
               "pattern": "^plugin:[a-z0-9_-]+$",
               "type": "string"
             },
@@ -4667,6 +4670,9 @@
               "type": "string"
             },
             {
+              "not": {
+                "const": "plugin:__headless__"
+              },
               "pattern": "^plugin:[a-z0-9_-]+$",
               "type": "string"
             }

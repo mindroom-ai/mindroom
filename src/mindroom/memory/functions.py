@@ -26,7 +26,13 @@ from mindroom.tool_system.runtime_context import current_execution_identity, cur
 
 from ._backend import resolve_memory_backend
 from ._policy import caller_memory_backend
-from .contracts import MemoryBackendUnavailableError, MemoryCallContext, MemoryCapabilities, MemoryPolicyError
+from .contracts import (
+    MemoryAddResult,
+    MemoryBackendUnavailableError,
+    MemoryCallContext,
+    MemoryCapabilities,
+    MemoryPolicyError,
+)
 from .entrypoint_snapshots import stable_entrypoint_preamble
 from .file_backend import append_agent_daily_file_memory
 from .prompting import build_memory_messages, format_memories_as_context
@@ -43,7 +49,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
-    from .contracts import MemoryAddResult, MemoryExposure, MemoryOperation, MemoryProvider
+    from .contracts import MemoryExposure, MemoryOperation, MemoryProvider
     from .entrypoint_snapshots import ConversationRef
     from .runtime import MemoryRuntime
     from .shared import MemoryEntrypointContext, MemoryResult
@@ -119,15 +125,21 @@ def _resolve(
 
 
 @contextmanager
-def _provider_errors(selector: str) -> Iterator[None]:
+def _provider_errors(selector: str, *, operation: str) -> Iterator[None]:
     """Never expose an unexpected provider exception to a model or failure log."""
     try:
         yield
     except (MemoryPolicyError, MemoryBackendUnavailableError, MemoryNotFoundError, AIPolicyError):
         raise
-    except Exception:
+    except Exception as exc:
         if not selector.startswith("plugin:"):
             raise
+        logger.warning(
+            "Memory provider call failed unexpectedly",
+            selector=selector,
+            operation=operation,
+            error_type=type(exc).__name__,
+        )
         raise MemoryBackendUnavailableError from None
 
 
@@ -140,7 +152,7 @@ def memory_capabilities(
 ) -> MemoryCapabilities:
     """Read the serving provider's promises synchronously, without opening storage."""
     selector, backend, _ = _resolve(caller, config, runtime_paths, plugins)
-    with _provider_errors(selector):
+    with _provider_errors(selector, operation="capabilities"):
         return backend.capabilities if backend is not None else MemoryCapabilities()
 
 
@@ -219,7 +231,7 @@ async def _memory_call(
     borrow = owner.borrow(selector.removeprefix("plugin:")) if owner is not None else nullcontext()
     async with borrow:
         if scope is not None:
-            with _provider_errors(selector):
+            with _provider_errors(selector, operation=operation):
                 supported = backend is not None and backend.capabilities.supports_scope_hint
             if not supported:
                 msg = "This memory backend does not support scope."
@@ -240,7 +252,7 @@ async def _memory_call(
             scope=scope,
             source=source,
         )
-        with _provider_errors(selector):
+        with _provider_errors(selector, operation=operation):
             yield backend, ctx
 
 
@@ -269,7 +281,15 @@ async def add_agent_memory(
         if call is None:
             return None
         backend, ctx = call
-        return await backend.add(ctx, content, metadata=metadata)
+        result = await backend.add(ctx, content, metadata=metadata)
+        if ctx.backend.startswith("plugin:") and (
+            not isinstance(result, MemoryAddResult)
+            or result.status not in {"created", "updated", "duplicate", "similar"}
+            or not isinstance(result.similar, tuple)
+            or not all(isinstance(row, dict) for row in result.similar)
+        ):
+            raise TypeError
+        return result
 
 
 @with_agent_ai_policy_scope

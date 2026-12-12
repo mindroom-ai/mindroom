@@ -210,7 +210,14 @@ describe("MemoryConfig", () => {
     };
     expect((await save()).memory.backend).toBe("plugin:notes");
 
+    const saveButton = screen.getByRole("button", { name: /Save/i });
+    fireEvent.change(input, { target: { value: "other" } });
+    expect(saveButton).toBeEnabled();
+    fireEvent.change(input, { target: { value: "other!" } });
+    expect(store.getState().config?.memory.backend).toBe("plugin:other");
+    expect(saveButton).toBeDisabled();
     fireEvent.change(input, { target: { value: "other-notes_2" } });
+    expect(saveButton).toBeEnabled();
     expect(await save()).toMatchObject({
       plugins,
       memory: {

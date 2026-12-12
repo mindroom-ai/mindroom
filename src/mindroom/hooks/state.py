@@ -100,10 +100,10 @@ async def _query_hook_room_state_snapshot(
     event_types: tuple[str, ...],
 ) -> dict[str, dict[str, RoomStateEvent]] | None:
     """Read selected types together, rejecting ambiguous or incomplete snapshots rather than skipping entries."""
-    import nio  # noqa: PLC0415 - keep nio out of the plugin API import chain
+    from nio import RoomGetStateError  # noqa: PLC0415 - keep nio out of the plugin API import chain
 
     resp = await client.room_get_state(room_id)
-    if isinstance(resp, nio.RoomGetStateError) or not isinstance(resp.events, list):
+    if isinstance(resp, RoomGetStateError) or not isinstance(resp.events, list):
         return None
     grouped: dict[str, dict[str, RoomStateEvent]] = {event_type: {} for event_type in event_types}
     # MindRoom's client filters malformed entries before exposing nio's events list.

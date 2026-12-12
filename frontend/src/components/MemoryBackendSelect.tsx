@@ -10,7 +10,10 @@ import {
 } from "@/components/ui/select";
 import type { MemoryBackend } from "@/types/config";
 
-type Props = { id: string } & (
+type Props = {
+  id: string;
+  onValidationChange?: (invalid: boolean) => void;
+} & (
   | {
       inheritFrom?: never;
       value: MemoryBackend;
@@ -35,6 +38,7 @@ export function MemoryBackendSelect({
   value,
   inheritFrom,
   onChange,
+  onValidationChange,
 }: Props) {
   const [draft, setDraft] = useState<string>();
   useEffect(() => setDraft(undefined), [value]);
@@ -42,6 +46,11 @@ export function MemoryBackendSelect({
     draft ??
     (value?.startsWith("plugin:") ? value.slice("plugin:".length) : undefined);
   const error = name === undefined ? undefined : pluginNameError(name);
+  const invalid = Boolean(error);
+  useEffect(() => {
+    onValidationChange?.(invalid);
+    return () => onValidationChange?.(false);
+  }, [invalid, onValidationChange]);
   const pluginId = `${id}-plugin`;
 
   function select(next: string) {
@@ -95,7 +104,7 @@ export function MemoryBackendSelect({
             id={pluginId}
             required
             value={name}
-            aria-invalid={!!error}
+            aria-invalid={invalid}
             aria-describedby={`${pluginId}-help`}
             onChange={(event) => {
               const next = event.target.value;

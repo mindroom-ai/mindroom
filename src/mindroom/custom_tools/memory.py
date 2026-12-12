@@ -326,7 +326,7 @@ class MemoryTools(Toolkit):
                 "duplicate": "Memory already present.",
                 "similar": "Similar memory found; nothing stored.",
             }[result.status]
-            return _with_matches(message, result.similar)
+            return _with_matches(message, result.similar[:_SIMILAR_MEMORY_LIMIT])
         if not similar:
             return f"Memorized: {content}"
         lines = [f"Memorized: {content}", "", "Similar existing memories:"]

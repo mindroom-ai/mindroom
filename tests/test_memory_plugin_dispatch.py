@@ -12,7 +12,7 @@ import pytest
 
 from mindroom.hooks.state import chain_hook_room_state_events_queriers
 from mindroom.memory import functions as memory
-from mindroom.memory.contracts import MemoryBackendUnavailableError, MemoryExposure, MemoryPolicyError
+from mindroom.memory.contracts import MemoryAddResult, MemoryBackendUnavailableError, MemoryExposure, MemoryPolicyError
 from mindroom.memory.entrypoint_snapshots import ConversationRef
 from mindroom.memory.runtime import bind_memory, retire_memory
 from mindroom.memory.shared import MemoryEntrypointContext
@@ -113,6 +113,25 @@ async def test_plugin_prompt_operations_share_a_reply_ledger_not_a_call_context(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "result",
+    [
+        None,
+        {"status": "created"},
+        MemoryAddResult("unknown"),  # type: ignore[arg-type]
+        MemoryAddResult("similar", []),  # type: ignore[arg-type]
+        MemoryAddResult("similar", ("private",)),  # type: ignore[arg-type]
+    ],
+)
+async def test_malformed_plugin_add_result_is_unavailable(tmp_path: Path, result: object) -> None:
+    """A provider contract violation stays inside the sanitized dispatch boundary."""
+    async with memory_turn(tmp_path) as turn:
+        memory_provider(turn.plugins).add = AsyncMock(return_value=result)
+        with pytest.raises(MemoryBackendUnavailableError, match=r"^Memory backend unavailable\.$"):
+            await memory.add_agent_memory("note", "general", turn.config, turn.runtime_paths)
+
+
+@pytest.mark.asyncio
 async def test_plugin_reader_preserves_empty_fallback_missing_and_transport_failure(tmp_path: Path) -> None:
     """Only Matrix error responses consult the steward. Transport failures are not healthy misses."""
     async with memory_turn(tmp_path) as turn:
@@ -135,8 +154,18 @@ async def test_plugin_reader_preserves_empty_fallback_missing_and_transport_fail
             await memory.search_agent_memories(*args)
             await memory.search_agent_memories(*args)
             assert backend.states == [{}, None]
-            with pytest.raises(MemoryBackendUnavailableError) as error:
+            with (
+                patch.object(memory.logger, "warning") as warning,
+                pytest.raises(MemoryBackendUnavailableError) as error,
+            ):
                 await memory.search_agent_memories(*args)
+            warning.assert_called_once_with(
+                "Memory provider call failed unexpectedly",
+                selector="plugin:notes",
+                operation="search",
+                error_type="OSError",
+            )
+            assert "private" not in str(warning.mock_calls)
             assert error.value.__suppress_context__
             assert "private" not in str(error.value)
             with pytest.raises(asyncio.CancelledError):

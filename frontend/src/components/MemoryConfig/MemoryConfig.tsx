@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { Brain } from "lucide-react";
 
 import type {
@@ -182,6 +183,7 @@ function NumberField({
 }
 
 export function MemoryConfig() {
+  const [memoryBackendInvalid, setMemoryBackendInvalid] = useState(false);
   const {
     config,
     updateMemoryConfig,
@@ -294,7 +296,7 @@ export function MemoryConfig() {
       isDirty={isDirty}
       onSave={saveConfig}
       onDelete={() => {}}
-      disableSave={isLoading}
+      disableSave={isLoading || memoryBackendInvalid}
       disableDelete={true}
       className="h-full"
     >
@@ -310,6 +312,7 @@ export function MemoryConfig() {
           <MemoryBackendSelect
             id="memory-backend"
             value={memory.backend ?? "mem0"}
+            onValidationChange={setMemoryBackendInvalid}
             onChange={(backend) =>
               updateMemoryConfig({ ...(config?.memory ?? memory), backend })
             }

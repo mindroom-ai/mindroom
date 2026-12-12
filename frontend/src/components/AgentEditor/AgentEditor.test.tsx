@@ -1590,17 +1590,37 @@ describe("AgentEditor", () => {
     expect((await save()).memory_backend).toBeUndefined();
   });
 
+  it("blocks saving a valid prefix while the plugin draft is invalid", async () => {
+    await loadRealStore({ ...mockAgentConfig, memory_backend: "plugin:notes" });
+    render(<AgentEditor />);
+    const input = screen.getByLabelText("Memory plugin name");
+    const save = screen.getByRole("button", { name: /Save/i });
+    fireEvent.change(input, { target: { value: "acme" } });
+    expect(save).toBeEnabled();
+    fireEvent.change(input, { target: { value: "acme!" } });
+    expect(save).toBeDisabled();
+    fireEvent.click(screen.getByLabelText("Memory Backend"));
+    fireEvent.click(screen.getByRole("option", { name: /Inherit global/ }));
+    expect(save).toBeEnabled();
+  });
+
   it("drops an invalid draft when switching agents with the same backend", () => {
     const agent = { ...mockAgent, memory_backend: "plugin:notes" as const };
-    mockStoreWith(agent);
+    mockStoreWith(agent, { isDirty: true });
     const { rerender } = render(<AgentEditor />);
     const input = screen.getByLabelText("Memory plugin name");
     fireEvent.change(input, { target: { value: "" } });
     expect(input).toBeInvalid();
     expect(mockStore.updateAgent).not.toHaveBeenCalled();
-    mockStoreWith({ ...agent, id: "other" }, { selectedAgentId: "other" });
+    const save = screen.getByRole("button", { name: /Save/i });
+    expect(save).toBeDisabled();
+    mockStoreWith(
+      { ...agent, id: "other" },
+      { selectedAgentId: "other", isDirty: true },
+    );
     rerender(<AgentEditor />);
     expect(screen.getByLabelText("Memory plugin name")).toHaveValue("notes");
+    expect(save).toBeEnabled();
   });
 
   describe("worker_tools inheritance", () => {
