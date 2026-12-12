@@ -29,7 +29,7 @@ from tests.identity_helpers import persist_entity_accounts
 from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
     from contextlib import AbstractContextManager
     from pathlib import Path
 
@@ -246,8 +246,18 @@ class _Response:
 
 
 @dataclass
+class _HomeserverSession:
+    request: Callable[..., Awaitable[_Response]]
+    closed: bool = False
+
+    async def close(self) -> None:
+        """Close only this client's session."""
+        self.closed = True
+
+
+@dataclass
 class FakeHomeserver:
-    """Stands in for a client's HTTP session and answers each request by its unquoted path.
+    """Serve clients through separate HTTP sessions and answer each request by its unquoted path.
 
     A path with a list of answers gives them in turn and then repeats the last; a path with an exception raises it, as
     a failed transport does; a path with none is a 404 `M_NOT_FOUND`. A path ending in `*` answers every path it
@@ -258,12 +268,19 @@ class FakeHomeserver:
         default_factory=dict,
     )
     requests: list[HomeserverRequest] = field(default_factory=list)
-    closed: bool = False
+    _sessions: list[_HomeserverSession] = field(default_factory=list, init=False, repr=False)
 
     def serve(self, client: nio.AsyncClient) -> nio.AsyncClient:
-        """Make ``client`` send its requests here, and return it."""
-        client.client_session = self  # type: ignore[assignment]
+        """Make ``client`` send its requests here through a fresh session, and return it."""
+        session = _HomeserverSession(self.request)
+        self._sessions.append(session)
+        client.client_session = session  # type: ignore[assignment]
         return client
+
+    @property
+    def closed(self) -> bool:
+        """Whether all sessions opened by the fake have been closed."""
+        return bool(self._sessions) and all(session.closed for session in self._sessions)
 
     def requests_to(self, path: str) -> list[HomeserverRequest]:
         """Return the requests to ``path``, in order."""
@@ -317,10 +334,6 @@ class FakeHomeserver:
         if isinstance(answer, list):
             answer = answer.pop(0) if len(answer) > 1 else answer[0]
         return answer if isinstance(answer, Answer) else Answer(answer)
-
-    async def close(self) -> None:
-        """Close the session, as the client does when it is done."""
-        self.closed = True
 
 
 def error_result(action: str, message: str) -> dict[str, str]:

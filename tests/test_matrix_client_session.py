@@ -9,7 +9,7 @@ import socket
 import ssl
 import stat
 from collections.abc import Iterator, Mapping
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, Mock, patch
@@ -43,6 +43,7 @@ from mindroom.matrix import _owned_session, client_session
 from mindroom.matrix.client_delivery import send_frozen_outcome, send_message_result, send_room_event_result
 from mindroom.matrix.client_session import (
     MatrixRoomSendAbortedError,
+    MatrixToDeviceSendAbortedError,
     MindRoomAsyncClient,
     PermanentMatrixStartupError,
     _MatrixTransportShutdownError,
@@ -227,7 +228,7 @@ async def test_scoped_room_send_refuses_a_wire_type_change_at_transport() -> Non
     room_id = "!room:example.org"
     client = MindRoomAsyncClient("https://example.org", "@mindroom_agent:example.org")
     request = AsyncMock()
-    client.client_session = Mock(spec=aiohttp.ClientSession, request=request)
+    client.client_session = Mock(spec=aiohttp.ClientSession, closed=False, request=request)
     method, path, data = nio.Api.room_send("", room_id, "m.room.encrypted", {}, "tx")
     with (
         client.scoped_room_send(room_id, "tx", lambda: True, wire_event_type="m.room.message"),
@@ -488,6 +489,8 @@ async def test_process_shutdown_transport_fence_stops_retry_before_session_recre
     replacement_sessions: list[object] = []
 
     class ActiveSession:
+        closed = False
+
         async def request(self, *_args: object, **_kwargs: object) -> object:
             request_started.set()
             await close_released_request.wait()
@@ -495,6 +498,7 @@ async def test_process_shutdown_transport_fence_stops_retry_before_session_recre
             raise aiohttp.ClientConnectionError(message)
 
         async def close(self) -> None:
+            self.closed = True
             close_released_request.set()
 
     class ReplacementSession:
@@ -579,6 +583,124 @@ async def test_process_shutdown_transport_fence_stops_send_after_header_preparat
     with pytest.raises(RuntimeError, match="transport is fenced for process shutdown"):
         await asyncio.wait_for(request, timeout=1.0)
     assert replacement_sessions == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_timeout", "action", "expected"),
+    [
+        (0, "release", None),
+        (0, "close", nio.LocalProtocolError),
+        (0, "fsync-error", OSError),
+        (0, "fence", _MatrixTransportShutdownError),
+        (None, "fence", _MatrixTransportShutdownError),
+        (None, "fence-and-close", _MatrixTransportShutdownError),
+    ],
+)
+async def test_send_binds_transport_and_waits_for_wal(
+    monkeypatch: pytest.MonkeyPatch,
+    request_timeout: float | None,
+    action: str,
+    expected: type[Exception] | None,
+) -> None:
+    """No transport path sends until fsync finishes, and close cannot be bypassed by a new session."""
+    release = asyncio.Event()
+
+    async def make_durable() -> None:
+        await release.wait()
+        if action == "fsync-error":
+            msg = "WAL fsync failed"
+            raise OSError(msg)
+
+    request = AsyncMock(return_value=Mock(status=200))
+    barrier = AsyncMock(side_effect=make_durable)
+    monkeypatch.setattr(aiohttp.ClientSession, "request", request)
+    client = MindRoomAsyncClient("https://example.org")
+    monkeypatch.setattr(client, "_make_durable", barrier)
+    sending = asyncio.create_task(client.send("GET", "/", timeout=request_timeout))
+    try:
+        await asyncio.sleep(0)
+        barrier.assert_awaited_once()
+        assert client.client_session is not None
+        request.assert_not_awaited()
+        if "fence" in action:
+            client.begin_process_shutdown_transport_fence()
+        if "close" in action:
+            await client.close()
+        release.set()
+        with pytest.raises(expected) if expected is not None else nullcontext():
+            assert (await sending).status == 200
+        assert request.await_count == (1 if expected is None else 0)
+        if "close" in action:
+            assert client.client_session is None
+    finally:
+        sending.cancel()
+        await asyncio.gather(sending, return_exceptions=True)
+        await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_headers", [False, True], ids=["wal", "headers"])
+@pytest.mark.parametrize("exit_scope", [False, True], ids=["denied", "scope-exited"])
+@pytest.mark.parametrize("to_device", [False, True], ids=["room", "device"])
+async def test_send_rechecks_live_scope_after_transport_wait(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    during_headers: bool,
+    exit_scope: bool,
+    to_device: bool,
+) -> None:
+    """A suspended PUT cannot send with stale authority, even in a task that inherited the scope."""
+    release = asyncio.Event()
+    allowed = True
+    received: list[str] = []
+
+    class Headers(dict[str, str]):
+        async def prepare(self) -> None:
+            await release.wait()
+
+    async def record(request: web.Request) -> web.Response:
+        received.append(request.path)
+        return web.json_response({})
+
+    app = web.Application()
+    app.router.add_put("/{path:.*}", record)
+    async with TestServer(app) as server, AsyncExitStack() as scope:
+        client = MindRoomAsyncClient(str(server.make_url("")), "@agent:localhost", "DEV")
+        client.user_id = "@agent:localhost"
+        client.access_token = "test"  # noqa: S105
+        durable = open_durable_sync(client, consumer_id=UUID(int=1), store_path=tmp_path)
+        if during_headers:
+            client.config = nio.AsyncClientConfig(custom_headers=Headers({"X-Test": "fixture"}))
+        else:
+            monkeypatch.setattr(client, "_make_durable", release.wait)
+        if to_device:
+            tx_id = scope.enter_context(client.scoped_to_device_send(lambda: allowed))
+            with durable._outbound.transaction():
+                durable._crypto.enqueue_to_device("m.room.encrypted", {}, request_id=tx_id)
+            sending = asyncio.create_task(durable._outbound._finish_pending())
+        else:
+            scope.enter_context(client.scoped_room_send(_ROOM_ID, "tx", lambda: allowed))
+            method, path, data = nio.Api.room_send("", _ROOM_ID, "m.room.message", {}, "tx")
+            sending = asyncio.create_task(client.send(method, path, data))
+        try:
+            await asyncio.sleep(0)
+            assert not sending.done()
+            if exit_scope:
+                await scope.aclose()
+            else:
+                allowed = False
+            release.set()
+            with pytest.raises(MatrixToDeviceSendAbortedError if to_device else MatrixRoomSendAbortedError):
+                await sending
+            assert not received
+            assert durable._crypto._pending() is None
+        finally:
+            sending.cancel()
+            await asyncio.gather(sending, return_exceptions=True)
+            await durable.close()
+            await client.close()
 
 
 @pytest.mark.asyncio
@@ -1279,6 +1401,8 @@ def _install_scripted_transport(
     blocked = asyncio.Event()
 
     class ScriptedSession:
+        closed = False
+
         def __init__(self, *_args: object, **_kwargs: object) -> None:
             self.connector = SimpleNamespace(connect=lambda: None)
 
@@ -1294,7 +1418,7 @@ def _install_scripted_transport(
             raise AssertionError
 
         async def close(self) -> None:
-            return None
+            self.closed = True
 
     monkeypatch.setattr("nio.client.async_client.ClientSession", ScriptedSession)
     return requests, blocked
@@ -1518,7 +1642,7 @@ async def test_outbox_sidecar_attempts_http_only_once(monkeypatch: pytest.Monkey
         return response
 
     transport = AsyncMock(side_effect=request)
-    client.client_session = Mock(spec=aiohttp.ClientSession, request=transport)
+    client.client_session = Mock(spec=aiohttp.ClientSession, closed=False, request=transport)
     sleep = AsyncMock(side_effect=AssertionError("single-attempt upload retried"))
     monkeypatch.setattr("nio.client.async_client.asyncio.sleep", sleep)
 
@@ -1712,7 +1836,7 @@ async def test_send_same_origin_only_releases_refused_redirects(locations: list[
     request = AsyncMock(side_effect=redirects)
     client = MindRoomAsyncClient(base_url, "")
     client.same_origin_redirects_only = True
-    client.client_session = Mock(spec=aiohttp.ClientSession, request=request)
+    client.client_session = Mock(spec=aiohttp.ClientSession, closed=False, request=request)
 
     with pytest.raises(PermanentMatrixStartupError, match=rf"{reason}.*MATRIX_HOMESERVER.*canonical homeserver URL"):
         await client.send("POST", "/start", data="{}")
@@ -1723,8 +1847,13 @@ async def test_send_same_origin_only_releases_refused_redirects(locations: list[
 
 
 @pytest.mark.asyncio
-async def test_send_custom_headers_shares_total_timeout_across_redirects(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Each hop gets only the remaining time; once exhausted, do not send another request."""
+@pytest.mark.parametrize("fenced", [False, True], ids=["timeout", "shutdown"])
+async def test_send_custom_headers_respects_timeout_and_shutdown_across_redirects(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    fenced: bool,
+) -> None:
+    """Redirect hops share a deadline and cannot start after the shutdown fence."""
     base_url = "https://matrix.example.org"
     redirects = [
         Mock(spec=aiohttp.ClientResponse, status=307, url=URL(base_url + source), headers={"Location": target})
@@ -1732,15 +1861,17 @@ async def test_send_custom_headers_shares_total_timeout_across_redirects(monkeyp
     ]
     request = AsyncMock(side_effect=redirects)
     client = MindRoomAsyncClient(base_url, "", config=matrix_client_config(http_headers={"X-Custom": "fixture"}))
-    client.client_session = Mock(spec=aiohttp.ClientSession, request=request)
+    client.client_session = Mock(spec=aiohttp.ClientSession, closed=False, request=request)
     clock = Mock(side_effect=[10.0, 10.0, 12.0, 15.0])
     monkeypatch.setattr(client_session, "monotonic", clock)
+    if fenced:
+        redirects[0].release.side_effect = client.begin_process_shutdown_transport_fence
 
-    with pytest.raises(TimeoutError, match="total timeout"):
+    with pytest.raises(_MatrixTransportShutdownError if fenced else TimeoutError):
         await client.send("GET", "/start", timeout=5)
 
-    assert [call.kwargs["timeout"].total for call in request.await_args_list] == [5.0, 3.0]
-    for redirect in redirects:
+    assert [call.kwargs["timeout"].total for call in request.await_args_list] == ([5.0] if fenced else [5.0, 3.0])
+    for redirect in redirects[: request.await_count]:
         redirect.release.assert_called_once_with()
 
 
@@ -1752,6 +1883,8 @@ async def test_send_timeout_zero_session_init_headers_ssl_fence_and_unbounded_co
     calls: list[dict[str, Any]] = []
 
     class RecordingSession:
+        closed = False
+
         def __init__(self, *_args: object, **_kwargs: object) -> None:
             self.connector = SimpleNamespace(connect=lambda: None)
 
@@ -1760,7 +1893,7 @@ async def test_send_timeout_zero_session_init_headers_ssl_fence_and_unbounded_co
             return SimpleNamespace(status=200)
 
         async def close(self) -> None:
-            return None
+            self.closed = True
 
     monkeypatch.setattr("nio.client.async_client.ClientSession", RecordingSession)
 

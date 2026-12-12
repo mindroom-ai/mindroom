@@ -1520,7 +1520,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
                 http_response(200, {"content_uri": "mxc://example.org/sidecar"}),
             ],
         )
-        client.client_session = MagicMock(spec=aiohttp.ClientSession, request=transport)
+        client.client_session = MagicMock(spec=aiohttp.ClientSession, closed=False, request=transport)
         body = "x" * 70_000
         sleep = AsyncMock()
         with patch("nio.client.async_client.asyncio.sleep", sleep):
