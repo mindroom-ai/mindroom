@@ -1,0 +1,244 @@
+"""SQLite transactions, durable blob publication and garbage collection."""
+
+from __future__ import annotations
+
+import os
+import re
+import sqlite3
+import stat
+from contextlib import closing, contextmanager, suppress
+from datetime import UTC, datetime
+from itertools import batched
+from pathlib import Path
+from time import time_ns
+from typing import TYPE_CHECKING
+
+from mindroom.atomic_file import atomic_write_file_at
+from mindroom.path_confinement import (
+    open_directory_within_root,
+    open_durable_directory_within_root,
+    open_regular_file_at,
+)
+from mindroom.room_files.models import TRASH_RETENTION_DAYS, RoomAccessUnavailableError
+from mindroom.sqlite_utils import begun, ensure_delete_journal
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator
+
+_SUBDIR = Path("tracking/room_files")
+_DB_NAME = "index.sqlite3"
+_HOUR_MS = 3600_000
+TRASH_RETENTION_MS = TRASH_RETENTION_DAYS * 24 * _HOUR_MS
+_BLOB_NAME = re.compile(r"[0-9a-f]{64}")
+_TEMP_NAME = re.compile(r"\.mindroom-[0-9a-f]{32}\.tmp")
+
+_SCHEMA = """
+CREATE TABLE entries (
+    room_id TEXT NOT NULL, entry_id TEXT NOT NULL, parent_id TEXT,
+    kind TEXT NOT NULL CHECK (kind IN ('file', 'folder')),
+    name TEXT NOT NULL CHECK (length(name) > 0), name_key TEXT NOT NULL CHECK (length(name_key) > 0),
+    current_version INTEGER, created_by TEXT NOT NULL, created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL, updated_by TEXT NOT NULL,
+    generation INTEGER NOT NULL DEFAULT 1 CHECK (generation >= 1),
+    trashed_at INTEGER, trashed_by TEXT, trash_root_id TEXT, original_parent_id TEXT, original_path TEXT,
+    PRIMARY KEY (room_id, entry_id),
+    FOREIGN KEY (room_id, parent_id) REFERENCES entries (room_id, entry_id) ON DELETE CASCADE,
+    CHECK (parent_id IS NULL OR parent_id <> entry_id),
+    CHECK ((kind = 'folder') = (current_version IS NULL)),
+    CHECK ((trashed_at IS NULL) = (trashed_by IS NULL) AND (trashed_at IS NULL) = (trash_root_id IS NULL)),
+    CHECK (trashed_at IS NOT NULL OR (original_parent_id IS NULL AND original_path IS NULL))
+);
+CREATE UNIQUE INDEX entries_live_sibling ON entries(room_id, COALESCE(parent_id, ''), name_key) WHERE trashed_at IS NULL;
+CREATE INDEX entries_children ON entries(room_id, parent_id, trashed_at, kind, name_key, entry_id);
+CREATE INDEX entries_trash_roots ON entries(trashed_at, room_id, entry_id) WHERE trashed_at IS NOT NULL AND parent_id IS NULL;
+CREATE INDEX entries_trash_subtree ON entries(room_id, trash_root_id) WHERE trash_root_id IS NOT NULL;
+CREATE TABLE versions (
+    room_id TEXT NOT NULL, entry_id TEXT NOT NULL, version_number INTEGER NOT NULL CHECK (version_number >= 1),
+    sha256 TEXT NOT NULL CHECK (length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
+    size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0), mime_type TEXT NOT NULL, actor_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL, restored_from_version INTEGER,
+    PRIMARY KEY (room_id, entry_id, version_number),
+    FOREIGN KEY (room_id, entry_id) REFERENCES entries (room_id, entry_id) ON DELETE CASCADE
+);
+CREATE INDEX versions_blob_refs ON versions(sha256);
+CREATE INDEX versions_room_sizes ON versions(room_id, size_bytes);
+PRAGMA user_version = 1;
+"""
+
+
+def timestamp_ms() -> int:
+    """Current UTC epoch time in milliseconds."""
+    return time_ns() // 1_000_000
+
+
+def iso_time(ms: int) -> str:
+    """Render a stored UTC timestamp for a response."""
+    return datetime.fromtimestamp(ms / 1000, UTC).isoformat().replace("+00:00", "Z")
+
+
+def storage_unavailable() -> RoomAccessUnavailableError:
+    """Report inaccessible or unsupported storage without exposing host paths."""
+    return RoomAccessUnavailableError("storage_unavailable", "Room-file storage is unavailable.")
+
+
+@contextmanager
+def database(storage_root: Path, *, create: bool = True) -> Iterator[sqlite3.Connection]:
+    """Open a short-lived connection in the primary's private storage directory."""
+    index = storage_root / _SUBDIR / _DB_NAME
+    try:
+        missing = create and not index.is_file()
+        if missing:
+            storage_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        directory_context = (
+            open_durable_directory_within_root(storage_root, _SUBDIR, mode=0o700)
+            if missing
+            else open_directory_within_root(storage_root, _SUBDIR)
+        )
+        with directory_context as directory:
+            os.close(open_regular_file_at(directory, _DB_NAME, os.O_RDWR | (os.O_CREAT if missing else 0), mode=0o600))
+            # SQLite opens the companion rollback journal by name; this directory is runtime-owned.
+            with closing(sqlite3.connect(index, isolation_level=None)) as conn:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA busy_timeout = 10000")
+                conn.execute("PRAGMA foreign_keys = ON")
+                conn.execute("PRAGMA synchronous = FULL")
+                _prepare_database(conn, directory)
+                yield conn
+    except (sqlite3.Error, OSError) as error:
+        raise storage_unavailable() from error
+
+
+def _prepare_database(conn: sqlite3.Connection, directory: int) -> None:
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version not in {0, 1}:
+        raise storage_unavailable()
+    ensure_delete_journal(conn)
+    if version == 0:
+        with begun(conn, write=True):
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version == 0:
+                # Make even a concurrent opener's newly created index durable before committing its schema.
+                os.fsync(directory)
+                # executescript would implicitly commit; schema setup is one write transaction.
+                for statement in _SCHEMA.strip().rstrip(";").split(";"):
+                    conn.execute(statement)
+            elif version != 1:
+                raise storage_unavailable()
+
+
+def publish_blob(storage_root: Path, sha256: str, payload: bytes) -> None:
+    """Publish a complete blob before committing a reference, under the database write lock."""
+    with open_durable_directory_within_root(storage_root, _SUBDIR / "blobs" / sha256[:2], mode=0o700) as directory:
+        try:
+            fd = open_regular_file_at(directory, sha256)
+        except FileNotFoundError:
+            with atomic_write_file_at(directory, sha256, file_mode=0o600) as output:
+                output.write(payload)
+        else:
+            os.close(fd)
+        os.fsync(directory)
+
+
+def open_blob(storage_root: Path, sha256: str, size_bytes: int) -> int:
+    """Pin the immutable bytes before the reader releases its SQLite transaction."""
+    with open_directory_within_root(storage_root, _SUBDIR / "blobs" / sha256[:2]) as directory:
+        fd = open_regular_file_at(directory, sha256)
+    try:
+        if os.fstat(fd).st_size == size_bytes:
+            return fd
+    except BaseException:
+        os.close(fd)
+        raise
+    os.close(fd)
+    raise storage_unavailable()
+
+
+def delete_trash_root(conn: sqlite3.Connection, room_id: str, entry_id: str) -> set[str]:
+    """Delete an already-checked trash root and collect possible blob GC candidates."""
+    candidates = {
+        row[0]
+        for row in conn.execute(
+            """SELECT DISTINCT v.sha256 FROM entries AS e JOIN versions AS v USING (room_id, entry_id)
+               WHERE e.room_id = ? AND e.trash_root_id = ?""",
+            (room_id, entry_id),
+        )
+    }
+    conn.execute("DELETE FROM entries WHERE room_id = ? AND entry_id = ?", (room_id, entry_id))
+    return candidates
+
+
+def _referenced(conn: sqlite3.Connection, sha256: str) -> bool:
+    return conn.execute("SELECT 1 FROM versions WHERE sha256 = ? LIMIT 1", (sha256,)).fetchone() is not None
+
+
+def collect_blobs(storage_root: Path, conn: sqlite3.Connection, candidates: Iterable[str]) -> None:
+    """After metadata commit, recheck cross-room references while excluding publishers."""
+    for sha256 in candidates:
+        with begun(conn, write=True):
+            if not _referenced(conn, sha256):
+                with (
+                    suppress(FileNotFoundError),
+                    open_directory_within_root(storage_root, _SUBDIR / "blobs" / sha256[:2]) as directory,
+                ):
+                    os.unlink(sha256, dir_fd=directory)
+
+
+def _sweep_orphans(storage_root: Path, conn: sqlite3.Connection, cutoff_ms: int, limit: int) -> None:
+    # Only inspect the known sharding layout. Bound both work under a write lock and deletions per pass.
+    for shard in range(256):
+        prefix = f"{shard:02x}"
+        with (
+            suppress(FileNotFoundError),
+            open_directory_within_root(storage_root, _SUBDIR / "blobs" / prefix) as directory,
+            os.scandir(directory) as entries,
+        ):
+            candidates = (
+                entry.name
+                for entry in entries
+                if (
+                    _TEMP_NAME.fullmatch(entry.name)
+                    or (entry.name.startswith(prefix) and _BLOB_NAME.fullmatch(entry.name))
+                )
+            )
+            for batch in batched(candidates, limit, strict=False):
+                with begun(conn, write=True):
+                    for name in batch:
+                        with suppress(FileNotFoundError):
+                            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                            if (
+                                stat.S_ISREG(info.st_mode)
+                                and info.st_mtime_ns // 1_000_000 < cutoff_ms
+                                and not _referenced(conn, name)
+                            ):
+                                os.unlink(name, dir_fd=directory)
+                                limit -= 1
+                                if not limit:
+                                    return
+
+
+def purge_expired_trash(storage_root: Path, *, now_ms: int | None = None, batch_limit: int = 200) -> int:
+    """Purge expired trash roots in batches and sweep abandoned blob publications."""
+    if batch_limit < 1:
+        msg = "Trash maintenance needs a positive batch size."
+        raise ValueError(msg)
+    if not (storage_root / _SUBDIR / _DB_NAME).is_file():
+        return 0
+    now_ms = timestamp_ms() if now_ms is None else now_ms
+    count = 0
+    with database(storage_root, create=False) as conn:
+        while True:
+            candidates: set[str] = set()
+            with begun(conn, write=True):
+                roots = conn.execute(
+                    """SELECT room_id, entry_id FROM entries WHERE trashed_at < ? AND parent_id IS NULL
+                       ORDER BY trashed_at, room_id, entry_id LIMIT ?""",
+                    (now_ms - TRASH_RETENTION_MS, batch_limit),
+                ).fetchall()
+                for root in roots:
+                    candidates.update(delete_trash_root(conn, *root))
+            count += len(roots)
+            collect_blobs(storage_root, conn, candidates)
+            if len(roots) < batch_limit:
+                break
+        _sweep_orphans(storage_root, conn, now_ms - _HOUR_MS, batch_limit)
+    return count
