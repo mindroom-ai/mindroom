@@ -33,7 +33,7 @@ __all__ = ["ReminderDelivery", "is_private_dm"]
 
 _ALGORITHM = "m.megolm.v1.aes-sha2"
 _CONTENT_KEY = "io.mindroom.reminder"
-_PRIVACY_STATE_TYPES = {"m.room.member", "m.room.encryption", "m.room.join_rules"}
+_PRIVACY_STATE_TYPES = {"m.room.member", "m.room.encryption", "m.room.join_rules", "m.room.history_visibility"}
 
 
 def _sender(bots: Mapping[str, AgentBot], room_id: str) -> AgentBot | None:
@@ -41,6 +41,17 @@ def _sender(bots: Mapping[str, AgentBot], room_id: str) -> AgentBot | None:
     if router is not None and router.running and router.client is not None:
         return router
     return room_poster(bots, room_id)
+
+
+async def _encrypted_room_or_subscribe(bot: AgentBot, client: MindRoomAsyncClient, room: str) -> nio.MatrixRoom | None:
+    """Return the synced encrypted room, or request its state for the next attempt."""
+    cached = client.rooms.get(room)
+    if cached is not None and cached.encrypted:
+        return cached
+    subscribe = getattr(bot, "ensure_sliding_room_subscription", None)
+    if subscribe is not None:
+        await subscribe(room)
+    return None
 
 
 def _recipient_keys_ready(client: MindRoomAsyncClient, owner: str) -> bool:
@@ -111,11 +122,13 @@ async def _dm_owner_membership(
     if any(status not in ("join", "invite", "leave", "ban", "knock") for status in memberships.values()):
         return None
     membership = memberships.get(owner)
+    history_visibility = state.get(("m.room.history_visibility", ""), {}).get("history_visibility")
     if (
         state.get(("m.room.join_rules", ""), {}).get("join_rule") == "invite"
         and state.get(("m.room.encryption", ""), {}).get("algorithm") == _ALGORITHM
         and memberships.get(sender) == "join"
         and membership in ("join", "invite")
+        and (membership == "join" or history_visibility in ("invited", "shared", "world_readable"))
         and all(member in {sender, owner} or status not in {"join", "invite"} for member, status in memberships.items())
     ):
         return membership
@@ -320,8 +333,8 @@ class ReminderDelivery:
         assert record.lease_expires_at_ms is not None
         expires = record.lease_expires_at_ms
 
-        cached, olm = client.rooms.get(room), client.olm
-        if cached is None or olm is None:
+        olm = client.olm
+        if olm is None or (cached := await _encrypted_room_or_subscribe(bot, client, room)) is None:
             return DeliveryError.DM_UNAVAILABLE
         owner = record.user_id
         members = {sender, owner}

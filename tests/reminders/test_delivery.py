@@ -50,10 +50,11 @@ def _state(kind: str, content: dict[str, Any], state_key: str = "") -> dict[str,
     }
 
 
-def _private_dm_state(membership: str) -> list[dict[str, Any]]:
+def _private_dm_state(membership: str, *, history_visibility: str = "invited") -> list[dict[str, Any]]:
     return [
         _state("m.room.join_rules", {"join_rule": "invite"}),
         _state("m.room.encryption", {"algorithm": _ENCRYPTION}),
+        _state("m.room.history_visibility", {"history_visibility": history_visibility}),
         _state("m.room.member", {"membership": "join"}, BOT),
         _state("m.room.member", {"membership": membership}, ALICE),
     ]
@@ -295,6 +296,41 @@ async def test_retry_reuses_dm_created_before_sync(homeserver: _Homeserver, stor
     assert put[:2] == (dm, "m.room.encrypted")
 
 
+@pytest.mark.parametrize("cached", [False, True], ids=["absent", "awaiting-encryption-state"])
+async def test_retry_subscribes_to_verified_joined_dm_before_sync(
+    homeserver: _Homeserver,
+    store: ReminderStore,
+    clock: Clock,
+    cached: bool,
+) -> None:
+    """A joined DM discovered outside Sliding Sync's list becomes sendable after subscription and sync."""
+    dm = "!joined:localhost"
+    homeserver.direct[ALICE] = [dm]
+    homeserver.state[dm] = _private_dm_state("join", history_visibility="joined")
+    room = nio.MatrixRoom(dm, BOT, encrypted=False)
+    if cached:
+        homeserver.client.rooms[dm] = room
+    subscribe = AsyncMock()
+    homeserver.bot.ensure_sliding_room_subscription = subscribe
+    record = await store.create(ALICE, request_body(clock))
+    service = ReminderRuntimeService(store, lambda: {"helper": homeserver.bot})
+
+    assert await service._deliver_due(clock())
+    retry = await store.get(ALICE, record.reminder_id)
+    assert retry.last_error_code == DeliveryError.DM_UNAVAILABLE
+    subscribe.assert_awaited_once_with(dm)
+    assert homeserver.puts == []
+
+    room.encrypted = True
+    homeserver.client.rooms[dm] = room
+    clock.now = retry.next_attempt_at_ms
+    assert await service._deliver_due(clock())
+    assert (await store.get(ALICE, record.reminder_id)).status == "delivered"
+    assert homeserver.create_requests == []
+    [put] = homeserver.puts
+    assert put[:2] == (dm, "m.room.encrypted")
+
+
 @pytest.mark.parametrize("joined", [True, False], ids=["prefer-joined", "use-invite"])
 async def test_send_reuses_existing_direct_room(
     homeserver: _Homeserver,
@@ -322,6 +358,22 @@ async def test_send_reuses_existing_direct_room(
     assert ROOM not in homeserver.state_reads
     [put] = homeserver.puts
     assert put[:2] == (expected, "m.room.encrypted")
+
+
+async def test_skips_invited_dm_with_joined_history(
+    homeserver: _Homeserver,
+    store: ReminderStore,
+    clock: Clock,
+) -> None:
+    """An invitee would not be able to read reminders sent with joined-only history."""
+    homeserver.direct[ALICE] = [_INVITED_DM]
+    homeserver.state[_INVITED_DM] = _private_dm_state("invite", history_visibility="joined")
+    homeserver.sync_dm(_INVITED_DM, ALICE)
+
+    assert await ReminderDelivery(store).send(await _claim(store, clock), {"helper": homeserver.bot}) is None
+    assert len(homeserver.create_requests) == 1
+    [put] = homeserver.puts
+    assert put[0] != _INVITED_DM
 
 
 async def test_send_prefers_joined_direct_room_over_stored_invite(

@@ -1757,6 +1757,18 @@ class AgentBot:
         if self._ingestion_session is not None:
             await subscribe_sliding_rooms(self._ingestion_session, self.config, self.rooms)
 
+    async def ensure_sliding_room_subscription(self, room_id: str) -> None:
+        """Ensure this bot's Sliding Sync session subscribes to one additional joined room."""
+        session = self._ingestion_session
+        if (
+            session is None
+            or getattr(session, "closing", False) is True
+            or getattr(session, "closed", False) is True
+            or self.matrix_session_poisoned
+        ):
+            return
+        await subscribe_sliding_rooms(session, self.config, (*self.rooms, room_id))
+
     async def _register_call_manager_callbacks(self, client: nio.AsyncClient) -> None:
         """Build the optional call manager and wire its Matrix callbacks."""
         initial_config = self.config

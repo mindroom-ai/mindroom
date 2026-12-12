@@ -287,7 +287,7 @@ class RoomSetup:
         for room_id in joined_rooms:
             configured_bots = configured_bot_user_ids_for_room(config, room_id, self.runtime_paths)
             managed = bool(configured_bots) or is_configured_room(config, room_id, self.runtime_paths)
-            if not managed and internal_user_id is None:
+            if not managed:
                 continue
 
             snapshot = snapshots.get(room_id)
@@ -297,7 +297,7 @@ class RoomSetup:
             if current_members is None:
                 logger.warning("room_invitations_skipped_members_unavailable", room_id=room_id)
                 continue
-            invite_user_ids = _room_user_ids_to_invite(config, room_id, self.runtime_paths) if managed else set()
+            invite_user_ids = _room_user_ids_to_invite(config, room_id, self.runtime_paths)
             if internal_user_id is not None:
                 invite_user_ids.add(internal_user_id)
             await _invite_missing(client, room_id, [*sorted(invite_user_ids), *configured_bots], current_members)

@@ -88,6 +88,8 @@ async def test_owner_defaults_and_mutations(context: ToolRuntimeContext) -> None
     store = ReminderStore(context.runtime_paths)
     assert (await store.get(ALICE, rid)).note == "The only private note"
     assert (await store.list_paginated(_ALIAS))[0] == []
+    empty_update = await _call(context, "update", reminder_id=rid)
+    assert empty_update.get("message") == "Specify due_at, note, or clear_note to update."
     assert (await _call(context, "update", reminder_id=rid, clear_note=True))["status"] == "ok"
     assert (await store.get(ALICE, rid)).note is None
     assert (await _call(context, "cancel", reminder_id=rid))["cancelled"] is True

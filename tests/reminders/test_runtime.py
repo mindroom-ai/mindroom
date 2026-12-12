@@ -4,16 +4,21 @@ from __future__ import annotations
 
 import asyncio
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
+import nio
 import pytest
 
 from mindroom.config.main import Config
+from mindroom.matrix.state import MatrixState
+from mindroom.matrix.users import INTERNAL_USER_ACCOUNT_KEY
+from mindroom.orchestration.rooms import RoomSetup
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.reminders.models import DeliveryError
 from mindroom.reminders.runtime import ReminderRuntimeService
 from mindroom.reminders.store import RETENTION_MS
-from tests.reminders.conftest import ALICE, BOT, request_body
+from tests.matrix_state_helpers import save_matrix_state
+from tests.reminders.conftest import ALICE, BOT, ROOM, request_body
 
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
@@ -22,6 +27,28 @@ if TYPE_CHECKING:
     from tests.reminders.conftest import Clock
 
 pytestmark = pytest.mark.asyncio
+
+
+async def test_room_setup_keeps_the_internal_user_out_of_unmanaged_reminder_dms(paths: RuntimePaths) -> None:
+    """Startup and reload may invite the internal user to managed rooms, never a private reminder DM."""
+    config = Config(rooms={"project": {}}, mindroom_user={"username": "mindroom_user", "display_name": "MindRoomUser"})
+    state = MatrixState.load(runtime_paths=paths)
+    state.add_account(INTERNAL_USER_ACCOUNT_KEY, "mindroom_user", "internal-password")
+    state.add_room("project", ROOM, "#project:localhost", "Project")
+    save_matrix_state(state, paths)
+    dm, router = "!reminder:localhost", "@mindroom_router:localhost"
+    client = Mock(spec=nio.AsyncClient)
+    client.joined_rooms.return_value = nio.JoinedRoomsResponse([ROOM, dm])
+    client.joined_members.side_effect = [
+        nio.JoinedMembersResponse([nio.RoomMember(router, "Router", "")], ROOM),
+        nio.JoinedMembersResponse([nio.RoomMember(router, "Router", ""), nio.RoomMember(ALICE, "Alice", "")], dm),
+    ]
+    client.room_invite.return_value = nio.RoomInviteResponse()
+    rooms = RoomSetup(paths, lambda: config, lambda: client, AsyncMock(), AsyncMock())
+
+    await rooms._ensure_room_invitations({})
+
+    client.room_invite.assert_awaited_once_with(ROOM, "@mindroom_user:localhost")
 
 
 async def test_exponential_backoff_stops_after_twelve_attempts(store: ReminderStore, clock: Clock) -> None:

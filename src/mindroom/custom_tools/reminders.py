@@ -216,4 +216,7 @@ def _update_body(params: dict[str, str | bool | None]) -> ReminderUpdateRequest:
         fields["due_at"] = due_at
     if note is not None or clear_note:
         fields["note"] = note
+    if not fields:
+        msg = "Specify due_at, note, or clear_note to update."
+        raise ValueError(msg)
     return ReminderUpdateRequest.model_validate(fields)
