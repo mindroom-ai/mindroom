@@ -31,7 +31,7 @@ from mindroom.event_journal.projection import ProjectedEvent
 from mindroom.external_triggers import executor as external_executor
 from mindroom.external_triggers.models import ExternalTriggerPayload
 from mindroom.external_triggers.store import ExternalTriggerTarget, TriggerDeliverySnapshot
-from mindroom.final_delivery import Completed, FinalDeliveryOutcome
+from mindroom.final_delivery import Completed, Failed, FailureCause, FinalDeliveryOutcome, Owed
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.message_target import MessageTarget
@@ -56,7 +56,7 @@ from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.toolkits import adapt_callable
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-from tests.agent_activity.helpers import ALICE, ROOM
+from tests.agent_activity.helpers import ALIAS, ALICE, ROOM
 from tests.approval_continuation_helpers import approval_continuation
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.reply_span_helpers import paused_for_approval
@@ -139,6 +139,55 @@ async def test_runtime_follows_only_committed_approval_signals_and_drains_on_shu
         assert "notes" in row.redacted_args_preview
         assert "fixture-password" not in row.model_dump_json()
         assert "not part of the preview" not in row.model_dump_json()
+
+
+@pytest.mark.asyncio
+async def test_approval_settles_after_requester_alias_changes_on_reload(tmp_path: Path) -> None:
+    """A terminal signal settles the same card without changing its original attribution or preview."""
+    runtime = _MultiAgentOrchestrator(runtime_paths=runtime_paths_for(tmp_path), config=_config(), api_enabled=False)
+    await runtime._bind_event_journal()
+    journal = runtime.event_journal_store()
+    store = runtime.embedded_runtime().activity_store
+    assert store is not None
+    requested_at = datetime.now(UTC)
+    payload = {
+        "agent_name": "helper",
+        "requester_id": ALIAS,
+        "tool_name": "example_tool",
+        "requested_at": requested_at.isoformat(),
+        "arguments": {"path": "original-preview"},
+    }
+    card = approval_signals.ShownCard("card", "$card", ROOM, payload, "journal-owner", "helper@account")
+    try:
+        await journal.backend.write(lambda tx: approval_signals.shown(tx, card))
+        runtime.config = Config.model_validate(
+            {
+                "agents": {"helper": {"display_name": "Helper", "private": {"per": "user"}}},
+                "authorization": {"aliases": {ALICE: [ALIAS]}},
+            },
+        )
+        decision = approval_signals.DecidedCard(
+            card.delivery_id,
+            card.card_event_id,
+            ROOM,
+            "expired",
+            None,
+            None,
+            False,
+            payload | {"arguments": {"path": "later-preview"}},
+            card.principal_id,
+            card.sender_principal_id,
+        )
+        await journal.backend.write(lambda tx: approval_signals.decided(tx, CallKey.detached("run", "call"), decision))
+    finally:
+        await runtime.stop()
+    [row] = await store.read("1", (), 2)
+    assert row.timestamp_ms == int(requested_at.timestamp() * 1000)
+    assert (row.agent_scope, row.detail.requester_user_id, row.detail.event_id) == ("shared", ALIAS, "$card")
+    assert (row.detail.status, row.detail.metadata) == ("denied", {"raw_status": "expired"})
+    assert row.detail.redacted_args_preview is not None
+    assert "original-preview" in row.detail.redacted_args_preview
+    assert "later-preview" not in row.detail.model_dump_json()
 
 
 @pytest.mark.asyncio
@@ -439,12 +488,23 @@ async def test_record_schedules_on_settlement_and_not_on_retry(tmp_path: Path, m
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("response_ok", "follow_up"), [(False, False), (True, True), (True, False)])
+@pytest.mark.parametrize(
+    ("run_ok", "ending", "follow_up", "expected"),
+    [
+        (False, Completed(), False, "failed"),
+        (True, Completed(), True, "failed"),
+        (True, Completed(), False, "completed"),
+        (True, Failed(FailureCause.DELIVERY_FAILED), False, "failed"),
+        (True, Owed(), False, "completed"),
+    ],
+)
 async def test_automation_records_agent_outcome_and_follow_up_post_failure(
     tmp_path: Path,
     *,
-    response_ok: bool,
+    run_ok: bool,
+    ending: Completed | Failed | Owed,
     follow_up: bool,
+    expected: str,
 ) -> None:
     """Carry the finished response to the runner; a requested follow-up that cannot post also fails the step."""
     paths, config = runtime_paths_for(tmp_path), _config()
@@ -464,8 +524,8 @@ async def test_automation_records_agent_outcome_and_follow_up_post_failure(
     try:
         assert await runner._post(config, bot, chain, "$thread", ask, timedelta(0))
         await apply_post_response_effects(
-            FinalDeliveryOutcome(Completed()),
-            ResponseOutcome(run_succeeded=response_ok),
+            FinalDeliveryOutcome(ending),
+            ResponseOutcome(run_succeeded=run_ok),
             PostResponseEffectsDeps(
                 logger=Mock(),
                 notify_response_finished=locked.response_finished_notifier(("$prompt",), ALICE, None),
@@ -477,7 +537,6 @@ async def test_automation_records_agent_outcome_and_follow_up_post_failure(
     assert sender.await_count == (2 if follow_up else 1)
     budgets.response_finished.assert_called_once()
     [row] = await recorder.store.read("1", (), 2)
-    expected = "completed" if response_ok and not follow_up else "failed"
     assert (row.detail.source_kind, row.detail.event_id, row.detail.status) == ("automation", "$prompt", expected)
 
 

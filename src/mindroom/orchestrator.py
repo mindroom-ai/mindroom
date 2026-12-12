@@ -18,6 +18,7 @@ from contextvars import Context
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial
+from itertools import batched
 from typing import TYPE_CHECKING, NoReturn, cast, overload
 from uuid import uuid4
 
@@ -181,7 +182,7 @@ from .thread_export.workspace_sync import WorkspaceThreadExportDeps, WorkspaceTh
 
 if TYPE_CHECKING:
     import socket
-    from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping
+    from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
     from pathlib import Path
     from types import FrameType
 
@@ -1828,6 +1829,31 @@ class _MultiAgentOrchestrator:
         journal = self._open_journal
         return journal is None or not self._journal_held or await journal.store.still_usable()
 
+    async def _audit_redactions(self, refs: Sequence[tuple[str, str]]) -> set[tuple[str, str]]:
+        """Return the refs to mask, including any whose sync gaps could not be repaired."""
+        journal = self._open_journal
+        if journal is None:
+            return set(refs)
+
+        async def covered(room_id: str) -> bool:
+            bot = self.room_poster(room_id)
+            if bot is None or not bot.first_sync_complete:
+                return False
+            try:
+                async with asyncio.timeout(5):
+                    await bot.conversation_reader.hydrator.repair_room_history(room_id)
+                    # A bounded repair may return with an unresolved (truncated) gap.
+                    return await bot.journal_principal().room_history_recovery(room_id) is None
+            except Exception:
+                return False
+
+        uncovered = set()
+        for rooms in batched(dict.fromkeys(room for room, _ in refs), 16, strict=False):
+            coverage = await asyncio.gather(*(covered(room) for room in rooms))
+            uncovered.update(room for room, ok in zip(rooms, coverage, strict=True) if not ok)
+        redacted = await journal.store.redacted_event_ids([ref for ref in refs if ref[0] not in uncovered])
+        return redacted | {ref for ref in refs if ref[0] in uncovered}
+
     def embedded_runtime(self) -> EmbeddedRuntime:
         """Return what this runtime lends the dashboard API it serves."""
         return EmbeddedRuntime(
@@ -1853,7 +1879,7 @@ class _MultiAgentOrchestrator:
             reactive_triggers=self.reactive_triggers,
             owner_client=lambda: self.running_entity_client(ROUTER_AGENT_NAME),
             activity_store=None if self._activity is None else self._activity.store,
-            redacted_event_ids=None if self._open_journal is None else self._open_journal.store.redacted_event_ids,
+            redacted_event_ids=self._audit_redactions,
         )
 
     async def _reply_delivery_open(self, entity_name: str, reply_id: str, delivery_id: str) -> bool:

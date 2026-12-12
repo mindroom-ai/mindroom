@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom.agent_activity import store as store_module
-from mindroom.agent_activity.classify import action_id
+from mindroom.agent_activity.classify import action_id, category_for
 from mindroom.agent_activity.models import RETENTION_MS, now_ms
 from mindroom.agent_activity.recorder import ActivityContext, AgentActivityRecorder, record_activity
 from mindroom.agent_activity.store import ActivityStore
@@ -26,6 +26,12 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_activity.models import ActivityRecord
+
+
+@pytest.mark.parametrize("name", ["smtp_send_email", "aws_ses_send_email", "resend_send_email"])
+def test_native_email_sends_are_external_writes(name: str) -> None:
+    """The external-write filter includes built-in email sends across providers."""
+    assert category_for("tool", name) == "external_write"
 
 
 @pytest.mark.asyncio

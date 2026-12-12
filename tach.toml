@@ -11147,6 +11147,7 @@ depends_on = []
 [[modules]]
 path = "mindroom.post_response_effects"
 depends_on = [
+    "mindroom.final_delivery",
     "mindroom.interactive_models",
     "mindroom.matrix.conversation_reads",
     "mindroom.runtime_protocols",

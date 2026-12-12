@@ -8,6 +8,7 @@ import os
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
+from itertools import groupby
 from typing import TYPE_CHECKING
 
 from .models import RETENTION_MS, ActivityRecord, AgentActionDetail, now_ms
@@ -34,8 +35,8 @@ CREATE INDEX IF NOT EXISTS actions_room ON agent_actions (room_id, timestamp_ms 
 CREATE INDEX IF NOT EXISTS actions_agent ON agent_actions (agent_name, timestamp_ms DESC, action_id DESC);
 CREATE INDEX IF NOT EXISTS actions_event ON agent_actions (event_id);
 """
-_UPSERT = f"""
-INSERT INTO agent_actions ({_COLUMNS}) VALUES ({", ".join("?" for _ in _COLUMNS.split(","))})
+_INSERT = f"INSERT INTO agent_actions ({_COLUMNS}) VALUES ({', '.join('?' for _ in _COLUMNS.split(','))})"  # noqa: S608
+_UPSERT = f"""{_INSERT}
 ON CONFLICT (action_id) DO UPDATE SET updated_at_ms = max(agent_actions.updated_at_ms, excluded.updated_at_ms),
     status = excluded.status, summary = excluded.summary, redacted_args_preview = excluded.redacted_args_preview,
     redacted_result_preview = excluded.redacted_result_preview, redacted_error_preview = excluded.redacted_error_preview,
@@ -47,7 +48,19 @@ WHERE agent_actions.status = 'running'
     AND agent_actions.agent_scope = excluded.agent_scope
     AND agent_actions.personal_agents_json = excluded.personal_agents_json
     AND agent_actions.event_id IS excluded.event_id AND agent_actions.thread_id IS excluded.thread_id
-"""  # noqa: S608 - fixed columns and placeholders
+"""
+# Only the committed approval signal uses this path. It can settle the exact card after a reload, but must not
+# overwrite the attribution, event references or previews that were captured when the card was shown.
+_SETTLE_APPROVAL = f"""{_INSERT}
+ON CONFLICT (action_id) DO UPDATE SET updated_at_ms = max(agent_actions.updated_at_ms, excluded.updated_at_ms),
+    status = excluded.status, summary = excluded.summary, metadata_json = excluded.metadata_json
+WHERE agent_actions.source_kind = 'approval' AND agent_actions.status = 'running'
+"""
+
+
+def _write_statement(record: ActivityRecord) -> str:
+    action = record.detail
+    return _SETTLE_APPROVAL if action.source_kind == "approval" and action.status in ("approved", "denied") else _UPSERT
 
 
 def _values(record: ActivityRecord) -> tuple[object, ...]:
@@ -125,7 +138,8 @@ class ActivityStore:
     def write(self, records: Sequence[ActivityRecord]) -> None:
         """Commit one batch, then enforce the row cap and retention in short write transactions."""
         with closing(self._writer()) as db, db:
-            db.executemany(_UPSERT, map(_values, records))
+            for statement, group in groupby(records, _write_statement):
+                db.executemany(statement, map(_values, group))
         self.prune()
 
     def prune(self) -> None:

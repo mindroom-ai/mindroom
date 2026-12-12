@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from mindroom import interactive
 from mindroom.background_tasks import create_background_task
+from mindroom.final_delivery import FinalDeliveryOutcome, Owed
 from mindroom.interactive_models import InteractivePrompt
 from mindroom.matrix.conversation_reads import DeliveredResponse
 from mindroom.runtime_protocols import SupportsClientConfigMemberships  # noqa: TC001
@@ -25,7 +26,6 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.store import PrincipalStore
-    from mindroom.final_delivery import FinalDeliveryOutcome
     from mindroom.matrix.conversation_reads import ConversationReader
     from mindroom.message_target import MessageTarget
 
@@ -224,7 +224,11 @@ def _notify_response_finished(
     if deps.notify_response_finished is None:
         return
     try:
-        deps.notify_response_finished(final_delivery_outcome.response_cost_usd, outcome.run_succeeded)
+        # An owed answer is already committed to the outbox; only delivery is still pending.
+        succeeded = outcome.run_succeeded and (
+            final_delivery_outcome.completed or isinstance(final_delivery_outcome.ending, Owed)
+        )
+        deps.notify_response_finished(final_delivery_outcome.response_cost_usd, succeeded)
     except Exception:
         deps.logger.exception("Failed to notify automations of a finished response", session_id=outcome.session_id)
 

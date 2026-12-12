@@ -34,9 +34,11 @@ from mindroom.custom_tools.google_docs import GoogleDocsTools
 from mindroom.custom_tools.google_drive import GoogleDriveTools
 from mindroom.entity_resolution import current_entity_id, persist_offline_entity_accounts
 from mindroom.event_journal.store import EventJournalStore
+from mindroom.matrix.conversation_hydration import ConversationHydrator
 from mindroom.matrix.history_visibility import RoomHistory, read_room_history
 from mindroom.message_target import MessageTarget
 from mindroom.oauth.providers import OAuthConnectionRequired, oauth_connection_required_payload
+from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.personal_agents import _write_personal_agent_roster
 from mindroom.tool_system.events import tool_args_chat_preview
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
@@ -47,6 +49,7 @@ from mindroom.tool_system.toolkits import adapt_callable, toolkit_function
 from tests.agent_activity.helpers import ALIAS, ALICE, BOB, ROOM, action
 from tests.api.conftest import publish_api_config
 from tests.authorization_helpers import make_test_tool_runtime_context
+from tests.journal_helpers import record_room_history_recovery
 from tests.runtime_fakes import bind_test_embedded_runtime
 from tests.runtime_fixture_helpers import make_relation_lookup
 from tests.support.matrix_http import matrix_http_client, matrix_identity
@@ -609,6 +612,68 @@ def test_live_owner_and_private_scope_prefilters_hide_rows_before_membership_pro
         assert audit.get(f"/{record.detail.action_id}").status_code == 404
     audit.config.agents["private_helper"] = audit.config.agents["helper"]
     assert audit.get(f"/{private.detail.action_id}", user=BOB).status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("repair_available", [True, False])
+async def test_audit_masks_approval_preview_after_a_sync_gap(
+    audit: AuditAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    repair_available: bool,
+) -> None:
+    """A known redaction and an unrepaired gap both suppress approval content and its search matches."""
+    runtime = _MultiAgentOrchestrator(runtime_paths=audit.paths, config=audit.config, api_enabled=False)
+    await runtime._bind_event_journal()
+    journal = runtime.event_journal_store()
+    principal = journal.principal("helper@account")
+    ref = (ROOM, "$card")
+    row = action("approval", category="approval", event_id=ref[1], redacted_args_preview="fixture-preview")
+    client = AsyncMock()
+    redaction = nio.Event.parse_event(
+        {
+            "event_id": "$redaction",
+            "sender": ALICE,
+            "origin_server_ts": now_ms(),
+            "type": "m.room.redaction",
+            "redacts": ref[1],
+            "content": {},
+        },
+    )
+    assert isinstance(redaction, nio.Event)
+    if repair_available:
+        client.room_messages.return_value = nio.RoomMessagesResponse(ROOM, [redaction], "start", None)
+    else:
+        client.room_messages.side_effect = TimeoutError
+    hydrator = ConversationHydrator(store=principal, runtime=MagicMock(client=client), self_sender="@helper:localhost")
+    bot = MagicMock(first_sync_complete=True, conversation_reader=SimpleNamespace(hydrator=hydrator))
+    bot.journal_principal.return_value = principal
+    monkeypatch.setattr(runtime, "room_poster", lambda _room: bot)
+    try:
+        assert await record_room_history_recovery(principal, ROOM) is not None
+        assert await journal.redacted_event_ids([ref]) == set()
+        await asyncio.to_thread(audit.store.write, [row])
+        bind_test_embedded_runtime(
+            audit.https_app,
+            activity_store=audit.store,
+            redacted_event_ids=runtime.embedded_runtime().redacted_event_ids,
+        )
+        headers = {"Authorization": f"Bearer {client_session_store(audit.https_app).create(ALICE).token}"}
+        async with AsyncClient(
+            transport=ASGITransport(app=audit.https_app),
+            base_url="https://example.org",
+            headers=headers,
+        ) as http:
+            [item] = (await http.get(_PATH)).json()["items"]
+            assert item["redacted_args_preview"] is None
+            detail = (await http.get(f"{_PATH}/{row.detail.action_id}")).json()
+            assert detail["summary"] == "[redacted]"
+            assert detail["redacted_args_preview"] is None
+            assert (await http.get(_PATH, params={"q": "fixture-preview"})).json()["items"] == []
+        assert await journal.redacted_event_ids([ref]) == ({ref} if repair_available else set())
+        assert client.room_messages.await_count == (1 if repair_available else 3)
+    finally:
+        await runtime.stop()
 
 
 @pytest.mark.asyncio
