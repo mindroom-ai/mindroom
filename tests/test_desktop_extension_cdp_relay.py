@@ -688,6 +688,7 @@ async def test_extension_relay_security_user_attach_id_reuse_and_peer_disconnect
             # 2. Proactive popup attach (`extension.userAttachTab`) reuses the exact unattached targetId.
             await sim.trigger_user_attach_tab(provider._extension.unattached_tab_ids[pre_id])
             await wait_for_condition(lambda: pre_id in provider.registry.tabs)
+            await provider.ensure_tab_admitted(provider.registry.tabs[pre_id])
             tabs_after = _listed_tabs(await provider.execute("tabs", {}))
             assert next(t for t in tabs_after if t["targetId"] == pre_id)["attached"] is True
 
