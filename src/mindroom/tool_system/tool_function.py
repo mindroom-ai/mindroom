@@ -154,11 +154,14 @@ class ToolFunction:
     team's delegation. The MCP gateway adapts the function a call names alone (``toolkit_function``) and sets only its
     ``registered_toolkit``, from the tool entry the call names; the gateway's search adapts a selected toolkit whole
     and sets neither. A script call's function carries both, set where the script policy checks its grant.
+    ``builtin_origin`` is the original (toolkit, function name) for a built-in offered under an alias. It describes
+    the implementation's result contract, not the identity used for authorization or dispatch.
     """
 
     name: str
     toolkit: str | None = None
     registered_toolkit: str | None = None
+    builtin_origin: tuple[str, str] | None = None
     description: str | None
     parameters: Mapping[str, Any]
     output_schema: dict[str, Any] | None = None

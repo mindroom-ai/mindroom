@@ -728,11 +728,6 @@ _ERROR_OBJECT_WRITERS = frozenset(
         ("google_drive", "google_drive_write"),
         ("google_sheets", "google_sheets_write"),
         ("google_tasks", "google_tasks_write"),
-        ("gmail", "gmail_draft"),
-        ("gmail", "gmail_send"),
-        ("gmail", "gmail_send_to_self"),
-        ("gmail", "gmail_manage"),
-        ("gmail", "gmail_filters"),
     },
 )
 _EMAIL_SENDERS = frozenset(
@@ -740,25 +735,33 @@ _EMAIL_SENDERS = frozenset(
 )
 
 
-def _native_tool_reported_error(function: ToolFunction, result: object) -> bool:
+def _gmail_text_error(function_name: str, result: str) -> bool:
+    """Recognize Gmail's legacy plain-text errors, but not successful label edits or empty searches."""
+    return result.startswith(("HTTP Error ", "Error ", "Unexpected error ")) or (
+        function_name == "gmail_manage"
+        and (
+            result.startswith(("LABEL DELETION REQUIRES CONFIRMATION.", "Cannot delete system label "))
+            or (result.startswith("Label '") and result.endswith("' not found."))
+        )
+    )
+
+
+def _native_tool_reported_error(tool: tuple[str | None, str], result: object) -> bool:
     """Recognize native failure envelopes without interpreting arbitrary plugin output."""
-    toolkit = function.registered_toolkit
+    toolkit, function_name = tool
     if toolkit is None or toolkit not in builtin_tool_registry().entries:
         return False
-    tool = (toolkit, function.name)
     if tool in _EMAIL_SENDERS:
         return isinstance(result, str) and result != "Email sent."
     if tool == ("email_invite", "email_invite_write"):
         return isinstance(result, str) and result.startswith("Error:")
-    # GitHub's existing contract applies to both its reads and writes.
-    uses_error_object = toolkit == "github" or tool in _ERROR_OBJECT_WRITERS
-    if isinstance(result, str):
-        if '"error"' not in result or (not uses_error_object and '"status"' not in result):
-            return False
+    # GitHub and Gmail reserve the singleton error object for both reads and writes.
+    uses_error_object = toolkit in {"github", "gmail"} or tool in _ERROR_OBJECT_WRITERS
+    if isinstance(result, str) and '"error"' in result and (uses_error_object or '"status"' in result):
         with suppress(ValueError, RecursionError):
             result = json.loads(result)
     if not isinstance(result, dict):
-        return False
+        return toolkit == "gmail" and isinstance(result, str) and _gmail_text_error(function_name, result)
     object_error = uses_error_object and result.keys() == {"error"} and isinstance(result["error"], str)
     status_error = result.get("status") == "error" and isinstance(result.get("tool"), str)
     return object_error or status_error
@@ -777,6 +780,7 @@ def _record_activity_answer(
     identity, key = resolved.execution_identity, current_tool_activity_key()
     if identity is None or key is None:
         return
+    tool = function.builtin_origin or (function.registered_toolkit, function.name)
     diagnostic = None
     if error is not None:
         diagnostic = type(error).__name__
@@ -784,7 +788,7 @@ def _record_activity_answer(
         observed = result.content if isinstance(result, ToolValue) else result
         if is_oauth_connection_required_result(observed):
             diagnostic = "OAuth connection required"
-        elif _answered_failure(result) or _native_tool_reported_error(function, observed):
+        elif _answered_failure(result) or _native_tool_reported_error(tool, observed):
             diagnostic = "Tool reported an error"
     # A call's room and event identify the invocation, not what the tool accessed. None of its arguments or
     # returned text can be assumed visible to that room's members, even after redaction.
@@ -805,6 +809,7 @@ def _record_activity_answer(
         "failed" if diagnostic is not None else "completed",
         "Tool call failed" if diagnostic is not None else "Tool call completed",
         tool_name=function.name,
+        canonical_tool_name=tool[1],
         tool_action=action if isinstance(action, str) else None,
         error=diagnostic,
         duration_ms=round(timing.result_ready_ms),

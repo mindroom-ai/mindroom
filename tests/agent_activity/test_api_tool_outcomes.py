@@ -11,15 +11,25 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock
 
 import nio
 import pytest
+from google.oauth2.credentials import Credentials as GoogleOAuthCredentials
+from googleapiclient.errors import HttpError
+from httplib2 import Response
 
 from mindroom.agent_activity.models import now_ms
 from mindroom.custom_tools import matrix_api, matrix_message
 from mindroom.custom_tools.github import GithubTools
+from mindroom.custom_tools.gmail import GmailTools
 from mindroom.custom_tools.google_calendar import GoogleCalendarTools
 from mindroom.custom_tools.google_docs import GoogleDocsTools
 from mindroom.custom_tools.google_drive import GoogleDriveTools
 from mindroom.oauth.providers import OAuthConnectionRequired, oauth_connection_required_payload
+from mindroom.tool_system.google_workspaces import (
+    GoogleWorkspaceConfig,
+    _workspace_tool_factory,
+    google_workspace_oauth_providers,
+)
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
+from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
@@ -238,6 +248,83 @@ async def test_native_google_write_refusals_are_audit_failures(
     detail = audit.get(f"/{item['action_id']}").json()
     assert detail["redacted_error_preview"] == "Tool reported an error"
     assert detail["redacted_result_preview"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workspace", [False, True], ids=["builtin", "workspace"])
+@pytest.mark.parametrize(
+    ("outcome", "prefix", "expected"),
+    [
+        ("provider_error", "HTTP Error sending reply:", "failed"),
+        ("invalid_recipient", "Error sending reply:", "failed"),
+        ("missing_message_id", '{"error":', "failed"),
+        ("sent", '{"id":', "completed"),
+    ],
+)
+async def test_gmail_send_outcomes_in_audit(
+    audit: AuditAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    workspace: bool,
+    outcome: str,
+    prefix: str,
+    expected: str,
+) -> None:
+    """Real Gmail reply outcomes classify as writes, including workspace aliases."""
+    toolkit, tool_name = "gmail", "gmail_send"
+    factory = GmailTools
+    if workspace:
+        [provider] = google_workspace_oauth_providers(
+            GoogleWorkspaceConfig(
+                name="acme",
+                display_name="Acme",
+                client_config_service="acme_oauth_client",
+                allowed_hosted_domains=("acme.example",),
+                services=("gmail",),
+            ),
+        )
+        factory = _workspace_tool_factory(builtin_tool_registry().entries["gmail"], provider, "acme")()
+        toolkit, tool_name = "acme_gmail", "acme_gmail_send"
+    gmail = factory(
+        runtime_paths=audit.paths,
+        credentials_manager=MagicMock(),
+        creds=GoogleOAuthCredentials("fixture-token"),
+    )
+    provider_marker = "private-provider-diagnostic"
+    service = MagicMock()
+    send = service.users.return_value.messages.return_value.send.return_value.execute
+    send.return_value = {"id": "sent-message", "threadId": "thread", "labelIds": ["SENT"]}
+    if outcome == "provider_error":
+        send.side_effect = HttpError(
+            Response({"status": "503"}),
+            json.dumps({"error": {"message": provider_marker}}).encode(),
+        )
+    monkeypatch.setattr(gmail, "_build_service", lambda _creds: service)
+    function = toolkit_function(gmail, tool_name, key=toolkit, registered=toolkit)
+    assert function is not None
+    [result] = await _run_audited_calls(
+        audit,
+        (
+            function,
+            {
+                "action": "reply",
+                "to": "invalid" if outcome == "invalid_recipient" else "recipient@example.org",
+                "subject": "Notes",
+                "body": "A reply",
+                "thread_id": "thread",
+                "message_id": None if outcome == "missing_message_id" else "message@example.org",
+            },
+        ),
+    )
+    assert result.status == "ok", result.failure_text
+    assert str(result.value).startswith(prefix)
+    if outcome == "provider_error":
+        assert provider_marker in str(result.value)
+    [item] = audit.get().json()["items"]
+    assert (item["tool_name"], item["category"], item["status"]) == (tool_name, "external_write", expected)
+    detail = audit.get(f"/{item['action_id']}").json()
+    assert detail["redacted_error_preview"] == ("Tool reported an error" if expected == "failed" else None)
+    assert detail["redacted_result_preview"] is None
+    assert provider_marker.encode() not in audit.store.path.read_bytes()
 
 
 @pytest.mark.asyncio
