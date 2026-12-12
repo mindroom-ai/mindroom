@@ -1,3 +1,4 @@
+# type: ignore  # noqa: PGH003 - Vulture reads bare references; this is not an executable module.
 # ruff: noqa: D100, B018, F821
 # Names vulture would otherwise report as unused (tests/test_vulture_whitelist.py keeps every entry needed); each comment names where vulture reported it.
 _.__dir__  # PEP 562 module hook (src/mindroom/__init__.py)
@@ -341,6 +342,14 @@ _.browser_read  # Toolkit function its @tool mark offers (src/mindroom/custom_to
 _.browser_control  # Toolkit function its @tool mark offers (src/mindroom/custom_tools/browser.py)
 _.triggers_read  # Toolkit function its @tool mark offers (src/mindroom/custom_tools/triggers.py)
 _.triggers_write  # Toolkit function its @tool mark offers (src/mindroom/custom_tools/triggers.py)
+# Toolkit functions discovered by @tool (src/mindroom/custom_tools/room_files.py).
+_.list_room_files
+_.read_room_file
+_.write_room_file
+_.move_room_file
+_.delete_room_file
+_.list_room_file_versions
+_.restore_room_file_version
 _.workflow_read  # Toolkit function its @tool mark offers (src/mindroom/custom_tools/workflow.py)
 _.matrix_api_read  # Toolkit function its @tool mark offers (src/mindroom/custom_tools/matrix_api.py)
 _.matrix_api_write  # Toolkit function its @tool mark offers (src/mindroom/custom_tools/matrix_api.py)

@@ -11630,6 +11630,190 @@
       }
     ]
   },
+  "room_files": {
+    "instructions": null,
+    "guidance": null,
+    "functions": [
+      {
+        "name": "list_room_files",
+        "description": "List a virtual folder (empty path for the room root); pass next_cursor to continue.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "recursive": {
+              "type": "boolean"
+            },
+            "limit": {
+              "type": "integer"
+            },
+            "cursor": {
+              "type": "string"
+            }
+          },
+          "required": []
+        },
+        "strict": null,
+        "gate": null,
+        "stop_after_tool_call": false
+      },
+      {
+        "name": "read_room_file",
+        "description": "Read UTF-8 text (up to max_chars) or get metadata for a binary file, optionally at an older version.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "version_number": {
+              "type": "integer"
+            },
+            "max_chars": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "path"
+          ]
+        },
+        "strict": null,
+        "gate": null,
+        "stop_after_tool_call": false
+      },
+      {
+        "name": "write_room_file",
+        "description": "Write UTF-8 text to a virtual path. Replacing an existing file requires its current etag.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "content": {
+              "type": "string"
+            },
+            "expected_etag": {
+              "type": "string"
+            },
+            "mime_type": {
+              "type": "string"
+            },
+            "create_parents": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "path",
+            "content"
+          ]
+        },
+        "strict": null,
+        "gate": null,
+        "stop_after_tool_call": false
+      },
+      {
+        "name": "move_room_file",
+        "description": "Move or rename a file or folder to a new virtual path, using its current etag.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "to": {
+              "type": "string"
+            },
+            "expected_etag": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "to",
+            "expected_etag"
+          ]
+        },
+        "strict": null,
+        "gate": null,
+        "stop_after_tool_call": false
+      },
+      {
+        "name": "delete_room_file",
+        "description": "Send a file or folder to the room's 30-day trash using its current etag.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "expected_etag": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "expected_etag"
+          ]
+        },
+        "strict": null,
+        "gate": null,
+        "stop_after_tool_call": false
+      },
+      {
+        "name": "list_room_file_versions",
+        "description": "List older versions of a file, newest first; pass next_cursor to continue.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "limit": {
+              "type": "integer"
+            },
+            "cursor": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ]
+        },
+        "strict": null,
+        "gate": null,
+        "stop_after_tool_call": false
+      },
+      {
+        "name": "restore_room_file_version",
+        "description": "Copy a previous version to a new revision using the file's current etag.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "version_number": {
+              "type": "integer"
+            },
+            "expected_etag": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "version_number",
+            "expected_etag"
+          ]
+        },
+        "strict": null,
+        "gate": null,
+        "stop_after_tool_call": false
+      }
+    ]
+  },
   "scheduler": {
     "instructions": null,
     "guidance": null,
