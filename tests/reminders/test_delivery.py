@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import nio
 import pytest
@@ -514,6 +514,40 @@ async def test_failed_one_time_key_claim_retries_before_sending_or_pinning(
     session = olm.outbound_group_sessions[dm]
     assert content["session_id"] == session.id
     assert (owner, _RECIPIENT_DEVICE) in session.users_shared_with
+
+
+async def test_send_rotates_session_previously_shared_with_third_party(
+    homeserver: _Homeserver,
+    store: ReminderStore,
+    clock: Clock,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A live two-party DM is not enough if the cached session was shared more widely."""
+    dm = _INVITED_DM
+    homeserver.state[dm] = _private_dm_state("invite")
+    homeserver.sync_dm(dm, ALICE)
+    await store.remember_dm(BOT, ALICE, dm)
+    await homeserver.publish_recipient_keys(BOT, tmp_path)
+    client = homeserver.client
+    assert client.olm is not None
+    await client.keys_query(user_set={BOT, ALICE})
+    await client.share_group_session(dm, ignore_unverified_devices=True)
+    old = client.olm.outbound_group_sessions[dm]
+    old.users_shared_with.add(("@eve:localhost", "OLD_DEVICE"))
+    homeserver.key_shares.clear()
+    invalidate = Mock(wraps=client.invalidate_outbound_session)
+    monkeypatch.setattr(client, "invalidate_outbound_session", invalidate)
+
+    assert await ReminderDelivery(store).send(await _claim(store, clock), {"helper": homeserver.bot}) is None
+    [(room, wire_type, _, content)] = homeserver.puts
+    assert (room, wire_type) == (dm, "m.room.encrypted")
+    session = client.olm.outbound_group_sessions[dm]
+    assert content["session_id"] == session.id != old.id
+    assert session.users_shared_with == {(BOT, _RECIPIENT_DEVICE), (ALICE, _RECIPIENT_DEVICE)}
+    [share] = homeserver.key_shares
+    assert set(share) == {BOT, ALICE}
+    invalidate.assert_called_once_with(dm)
 
 
 async def test_replay_keeps_pinned_fallback_when_router_starts(

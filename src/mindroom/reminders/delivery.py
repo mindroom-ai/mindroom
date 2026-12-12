@@ -67,6 +67,8 @@ def _shared_recipient_session(client: MindRoomAsyncClient, room: str, owner: str
     olm = client.olm
     if olm is None or (session := olm.outbound_group_sessions.get(room)) is None or not session.shared:
         return None
+    if any(uid not in (client.user_id, owner) for uid, _ in session.users_shared_with):
+        return None
     if any(
         (owner, peer.id) in session.users_shared_with and not peer.blacklisted
         for peer in olm.device_store.active_user_devices(owner)
@@ -79,6 +81,7 @@ async def _prepare_recipient_session(client: MindRoomAsyncClient, room: str, own
     session = _shared_recipient_session(client, room, owner)
     if session is not None and not session.expired:
         return session
+    client.invalidate_outbound_session(room)
     await client.share_group_session(room, ignore_unverified_devices=True)
     session = _shared_recipient_session(client, room, owner)
     if session is None:

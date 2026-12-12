@@ -97,6 +97,20 @@ async def test_owner_defaults_and_mutations(context: ToolRuntimeContext) -> None
     context.client.joined_members.assert_not_awaited()
 
 
+async def test_same_room_explicit_event_does_not_inherit_thread(context: ToolRuntimeContext) -> None:
+    """The current thread is only a default when the event is inferred."""
+    assert context.resolved_thread_id == _THREAD
+    event_id = "$other-thread-msg"
+    result = await _call(context, "create", event_id=event_id, due_at=DUE)
+    assert result["status"] == "ok", result
+    assert result["reminder"]["event_id"] == event_id
+    assert result["reminder"]["thread_root_id"] is None
+
+    explicit = await _call(context, "create", event_id=event_id, thread_root_id="$explicit-thread", due_at=DUE)
+    assert explicit["status"] == "ok", explicit
+    assert explicit["reminder"]["thread_root_id"] == "$explicit-thread"
+
+
 async def test_cross_room_requires_explicit_event_and_authoritative_membership(context: ToolRuntimeContext) -> None:
     """A different room cannot inherit reply/thread defaults, even when the current requester has an alias."""
     denied = await _call(context, "create", room_id=_CROSS, due_at=DUE)

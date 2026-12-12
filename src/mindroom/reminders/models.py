@@ -6,7 +6,7 @@ import re
 import time
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 
 from pydantic import (
     AfterValidator,
@@ -16,6 +16,7 @@ from pydantic import (
     ConfigDict,
     Field,
     StrictStr,
+    model_validator,
 )
 
 from mindroom.matrix.identity import valid_matrix_server_name
@@ -141,6 +142,13 @@ class ReminderUpdateRequest(BaseModel):
 
     due_at: Annotated[_DueAt | None, AfterValidator(_require_due_at)] = None
     note: _Note | None = None
+
+    @model_validator(mode="after")
+    def _require_update(self) -> Self:
+        if not self.model_fields_set:
+            msg = "Specify due_at or note to update."
+            raise ValueError(msg)
+        return self
 
 
 class ReminderPublic(BaseModel):

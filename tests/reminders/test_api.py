@@ -103,6 +103,7 @@ def test_create_list_patch_delete_and_foreign_404(client_for: Callable[[str], Te
     assert foreign.get(_PREFIX, params={"user_id": ALICE}).json() == {"items": [], "next_cursor": None}
     assert foreign.patch(path, json={"note": "not mine"}).status_code == 404
     assert foreign.delete(path).status_code == 404
+    assert owner.patch(path, json={}).status_code == 422
     assert owner.patch(path, json={"due_at": "2030-02-01T00:00:00Z"}).json()["note"] == created["note"]
     cleared = owner.patch(path, json={"note": None})
     assert cleared.status_code == 200

@@ -138,8 +138,8 @@ async def _create(
 ) -> str:
     target = params["room_id"] if params["room_id"] is not None else context.room_id
     event, thread = params["event_id"], params["thread_root_id"]
-    if target == context.room_id:
-        event = event if event is not None else await _source_event(context)
+    if target == context.room_id and event is None:
+        event = await _source_event(context)
         thread = thread if thread is not None else context.resolved_thread_id
     if event is None:
         return _payload("error", message="An explicit event_id is required without a same-room target.")
