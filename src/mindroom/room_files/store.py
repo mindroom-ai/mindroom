@@ -291,6 +291,16 @@ class OrphanSweep:
                         return
 
 
+def _has_index(storage_root: Path) -> bool:
+    # Distinguish missing storage from probe errors on every supported Python version.
+    try:
+        return stat.S_ISREG((storage_root / _SUBDIR / _DB_NAME).stat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as error:
+        raise storage_unavailable() from error
+
+
 def purge_expired_trash(
     storage_root: Path,
     *,
@@ -303,7 +313,7 @@ def purge_expired_trash(
     if batch_limit < 1:
         msg = "Trash maintenance needs a positive batch size."
         raise ValueError(msg)
-    if not (storage_root / _SUBDIR / _DB_NAME).is_file():
+    if not _has_index(storage_root):
         if sweep is not None:
             sweep.close()
         return 0

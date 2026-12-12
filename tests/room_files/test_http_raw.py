@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import os
 import threading
+from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom.api import main, room_files, room_files_transfer
 from mindroom.api.client_sessions import client_session_store
@@ -22,7 +25,6 @@ from tests.room_files.support import ALICE, BOB, OTHER_ROOM, ROOM, event, plaint
 
 if TYPE_CHECKING:
     import sqlite3
-    from pathlib import Path
 
     from starlette.types import Message, Scope
 
@@ -259,6 +261,36 @@ async def test_slow_raw_stream_cancels_and_closes_fd(web: Web, monkeypatch: pyte
     assert len(opened_fds) == 1
     with pytest.raises(OSError, match="Bad file descriptor"):
         os.fstat(opened_fds[0])
+
+
+@pytest.mark.asyncio
+async def test_maintenance_retries_after_index_probe_error(web: Web, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An inaccessible index is logged and retried without breaking lifespan shutdown."""
+    root = web.paths.storage_root
+    index = root / "tracking/room_files/index.sqlite3"
+    loop = asyncio.get_running_loop()
+    retried = asyncio.Event()
+    stat = Path.stat
+    first_probe = True
+
+    def probe(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        nonlocal first_probe
+        if path == index:
+            if first_probe:
+                first_probe = False
+                raise PermissionError(errno.EACCES, "index probe denied")
+            loop.call_soon_threadsafe(retried.set)
+        return stat(path, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", probe)
+    monkeypatch.setattr(room_files_transfer, "_MAINTENANCE_SECONDS", 0.01)
+    with capture_logs() as logs:
+        async with room_files.room_files_maintenance(lambda: web.paths):
+            await asyncio.wait_for(retried.wait(), timeout=5)
+    assert [log["error_type"] for log in logs if log["event"] == "Room-file maintenance failed"] == [
+        "RoomAccessUnavailableError",
+    ]
+    assert not root.exists()
 
 
 @pytest.mark.asyncio

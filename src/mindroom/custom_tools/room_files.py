@@ -48,7 +48,8 @@ async def _authorize(context: ToolRuntimeContext, *, write: bool) -> RoomAccess:
     room_id, client, requester = context.room_id, context.client, context.requester_id
     if not room_id or client is None:
         raise _membership_unavailable()
-    if not requester or not is_access_checked_requester_id(requester, context.config, context.runtime_paths):
+    config = context.current_config
+    if not requester or not is_access_checked_requester_id(requester, config, context.runtime_paths):
         msg = "not_joined"
         raise RoomAccessForbiddenError(msg, "An access-checked requester is required to use room files.")
     try:
@@ -61,7 +62,7 @@ async def _authorize(context: ToolRuntimeContext, *, write: bool) -> RoomAccess:
     members = {member.user_id: member for member in response.members}
     actor = requester
     if requester not in members:
-        equivalents = equivalent_requester_ids(requester, context.config, context.runtime_paths)
+        equivalents = equivalent_requester_ids(requester, config, context.runtime_paths)
         actor = min(equivalents.intersection(members), default=requester)
     try:
         async with asyncio.timeout(_READ_TIMEOUT_SECONDS):

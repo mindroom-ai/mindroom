@@ -181,6 +181,24 @@ async def test_tool_actor_is_a_live_joined_alias_and_uses_its_power(context: Too
 
 
 @pytest.mark.asyncio
+async def test_tool_denies_revoked_alias_in_retained_context(context: ToolRuntimeContext) -> None:
+    """A retained turn cannot read or write through a formerly equivalent joined account."""
+    toolkit = RoomFilesTools()
+    context.client.members = (BOB,)
+    context.client.state = plaintext(power={"events_default": 1, "users": {BOB: 50}})
+    live_config = context.config
+    with tool_runtime_context(replace(context, config_provider=lambda: live_config)):
+        created = json.loads(await toolkit.write_room_file("notes", "original"))["entry"]
+        assert created["created_by"] == BOB
+        live_config = Config.model_validate({"agents": {"helper": {"display_name": "Helper"}}})
+        read = json.loads(await toolkit.read_room_file("notes"))
+        write = json.loads(await toolkit.write_room_file("notes", "changed", expected_etag=created["etag"]))
+        assert (read.get("code"), write.get("code")) == ("not_joined", "not_joined")
+    _, _, content = operations.read_file_bytes(context.runtime_paths.storage_root, ROOM, created["entry_id"])
+    assert content == b"original"
+
+
+@pytest.mark.asyncio
 async def test_tool_refuses_unverified_or_missing_context_even_with_power(context: ToolRuntimeContext) -> None:
     """An unverified configured agent ID cannot use its own room authority as requester."""
     toolkit = RoomFilesTools()
