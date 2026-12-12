@@ -69,9 +69,10 @@ from mindroom.event_journal.projection import (
 )
 from mindroom.event_journal.reads import PAGE_CONTENT_BUDGET_BYTES
 from mindroom.logging_config import get_logger
-from mindroom.matrix.event_types import is_timeline_event
+from mindroom.matrix.event_types import POLL_START_EVENT_TYPES, is_timeline_event
 from mindroom.matrix.legacy_media_edits import readable_legacy_file_edit
 from mindroom.matrix.message_content import resolve_event_source_content
+from mindroom.matrix.polls import parse_poll_start_content
 from mindroom.matrix.provenance import PROVENANCE_CONTENT_KEYS
 from mindroom.matrix.sidecar_content import holds_unresolved_sidecar, without_sidecar_reference
 from mindroom.matrix.transport_progress import is_transport_progress_revision, is_unfinished_reply
@@ -232,7 +233,7 @@ def _redaction_target(event: nio.Event) -> str | None:
     if isinstance(event, nio.RedactionEvent):
         # A redaction is never encrypted, so a decrypted one is a sender's claim the homeserver never checked.
         return None if event.decrypted else storable_matrix_id(event.redacts)
-    if event.source.get("type") != "m.room.message":
+    if event.source.get("type") not in ("m.room.message", *POLL_START_EVENT_TYPES):
         return None
     return event.event_id if _is_redacted(event.source) else None
 
@@ -299,7 +300,8 @@ def _projected_from_event(room_id: str, event: nio.Event, *, self_sender: str) -
         return None
     content = event.source.get("content")
     content = content if isinstance(content, dict) else {}
-    if has_agent_username(event.sender):
+    event_type = event.source.get("type")
+    if event_type not in POLL_START_EVENT_TYPES and has_agent_username(event.sender):
         # A fetch stores what sync stores: an agent's reply with its tool markers in its text.
         content = tool_markers_in_text(content)
     redacts = _redaction_target(event)
@@ -315,7 +317,7 @@ def _projected_from_event(room_id: str, event: nio.Event, *, self_sender: str) -
             redacts_event_id=redacts,
             transaction_id=event.transaction_id,
         )
-    if not content or event.source.get("type") != "m.room.message":
+    if not content or event_type not in ("m.room.message", *POLL_START_EVENT_TYPES):
         return None
     projected = ProjectedEvent(
         event_id=event.event_id,
@@ -328,6 +330,8 @@ def _projected_from_event(room_id: str, event: nio.Event, *, self_sender: str) -
         redacts_event_id=None,
         transaction_id=event.transaction_id,
     )
+    if event_type in POLL_START_EVENT_TYPES:
+        return projected if parse_poll_start_content(visible_content(content), event_type) else None
     if is_transport_progress_revision(projected, self_sender=self_sender):
         return None
     return projected

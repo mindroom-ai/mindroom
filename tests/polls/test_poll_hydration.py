@@ -1,0 +1,160 @@
+"""Passive projection and point reads render poll definitions, not live results."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
+from urllib.parse import parse_qs, urlsplit
+
+import nio
+import pytest
+
+from mindroom.matrix.client_visible_messages import (
+    RawRoomEventResponse,
+    is_visible_poll_start_event,
+    is_visible_room_message,
+    latest_visible_sources,
+    thread_root_body_preview,
+)
+from mindroom.matrix.conversation_reads import projected_visible_messages
+from mindroom.matrix.event_types import POLL_START_EVENT_TYPES, STABLE_POLL_START_TYPE, UNSTABLE_POLL_RESPONSE_TYPE
+from mindroom.matrix.journal_ingress import ingestion_timeline_views
+from mindroom.matrix.polls import (
+    PollStart,
+    build_poll_edit_content,
+    build_poll_response_content,
+    build_poll_start_content,
+    format_poll_context_summary,
+)
+from mindroom.matrix.room_thread_pages import (
+    ROOM_HISTORY_MESSAGE_TYPES,
+    is_standalone_thread_root,
+    raw_room_messages_page,
+)
+from tests.polls.conftest import wire_event
+from tests.test_conversation_hydration import BOT, ROOM, FakeClient, hydrator, parse, raw, redaction
+from tests.test_matrix_message_tool import _make_context
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from mindroom.event_journal.store import EventJournalStore
+
+pytestmark = pytest.mark.asyncio
+
+
+@pytest.mark.parametrize("redact_edit", [False, True])
+async def test_room_walk_matches_live_projection(
+    journal_store: EventJournalStore,
+    draft: PollStart,
+    redact_edit: bool,
+) -> None:
+    """Specs without body and native replacements survive rebuilding without reading poll relations."""
+    draft = replace(draft, event_type=STABLE_POLL_START_TYPE)
+    content = {draft.event_type: build_poll_start_content(draft)[draft.event_type]}
+    root = wire_event("$poll", content, event_type=draft.event_type)
+    changed = replace(draft, question="Dinner?")
+    edit_content = build_poll_edit_content("$poll", changed)
+    edit_content["m.new_content"] = {draft.event_type: edit_content[draft.event_type]}
+    edit = wire_event("$edit", edit_content, event_type=draft.event_type, ts=12)
+    vote = wire_event(
+        "$vote",
+        build_poll_response_content("$poll", ["a"]),
+        event_type=UNSTABLE_POLL_RESPONSE_TYPE,
+        ts=13,
+    )
+    live, rebuilt = journal_store.principal("live"), journal_store.principal("rebuilt")
+    sources = [root, edit, vote]
+    if redact_edit:
+        sources.append(redaction("$redaction", "$edit", ts=14))
+    cold = (
+        [root, {**edit, "content": {}, "unsigned": {"redacted_because": sources[-1]}}, vote] if redact_edit else sources
+    )
+    client = FakeClient(history=list(reversed(cold)), events={"$poll": root})
+    for source in sources:
+        views = ingestion_timeline_views(
+            room_id=ROOM,
+            source=source,
+            self_sender=BOT,
+            provenance=nio.TimelineEventProvenance.LIVE,
+        )
+        if views is not None:
+            await live.admit(*views)
+    live_page = await live.read_conversation(room_id=ROOM, thread_id=None, limit=10)
+    if redact_edit:
+        assert len(live_page.refresh_pending) == 1
+        await hydrator(live, client).resolve_refreshes(live_page.refresh_pending)
+        live_page = await live.read_conversation(room_id=ROOM, thread_id=None, limit=10)
+    refresh_calls = client.relation_calls
+    await hydrator(rebuilt, client).ensure_hydrated(room_id=ROOM, thread_id=None)
+    assert client.relation_calls == refresh_calls == int(redact_edit)
+    rebuilt_page = await rebuilt.read_conversation(room_id=ROOM, thread_id=None, limit=10)
+    assert projected_visible_messages(rebuilt_page) == projected_visible_messages(live_page)
+    [message] = projected_visible_messages(rebuilt_page)
+    assert message.body == format_poll_context_summary(draft if redact_edit else changed, "$poll")
+    assert message.content == (content if redact_edit else edit_content["m.new_content"])
+    assert ROOM_HISTORY_MESSAGE_TYPES == ("m.room.message", "m.room.encrypted")
+
+
+async def test_poll_as_thread_root(journal_store: EventJournalStore, draft: PollStart) -> None:
+    """The existing thread walk admits a poll root and its replies, but not votes."""
+    root = wire_event("$poll", build_poll_start_content(draft))
+    vote = wire_event("$vote", build_poll_response_content("$poll", ["a"]), event_type=UNSTABLE_POLL_RESPONSE_TYPE)
+    client = FakeClient(events={"$poll": root}, relations={"$poll": [vote, raw("$reply", "Hello", thread_id="$poll")]})
+    store = journal_store.principal("thread")
+    await hydrator(store, client).ensure_hydrated(room_id=ROOM, thread_id="$poll")
+    page = await store.read_conversation(room_id=ROOM, thread_id="$poll", limit=10)
+    assert {message.event_id: message.body for message in projected_visible_messages(page)} == {
+        "$poll": format_poll_context_summary(draft, "$poll"),
+        "$reply": "Hello",
+    }
+    assert client.relation_calls == 2  # Normal recursive walk and reply-edit coverage probe only.
+
+
+async def test_visible_reads_fold_bundled_edit_without_relations(draft: PollStart, tmp_path: Path) -> None:
+    """Raw point reads and standalone-root previews work for minimal content and bundled edits."""
+    changed = replace(draft, question="Dinner?")
+    content = {draft.event_type: build_poll_start_content(draft)[draft.event_type]}
+    root = wire_event("$poll", content)
+    edit_content = build_poll_edit_content("$poll", changed)
+    new_content = {draft.event_type: edit_content[draft.event_type]}
+    edit_content["m.new_content"] = new_content
+    root["unsigned"] = {"m.relations": {"m.replace": wire_event("$edit", edit_content, ts=15)}}
+    context = _make_context(storage_path=tmp_path)
+    client = context.client
+    client._send = AsyncMock(return_value=RawRoomEventResponse.from_dict(root, ROOM))
+    event = parse(root)
+    assert is_visible_poll_start_event(event)
+    assert not is_visible_room_message(event)
+    assert is_standalone_thread_root(client, ROOM, event)
+    preview = await thread_root_body_preview(
+        event,
+        client=client,
+        config=context.current_config,
+        runtime_paths=context.runtime_paths,
+    )
+    assert "Dinner?" in preview
+    assert "Lunch?" not in preview
+    sources = await latest_visible_sources(client, ROOM, ["$poll"], [])
+    message = sources["$poll"]
+    assert message.body == format_poll_context_summary(changed, "$poll")
+    assert message.content == new_content
+    assert message.latest_event_id == "$edit"
+    assert client._send.await_count == 1
+    assert "/event/" in client._send.call_args.args[2]
+
+
+async def test_standalone_history_filter_includes_poll_starts(tmp_path: Path) -> None:
+    """The thread listing wire filter, unlike delivery recovery, asks for poll starts."""
+    client = _make_context(storage_path=tmp_path).client
+
+    async def send(response_class: type, _method: str, path: str, **_kwargs: object) -> object:
+        assert json.loads(parse_qs(urlsplit(path).query)["filter"][0]) == {
+            "types": [*ROOM_HISTORY_MESSAGE_TYPES, *POLL_START_EVENT_TYPES],
+        }
+        return response_class.from_dict({"chunk": [], "start": "from"}, ROOM)
+
+    client._send = AsyncMock(side_effect=send)
+    await raw_room_messages_page(client, ROOM, start=None)
