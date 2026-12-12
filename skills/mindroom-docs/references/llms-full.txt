@@ -2522,6 +2522,27 @@ Set an agent's `model: orcarouter`, or select it for a thread with `!model orcar
 To keep the key out of YAML, omit `extra_kwargs.api_key` and save the key in this model's **API Key** field in the dashboard's **Models** editor, so OrcaRouter and direct OpenAI models use separate keys.
 `ORCAROUTER_API_KEY` is not read automatically.
 
+## Nodecode via the OpenAI-Compatible Endpoint
+
+[Nodecode](https://nodecode.ai/docs/cyber) works through the `openai` provider with its endpoint and a Nodecode API key (`sk-nc-...` from [API Keys](https://nodecode.ai/account/keys)):
+
+```yaml
+models:
+  nodecode:
+    provider: openai
+    id: nodecode-cyber-v1
+    api: chat_completions
+    stream_idle_timeout_seconds: 300  # hosted service behind a custom endpoint; see Stalled Streams
+    extra_kwargs:
+      base_url: https://api.nodecode.ai/v1
+      api_key: ${NODECODE_API_KEY}
+```
+
+`nodecode-cyber-v1` also works with `api: responses` and supports a `reasoning` block with levels `"off"`, `low`, `medium`, and `high`.
+Set an agent's `model: nodecode`, or select it for a thread with `!model nodecode`.
+Save `NODECODE_API_KEY` in the environment or `.env`, or omit `extra_kwargs.api_key` and save the key in this model's **API Key** field in the dashboard's **Models** editor, so Nodecode and direct OpenAI models use separate keys.
+`NODECODE_API_KEY` is not read automatically unless referenced as `${NODECODE_API_KEY}`.
+
 ## Codex Models with ChatGPT Login
 
 Use `provider: codex` to call models through a ChatGPT sign-in instead of the billed OpenAI API.
