@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.history_visibility import RoomHistory
     from mindroom.matrix.room_reconciliation import RoomStateSnapshot
     from mindroom.reactive_triggers.service import ReactiveTriggerService
+    from mindroom.reminders.runtime import ReminderRuntimeService
     from mindroom.response_activity import ActiveResponseIdentity, ActiveScriptRunInfo
     from mindroom.response_admission import ResponseAdmissionGate
     from mindroom.scheduling.runtime import ScheduledTaskRuntime
@@ -88,6 +89,7 @@ class EmbeddedRuntime:
     # A room as the agent answering calls in it reads it, with that agent's call there; None if no agent answers there.
     agent_call_room: Callable[[str], AgentCallRoom | None]
     reactive_triggers: ReactiveTriggerService
+    reminders: ReminderRuntimeService
     owner_client: Callable[[], nio.AsyncClient | None] | None = None
 
 

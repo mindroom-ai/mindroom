@@ -146,6 +146,7 @@ _CLIENT_ORIGIN_PATHS = (
     "/api/calls",
     _DICTATION_PATH,
     _COMPOSER_PATH,
+    "/api/reminders",
     "/api/rooms",
     "/api/github",
 )

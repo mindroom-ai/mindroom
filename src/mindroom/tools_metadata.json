@@ -597,6 +597,31 @@
       "status": "available"
     },
     {
+      "agent_override_fields": null,
+      "auth_provider": null,
+      "category": "communication",
+      "config_fields": null,
+      "consumes_workspace_paths": false,
+      "default_execution_target": "primary",
+      "dependencies": null,
+      "description": "Set private reminders for Matrix messages",
+      "display_name": "Reminders",
+      "docs_url": "https://docs.mindroom.chat/tools/matrix-and-attachments/",
+      "executes_code": false,
+      "file_access": "none",
+      "function_names": [
+        "reminders"
+      ],
+      "helper_text": null,
+      "icon": "AlarmClock",
+      "icon_color": null,
+      "name": "reminders",
+      "requires_conversation": false,
+      "requires_room_context": true,
+      "setup_type": "none",
+      "status": "available"
+    },
+    {
       "agent_override_fields": [
         {
           "authored_override": true,
