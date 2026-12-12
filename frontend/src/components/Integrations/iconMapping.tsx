@@ -3,6 +3,7 @@
 
 import React, { createElement, lazy, Suspense } from "react";
 import {
+  FaChartBar,
   FaSlack,
   FaCog,
   FaCode,
@@ -14,7 +15,6 @@ import {
   FaFolder,
   FaVideo,
   FaBrain,
-  FaChartBar,
   FaConnectdevelop,
   FaFileCsv,
   FaChartLine,
@@ -131,6 +131,7 @@ export const iconMap: Record<
   string,
   React.ComponentType<{ className?: string }>
 > = {
+  FaChartBar,
   FaSlack,
   FaCog,
   FaCode,
@@ -142,7 +143,6 @@ export const iconMap: Record<
   FaFolder,
   FaVideo,
   FaBrain,
-  FaChartBar,
   FaConnectdevelop,
   FaFileCsv,
   FaChartLine,
