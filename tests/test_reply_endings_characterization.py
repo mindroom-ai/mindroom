@@ -86,6 +86,7 @@ from mindroom.matrix_content_keys import (
     TOOL_TRACE_CONTENT_KEY,
 )
 from mindroom.message_target import MessageTarget
+from mindroom.owner_run_options import restore_owner_run
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import (
     _RESTART_INTERRUPTED_RESPONSE_NOTE,
@@ -100,6 +101,7 @@ from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.response_sources import Owned, SourceFate
 from mindroom.run_metadata_keys import (
     AI_RUN_METADATA_KEY,
+    CONTINUED_RUNS_METADATA_KEY,
     MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
 )
 from mindroom.streaming import _flush_phase_boundary_if_needed
@@ -119,7 +121,7 @@ from tests.access_schema_support import with_current_room_member_access
 from tests.approval_continuation_helpers import dispatch_approval
 from tests.bot_helpers import make_test_agent_bot
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
-from tests.goal_helpers import assert_completed, goal_context
+from tests.goal_helpers import goal_context
 from tests.journal_helpers import admit_dispatch_event
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import _plain_request, _target
@@ -2682,12 +2684,15 @@ async def test_goal_control_ends_work_at_the_next_loop_boundary(
         assert not any(m.tool_calls for run in turn.agent_runs() for m in run.messages or ())
 
 
-@pytest.mark.parametrize("completed", [False, True], ids=["before-first-request", "after-receipt"])
+@pytest.mark.parametrize(
+    ("action", "status"),
+    [(None, "active"), ("complete", "completed"), ("wait", "waiting"), ("pause", "paused"), ("wait", None)],
+)
 async def test_an_authored_goal_restarts_with_only_its_unfinished_work(  # noqa: PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    completed: bool,
+    action: str | None,
+    status: str | None,
 ) -> None:
     """Restart restores the authored goal, but its stored native receipt prevents reopening it."""
     reached = asyncio.Event()
@@ -2702,11 +2707,15 @@ async def test_an_authored_goal_restarts_with_only_its_unfinished_work(  # noqa:
     async def check_recovered_policy() -> None:
         assert require_tool_runtime_context().turn_restrictions == policy
 
+    fulfilled = action is not None
+    transition = action or "complete"
+    arguments = {"status": "achieved"} if transition == "complete" else {"reason": "Pending review"}
+    checkpoint = "Done." if transition == "complete" else "Awaiting review."
     script = [
-        calls(tool_call("complete_goal", "finish", status="achieved")),
-        [Await(check_recovered_policy), *answer("Done.")],
+        calls(tool_call(f"{transition}_goal", "finish", **arguments)),
+        [Await(check_recovered_policy), *answer(checkpoint)],
     ]
-    if completed:
+    if fulfilled:
         script.insert(1, [_blocks(reached)])
     turn = await _turn(tmp_path, monkeypatch, streaming=True, seed_source=False, scripts={"default": script})
     task = "/goal Check the report"
@@ -2718,7 +2727,7 @@ async def test_an_authored_goal_restarts_with_only_its_unfinished_work(  # noqa:
 
     with monkeypatch.context() as startup:
         startup.setattr(IngressValidator, "classify", admit_aggregate)
-        if not completed:
+        if not fulfilled:
             startup.setattr("mindroom.ai._prepare_agent_run_context", block_preparation)
         await _dispatch_room_message(turn, _SOURCE, 2, {"msgtype": "m.text", "body": task})
         await asyncio.wait_for(reached.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
@@ -2734,10 +2743,15 @@ async def test_an_authored_goal_restarts_with_only_its_unfinished_work(  # noqa:
     assert record.disposition_for() is SourceDisposition.GOAL
     session_id = record.conversation_target.session_id
     attempts = stored_runs(turn.bot.config, turn.bot.runtime_paths, session_id)
-    assert len(attempts) == int(completed)
-    if completed:
-        assert_completed(attempts[0], _SOURCE, "Check the report")
-    assert len(model.requests) == (2 if completed else 0)
+    assert len(attempts) == int(fulfilled)
+    assert len(model.requests) == (2 if fulfilled else 0)
+    goals = turn.bot.journal_principal().goals
+    goal = await goals.get(_ROOM, _SOURCE)
+    assert goal
+    if status is None:
+        assert await goals.clear(goal)
+    else:
+        assert goal.status == status
 
     replacement = _new_bot(tmp_path, direct_response_admission=False)
     replacement.client = turn.bot.client
@@ -2747,19 +2761,34 @@ async def test_an_authored_goal_restarts_with_only_its_unfinished_work(  # noqa:
     await drain_coalescing(replacement)
     assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=replacement._runtime_view)
 
-    resumed = model.requests[2 if completed else 0 :]
-    assert len(resumed) == (0 if completed else 2)
-    if not completed:
-        first = resumed[0]
-        assert "complete_goal" in {tool.name for tool in first.tools}
-        assert GOAL_INSTRUCTIONS in goal_context(first.messages)
-        assert any(task in message.get_content_string() for message in first.messages if message.role == "user")
-    [replay] = stored_runs(turn.bot.config, turn.bot.runtime_paths, session_id)
-    assert_completed(replay, _SOURCE, "Check the report")
+    resumed = model.requests[2 if fulfilled else 0 :]
+    assert len(resumed) == (1 if fulfilled else 2)
+    first = resumed[0]
+    offered = {tool.name for tool in first.tools}
+    if fulfilled:
+        assert offered.isdisjoint({"start_goal", "wait_goal", "pause_goal", "complete_goal"})
+        assert await goals.get(_ROOM, _SOURCE) == (goal if status else None)
+    else:
+        assert "complete_goal" in offered
+    assert (GOAL_INSTRUCTIONS in goal_context(first.messages)) is not fulfilled
+    assert any(task in message.get_content_string() for message in first.messages if message.role == "user")
+    *earlier, replay = stored_runs(turn.bot.config, turn.bot.runtime_paths, session_id)
+    assert len(earlier) == int(fulfilled)
+    owner = restore_owner_run(replay)
+    assert owner
+    assert owner.fulfilled
+    assert owner.goal_id == goal.goal_id
+    assert owner.invocation == _SOURCE
+    assert owner.objective == "Check the report"
+    assert owner.goal_action == transition
+    assert owner.goal_status == arguments.get("status")
+    if fulfilled:
+        assert owner == restore_owner_run(attempts[0])
+    assert (replay.metadata or {}).get(CONTINUED_RUNS_METADATA_KEY, []) == [run.run_id for run in earlier]
     after = await turn.reply()
     assert after.event_id == before.event_id
     assert after.state is rl.ReplyState.COMPLETED
-    assert ("Check /goal" if completed else "Done.") in turn.homeserver.bodies[-1]
+    assert checkpoint in turn.homeserver.bodies[-1]
     final = turn.homeserver.writes[-1]
     assert final[TURN_RESTRICTIONS_KEY] == final["m.new_content"][TURN_RESTRICTIONS_KEY] == policy.to_dict()
     assert not await turn.pending()

@@ -80,6 +80,10 @@ async def test_automatic_wake_budget_and_crash_replay(journal_store: EventJourna
     assert goal.auto_wake_count == 1
     assert goal.last_wake_at
     assert await journal_store.goals.change(goal, "wait", "still pending")
+    # An interrupted attempt without a native receipt cannot replay work against a parked goal.
+    stale, notice = await _admit(journal_store, active, "fire")
+    assert stale.owner_run is None
+    assert notice
     denied, notice = await _admit(journal_store, request, "second")
     assert denied.owner_run is None
     assert notice

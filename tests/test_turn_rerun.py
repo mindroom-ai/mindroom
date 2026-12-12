@@ -23,6 +23,7 @@ from mindroom.hooks.types import EVENT_REACTION_RECEIVED, EVENT_TURN_RESOLVE_PLA
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.reply_lifecycle import ReplyState, SpanOutcome
+from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY
 from mindroom.skill_learning.transcript import build_session_digest
 from mindroom.tool_system.runtime_context import require_tool_runtime_context
 from mindroom.turn_record import SourceDisposition, SourceEventMetadata, TurnRecord
@@ -332,13 +333,17 @@ async def test_reaction_rerun_has_its_own_goal_completion(
     assert not await principal.is_pending(rerun_id)
     original_run, *rerun_runs = stored_runs(turn.bot.config, turn.bot.runtime_paths, session_id)
     original_id = assert_completed(original_run, "$event", "Summarize the report")
-    [rerun_run] = rerun_runs
-    assert assert_completed(rerun_run, rerun_id, "Summarize the report") != original_id
+    assert len(rerun_runs) == (2 if restart else 1)
+    [rerun_goal_id] = {assert_completed(run, rerun_id, "Summarize the report") for run in rerun_runs}
+    assert rerun_goal_id != original_id
     requests = turn.models["default"].requests
     assert "complete_goal" in {tool.name for tool in requests[2].tools}
     assert task in requests[2].messages[-1].get_content_string()
-    assert checked == [restrictions.derived()] * (2 if restart else 3)
-    assert any(("Check /goal" if restart else "Rerun.") in body for body in turn.homeserver.bodies)
+    if restart:
+        assert (rerun_runs[-1].metadata or {})[CONTINUED_RUNS_METADATA_KEY] == [rerun_runs[0].run_id]
+        assert "complete_goal" not in {tool.name for tool in requests[-1].tools}
+    assert checked == [restrictions.derived()] * 3
+    assert any("Rerun." in body for body in turn.homeserver.bodies)
     final = turn.homeserver.writes[-1]
     assert (
         final[TURN_RESTRICTIONS_KEY]

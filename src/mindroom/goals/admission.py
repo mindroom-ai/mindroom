@@ -75,7 +75,7 @@ async def admit_goal(  # noqa: C901, PLR0911, PLR0912 - start, replay, resume an
     origin = request.response_envelope.origin
     room, thread = request.room_id, request.thread_id
     invocation = request.owner_run_invocation
-    recovered = request.recovered_owner_run
+    recovered = request.owner_run
     goal = await store.get(room, thread)
     start = request.disposition is SourceDisposition.GOAL
     resume = request.disposition is SourceDisposition.GOAL_RESUME
@@ -83,7 +83,10 @@ async def admit_goal(  # noqa: C901, PLR0911, PLR0912 - start, replay, resume an
     budget = request.scheduled_history_budget
     if request.trigger_health or not _goal_eligible(origin, thread, budget.limit if budget else None):
         return request, FixedReply("Goal mode is unavailable on this turn.") if start or resume else None
-    if recovered and recovered.goal_id and recovered.invocation == invocation:
+    if recovered and recovered.goal_id:
+        # A native receipt leaves only the final answer to replay, with no goal tools, enrichment or wake.
+        if recovered.fulfilled and (goal is None or goal.goal_id == recovered.goal_id):
+            return replace(request, recovered_owner_run=recovered), None
         if not goal or goal.goal_id != recovered.goal_id or goal.status != "active" or goal.bound_reply_id != reply_id:
             return request, FixedReply("Goal no longer active for this reply. Check /goal.")
     elif start:
