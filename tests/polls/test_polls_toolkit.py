@@ -1,0 +1,391 @@
+"""The polls toolkit uses real nio pagination, Matrix payloads, and requester policy."""
+
+from __future__ import annotations
+
+import json
+from collections import defaultdict, deque
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Any, Literal
+from unittest.mock import AsyncMock
+from urllib.parse import parse_qs, unquote, urlsplit
+
+import nio
+import pytest
+import pytest_asyncio
+from nio.crypto import InboundGroupSession, OlmAccount, OutboundGroupSession
+from nio.responses import RoomEventRelationsResponse
+
+from mindroom.constants import ACTING_REQUESTER_KEY
+from mindroom.custom_tools import polls as polls_module
+from mindroom.custom_tools.polls import PollsTools
+from mindroom.matrix.client_visible_messages import RawRoomEventResponse
+from mindroom.matrix.event_types import STABLE_POLL_START_TYPE, UNSTABLE_POLL_END_TYPE, UNSTABLE_POLL_RESPONSE_TYPE
+from mindroom.matrix.polls import (
+    PollKind,
+    PollStart,
+    build_poll_end_content,
+    build_poll_response_content,
+    build_poll_start_content,
+)
+from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
+from tests.polls.conftest import wire_event
+from tests.test_matrix_message_tool import _make_context
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+    from pathlib import Path
+
+pytestmark = pytest.mark.asyncio
+_POLL = "$poll"
+_ALICE = "@alice:localhost"
+_BOB = "@bob:localhost"
+
+
+@dataclass
+class _Room:
+    context: ToolRuntimeContext
+    root: dict[str, Any]
+    pages: list[list[dict[str, Any]]] = field(default_factory=lambda: [[]])
+    sent: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+    reads: list[str] = field(default_factory=list)
+    powers: dict[str, Any] | None = field(default_factory=dict)
+    create: dict[str, Any] = field(default_factory=dict)
+    additional_state: list[dict[str, Any]] = field(default_factory=list)
+    encrypted: bool = False
+
+    @property
+    def bot(self) -> str:
+        return self.context.client.user_id
+
+    async def run(
+        self,
+        action: Literal["create", "get", "edit", "close"],
+        **kwargs: Any,  # noqa: ANN401
+    ) -> dict[str, Any]:
+        if action != "create":
+            kwargs.setdefault("event_id", _POLL)
+        with tool_runtime_context(self.context):
+            return json.loads(await PollsTools().polls(action, **kwargs))
+
+    async def send(
+        self,
+        response: type[nio.Response],
+        method: str,
+        path: str,
+        data: str | None = None,
+        response_data: tuple[str, ...] = (),
+    ) -> nio.Response:
+        url = urlsplit(path)
+        if response is nio.RoomSendResponse:
+            assert method == "PUT"
+            assert data is not None
+            event_type = unquote(url.path.split("/")[-2])
+            self.sent.append((event_type, json.loads(data)))
+            return response.from_dict({"event_id": f"$sent{len(self.sent)}"}, *response_data)
+        assert method == "GET"
+        if response is RawRoomEventResponse:
+            assert unquote(url.path).endswith(f"/event/{_POLL}")
+            self.reads.append("root")
+            return response.from_dict(self.root, *response_data)
+        if response is RoomEventRelationsResponse:
+            assert unquote(url.path).endswith(f"/relations/{_POLL}")
+            query = parse_qs(url.query)
+            assert "recurse" not in query
+            page = int(query.get("from", ["0"])[0])
+            self.reads.append(f"relations:{page}")
+            payload: dict[str, Any] = {"chunk": [{"room_id": self.context.room_id, **e} for e in self.pages[page]]}
+            if page + 1 < len(self.pages):
+                payload["next_batch"] = str(page + 1)
+            return response.from_dict(payload, *response_data)
+        if response is nio.RoomGetStateResponse:
+            self.reads.append("state")
+            return response(
+                [
+                    {"type": "m.room.create", "state_key": "", "sender": _ALICE, "content": self.create},
+                    *self.additional_state,
+                ],
+                self.context.room_id,
+            )
+        assert response is nio.RoomGetStateEventResponse
+        key = unquote(url.path).rstrip("/").split("/")[-1]
+        self.reads.append(key)
+        content = {
+            "m.room.create": self.create,
+            "m.room.power_levels": self.powers,
+            "m.room.encryption": {"algorithm": "m.megolm.v1.aes-sha2"} if self.encrypted else None,
+        }[key]
+        if content is None:
+            return nio.RoomGetStateEventError("Not found", "M_NOT_FOUND", room_id=self.context.room_id)
+        return response.from_dict(content, *response_data)
+
+    def encrypt(self, clear: dict[str, Any], *, with_key: bool) -> dict[str, Any]:
+        """Use real Megolm ciphertext and expose the cleartext relation that indexes it."""
+        client, room_id = self.context.client, self.context.room_id
+        peer, session = OlmAccount(), OutboundGroupSession()
+        sender_key = peer.identity_keys["curve25519"]
+        if with_key:
+            assert client.olm is not None
+            inbound = InboundGroupSession(session.session_key, peer.identity_keys["ed25519"], sender_key, room_id)
+            client.olm.inbound_group_store.add(inbound)
+        session.mark_as_shared()
+        content = {
+            "algorithm": "m.megolm.v1.aes-sha2",
+            "sender_key": sender_key,
+            "session_id": session.id,
+            "device_id": "PEER",
+            "ciphertext": session.encrypt(
+                json.dumps({"room_id": room_id, "type": clear["type"], "content": clear["content"]}),
+            ),
+        }
+        if "m.relates_to" in clear["content"]:
+            content["m.relates_to"] = clear["content"]["m.relates_to"]
+        return {**clear, "type": "m.room.encrypted", "content": content}
+
+
+@pytest_asyncio.fixture
+async def room(tmp_path: Path, draft: PollStart, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Room]:
+    """Use genuine wire parsing, room state, policy and send preparation with an in-memory transport."""
+    context = _make_context(storage_path=tmp_path, requester_id=_ALICE)
+    crypto_path = tmp_path / "crypto"
+    crypto_path.mkdir()
+    client = nio.AsyncClient("https://localhost", store_path=str(crypto_path))
+    client.restore_login(context.client.user_id, "DEVICE", "test-token")
+    client.rooms.update(context.client.rooms)
+    content = build_poll_start_content(draft)
+    content[ACTING_REQUESTER_KEY] = _ALICE
+    server = _Room(replace(context, client=client), wire_event(_POLL, content, sender=client.user_id))
+    monkeypatch.setattr(client, "_send", server.send)
+    monkeypatch.setattr(PollsTools, "_recent_actions", defaultdict(deque))
+    try:
+        yield server
+    finally:
+        await client.close()
+
+
+async def test_create_stamps_requester_and_thread_fallback(room: _Room) -> None:
+    """Send a single native poll in the inherited thread and return its generated answer IDs."""
+    reader = room.context.conversation_reader
+    monkeypatch_latest = AsyncMock(return_value="$latest")
+    reader.latest_thread_event_id = monkeypatch_latest
+    result = await room.run("create", question="Pick lunch", answers=["Pizza", "Tacos"], max_selections=2)
+    assert result["status"] == "ok"
+    assert result["event_id"] == "$sent1"
+    assert result["room_id"] == room.context.room_id
+    assert result["thread_id"] == room.context.resolved_thread_id
+    [(kind, content)] = room.sent
+    assert kind == "org.matrix.msc3381.poll.start"
+    assert content[ACTING_REQUESTER_KEY] == _ALICE
+    assert content["m.relates_to"] == {
+        "rel_type": "m.thread",
+        "event_id": room.context.resolved_thread_id,
+        "is_falling_back": True,
+        "m.in_reply_to": {"event_id": "$latest"},
+    }
+    assert [answer["id"] for answer in content[kind]["answers"]] == [answer["id"] for answer in result["answers"]]
+    assert room.reads == ["m.room.encryption"]
+
+
+async def test_get_paginates_and_decrypts_before_tally(room: _Room, draft: PollStart) -> None:
+    """Decrypt the root and references, keep the latest ballot, and hide undisclosed counts."""
+    hidden = replace(draft, kind=PollKind.UNDISCLOSED)
+    room.root = room.encrypt(wire_event(_POLL, build_poll_start_content(hidden), sender=room.bot), with_key=True)
+    vote = wire_event("$vote", build_poll_response_content(_POLL, ["a"]), event_type=UNSTABLE_POLL_RESPONSE_TYPE, ts=15)
+    room.pages = [
+        [room.encrypt(vote, with_key=True)],
+        [
+            wire_event(
+                "$old",
+                build_poll_response_content(_POLL, ["b"]),
+                event_type=UNSTABLE_POLL_RESPONSE_TYPE,
+                ts=14,
+            ),
+        ],
+    ]
+    result = await room.run("get")
+    assert result["has_responses"]
+    assert result["total_voters"] == 1
+    assert result["complete"]
+    assert result["results_hidden"]
+    assert "counts" not in result
+    assert "winner_ids" not in result
+    assert room.reads == ["root", "state", "relations:0", "relations:1"]
+    room.pages[1].append(
+        wire_event("$end", build_poll_end_content(_POLL), event_type=UNSTABLE_POLL_END_TYPE, sender=room.bot, ts=16),
+    )
+    result = await room.run("get")
+    assert result["ended"]
+    assert result["end_event_id"] == "$end"
+    assert result["winner_ids"] == ["a"]
+    assert result["counts"] == {"a": 1, "b": 0, "c": 0}
+    assert "m.room.power_levels" not in room.reads  # Root sender's end needs no current powers.
+
+
+async def test_edit_keeps_exact_stable_namespace_and_ids(room: _Room, draft: PollStart) -> None:
+    """Use the root's event type, not the default unstable start, when replacing a poll."""
+    stable = replace(draft, event_type=STABLE_POLL_START_TYPE)
+    content = {**build_poll_start_content(stable), ACTING_REQUESTER_KEY: _ALICE}
+    room.root = wire_event(_POLL, content, event_type=stable.event_type, sender=room.bot)
+    result = await room.run(
+        "edit",
+        question="Dinner?",
+        answers=[{"id": "a", "text": "Pie"}, "Tacos"],
+        kind="undisclosed",
+    )
+    assert result["status"] == "ok"
+    [(event_type, edit)] = room.sent
+    assert event_type == STABLE_POLL_START_TYPE
+    assert edit["m.relates_to"] == {"rel_type": "m.replace", "event_id": _POLL}
+    new = edit["m.new_content"][event_type]
+    assert new["kind"] == "m.poll.undisclosed"
+    assert [a["id"] for a in new["answers"]] == ["a", "b"]
+    assert "m.room.power_levels" not in room.reads
+
+
+@pytest.mark.parametrize("unreadable", [False, True], ids=["retraction", "undecryptable-edit"])
+async def test_edit_fails_with_existing_activity(room: _Room, unreadable: bool) -> None:
+    """Even a retraction or an undecryptable same-sender replacement seals the definition."""
+    if unreadable:
+        edit = wire_event(
+            "$hidden-edit",
+            {"m.relates_to": {"rel_type": "m.replace", "event_id": _POLL}},
+            sender=room.bot,
+            ts=15,
+        )
+        room.pages = [[room.encrypt(edit, with_key=False)]]
+    else:
+        room.pages = [
+            [wire_event("$retracted", build_poll_response_content(_POLL, []), event_type=UNSTABLE_POLL_RESPONSE_TYPE)],
+        ]
+    result = await room.run("get")
+    assert result["unreadable_count"] == int(unreadable)
+    assert result["has_responses"] is not unreadable
+    result = await room.run("edit", question="Dinner?", answers=["Pizza", "Tacos"])
+    assert result["status"] == "error"
+    assert not room.sent
+
+
+async def test_history_window_on_root_and_relations(room: _Room) -> None:
+    """A joined-only window filters a hidden vote even if this agent can decrypt it."""
+    room.additional_state = [
+        {
+            "type": "m.room.history_visibility",
+            "state_key": "",
+            "origin_server_ts": 1,
+            "content": {"history_visibility": "joined"},
+        },
+        {"type": "m.room.member", "state_key": _ALICE, "origin_server_ts": 9, "content": {"membership": "join"}},
+    ]
+    room.root["origin_server_ts"] = 8
+    denied = await room.run("get")
+    assert denied["status"] == "error"
+    assert "readable room history" in denied["message"]
+    assert room.reads == ["root", "state"]
+    room.root["origin_server_ts"] = 10
+    hidden = wire_event(
+        "$hidden",
+        build_poll_response_content(_POLL, ["a"]),
+        event_type=UNSTABLE_POLL_RESPONSE_TYPE,
+        ts=8,
+    )
+    room.pages = [[room.encrypt(hidden, with_key=True)]]
+    result = await room.run("get")
+    assert result["status"] == "ok"
+    assert not result["has_responses"]
+    assert result["total_voters"] == 0
+    assert result["unreadable_count"] == 0
+    assert not result["complete"]
+    assert (await room.run("close"))["status"] == "error"
+    assert not room.sent
+
+
+async def test_relation_ceiling_refuses_writes(room: _Room, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A still-continuing paginated read never authorizes an edit or end."""
+    monkeypatch.setattr(polls_module, "_MAX_RELATION_EVENTS", 1)
+    room.pages = [[wire_event("$one", {}, event_type="m.reaction")], [wire_event("$two", {}, event_type="m.reaction")]]
+    result = await room.run("get")
+    assert result["status"] == "ok"
+    assert not result["complete"]
+    assert "relations:1" in room.reads
+    assert (await room.run("edit", question="Dinner?", answers=["Pizza", "Tacos"]))["status"] == "error"
+    assert (await room.run("close"))["status"] == "error"
+    assert not room.sent
+
+
+@pytest.mark.parametrize("action", ["edit", "close"])
+async def test_requester_cannot_borrow_sender_authority(room: _Room, action: Literal["edit", "close"]) -> None:
+    """The poll sender has authority, but a distinct requester needs their own grant."""
+    room.context = replace(room.context, requester_id=_BOB)
+    room.powers = {"users": {_BOB: 60}, "redact": 50, "events": {"m.room.redaction": 70}}
+    kwargs = {"question": "Dinner?", "answers": ["Pizza", "Tacos"]} if action == "edit" else {}
+    result = await room.run(action, **kwargs)
+    assert result["status"] == "error"
+    assert "Requester" in result["message"]
+    assert not room.sent
+    room.powers["users"][_BOB] = 70
+    assert (await room.run(action, **kwargs))["status"] == "ok"
+
+
+async def test_close_requires_both_actors_and_rejects_forged_marker(room: _Room) -> None:
+    """A requester cannot borrow another account's power, or gain power from untrusted provenance."""
+    room.root["sender"] = _ALICE
+    assert "sending account" in (await room.run("close"))["message"]
+    room.context = replace(room.context, requester_id=_BOB)
+    room.root["content"][ACTING_REQUESTER_KEY] = _BOB
+    room.powers = {"users": {room.bot: 100}}
+    assert "poll sender" in (await room.run("edit", question="Q?", answers=["A", "B"]))["message"]
+    assert "Requester" in (await room.run("close"))["message"]
+    assert not room.sent
+
+
+async def test_v12_creator_moderation_and_idempotent_refusal(room: _Room, draft: PollStart) -> None:
+    """Room v12 additional creators have redact power despite being absent from users."""
+    room.create = {"room_version": "12", "additional_creators": [room.bot]}
+    room.root = wire_event(_POLL, build_poll_start_content(replace(draft, kind=PollKind.UNDISCLOSED)), sender=_ALICE)
+    room.powers = {"redact": 80, "events": {"m.room.redaction": 100}}
+    vote = wire_event(
+        "$hidden",
+        build_poll_response_content(_POLL, ["a"]),
+        event_type=UNSTABLE_POLL_RESPONSE_TYPE,
+        ts=15,
+    )
+    room.pages = [[room.encrypt(vote, with_key=False)]]
+    result = await room.run("close")
+    assert result["status"] == "ok"
+    [(event_type, content)] = room.sent
+    assert event_type == UNSTABLE_POLL_END_TYPE
+    assert content["body"] == "Poll closed."
+    room.pages[0].append(wire_event(result["event_id"], content, event_type=event_type, sender=room.bot, ts=16))
+    read = await room.run("get")
+    assert read["ended"]
+    assert read["end_event_id"] == result["event_id"]
+    assert read["unreadable_count"] == 1
+    assert "already closed" in (await room.run("close"))["message"]
+    assert len(room.sent) == 1
+
+
+async def test_close_fails_when_power_is_unreadable_even_for_owner(room: _Room) -> None:
+    """The poll sender alone is not sufficient to bypass an unavailable state read."""
+    room.powers = None
+    assert "power levels" in (await room.run("close"))["message"]
+    assert not room.sent
+
+
+async def test_single_event_size_and_encryption_guards(room: _Room) -> None:
+    """A native poll cannot spill into sidecars or leak through a stale plaintext room cache."""
+    oversized = await room.run("create", thread_id="room", question="x" * 65000, answers=["A", "B"])
+    assert oversized["status"] == "error"
+    assert "size" in oversized["message"]
+    room.encrypted = True  # State says encrypted, but the sync cache still says plaintext.
+    sealed = await room.run("create", thread_id="room", question="Q?", answers=["A", "B"])
+    assert sealed["status"] == "error"
+    assert "encryption" in sealed["message"]
+    assert not room.sent
+
+
+async def test_create_cannot_post_to_inherited_subagent_thread(room: _Room) -> None:
+    """A delegated child must report to its caller instead of posting an inherited-thread poll."""
+    room.context = replace(room.context, _delegated_child=True)
+    denied = await room.run("create", question="Q?", answers=["A", "B"])
+    assert denied["status"] == "error"
+    assert "inherited" in denied["message"]
+    assert not room.sent
