@@ -218,6 +218,7 @@ from tests.approval_continuation_helpers import (
 from tests.bot_helpers import _hook_plugin, unique_room_send_responses
 from tests.delegation_helpers import turn_tool_context
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
+from tests.identity_helpers import persist_entity_accounts
 from tests.matrix_state_helpers import make_room_get_state_mock, save_matrix_state
 from tests.memory_plugin_support import memory_provider, memory_turn, note_state
 from tests.reply_span_helpers import paused_for_approval, response_span
@@ -4227,6 +4228,69 @@ async def test_resume_checkpoints_only_changed_exposures_and_never_delivers_afte
         assert deliver.await_count == int(not changed)
 
 
+async def _acknowledge_resume_final(store: PrincipalStore, claimed: ApprovalContinuation) -> None:
+    await freeze_resume_final(store, claimed, text="done", payload={"body": "done"})
+    assert await store.claim_matrix_delivery(delivery_id=claimed.final_delivery_id, stage=DeliveryStage.FINAL)
+    await store.acknowledge_matrix_delivery(
+        delivery_id=claimed.final_delivery_id,
+        stage=DeliveryStage.FINAL,
+        event_id="$final",
+        delivered_projections=(),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recovered", [False, True])
+async def test_team_approval_keeps_reply_link_when_old_roster_loses_shared_memory(
+    tmp_path: Path,
+    *,
+    recovered: bool,
+) -> None:
+    """A valid roster edit can leave the paused members with no common memory destination."""
+    bot = _bot(tmp_path)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    store = runner.deps.replies.store
+    await _admit_approval_source(store)
+    unique_room_send_responses(runner.locked.client())
+    target = _target(thread_id="$thread", reply_to_event_id="$source")
+    async with memory_turn(tmp_path, stores_conversations=True) as turn:
+        publish_plugins(turn.plugins.generation)
+        config = bot.config
+        config.plugins = turn.config.plugins
+        config.memory.backend = "plugin:notes"
+        config.agents["helper"] = AgentConfig(display_name="Helper")
+        config.agents["other"] = AgentConfig(display_name="Other")
+        config.teams["crew"] = TeamConfig(display_name="Crew", role="Help", agents=["general", "helper"])
+        persist_entity_accounts(config, runner.deps.runtime_paths)
+        continuation = approval_continuation(
+            entity_kind="team",
+            entity_name="crew",
+            team_member_names=tuple(config.teams["crew"].agents),
+            team_mode="coordinate",
+            history_scope=HistoryScope(kind="team", scope_id="crew"),
+            memory_prompt="original request",
+        )
+        assert await paused_for_approval(store, continuation) is not None
+        config.teams["crew"].agents = ["general", "other"]
+        config.agents["helper"].memory_backend = "file"
+        with (
+            tool_runtime_context(None),
+            patch.object(runner.deps.state_writer, "apersist_response_event_id_in_session_run") as link,
+            patch.object(runner.approvals, "_continue_entity_call", return_value=CompletedApprovalRun("done", {})),
+        ):
+            async with resumed_approval(bot, continuation) as claimed:
+                if recovered:
+                    await _acknowledge_resume_final(store, claimed)
+                    assert await runner.approvals._finalize_frozen_final(claimed, target=target)
+                else:
+                    assert await runner.approvals._run_claimed_approval_lifecycle(claimed, target=target) == Completed()
+            link.assert_awaited_once()
+            assert link.await_args.kwargs["run_id"] == claimed.run_id
+            assert link.await_args.kwargs["response_event_id"] == claimed.response_event_id
+            assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS, owner=runner.deps.runtime)
+            assert not memory_provider(turn.plugins).calls
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("recovered", [False, True])
 async def test_approval_memory_uses_live_bot_reader_even_for_recovered_final(
@@ -4246,15 +4310,7 @@ async def test_approval_memory_uses_live_bot_reader_even_for_recovered_final(
         with tool_runtime_context(None), patch("mindroom.reply_turn.request.typing_indicator", _noop_typing):
             async with _resumed_streamable_approval(bot, requester_online=False) as claimed:
                 if recovered:
-                    store = runner.deps.replies.store
-                    await freeze_resume_final(store, claimed, text="done", payload={"body": "done"})
-                    assert await store.claim_matrix_delivery(delivery_id="$source", stage=DeliveryStage.FINAL)
-                    await store.acknowledge_matrix_delivery(
-                        delivery_id="$source",
-                        stage=DeliveryStage.FINAL,
-                        event_id="$final",
-                        delivered_projections=(),
-                    )
+                    await _acknowledge_resume_final(runner.deps.replies.store, claimed)
                     with patch.object(runner.deps.tool_runtime, "build_turn_context") as build:
                         assert await runner.approvals._finalize_frozen_final(claimed, target=target)
                     build.assert_not_called()

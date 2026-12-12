@@ -58,6 +58,8 @@ class Backend:
     def __init__(self, name, settings, paths):
         self.name, self.settings, self.paths = name, settings, paths
         self.loop = asyncio.get_running_loop()
+        if settings.get('cancel_child'):
+            self.child = asyncio.create_task(asyncio.Event().wait())
 
     async def aclose(self):
         assert asyncio.get_running_loop() is self.loop
@@ -65,6 +67,9 @@ class Backend:
             closing.set()
             await release.wait()
         record('close', self.name)
+        if self.settings.get('cancel_child'):
+            self.child.cancel()
+            await self.child
         if self.settings.get('fail_close'):
             raise RuntimeError('private-value')
 

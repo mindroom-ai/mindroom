@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
@@ -39,9 +40,10 @@ class _Instance:
             await run_coroutine_until_complete(self._close())
 
     async def _close(self) -> None:
+        # This task is shielded from caller cancellation. A provider may await a child it just cancelled.
         try:
             await self.backend.aclose()
-        except Exception:  # Provider exceptions may include credentials.
+        except (Exception, asyncio.CancelledError):
             logger.warning("Memory provider close failed")
 
 

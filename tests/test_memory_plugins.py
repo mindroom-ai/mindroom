@@ -352,6 +352,18 @@ async def test_retirement_drains_the_instance_across_selector_copies(tmp_path: P
 
 
 @pytest.mark.asyncio
+async def test_retirement_survives_provider_awaiting_its_cancelled_child(tmp_path: Path) -> None:
+    """Cancellation from inside a closer is a close failure, not cancellation of the host."""
+    paths = test_runtime_paths(tmp_path)
+    config = _two_providers(tmp_path, cancel_child=True)
+    bound = await bind_memory(config, ConfigPlugins.of(prepare_plugins(config, paths), config, paths))
+    with patch("mindroom.memory.runtime.logger.warning") as warning:
+        await retire_memory(bound.generation)
+    warning.assert_called_once_with("Memory provider close failed")
+    assert memory_events(tmp_path)[-2:] == ["close:b", "close:a"]
+
+
+@pytest.mark.asyncio
 async def test_retire_drains_failed_close_on_cancellation(tmp_path: Path) -> None:
     """Cancellation waits for even a failing closer and the rest of the stack."""
     paths = test_runtime_paths(tmp_path)

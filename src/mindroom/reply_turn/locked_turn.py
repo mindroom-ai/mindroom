@@ -270,6 +270,26 @@ class LockedTurns:
             trusted_sender_ids=current_internal_sender_ids(self.deps.runtime.config, self.deps.runtime_paths),
         )
 
+    def _conversation_memory_selector(
+        self,
+        config: Config,
+        agent_name: str | list[str],
+        team_name: str | None,
+    ) -> str | None:
+        if isinstance(agent_name, str):
+            selector = memory_backend(config, agent_name)
+        else:
+            try:
+                selector = team_memory_backend(config, agent_name, team_name=team_name)
+            except ValueError:
+                # A paused turn keeps its original members, not the roster validated on reload.
+                self.deps.logger.warning("Skipping memory persistence for mixed team backends", team_name=team_name)
+                return None
+        # Solo file memory uses auto-flush; teams write to their shared memory here.
+        if selector == "none" or (selector == "file" and isinstance(agent_name, str)):
+            return None
+        return selector
+
     def memory_persistence(
         self,
         *,
@@ -294,13 +314,8 @@ class LockedTurns:
             or origin.intent is TurnIntent.JOB_FOLLOW_UP
         ):
             return None
-        selector = (
-            memory_backend(config, agent_name)
-            if isinstance(agent_name, str)
-            else team_memory_backend(config, agent_name, team_name=team_name)
-        )
-        # Solo file memory uses auto-flush; teams write to their shared memory here.
-        if selector == "none" or (selector == "file" and isinstance(agent_name, str)):
+        selector = self._conversation_memory_selector(config, agent_name, team_name)
+        if selector is None:
             return None
 
         def report_failure() -> None:
