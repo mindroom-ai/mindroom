@@ -6257,7 +6257,9 @@ depends_on = [
     "mindroom.memory.runtime",
     "mindroom.config.resolution",
     "mindroom.database_runtime",
+    "mindroom.matrix.client_delivery",
     "mindroom.matrix.http_receiver",
+    "mindroom.matrix.provenance",
     "mindroom.http_pool",
     "mindroom.storage_format",
     "mindroom.event_journal.legacy_ledger",
@@ -6323,6 +6325,7 @@ depends_on = [
     "mindroom.tool_system.plugin_imports",
     "mindroom.tool_system.plugins",
     "mindroom.tool_system.skills",
+    "mindroom.turn_restrictions",
     "mindroom.automations.builtins",
     "mindroom.automations.runner",
     "mindroom.skill_learning.runner",
@@ -7702,7 +7705,7 @@ depends_on = [
     "mindroom.timing",
 ]
 visibility = [
-    "mindroom.reminders.delivery",
+    "mindroom.orchestrator",
     "mindroom.reactive_triggers.notices",
     "mindroom.commands.encryption_commands",
     "mindroom.bot_room_lifecycle",
@@ -7880,7 +7883,6 @@ depends_on = [
     "mindroom.startup_errors",
 ]
 visibility = [
-    "mindroom.reminders.delivery",
     "mindroom.bot",
     "mindroom.matrix.client_delivery",
     "mindroom.matrix.large_messages",
@@ -12399,7 +12401,6 @@ expose = [
 ]
 from = ["mindroom.matrix.client_session"]
 visibility = [
-    "mindroom.reminders.delivery",
     "mindroom.matrix._owned_session",
     "mindroom.matrix.client_delivery",
     "mindroom.matrix.typing",
@@ -21974,21 +21975,14 @@ depends_on = [
 path = "mindroom.reminders.delivery"
 depends_on = [
     "mindroom.constants",
-    "mindroom.matrix.client_delivery",
-    "mindroom.matrix.client_session",
-    "mindroom.matrix.provenance",
     "mindroom.matrix_content_keys",
     "mindroom.reminders.models",
     "mindroom.room_steward",
-    "mindroom.turn_restrictions",
 ]
 
 [[modules]]
 path = "mindroom.reminders.models"
-depends_on = [
-    "mindroom.matrix.identity",
-    "mindroom.matrix_identifiers",
-]
+depends_on = ["mindroom.matrix_identifiers"]
 
 [[modules]]
 path = "mindroom.reminders.runtime"

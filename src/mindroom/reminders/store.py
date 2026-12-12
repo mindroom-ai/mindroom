@@ -6,7 +6,7 @@ import os
 import re
 import sqlite3
 import stat
-from contextlib import closing, nullcontext
+from contextlib import closing, nullcontext, suppress
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
@@ -73,6 +73,19 @@ def _record(row: sqlite3.Row | None) -> ReminderRecord:
     return ReminderRecord.model_validate(dict(row))
 
 
+def _secure_sidecars(path: Path) -> None:
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = path.with_name(path.name + suffix)
+        # Another connection may finish and remove the sidecar while we check it.
+        with suppress(FileNotFoundError):
+            mode = sidecar.lstat().st_mode
+            if not stat.S_ISREG(mode):
+                msg = "Reminder database sidecar must be a regular file."
+                raise OSError(msg)
+            if stat.S_IMODE(mode) != 0o600:
+                sidecar.chmod(0o600, follow_symlinks=False)
+
+
 def _open(path: Path) -> sqlite3.Connection:
     # The existing storage root may be a shared mount writable via fsGroup, not owned by this process.
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -96,6 +109,7 @@ def _open(path: Path) -> sqlite3.Connection:
     # SQLite uses the database's permissions when creating its journal/WAL sidecars.
     if stat.S_IMODE(st.st_mode) != 0o600:
         path.chmod(0o600)
+    _secure_sidecars(path)
     connection = sqlite3.connect(path, isolation_level=None, timeout=_BUSY_TIMEOUT_MS / 1000)
     try:
         connection.row_factory = sqlite3.Row

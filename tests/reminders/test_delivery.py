@@ -19,6 +19,7 @@ from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.journal_ingress import _event_class_for
 from mindroom.matrix.rooms import leave_non_dm_rooms
 from mindroom.matrix_content_keys import MEMBER_NOTIFICATION_CONTENT_KEY
+from mindroom.orchestrator import _send_reminder_message
 from mindroom.reminders.delivery import ReminderDelivery, _sender
 from mindroom.reminders.models import DeliveryError
 from mindroom.reminders.runtime import ReminderRuntimeService
@@ -80,7 +81,7 @@ class _Homeserver:
         self.state_reads: list[str] = []
         self.direct = {BOB: ["!existing:localhost"]}
         self.direct_read_failed = False
-        self.recipient_keys: dict[str, dict[str, Any]] = {}
+        self.recipient_keys: dict[str, dict[str, dict[str, Any]]] = {}
         self.failing_key_servers: set[str] = set()
         self.failing_claim_servers: set[str] = set()
         self.key_queries: list[set[str]] = []
@@ -91,12 +92,12 @@ class _Homeserver:
         self.client: MindRoomAsyncClient
         self.bot: SimpleNamespace
 
-    async def publish_recipient_keys(self, user: str, tmp_path: Path) -> None:
+    async def publish_recipient_keys(self, user: str, tmp_path: Path, device: str = _RECIPIENT_DEVICE) -> None:
         peer = nio.AsyncClient(self.client.homeserver, user, store_path=str(tmp_path))
         try:
-            peer.restore_login(user, _RECIPIENT_DEVICE, "test-login")
+            peer.restore_login(user, device, "test-login")
             assert peer.olm is not None
-            self.recipient_keys[user] = peer.olm.share_keys()
+            self.recipient_keys.setdefault(user, {})[device] = peer.olm.share_keys()
         finally:
             await peer.close()
 
@@ -148,8 +149,7 @@ class _Homeserver:
             if server in self.failing_key_servers:
                 failures[server] = {"status": 503}
             else:
-                recipient = self.recipient_keys.get(user)
-                keys[user] = {_RECIPIENT_DEVICE: recipient["device_keys"]} if recipient else {}
+                keys[user] = {device: data["device_keys"] for device, data in self.recipient_keys.get(user, {}).items()}
         return web.json_response({"device_keys": keys, "failures": failures})
 
     async def claim_keys(self, request: web.Request) -> web.Response:
@@ -158,10 +158,12 @@ class _Homeserver:
             server = user.partition(":")[2]
             if server in self.failing_claim_servers:
                 failures[server] = {"status": 503}
-            elif _RECIPIENT_DEVICE in devices and user in self.recipient_keys:
-                keys = self.recipient_keys[user]["one_time_keys"]
-                key = next(iter(keys))
-                claimed[user] = {_RECIPIENT_DEVICE: {key: keys.pop(key)}}
+            else:
+                for device in devices:
+                    if (data := self.recipient_keys.get(user, {}).get(device)) is not None:
+                        keys = data["one_time_keys"]
+                        key = next(iter(keys))
+                        claimed.setdefault(user, {})[device] = {key: keys.pop(key)}
         return web.json_response({"one_time_keys": claimed, "failures": failures})
 
     async def share_keys(self, request: web.Request) -> web.Response:
@@ -191,12 +193,35 @@ async def homeserver(tmp_path: Path) -> AsyncIterator[_Homeserver]:
             await hs.client.close()
 
 
+def _delivery(store: ReminderStore) -> ReminderDelivery:
+    return ReminderDelivery(store, _send_reminder_message)
+
+
 async def _claim(store: ReminderStore, clock: Clock, **props: object) -> ReminderRecord:
     record = await store.create(ALICE, request_body(clock, **props))
     claimed = await store.claim_due(clock(), "worker")
     assert claimed is not None
     assert claimed.reminder_id == record.reminder_id
     return claimed
+
+
+async def test_client_without_wire_send_scope_is_rejected_before_pinning(
+    store: ReminderStore,
+    clock: Clock,
+    tmp_path: Path,
+) -> None:
+    """An encryption-capable nio client still needs a final wire-send guard."""
+    client = nio.AsyncClient("http://localhost", BOT, store_path=str(tmp_path))
+    try:
+        client.restore_login(BOT, "DEVICE", "test-login")
+        claim = await _claim(store, clock)
+        bots = {ROUTER_AGENT_NAME: SimpleNamespace(client=client, running=True)}
+
+        assert await _delivery(store).send(claim, bots) is DeliveryError.NO_SENDER
+        assert (await store.get(ALICE, claim.reminder_id)).delivery_room_id is None
+        assert await store.dm_room(BOT, ALICE) is None
+    finally:
+        await client.close()
 
 
 @pytest.mark.parametrize("source", [ROOM, "!" + "a" * 43], ids=["legacy", "v12"])
@@ -211,7 +236,7 @@ async def test_send_replays_the_same_encrypted_transaction_after_crash(
     homeserver.client.rooms[source] = nio.MatrixRoom(source, BOT)
     first = await _claim(store, clock, room_id=source, note=note, event_id="$with/slash", thread_root_id=EVENT)
     bots = {"helper": homeserver.bot}
-    assert await ReminderDelivery(store).send(first, bots) is None
+    assert await _delivery(store).send(first, bots) is None
     dm, wire_type, txn, ciphertext = homeserver.puts[0]
     assert dm != source
     assert wire_type == "m.room.encrypted"
@@ -265,7 +290,7 @@ async def test_send_replays_the_same_encrypted_transaction_after_crash(
     retry = await store.claim_due(clock(), "restarted")
     assert retry is not None
     assert retry.delivery_room_id == dm
-    assert await ReminderDelivery(store).send(retry, bots) is None
+    assert await _delivery(store).send(retry, bots) is None
     assert [put[:3] for put in homeserver.puts] == [(dm, wire_type, txn)] * 2
     assert len(homeserver.accepted) == 1
 
@@ -274,7 +299,7 @@ async def test_retry_reuses_dm_created_before_sync(homeserver: _Homeserver, stor
     """A successful createRoom is remembered, but delivery is unpinned until the DM reaches sync."""
     homeserver.sync_created_rooms = False
     homeserver.direct.clear()
-    delivery = ReminderDelivery(store)
+    delivery = _delivery(store)
     bots = {"helper": homeserver.bot}
     claim = await _claim(store, clock)
     assert claim.lease_token is not None
@@ -313,7 +338,7 @@ async def test_retry_subscribes_to_verified_joined_dm_before_sync(
     subscribe = AsyncMock()
     homeserver.bot.ensure_sliding_room_subscription = subscribe
     record = await store.create(ALICE, request_body(clock))
-    service = ReminderRuntimeService(store, lambda: {"helper": homeserver.bot})
+    service = ReminderRuntimeService(store, lambda: {"helper": homeserver.bot}, _send_reminder_message)
 
     assert await service._deliver_due(clock())
     retry = await store.get(ALICE, record.reminder_id)
@@ -351,7 +376,7 @@ async def test_send_reuses_existing_direct_room(
         room.add_member(BOT, None, None)
         room.add_member(ALICE, None, None, invited=membership == "invite")
 
-    assert await ReminderDelivery(store).send(await _claim(store, clock), {"helper": homeserver.bot}) is None
+    assert await _delivery(store).send(await _claim(store, clock), {"helper": homeserver.bot}) is None
     expected = accepted if joined else _INVITED_DM
     assert await store.dm_room(BOT, ALICE) == expected
     assert homeserver.create_requests == []
@@ -370,7 +395,7 @@ async def test_skips_invited_dm_with_joined_history(
     homeserver.state[_INVITED_DM] = _private_dm_state("invite", history_visibility="joined")
     homeserver.sync_dm(_INVITED_DM, ALICE)
 
-    assert await ReminderDelivery(store).send(await _claim(store, clock), {"helper": homeserver.bot}) is None
+    assert await _delivery(store).send(await _claim(store, clock), {"helper": homeserver.bot}) is None
     assert len(homeserver.create_requests) == 1
     [put] = homeserver.puts
     assert put[0] != _INVITED_DM
@@ -392,10 +417,28 @@ async def test_send_prefers_joined_direct_room_over_stored_invite(
     room.add_member(ALICE, None, None)
     await store.remember_dm(BOT, ALICE, _INVITED_DM)
 
-    assert await ReminderDelivery(store).send(await _claim(store, clock), {"helper": homeserver.bot}) is None
+    assert await _delivery(store).send(await _claim(store, clock), {"helper": homeserver.bot}) is None
     [put] = homeserver.puts
     assert put[:2] == (joined_dm, "m.room.encrypted")
     assert await store.dm_room(BOT, ALICE) == joined_dm
+    assert homeserver.create_requests == []
+
+
+async def test_send_to_stored_joined_dm_when_direct_account_data_is_unavailable(
+    homeserver: _Homeserver,
+    store: ReminderStore,
+    clock: Clock,
+) -> None:
+    """Failure to repair m.direct does not block an independently verified joined DM."""
+    dm = "!joined:localhost"
+    homeserver.state[dm] = _private_dm_state("join")
+    homeserver.client.rooms[dm] = nio.MatrixRoom(dm, BOT, encrypted=True)
+    homeserver.direct_read_failed = True
+    await store.remember_dm(BOT, ALICE, dm)
+
+    assert await _delivery(store).send(await _claim(store, clock), {"helper": homeserver.bot}) is None
+    [put] = homeserver.puts
+    assert put[:2] == (dm, "m.room.encrypted")
     assert homeserver.create_requests == []
 
 
@@ -412,7 +455,7 @@ async def test_send_does_not_create_dm_when_discovery_is_unavailable(
     homeserver.state[_INVITED_DM] = _private_dm_state("invite")
     homeserver.sync_dm(_INVITED_DM, ALICE)
 
-    result = await ReminderDelivery(store).send(await _claim(store, clock), {"helper": homeserver.bot})
+    result = await _delivery(store).send(await _claim(store, clock), {"helper": homeserver.bot})
     assert result is DeliveryError.DM_UNAVAILABLE
     assert homeserver.create_requests == homeserver.puts == []
     assert await store.dm_room(BOT, ALICE) is None
@@ -432,7 +475,7 @@ async def test_send_hydrates_recipient_missing_from_lazy_sync(
     room.add_member(BOT, None, None)
     await store.remember_dm(BOT, ALICE, dm)
 
-    assert await ReminderDelivery(store).send(await _claim(store, clock), {"helper": homeserver.bot}) is None
+    assert await _delivery(store).send(await _claim(store, clock), {"helper": homeserver.bot}) is None
     assert homeserver.create_requests == []
     assert homeserver.key_queries == [{BOT, ALICE}]
     assert room.users.keys() == {BOT, ALICE}
@@ -457,7 +500,7 @@ async def test_key_query_without_recipient_keys_retries_before_sending_or_pinnin
     assert homeserver.client.olm is not None
     homeserver.client.olm.add_changed_users({BOT, owner})  # Model sync discovering the DM roster.
     record = await store.create(owner, request_body(clock))
-    service = ReminderRuntimeService(store, lambda: {"helper": homeserver.bot})
+    service = ReminderRuntimeService(store, lambda: {"helper": homeserver.bot}, _send_reminder_message)
 
     assert await service._deliver_due(clock())
     retry = await store.get(owner, record.reminder_id)
@@ -490,7 +533,7 @@ async def test_failed_one_time_key_claim_retries_before_sending_or_pinning(
     await homeserver.publish_recipient_keys(owner, tmp_path)
     homeserver.failing_claim_servers.add(domain)
     record = await store.create(owner, request_body(clock))
-    service = ReminderRuntimeService(store, lambda: {"helper": homeserver.bot})
+    service = ReminderRuntimeService(store, lambda: {"helper": homeserver.bot}, _send_reminder_message)
 
     assert await service._deliver_due(clock())
     retry = await store.get(owner, record.reminder_id)
@@ -539,7 +582,7 @@ async def test_send_rotates_session_previously_shared_with_third_party(
     invalidate = Mock(wraps=client.invalidate_outbound_session)
     monkeypatch.setattr(client, "invalidate_outbound_session", invalidate)
 
-    assert await ReminderDelivery(store).send(await _claim(store, clock), {"helper": homeserver.bot}) is None
+    assert await _delivery(store).send(await _claim(store, clock), {"helper": homeserver.bot}) is None
     [(room, wire_type, _, content)] = homeserver.puts
     assert (room, wire_type) == (dm, "m.room.encrypted")
     session = client.olm.outbound_group_sessions[dm]
@@ -550,6 +593,47 @@ async def test_send_rotates_session_previously_shared_with_third_party(
     invalidate.assert_called_once_with(dm)
 
 
+@pytest.mark.parametrize("device_change", ["blacklisted", "deleted"])
+async def test_send_rotates_session_when_an_owner_device_loses_access(
+    homeserver: _Homeserver,
+    store: ReminderStore,
+    clock: Clock,
+    tmp_path: Path,
+    device_change: str,
+) -> None:
+    """A surviving owner device does not make a previously shared session safe to reuse."""
+    revoked_device = "REVOKED"
+    await homeserver.publish_recipient_keys(ALICE, tmp_path, revoked_device)
+    dm = _INVITED_DM
+    homeserver.state[dm] = _private_dm_state("invite")
+    homeserver.sync_dm(dm, ALICE)
+    await store.remember_dm(BOT, ALICE, dm)
+    client = homeserver.client
+    assert client.olm is not None
+    olm = client.olm
+    await client.keys_query(user_set={ALICE})
+    await client.share_group_session(dm, ignore_unverified_devices=True)
+    old = olm.outbound_group_sessions[dm]
+    assert old.users_shared_with == {(ALICE, _RECIPIENT_DEVICE), (ALICE, revoked_device)}
+
+    revoked = olm.device_store[ALICE][revoked_device]
+    # Exercise a device update that hasn't yet rotated the cached session.
+    if device_change == "blacklisted":
+        assert olm.blacklist_device(revoked)
+    else:
+        revoked.deleted = True
+    homeserver.key_shares.clear()
+
+    assert await _delivery(store).send(await _claim(store, clock), {"helper": homeserver.bot}) is None
+    [(room, wire_type, _, content)] = homeserver.puts
+    assert (room, wire_type) == (dm, "m.room.encrypted")
+    session = olm.outbound_group_sessions[dm]
+    assert content["session_id"] == session.id != old.id
+    assert session.users_shared_with == {(ALICE, _RECIPIENT_DEVICE)}
+    [share] = homeserver.key_shares
+    assert set(share[ALICE]) == {_RECIPIENT_DEVICE}
+
+
 async def test_replay_keeps_pinned_fallback_when_router_starts(
     homeserver: _Homeserver,
     store: ReminderStore,
@@ -558,7 +642,7 @@ async def test_replay_keeps_pinned_fallback_when_router_starts(
 ) -> None:
     """A new election winner cannot take over a pinned send, even while the original bot is offline."""
     claim = await _claim(store, clock)
-    delivery = ReminderDelivery(store)
+    delivery = _delivery(store)
     bots = {"helper": homeserver.bot}
     assert await delivery.send(claim, bots) is None
     clock.now += LEASE_MS
@@ -592,7 +676,7 @@ async def test_parallel_private_dms_are_rechecked_and_pending_invites_survive_re
         assert await delivery.send(claim, bots) is None
         assert await store.mark_delivered(claim.reminder_id, claim.lease_token)
 
-    delivery = ReminderDelivery(store)
+    delivery = _delivery(store)
     bots = {"helper": homeserver.bot}
     # Take both claims before running the delivery tasks; both see the same pending invite.
     first, second = await _claim(store, clock), await _claim(store, clock)
@@ -632,7 +716,7 @@ async def test_ambiguous_replay_refuses_device_changes_or_unsafe_pinned_rooms(
 ) -> None:
     """Neither a replacement device nor a different DM can replay an accepted transaction safely."""
     bots = {"helper": homeserver.bot}
-    delivery = ReminderDelivery(store)
+    delivery = _delivery(store)
     assert await delivery.send(await _claim(store, clock), bots) is None
     clock.now += LEASE_MS
     retry = await store.claim_due(clock(), "restarted")
@@ -662,7 +746,7 @@ async def test_actual_wire_send_cannot_fall_back_to_plaintext(
         return await original(room_id=room_id, **kwargs)
 
     monkeypatch.setattr(client, "room_send", lose_encryption)
-    result = await ReminderDelivery(store).send(await _claim(store, clock), {"helper": homeserver.bot})
+    result = await _delivery(store).send(await _claim(store, clock), {"helper": homeserver.bot})
     assert result is DeliveryError.SEND_FAILED
     assert homeserver.puts == []
     assert len(homeserver.state_reads) == 1

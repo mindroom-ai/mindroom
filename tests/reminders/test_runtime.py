@@ -14,7 +14,7 @@ from mindroom.bot import AgentBot
 from mindroom.config.main import Config
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.users import INTERNAL_USER_ACCOUNT_KEY
-from mindroom.orchestrator import _MultiAgentOrchestrator
+from mindroom.orchestrator import _MultiAgentOrchestrator, _send_reminder_message
 from mindroom.reminders.models import DeliveryError
 from mindroom.reminders.runtime import ReminderRuntimeService
 from mindroom.reminders.store import RETENTION_MS
@@ -38,7 +38,7 @@ async def test_room_setup_keeps_the_internal_user_out_of_unmanaged_reminder_dms(
     *,
     storage_available: bool,
 ) -> None:
-    """Invite to managed rooms and unmanaged groups, but not DMs or unmanaged rooms when storage fails."""
+    """Invite only to managed rooms or confirmed non-DMs when storage is readable."""
     config = Config(rooms={"project": {}}, mindroom_user={"username": "mindroom_user", "display_name": "MindRoomUser"})
     state = MatrixState.load(runtime_paths=paths)
     state.add_account(INTERNAL_USER_ACCOUNT_KEY, "mindroom_user", "internal-password")
@@ -50,13 +50,18 @@ async def test_room_setup_keeps_the_internal_user_out_of_unmanaged_reminder_dms(
     else:
         store.path.write_bytes(b"not a SQLite database")
     client = Mock(spec=nio.AsyncClient, user_id="@room_setup_owner:localhost", rooms={})
-    client.joined_rooms.return_value = nio.JoinedRoomsResponse([ROOM, group, remembered_dm, marked_dm])
+    unverified = "!unverified:localhost"
+    client.joined_rooms.return_value = nio.JoinedRoomsResponse([ROOM, group, remembered_dm, marked_dm, unverified])
     client.joined_members.side_effect = lambda room: nio.JoinedMembersResponse([], room)
     client.room_invite.return_value = nio.RoomInviteResponse()
     direct_rooms = nio.DirectRoomsResponse({ALICE: [marked_dm]})
     direct_rooms.transport_response = Mock(spec=ClientResponse, status=200)
     client.list_direct_rooms.return_value = direct_rooms
-    client.room_get_state.side_effect = lambda room: nio.RoomGetStateResponse([], room)
+    client.room_get_state.side_effect = lambda room: (
+        nio.RoomGetStateError("Unavailable", "M_UNKNOWN", room_id=room)
+        if room == unverified
+        else nio.RoomGetStateResponse([], room)
+    )
     orch = _MultiAgentOrchestrator(config=config, runtime_paths=paths)
     monkeypatch.setattr(orch._rooms, "owner_client", lambda: client)
 
@@ -68,7 +73,7 @@ async def test_room_setup_keeps_the_internal_user_out_of_unmanaged_reminder_dms(
 
 async def test_reading_reminder_dm_rooms_does_not_create_the_database(store: ReminderStore) -> None:
     """Room setup on a fresh installation can read its exclusions without initializing storage."""
-    service = ReminderRuntimeService(store, dict)
+    service = ReminderRuntimeService(store, dict, _send_reminder_message)
     assert await service.dm_room_ids() == set()
     assert not store.path.exists()
 
@@ -76,7 +81,7 @@ async def test_reading_reminder_dm_rooms_does_not_create_the_database(store: Rem
 async def test_exponential_backoff_stops_after_twelve_attempts(store: ReminderStore, clock: Clock) -> None:
     """An unavailable sender is retried on the durable schedule, then leaves the active queue."""
     record = await store.create(ALICE, request_body(clock))
-    service = ReminderRuntimeService(store, dict)
+    service = ReminderRuntimeService(store, dict, _send_reminder_message)
     delays = (5_000, 10_000, 20_000, 40_000, 80_000, 160_000, *((300_000,) * 5), None)
     for attempt, delay in enumerate(delays, start=1):
         assert await service._deliver_due(clock())
@@ -103,7 +108,7 @@ async def test_stop_releases_claim_without_burning_an_attempt(
 ) -> None:
     """Stop during a disk claim or after pinning a send; both leave replayable work with unchanged attempts."""
     record = await store.create(ALICE, request_body(clock))
-    service = ReminderRuntimeService(store, dict)
+    service = ReminderRuntimeService(store, dict, _send_reminder_message)
     blocked = asyncio.Event()
     unblock = asyncio.Event()
     claim_due = store.claim_due

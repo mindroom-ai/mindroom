@@ -92,6 +92,46 @@ async def test_existing_database_is_secured_without_raw_open(
     assert not any(call.args[0] == store.path for call in raw_open.call_args_list)
 
 
+async def test_reopen_tightens_an_existing_wal_without_discarding_it(
+    store: ReminderStore,
+    paths: RuntimePaths,
+    clock: Clock,
+) -> None:
+    """An existing WAL may contain committed data not yet checkpointed into the database."""
+    reminder = await store.create(ALICE, request_body(clock))
+    wal = store.path.with_name(store.path.name + "-wal")
+    with closing(sqlite3.connect(store.path)) as connection:
+        connection.execute("UPDATE reminders SET note = ?", ("Committed in WAL",))
+        connection.commit()
+        wal.chmod(0o644)
+        inode = wal.stat().st_ino
+
+        reopened = ReminderStore(paths, clock=clock)
+        assert (await reopened.get(ALICE, reminder.reminder_id)).note == "Committed in WAL"
+        assert wal.stat().st_ino == inode
+        assert stat.S_IMODE(wal.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+@pytest.mark.parametrize("kind", ["symlink", "directory"])
+async def test_database_sidecars_must_be_regular_files(
+    store: ReminderStore,
+    clock: Clock,
+    suffix: str,
+    kind: str,
+) -> None:
+    """Reject unsafe sidecar types before giving their paths to SQLite."""
+    reminder = await store.create(ALICE, request_body(clock))
+    sidecar = store.path.with_name(store.path.name + suffix)
+    if kind == "symlink":
+        sidecar.symlink_to(store.path)
+    else:
+        sidecar.mkdir()
+
+    with pytest.raises(OSError, match="Reminder database sidecar must be a regular file"):
+        await store.get(ALICE, reminder.reminder_id)
+
+
 async def test_database_path_rejects_symlink(store: ReminderStore, clock: Clock) -> None:
     """Do not open a database through a symlink, even to a regular file."""
     store.path.parent.mkdir()
@@ -129,6 +169,11 @@ async def test_active_quota_is_atomic_across_connections(store: ReminderStore, c
         {"room_id": "#alias:localhost"},
         {"room_id": "!missing-server"},
         {"room_id": "!room:evil/host"},
+        {"room_id": "!room:bad..labels"},
+        {"room_id": "!room:example.org:65536"},
+        {"room_id": "!room:2001:db8::1"},
+        {"room_id": "!room:[2001:::1]:8448"},
+        {"room_id": "!room:[fe80::1%eth0]"},
         {"event_id": "event"},
         {"event_id": "$"},
         {"event_id": "$event with spaces"},
@@ -146,6 +191,15 @@ async def test_invalid_requests_never_reach_disk(store: ReminderStore, clock: Cl
     with pytest.raises(ValidationError):
         await store.create(ALICE, request_body(clock, **fields))
     assert not store.path.exists()
+
+
+@pytest.mark.parametrize("server", ["example.org:8448", "[2001:db8::1]", "[::ffff:192.0.2.1]:65535"])
+async def test_accepts_server_qualified_ids(store: ReminderStore, clock: Clock, server: str) -> None:
+    """The reminder boundary accepts both DNS names and bracketed IPv6 with optional ports."""
+    room = f"!room:{server}"
+    event = f"$event:{server}"
+    record = await store.create(f"@owner:{server}", request_body(clock, room_id=room, event_id=event))
+    assert (record.room_id, record.event_id) == (room, event)
 
 
 async def test_due_grace_utc_normalization_and_note_presence(store: ReminderStore, clock: Clock) -> None:

@@ -33,6 +33,7 @@ _ALLOWED = {
     "cancel": "reminder_id",
 }
 _REQUIRED = {"create": "due_at", "update": "reminder_id", "cancel": "reminder_id"}
+_RECEIPT_FIELDS = {"reminder_id", "due_at", "status"}
 
 
 def _payload(status: str, **fields: object) -> str:
@@ -157,6 +158,8 @@ async def _create(
     record = await store.create(owner, body)
     if context.orchestrator is not None:
         context.orchestrator.reminders.notify_work()
+    if record.room_id != context.room_id and not await _is_owner_private_dm(context, owner):
+        return _payload("ok", reminder=record.public().model_dump(mode="json", include=_RECEIPT_FIELDS))
     return _payload("ok", reminder=record.public().model_dump(mode="json", exclude={"note"}))
 
 
@@ -178,7 +181,7 @@ async def _change(
     if private_dm or record.room_id == context.room_id:
         exclude = None if private_dm else {"note"}
         return _payload("ok", reminder=record.public().model_dump(mode="json", exclude=exclude))
-    public = record.public().model_dump(mode="json", include={"reminder_id", "due_at", "status"})
+    public = record.public().model_dump(mode="json", include=_RECEIPT_FIELDS)
     return _payload("ok", reminder=public)
 
 

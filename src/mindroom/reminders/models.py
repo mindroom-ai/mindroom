@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import time
 from datetime import UTC, datetime, timedelta
@@ -19,7 +20,6 @@ from pydantic import (
     model_validator,
 )
 
-from mindroom.matrix.identity import valid_matrix_server_name
 from mindroom.matrix_identifiers import is_concrete_matrix_user_id
 
 __all__ = [
@@ -40,11 +40,31 @@ __all__ = [
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _PAST_GRACE_MS = 60_000
+_SERVER_NAME_PATTERN = re.compile(
+    r"(?:\[([0-9A-Fa-f:.]{2,45})\]|([A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})*))(?::(\d{1,5}))?",
+)
+
+
+def _valid_matrix_server_name(server_name: str) -> bool:
+    """Check the Matrix server_name grammar without depending on the Matrix runtime."""
+    match = _SERVER_NAME_PATTERN.fullmatch(server_name)
+    if match is None:
+        return False
+    ipv6, dns, port = match.groups("")
+    if port and int(port) > 65535:
+        return False
+    if not ipv6:
+        return len(dns) <= 255
+    try:
+        ipaddress.IPv6Address(ipv6)
+    except ValueError:
+        return False
+    return True
 
 
 def _matrix_id(value: str, sigil: str) -> str:
     localpart, separator, server = value[1:].partition(":")
-    has_server = valid_matrix_server_name(server) if separator else sigil != "@"
+    has_server = _valid_matrix_server_name(server) if separator else sigil != "@"
     if sigil == "!" and not separator:
         # Room versions starting with v12 use the URL-safe hash of the create event.
         pattern = r"[A-Za-z0-9_-]{43}"

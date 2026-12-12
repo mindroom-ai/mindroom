@@ -300,7 +300,7 @@ class RoomSetup:
                 if (
                     excluded_unmanaged is None
                     or room_id in excluded_unmanaged
-                    or await is_dm_room(client, room_id) is True
+                    or await is_dm_room(client, room_id) is not False
                 ):
                     continue
 

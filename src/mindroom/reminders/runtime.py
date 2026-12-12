@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import sqlite3
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from mindroom.background_tasks import SupervisedLoop, retry_delay_seconds, wait_for_future_until_complete
@@ -15,7 +15,9 @@ from mindroom.reminders.models import DeliveryError
 from mindroom.reminders.store import RETENTION_MS, ReminderStore
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Awaitable, Callable, Mapping
+
+    import nio
 
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
@@ -34,10 +36,15 @@ class ReminderRuntimeService:
 
     name = "reminders"
 
-    def __init__(self, store: ReminderStore, bots: Callable[[], Mapping[str, AgentBot]]) -> None:
+    def __init__(
+        self,
+        store: ReminderStore,
+        bots: Callable[[], Mapping[str, AgentBot]],
+        send_message: Callable[[nio.AsyncClient, str, dict[str, Any], str], Awaitable[bool]],
+    ) -> None:
         self._store = store
         self._bots = bots
-        self._delivery = ReminderDelivery(store)
+        self._delivery = ReminderDelivery(store, send_message)
         self._owner = uuid4().hex
         self._wake = asyncio.Event()
         self._loop = SupervisedLoop(self.name, self._run)

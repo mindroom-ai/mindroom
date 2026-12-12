@@ -4,24 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import weakref
+from contextlib import suppress
 from html import escape
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 from urllib.parse import quote
 
 import nio
 from aiohttp import ClientError, ClientResponse
 
 from mindroom.constants import EXACT_MENTIONS_KEY, ROUTER_AGENT_NAME, WAKE_MENTIONED_KEY
-from mindroom.matrix.client_delivery import send_message_result
-from mindroom.matrix.client_session import MindRoomAsyncClient
-from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix_content_keys import MEMBER_NOTIFICATION_CONTENT_KEY
 from mindroom.reminders.models import DeliveryError
 from mindroom.room_steward import room_poster
-from mindroom.turn_restrictions import DENY_ALL
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Awaitable, Callable, Mapping
+    from contextlib import AbstractContextManager
 
     from nio.crypto.sessions import OutboundGroupSession
 
@@ -36,6 +34,19 @@ _CONTENT_KEY = "io.mindroom.reminder"
 _PRIVACY_STATE_TYPES = {"m.room.member", "m.room.encryption", "m.room.join_rules", "m.room.history_visibility"}
 
 
+@runtime_checkable
+class _ScopedSendClient(Protocol):
+    def scoped_room_send(
+        self,
+        room_id: str,
+        tx_id: str,
+        authorize: Callable[[], bool],
+        *,
+        wire_event_type: str,
+    ) -> AbstractContextManager[None]:
+        """Fence the final wire send by transaction, event type and live authorization."""
+
+
 def _sender(bots: Mapping[str, AgentBot], room_id: str) -> AgentBot | None:
     router = bots.get(ROUTER_AGENT_NAME)
     if router is not None and router.running and router.client is not None:
@@ -43,7 +54,7 @@ def _sender(bots: Mapping[str, AgentBot], room_id: str) -> AgentBot | None:
     return room_poster(bots, room_id)
 
 
-async def _encrypted_room_or_subscribe(bot: AgentBot, client: MindRoomAsyncClient, room: str) -> nio.MatrixRoom | None:
+async def _encrypted_room_or_subscribe(bot: AgentBot, client: nio.AsyncClient, room: str) -> nio.MatrixRoom | None:
     """Return the synced encrypted room, or request its state for the next attempt."""
     cached = client.rooms.get(room)
     if cached is not None and cached.encrypted:
@@ -54,7 +65,7 @@ async def _encrypted_room_or_subscribe(bot: AgentBot, client: MindRoomAsyncClien
     return None
 
 
-def _recipient_keys_ready(client: MindRoomAsyncClient, owner: str) -> bool:
+def _recipient_keys_ready(client: nio.AsyncClient, owner: str) -> bool:
     # Nio leaves users omitted by a partial HTTP 200 response queued for a later query.
     return (
         (olm := client.olm) is not None
@@ -63,21 +74,20 @@ def _recipient_keys_ready(client: MindRoomAsyncClient, owner: str) -> bool:
     )
 
 
-def _shared_recipient_session(client: MindRoomAsyncClient, room: str, owner: str) -> OutboundGroupSession | None:
+def _shared_recipient_session(client: nio.AsyncClient, room: str, owner: str) -> OutboundGroupSession | None:
     olm = client.olm
     if olm is None or (session := olm.outbound_group_sessions.get(room)) is None or not session.shared:
         return None
     if any(uid not in (client.user_id, owner) for uid, _ in session.users_shared_with):
         return None
-    if any(
-        (owner, peer.id) in session.users_shared_with and not peer.blacklisted
-        for peer in olm.device_store.active_user_devices(owner)
-    ):
-        return session
-    return None
+    shared_owner_devices = {device_id for uid, device_id in session.users_shared_with if uid == owner}
+    eligible_owner_devices = {peer.id for peer in olm.device_store.active_user_devices(owner) if not peer.blacklisted}
+    if not shared_owner_devices or not shared_owner_devices <= eligible_owner_devices:
+        return None
+    return session
 
 
-async def _prepare_recipient_session(client: MindRoomAsyncClient, room: str, owner: str) -> OutboundGroupSession | None:
+async def _prepare_recipient_session(client: nio.AsyncClient, room: str, owner: str) -> OutboundGroupSession | None:
     session = _shared_recipient_session(client, room, owner)
     if session is not None and not session.expired:
         return session
@@ -244,8 +254,13 @@ def _content(record: ReminderRecord, *, via: str) -> dict[str, Any]:
 class ReminderDelivery:
     """Resolve, verify and send to a private DM, never to the source room."""
 
-    def __init__(self, store: ReminderStore) -> None:
+    def __init__(
+        self,
+        store: ReminderStore,
+        send_message: Callable[[nio.AsyncClient, str, dict[str, Any], str], Awaitable[bool]],
+    ) -> None:
         self._store = store
+        self._send_message = send_message
         self._dm_locks: weakref.WeakValueDictionary[tuple[str, str], asyncio.Lock] = weakref.WeakValueDictionary()
         self._account_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
 
@@ -266,7 +281,7 @@ class ReminderDelivery:
                 ),
                 None,
             )
-        if bot is None or not isinstance(client := bot.client, MindRoomAsyncClient) or not client.device_id:
+        if bot is None or not isinstance(client := bot.client, _ScopedSendClient) or not client.device_id:
             return DeliveryError.NO_SENDER
         sender, device, owner = client.user_id, client.device_id, record.user_id
         if pinned is not None and device != record.delivery_device_id:
@@ -319,19 +334,24 @@ class ReminderDelivery:
         assert room is not None
         # m.direct is one read-modify-write per sender, even for different reminder owners.
         async with self._account_locks.setdefault(sender, asyncio.Lock()):
+            if membership == "join":
+                with suppress(ClientError, nio.LocalProtocolError, TimeoutError):
+                    await _mark_direct(client, sender, owner, room)
+                return room
             return room if await _mark_direct(client, sender, owner, room) else None
 
     async def _send_verified(
         self,
         record: ReminderRecord,
         bot: AgentBot,
-        client: MindRoomAsyncClient,
+        client: nio.AsyncClient,
         room: str,
         *,
         sender: str,
         device: str,
         invited: bool,
     ) -> DeliveryError | None:
+        assert isinstance(client, _ScopedSendClient)
         assert record.lease_token is not None
         assert record.lease_expires_at_ms is not None
         expires = record.lease_expires_at_ms
@@ -384,12 +404,5 @@ class ReminderDelivery:
         with client.scoped_room_send(room, tx, allowed, wire_event_type="m.room.encrypted"):
             if not allowed():
                 return DeliveryError.SEND_FAILED
-            result = await send_message_result(
-                client,
-                room,
-                _content(record, via=sender.partition(":")[2]),
-                provenance=TurnOutput(DENY_ALL),
-                operation="reminder_delivery",
-                transaction_id=tx,
-            )
-        return DeliveryError.SEND_FAILED if result is None else None
+            sent = await self._send_message(client, room, _content(record, via=sender.partition(":")[2]), tx)
+        return None if sent else DeliveryError.SEND_FAILED

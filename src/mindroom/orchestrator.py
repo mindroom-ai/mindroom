@@ -17,7 +17,7 @@ from contextlib import (
 from contextvars import Context
 from dataclasses import dataclass, field
 from functools import partial
-from typing import TYPE_CHECKING, NoReturn, cast, overload
+from typing import TYPE_CHECKING, Any, NoReturn, cast, overload
 from uuid import uuid4
 
 import uvicorn
@@ -73,8 +73,10 @@ from mindroom.knowledge.status import reconcile_knowledge_mode_transition_states
 from mindroom.knowledge.watch import KnowledgeSourceWatcher
 from mindroom.knowledge_graph.runtime import KnowledgeGraphRuntime
 from mindroom.listening.service import ListeningService
+from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.health import reset_matrix_sync_health
 from mindroom.matrix.http_receiver import MatrixHttpTarget
+from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.provisioning_heartbeat import run_provisioning_heartbeat
 from mindroom.matrix.room_cleanup import cleanup_all_orphaned_bots
 from mindroom.matrix.users import load_agent_user
@@ -120,6 +122,7 @@ from mindroom.tool_system.plugins import (
     validate_memory_plugins,
 )
 from mindroom.tool_system.skills import clear_skill_cache, default_skill_roots, get_skill_snapshot
+from mindroom.turn_restrictions import DENY_ALL
 from mindroom.workers.runtime import (
     bind_worker_launch_config_source,
     lease_configured_primary_worker_manager,
@@ -211,6 +214,23 @@ _FIRST_SYNC_POLL_SECONDS = 0.05
 
 
 type _PluginWatchCapture = tuple[tuple[Path, ...], dict[Path, dict[Path, int]]]
+
+
+async def _send_reminder_message(
+    client: nio.AsyncClient,
+    room_id: str,
+    content: dict[str, Any],
+    transaction_id: str,
+) -> bool:
+    result = await send_message_result(
+        client,
+        room_id,
+        content,
+        provenance=TurnOutput(DENY_ALL),
+        operation="reminder_delivery",
+        transaction_id=transaction_id,
+    )
+    return result is not None
 
 
 @dataclass(frozen=True)
@@ -543,7 +563,11 @@ class _MultiAgentOrchestrator:
             lambda: self.agent_bots,
             self.agent_reply_memberships,
         )
-        self._reminders = ReminderRuntimeService(ReminderStore(self.runtime_paths), lambda: self.agent_bots)
+        self._reminders = ReminderRuntimeService(
+            ReminderStore(self.runtime_paths),
+            lambda: self.agent_bots,
+            _send_reminder_message,
+        )
         self._services = (
             self._memory_auto_flush,
             self._listening,
