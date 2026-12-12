@@ -18,6 +18,7 @@ __all__ = [
     "SETTLED_STATE",
     "SQLITE_DIALECT",
     "TOOL_JOB_METADATA_COLUMNS",
+    "UNRESOLVED_EDITS_TABLE",
     "SchemaDialect",
     "create_statement",
     "render",
@@ -38,6 +39,20 @@ TOOL_JOB_METADATA_COLUMNS: tuple[tuple[str, str], ...] = (
     ("delegation_id", "TEXT"),
     ("session_id", "TEXT"),
 )
+
+UNRESOLVED_EDITS_TABLE = """
+    CREATE TABLE IF NOT EXISTS unresolved_edits (
+        principal_id TEXT NOT NULL,
+        room_id TEXT NOT NULL,
+        target_event_id TEXT NOT NULL,
+        sender TEXT NOT NULL,
+        edit_event_id {ordered_text} NOT NULL,
+        edit_ts BIGINT NOT NULL,
+        content_json TEXT NOT NULL,
+        event_type TEXT NOT NULL DEFAULT 'm.room.message',
+        PRIMARY KEY (principal_id, room_id, target_event_id, sender, event_type)
+    )
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -352,21 +367,11 @@ _TABLES = (
         content_json TEXT,
         refresh_token BIGINT,
         membership_epoch BIGINT NOT NULL,
+        event_type TEXT NOT NULL DEFAULT 'm.room.message',
         PRIMARY KEY (principal_id, room_id, logical_event_id)
     )
     """,
-    """
-    CREATE TABLE IF NOT EXISTS unresolved_edits (
-        principal_id TEXT NOT NULL,
-        room_id TEXT NOT NULL,
-        target_event_id TEXT NOT NULL,
-        sender TEXT NOT NULL,
-        edit_event_id {ordered_text} NOT NULL,
-        edit_ts BIGINT NOT NULL,
-        content_json TEXT NOT NULL,
-        PRIMARY KEY (principal_id, room_id, target_event_id, sender)
-    )
-    """,
+    UNRESOLVED_EDITS_TABLE,
     """
     CREATE TABLE IF NOT EXISTS room_membership (
         principal_id TEXT NOT NULL,

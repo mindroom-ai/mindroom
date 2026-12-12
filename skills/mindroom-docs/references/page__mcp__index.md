@@ -184,6 +184,8 @@ Before the account is connected, these are the only functions the model sees, so
 When no account is connected, they return a connect link (see [OAuth onboarding in conversation](https://docs.mindroom.chat/oauth-framework/#mindroom-managed-oauth-onboarding-in-conversation)).
 After connecting, `<prefix>_list_tools` returns the server's tools and `<prefix>_call_tool` calls them with that connection's token.
 Once MindRoom has loaded the catalog for that connection, the agent also gets typed `<prefix>_<remote_tool_name>` functions.
+The catalog includes the server's tool annotation hints.
+Use [MCP read-only approval rules](https://docs.mindroom.chat/tool-approval/#mcp-read-only-hints) to make approval decisions based on `readOnlyHint` for servers you trust.
 
 A temporary token refresh failure returns `MCP server '<server_id>' OAuth token refresh failed; retry shortly` and keeps the stored credentials.
 To reset a stuck or revoked connection, see [Reset A Connection](https://docs.mindroom.chat/oauth-framework/#reset-a-connection).
@@ -216,9 +218,30 @@ These variables do not relax the address rules for the MCP connection itself.
 
 ### OAuth Client Registration
 
-With `dynamic_client_registration: true` and no stored client, MindRoom registers a client when the first user connects and reuses it for later users.
+With the defaults (`dynamic_client_registration: true` and `client_registration: auto`), MindRoom prefers Dynamic Client Registration (DCR) when a registration endpoint is available.
+It sets up the client when the first user connects and reuses it for later users.
 With `discovery: auto`, when the authorization server offers no registration endpoint but advertises `client_id_metadata_document_supported`, the client is public (`token_endpoint_auth_method: none`), and `MINDROOM_PUBLIC_URL` is an HTTPS URL on a public DNS hostname, MindRoom uses `<MINDROOM_PUBLIC_URL>/api/oauth/<provider_id>/client-metadata.json` as its client ID instead.
 The authorization server fetches that client ID metadata document when a user connects, so it must be able to reach that URL without signing in.
+
+To require a Client ID Metadata Document (CIMD) even when the server offers DCR:
+
+```yaml
+mcp_servers:
+  inventory:
+    transport: streamable-http
+    url: https://mcp.example.com/mcp
+    auth:
+      type: oauth
+      client_registration: cimd
+```
+
+`cimd` requires `discovery: auto`, `token_endpoint_auth_method: none`, and `dynamic_client_registration: true` (the defaults).
+If the server does not advertise CIMD or you lack a public HTTPS URL, setup fails without attempting DCR.
+Use `client_registration: dcr` to require a registration endpoint and never fall back to CIMD.
+Switching from `auto` to `cimd` or `dcr` replaces an incompatible automatically registered client on the next OAuth setup; users of the old client must reconnect.
+Switching back from `cimd` to `auto` keeps the stored CIMD client if the token endpoint is unchanged, even when the server offers DCR.
+Operator-configured clients take precedence in every mode.
+
 See [Built-In Providers](https://docs.mindroom.chat/oauth-framework/#built-in-providers) for when a dynamically registered client works from a hosted address.
 If discovery later resolves a different token endpoint, or `MINDROOM_PUBLIC_URL` or `MINDROOM_PORT` moves the callback to another `localhost` port or to an HTTPS address a dynamically registered client can serve, MindRoom registers a new client and logs `oauth_dynamic_client_reregistered`, and users connected through the old client must reconnect.
 With dynamic registration disabled, or when the new server offers no registration endpoint and MindRoom cannot use a client ID metadata document, connecting fails instead.
@@ -245,6 +268,7 @@ See [Provider And Credential Service Rules](https://docs.mindroom.chat/oauth-fra
 | `token_url` | string | `null` | Token endpoint; required for `manual` |
 | `registration_url` | string | `null` | Dynamic client registration endpoint |
 | `dynamic_client_registration` | bool | `true` | Obtain a client automatically, by dynamic registration or client ID metadata document |
+| `client_registration` | string | `auto` | `auto` prefers DCR and falls back to CIMD only without a registration endpoint; `dcr` or `cimd` requires that method |
 | `token_endpoint_auth_method` | string | `none` | `none`, `client_secret_post`, or `client_secret_basic` |
 | `pkce_code_challenge_method` | string | `S256` | `S256`, or `null` to disable PKCE |
 | `scopes` | list[string] | `[]` | Requested OAuth scopes |

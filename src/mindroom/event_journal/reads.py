@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
 from mindroom.matrix_identifiers import has_agent_username
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.tool_system.events import tool_markers_in_text
@@ -53,7 +54,7 @@ __all__ = [
 
 _PAGE_COLUMNS = """
     logical_event_id, room_id, thread_id, sender, created_ts,
-    revision_event_id, revision_ts, content_json, refresh_token, membership_epoch
+    revision_event_id, revision_ts, content_json, refresh_token, membership_epoch, event_type
 """
 # Order and stored size only, so a page is sized before any content is loaded.
 # Both backends read a text value's byte length without loading the value;
@@ -76,9 +77,10 @@ PAGE_CONTENT_BUDGET_BYTES = 16 * 1024 * 1024
 # walked before the Tuwunel fork served recursive relations whole and in order
 # (v1.9.4-mindroom.17) back the ordinary edits that older paging dropped.
 #
-# The room walk has been version 1 since walks had versions.
-_THREAD_WALK_VERSION = 2
-_ROOM_WALK_VERSION = 1
+# Native poll starts are visible history. Walk rooms and threads again once
+# so markers from walks that skipped polls cannot certify complete context.
+_THREAD_WALK_VERSION = 3
+_ROOM_WALK_VERSION = 2
 
 # What the loaded rows of one page may decode to, estimated before decoding.
 # Prose decodes to about its stored size, but every JSON value becomes a Python
@@ -129,6 +131,10 @@ _ROOM_CURSOR_CLAUSE = " AND (created_ts, logical_event_id) > (?, ?)"
 _ROOM_UNTIL_CLAUSE = " AND created_ts <= ?"
 
 
+def _excluded_event_types_clause(event_types: tuple[str, ...]) -> str:
+    return f" AND event_type NOT IN ({', '.join('?' for _ in event_types)})" if event_types else ""
+
+
 def visible_ai_run_id(
     transaction: Transaction,
     principal_id: str,
@@ -157,6 +163,7 @@ def read_conversation(
     thread_id: str | None,
     limit: int,
     before: ConversationCursor | None = None,
+    exclude_event_types: tuple[str, ...] = (),
 ) -> ConversationPage:
     """Return one bounded page of a conversation, oldest first.
 
@@ -183,6 +190,7 @@ def read_conversation(
         thread_id=thread_id,
         limit=limit,
         before=before,
+        exclude_event_types=exclude_event_types,
     )
     kept = _rows_within_content_budget(sizes)
     rows = _load_rows(transaction, principal_id, room_id=room_id, sized=sizes[:kept])
@@ -219,6 +227,7 @@ def read_room_after(
     after: ConversationCursor | None,
     limit: int,
     until_ts: int | None = None,
+    exclude_event_types: tuple[str, ...] = (),
 ) -> RoomPage:
     """Return what a room holds after a cursor, every thread and the room level together, oldest first.
 
@@ -226,6 +235,7 @@ def read_room_after(
     ``until_ts`` leaves out messages stamped later, such as one whose sender's
     clock runs ahead; ``None`` reads up to the room's newest. ``more`` says
     whether messages follow the page's rows, past its limit or its budgets.
+    Excluded event types do not count toward ``limit`` or ``more``.
     The page is bounded by ``limit`` and by the same content budgets as
     ``read_conversation``, so a caller continues from ``last_cursor``. A thread
     root has no thread relation of its own and is stored at the room level, so
@@ -247,6 +257,7 @@ def read_room_after(
     if until_ts is not None:
         cursor_clause += _ROOM_UNTIL_CLAUSE
         cursor_params = (*cursor_params, until_ts)
+    cursor_clause += _excluded_event_types_clause(exclude_event_types)
     # One row past the limit says whether more follow.
     sizes = tuple(
         transaction.fetchall(
@@ -256,7 +267,7 @@ def read_room_after(
             ORDER BY created_ts, logical_event_id
             LIMIT ?
             """,  # noqa: S608 - a fixed column list and a fixed clause, not input
-            (principal_id, room_id, *cursor_params, limit + 1),
+            (principal_id, room_id, *cursor_params, *exclude_event_types, limit + 1),
         ),
     )
     kept = _rows_within_content_budget(sizes[:limit])
@@ -285,16 +296,23 @@ def read_room_after(
     )
 
 
-def latest_room_cursor(transaction: Transaction, principal_id: str, *, room_id: str) -> ConversationCursor | None:
-    """Return the position of a room's newest visible message, or nothing if it has none."""
+def latest_room_cursor(
+    transaction: Transaction,
+    principal_id: str,
+    *,
+    room_id: str,
+    exclude_event_types: tuple[str, ...] = (),
+) -> ConversationCursor | None:
+    """Return the position of a room's newest visible message of a non-excluded type."""
+    exclude_clause = _excluded_event_types_clause(exclude_event_types)
     row = transaction.fetchone(
-        """
+        f"""
         SELECT created_ts, logical_event_id FROM visible_messages
-        WHERE principal_id = ? AND room_id = ?
+        WHERE principal_id = ? AND room_id = ?{exclude_clause}
         ORDER BY created_ts DESC, logical_event_id DESC
         LIMIT 1
-        """,
-        (principal_id, room_id),
+        """,  # noqa: S608 - generated placeholders, values still bound
+        (principal_id, room_id, *exclude_event_types),
     )
     if row is None:
         return None
@@ -487,6 +505,7 @@ def _page_rows(
     thread_id: str | None,
     limit: int,
     before: ConversationCursor | None,
+    exclude_event_types: tuple[str, ...],
 ) -> tuple[Row, ...]:
     """Return the order and stored size of one page's rows, newest first.
 
@@ -497,6 +516,8 @@ def _page_rows(
     """
     cursor_clause = "" if before is None else _CONVERSATION_CURSOR_CLAUSE
     cursor_params: tuple[object, ...] = () if before is None else (before.created_ts, before.logical_event_id)
+    cursor_clause += _excluded_event_types_clause(exclude_event_types)
+    cursor_params += exclude_event_types
     rows = list(
         transaction.fetchall(
             f"""
@@ -590,7 +611,7 @@ def later_message_exists(
     excluded_senders: frozenset[str],
     whole_room: bool = False,
 ) -> bool:
-    """Return whether a message from someone outside ``excluded_senders`` came after these sources in one conversation.
+    """Return whether a non-poll message from someone outside ``excluded_senders`` came after these sources.
 
     A source no longer visible counts as nothing coming after it. With
     ``whole_room``, the room is one conversation, so a message in any of its
@@ -600,12 +621,13 @@ def later_message_exists(
     excluded = ", ".join("?" for _ in excluded_senders) or "NULL"
     thread_clause = "" if whole_room else "AND later.thread_id = ?"
     thread_params = () if whole_room else (encode_thread_id(thread_id),)
+    non_poll_clause = _excluded_event_types_clause(POLL_START_EVENT_TYPES)
     row = transaction.fetchone(
         f"""
         SELECT 1 AS present FROM visible_messages AS later
         WHERE later.principal_id = ? AND later.room_id = ? {thread_clause}
           AND later.logical_event_id NOT IN ({placeholders})
-          AND later.sender NOT IN ({excluded})
+          AND later.sender NOT IN ({excluded}){non_poll_clause}
           AND later.created_ts > (
             SELECT MAX(source.created_ts) FROM visible_messages AS source
             WHERE source.principal_id = later.principal_id AND source.room_id = later.room_id
@@ -619,6 +641,7 @@ def later_message_exists(
             *thread_params,
             *source_event_ids,
             *excluded_senders,
+            *POLL_START_EVENT_TYPES,
             *source_event_ids,
         ),
     )
@@ -953,7 +976,7 @@ def revoke_room_hydration(transaction: Transaction, principal_id: str, *, room_i
 
 def _visible_message(row: Row) -> VisibleMessage:
     content = decode_content(row["content_json"])
-    if has_agent_username(row["sender"]):
+    if row["event_type"] == "m.room.message" and has_agent_username(row["sender"]):
         # A row stored by the release before tool markers left the text holds an upgraded agent's reply without them.
         content = tool_markers_in_text(content)
     return VisibleMessage(
@@ -965,6 +988,7 @@ def _visible_message(row: Row) -> VisibleMessage:
         revision_event_id=row["revision_event_id"],
         revision_ts=int(row["revision_ts"]),
         content=content,
+        event_type=row["event_type"],
     )
 
 

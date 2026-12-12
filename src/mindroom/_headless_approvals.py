@@ -90,6 +90,8 @@ class InlineApprovals:
                     agent,
                     toolkit_approval_alias(self.config, self.tools, toolkit, name),
                     default_timeout_seconds=timeout,
+                    requester_id=state.run.user_id,
+                    toolkit_name=toolkit,
                 )
                 timeout = min(timeout, rule_timeout) if self.timeout is not None else rule_timeout
         except Exception:

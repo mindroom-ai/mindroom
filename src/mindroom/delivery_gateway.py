@@ -836,6 +836,10 @@ class DeliveryGateway:
         if not isinstance(content, dict):
             msg = f"Matrix returned delivered event {event_id!r} without content"
             raise _DeliveryObservationError(msg)
+        event_type = source.get("type")
+        if not isinstance(event_type, str):
+            msg = f"Matrix returned delivered event {event_id!r} without an event type"
+            raise _DeliveryObservationError(msg)
         # This account sent the event, and the projection holds its replies with their tool markers in their text.
         content = tool_markers_in_text(content)
         return ProjectedEvent(
@@ -848,6 +852,7 @@ class DeliveryGateway:
             content=content,
             replaces_event_id=replacement_target(content),
             redacts_event_id=None,
+            event_type=event_type,
         )
 
     async def _observe_delivered(self, claimed: MatrixDelivery, event_id: str) -> tuple[ProjectedEvent, ...]:

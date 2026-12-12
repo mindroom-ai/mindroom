@@ -22,6 +22,7 @@ __all__ = [
     "FrozenContent",
     "OutboundProvenance",
     "TurnOutput",
+    "read_acting_requester",
     "stamped",
 ]
 
@@ -44,6 +45,12 @@ UNRESTRICTED_OUTPUT = TurnOutput(UNRESTRICTED)
 
 type OutboundProvenance = TurnOutput | TurnSource
 FrozenContent = NewType("FrozenContent", dict[str, Any])
+
+
+def read_acting_requester(content: Mapping[str, object]) -> str | None:
+    """Read the claimed requester; the caller must establish trust in the event's sender."""
+    requester = content.get(ACTING_REQUESTER_KEY)
+    return requester if isinstance(requester, str) else None
 
 
 def stamped(

@@ -10,7 +10,7 @@ import pytest
 
 import mindroom.tool_system.plugins as plugins_module
 import mindroom.tools  # noqa: F401
-from mindroom.approval.tool_approval import _matching_tool_approval_rule, tool_may_require_approval
+from mindroom.approval.tool_approval import evaluate_tool_approval, tool_may_require_approval
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
@@ -466,7 +466,8 @@ def test_a_call_adapts_only_its_granted_function(tmp_path: Path, monkeypatch: py
     )
 
 
-def test_background_approval_overlay_never_preapproves_system_mutation() -> None:
+@pytest.mark.asyncio
+async def test_background_approval_overlay_never_preapproves_system_mutation(tmp_path: Path) -> None:
     """Wildcard automation preapproval excludes system-mutating toolkit owners."""
     config = Config.model_validate(
         {
@@ -487,12 +488,11 @@ def test_background_approval_overlay_never_preapproves_system_mutation() -> None
         never_preapprove_toolkits=frozenset({"claude_agent", "config_manager", "scheduler"}),
     )
 
-    read_rule = _matching_tool_approval_rule(resolved, "read_url")
-    update_rule = _matching_tool_approval_rule(resolved, "update_config")
-    assert read_rule is not None
-    assert update_rule is not None
-    assert read_rule.action == "auto_approve"
-    assert update_rule.action == "require_approval"
+    paths = test_runtime_paths(tmp_path)
+    read_requires_approval, _ = await evaluate_tool_approval(resolved, paths, "read_url", {}, "general", None)
+    update_requires_approval, _ = await evaluate_tool_approval(resolved, paths, "update_config", {}, "general", None)
+    assert not read_requires_approval
+    assert update_requires_approval
 
 
 def test_background_approval_overlay_keeps_colliding_owner_gated() -> None:

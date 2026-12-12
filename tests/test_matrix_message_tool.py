@@ -39,6 +39,7 @@ from mindroom.interactive import parse_and_format_interactive
 from mindroom.matrix.client_delivery import build_edit_event_content
 from mindroom.matrix.client_visible_messages import trusted_visible_sender_ids
 from mindroom.matrix.conversation_hydration import HYDRATED_PROMPT_WINDOW_MESSAGES
+from mindroom.matrix.event_types import VISIBLE_MESSAGE_EVENT_TYPES
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.matrix.provenance import TurnOutput, stamped
 from mindroom.matrix.state import MatrixState
@@ -1803,7 +1804,7 @@ async def test_matrix_message_read_room_happy_path() -> None:
         ctx.room_id,
         limit=5,
         direction=nio.MessageDirection.back,
-        message_filter={"types": ["m.room.message", "m.room.encrypted"]},
+        message_filter={"types": [*VISIBLE_MESSAGE_EVENT_TYPES, "m.room.encrypted"]},
     )
 
 
@@ -2142,7 +2143,7 @@ async def test_matrix_message_read_room_sentinel_uses_room_timeline() -> None:
         ctx.room_id,
         limit=5,
         direction=nio.MessageDirection.back,
-        message_filter={"types": ["m.room.message", "m.room.encrypted"]},
+        message_filter={"types": [*VISIBLE_MESSAGE_EVENT_TYPES, "m.room.encrypted"]},
     )
     ctx.conversation_reader.read_strict.assert_not_awaited()
 

@@ -271,6 +271,7 @@ class ConversationReadView(_HydrationMarkerView):
         thread_id: str | None,
         limit: int,
         before: ConversationCursor | None = None,
+        exclude_event_types: tuple[str, ...] = (),
     ) -> ConversationPage:
         """Return one bounded page of a conversation."""
         return await self._read(
@@ -279,6 +280,7 @@ class ConversationReadView(_HydrationMarkerView):
             thread_id=thread_id,
             limit=limit,
             before=before,
+            exclude_event_types=exclude_event_types,
         )
 
     async def read_room_after(
@@ -288,13 +290,26 @@ class ConversationReadView(_HydrationMarkerView):
         after: ConversationCursor | None,
         limit: int,
         until_ts: int | None = None,
+        exclude_event_types: tuple[str, ...] = (),
     ) -> RoomPage:
         """Return one bounded page of a whole room after a cursor, oldest first, stamped no later than ``until_ts``."""
-        return await self._read(reads.read_room_after, room_id=room_id, after=after, limit=limit, until_ts=until_ts)
+        return await self._read(
+            reads.read_room_after,
+            room_id=room_id,
+            after=after,
+            limit=limit,
+            until_ts=until_ts,
+            exclude_event_types=exclude_event_types,
+        )
 
-    async def latest_room_cursor(self, *, room_id: str) -> ConversationCursor | None:
-        """Return the position of a room's newest visible message, or nothing."""
-        return await self._read(reads.latest_room_cursor, room_id=room_id)
+    async def latest_room_cursor(
+        self,
+        *,
+        room_id: str,
+        exclude_event_types: tuple[str, ...] = (),
+    ) -> ConversationCursor | None:
+        """Return the position of a room's newest visible message of a non-excluded type."""
+        return await self._read(reads.latest_room_cursor, room_id=room_id, exclude_event_types=exclude_event_types)
 
     async def room_thread_activity(
         self,
@@ -457,6 +472,7 @@ class HydrationView(_MembershipEpochView, _HydrationMarkerView):
         revision_event_id: str,
         revision_ts: int,
         revision_sender: str,
+        revision_event_type: str = "m.room.message",
         revision_transaction_id: str | None = None,
         content: Mapping[str, object],
     ) -> int | None:
@@ -465,6 +481,7 @@ class HydrationView(_MembershipEpochView, _HydrationMarkerView):
             projection.install_refetched_revision,
             request,
             revision_event_id=revision_event_id,
+            revision_event_type=revision_event_type,
             revision_ts=revision_ts,
             revision_sender=revision_sender,
             revision_transaction_id=revision_transaction_id,

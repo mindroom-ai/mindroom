@@ -26,6 +26,8 @@ from mindroom.config.main import Config
 from mindroom.custom_tools.thread_move import ThreadMoveTools
 from mindroom.custom_tools.thread_resolution import ThreadResolutionTools
 from mindroom.custom_tools.thread_tags import ThreadTagsTools
+from mindroom.matrix.event_types import STABLE_POLL_START_TYPE, UNSTABLE_POLL_START_TYPE
+from mindroom.matrix.polls import PollAnswer, PollStart, build_poll_start_content
 from mindroom.message_target import MessageTarget
 from mindroom.thread_tags import (
     RESOLVED_THREAD_TAG,
@@ -587,16 +589,24 @@ async def test_resolve_thread_leaves_other_state_alone(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_standalone_room_message_resolves_for_resolution_and_tags_not_thread_move(tmp_path: Path) -> None:
-    """A relation-free room message with no replies resolves for resolution/tags but stays strict for thread_move."""
+@pytest.mark.parametrize("event_type", ["m.room.message", STABLE_POLL_START_TYPE, UNSTABLE_POLL_START_TYPE])
+async def test_standalone_root_can_be_resolved_and_tagged(tmp_path: Path, event_type: str) -> None:
+    """Relation-free messages and polls can be resolved or tagged without replies."""
     standalone_id = "$standalone:localhost"
     state_event_id = "$topic:localhost"
     encrypted_id = "$undecrypted:localhost"
+    content = (
+        {"msgtype": "m.text", "body": "hi"}
+        if event_type == "m.room.message"
+        else build_poll_start_content(
+            PollStart("Lunch?", (PollAnswer("a", "Pizza"), PollAnswer("b", "Tacos")), event_type=event_type),
+        )
+    )
     events = {
         standalone_id: {
             "event_id": standalone_id,
-            "type": "m.room.message",
-            "content": {"msgtype": "m.text", "body": "hi"},
+            "type": event_type,
+            "content": content,
         },
         state_event_id: {
             "event_id": state_event_id,

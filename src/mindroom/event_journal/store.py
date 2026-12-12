@@ -184,7 +184,7 @@ class PrincipalStore(
         excluded_senders: frozenset[str],
         whole_room: bool = False,
     ) -> bool:
-        """Return whether someone outside ``excluded_senders`` wrote in the conversation after these sources."""
+        """Return whether someone outside ``excluded_senders`` posted a non-poll message after these sources."""
         return await self._read(
             reads.later_message_exists,
             room_id=room_id,

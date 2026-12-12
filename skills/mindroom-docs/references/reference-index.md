@@ -71,6 +71,7 @@ Generated from `docs/` via `.github/scripts/generate_skill_references.py`.
 | Tools > Tool Catalog | Media & Content | `tools/media-and-content.md` | `tools/media-and-content/index.md` | `page__tools__media-and-content__index.md` |
 | Tools > Tool Catalog | Matrix & Threads | `tools/matrix-and-attachments.md` | `tools/matrix-and-attachments/index.md` | `page__tools__matrix-and-attachments__index.md` |
 | Tools > Tool Catalog | Matrix Message Tool | `tools/matrix-message.md` | `tools/matrix-message/index.md` | `page__tools__matrix-message__index.md` |
+| Tools > Tool Catalog | Matrix Polls | `tools/polls.md` | `tools/polls/index.md` | `page__tools__polls__index.md` |
 | Tools > Tool Catalog | Chat UI Actions | `tools/chat-ui.md` | `tools/chat-ui/index.md` | `page__tools__chat-ui__index.md` |
 | Tools > Tool Catalog | Messaging & Social | `tools/messaging-and-social.md` | `tools/messaging-and-social/index.md` | `page__tools__messaging-and-social__index.md` |
 | Tools > Tool Catalog | Project Management | `tools/project-management.md` | `tools/project-management/index.md` | `page__tools__project-management__index.md` |

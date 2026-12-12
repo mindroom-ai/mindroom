@@ -3160,7 +3160,7 @@ async def test_approval_collaborators_read_live_config_after_hot_reload(tmp_path
     def resolve_approver(config: object, *_args: object) -> None:
         assert config is reloaded
 
-    async def evaluate_policy(config: object, *_args: object) -> tuple[bool, float]:
+    async def evaluate_policy(config: object, *_args: object, **_kwargs: object) -> tuple[bool, float]:
         assert config is reloaded
         return False, 60.0
 
@@ -3291,7 +3291,13 @@ async def test_mixed_pause_plan_publishes_only_human_gated_calls(tmp_path: Path)
     automatic = ToolExecution(tool_call_id="call-auto", tool_name="conditional_read", tool_args={})
     gated = ToolExecution(tool_call_id="call-gated", tool_name="conditional_write", tool_args={})
 
-    async def evaluate(_config: object, _paths: object, tool_name: str, *_args: object) -> tuple[bool, float]:
+    async def evaluate(
+        _config: object,
+        _paths: object,
+        tool_name: str,
+        *_args: object,
+        **_kwargs: object,
+    ) -> tuple[bool, float]:
         return tool_name == "conditional_write", 60.0
 
     with (
@@ -4705,7 +4711,13 @@ async def test_chained_pause_persists_and_publishes_only_human_gated_calls(
     retry_sources = Mock()
     runner = replace_response_runner_deps(bot, retry_approval_sources=retry_sources)
 
-    async def evaluate(_config: object, _paths: object, tool_name: str, *_args: object) -> tuple[bool, float]:
+    async def evaluate(
+        _config: object,
+        _paths: object,
+        tool_name: str,
+        *_args: object,
+        **_kwargs: object,
+    ) -> tuple[bool, float]:
         return tool_name in gated_tools, 60.0
 
     target = _target(thread_id="$thread")

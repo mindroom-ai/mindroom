@@ -35,8 +35,10 @@ from mindroom.matrix.client_delivery import (
     send_message_result,
 )
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+from mindroom.matrix.event_types import STABLE_POLL_START_TYPE, UNSTABLE_POLL_START_TYPE
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.matrix.mentions import format_message_with_mentions
+from mindroom.matrix.polls import PollAnswer, PollStart, build_poll_start_content
 from mindroom.matrix.provenance import stamped
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.state import MatrixState
@@ -49,6 +51,7 @@ from mindroom.matrix_content_keys import (
     STREAM_STATUS_PENDING,
     STREAM_STATUS_STREAMING,
     TOOL_TRACE_CONTENT_KEY,
+    UNREADABLE_EDIT_NOTICE,
 )
 from mindroom.message_target import MessageTarget
 from mindroom.reactive_triggers.matching import is_reactive_trigger_event_content
@@ -934,6 +937,62 @@ def _real_sends(move: _Move) -> tuple[AsyncMock, AsyncMock]:
     room_send = AsyncMock(side_effect=lambda **_kwargs: nio.RoomSendResponse(next(event_ids), TARGET_ROOM_ID))
     move.context.client.room_send = room_send
     return room_send, AsyncMock(wraps=send_message_result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("index", "event_type"),
+    [(0, UNSTABLE_POLL_START_TYPE), (1, STABLE_POLL_START_TYPE)],
+    ids=["root", "reply"],
+)
+async def test_move_thread_sends_poll_definition_as_valid_text(tmp_path: Path, index: int, event_type: str) -> None:
+    """Poll starts survive as non-votable text at either position, even without a fallback body."""
+    move = _move(tmp_path)
+    history = _thread(move)[:2]
+    draft = PollStart("Lunch?", (PollAnswer("a", "Pizza"), PollAnswer("b", "Tacos")), event_type=event_type)
+    content = build_poll_start_content(draft)
+    if index == 1:
+        content = {"m.poll": content["m.poll"]}
+    else:
+        content["body"] = f"{content['body']}\n\n{UNREADABLE_EDIT_NOTICE}"
+    event_id = history[index].event_id
+    history[index] = ResolvedVisibleMessage.from_message_data(
+        {"sender": move.ids["general"], "timestamp": index, "event_id": event_id, "content": content},
+        thread_id=ROOT_ID,
+        latest_event_id=event_id,
+        event_type=event_type,
+    )
+    assert 'call polls(action="get", event_id=' in history[index].body
+    room_send, send = _real_sends(move)
+    with _matrix(move, history, send=send) as mocks:
+        payload = await _run()
+
+    assert payload["status"] == "ok"
+    assert payload["copied"] == 2
+    assert payload["thread_id"] == "$copy0:localhost"
+    sent = room_send.await_args_list[index].kwargs
+    assert sent["message_type"] == "m.room.message"
+    copied = sent["content"]
+    event = nio.Event.parse_event(
+        {
+            "type": sent["message_type"],
+            "event_id": f"$copy{index}:localhost",
+            "sender": move.ids["general"],
+            "origin_server_ts": 20,
+            "content": copied,
+        },
+    )
+    assert isinstance(event, nio.RoomMessageText)
+    snapshot = "[poll, disclosed, choose up to 1]\nLunch?\n1. Pizza (ID: a)\n2. Tacos (ID: b)"
+    if index == 0:
+        snapshot += f"\n\n{UNREADABLE_EDIT_NOTICE}"
+    assert event.body == snapshot
+    assert "m.poll" not in copied
+    assert UNSTABLE_POLL_START_TYPE not in copied
+    assert copied["m.mentions"] == {}
+    assert copied[SKIP_MENTIONS_KEY] is True
+    assert copied.get("m.relates_to", {}).get("event_id") == ("$copy0:localhost" if index else None)
+    mocks.set_tag.assert_awaited_once()
 
 
 @pytest.mark.asyncio

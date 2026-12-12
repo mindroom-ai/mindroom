@@ -45,6 +45,7 @@ from mindroom.hooks.sender import send_hook_message
 from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
+from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
 from mindroom.matrix.large_messages import prepare_large_message
 from mindroom.matrix.provenance import stamped
 from mindroom.matrix_content_keys import TODO_POKE_CONTENT_KEY
@@ -931,7 +932,13 @@ async def test_thread_activity_uses_only_admitted_human_messages(tmp_path: Path)
     assert await coordinator._thread_activity_query("secret", "!room:localhost", "$thread", "$poke", 0) == (
         ThreadHumanActivity((3, "$human"), (2, "$poke"))
     )
-    reader.read.assert_awaited_once_with(room_id="!room:localhost", thread_id="$thread", limit=50, before=None)
+    reader.read.assert_awaited_once_with(
+        room_id="!room:localhost",
+        thread_id="$thread",
+        limit=50,
+        before=None,
+        exclude_event_types=POLL_START_EVENT_TYPES,
+    )
     reader.read_strict.assert_not_awaited()
     agent_bot.client.joined_rooms.assert_not_awaited()
     agent_bot.client.room_get_state.assert_not_awaited()
@@ -975,7 +982,7 @@ async def test_thread_activity_pages_past_bots_to_the_delivery_boundary(tmp_path
         ThreadHumanActivity((human.created_ts, "$human"), (poke.created_ts, "$poke"))
     )
     assert reader.read.await_args_list == [
-        call(room_id=room, thread_id=thread, limit=50, before=before)
+        call(room_id=room, thread_id=thread, limit=50, before=before, exclude_event_types=POLL_START_EVENT_TYPES)
         for before in (None, newest.next_cursor, refresh_only.next_cursor, middle.next_cursor, human_page.next_cursor)
     ]
     reader.read_strict.assert_not_awaited()
@@ -1030,7 +1037,8 @@ async def test_first_poke_waits_for_human_reply_behind_bot_messages(tmp_path: Pa
 
     assert await _scan_todo_pokes(policy, deps) == 0
     assert reader.read.await_args_list == [
-        call(room_id=room_id, thread_id=thread_id, limit=50, before=cursor) for cursor in (None, before)
+        call(room_id=room_id, thread_id=thread_id, limit=50, before=cursor, exclude_event_types=POLL_START_EVENT_TYPES)
+        for cursor in (None, before)
     ]
     sender.assert_not_awaited()
     now = human_at + timedelta(seconds=policy.quiet_seconds)

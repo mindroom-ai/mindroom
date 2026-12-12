@@ -145,6 +145,7 @@ The built-in usage instructions that `daytona`, `gmail`, `google_calendar`, and 
 - [Media & Content](media-and-content.md) - Media processing, brand/media retrieval, and Spotify.
 - [Matrix & Attachments](matrix-and-attachments.md) - Matrix-native messaging and voice messages, thread tags, resolution, snoozing, moves, summaries, stopping other agents' replies, model overrides, low-level Matrix API access, a personal agent reading Matrix as its owner, and attachment-aware workflows.
 - [Matrix Message Tool](matrix-message.md) - Send, read, edit, and react to messages with `matrix_message`.
+- [Matrix Polls](polls.md) - Create, read, edit, and close native Matrix polls.
 - [Agent Chat UI Actions](chat-ui.md) - Bounded requests to reveal an agent computer, open Settings, open Members, or show an [interactive canvas](../canvases.md) in MindRoom Chat.
 - [Messaging & Social](messaging-and-social.md) - Email, chat, and social/community integrations.
 - [Project Management](project-management.md) - Git hosting, issue trackers, docs platforms, per-thread work plans, and task managers.

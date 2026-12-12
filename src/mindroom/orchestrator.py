@@ -18,7 +18,7 @@ from contextvars import Context
 from dataclasses import dataclass, field
 from functools import partial
 from itertools import batched
-from typing import TYPE_CHECKING, NoReturn, cast, overload
+from typing import TYPE_CHECKING, Any, NoReturn, cast, overload
 from uuid import uuid4
 
 import uvicorn
@@ -78,8 +78,10 @@ from mindroom.knowledge.status import reconcile_knowledge_mode_transition_states
 from mindroom.knowledge.watch import KnowledgeSourceWatcher
 from mindroom.knowledge_graph.runtime import KnowledgeGraphRuntime
 from mindroom.listening.service import ListeningService
+from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.health import reset_matrix_sync_health
 from mindroom.matrix.http_receiver import MatrixHttpTarget
+from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.provisioning_heartbeat import run_provisioning_heartbeat
 from mindroom.matrix.room_cleanup import cleanup_all_orphaned_bots
 from mindroom.matrix.users import load_agent_user
@@ -127,6 +129,7 @@ from mindroom.tool_system.plugins import (
     validate_memory_plugins,
 )
 from mindroom.tool_system.skills import clear_skill_cache, default_skill_roots, get_skill_snapshot
+from mindroom.turn_restrictions import DENY_ALL
 from mindroom.workers.runtime import (
     bind_worker_launch_config_source,
     lease_configured_primary_worker_manager,
@@ -177,6 +180,8 @@ from .orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
 from .orchestration.turn_recovery import TurnJournalRecovery
 from .orchestration.workflow_runtime import WorkflowRuntimeLifecycle, build_workflow_runtime
 from .reactive_triggers.service import ReactiveTriggerService
+from .reminders.runtime import ReminderRuntimeService
+from .reminders.store import ReminderStore
 from .room_steward import http_room_steward, membership_observers, room_poster, room_steward
 from .steward_duties import reconcile_held_room_states, runs_room_hooks
 from .thread_export.workspace_sync import WorkspaceThreadExportDeps, WorkspaceThreadExportRunner
@@ -216,6 +221,23 @@ _FIRST_SYNC_POLL_SECONDS = 0.05
 
 
 type _PluginWatchCapture = tuple[tuple[Path, ...], dict[Path, dict[Path, int]]]
+
+
+async def _send_reminder_message(
+    client: nio.AsyncClient,
+    room_id: str,
+    content: dict[str, Any],
+    transaction_id: str,
+) -> bool:
+    result = await send_message_result(
+        client,
+        room_id,
+        content,
+        provenance=TurnOutput(DENY_ALL),
+        operation="reminder_delivery",
+        transaction_id=transaction_id,
+    )
+    return result is not None
 
 
 @dataclass(frozen=True)
@@ -354,6 +376,7 @@ class _MultiAgentOrchestrator:
     _idle_compaction: IdleCompactionService = field(init=False, repr=False)
     _memory_auto_flush: MemoryAutoFlushService = field(init=False, repr=False)
     _listening: ListeningService = field(init=False, repr=False)
+    _reminders: ReminderRuntimeService = field(init=False, repr=False)
     # Services whose lifecycle follows the active config, in start order; they stop in reverse.
     _services: tuple[RuntimeService, ...] = field(init=False, repr=False)
     _skill_reviews: SkillReviewRunner = field(init=False, repr=False)
@@ -549,6 +572,11 @@ class _MultiAgentOrchestrator:
             lambda: self.agent_bots,
             self.agent_reply_memberships,
         )
+        self._reminders = ReminderRuntimeService(
+            ReminderStore(self.runtime_paths),
+            lambda: self.agent_bots,
+            _send_reminder_message,
+        )
         self._services = (
             self._memory_auto_flush,
             self._listening,
@@ -557,6 +585,7 @@ class _MultiAgentOrchestrator:
             self._todo_poke_runtime,
             self.thread_snooze,
             self.thread_auto_reopen,
+            self._reminders,
             self.reactive_triggers,
             self._external_trigger_heartbeat,
             self._automations,
@@ -591,6 +620,7 @@ class _MultiAgentOrchestrator:
             refresh_agent_reply_memberships=lambda: self.refresh_agent_reply_memberships(),
             reconcile_room_states=lambda: reconcile_held_room_states(self),
             publication_allowed=lambda: not self.response_admission_gate.closed,
+            excluded_unmanaged_room_ids=self._reminders.dm_room_ids,
         )
         self.config_reload = ConfigReloadLifecycle(
             runtime_paths=self.runtime_paths,
@@ -681,6 +711,11 @@ class _MultiAgentOrchestrator:
     def budgets(self) -> BudgetMonitor:
         """Return the orchestrator-owned monitor of per-user spending budgets."""
         return self._budgets
+
+    @property
+    def reminders(self) -> ReminderRuntimeService:
+        """Return the orchestrator-owned reminder scheduler."""
+        return self._reminders
 
     def running_entity_names(self) -> frozenset[str]:
         """Return the entities whose current bot generation is running."""
@@ -1411,6 +1446,8 @@ class _MultiAgentOrchestrator:
                 self.config_reload.startup_published(config)
                 if not self._stopping:
                     bind_tool_approval_decisions(self)
+                    # Room reconciliation may retry indefinitely; delivery only needs the live fleet.
+                    await self._reminders.sync(self.config)
                 maintenance_bots = self._running_bots_for_entities(self.agent_bots)
                 self._startup_maintenance.start(
                     maintenance_bots,
@@ -1871,6 +1908,7 @@ class _MultiAgentOrchestrator:
             call_transcripts=self._call_transcripts_runtime.service,
             agent_call_room=self._call_transcripts_runtime.agent_call_room,
             reactive_triggers=self.reactive_triggers,
+            reminders=self._reminders,
             owner_client=lambda: self.running_entity_client(ROUTER_AGENT_NAME),
             activity_store=None if self._activity is None else self._activity.store,
             redacted_event_ids=self._audit_redactions,

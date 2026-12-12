@@ -218,6 +218,7 @@ _.validate_match  # unused method (src/mindroom/config/approval.py)
 _.validate_agents  # unused method (src/mindroom/config/approval.py)
 _.validate_arguments  # unused method (src/mindroom/config/approval.py)
 _.validate_script  # unused method (src/mindroom/config/approval.py)
+_.reject_non_bool_mcp_read_only  # Pydantic field validator (src/mindroom/config/approval.py)
 _.reject_bool_timeout_days  # unused method (src/mindroom/config/approval.py)
 _.validate_threshold_choice  # unused method (src/mindroom/config/models.py)
 _.validate_lazy_flags  # unused method (src/mindroom/config/models.py)
@@ -259,6 +260,7 @@ _.query_room_state_snapshot  # hook and memory plugins read several state types 
 _.get_latest_agent_message_snapshot  # hook plugins call this public method (src/mindroom/hooks/context.py)
 _reset_credentials_manager_cache  # unused function (src/mindroom/credentials/manager.py)
 _.normalize_tool_filters  # unused method (src/mindroom/mcp/config.py)
+_.validate_client_registration  # Pydantic model validator (src/mindroom/mcp/config.py)
 _.validate_provider_id  # unused method (src/mindroom/mcp/config.py)
 _.normalize_scopes  # unused method (src/mindroom/mcp/config.py)
 _.handle_exit  # unused method (src/mindroom/orchestrator.py)
@@ -275,6 +277,7 @@ _._validate_speed  # Pydantic model validator (src/mindroom/config/calls.py)
 _._require_value_exactly_for_writes  # Pydantic model validator (src/mindroom/custom_tools/config_manager.py)
 _._create_or_etag  # Pydantic model validator (src/mindroom/api/workspace_files.py)
 _._secret_or_decline  # Pydantic model validator (src/mindroom/api/secret_requests.py)
+_._require_update  # Pydantic model validator (src/mindroom/reminders/models.py)
 _.validate_knowledge_base_assignments  # unused method (src/mindroom/config/main.py)
 _.validate_private_template_dirs  # unused method (src/mindroom/config/main.py)
 _.coerce_entry  # unused method (src/mindroom/config/models.py)
@@ -479,3 +482,4 @@ _._validate_attachment  # Pydantic model validator.
 _._only_one_body  # Pydantic model validator.
 _._validate_error  # Pydantic model validator.
 _._validate_response  # Pydantic model validator.
+_.polls  # Toolkit method discovered via @tool (src/mindroom/custom_tools/polls.py)

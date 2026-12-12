@@ -634,6 +634,7 @@ depends_on = [
     "mindroom.response_sources",
     "mindroom.history.types",
     "mindroom.interactive_models",
+    "mindroom.matrix.event_types",
     "mindroom.matrix.sidecar_content",
     "mindroom.model_selection",
     "mindroom.reply_lifecycle",
@@ -771,6 +772,7 @@ depends_on = [
     "mindroom.tool_system.events",
     "mindroom.matrix_identifiers",
     "mindroom.matrix.event_types",
+    "mindroom.matrix.polls",
     "mindroom.matrix.media",
     "mindroom.logging_config",
 ]
@@ -842,6 +844,7 @@ depends_on = [
     "mindroom.runtime_protocols",
     "mindroom.event_journal",
     "mindroom.matrix.message_content",
+    "mindroom.matrix.polls",
     "mindroom.matrix.provenance",
     "mindroom.matrix.sidecar_content",
     "mindroom.matrix.transport_progress",
@@ -852,6 +855,7 @@ depends_on = [
     "mindroom.event_journal.history_recovery",
 ]
 visibility = [
+    "mindroom.custom_tools.poll_snapshot",
     "mindroom.bot",
     "mindroom.conversation_resolver",
     "mindroom.matrix.conversation_reads",
@@ -881,6 +885,7 @@ depends_on = [
     "mindroom.matrix.agent_message_snapshot",
     "mindroom.matrix.client_visible_messages",
     "mindroom.matrix.conversation_hydration",
+    "mindroom.matrix.event_types",
     "mindroom.matrix.thread_diagnostics",
     "mindroom.matrix.thread_history_result",
     "mindroom.logging_config",
@@ -2063,7 +2068,13 @@ depends_on = [
     "mindroom.config.approval",
     "mindroom.constants",
     "mindroom.tool_system.approval_exemptions",
+    "mindroom.tool_system.context_scope",
+    "mindroom.tool_system.filters",
+    "mindroom.tool_system.runtime_context",
+    "mindroom.tool_system.worker_routing",
     "mindroom.logging_config",
+    "mindroom.mcp.config",
+    "mindroom.mcp.toolkit",
     "mindroom.requester_identity",
     "mindroom.tool_approval_grants",
 ]
@@ -2609,6 +2620,7 @@ expose = [
     "is_oauth_loopback_hostname",
     "is_terminal_oauth_refresh_error_code",
     "is_valid_hosted_oauth_callback_for_request",
+    "oauth_access_token_expires_soon",
     "oauth_connect_url_requires_host_browser",
     "oauth_connection_required_payload",
     "oauth_consent_group_provider",
@@ -3527,6 +3539,7 @@ depends_on = [
     "mindroom.api.dictation",
     "mindroom.api.github_requests",
     "mindroom.api.plugin_routes",
+    "mindroom.api.reminders",
     "mindroom.api.request_body_limit",
     "mindroom.api.room_files",
     "mindroom.api.room_triggers",
@@ -4956,10 +4969,55 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.custom_tools.poll_snapshot"
+depends_on = [
+    "mindroom.custom_tools.poll_write",
+    "mindroom.custom_tools.room_read_history",
+    "mindroom.matrix.client_visible_messages",
+    "mindroom.matrix.conversation_hydration",
+    "mindroom.matrix.event_info",
+    "mindroom.matrix.event_types",
+    "mindroom.matrix.polls",
+]
+visibility = ["mindroom.custom_tools.polls"]
+
+[[modules]]
+path = "mindroom.custom_tools.poll_write"
+depends_on = [
+    "mindroom.matrix.client_delivery",
+    "mindroom.matrix.event_types",
+    "mindroom.matrix.joined_members",
+    "mindroom.matrix.large_messages",
+    "mindroom.matrix.provenance",
+    "mindroom.matrix.room_power",
+    "mindroom.matrix.room_reconciliation",
+    "mindroom.requester_identity",
+]
+visibility = ["mindroom.custom_tools.poll_snapshot", "mindroom.custom_tools.polls"]
+
+[[modules]]
+path = "mindroom.custom_tools.polls"
+depends_on = [
+    "mindroom.custom_tools.attachment_helpers",
+    "mindroom.custom_tools.matrix_helpers",
+    "mindroom.custom_tools.poll_snapshot",
+    "mindroom.custom_tools.poll_write",
+    "mindroom.custom_tools.room_read_history",
+    "mindroom.custom_tools.tool_payloads",
+    "mindroom.delegation.lifecycle",
+    "mindroom.matrix.event_types",
+    "mindroom.matrix.message_builder",
+    "mindroom.matrix.polls",
+    "mindroom.matrix_identifiers",
+    "mindroom.tool_system.authoring",
+]
+
+[[modules]]
 path = "mindroom.custom_tools.room_read_history"
 depends_on = [
     "mindroom.logging_config",
     "mindroom.matrix.event_info",
+    "mindroom.matrix.event_types",
     "mindroom.matrix.conversation_hydration",
     "mindroom.matrix.history_visibility",
     "mindroom.matrix.thread_forks",
@@ -4969,6 +5027,8 @@ depends_on = [
     "mindroom.matrix.conversation_reads",
 ]
 visibility = [
+    "mindroom.custom_tools.poll_snapshot",
+    "mindroom.custom_tools.polls",
     "mindroom.custom_tools.matrix_api",
     "mindroom.custom_tools.matrix_conversation_operations",
     "mindroom.custom_tools.matrix_message",
@@ -5112,6 +5172,7 @@ visibility = ["mindroom.agents"]
 path = "mindroom.custom_tools.matrix_helpers"
 depends_on = []
 visibility = [
+    "mindroom.custom_tools.polls",
     "mindroom.custom_tools.matrix_api",
     "mindroom.custom_tools.matrix_message",
     "mindroom.custom_tools.matrix_voice_message",
@@ -5170,6 +5231,7 @@ depends_on = [
     "mindroom.matrix.client_delivery",
     "mindroom.matrix.client_visible_messages",
     "mindroom.matrix.conversation_reads",
+    "mindroom.matrix.event_types",
     "mindroom.matrix.guarded_rooms",
     "mindroom.matrix.inline_media",
     "mindroom.matrix.mentions",
@@ -5257,6 +5319,7 @@ depends_on = [
     "mindroom.matrix.media",
     "mindroom.matrix.member_display_names",
     "mindroom.matrix.message_builder",
+    "mindroom.matrix.polls",
     "mindroom.matrix.provenance",
     "mindroom.matrix.sidecar_content",
     "mindroom.requester_identity",
@@ -6198,6 +6261,7 @@ depends_on = [
     "mindroom.entity_resolution",
     "mindroom.matrix.agent_authored",
     "mindroom.matrix.client_room_admin",
+    "mindroom.matrix.event_types",
     "mindroom.matrix.provenance",
     "mindroom.scheduling.tasks",
     "mindroom.thread_workflow",
@@ -6338,7 +6402,9 @@ depends_on = [
     "mindroom.memory.runtime",
     "mindroom.config.resolution",
     "mindroom.database_runtime",
+    "mindroom.matrix.client_delivery",
     "mindroom.matrix.http_receiver",
+    "mindroom.matrix.provenance",
     "mindroom.http_pool",
     "mindroom.storage_format",
     "mindroom.event_journal.legacy_ledger",
@@ -6395,6 +6461,8 @@ depends_on = [
     "mindroom.plugin_lifecycle",
     "mindroom.response_activity",
     "mindroom.response_admission",
+    "mindroom.reminders.runtime",
+    "mindroom.reminders.store",
     "mindroom.room_files.maintenance",
     "mindroom.room_steward",
     "mindroom.scheduling.runtime",
@@ -6404,6 +6472,7 @@ depends_on = [
     "mindroom.tool_system.plugin_imports",
     "mindroom.tool_system.plugins",
     "mindroom.tool_system.skills",
+    "mindroom.turn_restrictions",
     "mindroom.automations.builtins",
     "mindroom.automations.runner",
     "mindroom.skill_learning.runner",
@@ -7594,6 +7663,7 @@ depends_on = [
 ]
 visibility = [
     "mindroom.agents",
+    "mindroom.approval.tool_approval",
     "mindroom.approval.tool_owners",
     "mindroom.headless",
     "mindroom.mcp.registry",
@@ -7783,6 +7853,8 @@ depends_on = [
     "mindroom.timing",
 ]
 visibility = [
+    "mindroom.custom_tools.poll_write",
+    "mindroom.orchestrator",
     "mindroom.reactive_triggers.notices",
     "mindroom.commands.encryption_commands",
     "mindroom.bot_room_lifecycle",
@@ -7841,6 +7913,7 @@ visibility = [
 path = "mindroom.matrix.room_reconciliation"
 depends_on = ["mindroom.matrix.room_power", "mindroom.matrix.state_failures", "mindroom.logging_config"]
 visibility = [
+    "mindroom.custom_tools.poll_write",
     "mindroom.plugin_http",
     "mindroom.api.matrix_room_policies",
     "mindroom.custom_tools.triggers",
@@ -7862,6 +7935,7 @@ visibility = [
 path = "mindroom.matrix.room_power"
 depends_on = []
 visibility = [
+    "mindroom.custom_tools.poll_write",
     "mindroom.call_transcripts.call_room",
     "mindroom.email_invites.policy",
     "mindroom.matrix.client_room_admin",
@@ -8605,10 +8679,12 @@ depends_on = [
     "mindroom.matrix.event_info",
     "mindroom.matrix.event_types",
     "mindroom.matrix.message_content",
+    "mindroom.matrix.polls",
     "mindroom.matrix.visible_body",
     "mindroom.tool_system.events",
 ]
 visibility = [
+    "mindroom.custom_tools.poll_snapshot",
     "mindroom.response_payload_preparation",
     "mindroom.api.openai_request_parsing",
     "mindroom.approval.continuation_runner",
@@ -8631,7 +8707,7 @@ visibility = [
 
 [[modules]]
 path = "mindroom.matrix.event_info"
-depends_on = ["mindroom.matrix_identifiers"]
+depends_on = ["mindroom.matrix.event_types", "mindroom.matrix_identifiers"]
 
 [[modules]]
 path = "mindroom.matrix.visible_body"
@@ -8690,6 +8766,7 @@ depends_on = [
     "mindroom.matrix.client_visible_messages",
     "mindroom.matrix.conversation_hydration",
     "mindroom.matrix.event_info",
+    "mindroom.matrix.event_types",
     "mindroom.matrix.state_failures",
     "mindroom.matrix_identifiers",
 ]
@@ -8955,6 +9032,7 @@ depends_on = [
 path = "mindroom.matrix.projected_thread_membership"
 depends_on = [
     "mindroom.matrix.conversation_reads",
+    "mindroom.matrix.event_types",
     "mindroom.matrix.thread_membership",
     "mindroom.logging_config",
 ]
@@ -10038,6 +10116,7 @@ visibility = [
     "mindroom.workflow_runs.peer_delivery",
     "mindroom.agent_loop",
     "mindroom.approval.plugin_decisions",
+    "mindroom.approval.tool_approval",
     "mindroom.providers.registry",
     "mindroom.reply_scope",
     "mindroom.tool_system.invocation",
@@ -10184,6 +10263,7 @@ depends_on = [
 path = "mindroom.tool_system.filters"
 depends_on = []
 visibility = [
+    "mindroom.approval.tool_approval",
     "mindroom.mcp.manager",
     "mindroom.mcp.toolkit",
     "mindroom.tool_jobs.authorization",
@@ -12516,6 +12596,11 @@ expose = ["OutboundProvenance", "PROVENANCE_CONTENT_KEYS", "TurnOutput", "UNREST
 from = ["mindroom.matrix.provenance"]
 
 [[interfaces]]
+expose = ["read_acting_requester"]
+from = ["mindroom.matrix.provenance"]
+visibility = ["mindroom.custom_tools.poll_write"]
+
+[[interfaces]]
 expose = ["FrozenContent"]
 from = ["mindroom.matrix.provenance"]
 visibility = [
@@ -12594,12 +12679,15 @@ expose = [
     "decrypt_event_with_edit",
     "extract_visible_edit_body",
     "has_redaction_marker",
+    "is_visible_poll_start_event",
     "is_visible_room_message",
     "message_preview",
     "latest_visible_sources",
     "replace_visible_message",
     "resolve_visible_event_source",
     "resolve_latest_visible_messages",
+    "resolve_latest_visible_polls",
+    "room_timeline_event_source",
     "thread_root_body_preview",
     "trusted_visible_sender_ids",
 ]
@@ -12995,7 +13083,6 @@ expose = [
     "oauth_credential_generation",
     "oauth_credentials_have_required_scopes",
     "oauth_credentials_have_scopes",
-    "oauth_credentials_match_client_id",
     "oauth_credentials_satisfy_identity_policy",
     "oauth_credentials_usable",
     "oauth_credentials_worker_target",
@@ -14711,6 +14798,7 @@ depends_on = [
     "mindroom.usage.turn",
 ]
 visibility = [
+    "mindroom.custom_tools.polls",
     "mindroom.delegation.background",
     "mindroom.workflow_runs.peer_delivery",
     "mindroom.custom_tools.matrix_message",
@@ -18184,6 +18272,7 @@ depends_on = [
     "mindroom.reactive_triggers.monty_check",
     "mindroom.custom_tools.attachment_helpers",
     "mindroom.entity_resolution",
+    "mindroom.matrix.event_types",
     "mindroom.matrix.room_reconciliation",
     "mindroom.matrix.state",
     "mindroom.event_sources",
@@ -19007,6 +19096,14 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.tools.polls"
+depends_on = [
+    "mindroom.custom_tools.polls",
+    "mindroom.tool_system.declarations",
+    "mindroom.tool_system.registration",
+]
+
+[[modules]]
 path = "mindroom.tools.memory"
 depends_on = ["mindroom.tool_system.declarations", "mindroom.tool_system.registration"]
 
@@ -19070,6 +19167,7 @@ depends_on = [
 path = "mindroom.tools.native_helpers"
 depends_on = []
 visibility = [
+    "mindroom.custom_tools.reminders",
     "mindroom.custom_tools.agent_manager",
     "mindroom.custom_tools.atlassian",
     "mindroom.custom_tools.calculator",
@@ -20393,6 +20491,8 @@ visibility = ["mindroom.custom_tools.todo"]
 path = "mindroom.custom_tools.tool_payloads"
 depends_on = ["mindroom.tool_system.context_scope"]
 visibility = [
+    "mindroom.custom_tools.polls",
+    "mindroom.custom_tools.reminders",
     "mindroom.custom_tools.room_files",
     "mindroom.agents",
     "mindroom.custom_tools.atlassian",
@@ -20486,8 +20586,69 @@ path = "mindroom.matrix_content_keys"
 depends_on = ["mindroom.matrix.event_types"]
 
 [[modules]]
+path = "mindroom.matrix.polls"
+depends_on = ["mindroom.matrix.event_types"]
+
+[[interfaces]]
+from = ["mindroom.matrix.polls"]
+expose = [
+    "PollAnswer",
+    "PollKind",
+    "PollRelationEvent",
+    "PollStart",
+    "PollState",
+    "build_poll_edit_content",
+    "build_poll_end_content",
+    "format_poll_end_summary",
+    "build_poll_start_content",
+    "derive_poll_state",
+    "format_poll_context_summary",
+    "is_poll_end_for",
+    "new_answer_id",
+    "parse_poll_replacement",
+    "parse_poll_response_content",
+    "parse_poll_start_content",
+    "parse_poll_start_event_content",
+    "poll_relation_type",
+    "validate_poll_draft",
+]
+
+[[modules]]
 path = "mindroom.matrix.event_types"
 depends_on = []
+
+[[interfaces]]
+from = ["mindroom.matrix.event_types"]
+expose = [
+    "ACTIVE_RUNS_EVENT_TYPE",
+    "AUTO_APPROVE_WINDOWS_EVENT_TYPE",
+    "BACKGROUND_JOBS_EVENT_TYPE",
+    "CALL_ENCRYPTION_KEYS_EVENT_TYPE",
+    "CALL_MEMBER_EVENT_TYPE",
+    "MINDROOM_ACCOUNTS_EVENT_TYPE",
+    "MINDROOM_SERVER_EVENT_TYPE",
+    "POLL_END_EVENT_TYPES",
+    "POLL_EVENT_TYPES",
+    "POLL_RESPONSE_EVENT_TYPES",
+    "POLL_START_EVENT_TYPES",
+    "ROOM_SETTINGS_EVENT_TYPE",
+    "ROUTER_BINDING_EVENT_TYPE",
+    "RTC_NOTIFICATION_EVENT_TYPE",
+    "STABLE_POLL_END_TYPE",
+    "STABLE_POLL_RESPONSE_TYPE",
+    "STABLE_POLL_START_TYPE",
+    "UNSTABLE_POLL_END_TYPE",
+    "UNSTABLE_POLL_RESPONSE_TYPE",
+    "UNSTABLE_POLL_START_TYPE",
+    "VISIBLE_MESSAGE_EVENT_TYPES",
+    "WORKFLOW_ANSWER_EVENT_TYPE",
+    "WORKFLOW_ANSWER_REJECTED_EVENT_TYPE",
+    "WORKFLOW_CONTROL_EVENT_TYPE",
+    "WORKFLOW_FRAME_EVENT_TYPE",
+    "WORKFLOW_QUESTION_CONTENT_KEY",
+    "WORKFLOW_RUN_CONTENT_KEY",
+    "is_timeline_event",
+]
 
 [[modules]]
 path = "mindroom.matrix.health"
@@ -22050,6 +22211,72 @@ visibility = [
     "mindroom.orchestration.workflow_runtime",
     "mindroom.reply_turn.workflow",
     "mindroom.turn_plan",
+]
+
+[[modules]]
+path = "mindroom.api.reminders"
+depends_on = [
+    "mindroom.api.app_state",
+    "mindroom.api.config_lifecycle",
+    "mindroom.plugin_http",
+    "mindroom.reminders.models",
+    "mindroom.reminders.store",
+    "mindroom.requester_identity",
+    "mindroom.room_agent_access",
+]
+
+[[modules]]
+path = "mindroom.custom_tools.reminders"
+depends_on = [
+    "mindroom.custom_tools.attachment_helpers",
+    "mindroom.custom_tools.tool_payloads",
+    "mindroom.matrix.rooms",
+    "mindroom.reminders.delivery",
+    "mindroom.reminders.models",
+    "mindroom.reminders.store",
+    "mindroom.requester_identity",
+    "mindroom.tool_system.authoring",
+    "mindroom.tools.native_helpers",
+    "mindroom.turn_restrictions",
+]
+
+[[modules]]
+path = "mindroom.reminders.delivery"
+depends_on = [
+    "mindroom.constants",
+    "mindroom.matrix_content_keys",
+    "mindroom.reminders.models",
+    "mindroom.room_steward",
+]
+
+[[modules]]
+path = "mindroom.reminders.models"
+depends_on = ["mindroom.matrix_identifiers"]
+
+[[modules]]
+path = "mindroom.reminders.runtime"
+depends_on = [
+    "mindroom.background_tasks",
+    "mindroom.logging_config",
+    "mindroom.reminders.delivery",
+    "mindroom.reminders.models",
+    "mindroom.reminders.store",
+]
+
+[[modules]]
+path = "mindroom.reminders.store"
+depends_on = [
+    "mindroom.background_tasks",
+    "mindroom.reminders.models",
+    "mindroom.sqlite_utils",
+]
+
+[[modules]]
+path = "mindroom.tools.reminders"
+depends_on = [
+    "mindroom.custom_tools.reminders",
+    "mindroom.tool_system.declarations",
+    "mindroom.tool_system.registration",
 ]
 
 [[modules]]
