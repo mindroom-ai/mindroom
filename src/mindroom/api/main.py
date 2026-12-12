@@ -89,6 +89,7 @@ from mindroom.matrix.health import get_matrix_sync_health_snapshot
 from mindroom.orchestration.runtime import matrix_ingestion_grace_seconds, matrix_sync_startup_timeout_seconds
 from mindroom.origins import allowed_client_origins
 from mindroom.personal_agents import read_personal_agent_user_ids
+from mindroom.room_files.maintenance import room_files_maintenance
 from mindroom.runtime_env_policy import COMPUTER_ALLOWED_ORIGINS_ENV
 from mindroom.runtime_state import get_runtime_state
 from mindroom.workers.runtime import (
@@ -431,7 +432,7 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
         _worker_cleanup_loop(stop_event, _app, touch_live_workers=runtime.script_worker_keepalive),
     )
 
-    async with gateway_lifespan(_app):
+    async with gateway_lifespan(_app), room_files_maintenance(lambda: _app_runtime_paths(_app)):
         yield
 
     withdraw_computer_runtime(_app)

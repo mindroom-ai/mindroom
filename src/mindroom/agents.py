@@ -175,6 +175,7 @@ _NO_OUTPUT_REDIRECT_TOOLKITS = frozenset(
         "python_sandbox",
         "react",
         "report_publishing",
+        "room_files",
         "shared_directories",
         "skill_manage",
         "sleep",
