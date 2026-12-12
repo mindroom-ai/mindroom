@@ -558,6 +558,38 @@ def test_setup_command_uses_public_homeserver_and_access_flag(
     assert "m.mentions" not in message_content
 
 
+@pytest.mark.parametrize("paired", [False, True], ids=["unpaired", "legacy-pairing"])
+def test_setup_command_warns_about_legacy_replacement_only_when_paired(tmp_path: Path, *, paired: bool) -> None:
+    """Setup distinguishes first-time pairing from adding to an existing pairing."""
+    paths = test_runtime_paths(tmp_path)
+    scope = DesktopCommandScope(
+        _desktop_config(paths),
+        paths,
+        "computer",
+        "@alice:example.org",
+        lambda name: DesktopControllerIdentity(name, "@computer:example.org", "CLOUD", "cloud-key"),
+    )
+    manager = get_runtime_credentials_manager(paths)
+    store_scope = {"requester_id": scope.requester_id, "agent_name": scope.agent_name}
+    legacy = {"device_user_id": scope.requester_id, "device_id": "ONE", "device_ed25519": "one-key"}
+    if paired:
+        seed_desktop_document(manager, legacy, **store_scope)
+
+    response = handle_desktop_command("setup", scope=scope)
+
+    assert "Desktop pairing started" in response
+    assert "\n```bash\nmindroom desktop setup " in response
+    warning = "Older MindRoom Chat versions replace a sole legacy pairing instead of adding a second computer."
+    if paired:
+        assert "run the terminal command below" in response
+        assert "multi-computer-capable MindRoom Chat" in response
+        assert warning in response
+    else:
+        assert "MindRoom Chat for macOS, choose **Give Mac Access**" in response
+        assert warning not in response
+    assert load_desktop_credentials(manager, **store_scope) == (legacy if paired else None)
+
+
 def test_confirmation_keeps_claim_retryable_when_controller_lookup_fails(
     tmp_path: Path,
 ) -> None:

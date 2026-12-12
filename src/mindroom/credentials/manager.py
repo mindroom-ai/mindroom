@@ -1103,7 +1103,6 @@ class CredentialLayers:
         self,
         service: str,
         *,
-        saved_only: bool = False,
         fail_on_unreadable: bool = False,
     ) -> dict[str, Any] | None:
         """Return the service's document: the store's fields over the shared layer's."""
@@ -1111,8 +1110,6 @@ class CredentialLayers:
         def read(manager: CredentialsManager | None) -> dict[str, Any] | None:
             if manager is None:
                 return None
-            if saved_only:
-                return manager.read_saved_credentials(service)
             return manager.load_credentials(service, **({"fail_on_unreadable": True} if fail_on_unreadable else {}))
 
         shared = read(self.shared)
@@ -1225,19 +1222,15 @@ def load_scoped_credentials(
     worker_target: ResolvedWorkerTarget | None,
     allowed_shared_services: frozenset[str] | None = None,
     primary_built_tool: bool = False,
-    saved_only: bool = False,
 ) -> dict[str, Any] | None:
-    """Load the service's scoped store over its permitted shared layer.
-
-    ``saved_only`` ignores environment declarations and raises if a saved document is unreadable.
-    """
+    """Load the service's scoped store over its permitted shared layer."""
     return credential_layers(
         service,
         credentials_manager=credentials_manager,
         worker_target=worker_target,
         allowed_shared_services=allowed_shared_services,
         primary_built_tool=primary_built_tool,
-    ).load(service, saved_only=saved_only)
+    ).load(service)
 
 
 def save_scoped_credentials(

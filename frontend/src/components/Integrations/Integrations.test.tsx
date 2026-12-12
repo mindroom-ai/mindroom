@@ -414,6 +414,44 @@ describe("Integrations", () => {
     });
   });
 
+  it.each([
+    ["available", "Manage with /desktop"],
+    ["requires_config", "Pair with /desktop"],
+    ["unconfigured", "Pair with /desktop"],
+  ])(
+    "shows pairing guidance instead of credential controls for Desktop (%s)",
+    async (status, guidance) => {
+      const helperText = "Use /desktop in the agent chat to manage pairing.";
+      listTools([
+        tool({
+          name: "desktop",
+          display_name: "Matrix Desktop",
+          description: "Operate a paired computer",
+          status,
+          setup_type: "special",
+          helper_text: helperText,
+          config_fields: [
+            { name: "timeout_seconds", label: "Timeout", type: "number" },
+          ],
+        }),
+      ]);
+      const fetchMock = vi.fn<typeof fetch>();
+      vi.stubGlobal("fetch", fetchMock);
+
+      render(<Integrations />);
+
+      const card = within(await findCard("Matrix Desktop"));
+      expect(card.queryAllByRole("button")).toHaveLength(0);
+      expect(card.getByText(guidance)).toBeInTheDocument();
+      expect(card.getByText(helperText)).toBeInTheDocument();
+      if (status === "available") {
+        expect(card.getByText("Connected")).toBeInTheDocument();
+      }
+      expect(mockEnhancedConfigDialogProps).not.toHaveBeenCalled();
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
+
   it("discloses Google data handling before connection", async () => {
     render(<Integrations />);
 

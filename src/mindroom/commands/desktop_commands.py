@@ -279,7 +279,15 @@ def _setup_response(
         agent_name=scope.agent_name,
         cloudflare_access=cloudflare_access,
     )
-    if rotation is None:
+    if rotation is None and _configuration(scope).devices:
+        intro = (
+            "🔐 **Desktop pairing started**\n\n"
+            "**Warning:** Older MindRoom Chat versions replace a sole legacy pairing instead of adding a second "
+            "computer.\n\n"
+            "To add another computer, choose **Give Mac Access** in the agent's room with a multi-computer-capable "
+            "MindRoom Chat client or, on the computer you want to add, run the terminal command below. "
+        )
+    elif rotation is None:
         intro = (
             "🔐 **Desktop pairing started**\n\n"
             "To pair in MindRoom Chat for macOS, choose **Give Mac Access** in the agent's room "
