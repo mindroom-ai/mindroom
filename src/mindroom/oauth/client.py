@@ -25,7 +25,6 @@ from mindroom.oauth.credential_lifecycle import (
     oauth_credential_generation,
     oauth_credentials_have_required_scopes,
     oauth_credentials_have_scopes,
-    oauth_credentials_match_client_id,
     oauth_credentials_satisfy_identity_policy,
     refresh_oauth_credentials_sync,
     resolve_oauth_credential_context,
@@ -412,7 +411,7 @@ class ScopedOAuthClientMixin:
         if client_config is None:
             msg = f"{self._oauth_provider.display_name} OAuth client config is missing."
             raise RuntimeError(msg)
-        if not oauth_credentials_match_client_id(client_config, token_data):
+        if not client_config.matches_credentials(token_data):
             msg = f"{self._oauth_provider.display_name} OAuth token was issued for a different client ID."
             raise RuntimeError(msg)
         scopes = token_data.get("scopes")

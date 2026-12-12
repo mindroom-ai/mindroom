@@ -341,6 +341,11 @@ class OAuthClientConfig:
     client_secret: str | None
     redirect_uri: str
 
+    def matches_credentials(self, credentials: Mapping[str, object]) -> bool:
+        """Return whether token credentials were issued for this OAuth client ID."""
+        stored_client_id = credentials.get("client_id")
+        return isinstance(stored_client_id, str) and stored_client_id.strip() == self.client_id
+
 
 @dataclass(frozen=True, slots=True)
 class OAuthRuntimeEndpoints:
@@ -404,6 +409,8 @@ class OAuthRuntimeBootstrapper:
 
     resolve: _OAuthRuntimeResolver
     can_attempt_client_setup: Callable[[RuntimePaths, bool], bool]
+    # Use a separate resolver when connection setup can replace a client that still owns active grants.
+    resolve_for_refresh: _OAuthRuntimeResolver | None = None
 
     async def __call__(self, provider: OAuthProvider, runtime_paths: RuntimePaths) -> OAuthRuntimeEndpoints:
         """Resolve endpoints and provision the client if needed."""
@@ -952,8 +959,8 @@ class OAuthProvider:
     ) -> OAuthClientConfig:
         """Return the stored client settings for a token request, refusing a registration for another token endpoint.
 
-        The caller has resolved `runtime_endpoints`, which bootstraps a missing client; token requests never register a
-        client for a moved callback, so connections keep refreshing whatever the current callback is.
+        The caller has resolved `runtime_endpoints`. Token requests never register a client for a moved callback,
+        so connections keep refreshing whatever the current callback is.
         """
         resolution = await asyncio.to_thread(self.client_config_resolution, runtime_paths)
         if resolution is None:
@@ -973,10 +980,18 @@ class OAuthProvider:
         msg = f"OAuth provider '{self.id}' is not configured. Store {required_fields} in {services}."
         return _OAuthProviderNotConfiguredError(msg)
 
-    async def runtime_endpoints(self, runtime_paths: RuntimePaths) -> OAuthRuntimeEndpoints:
+    async def runtime_endpoints(
+        self,
+        runtime_paths: RuntimePaths,
+        *,
+        for_refresh: bool = False,
+    ) -> OAuthRuntimeEndpoints:
         """Return OAuth endpoints, resolving dynamic provider metadata when configured."""
-        if self.runtime_bootstrapper is not None:
-            endpoints = await self.runtime_bootstrapper(self, runtime_paths)
+        bootstrapper = self.runtime_bootstrapper
+        if for_refresh and isinstance(bootstrapper, OAuthRuntimeBootstrapper):
+            bootstrapper = bootstrapper.resolve_for_refresh or bootstrapper
+        if bootstrapper is not None:
+            endpoints = await bootstrapper(self, runtime_paths)
         else:
             endpoints = OAuthRuntimeEndpoints(
                 authorization_url=self.authorization_url,
@@ -1187,7 +1202,7 @@ class OAuthProvider:
             return None
         refresh_token = cast("str", token_data["refresh_token"])
 
-        endpoints = await self.runtime_endpoints(runtime_paths)
+        endpoints = await self.runtime_endpoints(runtime_paths, for_refresh=True)
         stored_token_url = token_data.get("token_uri")
         # LEGACY_COMPAT: OAuth credentials stored without a `token_uri` endpoint binding.
         # Legacy format: stored credentials whose mapping has no `token_uri`, produced by plugin `token_exchanger` or
@@ -1200,6 +1215,9 @@ class OAuthProvider:
         if stored_token_url != endpoints.token_url:
             raise OAuthTokenEndpointChangedError(stored_token_url, endpoints.token_url)
         client_config = await self._require_client_config_for_token_url(runtime_paths, endpoints.token_url)
+        if not client_config.matches_credentials(token_data):
+            msg = "OAuth refresh grant belongs to a different client"
+            raise OAuthProviderError(msg)
         from authlib.integrations.httpx_client import AsyncOAuth2Client  # noqa: PLC0415
 
         async with AsyncOAuth2Client(

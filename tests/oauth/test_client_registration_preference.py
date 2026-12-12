@@ -11,17 +11,21 @@ from pydantic import ValidationError
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.mcp.config import MCPOAuthConfig, MCPServerConfig
 from mindroom.mcp.oauth import mcp_oauth_provider
+from mindroom.oauth.credential_lifecycle import refresh_oauth_credentials, resolve_oauth_credential_context
 from mindroom.oauth.discovery import client_id_metadata_document
 from mindroom.oauth.providers import OAuthProviderError, OAuthRuntimeBootstrapper
 from tests.api.test_oauth_api import _make_test_app, _mcp_oauth_config_payload, login_with_api_key
 from tests.api.test_oauth_api import _runtime_paths as _api_runtime_paths
+from tests.oauth_test_utils import publish_oauth_credentials
 from tests.test_mcp_oauth import (
     _ACME_DOCUMENT_URL,
     _LEGACY_REGISTRATION,
     _authorized_client_id,
+    _expired_token,
     _MovableAuthorizationServerDiscoveryClient,
     _runtime_paths,
     _serve_movable_discovery,
+    _serve_refresh,
     _stored_mcp_client,
 )
 from tests.test_mcp_oauth import (
@@ -100,6 +104,39 @@ async def test_switch_registration_between_dcr_and_cimd(
     assert await _authorized_client_id(_provider("dcr"), paths) == "client-of-auth.example.test"
     assert len(posts) == post_count + 1
     assert client_id_metadata_document(cimd, paths) is None
+
+
+@pytest.mark.asyncio
+async def test_expiring_dcr_grant_keeps_its_client_until_cimd_connection_setup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A new registration preference cannot send an existing refresh grant under a different client ID."""
+    paths = _runtime_paths(tmp_path, MINDROOM_PUBLIC_URL="https://acme.mindroom.chat")
+    _serve_movable_discovery(monkeypatch, supports_client_id_metadata_document=True)
+    dcr = _provider("auto")
+    client_id = await _authorized_client_id(dcr, paths)
+    assert client_id == "client-of-auth.example.test"
+    credentials = _expired_token(client_id)
+    manager = get_runtime_credentials_manager(paths)
+    publish_oauth_credentials(dcr, credentials, credentials_manager=manager, worker_target=None)
+    registration = _stored_mcp_client(paths)
+    grants = _serve_refresh(monkeypatch)
+
+    cimd = _provider("cimd")
+    context = resolve_oauth_credential_context(cimd, paths, manager, None)
+    refreshed = await refresh_oauth_credentials(context)
+    assert refreshed is not None
+    assert refreshed["token"] == "refreshed-token"  # noqa: S105
+    assert grants == [client_id]
+    assert _stored_mcp_client(paths) == registration
+
+    assert await _authorized_client_id(cimd, paths) == _ACME_DOCUMENT_URL
+    with pytest.raises(OAuthProviderError, match="OAuth refresh grant belongs to a different client") as exc_info:
+        await cimd.refresh_token_data(credentials, paths)
+    assert type(exc_info.value) is OAuthProviderError  # A local mismatch is not a terminal rejection by the server.
+    assert grants == [client_id]
+    assert len(_MovableAuthorizationServerDiscoveryClient.posts) == 1
 
 
 @pytest.mark.asyncio

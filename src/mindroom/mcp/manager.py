@@ -160,7 +160,13 @@ def _refresh_wait_seconds(state: MCPServerState, retry_delay_seconds: float) -> 
 
 def _healthy_approval_catalog(state: MCPServerState) -> MCPServerCatalog | None:
     # A refresh can consume the stale flag under this lock before publishing its new catalog.
-    if state.retired or state.stale or state.last_error is not None or state.lock.locked():
+    if (
+        state.retired
+        or state.stale
+        or state.last_error is not None
+        or state.lock.locked()
+        or not _session_is_alive(state)
+    ):
         return None
     return state.catalog
 

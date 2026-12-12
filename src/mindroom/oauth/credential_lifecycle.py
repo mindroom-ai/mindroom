@@ -48,7 +48,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.credentials.manager import CredentialsManager
-    from mindroom.oauth.providers import OAuthClientConfig, OAuthProvider
+    from mindroom.oauth.providers import OAuthProvider
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity, WorkerScope
 
 __all__ = [
@@ -70,7 +70,6 @@ __all__ = [
     "oauth_credential_generation",
     "oauth_credentials_have_required_scopes",
     "oauth_credentials_have_scopes",
-    "oauth_credentials_match_client_id",
     "oauth_credentials_satisfy_identity_policy",
     "oauth_credentials_usable",
     "oauth_credentials_worker_target",
@@ -1147,7 +1146,7 @@ def oauth_credentials_usable(
     if not credentials:
         return False
     client_config = provider.client_config(runtime_paths)
-    if client_config is None or not oauth_credentials_match_client_id(client_config, credentials):
+    if client_config is None or not client_config.matches_credentials(credentials):
         return False
     if not (
         scope_validator(credentials)
@@ -1163,15 +1162,6 @@ def oauth_credentials_usable(
     if isinstance(token, str) and token:
         return has_refresh_token or not oauth_access_token_expires_soon(credentials)
     return has_refresh_token and _oauth_credentials_expires_at(credentials) is not None
-
-
-def oauth_credentials_match_client_id(
-    client_config: OAuthClientConfig,
-    credentials: dict[str, object],
-) -> bool:
-    """Return whether token credentials belong to the active OAuth app client."""
-    stored_client_id = credentials.get("client_id")
-    return isinstance(stored_client_id, str) and stored_client_id.strip() == client_config.client_id
 
 
 def oauth_credentials_have_scopes(

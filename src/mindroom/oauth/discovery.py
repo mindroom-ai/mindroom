@@ -532,6 +532,7 @@ async def _register_client(
     runtime_paths: RuntimePaths,
     *,
     for_moved_callback: bool = False,
+    for_refresh: bool = False,
 ) -> None:
     """Register a client when none is stored or the stored one belongs to another mode or token endpoint.
 
@@ -543,15 +544,25 @@ async def _register_client(
         lock = _DYNAMIC_CLIENT_REGISTRATION_LOCKS.setdefault(provider.id, threading.Lock())
     async with _cross_loop_lock(lock):
         resolution = await asyncio.to_thread(provider.client_config_resolution, runtime_paths)
+        bind_legacy = (
+            resolution is not None
+            and resolution.dynamically_registered
+            and resolution.registered_token_url is None
+            and (for_refresh or config.client_registration != "cimd")
+        )
         callback_moved = (
             for_moved_callback
             and resolution is not None
             and provider.dynamic_client_callback_moved(resolution, runtime_paths)
         )
         document_url = _usable_client_id_metadata_document_url(provider, config, metadata, runtime_paths)
-        if not callback_moved and not _registration_needed(provider, resolution, config, metadata, document_url):
+        # Refresh can bind the existing client to its endpoint, but must not replace the client that owns the grant.
+        needs_setup = not for_refresh and (
+            callback_moved or _registration_needed(provider, resolution, config, metadata, document_url)
+        )
+        if not bind_legacy and not needs_setup:
             return
-        if config.client_registration == "cimd" and document_url is None:
+        if not bind_legacy and config.client_registration == "cimd" and document_url is None:
             reason = (
                 "the server does not advertise client_id_metadata_document_supported"
                 if not metadata.client_id_metadata_document_supported
@@ -566,7 +577,7 @@ async def _register_client(
         if credentials_manager.current_worker_key is not None:
             msg = f"{config.error_label} dynamic client registration must run in the primary runtime"
             raise OAuthProviderError(msg)
-        if resolution is not None and resolution.registered_token_url is None and config.client_registration != "cimd":
+        if bind_legacy and resolution is not None:
             # LEGACY_COMPAT: Dynamic client registrations without a recorded token endpoint.
             # Legacy format: a dynamically registered client config without `OAUTH_DYNAMIC_CLIENT_REGISTERED_TOKEN_URL_KEY`.
             # Last legacy release: v2026.9.361, for records written since v2026.8.37 (earlier records lack the
@@ -629,7 +640,12 @@ def oauth_runtime_bootstrapper(config: OAuthDiscoveryConfig) -> OAuthRuntimeBoot
         # Automatic discovery may find a registration endpoint (or, in auto mode, support for CIMD).
         return config.discovery == "auto" or bool(_configured_endpoint(config.registration_url))
 
-    async def bootstrap(provider: OAuthProvider, runtime_paths: RuntimePaths) -> OAuthRuntimeEndpoints:
+    async def bootstrap(
+        provider: OAuthProvider,
+        runtime_paths: RuntimePaths,
+        *,
+        for_refresh: bool = False,
+    ) -> OAuthRuntimeEndpoints:
         if config.token_endpoint_auth_method != provider.token_endpoint_auth_method:
             msg = f"{config.error_label} token endpoint auth method must match the OAuth provider"
             raise OAuthProviderError(msg)
@@ -637,7 +653,7 @@ def oauth_runtime_bootstrapper(config: OAuthDiscoveryConfig) -> OAuthRuntimeBoot
             msg = f"{config.error_label} PKCE method must match the OAuth provider"
             raise OAuthProviderError(msg)
         metadata = await _discover_metadata(config, runtime_paths)
-        await _register_client(provider, config, metadata, runtime_paths)
+        await _register_client(provider, config, metadata, runtime_paths, for_refresh=for_refresh)
         return OAuthRuntimeEndpoints(
             authorization_url=metadata.authorization_url,
             token_url=metadata.token_url,
@@ -653,4 +669,8 @@ def oauth_runtime_bootstrapper(config: OAuthDiscoveryConfig) -> OAuthRuntimeBoot
             ),
         )
 
-    return OAuthRuntimeBootstrapper(bootstrap, can_attempt_client_setup)
+    return OAuthRuntimeBootstrapper(
+        bootstrap,
+        can_attempt_client_setup,
+        resolve_for_refresh=partial(bootstrap, for_refresh=True),
+    )

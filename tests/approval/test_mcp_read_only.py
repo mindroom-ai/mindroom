@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from time import time
 from types import SimpleNamespace
@@ -121,6 +122,49 @@ async def test_direct_mcp_approval_checks_owner_and_catalog_health(
                 assert await requires_approval("calculator")
             with bind_current_tool_call(replace(call, function=replace(function, name="unrelated"))):
                 assert await requires_approval(None)
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("oauth", [False, True], ids=["stdio", "oauth"])
+async def test_first_mcp_approval_after_session_owner_exits_fails_closed(
+    paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    oauth: bool,
+) -> None:
+    """The next call must not auto-approve from the read-only hint of a disconnected session."""
+    config = catalog_config(paths, oauth=oauth)
+    manager = MCPServerManager(paths)
+    await manager.sync_servers(config, discover=False)
+    requester = "@alice:example.org" if oauth else None
+
+    async def requires_approval() -> bool:
+        required, _ = await evaluate_tool_approval(
+            config,
+            paths,
+            "demo_call_tool" if oauth else "demo_inspect",
+            {"tool_name": "inspect"} if oauth else {},
+            "code",
+            None,
+            toolkit_name="mcp_demo",
+            requester_id=requester,
+        )
+        return required
+
+    try:
+        catalog, _ = await warm_catalog(manager, monkeypatch, requester_id=requester)
+        state = next(iter(manager._scoped_states.values())) if oauth else manager._states["demo"]
+        with mcp_server_manager_scope(manager):
+            assert not await requires_approval()
+            owner = state.session_owner_task
+            assert owner is not None
+            owner.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await owner
+            assert state.catalog is catalog
+            assert await requires_approval()
     finally:
         await manager.shutdown()
 
