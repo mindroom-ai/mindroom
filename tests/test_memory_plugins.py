@@ -309,6 +309,19 @@ async def test_failed_binding_unwinds_ready_siblings(tmp_path: Path, failure: st
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["update", "delete"])
+async def test_required_provider_cannot_inherit_a_mutation_stub(tmp_path: Path, method: str) -> None:
+    """An omitted mutation must fail activation, not silently succeed without changing the record."""
+    paths = test_runtime_paths(tmp_path)
+    config = _two_providers(tmp_path)
+    (tmp_path / "b" / "memory.py").write_text(LIFECYCLE_SOURCE.replace(f"{method} = ", ""))
+    raw = ConfigPlugins.of(prepare_plugins(config, paths), config, paths)
+    with pytest.raises(PluginValidationError, match="plugin:b"):
+        await bind_memory(config, raw)
+    assert memory_events(tmp_path)[-3:] == ["open:a", "open:b", "close:a"]
+
+
+@pytest.mark.asyncio
 async def test_invalid_provider_is_closed_before_ready_siblings(tmp_path: Path) -> None:
     """A closable but incomplete provider is never published or leaked."""
     paths = test_runtime_paths(tmp_path)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from abc import abstractmethod
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
@@ -129,13 +130,16 @@ class MemoryProvider(Protocol):
     """A ready, concurrent-use memory provider."""
 
     @property
+    @abstractmethod
     def context_label(self) -> str:
         """Label recalled memories in the prompt."""
 
     @property
+    @abstractmethod
     def capabilities(self) -> MemoryCapabilities:
         """Declare optional operations the host may invoke."""
 
+    @abstractmethod
     async def add(
         self,
         ctx: MemoryCallContext,
@@ -145,6 +149,7 @@ class MemoryProvider(Protocol):
     ) -> MemoryAddResult:
         """Process an explicit write, including any provider-specific duplicate check."""
 
+    @abstractmethod
     async def search(
         self,
         ctx: MemoryCallContext,
@@ -156,24 +161,31 @@ class MemoryProvider(Protocol):
     ) -> MemorySearchOutcome:
         """Return visible, ranked matches, filtered before applying the limit."""
 
+    @abstractmethod
     async def list_all(self, ctx: MemoryCallContext, *, limit: int) -> list[MemoryResult]:
         """List up to the requested number of visible memories."""
 
+    @abstractmethod
     async def get(self, ctx: MemoryCallContext, memory_id: str) -> MemoryResult | None:
         """Return one visible memory or None for a miss."""
 
+    @abstractmethod
     async def update(self, ctx: MemoryCallContext, memory_id: str, content: str) -> None:
         """Replace an editable memory's content."""
 
+    @abstractmethod
     async def delete(self, ctx: MemoryCallContext, memory_id: str) -> None:
         """Delete an editable memory."""
 
+    @abstractmethod
     async def store_conversation(self, ctx: MemoryCallContext, messages: list[dict[str, str]]) -> None:
         """Process a completed conversation's redacted role and content pairs."""
 
+    @abstractmethod
     async def load_entrypoint_context(self, ctx: MemoryCallContext) -> MemoryEntrypointContext:
         """Return stable context safe to reuse in the session preamble."""
 
+    @abstractmethod
     async def aclose(self) -> None:
         """Release this instance's resources."""
 

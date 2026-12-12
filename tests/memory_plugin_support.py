@@ -70,6 +70,12 @@ class Backend(MemoryProvider):
         if settings.get('cancel_child'):
             self.child = asyncio.create_task(asyncio.Event().wait())
 
+    async def _unexpected(self, *args, **kwargs):
+        raise AssertionError("Lifecycle test should not access memory")
+
+    add = search = list_all = get = update = delete = _unexpected
+    store_conversation = load_entrypoint_context = _unexpected
+
     async def aclose(self):
         assert asyncio.get_running_loop() is self.loop
         if self.settings.get('block_close'):

@@ -512,6 +512,12 @@ async def create_memory_backend(settings, paths):
         context_label = "notes"
         capabilities = MemoryCapabilities()
 
+        async def _unexpected(self, *args, **kwargs):
+            raise AssertionError("Lifecycle test should not access memory")
+
+        add = search = list_all = get = update = delete = _unexpected
+        store_conversation = load_entrypoint_context = _unexpected
+
         async def aclose(self):
             assert asyncio.get_running_loop() is loop
             Path(__file__).with_name(settings['name']).touch()
