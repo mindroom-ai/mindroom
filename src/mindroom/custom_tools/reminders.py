@@ -13,7 +13,7 @@ from mindroom.custom_tools.attachment_helpers import requester_joined_target_roo
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
 from mindroom.matrix.rooms import is_dm_room
 from mindroom.reminders.delivery import is_private_dm
-from mindroom.reminders.models import PublicStatus, ReminderCreateRequest, ReminderUpdateRequest, parse_cursor, room_id
+from mindroom.reminders.models import PublicStatus, ReminderCreateRequest, ReminderUpdateRequest, room_id
 from mindroom.reminders.store import QuotaExceededError, ReminderConflictError, ReminderNotFoundError, ReminderStore
 from mindroom.requester_identity import canonical_human_requester_id
 from mindroom.tool_system.authoring import Toolkit, tool
@@ -191,12 +191,7 @@ async def _list(
 ) -> str:
     if room is not None and not await _joined(context, room_id(room)):
         return _payload("error", message="You must be joined to the target room.")
-    records, next_cursor = await store.list_paginated(
-        owner,
-        room=room,
-        status=status,
-        after=parse_cursor(cursor) if cursor is not None else None,
-    )
+    records, next_cursor = await store.list_paginated(owner, room=room, status=status, cursor=cursor)
     exclude = (
         None
         if any(record.note is not None for record in records) and await _may_show_notes(context, owner)

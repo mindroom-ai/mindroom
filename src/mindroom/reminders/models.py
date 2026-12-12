@@ -32,7 +32,6 @@ __all__ = [
     "ReminderUpdateRequest",
     "RoomID",
     "due_at_ms",
-    "parse_cursor",
     "room_id",
     "user_id",
     "utc_now_ms",
@@ -40,7 +39,6 @@ __all__ = [
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _PAST_GRACE_MS = 60_000
-_CURSOR_PATTERN = re.compile(r"([0-9]{1,15}):([0-9a-f]{32})")
 
 
 def _matrix_id(value: str, sigil: str) -> str:
@@ -210,11 +208,3 @@ class DeliveryError(StrEnum):
     SEND_FAILED = "send_failed"
     REPLAY_UNSAFE = "replay_unsafe"
     LEASE_EXPIRED = "lease_expired"
-
-
-def parse_cursor(cursor: str) -> tuple[int, str]:
-    """Parse the last key of a page; cursors never grant access to an owner."""
-    if not (match := _CURSOR_PATTERN.fullmatch(cursor)):
-        msg = "Invalid reminder cursor."
-        raise ValueError(msg)
-    return int(match[1]), match[2]

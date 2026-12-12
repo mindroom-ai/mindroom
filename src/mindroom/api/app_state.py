@@ -89,8 +89,8 @@ class EmbeddedRuntime:
     # A room as the agent answering calls in it reads it, with that agent's call there; None if no agent answers there.
     agent_call_room: Callable[[str], AgentCallRoom | None]
     reactive_triggers: ReactiveTriggerService
+    reminders: ReminderRuntimeService
     owner_client: Callable[[], nio.AsyncClient | None] | None = None
-    reminders: ReminderRuntimeService | None = None
 
 
 @dataclass(frozen=True)

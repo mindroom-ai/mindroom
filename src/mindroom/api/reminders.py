@@ -20,7 +20,6 @@ from mindroom.reminders.models import (
     ReminderPublic,
     ReminderUpdateRequest,
     RoomID,
-    parse_cursor,
     user_id,
 )
 from mindroom.reminders.store import QuotaExceededError, ReminderConflictError, ReminderNotFoundError, ReminderStore
@@ -73,7 +72,7 @@ def _errors() -> Iterator[None]:
 
 def _wake(request: Request) -> None:
     runtime = app_state(request.app).embedded
-    if runtime is not None and runtime.reminders is not None:
+    if runtime is not None:
         runtime.reminders.notify_work()
 
 
@@ -107,7 +106,7 @@ async def _list_reminders(
             status=status,
             room=room_id,
             event=event_id,
-            after=parse_cursor(cursor) if cursor is not None else None,
+            cursor=cursor,
             limit=limit,
         )
     return ReminderListResponse(items=[record.public() for record in records], next_cursor=next_cursor)

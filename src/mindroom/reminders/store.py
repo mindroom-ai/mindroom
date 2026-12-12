@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 from contextlib import closing, nullcontext
 from typing import TYPE_CHECKING, Literal
@@ -32,6 +33,7 @@ _LEASE_MS = 120_000
 RETENTION_MS = 90 * 86_400_000
 _ACTIVE_LIMIT = 100
 _BUSY_TIMEOUT_MS = 5_000
+_CURSOR_PATTERN = re.compile(r"([0-9]{1,15}):([0-9a-f]{32})")
 _SCHEMA = (
     """CREATE TABLE reminders (
         reminder_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, room_id TEXT NOT NULL, event_id TEXT NOT NULL,
@@ -103,6 +105,13 @@ def _migrate(connection: sqlite3.Connection) -> None:
         connection.execute("PRAGMA user_version = 1")
 
 
+def _parse_cursor(cursor: str) -> tuple[int, str]:
+    if not (match := _CURSOR_PATTERN.fullmatch(cursor)):
+        msg = "Invalid reminder cursor."
+        raise ValueError(msg)
+    return int(match[1]), match[2]
+
+
 class ReminderStore:
     """Use a private database shared by the scheduler, client routes and agent tools."""
 
@@ -171,10 +180,11 @@ class ReminderStore:
         status: PublicStatus | None = None,
         room: str | None = None,
         event: str | None = None,
-        after: tuple[int, str] | None = None,
+        cursor: str | None = None,
         limit: int = 50,
     ) -> tuple[list[ReminderRecord], str | None]:
         """List a bounded owner page, using the immutable ordering keys of that page's last row as a cursor."""
+        after = _parse_cursor(cursor) if cursor is not None else None
         clauses = ["user_id=?"]
         params: list[str | int] = [owner]
         if status == "pending":
@@ -319,25 +329,23 @@ class ReminderStore:
             now = self.clock()
             return bool(
                 db.execute(
-                    """UPDATE reminders SET lease_owner=NULL, lease_token=NULL, lease_expires_at_ms=NULL, updated_at_ms=?,
-                   status=CASE WHEN ? IN ('delivered','failed') THEN ?
-                               WHEN ?='retry' AND attempts>=? THEN 'failed'
+                    """UPDATE reminders SET lease_owner=NULL, lease_token=NULL, lease_expires_at_ms=NULL,
+                   updated_at_ms=:now,
+                   status=CASE WHEN :outcome IN ('delivered','failed') THEN :outcome
+                               WHEN :outcome='retry' AND attempts>=:max_attempts THEN 'failed'
                                WHEN delivery_room_id IS NULL THEN 'pending' ELSE 'delivering' END,
-                   next_attempt_at_ms=?, last_error_code=CASE WHEN ?='shutdown' THEN last_error_code ELSE ? END,
-                   attempts=attempts-(?='shutdown') WHERE reminder_id=? AND lease_token=?""",
-                    (
-                        now,
-                        outcome,
-                        outcome,
-                        outcome,
-                        _MAX_ATTEMPTS,
-                        now + delay_ms,
-                        outcome,
-                        DeliveryError(code) if code is not None else None,
-                        outcome,
-                        reminder_id,
-                        lease_token,
-                    ),
+                   next_attempt_at_ms=:next_at,
+                   last_error_code=CASE WHEN :outcome='shutdown' THEN last_error_code ELSE :code END,
+                   attempts=attempts-(:outcome='shutdown') WHERE reminder_id=:reminder_id AND lease_token=:lease_token""",
+                    {
+                        "now": now,
+                        "outcome": outcome,
+                        "max_attempts": _MAX_ATTEMPTS,
+                        "next_at": now + delay_ms,
+                        "code": code,
+                        "reminder_id": reminder_id,
+                        "lease_token": lease_token,
+                    },
                 ).rowcount,
             )
 
