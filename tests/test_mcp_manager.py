@@ -341,7 +341,7 @@ def _patch_manager(monkeypatch: pytest.MonkeyPatch) -> None:
             authorization_rejected=lambda: _FakeClientSession.authorization_rejected,
         )
 
-    monkeypatch.setattr("mindroom.mcp.manager.ClientSession", _FakeClientSession)
+    monkeypatch.setattr("mindroom.mcp.manager._AnnotationSafeClientSession", _FakeClientSession)
     monkeypatch.setattr(
         "mindroom.mcp.manager.build_transport_handle",
         _build_fake_handle,

@@ -114,6 +114,7 @@ def _oauth_discovery_config(server_config: MCPServerConfig) -> OAuthDiscoveryCon
         allow_insecure_env="MINDROOM_MCP_OAUTH_ALLOW_INSECURE_DISCOVERY",
         allow_private_env="MINDROOM_MCP_OAUTH_ALLOW_PRIVATE_DISCOVERY",
         error_label="MCP OAuth",
+        client_registration=auth_config.client_registration,
     )
 
 

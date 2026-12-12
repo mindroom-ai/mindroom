@@ -2062,7 +2062,13 @@ depends_on = [
     "mindroom.config.approval",
     "mindroom.constants",
     "mindroom.tool_system.approval_exemptions",
+    "mindroom.tool_system.context_scope",
+    "mindroom.tool_system.filters",
+    "mindroom.tool_system.runtime_context",
+    "mindroom.tool_system.worker_routing",
     "mindroom.logging_config",
+    "mindroom.mcp.config",
+    "mindroom.mcp.toolkit",
     "mindroom.requester_identity",
     "mindroom.tool_approval_grants",
 ]
@@ -2608,6 +2614,7 @@ expose = [
     "is_oauth_loopback_hostname",
     "is_terminal_oauth_refresh_error_code",
     "is_valid_hosted_oauth_callback_for_request",
+    "oauth_access_token_expires_soon",
     "oauth_connect_url_requires_host_browser",
     "oauth_connection_required_payload",
     "oauth_consent_group_provider",
@@ -7510,6 +7517,7 @@ depends_on = [
 ]
 visibility = [
     "mindroom.agents",
+    "mindroom.approval.tool_approval",
     "mindroom.approval.tool_owners",
     "mindroom.headless",
     "mindroom.mcp.registry",
@@ -9950,6 +9958,7 @@ visibility = [
     "mindroom.workflow_runs.peer_delivery",
     "mindroom.agent_loop",
     "mindroom.approval.plugin_decisions",
+    "mindroom.approval.tool_approval",
     "mindroom.providers.registry",
     "mindroom.reply_scope",
     "mindroom.tool_system.invocation",
@@ -10096,6 +10105,7 @@ depends_on = [
 path = "mindroom.tool_system.filters"
 depends_on = []
 visibility = [
+    "mindroom.approval.tool_approval",
     "mindroom.mcp.manager",
     "mindroom.mcp.toolkit",
     "mindroom.tool_jobs.authorization",
@@ -12903,7 +12913,6 @@ expose = [
     "oauth_credential_generation",
     "oauth_credentials_have_required_scopes",
     "oauth_credentials_have_scopes",
-    "oauth_credentials_match_client_id",
     "oauth_credentials_satisfy_identity_policy",
     "oauth_credentials_usable",
     "oauth_credentials_worker_target",

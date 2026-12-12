@@ -144,6 +144,35 @@ def _allow_example_test_dns(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"client_registration": "invalid"}, "client_registration must be auto, dcr, or cimd"),
+        (
+            {"client_registration": "dcr", "dynamic_client_registration": False},
+            "client_registration: dcr requires dynamic_client_registration: true",
+        ),
+        (
+            {"client_registration": "cimd", "dynamic_client_registration": False, "token_endpoint_auth_method": "none"},
+            "client_registration: cimd requires dynamic_client_registration: true",
+        ),
+        (
+            {"client_registration": "cimd", "discovery": "manual", "token_endpoint_auth_method": "none"},
+            "client_registration: cimd requires discovery: auto and token_endpoint_auth_method: none",
+        ),
+        (
+            {"client_registration": "cimd"},
+            "client_registration: cimd requires discovery: auto and token_endpoint_auth_method: none",
+        ),
+    ],
+    ids=["unknown-mode", "dcr-disabled", "cimd-disabled", "cimd-manual", "cimd-default-auth-method"],
+)
+def test_discovery_config_rejects_invalid_client_registration(options: dict[str, Any], message: str) -> None:
+    """Reject impossible registration modes before bootstrapping the provider."""
+    with pytest.raises(ValueError, match=message):
+        OAuthDiscoveryConfig(resource="https://resource.example.test", **options)
+
+
 @pytest.mark.asyncio
 async def test_cross_loop_lock_releases_after_repeated_waiter_cancellation() -> None:
     """Repeated cancellation must not strand a later-acquired thread lock."""
@@ -637,7 +666,10 @@ async def test_token_requests_revalidate_dns_when_connecting(
     token_request = (
         provider.exchange_code("authorization-code", runtime_paths, token_url=token_url)
         if operation == "exchange"
-        else provider.refresh_token_data({"refresh_token": "refresh-token", "token_uri": token_url}, runtime_paths)
+        else provider.refresh_token_data(
+            {"refresh_token": "refresh-token", "token_uri": token_url, "client_id": "public-client"},
+            runtime_paths,
+        )
     )
 
     with pytest.raises(OAuthProviderError, match=f"OAuth token {operation}") as error:

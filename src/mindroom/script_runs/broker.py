@@ -1229,6 +1229,8 @@ def _build_background_approval_gate(
                     call.grant.toolkit_name,
                     call.grant.function_name,
                 ),
+                requester_id=origin.requester_id,
+                toolkit_name=call.grant.toolkit_name,
             )
             if policy_requires_approval:
                 if run.run_kind == "script_check":
@@ -1282,6 +1284,8 @@ async def _request_authored_confirmation(
         arguments,
         run.agent_name,
         None,
+        requester_id=origin.requester_id,
+        toolkit_name=call.grant.toolkit_name,
     )
     return await _request_approval(
         runtime_resolver,
