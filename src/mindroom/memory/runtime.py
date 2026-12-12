@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from mindroom.memory.contracts import MemoryBackend
     from mindroom.tool_system.plugins import ConfigPlugins, MemoryFactory, PluginGeneration
 
-__all__ = ["MemoryRuntime"]
+__all__ = ["MemoryRuntime", "bind_memory", "retire_memory"]
 
 logger = get_logger(__name__)
 
@@ -114,7 +114,7 @@ class MemoryRuntime:
             await run_coroutine_until_complete(self._stack.aclose())
 
 
-async def _bind_memory(
+async def bind_memory(
     config: Config,
     plugins: ConfigPlugins,
     *,
@@ -137,7 +137,7 @@ async def _bind_memory(
         raise
 
 
-async def _retire_memory(generation: PluginGeneration) -> None:
+async def retire_memory(generation: PluginGeneration) -> None:
     """Release this generation's references without waiting for borrowed instances."""
     if generation.memory is not None:
         await generation.memory.retire()

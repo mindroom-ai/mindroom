@@ -182,6 +182,10 @@ class PluginLifespans:
             generation = config_plugins(self.current_config(), self.runtime_paths).generation
             if self._stopped or generation is self._published:
                 return
+            if generation.plugins is self._published.plugins:
+                # A memory selector edit replaces the serving generation but not its code.
+                self._published = generation
+                return
             previous, self._published = self._published, generation
             replaced, self._running = self._running, {}
             for running in replaced.values():

@@ -6241,6 +6241,8 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.orchestrator"
 depends_on = [
+    "mindroom.memory.runtime",
+    "mindroom.config.resolution",
     "mindroom.database_runtime",
     "mindroom.matrix.http_receiver",
     "mindroom.http_pool",
@@ -7086,7 +7088,7 @@ depends_on = [
     "mindroom.tool_system.plugin_imports",
     "mindroom.tool_system.plugins",
 ]
-visibility = []
+visibility = ["mindroom.orchestrator"]
 
 [[modules]]
 path = "mindroom.memory._policy"

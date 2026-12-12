@@ -6,7 +6,14 @@ import asyncio
 import signal
 import time
 from collections.abc import Awaitable, Callable
-from contextlib import AbstractAsyncContextManager, AsyncExitStack, ExitStack, contextmanager, suppress
+from contextlib import (
+    AbstractAsyncContextManager,
+    AsyncExitStack,
+    ExitStack,
+    asynccontextmanager,
+    contextmanager,
+    suppress,
+)
 from contextvars import Context
 from dataclasses import dataclass, field
 from functools import partial
@@ -39,6 +46,7 @@ from mindroom.background_tasks import (
     wait_for_background_tasks,
 )
 from mindroom.budgets.monitor import BudgetMonitor
+from mindroom.config.resolution import memory_plugin_selectors
 from mindroom.config.runtime import validate_tool_registry
 from mindroom.constants import ROUTER_AGENT_NAME, tracking_dir
 from mindroom.delegation.recovery import cancel_approval_delegations
@@ -74,6 +82,7 @@ from mindroom.matrix_rtc.call_manager import preload_matrix_call_dependencies
 from mindroom.mcp.manager import MCPServerManager
 from mindroom.mcp.toolkit import bind_mcp_server_manager
 from mindroom.memory.auto_flush import MemoryAutoFlushService
+from mindroom.memory.runtime import bind_memory, retire_memory
 from mindroom.plugin_lifecycle import PluginLifespans
 from mindroom.providers.model_http_client import aclose_model_http_client
 from mindroom.response_activity import ActiveResponseIdentity
@@ -108,6 +117,7 @@ from mindroom.tool_system.plugins import (
     prepare_plugins,
     publish_plugins,
     release_plugins,
+    validate_memory_plugins,
 )
 from mindroom.tool_system.skills import clear_skill_cache, default_skill_roots, get_skill_snapshot
 from mindroom.workers.runtime import (
@@ -166,7 +176,7 @@ from .thread_export.workspace_sync import WorkspaceThreadExportDeps, WorkspaceTh
 
 if TYPE_CHECKING:
     import socket
-    from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping
+    from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping
     from pathlib import Path
     from types import FrameType
 
@@ -206,7 +216,7 @@ class _StagedPlugins:
     """Plugins a config reload loaded before anything stopped, with the watcher baselines taken first."""
 
     generation: PluginGeneration
-    watch: _PluginWatchCapture
+    watch: _PluginWatchCapture | None
 
 
 @dataclass(frozen=True)
@@ -988,13 +998,18 @@ class _MultiAgentOrchestrator:
         self,
         generation: PluginGeneration,
         config: Config,
-        watch: _PluginWatchCapture,
+        watch: _PluginWatchCapture | None,
     ) -> PluginReloadResult:
         """Publish ``generation``, make its hooks for ``config`` live, and adopt the watcher baselines taken before it loaded."""
+        if self._stopping:
+            msg = "Cannot publish plugins during shutdown."
+            raise RuntimeError(msg)
         result = publish_plugins(generation)
         self._plugin_generation = generation
+        self.config = config
         self.hook_registry_state.registry = config_plugins(config, self.runtime_paths).hooks
-        self.plugin_watch.replace_snapshots(*watch)
+        if watch is not None:
+            self.plugin_watch.replace_snapshots(*watch)
         reset_worker_launch_config()
         for skipped in result.skipped:
             logger.warning("Plugin skipped", plugin_path=skipped.path, error=str(skipped.error))
@@ -1046,12 +1061,7 @@ class _MultiAgentOrchestrator:
             watch = self.plugin_watch.capture(config)
             try:
                 try:
-                    generation = prepare_plugins(config, self.runtime_paths)
-                    try:
-                        validate_tool_registry(config, ConfigPlugins.of(generation, config, self.runtime_paths).tools)
-                    except BaseException:
-                        dispose_plugins(generation)
-                        raise
+                    generation = await self._prepare_serving_plugins(config)
                 except Exception as exc:
                     logger.warning(
                         "Plugin reload failed; the previous plugins stay active",
@@ -1059,7 +1069,8 @@ class _MultiAgentOrchestrator:
                         error=str(exc),
                     )
                     raise
-                result = self._commit_plugins(generation, config, watch)
+                async with self._plugin_publication(_StagedPlugins(generation, watch)):
+                    result = self._commit_plugins(generation, config, watch)
                 await self._plugin_lifespans.apply_published()
                 logger.info(
                     "Plugin reload complete",
@@ -1088,24 +1099,65 @@ class _MultiAgentOrchestrator:
     def _publish_config(self, plan: ConfigUpdatePlan, staged: _StagedPlugins | None) -> None:
         """Make the new config, its plugins, and its hook registry live in one step, with what running bots derive."""
         new_config = plan.new_config
-        self.config = new_config
-        if plan.reply_membership_policy_changed:
-            self.agent_reply_membership_sync.invalidate(new_config, reason="config_reload")
         if staged is None:
+            self.config = new_config
             # Equal plugin entries compose the hooks already live.
             self.plugin_watch.sync_roots(new_config)
             reset_worker_launch_config()
         else:
             self._commit_plugins(staged.generation, new_config, staged.watch)
+        if plan.reply_membership_policy_changed:
+            self.agent_reply_membership_sync.invalidate(new_config, reason="config_reload")
         for bot in self.agent_bots.values():
             bot.apply_published_config()
 
-    def _stage_plugins(self, plan: ConfigUpdatePlan) -> _StagedPlugins | None:
-        """Load changed plugins before anything stops, so a plugin set that cannot load fails the reload with every bot intact."""
-        if not plan.plugin_changes:
+    async def _prepare_serving_plugins(self, config: Config) -> PluginGeneration:
+        """Prepare fresh code under the import lock, then activate its providers outside the lock."""
+        generation = prepare_plugins(config, self.runtime_paths)
+        try:
+            plugins = ConfigPlugins.of(generation, config, self.runtime_paths)
+            validate_tool_registry(config, plugins.tools)
+            return (await bind_memory(config, plugins)).generation
+        except BaseException:
+            dispose_plugins(generation)
+            raise
+
+    async def _stage_plugins(self, plan: ConfigUpdatePlan) -> _StagedPlugins | None:
+        """Stage code or selection changes before any bot stops."""
+        config = plan.new_config
+        if plan.plugin_changes:
+            watch = self.plugin_watch.capture(config)
+            return _StagedPlugins(await self._prepare_serving_plugins(config), watch)
+        old = self._plugin_generation
+        if old is None:
+            validate_memory_plugins(config, ())
             return None
-        watch = self.plugin_watch.capture(plan.new_config)
-        return _StagedPlugins(prepare_plugins(plan.new_config, self.runtime_paths), watch)
+        plugins = ConfigPlugins.of(old, config, self.runtime_paths)
+        if set(memory_plugin_selectors(config).values()) == set(memory_plugin_selectors(self.config).values()):
+            validate_memory_plugins(config, plugins.memory_factories())
+            return None
+        serving = await bind_memory(config, plugins, retain=old.memory)
+        return _StagedPlugins(serving.generation, None)
+
+    @asynccontextmanager
+    async def _plugin_publication(self, staged: _StagedPlugins | None) -> AsyncIterator[None]:
+        """Unwind an unpublished candidate or retire the replaced owner, even if adoption raises."""
+        if staged is None:
+            yield
+            return
+        previous = self._plugin_generation
+        try:
+            yield
+        finally:
+            if self._plugin_generation is staged.generation:
+                if previous is not None:
+                    await retire_memory(previous)
+            else:
+                try:
+                    await retire_memory(staged.generation)
+                finally:
+                    if staged.watch is not None:
+                        dispose_plugins(staged.generation)
 
     async def initialize(self, *, sync_mcp: bool = True) -> None:
         """Initialize all managed bots, syncing MCP unless startup will do so in parallel."""
@@ -1117,11 +1169,11 @@ class _MultiAgentOrchestrator:
         freeze_startup_heap()
         watch = self.plugin_watch.capture(config)
         try:
-            generation = prepare_plugins(config, self.runtime_paths)
+            generation = await self._prepare_serving_plugins(config)
         except PluginValidationError as exc:
             # A refused plugin set, such as one missing a required plugin, fails until it or the config changes.
             raise PermanentStartupError(str(exc)) from exc
-        try:
+        async with self._plugin_publication(_StagedPlugins(generation, watch)):
             entity_names = configured_entity_names(config)
             entity_users = await prepare_managed_accounts(
                 config,
@@ -1134,10 +1186,7 @@ class _MultiAgentOrchestrator:
             if not self._journal_held:
                 await self._bind_event_journal()
             await self._tool_job_runtime.initialize()
-        except BaseException:
-            dispose_plugins(generation)
-            raise
-        self._commit_plugins(generation, config, watch)
+            self._commit_plugins(generation, config, watch)
         await self._plugin_lifespans.apply_published()
         warn_about_config_risks(config, self.runtime_paths)
         if sync_mcp:
@@ -1601,7 +1650,7 @@ class _MultiAgentOrchestrator:
         self._bind_trigger_runtimes()
         await self._emit_config_reloaded(plan, changed_entities)
 
-    async def _apply_config_update_plan(self, current_config: Config, plan: ConfigUpdatePlan) -> bool:  # noqa: PLR0915
+    async def _apply_config_update_plan(self, current_config: Config, plan: ConfigUpdatePlan) -> bool:
         """Apply one computed config update plan: stop what changes, publish the new config, then start."""
         # Accounts are ready, and their names checked, before anything stops or the config publishes.
         if plan.start or plan.restart or plan.mindroom_user_changed:
@@ -1615,18 +1664,14 @@ class _MultiAgentOrchestrator:
         await self._script_runtime.apply_update_plan(plan)
         try:
             async with self._paused_startup_maintenance() as will_replay_startup_maintenance:
-                staged = self._stage_plugins(plan)
-                try:
+                staged = await self._stage_plugins(plan)
+                async with self._plugin_publication(staged):
                     with self._use_incoming_reload_config(plan.new_config):
                         async with self._skill_reviews.fence_agents(plan.remove | plan.restart | plan.stop):
                             # Remove first, while these bots can still edit approval cards and before the owner can kick them.
                             unsettled_removals = await self.fleet.remove(plan.remove)
                             await self.fleet.stop(plan.restart | plan.stop, intent=CONFIG_RELOAD_SHUTDOWN)
-                except BaseException:
-                    if staged is not None:
-                        dispose_plugins(staged.generation)
-                    raise
-                self._publish_config(plan, staged)
+                    self._publish_config(plan, staged)
                 await self._skill_reviews.on_config_reload(current_config, plan.new_config)
                 await self._plugin_lifespans.apply_published()
                 # Now that the removal is published, recovery can judge the removed owners as gone.
@@ -1775,10 +1820,20 @@ class _MultiAgentOrchestrator:
             )
         return self._open_journal.store
 
+    async def _release_plugins(self) -> None:
+        if self._plugin_generation is not None:
+            try:
+                await retire_memory(self._plugin_generation)
+            finally:
+                release_plugins(self._plugin_generation)
+                self._plugin_generation = None
+
     async def stop(self) -> None:  # noqa: C901, PLR0915 - one ordered shutdown sequence
         """Stop all agent bots."""
         self.running = False
         self._stopping = True
+        if self._plugin_generation is not None and self._plugin_generation.memory is not None:
+            self._plugin_generation.memory.stopping = True
         self._runtime_ready_event.clear()
         # First, so integration events that arrive from now on are refused instead of reaching stopping bots.
         integration_runtimes = self._unbind_integrations()
@@ -1853,9 +1908,7 @@ class _MultiAgentOrchestrator:
                 await run_shutdown_step("tool_job_runtime", self._tool_job_runtime.stop())
             except Exception:
                 logger.exception("Background tool job runtime shutdown failed")
-            if self._plugin_generation is not None:
-                release_plugins(self._plugin_generation)
-                self._plugin_generation = None
+            await self._release_plugins()
             if self._open_journal is not None:
                 journal, self._open_journal = self._open_journal, None
                 self._journal_held = False
