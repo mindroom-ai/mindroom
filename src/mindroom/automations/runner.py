@@ -384,8 +384,8 @@ class AutomationRunner:
                 return
             if step is not None:
                 posted = await self._post(config, bot, chain, None, step, clock_offset)
-            if not posted:
-                self._record_activity(config, chain, started, failed=step is not None)
+                if not posted:
+                    self._record_activity(config, chain, started, failed=True)
         finally:
             if not posted:
                 self._release(instance)

@@ -8,10 +8,9 @@ script runs, and the MCP gateway run it as a ``ToolMiddleware`` (``build_tool_ho
 from __future__ import annotations
 
 import asyncio
-import json
 import threading
 import time
-from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar, copy_context
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -26,6 +25,7 @@ from mindroom.agent_activity.recorder import (
     ActivityContext,
     activity_enabled,
     current_tool_activity_key,
+    native_tool_reported_error,
     record_activity,
     tool_activity_scope,
 )
@@ -720,53 +720,6 @@ class _ToolBridgeTiming:
         )
 
 
-# These write functions reserve a singleton {"error": <text>} for failures, instead of a tool/status envelope.
-_ERROR_OBJECT_WRITERS = frozenset(
-    {
-        ("google_calendar", "google_calendar_write"),
-        ("google_docs", "google_docs_write"),
-        ("google_drive", "google_drive_write"),
-        ("google_sheets", "google_sheets_write"),
-        ("google_tasks", "google_tasks_write"),
-    },
-)
-_EMAIL_SENDERS = frozenset(
-    {("email", "smtp_send_email"), ("aws_ses", "aws_ses_send_email"), ("resend", "resend_send_email")},
-)
-
-
-def _gmail_text_error(function_name: str, result: str) -> bool:
-    """Recognize Gmail's legacy plain-text errors, but not successful label edits or empty searches."""
-    return result.startswith(("HTTP Error ", "Error ", "Unexpected error ", "Unexpected error:")) or (
-        function_name == "gmail_manage"
-        and (
-            result.startswith(("LABEL DELETION REQUIRES CONFIRMATION.", "Cannot delete system label "))
-            or (result.startswith("Label '") and result.endswith("' not found."))
-        )
-    )
-
-
-def _native_tool_reported_error(tool: tuple[str | None, str], result: object) -> bool:
-    """Recognize native failure envelopes without interpreting arbitrary plugin output."""
-    toolkit, function_name = tool
-    if toolkit is None or toolkit not in builtin_tool_registry().entries:
-        return False
-    if tool in _EMAIL_SENDERS:
-        return isinstance(result, str) and result != "Email sent."
-    if tool == ("email_invite", "email_invite_write"):
-        return isinstance(result, str) and result.startswith("Error:")
-    # GitHub and Gmail reserve the singleton error object for both reads and writes.
-    uses_error_object = toolkit in {"github", "gmail"} or tool in _ERROR_OBJECT_WRITERS
-    if isinstance(result, str) and '"error"' in result and (uses_error_object or '"status"' in result):
-        with suppress(ValueError, RecursionError):
-            result = json.loads(result)
-    if not isinstance(result, dict):
-        return toolkit == "gmail" and isinstance(result, str) and _gmail_text_error(function_name, result)
-    object_error = uses_error_object and result.keys() == {"error"} and isinstance(result["error"], str)
-    status_error = result.get("status") == "error" and isinstance(result.get("tool"), str)
-    return object_error or status_error
-
-
 def _record_activity_answer(
     resolved: _ResolvedToolContext,
     function: ToolFunction,
@@ -788,7 +741,11 @@ def _record_activity_answer(
         observed = result.content if isinstance(result, ToolValue) else result
         if is_oauth_connection_required_result(observed):
             diagnostic = "OAuth connection required"
-        elif _answered_failure(result) or _native_tool_reported_error(tool, observed):
+        elif _answered_failure(result) or native_tool_reported_error(
+            tool,
+            observed,
+            is_builtin=tool[0] is not None and tool[0] in builtin_tool_registry().entries,
+        ):
             diagnostic = "Tool reported an error"
     # A call's room and event identify the invocation, not what the tool accessed. None of its arguments or
     # returned text can be assumed visible to that room's members, even after redaction.
@@ -1418,6 +1375,8 @@ def build_tool_hook_middleware(
     runtime_paths: RuntimePaths,
     origin: BackgroundScriptToolOrigin | None = None,
     approval_gate: _ToolApprovalGate | None = None,
+    *,
+    record_activity: bool = True,
 ) -> ToolMiddleware:
     """Return the tool-call policy as the middleware around every tool call, in the loop and outside it.
 
@@ -1429,7 +1388,7 @@ def build_tool_hook_middleware(
     ``refused_by="plugin_hook"``. A background script's call passes its ``origin`` and the ``approval_gate`` that asks
     its requester; a call its requester denied returns a failed ``ToolOutcome`` with the denial's reason,
     ``refused_by="approval"``, without running. A call that may run collects its environment hooks once, and the shell
-    commands it runs, locally or in a worker, get what they set.
+    commands it runs, locally or in a worker, get what they set. Gate-only callers can opt out of activity recording.
     """
 
     async def middleware(call: ToolCall, call_next: ToolNext) -> object:
@@ -1449,7 +1408,7 @@ def build_tool_hook_middleware(
                 origin=origin,
             )
             key = None
-            if resolved.room_id and activity_enabled(resolved.runtime_paths):
+            if record_activity and resolved.room_id and activity_enabled(resolved.runtime_paths):
                 key = (
                     resolved.agent_name or "",
                     resolved.room_id,

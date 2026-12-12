@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from itertools import groupby
 from typing import TYPE_CHECKING
 
-from .models import RETENTION_MS, ActivityRecord, AgentActionDetail, ApprovalSettlement, now_ms
+from .models import RETENTION_MS, ActivityRecord, ActivitySettlement, AgentActionDetail, now_ms
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -49,29 +49,39 @@ WHERE agent_actions.status = 'running'
     AND agent_actions.personal_agents_json = excluded.personal_agents_json
     AND agent_actions.event_id IS excluded.event_id AND agent_actions.thread_id IS excluded.thread_id
 """
-# Only the committed approval signal uses this path. It can settle the exact card after a reload, but must not
-# overwrite the attribution, event references or previews that were captured when the card was shown.
-_SETTLE_APPROVAL = f"""{_INSERT}
+# Committed approval and delegation outcomes settle by stable ID, keeping the original attribution and previews.
+_SETTLE_ACTIVITY = f"""{_INSERT}
 ON CONFLICT (action_id) DO UPDATE SET updated_at_ms = max(agent_actions.updated_at_ms, excluded.updated_at_ms),
     status = excluded.status, summary = excluded.summary, metadata_json = excluded.metadata_json
-WHERE agent_actions.source_kind = 'approval' AND agent_actions.status = 'running'
+WHERE agent_actions.source_kind = excluded.source_kind AND agent_actions.status = 'running'
 """
-_UPDATE_APPROVAL = """
+_UPDATE_ACTIVITY = """
 UPDATE agent_actions SET updated_at_ms = max(updated_at_ms, ?), status = ?, summary = ?, metadata_json = ?
-WHERE action_id = ? AND source_kind = 'approval' AND status = 'running'
+WHERE action_id = ? AND source_kind = ? AND status = 'running'
 """
 
 
-def _write_statement(record: ActivityRecord | ApprovalSettlement) -> str:
-    if isinstance(record, ApprovalSettlement):
-        return _UPDATE_APPROVAL
+def _write_statement(record: ActivityRecord | ActivitySettlement) -> str:
+    if isinstance(record, ActivitySettlement):
+        return _UPDATE_ACTIVITY
     action = record.detail
-    return _SETTLE_APPROVAL if action.source_kind == "approval" and action.status in ("approved", "denied") else _UPSERT
+    if (action.source_kind == "approval" and action.status in ("approved", "denied")) or (
+        action.source_kind == "delegation" and action.status in ("completed", "failed")
+    ):
+        return _SETTLE_ACTIVITY
+    return _UPSERT
 
 
-def _values(record: ActivityRecord | ApprovalSettlement) -> tuple[object, ...]:
-    if isinstance(record, ApprovalSettlement):
-        return (record.updated_at_ms, record.status, record.summary, json.dumps(record.metadata), record.action_id)
+def _values(record: ActivityRecord | ActivitySettlement) -> tuple[object, ...]:
+    if isinstance(record, ActivitySettlement):
+        return (
+            record.updated_at_ms,
+            record.status,
+            record.summary,
+            json.dumps(record.metadata),
+            record.action_id,
+            record.source_kind,
+        )
     action = record.detail
     return (
         action.action_id,
@@ -143,7 +153,7 @@ class ActivityStore:
         db.execute("PRAGMA synchronous=NORMAL")
         return db
 
-    def write(self, records: Sequence[ActivityRecord | ApprovalSettlement]) -> None:
+    def write(self, records: Sequence[ActivityRecord | ActivitySettlement]) -> None:
         """Commit one batch in order, without running retention maintenance."""
         with closing(self._writer()) as db, db:
             for statement, group in groupby(records, _write_statement):

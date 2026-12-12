@@ -14,8 +14,9 @@ from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.logging_config import get_logger
 from mindroom.requester_identity import resolve_human_requester_alias
 
+from . import classify
 from .classify import action_id, agent_scope, category_for
-from .models import ActivityRecord, AgentActionDetail, ApprovalSettlement, now_ms
+from .models import ActivityRecord, ActivitySettlement, AgentActionDetail, now_ms
 from .redaction import arguments_preview, metadata_preview, text
 from .store import ActivityStore
 
@@ -36,8 +37,9 @@ __all__ = [
     "activity_enabled",
     "current_tool_activity_key",
     "is_configured_activity_agent",
+    "native_tool_reported_error",
     "record_activity",
-    "settle_approval_activity",
+    "settle_activity",
     "tool_activity_scope",
 ]
 
@@ -79,7 +81,7 @@ class AgentActivityRecorder:
     def __init__(self, storage_root: Path, *, max_pending: int = 4096) -> None:
         self.storage_root = storage_root
         self.store = ActivityStore(storage_root / "tracking" / "agent_activity.sqlite")
-        self._queue: asyncio.Queue[ActivityRecord | ApprovalSettlement | None] = asyncio.Queue(maxsize=max_pending)
+        self._queue: asyncio.Queue[ActivityRecord | ActivitySettlement | None] = asyncio.Queue(maxsize=max_pending)
         self._task: asyncio.Task[None] | None = None
         self._writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="agent_activity")
         self._next_warning = 0.0
@@ -101,10 +103,14 @@ class AgentActivityRecorder:
         if task is not None:
             if _ACTIVE.get(self.storage_root) is self:
                 del _ACTIVE[self.storage_root]
-            await self._queue.put(None)
-            await task
-            self._task = None
-            self._writer.shutdown(wait=False)
+            sentinel = asyncio.create_task(self._queue.put(None))
+            try:
+                await asyncio.wait((task, sentinel), return_when=asyncio.FIRST_COMPLETED)
+                await task
+            finally:
+                sentinel.cancel()
+                self._task = None
+                self._writer.shutdown(wait=False)
 
     def _drop(self, count: int) -> None:
         self.dropped += count
@@ -119,7 +125,7 @@ class AgentActivityRecorder:
             return False
         return True
 
-    def enqueue(self, record: ActivityRecord | ApprovalSettlement) -> None:
+    def enqueue(self, record: ActivityRecord | ActivitySettlement) -> None:
         """Enqueue a bounded, sanitized record from the primary loop without waiting."""
         try:
             self._queue.put_nowait(record)
@@ -181,25 +187,32 @@ def activity_enabled(runtime_paths: RuntimePaths) -> bool:
     return runtime_paths.storage_root in _ACTIVE
 
 
+def native_tool_reported_error(tool: tuple[str | None, str], result: object, *, is_builtin: bool) -> bool:
+    """Classify a tool's native result for the activity recorder."""
+    return classify.native_tool_reported_error(tool, result, is_builtin=is_builtin)
+
+
 def is_configured_activity_agent(config: Config, name: str) -> bool:
     """Whether an action can be safely attributed to this entity in the current config."""
     return name == ROUTER_AGENT_NAME or name in config.agents or name in config.teams
 
 
-def settle_approval_activity(
+def settle_activity(
     runtime_paths: RuntimePaths,
+    source: Literal["approval", "delegation"],
     key: tuple[str, ...],
-    status: Literal["approved", "denied"],
+    status: Literal["approved", "denied", "completed", "failed"],
     summary: str,
     *,
-    raw_status: str,
+    raw_status: str | None,
 ) -> None:
-    """Update a committed approval's existing running row without creating or re-attributing it."""
+    """Settle an existing running row without creating or re-attributing it."""
     recorder = _ACTIVE.get(runtime_paths.storage_root)
     if recorder is not None and recorder._accepts():
         recorder.enqueue(
-            ApprovalSettlement(
-                action_id("approval", *key),
+            ActivitySettlement(
+                action_id(source, *key),
+                source,
                 now_ms(),
                 status,
                 text(summary, 240),
@@ -234,6 +247,8 @@ def record_activity(
     # A stale boundary must not turn an unknown or deleted entity into a shared agent.
     names = (context.agent_name, *(name for name in context.related_agents if name != ROUTER_AGENT_NAME))
     if not all(is_configured_activity_agent(config, name) for name in names):
+        if source == "delegation" and status in ("completed", "failed"):
+            settle_activity(runtime_paths, source, key, status, summary, raw_status=raw_status)
         return
     try:
         now = now_ms()

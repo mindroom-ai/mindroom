@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
 
-    from mindroom.agent_activity.models import ActivityRecord, ApprovalSettlement
+    from mindroom.agent_activity.models import ActivityRecord, ActivitySettlement
 
 
 @pytest.mark.parametrize("name", ["smtp_send_email", "aws_ses_send_email", "resend_send_email"])
@@ -106,6 +106,29 @@ async def test_retention_clamps_reads_before_pruning_and_prunes_in_transactions(
 
 
 @pytest.mark.asyncio
+async def test_stop_does_not_hang_when_writer_dies_with_a_full_queue(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A dead consumer cannot free space for the shutdown sentinel."""
+    recorder = AgentActivityRecorder(tmp_path, max_pending=1)
+    release_writer = asyncio.Event()
+
+    async def crash() -> None:
+        await release_writer.wait()
+        msg = "writer exited unexpectedly"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(recorder, "_run", crash)
+    await recorder.start()
+    recorder.enqueue(action("pending"))
+    stop = asyncio.create_task(recorder.stop())
+    release_writer.set()
+    with pytest.raises(RuntimeError, match="writer exited unexpectedly"):
+        await asyncio.wait_for(stop, 2)
+
+
+@pytest.mark.asyncio
 async def test_writer_defers_pruning_until_enough_rows_have_accumulated(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -117,7 +140,7 @@ async def test_writer_defers_pruning_until_enough_rows_have_accumulated(
     loop = asyncio.get_running_loop()
     written = asyncio.Event()
 
-    def observed(self: ActivityStore, records: Sequence[ActivityRecord | ApprovalSettlement]) -> None:
+    def observed(self: ActivityStore, records: Sequence[ActivityRecord | ActivitySettlement]) -> None:
         write(self, records)
         loop.call_soon_threadsafe(written.set)
 
@@ -149,7 +172,7 @@ async def test_wal_writer_never_blocks_producers_or_readers_and_drains(
     started = threading.Event()
     write = ActivityStore.write
 
-    def observed(self: ActivityStore, records: Sequence[ActivityRecord | ApprovalSettlement]) -> None:
+    def observed(self: ActivityStore, records: Sequence[ActivityRecord | ActivitySettlement]) -> None:
         started.set()
         write(self, records)
 

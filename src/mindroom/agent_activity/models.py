@@ -14,11 +14,11 @@ __all__ = [
     "ActionCategory",
     "ActionStatus",
     "ActivityRecord",
+    "ActivitySettlement",
     "AgentAction",
     "AgentActionDetail",
     "AgentActionListResponse",
     "AgentScope",
-    "ApprovalSettlement",
     "now_ms",
 ]
 
@@ -86,11 +86,12 @@ class ActivityRecord:
 
 
 @dataclass(frozen=True, slots=True)
-class ApprovalSettlement:
-    """A sanitized decision that may settle an existing approval but carries no insertion attribution."""
+class ActivitySettlement:
+    """A sanitized terminal outcome without the attribution required to insert a new row."""
 
     action_id: str
+    source_kind: Literal["approval", "delegation"]
     updated_at_ms: int
-    status: Literal["approved", "denied"]
+    status: Literal["approved", "denied", "completed", "failed"]
     summary: str
     metadata: dict[str, str]

@@ -312,7 +312,7 @@ class DelegationRecordOwner:
         usage: object | None = None,
     ) -> None:
         """Settle one record; a record that is already settled keeps its first outcome."""
-        started = await run_blocking_until_complete(
+        outcome = await run_blocking_until_complete(
             partial(
                 self._finish,
                 handle,
@@ -323,12 +323,13 @@ class DelegationRecordOwner:
             ),
         )
 
-        if started is not None:
+        if outcome is not None:
+            started, stored_status = outcome
             try:
                 started_ms = int(datetime.fromisoformat(started).timestamp() * 1000)
             except (TypeError, ValueError):
                 started_ms = now_ms()
-            self._activity(handle.locator, status, started_ms)
+            self._activity(handle.locator, stored_status, started_ms)
 
     def _start(
         self,
@@ -459,7 +460,7 @@ class DelegationRecordOwner:
         output: object | None,
         error: object | None,
         usage: object | None,
-    ) -> str | None:
+    ) -> tuple[str, str] | None:
         if status not in TERMINAL_CHILD_STATUSES:
             msg = f"Invalid delegation terminal status: {status}"
             raise ValueError(msg)
@@ -492,7 +493,7 @@ class DelegationRecordOwner:
             _write_exports(handle, state, line, artifacts, final=True)
             if line:
                 _write_state(handle, state)
-            return str(state.run["started_at"]) if line else None
+            return str(state.run["started_at"]), str(state.run["status"])
 
     def _resolve_handle(self, locator: DelegationRecordLocator) -> DelegationRecordHandle:
         delegation_id = _validated_id(locator.delegation_id)

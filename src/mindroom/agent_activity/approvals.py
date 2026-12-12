@@ -9,7 +9,7 @@ from mindroom.event_journal.approval_signals import DecidedCard
 from mindroom.event_journal.identity import agent_of_principal
 from mindroom.tool_system.events import tool_args_chat_preview
 
-from .recorder import ActivityContext, is_configured_activity_agent, record_activity, settle_approval_activity
+from .recorder import ActivityContext, is_configured_activity_agent, record_activity, settle_activity
 
 if TYPE_CHECKING:
     from mindroom.config.main import Config
@@ -32,7 +32,7 @@ def record_approval_activity(config: Config, runtime_paths: RuntimePaths, card: 
         summary = "Tool approval decided"
         raw_status = card.status
         if not all(is_configured_activity_agent(config, name) for name in (agent, *sender)):
-            settle_approval_activity(runtime_paths, key, status, summary, raw_status=raw_status)
+            settle_activity(runtime_paths, "approval", key, status, summary, raw_status=raw_status)
             return
     else:
         status = "running"

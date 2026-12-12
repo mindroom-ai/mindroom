@@ -11,10 +11,15 @@ import pytest
 
 from mindroom.agent_activity.classify import action_id
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.automations.registry import AutomationDefinition
 from mindroom.automations.runner import AutomationRunner, _Chain
 from mindroom.automations.steps import Ask
 from mindroom.background_tasks import wait_for_background_tasks
+from mindroom.config.agent import AgentConfig
 from mindroom.config.automations import PluginAutomation
+from mindroom.config.generated_agents import GeneratedAgentInfo
+from mindroom.config.main import Config
+from mindroom.delegation import records
 from mindroom.delegation.records import DelegationMetadata, DelegationRecordOwner
 from mindroom.entity_resolution import persist_offline_entity_accounts
 from mindroom.external_triggers import executor as external_executor
@@ -38,7 +43,7 @@ from mindroom.scheduling import executor as scheduling_executor
 from mindroom.scheduling.executor import ScheduledWorkflowOutcome
 from mindroom.scheduling.tasks import ScheduledWorkflow
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-from tests.agent_activity.helpers import ALICE, ROOM, activity_config, recording
+from tests.agent_activity.helpers import ALIAS, ALICE, ROOM, activity_config, recording
 from tests.runtime_fixture_helpers import make_conversation_reader_mock
 from tests.runtime_fixture_helpers import test_runtime_paths as runtime_paths_for
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
@@ -48,8 +53,13 @@ if TYPE_CHECKING:
 
 
 @pytest.mark.asyncio
-async def test_delegation_owner_projects_start_and_first_committed_terminal_transition(tmp_path: Path) -> None:
-    """A replay of the primary record owner cannot change a terminal action."""
+@pytest.mark.parametrize("interrupted", [False, True], ids=["normal", "interrupted-export"])
+async def test_delegation_owner_projects_first_committed_terminal_transition(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    interrupted: bool,
+) -> None:
+    """A replay projects the first disk outcome even if it never reached the index."""
     paths, config = runtime_paths_for(tmp_path), activity_config()
     persist_offline_entity_accounts(config, paths)
     identity = ToolExecutionIdentity("matrix", "helper", ALICE, ROOM, "$thread", "$thread", "session")
@@ -62,13 +72,83 @@ async def test_delegation_owner_projects_start_and_first_committed_terminal_tran
             child_execution_identity=identity,
             delegation_id="a" * 32,
         )
-        await owner.finish(handle, status="cancelled", error="Do not index arbitrary subagent output")
-        await owner.finish(handle, status="completed")
+        if interrupted:
+            with monkeypatch.context() as fault:
+                fault.setattr(records, "_write_exports", Mock(side_effect=OSError("interrupted export")))
+                with pytest.raises(OSError, match="interrupted export"):
+                    await owner.finish(handle, status="cancelled")
+        else:
+            await owner.finish(handle, status="cancelled", error="Do not index arbitrary subagent output")
+    [pending] = await recorder.store.read("1", (), 2)
+    assert pending.detail.status == ("running" if interrupted else "failed")
+    restarted = DelegationRecordOwner(config, paths)
+    async with recording(paths.storage_root) as recorder:
+        await restarted.finish(await restarted.reopen(handle.locator), status="completed")
     [saved] = await recorder.store.read("1", (), 5)
     assert saved.detail.category == "delegation"
     assert saved.detail.status == "failed"
     assert saved.detail.metadata == {"raw_status": "cancelled"}
     assert saved.detail.redacted_error_preview is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("related_agent_removed", [False, True], ids=["retained-agent", "removed-agent"])
+async def test_delegation_settles_without_reattributing_existing_activity(
+    tmp_path: Path,
+    related_agent_removed: bool,
+) -> None:
+    """Reload may change the scope and the canonical requester, but not the running row's attribution."""
+    paths = runtime_paths_for(tmp_path)
+    config = Config.model_validate(
+        {
+            "agents": {"helper": {"display_name": "Helper"}, "planner": {"display_name": "Planner"}},
+            "authorization": {"aliases": {ALICE: [ALIAS]}},
+            "memory": {"backend": "none"},
+        },
+    )
+    config.record_generated_agents(
+        {"helper": GeneratedAgentInfo(created=False, allowed_tools=(), owners=(ALICE,))},
+        added_agents_section=False,
+    )
+    persist_offline_entity_accounts(config, paths)
+    owner = DelegationRecordOwner(config, paths)
+    identity = ToolExecutionIdentity("matrix", "helper", ALIAS, ROOM, "$t", "$t", "s", transport_agent_name="planner")
+    metadata = DelegationMetadata("helper", "helper", ALIAS, "run", "call", ROOM, "$t", "default", "task", "child")
+
+    async def start(delegation_id: str) -> records.DelegationRecordHandle:
+        return await owner.start(
+            metadata,
+            caller_execution_identity=identity,
+            child_execution_identity=identity,
+            delegation_id=delegation_id,
+        )
+
+    unrecorded = await start("unrecorded")
+    async with recording(paths.storage_root) as recorder:
+        recorded = await start("recorded")
+        reloaded = activity_config()
+        if not related_agent_removed:
+            reloaded.agents["planner"] = AgentConfig(display_name="Planner")
+        recovered = DelegationRecordOwner(reloaded, paths)
+        for handle in (recorded, unrecorded):
+            await recovered.finish(await recovered.reopen(handle.locator), status="completed")
+    rows = {row.detail.action_id: row for row in await recorder.store.read("source_kind = 'delegation'", (), 3)}
+    original = rows.pop(action_id("delegation", "recorded"))
+    assert original.detail.status == "completed"
+    assert (original.detail.requester_user_id, original.agent_scope, original.personal_agents) == (
+        ALICE,
+        "personal",
+        ("helper",),
+    )
+    assert (original.detail.room_id, original.detail.thread_id) == (ROOM, "$t")
+    if not related_agent_removed:
+        inserted = rows.pop(action_id("delegation", "unrecorded"))
+        assert (inserted.detail.status, inserted.detail.requester_user_id, inserted.agent_scope) == (
+            "completed",
+            ALIAS,
+            "shared",
+        )
+    assert rows == {}
 
 
 @pytest.mark.asyncio
@@ -110,6 +190,22 @@ async def test_record_schedules_on_settlement_and_not_on_retry(tmp_path: Path, m
     assert all(row.category == "schedule" and row.agent_name == "helper" for row in rows)
     assert next(row.event_id for row in rows if row.status == "completed") == "$trigger"
     assert all("Fixture" not in row.model_dump_json() for row in rows)
+
+
+@pytest.mark.asyncio
+async def test_automation_noop_tick_does_not_record_activity(tmp_path: Path) -> None:
+    """An idle check isn't an automation run and must not fill the activity feed."""
+    paths, config = runtime_paths_for(tmp_path), activity_config()
+    check = Mock(return_value=None)
+    bot = Mock(hook_context=Mock(send_message=AsyncMock()))
+    definition = AutomationDefinition("check", check, requires_file_memory=False)
+    memberships = AgentReplyMembershipIndex()
+    runner = AutomationRunner(paths, lambda: config, lambda _name: bot, lambda _name: definition, memberships)
+    automation = PluginAutomation(name="check", cron="0 0 * * *", room=ROOM)
+    async with recording(paths.storage_root) as recorder:
+        await runner._fire(config, ("helper", None), automation, "helper:check", timedelta(0))
+    check.assert_called_once()
+    assert await recorder.store.read("1", (), 2) == []
 
 
 @pytest.mark.asyncio

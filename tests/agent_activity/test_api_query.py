@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -11,6 +12,7 @@ from mindroom.agent_activity.models import RETENTION_MS, ActivityRecord, now_ms
 from mindroom.agent_activity.recorder import ActivityContext, record_activity
 from mindroom.tool_system.events import tool_args_chat_preview
 from tests.agent_activity.helpers import ALICE, NONMEMBER, OTHER, ROOM, AuditAPI, action, recording
+from tests.runtime_fakes import bind_test_embedded_runtime
 
 
 def test_list_filters_search_visible_columns_and_treats_wildcards_as_literals(audit: AuditAPI) -> None:
@@ -120,17 +122,22 @@ def test_cursor_orders_timestamp_ties_and_has_more_counts_only_authorized_rows(a
 
 
 @pytest.mark.asyncio
-async def test_search_cannot_detect_a_credential_in_a_recorded_tool_call(audit: AuditAPI) -> None:
-    """Exercise the same input-to-preview boundary as tool execution, then search through the public API."""
+async def test_search_cannot_detect_a_credential_in_a_recorded_approval(audit: AuditAPI) -> None:
+    """Exercise the approval card's input-to-preview boundary, then search through the public API."""
+    bind_test_embedded_runtime(
+        audit.https_app,
+        activity_store=audit.store,
+        redacted_event_ids=AsyncMock(return_value=set()),
+    )
     async with recording(audit.paths.storage_root):
         record_activity(
             audit.config,
             audit.paths,
-            ActivityContext("helper", ALICE, ROOM),
-            "tool",
+            ActivityContext("helper", ALICE, ROOM, event_id="$card"),
+            "approval",
             ("privacy",),
-            "completed",
-            "Tool call completed",
+            "running",
+            "Tool approval requested",
             arguments={"api_key": "fixture-credential", "file": "agenda.txt"},
             render_arguments=tool_args_chat_preview,
         )

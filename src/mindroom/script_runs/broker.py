@@ -944,12 +944,14 @@ class ScriptToolBroker:
                 execution_gate=lambda: self._current_execution_decision(prepared, run=run, call=call),
                 tick_slot=tick_slot,
             )
+            workflow_call = _WORKFLOW_CALL.get()
             policy = build_tool_hook_middleware(
                 context.hooks,
                 context.config,
                 context.runtime_paths,
                 origin=origin,
                 approval_gate=approval_gate,
+                record_activity=workflow_call is None or not workflow_call.gate_only,
             )
             # A script run is its own run: its calls share no conversation or session state.
             call_context = ToolCallContext(
@@ -959,7 +961,6 @@ class ScriptToolBroker:
                 call_id=call.call_id,
             )
 
-            workflow_call = _WORKFLOW_CALL.get()
             if workflow_call is None:
                 return await run_tool_call(function, arguments, call_context, middleware=(policy,))
 

@@ -73,6 +73,7 @@ from mindroom.tool_system.worker_routing import (
     serialize_tool_execution_identity,
 )
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions, default_capability_denial_message
+from tests.agent_activity.helpers import recording
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
@@ -729,6 +730,28 @@ async def test_script_call_receipt_records_that_the_tool_was_invoked(
     assert (workflow_receipt.result, workflow_receipt.metadata) == ("done", None)
     assert broker.store.get_call("run-1", "call-wf") == workflow_receipt
     assert (denied.state, denied.effect_started_at, denied.metadata) == (ScriptCallState.FAILED, None, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gate_only", [True, False], ids=["gate", "execution"])
+async def test_workflow_gate_does_not_record_a_tool_execution(tmp_path: Path, gate_only: bool) -> None:
+    """A completed gate receipt authorizes a future call; it does not say the tool ran."""
+    broker, _ = _broker(tmp_path, events=[], workflow_run_id="workflow-1")
+    request = _request()
+    async with recording(_runtime_paths(tmp_path).storage_root) as recorder:
+        receipt = await broker.execute_for_workflow(
+            broker.store.get_run(request.run_id),
+            call_id=request.call_id,
+            grant=request.grant,
+            arguments=request.arguments,
+            gate_only=gate_only,
+        )
+    assert receipt.state is ScriptCallState.COMPLETED
+    assert (receipt.effect_started_at is None) == gate_only
+    rows = await recorder.store.read("source_kind = 'tool'", (), 2)
+    assert [(row.detail.tool_name, row.detail.status) for row in rows] == (
+        [] if gate_only else [("calculate", "completed")]
+    )
 
 
 @pytest.mark.asyncio

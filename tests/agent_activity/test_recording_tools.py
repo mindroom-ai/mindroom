@@ -3,26 +3,144 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from google.oauth2.credentials import Credentials as GoogleOAuthCredentials
 
 from mindroom.config.generated_agents import GeneratedAgentInfo
 from mindroom.custom_tools import matrix_user_writes
+from mindroom.custom_tools.google_sheets import GoogleSheetsTools
 from mindroom.custom_tools.matrix_user_authority import MatrixUserActor
 from mindroom.entity_resolution import persist_offline_entity_accounts
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.message_target import MessageTarget
+from mindroom.tool_system.google_workspaces import (
+    GoogleWorkspaceConfig,
+    _workspace_tool_factory,
+    google_workspace_oauth_providers,
+)
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
+from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
-from mindroom.tool_system.toolkits import adapt_callable
+from mindroom.tool_system.toolkits import adapt_callable, toolkit_function
 from tests.agent_activity.helpers import ALICE, ROOM, activity_config, activity_tool_context, recording
 from tests.runtime_fixture_helpers import test_runtime_paths as runtime_paths_for
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workspace", [False, True], ids=["builtin", "workspace"])
+async def test_sheets_write_audits_validation_and_provider_failures(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    workspace: bool,
+) -> None:
+    """A Sheets write can return a failure string without raising; only the fixed diagnostic is indexed."""
+    paths, config = runtime_paths_for(tmp_path), activity_config()
+    context = activity_tool_context(config, paths)
+    toolkit, name = "google_sheets", "google_sheets_write"
+    factory = GoogleSheetsTools
+    if workspace:
+        [provider] = google_workspace_oauth_providers(
+            GoogleWorkspaceConfig(
+                name="example",
+                display_name="Example",
+                client_config_service="example_oauth_client",
+                allowed_hosted_domains=("example.org",),
+                services=(toolkit,),
+            ),
+        )
+        factory = _workspace_tool_factory(builtin_tool_registry().entries[toolkit], provider, "example")()
+        toolkit, name = f"example_{toolkit}", f"example_{name}"
+    sheets = factory(runtime_paths=paths, credentials_manager=MagicMock(), creds=GoogleOAuthCredentials("fixture"))
+    service = MagicMock()
+    marker = "private-provider-diagnostic"
+    execute = service.spreadsheets.return_value.values.return_value.update.return_value.execute
+    execute.side_effect = [RuntimeError(marker), {}]
+    monkeypatch.setattr(sheets, "_build_service", lambda _creds: service)
+    function = toolkit_function(sheets, name, key=toolkit, registered=toolkit)
+    assert function is not None
+    update = {"action": "update", "spreadsheet_id": "sheet", "range_name": "A1"}
+    middleware = [build_tool_hook_middleware(context.hooks, config, paths)]
+    expected = (
+        "data must be provided in update call",
+        f"Error updating Google Sheet: {marker}",
+        "Sheet updated successfully: sheet",
+    )
+    async with recording(paths.storage_root) as recorder:
+        with tool_runtime_context(context):
+            for index, output in enumerate(expected):
+                args = update if index == 0 else update | {"data": [["value"]]}
+                call = ToolCallContext(run_id="run", session_id="session", call_id=str(index), user_id=ALICE)
+                result = await run_tool_call(function, args, call, middleware=middleware)
+                assert (result.status, result.value) == ("ok", output)
+    rows = [row.detail for row in await recorder.store.read("source_kind = 'tool'", (), 4)]
+    assert len(rows) == 3
+    assert {(row.tool_name, row.category) for row in rows} == {(name, "external_write")}
+    assert sorted((row.status, row.redacted_error_preview) for row in rows) == [
+        ("completed", None),
+        ("failed", "Tool reported an error"),
+        ("failed", "Tool reported an error"),
+    ]
+    assert marker.encode() not in recorder.store.path.read_bytes()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workspace", [False, True], ids=["builtin", "workspace"])
+@pytest.mark.parametrize(
+    ("toolkit", "success"),
+    [
+        ("google_sheets", '[["Error reading Google Sheet: a literal cell value"]]'),
+        ("google_docs", '{"document":{"title":"error"},"documentUrl":"https://example.org"}'),
+        ("google_drive", '{"file":{"id":"doc"},"content":"error","contentLength":5}'),
+        ("google_calendar", '{"events":[],"message":"No upcoming events found."}'),
+        ("google_tasks", '{"taskListId":"list","tasks":[]}'),
+    ],
+)
+async def test_google_read_audits_error_envelopes_but_not_content(
+    tmp_path: Path,
+    workspace: bool,
+    toolkit: str,
+    success: str,
+) -> None:
+    """Canonical Google reads classify their reserved errors, not error words in otherwise successful data."""
+    paths, config = runtime_paths_for(tmp_path), activity_config()
+    context = activity_tool_context(config, paths)
+    name = f"{toolkit}_read"
+    output = success
+
+    async def read() -> str:
+        return output
+
+    prefix = "example_" if workspace else ""
+    function = replace(
+        adapt_callable(read),
+        name=f"{prefix}{name}",
+        registered_toolkit=f"{prefix}{toolkit}",
+        builtin_origin=(toolkit, name) if workspace else None,
+    )
+    errors = ['{"error":"private-provider-diagnostic"}']
+    if toolkit == "google_drive":
+        errors.append('{"error":"Cannot read as text.","file":{"id":"doc"}}')
+    elif toolkit == "google_sheets":
+        errors.append("Spreadsheet ID and range must be provided either in constructor or method call")
+    middleware = [build_tool_hook_middleware(context.hooks, config, paths)]
+    async with recording(paths.storage_root) as recorder:
+        with tool_runtime_context(context):
+            for index, output in enumerate((success, *errors)):
+                call = ToolCallContext(run_id="run", session_id="session", call_id=str(index), user_id=ALICE)
+                result = await run_tool_call(function, {}, call, middleware=middleware)
+                assert (result.status, result.value) == ("ok", output)
+    rows = [row.detail for row in await recorder.store.read("source_kind = 'tool'", (), 4)]
+    assert {(row.tool_name, row.category) for row in rows} == {(function.name, "tool_call")}
+    assert sorted(row.status for row in rows) == ["completed", *(["failed"] * len(errors))]
+    assert b"private-provider-diagnostic" not in recorder.store.path.read_bytes()
 
 
 @pytest.mark.asyncio
