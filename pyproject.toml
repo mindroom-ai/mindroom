@@ -396,6 +396,7 @@ reddit = [
 redshift = [
   "redshift-connector",
 ]
+reminders = []
 replicate = [
   "replicate>=1.0.7",
 ]

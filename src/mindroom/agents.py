@@ -174,6 +174,7 @@ _NO_OUTPUT_REDIRECT_TOOLKITS = frozenset(
         "oauth_connections",
         "python_sandbox",
         "react",
+        "reminders",
         "report_publishing",
         "room_files",
         "shared_directories",
