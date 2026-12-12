@@ -942,6 +942,9 @@ def _olm_receiver(
 async def _start_and_claim_olm_pairing(
     receiver: _DesktopPairingReceiver,
     sent: list[tuple[PinnedMatrixDevice, str, dict[str, object]]],
+    *,
+    helper_id: str = "HELPER1",
+    helper_key: str = "helper1-key",
 ) -> tuple[DesktopSetupOffer, str]:
     await receiver.on_event(
         _olm_event(
@@ -963,14 +966,14 @@ async def _start_and_claim_olm_pairing(
     await receiver.on_event(
         _olm_event(
             sender="@alice:example.org",
-            device_id="HELPER1",
-            ed25519="helper1-key",
+            device_id=helper_id,
+            ed25519=helper_key,
             event_type=DESKTOP_PAIRING_CLAIM_EVENT_TYPE,
             content=DesktopPairingClaim(offer.code).to_content(),
         ),
     )
     target, event_type, content = sent.pop()
-    assert target == PinnedMatrixDevice("@alice:example.org", "HELPER1", "helper1-key")
+    assert target == PinnedMatrixDevice("@alice:example.org", helper_id, helper_key)
     assert event_type == DESKTOP_PAIRING_ACCEPTED_EVENT_TYPE
     return offer, DesktopPairingAccepted.from_content(content).verification
 
@@ -1219,6 +1222,88 @@ async def test_olm_legacy_disconnect_survives_repairing_an_empty_roster(
         )
         assert DesktopDisconnectConfirmed.from_content(sent.pop()[2]).ok
         assert load_desktop_credentials(manager, requester_id=user, agent_name="computer") == _TOMBSTONE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("capabilities", "expected"),
+    [
+        pytest.param((False, False), ("HELPER2",), id="legacy-repair"),
+        pytest.param((False, True), ("HELPER1", "HELPER2"), id="opt-into-multi-computer"),
+        pytest.param((False, True, False), ("HELPER1", "HELPER2", "HELPER3"), id="legacy-on-multi-computer"),
+        pytest.param((True, False), ("HELPER1", "HELPER2"), id="legacy-on-single-nonlegacy-row"),
+    ],
+)
+async def test_olm_pairing_confirm_preserves_legacy_or_adds_computers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capabilities: tuple[bool, ...],
+    expected: tuple[str, ...],
+) -> None:
+    """A legacy helper replacement preserves its slot; multi-computer pairing never clobbers a row."""
+    paths = test_runtime_paths(tmp_path)
+    user = "@alice:example.org"
+    devices = {user: {"CHAT1": _olm_device("chat1-key")}}
+    receiver, sent = _olm_receiver(paths, monkeypatch, devices=devices)
+    manager = get_runtime_credentials_manager(paths)
+    rosters = []
+    for index, multi_computer in enumerate(capabilities, start=1):
+        helper_id, helper_key = f"HELPER{index}", f"helper{index}-key"
+        devices[user][helper_id] = _olm_device(helper_key)
+        offer, verification = await _start_and_claim_olm_pairing(
+            receiver,
+            sent,
+            helper_id=helper_id,
+            helper_key=helper_key,
+        )
+        assert offer.code is not None
+        confirm = DesktopPairingConfirm(
+            f"confirm-round-{index:05}",
+            offer.code,
+            verification,
+            helper_id,
+            helper_key,
+            metadata=DesktopPairingMetadata(label="Office", hostname="old.local", platform="darwin")
+            if index == 1
+            else DesktopPairingMetadata(),
+            multi_computer=multi_computer,
+        )
+        await receiver.on_event(
+            _olm_event(
+                sender=user,
+                device_id="CHAT1",
+                ed25519="chat1-key",
+                event_type=DESKTOP_PAIRING_CONFIRM_EVENT_TYPE,
+                content=confirm.to_content(),
+            ),
+        )
+        assert DesktopPairingConfirmed.from_content(sent.pop()[2]).ok
+        saved = load_desktop_credentials(manager, requester_id=user, agent_name="computer")
+        rosters.append(desktop_configuration_state(saved))
+
+    state = rosters[-1]
+    assert rosters[0].legacy_untargeted_ok is not capabilities[0]
+    assert tuple(row.pin.device_id for row in state.devices) == expected
+    assert state.legacy_untargeted_ok is (len(expected) == 1)
+    if len(expected) == 1:
+        old, new = rosters[0].devices[0].summary, state.devices[0].summary
+        assert new.pairing_ref != old.pairing_ref
+        assert (new.paired_at_ms, new.label) == (old.paired_at_ms, "Office")
+        assert new.hostname is None
+        assert new.platform is None
+        await receiver.on_event(
+            _olm_event(
+                sender=user,
+                device_id="CHAT1",
+                ed25519="chat1-key",
+                event_type=DESKTOP_DISCONNECT_REQUEST_EVENT_TYPE,
+                content=DesktopDisconnectRequest("disconnect-after-repair", "computer").to_content(),
+            ),
+        )
+        assert DesktopDisconnectConfirmed.from_content(sent.pop()[2]).ok
+        assert load_desktop_credentials(manager, requester_id=user, agent_name="computer") == _TOMBSTONE
+    else:
+        assert state.devices[:-1] == rosters[-2].devices
 
 
 @pytest.mark.asyncio

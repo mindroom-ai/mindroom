@@ -418,7 +418,11 @@ def test_olm_pairing_confirm_and_status_responses_round_trip_and_validate() -> N
     )
     confirm_content = confirm.to_content()
     assert confirm_content["v"] == 1
+    assert "multi_computer" not in confirm_content
     assert DesktopPairingConfirm.from_content(confirm_content) == confirm
+    multi = replace(confirm, multi_computer=True)
+    assert multi.to_content()["multi_computer"] is True
+    assert DesktopPairingConfirm.from_content(multi.to_content()) == multi
     for change in (
         {"v": 2},
         {"nonce": "   "},
@@ -427,6 +431,9 @@ def test_olm_pairing_confirm_and_status_responses_round_trip_and_validate() -> N
         {"verification": "v" * 65},
         {"device_id": "d" * 257},
         {"device_ed25519": "k" * 257},
+        {"multi_computer": "true"},
+        {"multi_computer": 1},
+        {"multi_computer": None},
     ):
         with pytest.raises(DesktopProtocolError):
             DesktopPairingConfirm.from_content({**confirm_content, **change})

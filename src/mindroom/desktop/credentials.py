@@ -105,6 +105,8 @@ def pair_desktop_computer(
     initiator: PinnedMatrixDevice | None = None,
     expected: tuple[str, str] | None = None,
     metadata: DesktopPairingMetadata | None = None,
+    replace_legacy_single: bool = False,
+    multi_computer: bool = False,
 ) -> DesktopComputer:
     """Confirm and publish a pairing under its requester-agent lock, without any Matrix I/O."""
     manager = get_runtime_credentials_manager(runtime_paths)
@@ -121,10 +123,23 @@ def pair_desktop_computer(
             expected_device_ed25519=expected[1] if expected else None,
         ) as pending:
             alias = DesktopPairingMetadata.from_content(metadata.to_content()) if metadata else DesktopPairingMetadata()
-            devices, row = _upsert_desktop_computer(state, pending, alias)
+            devices, row = _upsert_desktop_computer(state, pending, alias, replace_legacy_single=replace_legacy_single)
+            # CLI and legacy Chat can start a legacy cycle on an empty roster. An opted-in client never does.
+            legacy = (
+                not multi_computer
+                and len(devices) == 1
+                and (
+                    not state.devices
+                    or (
+                        state.legacy_untargeted_ok
+                        and (
+                            state.devices[0].identity == row.identity
+                            or (replace_legacy_single and pending.rotate_pairing_ref is None)
+                        )
+                    )
+                )
+            )
         # The token is now consumed. If file publication fails, a new setup code is required.
-        # An empty roster can start a new legacy cycle. Refreshing the sole legacy row preserves its identity.
-        legacy = not state.devices or (state.legacy_untargeted_ok and state.devices[0].identity == row.identity)
         _write_roster(store, devices, legacy=legacy)
         return row
 
@@ -133,6 +148,8 @@ def _upsert_desktop_computer(
     state: DesktopConfigurationState,
     pending: PendingDesktopPairing,
     metadata: DesktopPairingMetadata,
+    *,
+    replace_legacy_single: bool,
 ) -> tuple[list[DesktopComputer], DesktopComputer]:
     assert pending.device_user_id is not None
     assert pending.device_id is not None
@@ -148,6 +165,12 @@ def _upsert_desktop_computer(
                 "The selected pairing has changed, or the replacement computer is already paired. Start rotation again."
             )
             raise DesktopPairingError(msg)
+    elif existing is None and replace_legacy_single and state.legacy_untargeted_ok and len(devices) == 1:
+        # LEGACY_COMPAT: Deployed single-device Chat confirms pairing_confirm.v1 without multi_computer.
+        # Legacy format: the external v1 writer has no target or capability; replacing its helper changes the pin.
+        # Handling: Replace only the sole legacy row, preserving its user label but not the old hostname or platform.
+        # Coverage: tests/test_desktop_pairing.py::test_olm_pairing_confirm_preserves_legacy_or_adds_computers.
+        previous = devices[0]
     now = time.time_ns() // 1_000_000
     old = previous.summary if previous else None
     same_device = existing.summary if existing else None

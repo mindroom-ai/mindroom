@@ -358,6 +358,8 @@ class _DesktopPairingReceiver:
                 initiator=target,
                 expected=(confirm.device_id, confirm.device_ed25519),
                 metadata=confirm.metadata,
+                replace_legacy_single=not confirm.multi_computer,
+                multi_computer=confirm.multi_computer,
             )
         except ValueError as exc:
             logger.warning("desktop_pairing_confirm_rejected", agent=self.agent_name, reason=str(exc))

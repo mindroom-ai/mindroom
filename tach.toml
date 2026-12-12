@@ -21629,6 +21629,7 @@ depends_on = [
     "mindroom.mcp.config",
     "mindroom.reactive_triggers.authoring",
     "mindroom.tool_system.placement",
+    "mindroom.tool_system.registry",
     "mindroom.tool_system.worker_routing",
 ]
 

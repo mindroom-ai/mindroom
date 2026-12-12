@@ -59,10 +59,10 @@ A managed Desktop shell job records the selected pairing generation before sendi
 
 ## Olm compatibility
 
-`setup_offer.v1` adds `multi_computer: true`. `pairing_claim.v1` (payload v2)
-accepts optional hostname, platform, and label. `pairing_confirm.v1` adds a
-user-chosen alias and fallback device metadata for older helpers. All other
-pairing fields, token binding, sender authentication, and replies are unchanged.
+`setup_offer.v1` advertises `multi_computer: true`.
+`pairing_claim.v1` (payload v2) accepts optional hostname, platform, and label.
+`pairing_confirm.v1` adds a user-chosen alias, fallback device metadata for older helpers, and optional `multi_computer: true` to opt into additive pairing and targeted disconnect.
+All other pairing fields, token binding, sender authentication, and replies are unchanged.
 The requester-scoped RPCs are:
 
 - `computers_request.v1` → `computers_result.v1` (public summaries, never keys).
@@ -72,7 +72,7 @@ The requester-scoped RPCs are:
   explicit label or null to clear).
 
 A legacy client may use untargeted `disconnect_request.v1` while the scope has a single pairing and `legacy_untargeted_ok` is true.
-Re-pairing the same Matrix user ID and device ID in place preserves that flag so deployed clients can still disconnect until they support `disconnect_request.v2`.
-Adding a second computer, replacing it with a different identity, or removing any device disables untargeted disconnect for the remaining roster.
+A legacy confirmation can replace the sole legacy pairing after helper session loss, preserving untargeted disconnect without overwriting a roster already opted into multi-computer mode.
+An additive pairing of a different computer, an explicit rotation to a different identity, or a removal disables untargeted disconnect for the remaining roster.
 Removing the last device leaves an empty v2 tombstone with the flag false: the tool and revocation admission see **no pairing**.
-An untargeted disconnect of an empty roster succeeds without changing it, and the first pairing onto an empty roster enables untargeted disconnect again.
+An untargeted disconnect of an empty roster succeeds without changing it, and the first pairing onto an empty roster enables untargeted disconnect again unless the confirmation opts into multi-computer mode.

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal
 from unittest.mock import AsyncMock, MagicMock
@@ -41,7 +42,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.reply_lifecycle import ApprovalFailureKind
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.response_sources import ResponseSources
-from mindroom.tool_approval_grants import AUTO_APPROVE_OPTIONS, ApprovalOperation, grant_operation
+from mindroom.tool_approval_grants import AUTO_APPROVE_OPTIONS, ApprovalOperation, approval_binding, grant_operation
 from mindroom.tool_system.registry import builtin_tool_registry
 from tests.approval_card_helpers import (
     card_content,
@@ -966,6 +967,53 @@ async def test_changed_binding_refuses_originating_timed_action(
         )
     finally:
         await manager.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("worker_scope", "agent_name"),
+    [(None, None), (None, "code"), ("user_agent", "code")],
+    ids=["unknown-agent", "unscoped", "user-agent"],
+)
+def test_seeded_browser_desktop_default_excludes_timed_grants(
+    tmp_path: Path,
+    worker_scope: str | None,
+    agent_name: str | None,
+) -> None:
+    """Omitted Browser targets use deployment seeds through the shared layer, just as execution does."""
+    paths = test_runtime_paths(tmp_path)
+    runtime_paths = replace(
+        paths,
+        process_env={
+            **paths.process_env,
+            "MINDROOM_CREDENTIAL_SEEDS_JSON": json.dumps(
+                {"service": "browser", "credentials": {"default_target": "desktop"}},
+            ),
+        },
+    )
+    config = validate_config_with_runtime(
+        {
+            "defaults": {"worker_grantable_credentials": ["browser"]},
+            "models": {"default": {"provider": "openai", "id": "test-model"}},
+            "agents": {"code": {"display_name": "Code", "worker_scope": worker_scope, "tools": ["browser"]}},
+        },
+        runtime_paths,
+    )
+    store = get_runtime_credentials_manager(runtime_paths).shared_manager()
+    assert store.read_saved_credentials("browser") is None
+    assert store.load_credentials("browser") == {"default_target": "desktop"}
+    assert (
+        grant_operation(
+            config,
+            "browser_read",
+            {"action": "tabs"},
+            tools=builtin_tool_registry(),
+            toolkit_name="browser",
+            runtime_paths=runtime_paths,
+            agent_name=agent_name,
+            requester_id="@human:test",
+        )
+        is None
+    )
 
 
 def test_mcp_dispatch_identity_includes_remote_operation_and_binding() -> None:
@@ -2963,6 +3011,75 @@ async def test_grant_batches_pending_calls_and_survives_restart_with_fixed_expir
         continuation = await journal.principal("agent@code").approvals.approval_continuation("expired")
         assert continuation is not None
         assert continuation.calls[0].decision is None
+    finally:
+        await manager.shutdown()
+        await journal.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["desktop_read", "desktop_control", "run_desktop_shell", "browser_read"])
+async def test_pre_upgrade_desktop_offers_and_grants_are_stale_after_restart(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool_name: str,
+) -> None:
+    """Old computer scopes cannot mint grants or approve other calls, even with unchanged config."""
+    config = Config()
+    binding = approval_binding(config)
+    if tool_name == "browser_read":
+        operation = ApprovalOperation(binding, tool_name, "browser", "tabs")
+        legacy_key = binding + ':["browser_read","browser","tabs"]'
+    else:
+        operation = ApprovalOperation(binding, tool_name)
+        legacy_key = binding + ":" + json.dumps([tool_name])
+
+    path = tmp_path / "grants.db"
+    journal = EventJournalStore.open_sqlite(path)
+    manager = _manager(journal, tmp_path)
+    try:
+        with monkeypatch.context() as before_upgrade:
+            before_upgrade.setattr(ApprovalOperation, "key", property(lambda _: legacy_key))
+            first = await _card(journal, manager, "first", tool_name=tool_name, grant_op=operation)
+            await _card(journal, manager, "sibling", tool_name=tool_name, grant_op=operation)
+            await _card(journal, manager, "active", thread="$other-thread", tool_name=tool_name, grant_op=operation)
+        await journal.backend.write(
+            lambda transaction: transaction.execute(
+                """
+                INSERT INTO approval_grants (principal_id, grant_id, delivery_id, expires_at_ns, resolution_json)
+                VALUES ('router@shared', 'old-grant', 'card-active', 9000000000000000000, '{}')
+                """,
+            ),
+        )
+    finally:
+        await manager.shutdown()
+        await journal.close()
+
+    journal = EventJournalStore.open_sqlite(path)
+    manager = _manager(journal, tmp_path)
+    try:
+        result = await handle_card_response_for_test(
+            manager,
+            room_id="!room:test",
+            sender_id="@human:test",
+            card_event_id=first,
+            status="approved",
+            auto_approve_seconds=600,
+            current_binding=binding,
+            authorize_responder=lambda _agent: True,
+        )
+        assert result.recorded_status is None
+        assert manager.cards is not None
+        assert await manager.cards.approvals.approval_grant_for_card(room_id="!room:test", card_event_id=first) is None
+        # The Browser scope now covers host calls only; even a prepared Desktop operation must not reuse an old grant.
+        later = await _card(journal, manager, "later", thread="$other-thread", tool_name=tool_name, grant_op=operation)
+        responder = journal.principal("agent@code")
+        for name in ("first", "sibling", "later"):
+            continuation = await responder.approvals.approval_continuation(name)
+            assert continuation is not None
+            assert continuation.calls[0].decision is None
+        assert (await _approve(manager, first, seconds=None)).recorded_status == "approved"
+        if tool_name == "browser_read":
+            assert (await _approve(manager, later)).recorded_status == "approved"
     finally:
         await manager.shutdown()
         await journal.close()

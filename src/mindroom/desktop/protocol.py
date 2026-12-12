@@ -1060,10 +1060,11 @@ class DesktopPairingConfirm:
     device_id: str
     device_ed25519: str
     metadata: DesktopPairingMetadata = DesktopPairingMetadata()
+    multi_computer: bool = False
 
     def to_content(self) -> dict[str, object]:
         """Serialize one pairing confirmation request for Olm delivery."""
-        return {
+        content: dict[str, object] = {
             "v": _PAIRING_V1_VERSION,
             "nonce": self.nonce,
             "token": self.token,
@@ -1072,6 +1073,9 @@ class DesktopPairingConfirm:
             "device_ed25519": self.device_ed25519,
             **self.metadata.to_content(),
         }
+        if self.multi_computer:
+            content["multi_computer"] = True
+        return content
 
     @classmethod
     def from_content(cls, raw: object) -> DesktopPairingConfirm:
@@ -1085,6 +1089,7 @@ class DesktopPairingConfirm:
             device_id=_bounded_str(content, "device_id", "pairing confirm", max_length=256),
             device_ed25519=_bounded_str(content, "device_ed25519", "pairing confirm", max_length=256),
             metadata=DesktopPairingMetadata.from_content(content),
+            multi_computer=_required_bool({"multi_computer": False, **content}, "multi_computer", "pairing confirm"),
         )
 
 

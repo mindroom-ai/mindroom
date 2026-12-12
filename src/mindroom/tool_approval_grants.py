@@ -14,14 +14,11 @@ from mindroom.browser.call_limit import BROWSER_FUNCTION_NAMES
 from mindroom.config.authored_overrides import AUTHORED_OVERRIDE_INHERIT
 from mindroom.config.models import ToolConfigEntry
 from mindroom.config.tool_aliases import canonical_tool_name
-from mindroom.credentials.manager import (
-    CredentialsUnreadableError,
-    get_runtime_credentials_manager,
-    load_scoped_credentials,
-)
+from mindroom.credentials.manager import CredentialsUnreadableError, credential_layers, get_runtime_credentials_manager
 from mindroom.mcp.config import resolved_mcp_tool_prefix
 from mindroom.reactive_triggers.authoring import is_script_check_write
-from mindroom.tool_system.placement import sandbox_proxy_config
+from mindroom.tool_system.placement import primary_owns_tool_settings
+from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.worker_routing import build_agent_toolkit_worker_target, build_requester_execution_identity
 
 if TYPE_CHECKING:
@@ -44,6 +41,7 @@ __all__ = [
     "approval_timestamp",
     "canonical_arguments",
     "grant_operation",
+    "is_current_grant_operation",
     "valid_auto_approve_seconds",
 ]
 
@@ -52,6 +50,8 @@ AUTO_APPROVE_OPTIONS = (300, 600, 1800)
 EXACT_ARGUMENTS = "exact_arguments"
 ANY_ARGUMENTS = "any_arguments"
 SCHEDULED_SCOPE_OPTIONS = (EXACT_ARGUMENTS, ANY_ARGUMENTS)
+_DESKTOP_GRANT_EXCLUSIONS = frozenset({"desktop_read", "desktop_control", "run_desktop_shell"})
+_BROWSER_HOST_SCOPE = "browser-host:"
 
 
 def valid_auto_approve_seconds(value: object) -> bool:
@@ -79,7 +79,8 @@ class ApprovalOperation:
         operation = [self.tool_name]
         if self.mcp_server_id is not None and self.mcp_tool_name is not None:
             operation.extend((self.mcp_server_id, self.mcp_tool_name))
-        return self.binding + ":" + json.dumps(operation, separators=(",", ":"))
+        target = _BROWSER_HOST_SCOPE if self.tool_name in BROWSER_FUNCTION_NAMES else ""
+        return self.binding + ":" + target + json.dumps(operation, separators=(",", ":"))
 
     def scope_wire(self, scope_id: str, entity_name: str, invoking_agent: str) -> dict[str, object]:
         """Describe the same resolved target without exposing private bindings."""
@@ -92,6 +93,17 @@ class ApprovalOperation:
             "invoking_agent": invoking_agent,
             "operation": operation,
         }
+
+
+def is_current_grant_operation(tool_name: str, operation: str) -> bool:
+    """Reject persisted scopes for operations that can no longer receive the consent they offered."""
+    # LEGACY_COMPAT: Pre-roster Desktop and Browser scopes did not bind a target.
+    # Legacy format: action keys without a routing scope, last written by v2026.12.387 before multi-computer Desktop.
+    # Handling: Reject Desktop scopes and Browser scopes without the host marker; exact-call approval is unaffected.
+    # Coverage: tests/test_tool_approval_grants.py::test_pre_upgrade_desktop_offers_and_grants_are_stale_after_restart.
+    return tool_name not in _DESKTOP_GRANT_EXCLUSIONS and (
+        tool_name not in BROWSER_FUNCTION_NAMES or operation.partition(":")[2].startswith(_BROWSER_HOST_SCOPE)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,7 +221,9 @@ def _has_non_host_stored_browser_default(runtime_paths: RuntimePaths) -> bool:
         shared = manager.shared_manager()
         stores = (manager,) if shared is manager else (manager, shared)
         return any(
-            not _is_host_browser_target((store.read_saved_credentials("browser") or {}).get("default_target", "host"))
+            not _is_host_browser_target(
+                (store.load_credentials("browser", fail_on_unreadable=True) or {}).get("default_target", "host"),
+            )
             for store in stores
         )
     except (CredentialsUnreadableError, ValueError):
@@ -220,6 +234,7 @@ def _agent_browser_targets_computer(
     config: Config,
     agent_name: str,
     *,
+    tools: ToolRegistry | None,
     runtime_paths: RuntimePaths | None,
     requester_id: str | None,
 ) -> bool:
@@ -231,28 +246,29 @@ def _agent_browser_targets_computer(
             return not _is_host_browser_target(target)
         if runtime_paths is None:
             return False
-        worker_target = None
-        if (scope := agent.policy.effective_execution_scope) is not None:
-            worker_target = build_agent_toolkit_worker_target(
-                scope,
-                agent_name,
-                is_private=agent.policy.is_private,
-                execution_identity=build_requester_execution_identity(
-                    agent_name=agent_name,
-                    runtime_paths=runtime_paths,
-                    requester_id=requester_id,
-                ),
+        worker_target = build_agent_toolkit_worker_target(
+            agent.policy.effective_execution_scope,
+            agent_name,
+            is_private=agent.policy.is_private,
+            execution_identity=build_requester_execution_identity(
+                agent_name=agent_name,
                 runtime_paths=runtime_paths,
-            )
-        settings = load_scoped_credentials(
+                requester_id=requester_id,
+            ),
+            runtime_paths=runtime_paths,
+        )
+        # Match resolve_tool_settings, but fail closed rather than ignoring an unreadable saved default.
+        settings = credential_layers(
             "browser",
             credentials_manager=get_runtime_credentials_manager(runtime_paths),
             worker_target=worker_target,
             allowed_shared_services=config.get_worker_grantable_credentials(),
-            # Like resolve_tool_settings: the registered Browser's settings belong to the primary, not its worker.
-            primary_built_tool=not sandbox_proxy_config(runtime_paths).runner_mode,
-            saved_only=True,
-        )
+            primary_built_tool=primary_owns_tool_settings(
+                "browser",
+                tools if tools is not None else builtin_tool_registry(),
+                runtime_paths=runtime_paths,
+            ),
+        ).load("browser", fail_on_unreadable=True)
         return not _is_host_browser_target((settings or {}).get("default_target", "host"))
     except (CredentialsUnreadableError, ValueError):
         return True  # Unknown routing or unreadable settings cannot establish a host-only default.
@@ -262,6 +278,7 @@ def _browser_targets_computer(
     config: Config,
     arguments: dict[str, object],
     *,
+    tools: ToolRegistry | None,
     runtime_paths: RuntimePaths | None,
     agent_name: str | None,
     requester_id: str | None,
@@ -275,6 +292,7 @@ def _browser_targets_computer(
         return _agent_browser_targets_computer(
             config,
             agent_name,
+            tools=tools,
             runtime_paths=runtime_paths,
             requester_id=requester_id,
         )
@@ -288,7 +306,7 @@ def _browser_targets_computer(
 
 def _grant_excluded(tool_name: str, arguments: dict[str, object]) -> bool:
     # Pairings can change without changing an operation's config binding, even for an explicit computer selector.
-    if tool_name in {"desktop_read", "desktop_control", "run_desktop_shell"}:
+    if tool_name in _DESKTOP_GRANT_EXCLUSIONS:
         return True
     # Creating or replacing scheduled Python must never receive a timed grant, even without a registry.
     if tool_name == "triggers_write":
@@ -314,6 +332,7 @@ def grant_operation(
         and _browser_targets_computer(
             config,
             arguments,
+            tools=tools,
             runtime_paths=runtime_paths,
             agent_name=agent_name,
             requester_id=requester_id,
