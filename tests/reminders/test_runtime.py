@@ -49,6 +49,7 @@ async def test_room_setup_keeps_the_internal_user_out_of_unmanaged_reminder_dms(
     if storage_available:
         await store.remember_dm(BOT, ALICE, remembered_dm)
     else:
+        store.path.parent.mkdir(parents=True, exist_ok=True)
         store.path.write_bytes(b"not a SQLite database")
     client = Mock(spec=nio.AsyncClient, user_id="@room_setup_owner:localhost", rooms={})
     unverified = "!unverified:localhost"

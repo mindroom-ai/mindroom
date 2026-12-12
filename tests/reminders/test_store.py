@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import os
+import shutil
 import sqlite3
 import stat
 from contextlib import closing
@@ -12,18 +14,51 @@ from typing import TYPE_CHECKING
 from unittest.mock import Mock
 
 import pytest
+import pytest_asyncio
 from pydantic import ValidationError
 
 from mindroom.reminders.models import DeliveryError, ReminderUpdateRequest
 from mindroom.reminders.store import RETENTION_MS, QuotaExceededError, ReminderConflictError, ReminderStore
 from tests.reminders.conftest import ALICE, BOB, BOT, LEASE_MS, request_body
+from tests.runtime_fixture_helpers import test_runtime_paths as make_paths
 
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
+    from mindroom.reminders.models import ReminderRecord
     from tests.reminders.conftest import Clock
 
 pytestmark = pytest.mark.asyncio
 _DM = "!dm:localhost"
+
+
+@pytest.fixture
+def legacy_path(paths: RuntimePaths) -> Path:
+    """Address the pre-tracking database location."""
+    return paths.storage_root / "reminders.sqlite3"
+
+
+def _mkdir_group_writable(path: Path, mode: int) -> None:
+    path.mkdir(parents=True)
+    # A filesystem may strip setgid if the test process is not in the inherited group.
+    os.chown(path, -1, os.getegid())
+    path.chmod(mode)
+
+
+@pytest_asyncio.fixture(loop_scope="function")
+async def legacy_reminders(tmp_path: Path, legacy_path: Path, clock: Clock) -> list[ReminderRecord]:
+    """Snapshot a DB with one checkpointed reminder and committed writes still in WAL."""
+    seed = ReminderStore(make_paths(tmp_path / "seed"), clock=clock)
+    first = await seed.create(ALICE, request_body(clock, note="Checkpointed"))
+    with closing(sqlite3.connect(seed.path)) as reader:
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT count(*) FROM reminders").fetchone() == (1,)
+        second = await seed.create(ALICE, request_body(clock, due_at=clock.at(1000), note="In WAL"))
+        await seed.remember_dm(BOT, ALICE, _DM)
+        legacy_path.parent.mkdir(parents=True, exist_ok=True)
+        for suffix in ("", "-wal", "-shm"):
+            shutil.copyfile(f"{seed.path}{suffix}", f"{legacy_path}{suffix}")
+    legacy_path.chmod(0o644)
+    return [first, second]
 
 
 async def test_store_upgrade_and_reopen(
@@ -35,8 +70,7 @@ async def test_store_upgrade_and_reopen(
     """A v0 database migrates in place on a group-writable mount without changing its permissions."""
     root = store.path.parent
     mode = 0o2770
-    root.mkdir()
-    root.chmod(mode)
+    _mkdir_group_writable(root, mode)
     store.path.touch(mode=0o644)
 
     chmod = Path.chmod
@@ -68,12 +102,127 @@ async def test_store_upgrade_and_reopen(
         await reopened.create(ALICE, request_body(clock))
 
 
-async def test_new_storage_is_private(store: ReminderStore, clock: Clock) -> None:
-    """Create the database and a missing storage root with private permissions."""
+async def test_new_storage_is_private(store: ReminderStore, paths: RuntimePaths, clock: Clock) -> None:
+    """Create the database and sidecars privately under tracking/."""
+    assert store.path == paths.storage_root / "tracking" / "reminders.sqlite3"
     assert not store.path.parent.exists()
     await store.create(ALICE, request_body(clock))
     assert stat.S_IMODE(store.path.parent.stat().st_mode) == 0o700
     assert stat.S_IMODE(store.path.stat().st_mode) == 0o600
+    with closing(sqlite3.connect(store.path)) as connection:
+        assert connection.execute("SELECT count(*) FROM reminders").fetchone() == (1,)
+        for suffix in ("-wal", "-shm"):
+            assert stat.S_IMODE(Path(f"{store.path}{suffix}").stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize(
+    ("existing_mode", "link_supported"),
+    [(None, True), (0o2770, True), (None, False)],
+    ids=["fresh-tracking", "existing-mount", "no-hard-links"],
+)
+async def test_legacy_wal_migrates(
+    store: ReminderStore,
+    legacy_path: Path,
+    legacy_reminders: list[ReminderRecord],
+    existing_mode: int | None,
+    *,
+    link_supported: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Recover committed WAL records on the tracking filesystem, never on the legacy filesystem."""
+    if existing_mode is not None:
+        _mkdir_group_writable(store.path.parent, existing_mode)
+    if not link_supported:
+        monkeypatch.setattr(os, "link", Mock(side_effect=OSError(errno.EOPNOTSUPP, "hard links not supported")))
+    connect = Mock(wraps=sqlite3.connect)
+    monkeypatch.setattr(sqlite3, "connect", connect)
+
+    assert await store.list_paginated(ALICE) == (legacy_reminders, None)
+    assert await store.dm_room(BOT, ALICE) == _DM
+    assert all(Path(call.args[0]).is_relative_to(store.path.parent) for call in connect.call_args_list)
+    assert stat.S_IMODE(store.path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(store.path.parent.stat().st_mode) == (existing_mode or 0o700)
+    assert not list(legacy_path.parent.glob(f"{legacy_path.name}*"))
+    assert not list(store.path.parent.glob(".reminders-migrate-*"))
+
+
+async def test_existing_tracking_database_wins(store: ReminderStore, clock: Clock, legacy_path: Path) -> None:
+    """Do not open or delete the legacy file when the tracking database exists."""
+    record = await store.create(ALICE, request_body(clock))
+    legacy_path.write_bytes(b"untouched legacy file")
+
+    assert await store.get(ALICE, record.reminder_id) == record
+    assert legacy_path.read_bytes() == b"untouched legacy file"
+
+
+@pytest.mark.parametrize("suffix", ["", "-wal", "-shm", "-journal"])
+@pytest.mark.parametrize("kind", ["symlink", "directory"])
+async def test_legacy_paths_must_be_regular_files(
+    store: ReminderStore,
+    legacy_path: Path,
+    suffix: str,
+    kind: str,
+) -> None:
+    """Reject unsafe legacy files, even the SHM file that is not copied."""
+    legacy_path.parent.mkdir(parents=True)
+    if suffix:
+        legacy_path.touch()
+    path = Path(f"{legacy_path}{suffix}")
+    if kind == "symlink":
+        path.symlink_to(path.with_name("missing.sqlite3"))
+    else:
+        path.mkdir()
+
+    kind_name = "sidecar" if suffix else "path"
+    with pytest.raises(OSError, match=f"Reminder database {kind_name} must be a regular file"):
+        await store.list_paginated(ALICE)
+    assert not store.path.exists()
+
+
+async def test_corrupt_legacy_database_is_not_published(store: ReminderStore, legacy_path: Path) -> None:
+    """Do not delete the source or leave a staged copy if SQLite cannot read it."""
+    legacy_path.parent.mkdir(parents=True)
+    legacy_path.write_bytes(b"not a SQLite database")
+
+    with pytest.raises(sqlite3.DatabaseError):
+        await store.list_paginated(ALICE)
+    assert legacy_path.read_bytes() == b"not a SQLite database"
+    assert not store.path.exists()
+    assert not list(store.path.parent.glob(".reminders-migrate-*"))
+
+
+async def test_dm_room_ids_without_database_does_not_create_tracking(
+    store: ReminderStore,
+    paths: RuntimePaths,
+) -> None:
+    """A fresh read returns no rooms without creating the tracking directory or database."""
+    assert await store.dm_room_ids() == set()
+    assert not (paths.storage_root / "tracking").exists()
+    assert not store.path.exists()
+
+
+@pytest.mark.usefixtures("legacy_reminders")
+async def test_dm_room_ids_reads_migrated_database(store: ReminderStore, legacy_path: Path) -> None:
+    """Room exclusions are available even before the first writable store open."""
+    assert await store.dm_room_ids() == {_DM}
+    assert store.path.exists()
+    assert not legacy_path.exists()
+
+
+async def test_concurrent_stores_migrate_once(
+    paths: RuntimePaths,
+    clock: Clock,
+    store: ReminderStore,
+    legacy_path: Path,
+    legacy_reminders: list[ReminderRecord],
+) -> None:
+    """Competing first writers preserve both migrated and newly created reminders."""
+    stores = [ReminderStore(paths, clock=clock) for _ in range(8)]
+    new = await asyncio.gather(*(opener.create(ALICE, request_body(clock)) for opener in stores))
+    records, _ = await store.list_paginated(ALICE)
+    assert {row.reminder_id for row in records} == {row.reminder_id for row in legacy_reminders + new}
+    assert await store.dm_room_ids() == {_DM}
+    assert not legacy_path.exists()
 
 
 async def test_existing_database_is_secured_without_raw_open(
@@ -134,7 +283,7 @@ async def test_database_sidecars_must_be_regular_files(
 
 async def test_database_path_rejects_symlink(store: ReminderStore, clock: Clock) -> None:
     """Do not open a database through a symlink, even to a regular file."""
-    store.path.parent.mkdir()
+    store.path.parent.mkdir(parents=True)
     target = store.path.with_name("other.sqlite3")
     target.touch()
     store.path.symlink_to(target)
