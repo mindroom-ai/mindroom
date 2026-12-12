@@ -89,6 +89,18 @@ def test_keyset_pages_follow_deterministic_folder_first_walk(tmp_path: Path) -> 
     assert [r.path for r in first] == ["Zoo", "Zoo/Zebra"]
     second, cursor = files.list_entries(tmp_path, ROOM, recursive=True, cursor=cursor, limit=2)
     assert [r.path for r in second] == ["Zoo/Zebra/Leaf", "Zoo/apple"]
+    scoped, scoped_cursor = files.list_entries(tmp_path, ROOM, parent_id=zoo.entry_id, recursive=True, limit=2)
+    assert [r.path for r in scoped] == ["Zoo/Zebra", "Zoo/Zebra/Leaf"]
+    scoped, scoped_cursor = files.list_entries(
+        tmp_path,
+        ROOM,
+        parent_id=zoo.entry_id,
+        recursive=True,
+        cursor=scoped_cursor,
+        limit=2,
+    )
+    assert [r.path for r in scoped] == ["Zoo/apple"]
+    assert scoped_cursor is None
     trash_latest(tmp_path, second[-1])
     last, cursor = files.list_entries(tmp_path, ROOM, recursive=True, cursor=cursor, limit=2)
     assert cursor is None

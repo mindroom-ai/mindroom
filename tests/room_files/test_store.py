@@ -11,9 +11,9 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom.room_files import operations as files
-from mindroom.room_files import store
+from mindroom.room_files import store, trash
 from mindroom.room_files.models import RoomAccessUnavailableError
-from tests.room_files.support import ALICE, ALICE_WRITER, BOB, OTHER_ROOM, ROOM, blob_path
+from tests.room_files.support import ALICE, ALICE_WRITER, BOB, OTHER_ROOM, ROOM, blob_path, trash_latest
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -165,6 +165,42 @@ def test_failed_metadata_commit_leaves_only_collectible_blob_and_rolls_back_pare
     assert orphan.exists()
     assert store.purge_expired_trash(tmp_path, now_ms=store.timestamp_ms() + 3600_001) == 0
     assert not orphan.exists()
+
+
+@pytest.mark.parametrize("mode", ["manual", "scheduled", "orphan"])
+def test_blob_gc_requires_durable_index(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    """If journal removal cannot be synced, leave the blob for a later sweep."""
+    payload = b"retained on sync failure"
+    blob = blob_path(tmp_path, payload)
+    if mode == "orphan":
+        files.get_room_quota(tmp_path, ROOM)
+        blob.parent.mkdir(parents=True)
+        blob.write_bytes(payload)
+        trashed = None
+    else:
+        entry = files.create_file(tmp_path, ALICE_WRITER, name="file", content_bytes=payload)
+        trashed = trash_latest(tmp_path, entry)
+    now = store.timestamp_ms() + store.TRASH_RETENTION_MS + 1_000
+    index_directory = (tmp_path / _DB).parent.stat()
+    fsync = os.fsync
+
+    def fail_index_sync(fd: int) -> None:
+        if os.path.samestat(os.fstat(fd), index_directory):
+            msg = "index directory sync failed"
+            raise OSError(msg)
+        fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_index_sync)
+    sync_error = pytest.raises(RoomAccessUnavailableError, match="storage is unavailable")
+    if mode == "manual":
+        assert trashed is not None
+        with sync_error:
+            trash.purge_trash(tmp_path, ALICE_WRITER, entry_id=trashed.entry_id, expected_etag=trashed.etag)
+    else:
+        with sync_error:
+            store.purge_expired_trash(tmp_path, now_ms=now)
+    assert files.get_room_quota(tmp_path, ROOM).entry_count == 0
+    assert blob.read_bytes() == payload
 
 
 def test_blob_publication_failure_rolls_back_existing_etag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

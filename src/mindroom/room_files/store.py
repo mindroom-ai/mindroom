@@ -207,6 +207,14 @@ def _referenced(conn: sqlite3.Connection, sha256: str) -> bool:
     return conn.execute("SELECT 1 FROM versions WHERE sha256 = ? LIMIT 1", (sha256,)).fetchone() is not None
 
 
+def _unlink_after_index_sync(storage_root: Path, directory: int, name: str) -> None:
+    # DELETE journaling with synchronous=FULL need not sync the journal's removal.
+    # Under the GC write lock, make that removal durable before unlinking in the blob shard.
+    with open_directory_within_root(storage_root, _SUBDIR) as index_directory:
+        os.fsync(index_directory)
+    os.unlink(name, dir_fd=directory)
+
+
 def collect_blobs(
     storage_root: Path,
     conn: sqlite3.Connection,
@@ -225,7 +233,7 @@ def collect_blobs(
                     suppress(FileNotFoundError),
                     open_directory_within_root(storage_root, _SUBDIR / "blobs" / sha256[:2]) as directory,
                 ):
-                    os.unlink(sha256, dir_fd=directory)
+                    _unlink_after_index_sync(storage_root, directory, sha256)
 
 
 def _orphan_entries(storage_root: Path) -> Generator[tuple[int, str, str]]:
@@ -277,7 +285,7 @@ class OrphanSweep:
                     and info.st_mtime_ns // 1_000_000 < cutoff_ms
                     and not _referenced(conn, name)
                 ):
-                    os.unlink(name, dir_fd=directory)
+                    _unlink_after_index_sync(storage_root, directory, name)
                     limit -= 1
                     if limit == 0:
                         return

@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import json
 from typing import TYPE_CHECKING
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 import pytest
 
@@ -15,7 +15,7 @@ from mindroom.matrix.client_session import _RoomStateResponse
 from mindroom.matrix.http_asgi import invoke_client_api_asgi
 from mindroom.matrix.http_protocol import MAX_MXC_BODY_BYTES, HttpMatrixRequest
 from mindroom.room_files import operations
-from mindroom.room_files.models import MAX_FILE_BYTES, MAX_INLINE_BYTES, RoomAccess
+from mindroom.room_files.models import MAX_FILE_BYTES, MAX_INLINE_BYTES, MAX_PATH_BYTES, MAX_TREE_DEPTH, RoomAccess
 from tests.room_files.http_support import BASE
 from tests.room_files.support import ALICE, BOB, OTHER_ROOM, ROOM, event, plaintext
 from tests.support.matrix_http import matrix_identity
@@ -215,6 +215,53 @@ def test_inline_size_encoding_and_cross_room_ids(web: Web) -> None:
     assert web.client.get(elsewhere, headers=headers).json()["code"] == "entry_not_found"
     assert web.client.get(f"{elsewhere}/content", headers=headers).status_code == 404
     assert web.client.post(f"{elsewhere}/raw-ticket", headers=headers).status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stem", ["a:!" + "a" * 28, "ΐ" * 15 + "a"], ids=["ascii", "expanding-casefold"])
+async def test_recursive_cursor_round_trips_at_matrix_http_limits(web: Web, stem: str) -> None:
+    """The cursor for a maximum-depth, maximum-length path fits unchanged in the next Matrix query."""
+    root = web.paths.storage_root
+    access = RoomAccess(ROOM, ALICE, True, False)
+    parent_id = None
+    for _ in range(MAX_TREE_DEPTH - 1):
+        parent_id = operations.create_folder(root, access, name=stem, parent_id=parent_id).entry_id
+    first = operations.create_file(root, access, name=stem + "a", content_bytes=b"", parent_id=parent_id)
+    second = operations.create_file(root, access, name=stem + "b", content_bytes=b"", parent_id=parent_id)
+    last = operations.create_file(root, access, name="last.txt", content_bytes=b"")
+    assert len(first.path.encode()) == MAX_PATH_BYTES
+    assert first.path.count("/") + 1 == MAX_TREE_DEPTH
+    app = create_client_api_app(web.app)
+
+    async def list_page(request_id: str, **params: str | int) -> dict:
+        request = HttpMatrixRequest.from_content(
+            {
+                "v": 1,
+                "request_id": request_id,
+                "method": "GET",
+                "path": f"/api/rooms/{quote(ROOM, safe='')}/files",
+                "query": urlencode({"recursive": "true", **params}),
+            },
+        )
+        status, _, body = await invoke_client_api_asgi(
+            app,
+            request=request,
+            body=b"",
+            authenticated_user=matrix_identity(ALICE),
+            timeout_seconds=request.timeout_seconds,
+            max_response_bytes=MAX_MXC_BODY_BYTES,
+            reserve_response_bytes=lambda _: True,
+        )
+        assert status == 200, body
+        return json.loads(body)
+
+    page = await list_page("room-file-page-1", limit=MAX_TREE_DEPTH)
+    assert len(page["entries"]) == MAX_TREE_DEPTH
+    assert page["entries"][-1]["entry_id"] == first.entry_id
+    assert page["next_cursor"]
+    next_page = await list_page("room-file-page-2", cursor=page["next_cursor"])
+    assert [entry["entry_id"] for entry in next_page["entries"]] == [second.entry_id, last.entry_id]
+    assert next_page["next_cursor"] is None
 
 
 @pytest.mark.asyncio

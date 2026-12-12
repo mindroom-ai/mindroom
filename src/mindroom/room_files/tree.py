@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import re
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -24,6 +25,7 @@ from mindroom.room_files.models import (
     RoomQuotaInfo,
     StaleEtagError,
     VersionInfo,
+    split_virtual_path,
 )
 from mindroom.sqlite_utils import begun
 
@@ -104,6 +106,37 @@ def page_key(cursor: str | None, limit: int, kind: str) -> str:
 def page_cursor(kind: str, key: str | int) -> str:
     """Encode a keyset cursor scoped to one kind of listing."""
     return base64.urlsafe_b64encode(f"{kind}:{key}".encode()).decode()
+
+
+def _entry_cursor(row: sqlite3.Row) -> str:
+    # NFC names and textual UUIDs fit in under 3 KiB after base64, even at both tree limits.
+    segments = row["sort_key"].split("/")
+    ids = "/".join(segment.partition("!")[2] for segment in segments)
+    return page_cursor("entries", f"{segments[-1][0]}:{ids}:{row['path']}")
+
+
+def _entry_sort_key(key: str) -> str:
+    if not key:
+        return ""
+    kind, _, rest = key.partition(":")
+    ids, _, path = rest.partition(":")
+    entry_ids = ids.split("/")
+    try:
+        names = split_virtual_path(path)
+    except InvalidPathError:
+        raise InvalidPathError(message="Invalid page cursor.") from None
+    if (
+        kind not in {"0", "1"}
+        or len(names) != len(entry_ids)
+        or any(re.fullmatch(r"[0-9a-f]{32}", entry_id) is None for entry_id in entry_ids)
+    ):
+        raise InvalidPathError(message="Invalid page cursor.")
+    # Every nonterminal component is a folder. Match SQLite's uppercase hex ordering.
+    segments = [
+        f"0{name.casefold().encode().hex().upper()}!{entry_id}" for name, entry_id in zip(names, entry_ids, strict=True)
+    ]
+    segments[-1] = kind + segments[-1][1:]
+    return "/".join(segments)
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,10 +295,11 @@ class Tree:
     ) -> tuple[list[EntryInfo], str | None]:
         """List live children or walk the tree in depth-first, folder-first order."""
         parent_path = self.folder_path(parent_id)
+        prefix = parent_path + "/" if parent_path else ""
         # Hex preserves UTF-8 ordering; '!' makes a shorter sibling key sort before its extensions.
         rows = self.conn.execute(
             """WITH RECURSIVE walk(entry_id, path, sort_key) AS (
-                   SELECT entry_id, :prefix || name, (kind = 'file') || hex(name_key) || '!' || entry_id
+                   SELECT entry_id, name, (kind = 'file') || hex(name_key) || '!' || entry_id
                    FROM entries WHERE room_id = :room_id AND parent_id IS :parent_id AND trashed_at IS NULL
                    UNION ALL
                    SELECT e.entry_id, walk.path || '/' || e.name,
@@ -278,14 +312,13 @@ class Tree:
             {
                 "room_id": self.room_id,
                 "parent_id": parent_id,
-                "prefix": parent_path + "/" if parent_path else "",
                 "recursive": recursive,
-                "after": after,
+                "after": _entry_sort_key(after),
                 "limit": limit + 1,
             },
         ).fetchall()
-        return [self.info(row, path=row["path"]) for row in rows[:limit]], (
-            page_cursor("entries", rows[limit - 1]["sort_key"]) if len(rows) > limit else None
+        return [self.info(row, path=prefix + row["path"]) for row in rows[:limit]], (
+            _entry_cursor(rows[limit - 1]) if len(rows) > limit else None
         )
 
 
