@@ -69,6 +69,7 @@ class _Homeserver:
         self.direct = {BOB: ["!existing:localhost"]}
         self.recipient_keys: dict[str, dict[str, Any]] = {}
         self.failing_key_servers: set[str] = set()
+        self.failing_claim_servers: set[str] = set()
         self.key_queries: list[set[str]] = []
         self.key_shares: list[dict[str, Any]] = []
         self.puts: list[tuple[str, str, str, dict[str, Any]]] = []
@@ -128,13 +129,16 @@ class _Homeserver:
         return web.json_response({"device_keys": keys, "failures": failures})
 
     async def claim_keys(self, request: web.Request) -> web.Response:
-        claimed = {}
+        claimed, failures = {}, {}
         for user, devices in (await request.json())["one_time_keys"].items():
-            if _RECIPIENT_DEVICE in devices and user in self.recipient_keys:
+            server = user.partition(":")[2]
+            if server in self.failing_claim_servers:
+                failures[server] = {"status": 503}
+            elif _RECIPIENT_DEVICE in devices and user in self.recipient_keys:
                 keys = self.recipient_keys[user]["one_time_keys"]
                 key = next(iter(keys))
                 claimed[user] = {_RECIPIENT_DEVICE: {key: keys.pop(key)}}
-        return web.json_response({"one_time_keys": claimed, "failures": {}})
+        return web.json_response({"one_time_keys": claimed, "failures": failures})
 
     async def share_keys(self, request: web.Request) -> web.Response:
         self.key_shares.append((await request.json())["messages"])
@@ -301,6 +305,44 @@ async def test_key_query_without_recipient_keys_retries_before_sending_or_pinnin
     assert _RECIPIENT_DEVICE in share[owner]
     [put] = homeserver.puts
     assert put[1] == "m.room.encrypted"
+
+
+async def test_failed_one_time_key_claim_retries_before_sending_or_pinning(
+    homeserver: _Homeserver,
+    store: ReminderStore,
+    clock: Clock,
+    tmp_path: Path,
+) -> None:
+    """Device identity discovery isn't enough; the event's Megolm key must reach the recipient."""
+    domain = "remote.example"
+    owner = f"@alice:{domain}"
+    await homeserver.publish_recipient_keys(owner, tmp_path)
+    homeserver.failing_claim_servers.add(domain)
+    record = await store.create(owner, request_body(clock))
+    service = ReminderRuntimeService(store, lambda: {"helper": homeserver.bot})
+
+    assert await service._deliver_due(clock())
+    retry = await store.get(owner, record.reminder_id)
+    assert retry.status == "pending"
+    assert retry.last_error_code == DeliveryError.DM_UNAVAILABLE
+    assert retry.delivery_room_id is None
+    assert homeserver.puts == homeserver.key_shares == []
+    assert homeserver.client.olm is not None
+    olm = homeserver.client.olm
+    assert _RECIPIENT_DEVICE in olm.device_store[owner]
+    assert not olm.outbound_group_sessions
+
+    homeserver.failing_claim_servers.clear()
+    clock.now = retry.next_attempt_at_ms
+    assert await service._deliver_due(clock())
+    assert (await store.get(owner, record.reminder_id)).status == "delivered"
+    [share] = homeserver.key_shares
+    assert _RECIPIENT_DEVICE in share[owner]
+    [(dm, wire_type, _, content)] = homeserver.puts
+    assert wire_type == "m.room.encrypted"
+    session = olm.outbound_group_sessions[dm]
+    assert content["session_id"] == session.id
+    assert (owner, _RECIPIENT_DEVICE) in session.users_shared_with
 
 
 async def test_replay_keeps_pinned_fallback_when_router_starts(

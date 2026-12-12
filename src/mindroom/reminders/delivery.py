@@ -23,6 +23,8 @@ from mindroom.turn_restrictions import DENY_ALL
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from nio.crypto.sessions import OutboundGroupSession
+
     from mindroom.bot import AgentBot
     from mindroom.reminders.models import ReminderRecord
     from mindroom.reminders.store import ReminderStore
@@ -48,6 +50,30 @@ def _recipient_keys_ready(client: MindRoomAsyncClient, owner: str) -> bool:
         and owner not in client.users_for_key_query
         and any(not peer.blacklisted for peer in olm.device_store.active_user_devices(owner))
     )
+
+
+def _shared_recipient_session(client: MindRoomAsyncClient, room: str, owner: str) -> OutboundGroupSession | None:
+    olm = client.olm
+    if olm is None or (session := olm.outbound_group_sessions.get(room)) is None or not session.shared:
+        return None
+    if any(
+        (owner, peer.id) in session.users_shared_with and not peer.blacklisted
+        for peer in olm.device_store.active_user_devices(owner)
+    ):
+        return session
+    return None
+
+
+async def _prepare_recipient_session(client: MindRoomAsyncClient, room: str, owner: str) -> OutboundGroupSession | None:
+    session = _shared_recipient_session(client, room, owner)
+    if session is not None and not session.expired:
+        return session
+    await client.share_group_session(room, ignore_unverified_devices=True)
+    session = _shared_recipient_session(client, room, owner)
+    if session is None:
+        # Nio can mark a group shared even when a partial key claim yielded no recipient.
+        client.invalidate_outbound_session(room)
+    return session
 
 
 async def is_private_dm(client: nio.AsyncClient, room: str, sender: str, owner: str) -> bool | None:
@@ -248,6 +274,7 @@ class ReminderDelivery:
             return DeliveryError.DM_UNAVAILABLE
         owner = record.user_id
         members = {sender, owner}
+        group: OutboundGroupSession | None = None
 
         def session_live() -> bool:
             return (
@@ -266,6 +293,8 @@ class ReminderDelivery:
                 and cached.members_synced
                 and cached.users.keys() == members
                 and _recipient_keys_ready(client, owner)
+                # Once prepared, reject a wire send if nio replaced the verified group session.
+                and (group is None or _shared_recipient_session(client, room, owner) is group)
             )
 
         if not session_live() or not cached.users.keys() <= members:
@@ -280,7 +309,7 @@ class ReminderDelivery:
         cached.members_synced = True
         if not _recipient_keys_ready(client, owner):
             await client.keys_query(user_set=members)
-        if not allowed():
+        if not allowed() or (group := await _prepare_recipient_session(client, room, owner)) is None:
             return DeliveryError.DM_UNAVAILABLE
         if not await self._store.pin_delivery_attempt(record.reminder_id, record.lease_token, room, sender, device):
             return DeliveryError.REPLAY_UNSAFE
