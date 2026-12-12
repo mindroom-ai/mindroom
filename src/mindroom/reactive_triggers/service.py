@@ -1550,9 +1550,13 @@ class ReactiveTriggerService:
             )
             reason = f"unexpected_error:{type(exc).__name__}"
             max_attempts = 1 if isinstance(exc, (ValidationError, json.JSONDecodeError)) else 5
-            if firing.status == "claimed" and rule is not None:
+            if rule is not None and firing.status in ("claimed", "pending"):
                 result = DispatchResult("failed" if max_attempts == 1 else "retry", reason=reason)
-                await run_coroutine_until_complete(self._record_dispatch_result(firing, rule, config, result))
+                await run_coroutine_until_complete(
+                    self._record_dispatch_result(firing, rule, config, result)
+                    if firing.status == "claimed"
+                    else self._record_pending_retry(firing, rule, config, reason, max_attempts=max_attempts),
+                )
             elif firing.status in ("claimed", "pending"):
                 update = store.mark_delivery_retry if firing.status == "claimed" else store.defer_pending_firing
                 await self._run_store_update_safe(update, firing.id, reason, max_attempts=max_attempts)
@@ -1578,15 +1582,32 @@ class ReactiveTriggerService:
         default_skip_reason: str,
         default_retry_reason: str,
     ) -> None:
-        assert self._store is not None
         if rejection.status == "skipped":
             await self._skip_firing(firing, rule, config, rejection.reason or default_skip_reason)
         else:
-            await self._run_store_update_safe(
-                self._store.defer_pending_firing,
-                firing.id,
-                rejection.reason or default_retry_reason,
+            await run_coroutine_until_complete(
+                self._record_pending_retry(firing, rule, config, rejection.reason or default_retry_reason),
             )
+
+    async def _record_pending_retry(
+        self,
+        firing: FiringRecord,
+        rule: ReactiveTriggerRecord,
+        config: Config,
+        reason: str,
+        *,
+        max_attempts: int = 5,
+    ) -> None:
+        """Defer before claim and project only if the retry commits a terminal failure."""
+        assert self._store is not None
+        retry = await self._run_store_update_safe(
+            self._store.defer_pending_firing,
+            firing.id,
+            reason,
+            max_attempts=max_attempts,
+        )
+        if retry == "failed":
+            self._project_firing_activity(firing, rule, config, "failed")
 
     async def _check_pending_access(
         self,
@@ -1736,6 +1757,26 @@ class ReactiveTriggerService:
             if retry != "failed":
                 return
             settled = "failed"
+        self._project_firing_activity(
+            firing,
+            rule,
+            config,
+            settled,
+            thread_id=result.thread_id,
+            matrix_event_id=result.matrix_event_id,
+        )
+
+    def _project_firing_activity(
+        self,
+        firing: FiringRecord,
+        rule: ReactiveTriggerRecord,
+        config: Config,
+        settled: Literal["delivered", "skipped", "failed"],
+        *,
+        thread_id: str | None = None,
+        matrix_event_id: str | None = None,
+    ) -> None:
+        """Project a terminal firing that already committed to the ledger."""
         record_activity(
             config,
             self.runtime_paths,
@@ -1743,8 +1784,8 @@ class ReactiveTriggerService:
                 rule.target.agent,
                 rule.owner_user_id,
                 rule.target.room_id,
-                result.thread_id or (None if rule.target.thread_id == "origin" else rule.target.thread_id),
-                result.matrix_event_id if settled == "delivered" else None,
+                thread_id or (None if rule.target.thread_id == "origin" else rule.target.thread_id),
+                matrix_event_id if settled == "delivered" else None,
             ),
             "reactive_trigger",
             (reactive_trigger_transaction_id(firing),),

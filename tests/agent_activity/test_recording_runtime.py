@@ -524,13 +524,16 @@ async def test_reactive_trigger_records_only_after_delivery_retries_are_exhauste
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["disabled-pending", "disabled-claimed", "target-skip", "target-retry"])
-async def test_reactive_trigger_early_exit_only_audits_terminal_skips(
+@pytest.mark.parametrize(
+    "case",
+    ["disabled-pending", "disabled-claimed", "target-skip", "target-retry", "target-error"],
+)
+async def test_reactive_trigger_early_exit_only_audits_terminal_outcomes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     case: str,
 ) -> None:
-    """A known rule gets a skipped audit row only once the ledger commits that terminal outcome."""
+    """A known rule gets an audit row for a committed skip or exhausted pending retry, not for backoff."""
     paths, config = runtime_paths_for(tmp_path), activity_config()
     store = ReactiveTriggerStore(paths)
     now = time.time()
@@ -559,9 +562,15 @@ async def test_reactive_trigger_early_exit_only_audits_terminal_skips(
         [firing] = store.list_due_firings()
     if case.startswith("disabled"):
         assert store.set_enabled(rule.trigger_id, False) is not None
-    else:
-        rejection = dispatch.DispatchResult("retry" if case == "target-retry" else "skipped", reason=case)
+    elif case == "target-skip":
+        rejection = dispatch.DispatchResult("skipped", reason=case)
         monkeypatch.setattr(reactive_service, "check_reactive_target_access", AsyncMock(return_value=rejection))
+    elif case == "target-error":
+        monkeypatch.setattr(
+            reactive_service,
+            "check_reactive_target_access",
+            AsyncMock(side_effect=RuntimeError("Fixture target lookup failed")),
+        )
     service = ReactiveTriggerService(
         runtime_paths=paths,
         config_provider=lambda: config,
@@ -569,17 +578,26 @@ async def test_reactive_trigger_early_exit_only_audits_terminal_skips(
         memberships=AgentReplyMembershipIndex(),
         store=store,
     )
+    retry_reason = {"target-retry": "target_bot_unavailable", "target-error": "unexpected_error:RuntimeError"}.get(case)
+    attempts = 5 if retry_reason is not None else 1
     async with recording(paths.storage_root) as recorder:
-        await service._process_firing(firing)
-    saved = store._get_firing(firing.id)
-    assert saved is not None
-    rows = await recorder.store.read("1", (), 2)
-    if case == "target-retry":
-        assert saved.status == "pending"
-        assert saved.error_message == case
-        assert not rows
-    else:
-        assert saved.status == "skipped"
-        [row] = rows
-        assert row.detail.action_id == action_id("reactive_trigger", dispatch.reactive_trigger_transaction_id(firing))
-        assert (row.detail.status, row.detail.metadata) == ("failed", {"raw_status": "skipped"})
+        enqueue = Mock(wraps=recorder.enqueue)
+        monkeypatch.setattr(recorder, "enqueue", enqueue)
+        for attempt in range(1, attempts + 1):
+            await service._process_firing(firing)
+            saved = store._get_firing(firing.id)
+            assert saved is not None
+            if retry_reason is not None:
+                assert (saved.attempt_count, saved.error_message) == (attempt, retry_reason)
+            if attempt < attempts:
+                assert saved.status == "pending"
+                enqueue.assert_not_called()
+            firing = saved
+        enqueue.assert_called_once()
+    terminal = "failed" if retry_reason is not None else "skipped"
+    assert firing.status == terminal
+    [row] = await recorder.store.read("1", (), 2)
+    assert row.detail.action_id == action_id("reactive_trigger", dispatch.reactive_trigger_transaction_id(firing))
+    assert row.detail.status == "failed"
+    if terminal == "skipped":
+        assert row.detail.metadata == {"raw_status": "skipped"}
