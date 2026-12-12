@@ -202,46 +202,60 @@ def _has_non_host_template_browser_default(template: PersonalAgentTemplateConfig
         return True  # A raw, malformed per-user override cannot establish a host-only default.
 
 
-def _has_non_host_stored_browser_default(
-    config: Config,
-    runtime_paths: RuntimePaths,
-    *,
-    agent_name: str | None,
-    requester_id: str | None,
-) -> bool:
+def _has_non_host_stored_browser_default(runtime_paths: RuntimePaths) -> bool:
+    """Check both runtime stores conservatively when no invoking agent is known."""
     try:
         manager = get_runtime_credentials_manager(runtime_paths)
         shared = manager.shared_manager()
-        for store in (manager,) if shared is manager else (manager, shared):
-            if not _is_host_browser_target(
-                (store.read_saved_credentials("browser") or {}).get("default_target", "host"),
-            ):
-                return True
-        if agent_name is None:
+        stores = (manager,) if shared is manager else (manager, shared)
+        return any(
+            not _is_host_browser_target((store.read_saved_credentials("browser") or {}).get("default_target", "host"))
+            for store in stores
+        )
+    except (CredentialsUnreadableError, ValueError):
+        return True
+
+
+def _agent_browser_targets_computer(
+    config: Config,
+    agent_name: str,
+    *,
+    runtime_paths: RuntimePaths | None,
+    requester_id: str | None,
+) -> bool:
+    """Resolve the invoking agent's Browser target with the same authored-over-stored precedence as the toolkit."""
+    try:
+        agent = config.resolve_agent(agent_name)
+        authored = next((entry.tool_config_overrides for entry in agent.tools.authored if entry.name == "browser"), {})
+        if (target := authored.get("default_target", AUTHORED_OVERRIDE_INHERIT)) != AUTHORED_OVERRIDE_INHERIT:
+            return not _is_host_browser_target(target)
+        if runtime_paths is None:
             return False
-        policy = config.resolve_agent(agent_name).policy
-        if policy.effective_execution_scope is None:
-            return False  # Unscoped Browser settings use the runtime stores already checked above.
-        target = build_agent_toolkit_worker_target(
-            policy.effective_execution_scope,
-            agent_name,
-            is_private=policy.is_private,
-            execution_identity=build_requester_execution_identity(
-                agent_name=agent_name,
+        manager = get_runtime_credentials_manager(runtime_paths)
+        scope = agent.policy.effective_execution_scope
+        if scope is None:
+            settings = manager.read_saved_credentials("browser")
+        else:
+            worker_target = build_agent_toolkit_worker_target(
+                scope,
+                agent_name,
+                is_private=agent.policy.is_private,
+                execution_identity=build_requester_execution_identity(
+                    agent_name=agent_name,
+                    runtime_paths=runtime_paths,
+                    requester_id=requester_id,
+                ),
                 runtime_paths=runtime_paths,
-                requester_id=requester_id,
-            ),
-            runtime_paths=runtime_paths,
-        )
-        settings = load_scoped_credentials(
-            "browser",
-            credentials_manager=manager,
-            worker_target=target,
-            allowed_shared_services=config.get_worker_grantable_credentials(),
-            # Like resolve_tool_settings: the registered Browser's settings belong to the primary, not its worker.
-            primary_built_tool=not sandbox_proxy_config(runtime_paths).runner_mode,
-            saved_only=True,
-        )
+            )
+            settings = load_scoped_credentials(
+                "browser",
+                credentials_manager=manager,
+                worker_target=worker_target,
+                allowed_shared_services=config.get_worker_grantable_credentials(),
+                # Like resolve_tool_settings: the registered Browser's settings belong to the primary, not its worker.
+                primary_built_tool=not sandbox_proxy_config(runtime_paths).runner_mode,
+                saved_only=True,
+            )
         return not _is_host_browser_target((settings or {}).get("default_target", "host"))
     except (CredentialsUnreadableError, ValueError):
         return True  # Unknown routing or unreadable settings cannot establish a host-only default.
@@ -259,21 +273,19 @@ def _browser_targets_computer(
         return True
     if (target := arguments.get("target")) is not None:
         return not _is_host_browser_target(target)
-    # Host-only Browser offers hide `target`. Permit omission only if neither authored nor stored defaults can
-    # route it to a desktop. Stored settings can change independently of the operation's config binding.
+    # Host-only Browser offers hide `target`. Use the invoking agent's effective default when known.
+    if agent_name is not None:
+        return _agent_browser_targets_computer(
+            config,
+            agent_name,
+            runtime_paths=runtime_paths,
+            requester_id=requester_id,
+        )
     return (
         _has_non_host_browser_default(config.defaults.tools)
         or any(_has_non_host_browser_default(agent.tools) for agent in config.agents.values())
         or any(_has_non_host_template_browser_default(template) for template in config.personal_agents.values())
-        or (
-            runtime_paths is not None
-            and _has_non_host_stored_browser_default(
-                config,
-                runtime_paths,
-                agent_name=agent_name,
-                requester_id=requester_id,
-            )
-        )
+        or (runtime_paths is not None and _has_non_host_stored_browser_default(runtime_paths))
     )
 
 

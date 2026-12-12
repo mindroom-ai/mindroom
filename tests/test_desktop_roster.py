@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from mindroom.config.authored_overrides import AUTHORED_OVERRIDE_INHERIT
 from mindroom.config.main import Config
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.credentials.manager import (
@@ -565,6 +566,91 @@ def test_browser_timed_grants_reject_authored_desktop_default(raw: dict[str, obj
     assert isinstance(grant_operation(config, "browser_read", {"action": "tabs", "target": "host"}), ApprovalOperation)
 
 
+def _browser_tabs_grant(
+    config: Config,
+    agent_name: str | None,
+    *,
+    runtime_paths: RuntimePaths | None = None,
+) -> ApprovalOperation | None:
+    return grant_operation(
+        config,
+        "browser_read",
+        {"action": "tabs"},
+        tools=builtin_tool_registry(),
+        toolkit_name="browser",
+        runtime_paths=runtime_paths,
+        agent_name=agent_name,
+        requester_id=_USER,
+    )
+
+
+def test_browser_timed_grant_ignores_other_agents_desktop_defaults() -> None:
+    """A different agent's desktop routing does not affect the invoking agent's host Browser."""
+    config = Config.model_validate(
+        {
+            "defaults": {"tools": ["browser"]},
+            "agents": {
+                "agent_a": {"display_name": "Agent A"},
+                "agent_b": {"display_name": "Agent B", "tools": [{"browser": {"default_target": "desktop"}}]},
+            },
+        },
+    )
+
+    host = _browser_tabs_grant(config, "agent_a")
+    assert isinstance(host, ApprovalOperation)
+    assert (host.mcp_server_id, host.mcp_tool_name) == ("browser", "tabs")
+    assert _browser_tabs_grant(config, "agent_b") is None
+    assert _browser_tabs_grant(config, None) is None
+
+
+@pytest.mark.parametrize("host_override", ["authored", "scoped"])
+def test_browser_timed_grant_uses_effective_stored_default(tmp_path: Path, host_override: str) -> None:
+    """A higher-precedence host setting wins over the shared desktop setting."""
+    paths = test_runtime_paths(tmp_path)
+    config = Config.model_validate(
+        {
+            "defaults": {"worker_scope": "shared", "worker_grantable_credentials": ["browser"], "tools": ["browser"]},
+            "agents": {
+                "agent_a": {
+                    "display_name": "Agent A",
+                    "tools": [{"browser": {"default_target": "host"}}] if host_override == "authored" else [],
+                },
+                "agent_b": {"display_name": "Agent B"},
+            },
+        },
+    )
+    manager = get_runtime_credentials_manager(paths)
+    manager.shared_manager().save_credentials("browser", {"default_target": "desktop"})
+    if host_override == "scoped":
+        manager.for_primary_runtime_agent_scope("agent_a").save_credentials("browser", {"default_target": "host"})
+
+    assert isinstance(_browser_tabs_grant(config, "agent_a", runtime_paths=paths), ApprovalOperation)
+    assert _browser_tabs_grant(config, "agent_b", runtime_paths=paths) is None
+
+
+def test_browser_timed_grant_uses_merged_authored_default(tmp_path: Path) -> None:
+    """An authored default wins over saved settings unless the agent clears it with inherit."""
+    paths = test_runtime_paths(tmp_path)
+    config = Config.model_validate(
+        {
+            "defaults": {"tools": [{"browser": {"default_target": "host"}}]},
+            "agents": {
+                "agent_a": {"display_name": "Agent A", "tools": ["browser"]},
+                "agent_b": {
+                    "display_name": "Agent B",
+                    "tools": [{"browser": {"default_target": AUTHORED_OVERRIDE_INHERIT}}],
+                },
+                "agent_c": {"display_name": "Agent C", "tools": ["browser"], "include_default_tools": False},
+            },
+        },
+    )
+    get_runtime_credentials_manager(paths).save_credentials("browser", {"default_target": "desktop"})
+
+    assert isinstance(_browser_tabs_grant(config, "agent_a", runtime_paths=paths), ApprovalOperation)
+    assert _browser_tabs_grant(config, "agent_b", runtime_paths=paths) is None
+    assert _browser_tabs_grant(config, "agent_c", runtime_paths=paths) is None
+
+
 @pytest.mark.parametrize("placement", ["global", "shared", "agent", "user", "user_agent"])
 @pytest.mark.parametrize("unreadable", [False, True], ids=["desktop-default", "unreadable"])
 def test_browser_timed_grants_check_dashboard_default(tmp_path: Path, placement: str, *, unreadable: bool) -> None:
@@ -601,7 +687,9 @@ def test_browser_timed_grants_check_dashboard_default(tmp_path: Path, placement:
             tools=registry,
             toolkit_name="browser",
             runtime_paths=paths,
-            **_SCOPE,
+            # With no invoking agent, both the runtime and its separate shared store are checked conservatively.
+            agent_name=None if placement == "shared" else "computer",
+            requester_id=_USER,
         )
 
     host = operation()
