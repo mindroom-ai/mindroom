@@ -21619,7 +21619,14 @@ depends_on = ["mindroom.logging_config"]
 
 [[modules]]
 path = "mindroom.tool_approval_grants"
-depends_on = ["mindroom.config.tool_aliases", "mindroom.mcp.config", "mindroom.reactive_triggers.authoring"]
+depends_on = [
+    "mindroom.browser.call_limit",
+    "mindroom.config.authored_overrides",
+    "mindroom.config.models",
+    "mindroom.config.tool_aliases",
+    "mindroom.mcp.config",
+    "mindroom.reactive_triggers.authoring",
+]
 
 [[modules]]
 path = "mindroom.trafilatura_call_limit"

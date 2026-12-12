@@ -8,12 +8,18 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
+from pydantic import TypeAdapter, ValidationError
+
+from mindroom.browser.call_limit import BROWSER_FUNCTION_NAMES
+from mindroom.config.authored_overrides import AUTHORED_OVERRIDE_INHERIT
+from mindroom.config.models import ToolConfigEntry
 from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.mcp.config import resolved_mcp_tool_prefix
 from mindroom.reactive_triggers.authoring import is_script_check_write
 
 if TYPE_CHECKING:
     from mindroom.config.main import Config
+    from mindroom.config.personal_agents import PersonalAgentTemplateConfig
     from mindroom.tool_system.registry import ToolRegistry
 
 __all__ = [
@@ -98,8 +104,8 @@ _BUILTIN_ARGUMENT_SCOPES = {
     "todo": ("todo", "action"),
     "scheduler": ("scheduler", "action"),
     "attachment": ("attachment", "action"),
-    "run_desktop_shell": ("desktop", "computer"),
 }
+_TOOL_ENTRIES = TypeAdapter(list[ToolConfigEntry])
 _TOOLKIT_DISPATCH_SCOPED_ARGS: dict[tuple[str, str], str] = {
     ("file_generation", "generate_file"): "format",
     ("visualization", "create_chart"): "chart_type",
@@ -162,6 +168,59 @@ def _action_scoped_tool(
     return _toolkit_dispatch_scope(tool_name, tools=tools, candidate_toolkits=None)
 
 
+def _is_host_browser_target(target: object) -> bool:
+    return isinstance(target, str) and target.strip().lower() == "host"
+
+
+def _has_non_host_browser_default(entries: list[ToolConfigEntry]) -> bool:
+    return any(
+        entry.name == "browser"
+        and (target := entry.overrides.get("default_target", "host")) != AUTHORED_OVERRIDE_INHERIT
+        and not _is_host_browser_target(target)
+        for entry in entries
+    )
+
+
+def _has_non_host_template_browser_default(template: PersonalAgentTemplateConfig) -> bool:
+    if _has_non_host_browser_default(template.agent.tools):
+        return True
+    try:
+        return any(
+            _has_non_host_browser_default(_TOOL_ENTRIES.validate_python(overrides["tools"]))
+            for overrides in template.users.values()
+            if "tools" in overrides
+        )
+    except ValidationError:
+        return True  # A raw, malformed per-user override cannot establish a host-only default.
+
+
+def _browser_targets_computer(config: Config, arguments: dict[str, object]) -> bool:
+    if arguments.get("computer") is not None:
+        return True
+    if (target := arguments.get("target")) is not None:
+        return not _is_host_browser_target(target)
+    # A grant without an explicit host target must be safe under every authored browser default,
+    # including personal agent templates that have not been provisioned yet.
+    return (
+        _has_non_host_browser_default(config.defaults.tools)
+        or any(_has_non_host_browser_default(agent.tools) for agent in config.agents.values())
+        or any(_has_non_host_template_browser_default(template) for template in config.personal_agents.values())
+    )
+
+
+def _grant_excluded(config: Config, tool_name: str, arguments: dict[str, object]) -> bool:
+    # Pairings can change without changing an operation's config binding, even for an explicit computer selector.
+    if tool_name in {"desktop_read", "desktop_control", "run_desktop_shell"}:
+        return True
+    if tool_name in BROWSER_FUNCTION_NAMES:
+        return _browser_targets_computer(config, arguments)
+    # Creating or replacing scheduled Python must never receive a timed grant, even without a registry.
+    if tool_name == "triggers_write":
+        action = arguments.get("action")
+        return not isinstance(action, str) or not action.strip() or is_script_check_write(arguments)
+    return False
+
+
 def grant_operation(
     config: Config,
     tool_name: str,
@@ -171,6 +230,8 @@ def grant_operation(
     toolkit_name: str | None = None,
 ) -> ApprovalOperation | None:
     """Bind a concrete tool operation, including generic MCP dispatch targets and action-dispatched tools."""
+    if _grant_excluded(config, tool_name, arguments):
+        return None
     for server_id, server in config.mcp_servers.items():
         prefix = resolved_mcp_tool_prefix(server_id, server)
         if tool_name == f"{prefix}_call_tool":
@@ -178,11 +239,6 @@ def grant_operation(
             if not isinstance(remote, str) or not remote.strip():
                 return None
             return ApprovalOperation(approval_binding(config), tool_name, server_id, remote)
-    # Creating or replacing scheduled Python must never receive a timed grant, even without a registry.
-    if tool_name == "triggers_write":
-        action = arguments.get("action")
-        if not isinstance(action, str) or not action.strip() or is_script_check_write(arguments):
-            return None
     if (action_scope := _action_scoped_tool(config, tool_name, tools=tools, toolkit_name=toolkit_name)) is not None:
         scope_owner, dispatch_arg = action_scope
         dispatch_value = arguments.get(dispatch_arg)

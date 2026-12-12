@@ -32,9 +32,10 @@ from mindroom.desktop.configuration import (
 from mindroom.desktop.credentials import load_desktop_credentials, mutate_desktop_computer, pair_desktop_computer
 from mindroom.desktop.pairing import DesktopPairingError, claim_desktop_pairing, create_desktop_pairing
 from mindroom.desktop.protocol import DesktopPairingMetadata, DesktopResponse, desktop_pairing_verification
-from mindroom.tool_approval_grants import grant_operation
+from mindroom.tool_approval_grants import ApprovalOperation, grant_operation
 from mindroom.tool_system.context_scope import tool_runtime_context
 from mindroom.tool_system.invocation import parse_tool_arguments
+from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeContext
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.toolkits import toolkit_function
@@ -45,7 +46,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
-    from mindroom.tool_approval_grants import ApprovalOperation
 
 _USER = "@alice:example.org"
 _SCOPE = {"requester_id": _USER, "agent_name": "computer"}
@@ -493,21 +493,73 @@ async def test_offered_computer_selector_preserves_literal_null_words(
             send.reset_mock()
 
 
-def test_desktop_shell_timed_grant_is_scoped_to_the_computer_argument(tmp_path: Path) -> None:
-    """An omitted computer cannot get a timed grant, and a grant for one selector does not cover another."""
+@pytest.mark.parametrize(
+    ("tool_name", "arguments"),
+    [
+        ("run_desktop_shell", {"computer": "Office", "args": "pwd"}),
+        ("desktop_read", {"action": "status"}),
+        ("desktop_control", {"action": "focus"}),
+        ("browser_read", {"action": "tabs", "target": "desktop"}),
+        ("browser_read", {"action": "tabs", "target": 1}),
+        ("browser_control", {"action": "open", "computer": "Office"}),
+        ("browser_control", {"action": "open", "computer": "Office", "target": "host"}),
+    ],
+)
+def test_computer_targeted_tools_do_not_offer_timed_grants(
+    tmp_path: Path,
+    tool_name: str,
+    arguments: dict[str, object],
+) -> None:
+    """Computer selectors and defaults can change without changing the grant's config binding."""
+    config = validate_config_with_runtime({}, test_runtime_paths(tmp_path))
+    toolkit = "browser" if tool_name.startswith("browser_") else "desktop"
+    for tools in (None, builtin_tool_registry()):
+        assert grant_operation(config, tool_name, arguments, tools=tools, toolkit_name=toolkit) is None
+
+
+@pytest.mark.parametrize("location", ["agent", "defaults", "personal_template", "personal_user"])
+def test_browser_defaulting_to_desktop_does_not_offer_timed_grants(tmp_path: Path, location: str) -> None:
+    """Any authored desktop default blocks grants when the call omits its target, not for explicit host calls."""
+    tools = [{"browser": {"default_target": "desktop"}}]
+    data = {
+        "agent": {"agents": {"computer": {"display_name": "Computer", "tools": tools}}},
+        "defaults": {"defaults": {"tools": tools}},
+        "personal_template": {"personal_agents": {"computer": {"agent": {"display_name": "Computer", "tools": tools}}}},
+        "personal_user": {
+            "personal_agents": {
+                "computer": {"agent": {"display_name": "Computer"}, "users": {_USER: {"tools": tools}}},
+            },
+        },
+    }[location]
     config = validate_config_with_runtime(
-        {"models": {"default": {"provider": "openai", "id": "test-model"}}, "agents": {}},
+        {"models": {"default": {"provider": "openai", "id": "test-model"}}, **data},
         test_runtime_paths(tmp_path),
     )
+    registry = builtin_tool_registry()
+    assert grant_operation(config, "browser_read", {"action": "tabs"}, tools=registry, toolkit_name="browser") is None
+    operation = grant_operation(
+        config,
+        "browser_read",
+        {"action": "tabs", "target": "host"},
+        tools=registry,
+        toolkit_name="browser",
+    )
+    assert isinstance(operation, ApprovalOperation)
 
-    def operation(arguments: dict[str, object]) -> ApprovalOperation | None:
-        return grant_operation(config, "run_desktop_shell", arguments, toolkit_name="desktop")
 
-    office = operation({"computer": "Office", "args": "pwd"})
-    assert office is not None
-    assert operation({"computer": " Office ", "args": "whoami"}) == office
-    travel = operation({"computer": "pair:second"})
-    assert travel is not None
-    assert travel != office
-    for arguments in ({}, {"computer": " "}, {"computer": 1}):
-        assert operation(arguments) is None
+@pytest.mark.parametrize("target", [None, "host", " HOST "])
+def test_host_browser_keeps_action_scoped_timed_grants(tmp_path: Path, target: str | None) -> None:
+    """Omitted and explicit host targets still get the existing action-specific operation binding."""
+    config = validate_config_with_runtime({"defaults": {"tools": ["browser"]}}, test_runtime_paths(tmp_path))
+    arguments: dict[str, object] = {"action": "tabs"}
+    if target is not None:
+        arguments["target"] = target
+    operation = grant_operation(
+        config,
+        "browser_read",
+        arguments,
+        tools=builtin_tool_registry(),
+        toolkit_name="browser",
+    )
+    assert isinstance(operation, ApprovalOperation)
+    assert (operation.mcp_server_id, operation.mcp_tool_name) == ("browser", "tabs")

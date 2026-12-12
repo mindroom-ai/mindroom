@@ -24,6 +24,8 @@ if TYPE_CHECKING:
 
 __all__ = ["authority_snapshot", "locally_allowed", "toolkit_authority", "toolkit_offered"]
 
+_UNSET = object()
+
 # LEGACY_COMPAT: Pre-upgrade read-only knowledge_graph function names retained so saved read jobs
 # stay authorized when `knowledge_graph_edits=False`, while unknown or retired edit jobs fail closed.
 _RETIRED_KNOWLEDGE_GRAPH_READ_FUNCTIONS = frozenset({"knowledge_graph_read", "search_graph", "graph_entity"})
@@ -85,6 +87,7 @@ def locally_allowed(
     authority: dict[str, Any],
     runtime_paths: RuntimePaths | None = None,
     require_worker: bool = False,
+    desktop_pairing_ref: object = _UNSET,
 ) -> bool:
     """Check current authored ownership and filters without remote availability probes.
 
@@ -100,17 +103,15 @@ def locally_allowed(
     if not isinstance(construction, dict):
         return False
     bound_desktop_shell = (
-        toolkit_name == "desktop" and tool_name == "run_desktop_shell" and "desktop_pairing_ref" in origin
+        toolkit_name == "desktop" and tool_name == "run_desktop_shell" and desktop_pairing_ref is not _UNSET
     )
-    if bound_desktop_shell:
-        pairing_ref = origin["desktop_pairing_ref"]
-        if (
-            not isinstance(pairing_ref, str)
-            or runtime_paths is None
-            or owner.requester_id is None
-            or not has_desktop_pairing(runtime_paths, owner.agent_name, owner.requester_id, pairing_ref)
-        ):
-            return False
+    if bound_desktop_shell and (
+        not isinstance(desktop_pairing_ref, str)
+        or runtime_paths is None
+        or owner.requester_id is None
+        or not has_desktop_pairing(runtime_paths, owner.agent_name, owner.requester_id, desktop_pairing_ref)
+    ):
+        return False
     agent_tools = resolve_agent_tools(config, owner.agent_name, tools)
     candidates = agent_tools.candidates(
         depth=depth,

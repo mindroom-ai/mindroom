@@ -60,6 +60,7 @@ from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_backg
 from mindroom.tool_jobs.provenance import function_provenance
 from mindroom.tool_jobs.publication import JobStatePublisher
 from mindroom.tool_jobs.runtime import (
+    DESKTOP_PAIRING_REF_KEY,
     BackgroundJob,
     JobAccessError,
     JobGrant,
@@ -461,6 +462,12 @@ class ToolJobRuntimeCoordinator:
                 depth=job.depth,
                 authority=job.adapter.get("authority", {}),
                 runtime_paths=self.runtime_paths,
+                # A pairing generation authorizes live work, not access to its saved result.
+                **(
+                    {DESKTOP_PAIRING_REF_KEY: job.adapter[DESKTOP_PAIRING_REF_KEY]}
+                    if not job.is_terminal and DESKTOP_PAIRING_REF_KEY in job.adapter
+                    else {}
+                ),
             )
         ):
             return "denied"

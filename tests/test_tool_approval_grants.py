@@ -980,8 +980,6 @@ def test_mcp_dispatch_identity_includes_remote_operation_and_binding() -> None:
     [
         ("triggers", "triggers_read", ("list", "history", "test")),
         ("triggers", "triggers_write", ("delete", "rotate_key", "set_enabled")),
-        ("desktop", "desktop_read", ("status", "list_apps", "read_file")),
-        ("desktop", "desktop_control", ("launch_app", "click", "type_text")),
         ("browser", "browser_read", ("status", "tabs", "snapshot")),
         ("browser", "browser_control", ("start", "open", "act")),
         ("matrix_api", "matrix_api_read", ("get_event", "get_state", "search")),

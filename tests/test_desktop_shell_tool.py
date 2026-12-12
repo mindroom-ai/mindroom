@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 
+from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.credentials.manager import CredentialsManager, get_runtime_credentials_manager
 from mindroom.custom_tools import desktop_shell as desktop_shell_mod
@@ -37,10 +38,12 @@ from mindroom.desktop.shell_actions import execute_shell
 from mindroom.llm.provider import ToolSpec
 from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.matrix.olm_to_device import OlmToDeviceError
+from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
 from mindroom.shell.background_scope import shell_background_scope
 from mindroom.shell.policy import shell_call_timeout, shell_job_wait_seconds
-from mindroom.tool_jobs.authorization import authority_snapshot, locally_allowed
+from mindroom.tool_jobs.authorization import authority_snapshot
 from mindroom.tool_jobs.control import JobControl, current_job_id, job_control_context
+from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.execution import _default_wait, _project_definitions
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_jobs.runtime import BackgroundOutcome, JobAccessError
@@ -55,14 +58,14 @@ from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecut
 from mindroom.tools.desktop import desktop_tools
 from tests.desktop_helpers import ALICE
 from tests.desktop_roster_helpers import seed_desktop_document
-from tests.runtime_fixture_helpers import test_runtime_paths
-from tests.tool_job_helpers import job_owner, tool_job_runtime
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
+from tests.tool_job_helpers import job_owner, tool_job_journal, tool_job_runtime
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
-    from mindroom.tool_jobs.runtime import BackgroundJob, JobClaim, JobGrant
+    from mindroom.tool_jobs.runtime import JobClaim, ToolJobRuntime
 
 
 _COMPUTER = DesktopComputer.from_legacy_pin(
@@ -1585,12 +1588,12 @@ async def test_shell_uses_selected_pin_and_reports_it_without_changing_output(mo
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("rotate", [False, True], ids=["disconnect", "rotate"])
-async def test_managed_desktop_shell_revokes_only_its_selected_pairing(  # noqa: PLR0915 - Keep the two-job lifecycle together.
+async def test_managed_desktop_shell_revokes_only_live_jobs_on_its_selected_pairing(  # noqa: PLR0915 - One lifecycle across live jobs, terminal reads, and restart.
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     rotate: bool,
 ) -> None:
-    """Revoking A stops its job and owned shell; B's job keeps its grant."""
+    """Revoking A stops its running shell, not B's running shell or reads of A's completed result."""
     scope = {"requester_id": ALICE, "agent_name": "computer"}
     first = {
         "device_user_id": ALICE,
@@ -1617,16 +1620,14 @@ async def test_managed_desktop_shell_revokes_only_its_selected_pairing(  # noqa:
     config = validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
-            "agents": {"computer": {"display_name": "Computer", "role": "Test Desktop", "tools": []}},
+            "agents": {"computer": {"display_name": "Computer", "access": {"users": [ALICE]}, "tools": []}},
         },
         paths,
     )
-    owner = replace(
-        job_owner(),
-        agent_name="computer",
-        requester_id=ALICE,
-        room_id="!room:example.org",
-    )
+    config = bind_runtime_paths(config, paths)
+    room_id = "!room:example.org"
+    owner = replace(job_owner(), agent_name="computer", requester_id=ALICE, room_id=room_id, resolved_thread_id=None)
+    key = ConversationKey(owner.recipient, room_id, owner.resolved_thread_id, ALICE, silent=False)
     tools = builtin_tool_registry()
     authority = {
         **authority_snapshot(config, owner.agent_name),
@@ -1637,19 +1638,13 @@ async def test_managed_desktop_shell_revokes_only_its_selected_pairing(  # noqa:
         },
     }
 
-    def grant(job: BackgroundJob) -> JobGrant:
-        allowed = locally_allowed(
-            config,
-            job.owner,
-            tools=tools,
-            tool_name=job.tool_name,
-            toolkit_name=job.toolkit_name,
-            origin=job.adapter.get("origin", {}),
-            depth=job.depth,
-            authority=job.adapter["authority"],
-            runtime_paths=paths,
-        )
-        return "allowed" if allowed else "denied"
+    coordinator = ToolJobRuntimeCoordinator(
+        paths,
+        lambda: config,
+        lambda _: None,
+        AgentReplyMembershipIndex(),
+        lambda: tool_job_journal(paths.storage_root),
+    )
 
     polling = {name: asyncio.Event() for name in ("ONE", "TWO")}
     killed = {name: asyncio.Event() for name in polling}
@@ -1659,6 +1654,9 @@ async def test_managed_desktop_shell_revokes_only_its_selected_pairing(  # noqa:
         assert timeout_seconds > 0
         result: dict[str, object] = {"state": "completed", "exit_code": 0}
         if command.action == "run_shell":
+            if command.parameters["command"] == "echo saved":
+                assert pin.device_id == "ONE"
+                return _shell_reply(command.request_id, command.session_id, output="saved")
             result = {"state": "running", "handle": f"shell:{pin.device_id}"}
         elif command.action == "check_shell":
             polling[pin.device_id].set()
@@ -1668,20 +1666,27 @@ async def test_managed_desktop_shell_revokes_only_its_selected_pairing(  # noqa:
             killed[pin.device_id].set()
         return DesktopResponse(command.request_id, command.session_id, True, result=result)
 
-    runtime = await tool_job_runtime(paths.storage_root, grant=grant)
+    runtime = await tool_job_runtime(paths.storage_root, grant=coordinator._grant)
     monkeypatch.setattr(
         "mindroom.custom_tools.desktop_shell.desktop_response_router",
         lambda _: SimpleNamespace(request=request),
     )
     desktop = DesktopTools(credentials_manager=manager)
 
-    async def operation(selector: str) -> BackgroundOutcome:
+    async def operation(selector: str, command: str) -> BackgroundOutcome:
         with tool_runtime_context(Mock(spec=ToolRuntimeContext, **scope, client=object(), runtime_paths=paths)):
-            result = await desktop.run_desktop_shell("pwd", computer=selector)
+            result = await desktop.run_desktop_shell(command, computer=selector)
         assert isinstance(result, str)
         return BackgroundOutcome("completed", result)
 
-    async def launch(ref: str, selector: str, *, reattach: bool = False, policy: str = "original") -> JobClaim | None:
+    async def launch(
+        ref: str,
+        selector: str,
+        *,
+        command: str = "pwd",
+        reattach: bool = False,
+        policy: str = "original",
+    ) -> JobClaim | None:
         _, claim = await runtime.start(
             ref,
             owner=owner,
@@ -1689,13 +1694,28 @@ async def test_managed_desktop_shell_revokes_only_its_selected_pairing(  # noqa:
             toolkit_name="desktop",
             depth=0,
             adapter={"authority": authority, "origin": {"policy": policy}},
-            operation=partial(operation, selector),
+            operation=partial(operation, selector, command),
             reattach=reattach,
         )
         return claim
 
+    async def assert_completed_readable(reader: ToolJobRuntime) -> None:
+        assert any(job.job_id == "finished" for job in await reader.ended_for_owner(owner))
+        assert any(job.job_id == "finished" for job in await reader.ended_jobs(key))
+        waited = await reader.wait("finished", owner=owner, depth=0, timeout=5)
+        assert waited.job.status == "completed"
+        assert waited.job.result == "saved"
+        assert waited.job.adapter["desktop_pairing_ref"] == "first"
+        assert waited.job.adapter["origin"] == {"policy": "original"}
+        await reader.release_wait("finished", waited.claim)
+
     try:
         with background_runtime_scope(paths, runtime):
+            completed_claim = await launch("finished", "Office", command="echo saved")
+            completed = await runtime.wait("finished", owner=owner, depth=0, claim=completed_claim, timeout=5)
+            assert completed.job.status == "completed", completed.job.result
+            assert completed.job.result == "saved"
+            await runtime.release_wait("finished", completed.claim)
             await launch("first", "Office")
             second_claim = await launch("second", "pair:second")
             assert second_claim is not None
@@ -1727,6 +1747,7 @@ async def test_managed_desktop_shell_revokes_only_its_selected_pairing(  # noqa:
             await killed["ONE"].wait()
         assert not killed["TWO"].is_set()
         assert {job.job_id: job.status for job in runtime.live_jobs()}["second"] == "running"
+        await assert_completed_readable(runtime)
         finish_second.set()
         async with asyncio.timeout(5):
             result = await runtime.wait("second", owner=owner, depth=0, claim=second_claim)
@@ -1734,3 +1755,10 @@ async def test_managed_desktop_shell_revokes_only_its_selected_pairing(  # noqa:
     finally:
         finish_second.set()
         await runtime.shutdown()
+
+    restarted = await tool_job_runtime(paths.storage_root, grant=coordinator._grant)
+    try:
+        await restarted.recover()
+        await assert_completed_readable(restarted)
+    finally:
+        await restarted.shutdown()

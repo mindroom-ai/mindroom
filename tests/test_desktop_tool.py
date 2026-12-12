@@ -105,7 +105,7 @@ def test_desktop_tool_is_registered_as_room_scoped_primary_tool() -> None:
     assert metadata.requires_room_context
     assert metadata.default_execution_target.value == "primary"
     assert metadata.function_names == ("desktop_read", "desktop_control", "run_desktop_shell")
-    assert metadata.action_scoped_grants == ("desktop_read", "desktop_control")
+    assert metadata.action_scoped_grants == ()
     assert [field.name for field in metadata.config_fields or ()] == ["timeout_seconds"]
 
 

@@ -83,6 +83,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "CLOSED_DETACHED_ADMISSION",
+    "DESKTOP_PAIRING_REF_KEY",
     "DETACHED_WORKFLOW_ADMISSION",
     "FOLLOW_UP_ID_PREFIX",
     "JOB_ID_LENGTH",
@@ -160,6 +161,7 @@ _UNAVAILABLE = "Tool job is not available in this conversation."
 _JOB_PREFIX_PATTERN = re.compile(r"[a-f0-9]{8,63}")
 _JOB_SUMMARY_MAX_CHARS = 500
 PRE_EXECUTION_APPROVAL_KEY = "pre_execution_approval"
+DESKTOP_PAIRING_REF_KEY = "desktop_pairing_ref"
 SOURCE_TURN_KEY = "source_turn"
 # A distinct key makes the hook_source in a normalized source_turn provenance only.
 JOB_TURN_RESTRICTIONS_KEY = "job_turn_restrictions"
@@ -386,18 +388,12 @@ def _admitted_operation(job: BackgroundJob) -> tuple[object, ...]:
     """A reattaching call matches the operation, not metadata added by the running job."""
     ignored = _JOB_POLICY_KEYS | {SOURCE_TURN_KEY}
     if job.kind == "tool":
-        ignored.add(PRE_EXECUTION_APPROVAL_KEY)
+        ignored.update((PRE_EXECUTION_APPROVAL_KEY, DESKTOP_PAIRING_REF_KEY))
     elif job.kind == "workflow":
         ignored.add(JOB_ACKNOWLEDGED_BY_KEY)
         if DETACHED_WORKFLOW_ADMISSION in job.adapter:
             ignored.update(("workflow", "workflow_owner", "title"))
     adapter = {key: value for key, value in job.adapter.items() if key not in ignored}
-    if (job.kind, job.toolkit_name, job.tool_name) == ("tool", "desktop", "run_desktop_shell") and isinstance(
-        origin := adapter.get("origin"),
-        dict,
-    ):
-        # The runner adds the exact pairing after resolving the accepted call's selector.
-        adapter["origin"] = {key: value for key, value in origin.items() if key != "desktop_pairing_ref"}
     return (job.tool_name, job.toolkit_name, job.kind, job.source_event_id, job.source_kind, adapter)
 
 

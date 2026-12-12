@@ -157,7 +157,7 @@ async def _bind_managed_pairing(context: ToolRuntimeContext, scope: tuple[str, s
     if scope != (job.owner.requester_id, job.owner.agent_name):
         msg = "Desktop pairing scope does not match the managed shell job's owner."
         raise _DesktopShellError(msg)
-    await runtime.save_adapter(job_id, origin={**job.adapter.get("origin", {}), "desktop_pairing_ref": pairing_ref})
+    await runtime.save_adapter(job_id, desktop_pairing_ref=pairing_ref)
 
 
 def _unwrap_request_status(response: DesktopResponse, request_id: str) -> DesktopResponse | None:
