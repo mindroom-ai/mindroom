@@ -2938,7 +2938,12 @@ def test_retention_uses_narrow_indexes_for_age_and_prepared_voice(tmp_path: Path
         (voice_plan,) = recorder.record(lambda tx: tx.fetchall(turn_rows._CLEARABLE_VOICE_CANDIDATES, ("agent",)))
 
     assert "SEARCH turns USING COVERING INDEX turns_retention (agent_name=?)" in turn_plan, turn_plan
-    assert voice_plan.startswith("SEARCH s USING INDEX turn_sources_prepared_voice (agent_name=?)"), voice_plan
+    assert voice_plan.startswith(
+        (
+            "SEARCH s USING INDEX turn_sources_prepared_voice (agent_name=?)",
+            "SEARCH s USING COVERING INDEX turn_sources_prepared_voice (agent_name=?)",
+        ),
+    ), voice_plan
     assert "(agent_name=? AND turn_key=?)" in voice_plan, voice_plan
 
 
