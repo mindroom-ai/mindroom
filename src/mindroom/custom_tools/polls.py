@@ -121,7 +121,8 @@ class _PollRelations:
     ends: list[PollRelationEvent] = field(default_factory=list)
     unreadable_count: int = 0
     unreadable_edit: bool = False
-    complete: bool = True
+    unreadable_reference_senders: set[str] = field(default_factory=set)
+    history_complete: bool = True
 
     async def _add_unreadable(
         self,
@@ -134,13 +135,16 @@ class _PollRelations:
         relation = poll_relation_type(wire_content, root.event_id) if isinstance(wire_content, dict) else None
         if relation in ("m.reference", "m.replace"):
             if not await window.allows_timestamp(event.server_timestamp):
-                self.complete = False
+                self.history_complete = False
                 return
             self.unreadable_count += 1
-            self.unreadable_edit |= relation == "m.replace" and event.sender == root.sender
+            if relation == "m.reference":
+                self.unreadable_reference_senders.add(event.sender)
+            else:
+                self.unreadable_edit |= event.sender == root.sender
         elif relation is None:
             # A direct relation without a usable cleartext binding cannot prove what it was.
-            self.complete = False
+            self.history_complete = False
 
     async def add(
         self,
@@ -172,7 +176,7 @@ class _PollRelations:
             return
         # The root already passed the window; direct relations depend only on that root and their own timestamp.
         if not await window.allows_timestamp(parsed.origin_server_ts):
-            self.complete = False
+            self.history_complete = False
         elif is_edit:
             self.edits.append(parsed)
         elif is_end:
@@ -197,17 +201,17 @@ async def _read_relations(
             fetched = 0
             async for event in relations:
                 if fetched == _MAX_RELATION_EVENTS:
-                    result.complete = False
+                    result.history_complete = False
                     break
                 fetched += 1
                 if not isinstance(event, nio.Event):
-                    result.complete = False
+                    result.history_complete = False
                     continue
                 if event.event_id not in seen:
                     seen.add(event.event_id)
                     await result.add(event, client, room_id, root, window)
     except _MATRIX_READ_ERRORS:
-        result.complete = False
+        result.history_complete = False
     return result
 
 
@@ -216,6 +220,7 @@ class _LoadedPoll:
     root: PollRelationEvent
     state: PollState
     power: _PollPower | None
+    closure_complete: bool
 
 
 async def _load_poll(
@@ -253,6 +258,16 @@ async def _load_poll(
     needs_redaction = action == "close" or any(end.sender != root.sender for end in relations.ends)
     power = await _read_poll_power(client, room_id) if action != "get" or needs_redaction else None
     redaction_readable = power is not None and power.redact_level is not None
+    history_complete = relations.history_complete and (not needs_redaction or redaction_readable)
+
+    def may_close(sender: str) -> bool:
+        return sender == root.sender or (power is not None and power.allows_redaction(sender))
+
+    # Missing ballot plaintext makes the tally unknown, but only a sender with close authority
+    # could have posted an end instead of voting. If we lack their power levels we cannot rule that out.
+    possible_hidden_end = any(
+        not redaction_readable or may_close(sender) for sender in relations.unreadable_reference_senders
+    )
     return _LoadedPoll(
         root,
         derive_poll_state(
@@ -260,12 +275,13 @@ async def _load_poll(
             relations.edits,
             relations.responses,
             relations.ends,
-            may_close=lambda sender: sender == root.sender or (power is not None and power.allows_redaction(sender)),
+            may_close=may_close,
             unreadable_count=relations.unreadable_count,
             unreadable_edit=relations.unreadable_edit,
-            complete=relations.complete and (not needs_redaction or redaction_readable),
+            complete=history_complete and not (relations.unreadable_reference_senders or relations.unreadable_edit),
         ),
         power,
+        closure_complete=history_complete and not possible_hidden_end,
     )
 
 
@@ -313,8 +329,8 @@ def _get_fields(poll: _LoadedPoll) -> dict[str, object]:
         "complete": state.complete,
         "unreadable_count": state.unreadable_count,
     }
-    # A missing replacement might have made an open poll undisclosed.
-    if state.show_results and (state.ended or (state.complete and not state.unreadable_edit)):
+    # Do not present a stale tally or a winner if any known part of the poll is missing.
+    if state.show_results and state.complete:
         result.update(counts=dict(state.counts), winner_ids=state.winner_ids)
     else:
         result["results_hidden"] = True
@@ -466,7 +482,7 @@ def _require_edit_allowed(context: ToolRuntimeContext, poll: _LoadedPoll) -> Non
 
 def _require_close_allowed(context: ToolRuntimeContext, poll: _LoadedPoll) -> None:
     state, power = poll.state, poll.power
-    if not state.complete or power is None:
+    if not poll.closure_complete or power is None:
         msg = "Cannot close without complete poll history and readable room power levels."
         raise ValueError(msg)
     if state.ended:

@@ -48,7 +48,8 @@ async def test_listening_skips_poll_and_advances_marker(
     """A human's poll-only page produces no listening turn; later text is heard normally."""
     listening = _listening(tmp_path, journal_store, monkeypatch)
     await listening.service._poll_once(T0)
-    source = wire_event("$poll", build_poll_start_content(draft), sender=ALICE, ts=_ms(10))
+    content = build_poll_start_content(draft)
+    source = wire_event("$poll", {**content, "m.poll": {}}, sender=ALICE, ts=_ms(10))
     views = ingestion_timeline_views(
         room_id=ROOM,
         source=source,
@@ -61,7 +62,22 @@ async def test_listening_skips_poll_and_advances_marker(
     assert listening.turns.contexts == []
     assert listening.marker_event() == "$poll"
 
-    await listening.say("$later", 110)
+    # A room message carrying a poll-shaped extension remains ordinary text.
+    later = wire_event(
+        "$later",
+        {**content, "msgtype": "m.text", "body": "Later text"},
+        event_type="m.room.message",
+        sender=ALICE,
+        ts=_ms(110),
+    )
+    views = ingestion_timeline_views(
+        room_id=ROOM,
+        source=later,
+        self_sender=listening.bot.matrix_id.full_id,
+        provenance=nio.TimelineEventProvenance.LIVE,
+    )
+    assert views is not None
+    await listening.journal.admit(*views)
     await listening.service._poll_once(T0 + 200)
     assert listening.turns.heard_in(ROOM) == [["$later"]]
 
@@ -74,7 +90,8 @@ async def test_room_message_rule_skips_matching_poll_and_advances_cursor(
     """A matching poll on a page by itself queues no firing, but moves the durable cursor."""
     config, runtime_paths = _make_config(tmp_path)
     store = ReactiveTriggerStore(runtime_paths)
-    poll = replace(_visible_message("$poll"), content=build_poll_start_content(draft))
+    content = build_poll_start_content(draft)
+    poll = replace(_visible_message("$poll"), content={**content, "m.poll": {}}, event_type=draft.event_type)
     page = RoomPage(
         messages=(poll,),
         refresh_pending=(),
@@ -98,3 +115,9 @@ async def test_room_message_rule_skips_matching_poll_and_advances_cursor(
     await service._poll_room_messages_once()
     assert not store.list_due_firings()
     assert store.get_room_cursor(rule.trigger_id) == RoomCursor(created_ts=poll.created_ts, logical_event_id="$poll")
+
+    text = _visible_message("$text", created_ts=poll.created_ts + 1, content_extra={**content, "body": "Lunch?"})
+    reader.pages.append(replace(page, messages=(text,), last_cursor=ConversationCursor(text.created_ts, "$text")))
+    await service._poll_room_messages_once()
+    [firing] = store.list_due_firings()
+    assert firing.event.event_id == "$text"

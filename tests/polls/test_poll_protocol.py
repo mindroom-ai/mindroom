@@ -83,12 +83,12 @@ def test_minimal_start(
     assert parse_poll_start_content(content, other_type) is None
     content[key]["kind"] = "some.future.kind"
     content[key]["max_selections"] = True
-    start = parse_poll_start_content(content)
+    start = parse_poll_start_content(content, wire_type)
     assert start is not None
     assert start.kind is PollKind.UNDISCLOSED
     assert start.max_selections == 1
     answers[1][id_key] = "a"
-    assert parse_poll_start_content(content) is None
+    assert parse_poll_start_content(content, wire_type) is None
 
 
 def test_authoring_and_parse_limits(draft: PollStart) -> None:
@@ -101,7 +101,7 @@ def test_authoring_and_parse_limits(draft: PollStart) -> None:
             "max_selections": 21,
         },
     }
-    parsed = parse_poll_start_content(content)
+    parsed = parse_poll_start_content(content, STABLE_POLL_START_TYPE)
     assert parsed is not None
     assert parsed.answers == options[:20]
     assert parsed.max_selections == 20
@@ -134,7 +134,7 @@ def test_builders_and_context(draft: PollStart, stable_content: dict[str, Any]) 
     start = build_poll_start_content(draft, thread_relation=relation)
     assert start["m.relates_to"] == relation
     assert start["body"] == start["m.text"] == start["org.matrix.msc1767.text"] == "Lunch?\n1. Pizza\n2. Tacos\n3. Soup"
-    assert parse_poll_start_content(start) == draft
+    assert parse_poll_start_content(start, draft.event_type) == draft
     assert start[UNSTABLE_POLL_START_TYPE]["kind"] == "org.matrix.msc3381.poll.disclosed"
     replacement = replace(draft, event_type=STABLE_POLL_START_TYPE, kind=PollKind.UNDISCLOSED)
     edit = build_poll_edit_content("$root", replacement)

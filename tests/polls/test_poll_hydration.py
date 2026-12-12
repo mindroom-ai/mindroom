@@ -184,10 +184,10 @@ async def test_poll_as_thread_root(journal_store: EventJournalStore, draft: Poll
 async def test_visible_reads_fold_bundled_edit_without_relations(draft: PollStart, tmp_path: Path) -> None:
     """Raw point reads and standalone-root previews work for minimal content and bundled edits."""
     changed = replace(draft, question="Dinner?")
-    content = {draft.event_type: build_poll_start_content(draft)[draft.event_type]}
+    content = {draft.event_type: build_poll_start_content(draft)[draft.event_type], "m.poll": {}}
     root = wire_event("$poll", content)
     edit_content = build_poll_edit_content("$poll", changed)
-    new_content = {draft.event_type: edit_content[draft.event_type]}
+    new_content = {draft.event_type: edit_content[draft.event_type], "m.poll": {}}
     edit_content["m.new_content"] = new_content
     mismatched = wire_event("$wrong-type", edit_content, event_type=STABLE_POLL_START_TYPE, ts=16)
     root["unsigned"] = {
@@ -210,6 +210,8 @@ async def test_visible_reads_fold_bundled_edit_without_relations(draft: PollStar
     assert "Lunch?" not in preview
     sources = await latest_visible_sources(client, ROOM, ["$poll"], [])
     message = sources["$poll"]
+    assert message.is_poll
+    assert message.event_type == draft.event_type
     assert message.body == format_poll_context_summary(changed, "$poll")
     assert message.content == new_content
     assert message.latest_event_id == "$edit"
@@ -217,10 +219,11 @@ async def test_visible_reads_fold_bundled_edit_without_relations(draft: PollStar
     assert "/event/" in client._send.call_args.args[2]
 
 
-async def test_text_preview_and_point_read_skip_wrong_type_bundled_edits(tmp_path: Path) -> None:
+async def test_text_preview_and_point_read_skip_wrong_type_bundled_edits(tmp_path: Path, draft: PollStart) -> None:
     """An ineligible bundle entry cannot win or mask the valid fallback replacement."""
     root = raw("$root", "Lunch?", ts=10)
     edit = raw("$match", "Dinner?", ts=11, replaces="$root")
+    edit["content"]["m.new_content"][draft.event_type] = build_poll_start_content(draft)[draft.event_type]
     invalid = {**raw("$mismatch", "Breakfast?", ts=12, replaces="$root"), "type": "m.sticker"}
     root["unsigned"] = {"m.relations": {"m.replace": {"latest_event": invalid, "event": edit}}}
     context = _make_context(storage_path=tmp_path)
@@ -235,7 +238,10 @@ async def test_text_preview_and_point_read_skip_wrong_type_bundled_edits(tmp_pat
     )
     assert preview == "Dinner?"
     sources = await latest_visible_sources(client, ROOM, ["$root"], [])
-    assert sources["$root"].latest_event_id == "$match"
+    message = sources["$root"]
+    assert not message.is_poll
+    assert message.body == "Dinner?"
+    assert message.latest_event_id == "$match"
 
 
 async def test_standalone_history_filter_includes_poll_starts(tmp_path: Path) -> None:

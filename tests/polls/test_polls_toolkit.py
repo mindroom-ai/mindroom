@@ -409,7 +409,10 @@ async def test_history_window_on_root_and_relations(room: _Room) -> None:
 
 async def test_matrix_message_read_does_not_advertise_poll_edits(room: _Room) -> None:
     """An agent-authored poll is visible but not editable as a text message."""
-    poll = make_visible_message(event_id=_POLL, sender=room.bot, content=room.root["content"], timestamp=10)
+    poll = replace(
+        make_visible_message(event_id=_POLL, sender=room.bot, content=room.root["content"], timestamp=10),
+        event_type=room.root["type"],
+    )
     serve_conversation_reader(room.context.conversation_reader, [poll])
     with tool_runtime_context(room.context):
         result = json.loads(await MatrixMessageTools().matrix_message(action="read"))
@@ -446,7 +449,10 @@ async def test_edited_poll_root_is_visible_in_joined_history(room: _Room, draft:
     _restrict_history(room)
     window = await read_room_history_window(room.context, room.context.room_id)
     assert not window.is_unrestricted
-    poll = make_visible_message(event_id=_POLL, sender=room.bot, content=room.root["content"], timestamp=10)
+    poll = replace(
+        make_visible_message(event_id=_POLL, sender=room.bot, content=room.root["content"], timestamp=10),
+        event_type=room.root["type"],
+    )
     poll.apply_edit(
         body="",
         timestamp=12,
@@ -518,8 +524,44 @@ async def test_v12_creator_moderation_and_idempotent_refusal(room: _Room, draft:
     assert read["ended"]
     assert read["end_event_id"] == result["event_id"]
     assert read["unreadable_count"] == 1
+    assert not read["complete"]
+    assert "winner_ids" not in read
     assert "already closed" in (await room.run("close"))["message"]
     assert len(room.sent) == 1
+
+
+async def test_unreadable_retraction_withholds_stale_tally_but_does_not_block_close(room: _Room) -> None:
+    """An unreadable newer reference from an ordinary voter can change the tally but cannot end the poll."""
+    votes = [
+        wire_event(event_id, build_poll_response_content(_POLL, ids), event_type=UNSTABLE_POLL_RESPONSE_TYPE, ts=ts)
+        for event_id, ids, ts in (("$vote", ["a"], 14), ("$retraction", [], 15))
+    ]
+    room.pages = [[votes[0], room.encrypt(votes[1], with_key=False)]]
+    result = await room.run("get")
+    assert result["status"] == "ok"
+    assert not result["complete"]
+    assert result["unreadable_count"] == 1
+    assert "counts" not in result
+    assert (await room.run("close"))["status"] == "ok"
+
+
+@pytest.mark.parametrize("moderator", [False, True], ids=["poll-author", "moderator"])
+async def test_unreadable_reference_from_authorized_closer_blocks_close(room: _Room, moderator: bool) -> None:
+    """A sender who may end the poll might already have done so with an unreadable event."""
+    room.powers = {"users": {_BOB: 50}}
+    end = wire_event(
+        "$hidden-end",
+        build_poll_end_content(_POLL),
+        event_type=UNSTABLE_POLL_END_TYPE,
+        sender=_BOB if moderator else room.bot,
+        ts=15,
+    )
+    room.pages = [[room.encrypt(end, with_key=False)]]
+    result = await room.run("get")
+    assert not result["complete"]
+    assert result["unreadable_count"] == 1
+    assert "complete poll history" in (await room.run("close"))["message"]
+    assert not room.sent
 
 
 @pytest.mark.parametrize("action", ["create", "edit", "close"])

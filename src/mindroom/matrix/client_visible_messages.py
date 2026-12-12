@@ -136,6 +136,9 @@ class ResolvedVisibleMessage:
     original_content_known: bool = True
     """Whether we saw the original content, rather than only the latest replacement."""
 
+    event_type: str = "m.room.message"
+    """The logical event's original cleartext wire type, which replacements cannot change."""
+
     @classmethod
     def from_message_data(
         cls,
@@ -143,9 +146,10 @@ class ResolvedVisibleMessage:
         *,
         thread_id: str | None,
         latest_event_id: str,
+        event_type: str = "m.room.message",
     ) -> ResolvedVisibleMessage:
         """Build a resolved visible message from extracted message data."""
-        start = parse_poll_start_content(message_data["content"])
+        start = parse_poll_start_content(message_data["content"], event_type)
         message = cls(
             sender=message_data["sender"],
             body=_poll_context_body(start, message_data["event_id"], message_data["content"])
@@ -157,6 +161,7 @@ class ResolvedVisibleMessage:
             thread_id=thread_id,
             latest_event_id=latest_event_id,
             original_is_summary=THREAD_SUMMARY_CONTENT_KEY in message_data["content"],
+            event_type=event_type,
         )
         message.refresh_stream_status()
         return message
@@ -217,7 +222,7 @@ class ResolvedVisibleMessage:
         """
         self.body = (
             _poll_context_body(start, self.event_id, content)
-            if content is not None and (start := parse_poll_start_content(content)) is not None
+            if content is not None and (start := parse_poll_start_content(content, self.event_type)) is not None
             else body
         )
         self.edited_timestamp = timestamp
@@ -229,7 +234,7 @@ class ResolvedVisibleMessage:
     @property
     def is_poll(self) -> bool:
         """Whether this message is a native poll shown only as passive context."""
-        return parse_poll_start_content(self.content) is not None
+        return self.event_type in POLL_START_EVENT_TYPES
 
     @property
     def visible_event_id(self) -> str:
@@ -526,7 +531,7 @@ def _resolved_poll_message(
     edit: dict[str, Any] | None,
     room_id: str,
 ) -> ResolvedVisibleMessage | None:
-    if _visible_poll_start(root) is None:
+    if (start := _visible_poll_start(root)) is None:
         return None
     info = EventInfo.from_event(root)
     if info.is_edit:
@@ -540,6 +545,7 @@ def _resolved_poll_message(
         },
         thread_id=info.thread_id,
         latest_event_id=root["event_id"],
+        event_type=start.event_type,
     )
     message.room_id = room_id
     if edit is not None:

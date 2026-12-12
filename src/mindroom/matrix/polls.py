@@ -154,10 +154,8 @@ def _read_text(content: object, *, stable: bool) -> str:
     return ""
 
 
-def parse_poll_start_content(content: Mapping[str, object], event_type: str | None = None) -> PollStart | None:
-    """Parse either wire namespace, reading at most twenty options."""
-    if event_type is None:
-        event_type = STABLE_POLL_START_TYPE if "m.poll" in content else UNSTABLE_POLL_START_TYPE
+def parse_poll_start_content(content: Mapping[str, object], event_type: str) -> PollStart | None:
+    """Parse the event's wire namespace, reading at most twenty options."""
     if not is_poll_start_type(event_type):
         return None
     record = content.get("m.poll" if event_type == STABLE_POLL_START_TYPE else UNSTABLE_POLL_START_TYPE)

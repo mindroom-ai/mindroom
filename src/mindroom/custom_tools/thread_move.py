@@ -84,6 +84,32 @@ _COPIED_CONTENT_KEYS = (
 )
 
 
+def _copy_message_content(
+    message: ResolvedVisibleMessage,
+    *,
+    mentioned_user_ids: Callable[[dict[str, Any]], list[str]],
+    carry_inline_media: bool,
+) -> dict[str, Any] | None:
+    if message.is_poll:
+        # A moved poll is a definition snapshot, not a second live poll in the target room.
+        return {"msgtype": "m.text", "body": message.body}
+    if message.content.get("msgtype") == "m.notice" or message.stream_status in UNFINISHED_REPLY_STATUSES:
+        return None
+    content = {key: message.content[key] for key in _COPIED_CONTENT_KEYS if key in message.content}
+    if carry_inline_media:
+        copy_referenced_inline_media(message.content, content)
+    if is_member_notification(message.content):
+        content[MEMBER_NOTIFICATION_CONTENT_KEY] = True
+    elif mentioned := mentioned_user_ids(message.content):
+        # The copy keeps counting them as mentioned earlier in the thread, so a team the thread formed carries on.
+        content[COPIED_MENTIONS_KEY] = mentioned
+    trace = content.get(TOOL_TRACE_CONTENT_KEY)
+    if isinstance(trace, dict) and trace.get("version") == 3:
+        # No read put this trace's calls back in the text, so nothing vouches for where it puts them.
+        del content[TOOL_TRACE_CONTENT_KEY]
+    return content
+
+
 def _plan_thread_copy(
     messages: Sequence[ResolvedVisibleMessage],
     *,
@@ -107,23 +133,16 @@ def _plan_thread_copy(
 
     plan: list[tuple[dict[str, Any], TurnOutput]] = []
     for message in messages:
-        if message.content.get("msgtype") == "m.notice" or message.stream_status in UNFINISHED_REPLY_STATUSES:
+        content = _copy_message_content(
+            message,
+            mentioned_user_ids=mentioned_user_ids,
+            carry_inline_media=carry_inline_media,
+        )
+        if content is None:
             continue
-        content = {key: message.content[key] for key in _COPIED_CONTENT_KEYS if key in message.content}
-        if carry_inline_media:
-            copy_referenced_inline_media(message.content, content)
         # Copies are history, never requests: no mention in them may wake an agent.
         content[SKIP_MENTIONS_KEY] = True
         content["m.mentions"] = {}
-        if is_member_notification(message.content):
-            content[MEMBER_NOTIFICATION_CONTENT_KEY] = True
-        elif mentioned := mentioned_user_ids(message.content):
-            # The copy keeps counting them as mentioned earlier in the thread, so a team the thread formed carries on.
-            content[COPIED_MENTIONS_KEY] = mentioned
-        trace = content.get(TOOL_TRACE_CONTENT_KEY)
-        if isinstance(trace, dict) and trace.get("version") == 3:
-            # No read put this trace's calls back in the text, so nothing vouches for where it puts them.
-            del content[TOOL_TRACE_CONTENT_KEY]
         trusted_sender = entity_name_for_sender(message.sender) is not None
         original = authenticated_content_denials(message.sender, message.content, authenticates_denials)
         restrictions = TurnRestrictions.combine((turn_restrictions, original))

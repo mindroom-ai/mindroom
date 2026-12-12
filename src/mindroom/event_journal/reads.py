@@ -53,7 +53,7 @@ __all__ = [
 
 _PAGE_COLUMNS = """
     logical_event_id, room_id, thread_id, sender, created_ts,
-    revision_event_id, revision_ts, content_json, refresh_token, membership_epoch
+    revision_event_id, revision_ts, content_json, refresh_token, membership_epoch, event_type
 """
 # Order and stored size only, so a page is sized before any content is loaded.
 # Both backends read a text value's byte length without loading the value;
@@ -954,7 +954,7 @@ def revoke_room_hydration(transaction: Transaction, principal_id: str, *, room_i
 
 def _visible_message(row: Row) -> VisibleMessage:
     content = decode_content(row["content_json"])
-    if has_agent_username(row["sender"]):
+    if row["event_type"] == "m.room.message" and has_agent_username(row["sender"]):
         # A row stored by the release before tool markers left the text holds an upgraded agent's reply without them.
         content = tool_markers_in_text(content)
     return VisibleMessage(
@@ -966,6 +966,7 @@ def _visible_message(row: Row) -> VisibleMessage:
         revision_event_id=row["revision_event_id"],
         revision_ts=int(row["revision_ts"]),
         content=content,
+        event_type=row["event_type"],
     )
 
 

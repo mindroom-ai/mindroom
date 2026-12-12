@@ -101,6 +101,7 @@ def projected_visible_message(projected: VisibleMessage) -> ResolvedVisibleMessa
         },
         thread_id=projected.thread_id,
         latest_event_id=projected.revision_event_id,
+        event_type=projected.event_type,
     )
     if projected.revision_event_id != projected.logical_event_id:
         message.edited_timestamp = projected.revision_ts

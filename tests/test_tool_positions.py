@@ -1109,7 +1109,17 @@ async def test_a_reply_of_calls_alone_by_an_agent_this_runtime_does_not_run_leav
         assert views is not None
         projected = views[1]
         assert projected is not None
-        return VisibleMessage(event_id, _ROOM, "$root", sender, ts, event_id, ts, projected.content)
+        return VisibleMessage(
+            event_id,
+            _ROOM,
+            "$root",
+            sender,
+            ts,
+            event_id,
+            ts,
+            projected.content,
+            event_type=projected.event_type,
+        )
 
     async def judged(reply: dict[str, Any]) -> tuple[MidTurnOutcome, int]:
         """Return what a message queued in the turn after ``reply`` comes to, and how often the judge was asked."""
