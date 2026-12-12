@@ -21,6 +21,7 @@ from mindroom.matrix.rooms import leave_non_dm_rooms
 from mindroom.matrix_content_keys import MEMBER_NOTIFICATION_CONTENT_KEY
 from mindroom.reminders.delivery import ReminderDelivery, _sender
 from mindroom.reminders.models import DeliveryError
+from mindroom.reminders.runtime import ReminderRuntimeService
 from tests.reminders.conftest import ALICE, BOB, BOT, EVENT, LEASE_MS, ROOM, request_body
 
 if TYPE_CHECKING:
@@ -33,6 +34,7 @@ if TYPE_CHECKING:
 
 pytestmark = pytest.mark.asyncio
 _ENCRYPTION = "m.megolm.v1.aes-sha2"
+_RECIPIENT_DEVICE = "RECIPIENT"
 
 
 def _state(kind: str, content: dict[str, Any], state_key: str = "") -> dict[str, Any]:
@@ -56,6 +58,8 @@ class _Homeserver:
                 web.get("/_matrix/client/{version}/user/{owner}/account_data/m.direct", self.read_direct),
                 web.put("/_matrix/client/{version}/user/{owner}/account_data/m.direct", self.write_direct),
                 web.post("/_matrix/client/{version}/keys/query", self.query_keys),
+                web.post("/_matrix/client/{version}/keys/claim", self.claim_keys),
+                web.put("/_matrix/client/{version}/sendToDevice/m.room.encrypted/{transaction}", self.share_keys),
                 web.put("/_matrix/client/{version}/rooms/{room}/send/{wire_type}/{transaction}", self.send),
             ],
         )
@@ -63,11 +67,23 @@ class _Homeserver:
         self.state: dict[str, list[dict[str, Any]]] = {}
         self.state_reads: list[str] = []
         self.direct = {BOB: ["!existing:localhost"]}
+        self.recipient_keys: dict[str, dict[str, Any]] = {}
+        self.failing_key_servers: set[str] = set()
         self.key_queries: list[set[str]] = []
+        self.key_shares: list[dict[str, Any]] = []
         self.puts: list[tuple[str, str, str, dict[str, Any]]] = []
         self.accepted: dict[tuple[str, str], str] = {}
         self.client: MindRoomAsyncClient
         self.bot: SimpleNamespace
+
+    async def publish_recipient_keys(self, user: str, tmp_path: Path) -> None:
+        peer = nio.AsyncClient(self.client.homeserver, user, store_path=str(tmp_path))
+        try:
+            peer.restore_login(user, _RECIPIENT_DEVICE, "test-login")
+            assert peer.olm is not None
+            self.recipient_keys[user] = peer.olm.share_keys()
+        finally:
+            await peer.close()
 
     async def create_room(self, request: web.Request) -> web.Response:
         body = await request.json()
@@ -101,7 +117,28 @@ class _Homeserver:
     async def query_keys(self, request: web.Request) -> web.Response:
         users = (await request.json())["device_keys"]
         self.key_queries.append(set(users))
-        return web.json_response({"device_keys": {user: {} for user in users}, "failures": {}})
+        keys, failures = {}, {}
+        for user in users:
+            server = user.partition(":")[2]
+            if server in self.failing_key_servers:
+                failures[server] = {"status": 503}
+            else:
+                recipient = self.recipient_keys.get(user)
+                keys[user] = {_RECIPIENT_DEVICE: recipient["device_keys"]} if recipient else {}
+        return web.json_response({"device_keys": keys, "failures": failures})
+
+    async def claim_keys(self, request: web.Request) -> web.Response:
+        claimed = {}
+        for user, devices in (await request.json())["one_time_keys"].items():
+            if _RECIPIENT_DEVICE in devices and user in self.recipient_keys:
+                keys = self.recipient_keys[user]["one_time_keys"]
+                key = next(iter(keys))
+                claimed[user] = {_RECIPIENT_DEVICE: {key: keys.pop(key)}}
+        return web.json_response({"one_time_keys": claimed, "failures": {}})
+
+    async def share_keys(self, request: web.Request) -> web.Response:
+        self.key_shares.append((await request.json())["messages"])
+        return web.json_response({})
 
     async def send(self, request: web.Request) -> web.Response:
         room, wire_type, txn = (request.match_info[key] for key in ("room", "wire_type", "transaction"))
@@ -120,6 +157,7 @@ async def homeserver(tmp_path: Path) -> AsyncIterator[_Homeserver]:
         hs.client.rooms[ROOM] = nio.MatrixRoom(ROOM, BOT)
         hs.bot = SimpleNamespace(client=hs.client, running=True)
         try:
+            await hs.publish_recipient_keys(ALICE, tmp_path)
             yield hs
         finally:
             await hs.client.close()
@@ -226,6 +264,43 @@ async def test_send_hydrates_recipient_missing_from_lazy_sync(
     assert (ALICE in room.invited_users) == (membership == "invite")
     [put] = homeserver.puts
     assert put[:2] == (dm, "m.room.encrypted")
+
+
+@pytest.mark.parametrize("federation_failed", [True, False], ids=["federation-failure", "no-devices"])
+async def test_key_query_without_recipient_keys_retries_before_sending_or_pinning(
+    homeserver: _Homeserver,
+    store: ReminderStore,
+    clock: Clock,
+    tmp_path: Path,
+    federation_failed: bool,
+) -> None:
+    """An HTTP 200 without usable recipient keys must not result in an undecryptable event."""
+    domain = "remote.example"
+    owner = f"@alice:{domain}"
+    if federation_failed:
+        homeserver.failing_key_servers.add(domain)
+    assert homeserver.client.olm is not None
+    homeserver.client.olm.add_changed_users({BOT, owner})  # Model sync discovering the DM roster.
+    record = await store.create(owner, request_body(clock))
+    service = ReminderRuntimeService(store, lambda: {"helper": homeserver.bot})
+
+    assert await service._deliver_due(clock())
+    retry = await store.get(owner, record.reminder_id)
+    assert retry.status == "pending"
+    assert retry.last_error_code == DeliveryError.DM_UNAVAILABLE
+    assert retry.delivery_room_id is None
+    assert homeserver.puts == homeserver.key_shares == []
+    assert (owner in homeserver.client.users_for_key_query) == federation_failed
+
+    homeserver.failing_key_servers.clear()
+    await homeserver.publish_recipient_keys(owner, tmp_path)
+    clock.now = retry.next_attempt_at_ms
+    assert await service._deliver_due(clock())
+    assert (await store.get(owner, record.reminder_id)).status == "delivered"
+    [share] = homeserver.key_shares
+    assert _RECIPIENT_DEVICE in share[owner]
+    [put] = homeserver.puts
+    assert put[1] == "m.room.encrypted"
 
 
 async def test_replay_keeps_pinned_fallback_when_router_starts(

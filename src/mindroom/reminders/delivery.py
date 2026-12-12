@@ -41,6 +41,15 @@ def _sender(bots: Mapping[str, AgentBot], room_id: str) -> AgentBot | None:
     return room_poster(bots, room_id)
 
 
+def _recipient_keys_ready(client: MindRoomAsyncClient, owner: str) -> bool:
+    # Nio leaves users omitted by a partial HTTP 200 response queued for a later query.
+    return (
+        (olm := client.olm) is not None
+        and owner not in client.users_for_key_query
+        and any(not peer.blacklisted for peer in olm.device_store.active_user_devices(owner))
+    )
+
+
 async def is_private_dm(client: nio.AsyncClient, room: str, sender: str, owner: str) -> bool | None:
     """Read live state, returning None when it cannot be checked."""
     membership = await _dm_owner_membership(client, room, sender, owner)
@@ -237,7 +246,8 @@ class ReminderDelivery:
         cached, olm = client.rooms.get(room), client.olm
         if cached is None or olm is None:
             return DeliveryError.DM_UNAVAILABLE
-        members = {sender, record.user_id}
+        owner = record.user_id
+        members = {sender, owner}
 
         def session_live() -> bool:
             return (
@@ -251,7 +261,12 @@ class ReminderDelivery:
             )
 
         def allowed() -> bool:
-            return session_live() and cached.members_synced and cached.users.keys() == members
+            return (
+                session_live()
+                and cached.members_synced
+                and cached.users.keys() == members
+                and _recipient_keys_ready(client, owner)
+            )
 
         if not session_live() or not cached.users.keys() <= members:
             # Don't override an unexpected participant that sync may have observed since the state read.
@@ -259,13 +274,13 @@ class ReminderDelivery:
         # Sliding Sync can omit quiet members. The verified full state includes the owner even while invited,
         # unlike /joined_members. Fill in missing recipients without copying their profiles.
         added_sender = cached.add_member(sender, None, None)
-        if cached.add_member(record.user_id, None, None, invited=invited) or added_sender:
+        if cached.add_member(owner, None, None, invited=invited) or added_sender:
             client.invalidate_outbound_session(room)
             olm.update_tracked_users(cached)
         cached.members_synced = True
-        if (
-            client.should_query_keys and not isinstance(await client.keys_query(), nio.KeysQueryResponse)
-        ) or not allowed():
+        if not _recipient_keys_ready(client, owner):
+            await client.keys_query(user_set=members)
+        if not allowed():
             return DeliveryError.DM_UNAVAILABLE
         if not await self._store.pin_delivery_attempt(record.reminder_id, record.lease_token, room, sender, device):
             return DeliveryError.REPLAY_UNSAFE
