@@ -203,6 +203,41 @@ async def test_expired_claim_fences_every_old_settlement(store: ReminderStore, c
     assert (await store.get(ALICE, record.reminder_id)).status == "delivered"
 
 
+async def test_cancel_pinned_reminder_only_between_attempts(store: ReminderStore, clock: Clock) -> None:
+    """Only cancellation is allowed during pinned backoff, releasing quota and preventing another claim."""
+    record = await store.create(ALICE, request_body(clock))
+    future = request_body(clock, due_at=clock.at(60_000))
+    for _ in range(99):
+        await store.create(ALICE, future)
+    claim = await store.claim_due(clock(), "worker")
+    assert claim is not None
+    assert claim.reminder_id == record.reminder_id
+    assert claim.lease_token is not None
+    assert await store.pin_delivery_attempt(record.reminder_id, claim.lease_token, _DM, BOT, "DEVICE")
+
+    edit = ReminderUpdateRequest(note="new note")
+    with pytest.raises(ReminderConflictError):
+        await store.update(ALICE, record.reminder_id, edit)
+    with pytest.raises(ReminderConflictError):
+        await store.cancel(ALICE, record.reminder_id)
+
+    assert await store.mark_retry(record.reminder_id, claim.lease_token, DeliveryError.SEND_FAILED, 5_000)
+    retry = await store.get(ALICE, record.reminder_id)
+    assert retry.status == "delivering"
+    assert retry.delivery_room_id == _DM
+    assert retry.lease_token is None
+    with pytest.raises(ReminderConflictError):
+        await store.update(ALICE, record.reminder_id, edit)
+    with pytest.raises(QuotaExceededError):
+        await store.create(ALICE, future)
+
+    await store.cancel(ALICE, record.reminder_id)
+    assert (await store.get(ALICE, record.reminder_id)).status == "cancelled"
+    assert (await store.create(ALICE, future)).status == "pending"
+    clock.now = retry.next_attempt_at_ms
+    assert await store.claim_due(clock(), "worker") is None
+
+
 async def test_pruning_respects_retention_and_ignores_active(store: ReminderStore, clock: Clock) -> None:
     """A terminal reminder is retained for 90 days after it became terminal, not after its due time."""
     record = await store.create(ALICE, request_body(clock))

@@ -35,6 +35,8 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.asyncio
 _ENCRYPTION = "m.megolm.v1.aes-sha2"
 _RECIPIENT_DEVICE = "RECIPIENT"
+_INVITED_DM = "!invited:localhost"
+_UNREADABLE_DM = "!unreadable:localhost"
 
 
 def _state(kind: str, content: dict[str, Any], state_key: str = "") -> dict[str, Any]:
@@ -46,6 +48,15 @@ def _state(kind: str, content: dict[str, Any], state_key: str = "") -> dict[str,
         "event_id": "$state",
         "origin_server_ts": 1,
     }
+
+
+def _private_dm_state(membership: str) -> list[dict[str, Any]]:
+    return [
+        _state("m.room.join_rules", {"join_rule": "invite"}),
+        _state("m.room.encryption", {"algorithm": _ENCRYPTION}),
+        _state("m.room.member", {"membership": "join"}, BOT),
+        _state("m.room.member", {"membership": membership}, ALICE),
+    ]
 
 
 class _Homeserver:
@@ -67,6 +78,7 @@ class _Homeserver:
         self.state: dict[str, list[dict[str, Any]]] = {}
         self.state_reads: list[str] = []
         self.direct = {BOB: ["!existing:localhost"]}
+        self.direct_read_failed = False
         self.recipient_keys: dict[str, dict[str, Any]] = {}
         self.failing_key_servers: set[str] = set()
         self.failing_claim_servers: set[str] = set()
@@ -111,9 +123,15 @@ class _Homeserver:
     async def read_state(self, request: web.Request) -> web.Response:
         room = request.match_info["room"]
         self.state_reads.append(room)
+        if room not in self.state:
+            return web.json_response({"errcode": "M_UNKNOWN", "error": "State unavailable"}, status=503)
         return web.json_response(self.state[room])
 
     async def read_direct(self, _request: web.Request) -> web.Response:
+        if self.direct_read_failed:
+            return web.Response(status=503)
+        if not self.direct:
+            return web.json_response({"errcode": "M_NOT_FOUND", "error": "No direct rooms"}, status=404)
         return web.json_response(self.direct)
 
     async def write_direct(self, request: web.Request) -> web.Response:
@@ -254,6 +272,7 @@ async def test_send_replays_the_same_encrypted_transaction_after_crash(
 async def test_retry_reuses_dm_created_before_sync(homeserver: _Homeserver, store: ReminderStore, clock: Clock) -> None:
     """A successful createRoom is remembered, but delivery is unpinned until the DM reaches sync."""
     homeserver.sync_created_rooms = False
+    homeserver.direct.clear()
     delivery = ReminderDelivery(store)
     bots = {"helper": homeserver.bot}
     claim = await _claim(store, clock)
@@ -276,6 +295,54 @@ async def test_retry_reuses_dm_created_before_sync(homeserver: _Homeserver, stor
     assert put[:2] == (dm, "m.room.encrypted")
 
 
+@pytest.mark.parametrize("joined", [True, False], ids=["prefer-joined", "use-invite"])
+async def test_send_reuses_existing_direct_room(
+    homeserver: _Homeserver,
+    store: ReminderStore,
+    clock: Clock,
+    joined: bool,
+) -> None:
+    """Skip the source DM and prefer a verified join over an earlier verified invite."""
+    accepted = "!joined:localhost"
+    candidates = [(ROOM, "join"), (_INVITED_DM, "invite")]
+    homeserver.direct[ALICE] = [ROOM, _INVITED_DM]
+    if joined:
+        candidates.append((accepted, "join"))
+        homeserver.direct[ALICE].extend([_UNREADABLE_DM, accepted])
+    for dm, membership in candidates:
+        homeserver.state[dm] = _private_dm_state(membership)
+        room = homeserver.client.rooms[dm] = nio.MatrixRoom(dm, BOT, encrypted=True)
+        room.add_member(BOT, None, None)
+        room.add_member(ALICE, None, None, invited=membership == "invite")
+
+    assert await ReminderDelivery(store).send(await _claim(store, clock), {"helper": homeserver.bot}) is None
+    expected = accepted if joined else _INVITED_DM
+    assert await store.dm_room(BOT, ALICE) == expected
+    assert homeserver.create_requests == []
+    assert ROOM not in homeserver.state_reads
+    [put] = homeserver.puts
+    assert put[:2] == (expected, "m.room.encrypted")
+
+
+@pytest.mark.parametrize("account_data_failed", [True, False], ids=["account-data", "candidate-state"])
+async def test_send_does_not_create_dm_when_discovery_is_unavailable(
+    homeserver: _Homeserver,
+    store: ReminderStore,
+    clock: Clock,
+    account_data_failed: bool,
+) -> None:
+    """Do not create another DM when either discovery read may be hiding a usable room."""
+    homeserver.direct_read_failed = account_data_failed
+    homeserver.direct[ALICE] = [_INVITED_DM, _UNREADABLE_DM]
+    homeserver.state[_INVITED_DM] = _private_dm_state("invite")
+    homeserver.sync_dm(_INVITED_DM, ALICE)
+
+    result = await ReminderDelivery(store).send(await _claim(store, clock), {"helper": homeserver.bot})
+    assert result is DeliveryError.DM_UNAVAILABLE
+    assert homeserver.create_requests == homeserver.puts == []
+    assert await store.dm_room(BOT, ALICE) is None
+
+
 @pytest.mark.parametrize("membership", ["join", "invite"])
 async def test_send_hydrates_recipient_missing_from_lazy_sync(
     homeserver: _Homeserver,
@@ -285,12 +352,7 @@ async def test_send_hydrates_recipient_missing_from_lazy_sync(
 ) -> None:
     """Both joined and invited owners can be missing from the cache but belong in the encrypted roster."""
     dm = "!lazy:localhost"
-    homeserver.state[dm] = [
-        _state("m.room.join_rules", {"join_rule": "invite"}),
-        _state("m.room.encryption", {"algorithm": _ENCRYPTION}),
-        _state("m.room.member", {"membership": "join"}, BOT),
-        _state("m.room.member", {"membership": membership}, ALICE),
-    ]
+    homeserver.state[dm] = _private_dm_state(membership)
     room = homeserver.client.rooms[dm] = nio.MatrixRoom(dm, BOT, encrypted=True)
     room.add_member(BOT, None, None)
     await store.remember_dm(BOT, ALICE, dm)

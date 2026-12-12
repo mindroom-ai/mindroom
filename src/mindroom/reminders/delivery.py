@@ -137,17 +137,55 @@ async def _create_dm(client: nio.AsyncClient, owner: str) -> str | None:
     return response.room_id if isinstance(response, nio.RoomCreateResponse) else None
 
 
-async def _mark_direct(client: nio.AsyncClient, sender: str, owner: str, room: str) -> bool:
-    response = await client.list_direct_rooms()
+async def _direct_rooms(client: nio.AsyncClient) -> dict[str, list[str]] | None:
+    """Read the sender's DM hints, distinguishing missing account data from a failed read."""
+    try:
+        response = await client.list_direct_rooms()
+    except (ClientError, nio.LocalProtocolError, TimeoutError):
+        return None
     if (
         isinstance(response, nio.DirectRoomsResponse)
         and isinstance(response.transport_response, ClientResponse)
         and response.transport_response.status == 200
     ):
-        rooms = response.rooms
-    elif isinstance(response, nio.DirectRoomsErrorResponse) and response.status_code == "M_NOT_FOUND":
-        rooms = {}
-    else:
+        return response.rooms
+    if isinstance(response, nio.DirectRoomsErrorResponse) and response.status_code == "M_NOT_FOUND":
+        return {}
+    return None
+
+
+async def _find_direct_dm(
+    client: nio.AsyncClient,
+    sender: str,
+    owner: str,
+    *,
+    source_room: str,
+    stored: str | None,
+) -> str | Literal[False] | None:
+    """Prefer a verified join; return False for no match or None when discovery is inconclusive."""
+    direct_rooms = await _direct_rooms(client)
+    if direct_rooms is None:
+        return None
+    invited = None
+    unreadable = False
+    for candidate in direct_rooms.get(owner, ()):
+        if candidate in (source_room, stored):
+            continue
+        membership = await _dm_owner_membership(client, candidate, sender, owner)
+        if membership == "join":
+            return candidate
+        if membership == "invite" and invited is None:
+            invited = candidate
+        elif membership is None:
+            unreadable = True
+    if unreadable:
+        return None
+    return invited if invited is not None else False
+
+
+async def _mark_direct(client: nio.AsyncClient, sender: str, owner: str, room: str) -> bool:
+    rooms = await _direct_rooms(client)
+    if rooms is None:
         return False
     if room in rooms.get(owner, ()):
         return True
@@ -247,6 +285,12 @@ class ReminderDelivery:
         if private is None:
             return None
         if not private:
+            existing = await _find_direct_dm(client, sender, owner, source_room=source_room, stored=room)
+            if existing is None:
+                return None
+            if existing is not False:
+                await self._store.remember_dm(sender, owner, existing)
+                return existing
             room = await _create_dm(client, owner)
             if room is None or room == source_room:
                 return None

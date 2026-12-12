@@ -257,14 +257,14 @@ class ReminderStore:
         return await self._run(apply, write=True)
 
     async def cancel(self, owner: str, reminder_id: str) -> None:
-        """Cancel a pending reminder; repeat cancellations are harmless."""
+        """Cancel a pending or retrying reminder without a lease; repeat cancellations are harmless."""
 
         def apply(db: sqlite3.Connection) -> None:
             record = self._owned(db, owner, reminder_id)
             if record.status == "cancelled":
                 return
-            if record.status != "pending":
-                msg = "Only pending reminders may be cancelled."
+            if record.status != "pending" and not (record.status == "delivering" and record.lease_token is None):
+                msg = "Only pending reminders or reminders between delivery attempts may be cancelled."
                 raise ReminderConflictError(msg)
             db.execute(
                 "UPDATE reminders SET status='cancelled', updated_at_ms=? WHERE reminder_id=?",
