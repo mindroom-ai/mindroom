@@ -102,7 +102,7 @@ async def test_retention_clamps_reads_before_pruning_and_prunes_in_transactions(
     deletes = [sql for sql in statements if sql.startswith("DELETE")]
     assert len(deletes) == 5  # 3 expired and 5 over cap, at most two per transaction.
     assert all("LIMIT 2" in sql or "LIMIT 1" in sql for sql in deletes)
-    assert statements.count("COMMIT") == len(deletes) + 1
+    assert statements.count("COMMIT") == len(deletes) + 2  # Initial batch and automation expiry.
 
 
 @pytest.mark.asyncio

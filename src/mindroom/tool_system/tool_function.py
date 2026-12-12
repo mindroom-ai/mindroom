@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
@@ -43,8 +45,10 @@ __all__ = [
     "check_turn_restrictions",
     "close_toolkits",
     "connect_toolkits",
+    "is_output_error_receipt",
     "media_reference",
     "normalize_output_path_argument",
+    "observe_raw_tool_result",
     "read_service",
     "read_shell_service",
     "read_tool_value",
@@ -59,6 +63,27 @@ type ToolRunBind = Callable[[NestedToolHost], BoundToolRun]
 OUTPUT_PATH_ARGUMENT = "mindroom_output_path"
 SERVICE_ARGUMENT = "service"
 SERVICE_REQUIRES_MANAGED_CALL = "service=True requires a managed top-level run_shell_command call"
+
+_RAW_RESULT_OBSERVER: ContextVar[Callable[[object], None] | None] = ContextVar("raw_tool_result_observer", default=None)
+
+
+@contextmanager
+def observe_raw_tool_result(observer: Callable[[object], None] | None) -> Iterator[Callable[[object], None] | None]:
+    """Bind a result observer; the output wrapper takes it out of scope while the tool body runs."""
+    previous = _RAW_RESULT_OBSERVER.get()
+    token = _RAW_RESULT_OBSERVER.set(observer)
+    try:
+        yield previous
+    finally:
+        _RAW_RESULT_OBSERVER.reset(token)
+
+
+def is_output_error_receipt(result: object) -> bool:
+    """Recognize the output-file error envelope, including receipts that carry publication metadata."""
+    if not isinstance(result, dict) or result.keys() != {"mindroom_tool_output"}:
+        return False
+    payload = result["mindroom_tool_output"]
+    return isinstance(payload, dict) and payload.get("status") == "error" and isinstance(payload.get("error"), str)
 
 
 def read_shell_service(arguments: Mapping[str, Any] | None, *, allow: bool) -> bool:

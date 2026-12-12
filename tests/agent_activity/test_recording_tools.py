@@ -11,14 +11,9 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from google.oauth2.credentials import Credentials as GoogleOAuthCredentials
 
-from mindroom.agent_activity.classify import (
-    _EXTERNAL_WRITE_ACTIONS,
-    _EXTERNAL_WRITES,
-    category_for,
-    native_tool_reported_error,
-)
 from mindroom.config.generated_agents import GeneratedAgentInfo
 from mindroom.custom_tools import matrix_user_writes
+from mindroom.custom_tools.desktop import DesktopTools
 from mindroom.custom_tools.google_sheets import GoogleSheetsTools
 from mindroom.custom_tools.matrix_user_authority import MatrixUserActor
 from mindroom.entity_resolution import persist_offline_entity_accounts
@@ -32,10 +27,12 @@ from mindroom.tool_system.google_workspaces import (
 )
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.metadata import get_tool_by_name
+from mindroom.tool_system.output_files import ToolOutputFilePolicy, with_output_files
 from mindroom.tool_system.registry import builtin_tool_registry, compose_tool_registry, plugin_module_registrations
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.toolkits import adapt_callable, toolkit_function
+from mindroom.tools import email
 from mindroom.tools.daytona import _DaytonaTools
 from tests.agent_activity.helpers import ALICE, ROOM, activity_config, activity_tool_context, recording
 from tests.runtime_fixture_helpers import test_runtime_paths as runtime_paths_for
@@ -44,71 +41,13 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-@pytest.mark.parametrize(
-    ("toolkit", "name", "output"),
-    [
-        ("telegram", "telegram_send", {"status": "error", "message": "provider detail"}),
-        ("linear", "linear_write", {"error": "provider detail"}),
-        ("notion", "notion_write", {"error": "provider detail", "success": False}),
-        ("notion", "notion_search", {"error": "provider detail", "success": False, "message": "provider response"}),
-        ("egress_credentials", "request_secret", {"status": "error", "message": "detail", "link": "link"}),
-        ("daytona", "daytona_files", {"status": "error", "message": "provider detail"}),
-        ("boxd", "boxd_files", {"status": "error", "message": "provider detail"}),
-        ("twilio", "twilio_read", {"error": "provider detail"}),
-        ("slack", "slack_send", {"status": "error", "tool": "slack", "message": "provider detail"}),
-        (
-            "custom_api",
-            "custom_api_request",
-            {"status_code": 403, "headers": {}, "data": {}, "error": "Request failed"},
-        ),
-        ("spotify", "spotify_play", {"error": {"status": 403, "message": "provider detail"}}),
-        ("spotify", "spotify_play", {"error": "provider detail", "reason": "NO_ACTIVE_DEVICE"}),
-        ("shopify", "shopify_store", {"error": [{"message": "provider detail"}]}),
-    ],
-)
-def test_native_error_envelopes_only_apply_to_their_producers(
-    toolkit: str,
-    name: str,
-    output: dict[str, object],
-) -> None:
-    """The same JSON in a successful raw-content result or a plugin result is not an audit failure."""
-    for value in (output, json.dumps(output)):
-        assert native_tool_reported_error((toolkit, name), value, is_builtin=True)
-        assert not native_tool_reported_error((toolkit, name), value, is_builtin=False)
-        for raw in (
-            ("filesystem", "read_file"),
-            ("shell", "run_shell_command"),
-            ("website", "website_read_url"),
-            ("browser", "browser_read"),
-            ("duckdb", "duckdb_run_query"),
-            ("terminal", "terminal_read"),
-        ):
-            assert not native_tool_reported_error(raw, value, is_builtin=True)
-
-
-def test_native_write_inventory_uses_only_offered_functions() -> None:
-    """Canonical names match registry declarations; read actions and query tools stay tool calls."""
-    offered = {name for entry in builtin_tool_registry().entries.values() for name in entry.function_names or ()}
-    assert _EXTERNAL_WRITES | _EXTERNAL_WRITE_ACTIONS.keys() <= offered
-    assert category_for("tool", "custom_api_request", "GET") == "tool_call"
-    assert category_for("tool", "custom_api_request", "POST") == "external_write"
-    assert category_for("tool", "thread_tags", "list") == "tool_call"
-    assert category_for("tool", "thread_tags", "tag") == "external_write"
-    for name in (
-        "bitbucket_read",
-        "shopify_store",
-        "shopify_analytics",
-        "zendesk_search",
-        "homeassistant_read",
-        "write_file",
-    ):
-        assert category_for("tool", name) == "tool_call"
-
-
 @pytest.mark.asyncio
+@pytest.mark.parametrize("auto_save", [False, True], ids=["inline", "auto-save"])
 async def test_sandbox_audit_distinguishes_error_text_from_identical_file_content(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    auto_save: bool,
 ) -> None:
     """Only the native failure is audited as failed even if a sandbox file has exactly the same JSON."""
     paths, config = runtime_paths_for(tmp_path), activity_config()
@@ -124,6 +63,8 @@ async def test_sandbox_audit_distinguishes_error_text_from_identical_file_conten
     monkeypatch.setattr(daytona, "_get_or_create_sandbox", lambda: sandbox)
     function = toolkit_function(daytona, "daytona_inspect", registered="daytona")
     assert function is not None
+    if auto_save:
+        function = with_output_files(function, ToolOutputFilePolicy(tmp_path, auto_save_threshold_bytes=1))
     async with recording(paths.storage_root) as recorder:
         with tool_runtime_context(context):
             for index in range(2):
@@ -133,7 +74,13 @@ async def test_sandbox_audit_distinguishes_error_text_from_identical_file_conten
                     ToolCallContext(run_id="run", session_id="session", call_id=str(index), user_id=ALICE),
                     middleware=[build_tool_hook_middleware(context.hooks, config, paths)],
                 )
-                assert (result.status, result.value) == ("ok", content)
+                assert result.status == "ok"
+                if auto_save:
+                    receipt = result.value["mindroom_tool_output"]
+                    assert receipt["auto_saved"]
+                    assert (tmp_path / receipt["path"]).read_text() == content
+                else:
+                    assert result.value == content
     rows = await recorder.store.read("1", (), 3)
     assert sorted((row.detail.status, row.detail.redacted_error_preview) for row in rows) == [
         ("completed", None),
@@ -142,25 +89,98 @@ async def test_sandbox_audit_distinguishes_error_text_from_identical_file_conten
     assert diagnostic.encode() not in recorder.store.path.read_bytes()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("redirect", [False, True], ids=["inline", "redirected"])
 @pytest.mark.parametrize(
-    ("toolkit", "name", "failure", "success"),
+    ("arguments", "status"),
     [
-        (
-            "discord",
-            "discord_manage",
-            "Discord API error (403): private",
-            "Message 1 deleted successfully from channel 2",
-        ),
-        ("twilio", "twilio_send", "Twilio rejected the SMS (HTTP 400).", "SMS sent. SID: 123"),
-        ("cal_com", "cal_com_write", "Failed to cancel booking: private", "Booking cancelled successfully."),
-        ("zep", "zep_add_message", "Error adding message: private", "Message added to Zep memory."),
+        ({"action": "list_computers", "computer": "fixture"}, "error"),
+        ({"action": "status"}, "setup_required"),
+        ({"action": "list_computers"}, "ok"),
     ],
 )
-def test_native_text_errors_do_not_match_successes(toolkit: str, name: str, failure: str, success: str) -> None:
-    """Plain-text provider failures use toolkit-specific signatures."""
-    assert native_tool_reported_error((toolkit, name), failure, is_builtin=True)
-    assert not native_tool_reported_error((toolkit, name), success, is_builtin=True)
-    assert not native_tool_reported_error((toolkit, name), failure, is_builtin=False)
+async def test_desktop_activity(tmp_path: Path, arguments: dict[str, str], status: str, *, redirect: bool) -> None:
+    """The real desktop result distinguishes rejections from successful reads without storing its message."""
+    paths, config = runtime_paths_for(tmp_path), activity_config()
+    context = activity_tool_context(config, paths)
+    function = toolkit_function(DesktopTools(), "desktop_read", registered="desktop")
+    assert function is not None
+    if redirect:
+        function = with_output_files(function, ToolOutputFilePolicy(tmp_path))
+        arguments = {**arguments, "mindroom_output_path": "desktop.txt"}
+    async with recording(paths.storage_root) as recorder:
+        with tool_runtime_context(context):
+            result = await run_tool_call(
+                function,
+                arguments,
+                ToolCallContext(run_id="run", session_id="session", call_id="desktop", user_id=ALICE),
+                middleware=[build_tool_hook_middleware(context.hooks, config, paths)],
+            )
+    assert result.status == "ok"
+    payload = json.loads((tmp_path / "desktop.txt").read_text() if redirect else result.value.content)
+    [row] = await recorder.store.read("1", (), 2)
+    assert payload["status"] == status
+    assert row.detail.status == ("completed" if status == "ok" else "failed")
+    if status != "ok":
+        assert row.detail.redacted_error_preview == "Tool reported an error"
+        assert payload["message"].encode() not in recorder.store.path.read_bytes()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "limit", "send_fails", "delivered", "diagnostic"),
+    [
+        ("result.txt", 100, True, "saved_to_file", "Tool reported an error"),
+        ("result.txt", 100, False, "saved_to_file", None),
+        ("../outside.txt", 100, False, "error", "Tool output file error"),
+        ("result.txt", 1, False, "error", "Tool output file error"),
+    ],
+    ids=["native-failure", "success", "invalid-path", "write-refused"],
+)
+async def test_smtp_activity_with_output_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    limit: int,
+    *,
+    send_fails: bool,
+    delivered: str,
+    diagnostic: str | None,
+) -> None:
+    """Redirected SMTP calls keep the send outcome and report independent output-file refusals."""
+    paths, config = runtime_paths_for(tmp_path), activity_config()
+    context = activity_tool_context(config, paths)
+    smtp = MagicMock(side_effect=OSError("private SMTP failure") if send_fails else None)
+    monkeypatch.setattr(email.smtplib, "SMTP_SSL", smtp)
+    function = toolkit_function(
+        email._EmailTools("recipient@example.org", "Fixture", "sender@example.org", "fixture"),
+        "smtp_send_email",
+        registered="email",
+    )
+    assert function is not None
+    function = with_output_files(function, ToolOutputFilePolicy(tmp_path, max_bytes=limit))
+    async with recording(paths.storage_root) as recorder:
+        with tool_runtime_context(context):
+            result = await run_tool_call(
+                function,
+                {"subject": "Fixture", "body": "Body", "mindroom_output_path": path},
+                ToolCallContext(run_id="run", session_id="session", call_id="smtp", user_id=ALICE),
+                middleware=[build_tool_hook_middleware(context.hooks, config, paths)],
+            )
+    receipt = result.value["mindroom_tool_output"]
+    assert receipt["status"] == delivered
+    assert smtp.call_count == (0 if path.startswith("../") else 1)
+    if send_fails:
+        assert (tmp_path / path).read_text() == "SMTP send failed (OSError)."
+        assert b"SMTP send failed" not in recorder.store.path.read_bytes()
+    if delivered == "error":
+        assert receipt["error"].encode() not in recorder.store.path.read_bytes()
+    [row] = await recorder.store.read("1", (), 2)
+    assert row.detail.category == "external_write"
+    assert (row.detail.status, row.detail.redacted_error_preview) == (
+        "failed" if diagnostic else "completed",
+        diagnostic,
+    )
 
 
 @pytest.mark.asyncio

@@ -24,8 +24,13 @@ from zoneinfo import ZoneInfo
 
 from croniter import croniter
 
-from mindroom.agent_activity.models import now_ms
-from mindroom.agent_activity.recorder import ActivityContext, record_activity, settle_activity
+from mindroom.agent_activity.models import AUTOMATION_RUN_FALLBACK_MS, now_ms
+from mindroom.agent_activity.recorder import (
+    ActivityContext,
+    expire_automation_activity,
+    record_activity,
+    settle_activity,
+)
 from mindroom.authorization import is_sender_allowed_for_agent_reply_in_room
 from mindroom.automations.steps import AUTOMATION_HOOK_PREFIX, Ask, AutomationContext, Done
 from mindroom.automations.threads import automations_tracking_root, record_automation_thread
@@ -68,7 +73,7 @@ type _Instance = tuple[str, str | None]
 
 logger = get_logger(__name__)
 
-_RUN_FALLBACK = timedelta(hours=1)
+_RUN_FALLBACK = timedelta(milliseconds=AUTOMATION_RUN_FALLBACK_MS)
 _MAX_SLEEP_SECONDS = 60.0
 # Every thread an automation starts carries this tag, so its runs can be found and filtered.
 _AUTOMATION_THREAD_TAG = "automation"
@@ -301,6 +306,12 @@ class AutomationRunner:
             if pending.deadline <= now:
                 del self._pending[event_id]
                 self._continue(pending, succeeded=False, timed_out=True)
+        timestamp_ms = int(now.timestamp() * 1000)
+        expire_automation_activity(
+            self.runtime_paths,
+            updated_at_ms=timestamp_ms,
+            cutoff_ms=timestamp_ms - AUTOMATION_RUN_FALLBACK_MS,
+        )
 
     def _continue(self, pending: _PendingRun, *, succeeded: bool, timed_out: bool) -> None:
         task = create_background_task(
@@ -325,6 +336,7 @@ class AutomationRunner:
                 p.deadline for p in self._pending.values()
             ]
             # A held automation keeps its past due time; ending its chain wakes the loop instead.
+            # Keep ticking without deadlines to expire prompts that survived a restart.
             sleep = min([_MAX_SLEEP_SECONDS, *((d - now).total_seconds() for d in deadlines if d > now)])
             try:
                 await asyncio.wait_for(self._wake.wait(), timeout=max(sleep, 1.0))

@@ -11,7 +11,14 @@ from dataclasses import dataclass
 from itertools import groupby
 from typing import TYPE_CHECKING
 
-from .models import RETENTION_MS, ActivityRecord, ActivitySettlement, AgentActionDetail, now_ms
+from .models import (
+    AUTOMATION_RUN_FALLBACK_MS,
+    RETENTION_MS,
+    ActivityRecord,
+    ActivitySettlement,
+    AgentActionDetail,
+    now_ms,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -34,6 +41,8 @@ CREATE INDEX IF NOT EXISTS actions_time ON agent_actions (timestamp_ms DESC, act
 CREATE INDEX IF NOT EXISTS actions_room ON agent_actions (room_id, timestamp_ms DESC, action_id DESC);
 CREATE INDEX IF NOT EXISTS actions_agent ON agent_actions (agent_name, timestamp_ms DESC, action_id DESC);
 CREATE INDEX IF NOT EXISTS actions_event ON agent_actions (event_id);
+CREATE INDEX IF NOT EXISTS actions_running_automation ON agent_actions (timestamp_ms)
+    WHERE source_kind = 'automation' AND status = 'running';
 """
 _INSERT = f"INSERT INTO agent_actions ({_COLUMNS}) VALUES ({', '.join('?' for _ in _COLUMNS.split(','))})"  # noqa: S608
 _UPSERT = f"""{_INSERT}
@@ -59,6 +68,10 @@ _UPDATE_ACTIVITY = """
 UPDATE agent_actions SET updated_at_ms = max(updated_at_ms, ?), status = ?, summary = ?, metadata_json = ?,
     duration_ms = COALESCE(?, duration_ms)
 WHERE action_id = ? AND source_kind = ? AND status = 'running'
+"""
+_EXPIRE_AUTOMATIONS = """
+UPDATE agent_actions SET updated_at_ms = max(updated_at_ms, ?), status = 'failed', metadata_json = ?
+WHERE source_kind = 'automation' AND status = 'running' AND timestamp_ms <= ?
 """
 
 
@@ -161,9 +174,16 @@ class ActivityStore:
             for statement, group in groupby(records, _write_statement):
                 db.executemany(statement, map(_values, group))
 
+    def expire_running_automations(self, now_ms: int, cutoff_ms: int) -> None:
+        """Fail unattended runs without replacing attribution or a terminal outcome."""
+        with closing(self._writer()) as db, db:
+            db.execute(_EXPIRE_AUTOMATIONS, (now_ms, json.dumps({"raw_status": "expired"}), cutoff_ms))
+
     def prune(self) -> None:
-        """Remove expired rows, then excess oldest rows, committing no more than one chunk at a time."""
-        cutoff = now_ms() - RETENTION_MS
+        """Expire unfinished automations and remove old or excess rows in bounded chunks."""
+        now = now_ms()
+        self.expire_running_automations(now, now - AUTOMATION_RUN_FALLBACK_MS)
+        cutoff = now - RETENTION_MS
         with closing(self._writer()) as db:
             while True:
                 with db:

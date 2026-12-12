@@ -36,6 +36,7 @@ __all__ = [
     "AgentActivityRecorder",
     "activity_enabled",
     "current_tool_activity_key",
+    "expire_automation_activity",
     "is_configured_activity_agent",
     "native_tool_reported_error",
     "record_activity",
@@ -47,6 +48,15 @@ logger = get_logger(__name__)
 _ACTIVE: dict[Path, AgentActivityRecorder] = {}
 _BATCH_SIZE = 128
 _PRUNE_INTERVAL_SECONDS = 300
+
+
+@dataclass(frozen=True, slots=True)
+class _AutomationExpiry:
+    updated_at_ms: int
+    cutoff_ms: int
+
+
+type _Write = ActivityRecord | ActivitySettlement | _AutomationExpiry
 
 
 @dataclass(slots=True)
@@ -81,7 +91,7 @@ class AgentActivityRecorder:
     def __init__(self, storage_root: Path, *, max_pending: int = 4096) -> None:
         self.storage_root = storage_root
         self.store = ActivityStore(storage_root / "tracking" / "agent_activity.sqlite")
-        self._queue: asyncio.Queue[ActivityRecord | ActivitySettlement | None] = asyncio.Queue(maxsize=max_pending)
+        self._queue: asyncio.Queue[_Write | None] = asyncio.Queue(maxsize=max_pending)
         self._task: asyncio.Task[None] | None = None
         self._writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="agent_activity")
         self._next_warning = 0.0
@@ -125,12 +135,26 @@ class AgentActivityRecorder:
             return False
         return True
 
-    def enqueue(self, record: ActivityRecord | ActivitySettlement) -> None:
+    def enqueue(self, record: _Write) -> None:
         """Enqueue a bounded, sanitized record from the primary loop without waiting."""
         try:
             self._queue.put_nowait(record)
         except asyncio.QueueFull:
             self._drop(1)
+
+    def _write_batch(self, batch: list[_Write]) -> None:
+        records: list[ActivityRecord | ActivitySettlement] = []
+        for item in batch:
+            if isinstance(item, _AutomationExpiry):
+                # Preserve queue order so the first terminal outcome wins.
+                if records:
+                    self.store.write(records)
+                    records.clear()
+                self.store.expire_running_automations(item.updated_at_ms, item.cutoff_ms)
+            else:
+                records.append(item)
+        if records:
+            self.store.write(records)
 
     async def _prune(self) -> None:
         try:
@@ -157,7 +181,7 @@ class AgentActivityRecorder:
                     break
                 batch.append(record)
             try:
-                await loop.run_in_executor(self._writer, self.store.write, batch)
+                await loop.run_in_executor(self._writer, self._write_batch, batch)
             except Exception:
                 self._drop(len(batch))
                 logger.debug("agent_activity_write_failed", exc_info=True)
@@ -206,6 +230,13 @@ def native_tool_reported_error(
 def is_configured_activity_agent(config: Config, name: str) -> bool:
     """Whether an action can be safely attributed to this entity in the current config."""
     return name == ROUTER_AGENT_NAME or name in config.agents or name in config.teams
+
+
+def expire_automation_activity(runtime_paths: RuntimePaths, *, updated_at_ms: int, cutoff_ms: int) -> None:
+    """Queue expiration in order with any prompt records and reply settlements."""
+    recorder = _ACTIVE.get(runtime_paths.storage_root)
+    if recorder is not None:
+        recorder.enqueue(_AutomationExpiry(updated_at_ms, cutoff_ms))
 
 
 def settle_activity(

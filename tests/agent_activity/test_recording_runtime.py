@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from mindroom.agent_activity import store as activity_store
 from mindroom.agent_activity.classify import action_id
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.automations.registry import AutomationDefinition
@@ -311,38 +312,61 @@ async def test_automation_settles_reply_finished_during_shutdown(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("succeeded", [True, False], ids=["completed", "failed"])
-async def test_automation_recovered_reply_settles_the_posted_prompt(tmp_path: Path, *, succeeded: bool) -> None:
-    """A clean shutdown persists the pending prompt, not its in-memory chain, with its original attribution."""
+@pytest.mark.parametrize("outcome", ["completed", "failed", "startup-expired", "tick-expired"])
+async def test_automation_restart_settles_the_posted_prompt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+) -> None:
+    """Persist prompts without their in-memory chains, then recover replies or expire unanswered prompts."""
     paths, config = runtime_paths_for(tmp_path), activity_config()
-    bot = Mock(client=None, hook_context=Mock(send_message=AsyncMock(return_value="$prompt")))
+    bot = Mock(client=None, hook_context=Mock(send_message=AsyncMock(side_effect=["$prompt", "$complete"])))
     runner = AutomationRunner(paths, lambda: config, lambda _name: bot, lambda _name: None, AgentReplyMembershipIndex())
     automation = PluginAutomation(name="check", cron="0 0 * * *")
     chain = _Chain("helper:check", ("helper", None), ALICE, automation, ROOM)
+    ask = Ask("Review notes", new_thread=False)
 
     async with recording(paths.storage_root) as recorder:
-        assert await runner._post(config, bot, chain, "$thread", Ask("Review notes", new_thread=False), timedelta(0))
+        for _ in range(2):
+            assert await runner._post(config, bot, chain, "$thread", ask, timedelta(0))
+        runner.response_finished(["$complete"], succeeded=True)
+        assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS)
         await runner.stop()
-    [running] = await recorder.store.read("1", (), 3)
+    before = {row.detail.event_id: row for row in await recorder.store.read("1", (), 3)}
+    running = before["$prompt"]
     assert running.detail.action_id == action_id("automation", "$prompt")
     assert running.detail.status == "running"
+    assert before["$complete"].detail.status == "completed"
 
-    # Neither re-resolve attribution from the new config nor start a second chain during reply recovery.
+    # The original agent is gone and there are no cron deadlines or pending prompts.
     recovered = AutomationRunner(paths, Config, lambda _name: None, lambda _name: None, AgentReplyMembershipIndex())
     assert not recovered._pending
+    expired = outcome.endswith("-expired")
+    later = running.detail.timestamp + timedelta(hours=1, seconds=1)
+    later_ms = int(later.timestamp() * 1000)
+    if outcome == "startup-expired":
+        monkeypatch.setattr(activity_store, "now_ms", lambda: later_ms)
     async with recording(paths.storage_root) as recorder:
-        recovered.response_finished(["$unrelated"], succeeded=True)
-        recovered.response_finished(["$prompt"], succeeded=succeeded)
+        [at_startup] = await recorder.store.read("event_id = ?", ("$prompt",), 2)
+        assert at_startup.detail.status == ("failed" if outcome == "startup-expired" else "running")
+        if outcome == "tick-expired":
+            await recovered._tick(later)
+        succeeded = expired or outcome == "completed"
+        recovered.response_finished(["$unrelated", "$prompt"], succeeded=succeeded)
         recovered.response_finished(["$prompt"], succeeded=not succeeded)
-    [settled] = await recorder.store.read("1", (), 3)
-    assert settled.detail == running.detail.model_copy(update={"status": "completed" if succeeded else "failed"})
-    assert (
-        settled.detail.agent_name,
-        settled.detail.requester_user_id,
-        settled.detail.room_id,
-        settled.detail.thread_id,
-        settled.detail.event_id,
-    ) == ("helper", ALICE, ROOM, "$thread", "$prompt")
+    after = {row.detail.event_id: row for row in await recorder.store.read("1", (), 3)}
+    assert set(after) == set(before)
+    settled = after["$prompt"]
+    assert settled.detail == running.detail.model_copy(
+        update={
+            "status": "failed" if expired else outcome,
+            "metadata": {"raw_status": "expired"} if expired else {},
+        },
+    )
+    if expired:
+        assert settled.updated_at_ms == later_ms
+    assert (settled.agent_scope, settled.personal_agents) == (running.agent_scope, running.personal_agents)
+    assert after["$complete"] == before["$complete"]
 
 
 @pytest.mark.asyncio

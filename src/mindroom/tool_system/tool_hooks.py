@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
-from contextlib import asynccontextmanager, contextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from contextvars import ContextVar, copy_context
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -88,6 +88,8 @@ from mindroom.tool_system.tool_function import (
     ToolOutcome,
     ToolValue,
     check_turn_restrictions,
+    is_output_error_receipt,
+    observe_raw_tool_result,
     turn_restrictions_refusal,
 )
 from mindroom.tool_system.worker_proxy_client import to_json_compatible
@@ -720,6 +722,32 @@ class _ToolBridgeTiming:
         )
 
 
+def _answered_activity_diagnostic(result: object) -> str | None:
+    observed = result.content if isinstance(result, ToolValue) else result
+    with suppress(RecursionError):
+        if is_oauth_connection_required_result(observed):
+            return "OAuth connection required"
+    if _answered_failure(result):
+        return "Tool reported an error"
+    if is_output_error_receipt(observed):
+        return "Tool output file error"
+    return None
+
+
+def _native_activity_failure(function: ToolFunction, result: object) -> bool:
+    tool = function.builtin_origin or (function.registered_toolkit, function.name)
+    if tool[0] is None or tool[0] not in builtin_tool_registry().entries:
+        return False
+    if function.audit_failure_type is not None:
+        return isinstance(result, function.audit_failure_type)
+    return native_tool_reported_error(
+        tool,
+        result.content if isinstance(result, ToolValue) else result,
+        is_builtin=True,
+        registered_toolkit=function.registered_toolkit,
+    )
+
+
 def _record_activity_answer(
     resolved: _ResolvedToolContext,
     function: ToolFunction,
@@ -729,34 +757,16 @@ def _record_activity_answer(
     *,
     result: _ToolHookResult = None,
     error: BaseException | None = None,
-    native_failure: bool | None = None,
+    native_diagnostic: str | None = None,
 ) -> None:
     identity, key = resolved.execution_identity, current_tool_activity_key()
     if identity is None or key is None:
         return
     tool = function.builtin_origin or (function.registered_toolkit, function.name)
     is_builtin = tool[0] is not None and tool[0] in builtin_tool_registry().entries
-    diagnostic = None
-    if error is not None:
-        diagnostic = type(error).__name__
-    else:
-        observed = result.content if isinstance(result, ToolValue) else result
-        if is_oauth_connection_required_result(observed):
-            diagnostic = "OAuth connection required"
-        elif _answered_failure(result) or (
-            is_builtin
-            and (
-                native_failure
-                if native_failure is not None
-                else native_tool_reported_error(
-                    tool,
-                    observed,
-                    is_builtin=True,
-                    registered_toolkit=function.registered_toolkit,
-                )
-            )
-        ):
-            diagnostic = "Tool reported an error"
+    diagnostic = (
+        type(error).__name__ if error is not None else native_diagnostic or _answered_activity_diagnostic(result)
+    )
     # A call's room and event identify the invocation, not what the tool accessed. None of its arguments or
     # returned text can be assumed visible to that room's members, even after redaction.
     action = args.get("method" if tool[1] == "custom_api_request" else "action")
@@ -982,7 +992,7 @@ async def _execute_bridge(  # noqa: C901, PLR0915
         timing.emit_finish(ready, tool_name=tool_name, agent_name=resolved_context.agent_name, outcome=outcome)
 
     started_ms = now_ms()
-    native_failure: bool | None = None
+    native_diagnostic: str | None = None
 
     async def answer(result: _ToolHookResult, outcome: str) -> _ToolHookResult:
         ready = timing.result_ready()
@@ -993,7 +1003,7 @@ async def _execute_bridge(  # noqa: C901, PLR0915
             ready,
             started_ms,
             result=result,
-            native_failure=native_failure,
+            native_diagnostic=native_diagnostic,
         )
         _record_answer(tool_name, args, result, ready, resolved_context)
         await finish(outcome, ready, result=_observed(result))
@@ -1063,10 +1073,16 @@ async def _execute_bridge(  # noqa: C901, PLR0915
     broker_token = urlsplit(broker_env.values.get("HTTPS_PROXY") or "").username
     masked_text = _given_secret_masker(given, broker_token=broker_token)
 
+    track_activity = current_tool_activity_key() is not None
+    raw_observed = False
+
     def observe_native_failure(result: object) -> None:
-        nonlocal native_failure
-        if function.audit_failure_type is not None:
-            native_failure = isinstance(result, function.audit_failure_type)
+        nonlocal native_diagnostic, raw_observed
+        if track_activity and native_diagnostic is None:
+            native_diagnostic = _answered_activity_diagnostic(result)
+            if native_diagnostic is None and not raw_observed and _native_activity_failure(function, result):
+                native_diagnostic = "Tool reported an error"
+        raw_observed = True
 
     masked = _without_given_secrets(func, masked_text, mask_structured=bool(given), observe=observe_native_failure)
 
@@ -1081,7 +1097,8 @@ async def _execute_bridge(  # noqa: C901, PLR0915
                 _require_live_ai_tool_policy(resolved_context, registered_toolkit, config, live)
             if (refusal := restriction_refusal(kwargs)) is not None:
                 return refusal
-            return await masked(**kwargs)
+            with observe_raw_tool_result(observe_native_failure if track_activity else None):
+                return await masked(**kwargs)
 
     # The result-transform hooks check the masked result outside the call's environment, and the record gets what
     # they leave.

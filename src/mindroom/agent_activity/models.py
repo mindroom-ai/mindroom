@@ -10,6 +10,7 @@ from typing import Any, Literal
 from pydantic import BaseModel
 
 __all__ = [
+    "AUTOMATION_RUN_FALLBACK_MS",
     "RETENTION_MS",
     "ActionCategory",
     "ActionStatus",
@@ -26,6 +27,7 @@ ActionCategory = Literal["tool_call", "approval", "delegation", "schedule", "ext
 ActionStatus = Literal["completed", "approved", "denied", "failed", "running"]
 AgentScope = Literal["shared", "private", "personal"]
 RETENTION_MS = 90 * 24 * 60 * 60 * 1000
+AUTOMATION_RUN_FALLBACK_MS = 60 * 60 * 1000
 
 
 def now_ms() -> int:

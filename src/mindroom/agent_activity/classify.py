@@ -157,6 +157,7 @@ _TAGGED_STATUS_TOOLKITS = frozenset(
         "attachments",
         "callback_manager",
         "chat_ui",
+        "desktop",
         "dynamic_tools",
         "matrix_api",
         "matrix_message",
@@ -348,7 +349,8 @@ def _native_text_error(tool: tuple[str, str], result: str) -> bool:
 
 
 def _native_status_error(toolkit: str, result: dict[str, object], registered_toolkit: str | None) -> bool:
-    if result.get("status") != "error":
+    status = result.get("status")
+    if status != "error" and not (toolkit == "desktop" and status == "setup_required"):
         return False
     if toolkit in _TAGGED_STATUS_TOOLKITS:
         # A named Atlassian connection reports its provider ID, not the canonical toolkit name.
