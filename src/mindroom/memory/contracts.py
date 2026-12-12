@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from abc import abstractmethod
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -14,16 +14,20 @@ if TYPE_CHECKING:
     from mindroom.hooks.types import HookRoomStateEventsQuerier, HookRoomStateSnapshotQuerier, RoomStateEvent
     from mindroom.memory.shared import MemoryEntrypointContext, MemoryResult, MemorySearchOutcome
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+    from mindroom.turn_origin import TurnOrigin
 
 __all__ = [
     "MemoryAddResult",
     "MemoryBackendUnavailableError",
     "MemoryCallContext",
     "MemoryCapabilities",
+    "MemoryDeliveryAuthorizationContext",
+    "MemoryDeliveryAuthorizer",
     "MemoryExposure",
     "MemoryOperation",
     "MemoryPolicyError",
     "MemoryProvider",
+    "MemoryReplyBinding",
 ]
 
 
@@ -34,6 +38,7 @@ class MemoryCapabilities:
     stores_conversations: bool = False
     supports_entrypoint_context: bool = False
     supports_scope_hint: bool = False
+    requires_delivery_authorization: bool = False
 
 
 @dataclass(frozen=True)
@@ -50,6 +55,57 @@ class MemoryExposure:
 
     backend: str
     token: str
+
+
+@dataclass(frozen=True, kw_only=True)
+class MemoryReplyBinding:
+    """Identity of the root Matrix reply, not of a team member or delegated caller."""
+
+    selector: str
+    caller: str
+    members: tuple[str, ...]
+    sender_id: str
+    room_id: str
+    thread_id: str | None
+    turn_id: str
+    origin: TurnOrigin
+    protected_callers: tuple[str, ...] = ()
+
+    @property
+    def requester_id(self) -> str:
+        """The admitted requester, never the approver of a resumed turn."""
+        return self.origin.requester_id
+
+
+@dataclass(frozen=True, kw_only=True)
+class MemoryDeliveryAuthorizationContext(MemoryReplyBinding):
+    """One Matrix send attempt with immutable contributions and live readers for its destination."""
+
+    exposures: tuple[MemoryExposure, ...]
+    _events_reader: HookRoomStateEventsQuerier | None = field(default=None, repr=False, compare=False)
+    _snapshot_reader: HookRoomStateSnapshotQuerier | None = field(default=None, repr=False, compare=False)
+
+    async def query_room_state_events(self, event_type: str) -> dict[str, RoomStateEvent] | None:
+        """Read live state for the destination; unavailable state is not an empty result."""
+        return await self._events_reader(self.room_id, event_type) if self._events_reader is not None else None
+
+    async def query_room_state_snapshot(
+        self,
+        event_types: Sequence[str],
+    ) -> dict[str, dict[str, RoomStateEvent]] | None:
+        """Read the requested types together in one live room-state snapshot."""
+        return (
+            await self._snapshot_reader(self.room_id, tuple(event_types)) if self._snapshot_reader is not None else None
+        )
+
+
+@runtime_checkable
+class MemoryDeliveryAuthorizer(Protocol):
+    """Optional provider protocol required only when delivery authorization is enabled."""
+
+    async def authorize_delivery(self, ctx: MemoryDeliveryAuthorizationContext) -> None:
+        """Allow this attempt, or raise MemoryPolicyError to deny it permanently."""
+        ...
 
 
 MemoryOperation = Literal[

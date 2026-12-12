@@ -13,7 +13,13 @@ import pytest
 from mindroom.delegation.lifecycle import ChildRunObservation, bind_child_run, child_tool_runtime_context
 from mindroom.hooks.state import chain_hook_room_state_events_queriers
 from mindroom.memory import functions as memory
-from mindroom.memory.contracts import MemoryAddResult, MemoryBackendUnavailableError, MemoryExposure, MemoryPolicyError
+from mindroom.memory.contracts import (
+    MemoryAddResult,
+    MemoryBackendUnavailableError,
+    MemoryExposure,
+    MemoryPolicyError,
+    MemoryReplyBinding,
+)
 from mindroom.memory.entrypoint_snapshots import ConversationRef
 from mindroom.memory.runtime import bind_memory, retire_memory
 from mindroom.memory.shared import MemoryEntrypointContext
@@ -93,6 +99,39 @@ async def test_plugin_recall_reads_live_state_and_never_warms_a_dynamic_prefix(t
         assert backend.calls[0][1].identity == turn.execution_identity
         assert backend.calls[0][1].backend == "plugin:notes"
         assert backend.calls[0][1] is not backend.calls[1][1]
+
+
+@pytest.mark.asyncio
+async def test_protected_memory_requires_bound_reply(tmp_path: Path) -> None:
+    """Even an empty result from an opt-in provider needs a buffered Matrix reply and ledger."""
+    async with memory_turn(tmp_path, requires_delivery_authorization=True) as turn:
+        backend = memory_provider(turn.plugins)
+        args = ("note", "general", turn.config, turn.runtime_paths)
+        with pytest.raises(MemoryPolicyError):
+            await memory.get_agent_memory(*args)
+        turn.client.user_id = "@agent:test"
+        binding = MemoryReplyBinding(
+            selector="plugin:notes",
+            caller="general",
+            members=(),
+            sender_id=turn.client.user_id,
+            room_id=turn.room_id,
+            thread_id=turn.resolved_thread_id,
+            turn_id="reply",
+            origin=message_origin(sender_id=turn.requester_id),
+        )
+        buffered = replace(turn, turn_id="reply", _memory_reply_binding=binding)
+        with tool_runtime_context(buffered), pytest.raises(MemoryPolicyError):
+            await memory.get_agent_memory(*args)
+        ledger: list[MemoryExposure] = []
+        buffered = replace(buffered, _memory_exposures=ledger)
+        for wrong in (replace(binding, selector="plugin:other"), replace(binding, room_id="!else:test")):
+            with tool_runtime_context(replace(buffered, _memory_reply_binding=wrong)), pytest.raises(MemoryPolicyError):
+                await memory.get_agent_memory(*args)
+        assert not backend.calls
+        with tool_runtime_context(buffered):
+            assert await memory.get_agent_memory(*args) is None
+        assert ledger == [MemoryExposure("plugin:notes", "get")]
 
 
 @pytest.mark.asyncio

@@ -11,7 +11,12 @@ from typing import TYPE_CHECKING, get_args
 from mindroom.background_tasks import run_coroutine_until_complete, wait_for_future_until_complete
 from mindroom.config.resolution import memory_plugin_selectors
 from mindroom.logging_config import get_logger
-from mindroom.memory.contracts import MemoryBackendUnavailableError, MemoryCapabilities, MemoryOperation
+from mindroom.memory.contracts import (
+    MemoryBackendUnavailableError,
+    MemoryCapabilities,
+    MemoryDeliveryAuthorizer,
+    MemoryOperation,
+)
 from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.tool_system.plugins import validate_memory_plugins
 
@@ -46,6 +51,10 @@ class _Instance:
             not isinstance(backend.capabilities, MemoryCapabilities)
             or not isinstance(backend.context_label, str)
             or not all(inspect.iscoroutinefunction(getattr(backend, method)) for method in get_args(MemoryOperation))
+        ):
+            raise TypeError
+        if backend.capabilities.requires_delivery_authorization and not (
+            isinstance(backend, MemoryDeliveryAuthorizer) and inspect.iscoroutinefunction(backend.authorize_delivery)
         ):
             raise TypeError
 

@@ -56,7 +56,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.identity import MatrixID
     from mindroom.matrix.relation_lookup import RelationLookup
     from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
-    from mindroom.memory.contracts import MemoryExposure
+    from mindroom.memory.contracts import MemoryExposure, MemoryReplyBinding
     from mindroom.response_turn import PausedAttempt
     from mindroom.runtime_protocols import OrchestratorRuntime
     from mindroom.tool_jobs.detached import DetachedJobTurn
@@ -215,6 +215,7 @@ class ToolRuntimeContext:
     automation_origin: str | None = None
     # Only reply contexts collect contributions; member and delegated views share the reply's list.
     _memory_exposures: list[MemoryExposure] | None = field(default=None, kw_only=True, repr=False, compare=False)
+    _memory_reply_binding: MemoryReplyBinding | None = field(default=None, kw_only=True, repr=False, compare=False)
     # Delegated turns keep the root reply's ID alongside its shared exposure ledger.
     _memory_exposure_turn_id: str | None = field(default=None, kw_only=True, repr=False, compare=False)
     # Threads resolved during this turn; underscore-prefixed so it stays out of the plugin API constructor signature

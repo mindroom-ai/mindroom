@@ -123,6 +123,7 @@ class Backend:
         self.capabilities = MemoryCapabilities(**settings.get('capabilities', {}))
         self.calls = []
         self.states = []
+        self.authorizations = []
         self.notes = {}
 
     def record(self, action, ctx, *data):
@@ -208,6 +209,12 @@ class Backend:
             if isinstance(ctx.caller, tuple):
                 assert tuple(sorted(ctx.caller)) == ctx.caller
             self.save(ctx, messages[-1]['content'])
+
+    async def authorize_delivery(self, ctx):
+        assert not self.closed
+        self.authorizations.append(ctx)
+        if self.failure:
+            raise self.failure
 
     async def aclose(self):
         self.closed = True

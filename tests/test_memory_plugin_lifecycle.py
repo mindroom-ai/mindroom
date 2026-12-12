@@ -105,6 +105,22 @@ async def test_synchronous_provider_method_rejected_before_publication(tmp_path:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["", "Backend.authorize_delivery = lambda *args: None"])
+async def test_protected_provider_needs_an_async_authorizer(tmp_path: Path, method: str) -> None:
+    """Opt-in requires an async method and invalid instances are still closed."""
+    config = _two_providers(tmp_path)
+    paths = test_runtime_paths(tmp_path)
+    (tmp_path / "b" / "memory.py").write_text(
+        LIFECYCLE_SOURCE
+        + "\nBackend.capabilities = MemoryCapabilities(requires_delivery_authorization=True)\n"
+        + method,
+    )
+    with pytest.raises(PluginValidationError, match="plugin:b"):
+        await bind_memory(config, loaded_plugins(config, paths))
+    assert memory_events(tmp_path)[-2:] == ["close:b", "close:a"]
+
+
+@pytest.mark.asyncio
 async def test_invalid_provider_is_closed_before_ready_siblings(tmp_path: Path) -> None:
     """A closable but incomplete provider is never published or leaked."""
     paths = test_runtime_paths(tmp_path)

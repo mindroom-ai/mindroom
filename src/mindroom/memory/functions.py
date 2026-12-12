@@ -212,6 +212,44 @@ def _build_call_context(
     )
 
 
+def _check_reply_binding(
+    caller: str | Sequence[str],
+    selector: str,
+    identity: ToolExecutionIdentity | None,
+    *,
+    required: bool,
+) -> None:
+    turn = get_tool_runtime_context()
+    if turn is None:
+        if required and identity is not None and identity.channel == "matrix":
+            raise MemoryPolicyError
+        return
+    binding = turn._memory_reply_binding
+    if not required:
+        members = (caller,) if isinstance(caller, str) else caller
+        if binding is not None and (
+            binding.selector == selector or any(name in binding.protected_callers for name in members)
+        ):
+            raise MemoryBackendUnavailableError
+        return
+    if (
+        binding is None
+        or binding.selector != selector
+        or turn._memory_exposures is None
+        or binding.turn_id != (turn._memory_exposure_turn_id or turn.turn_id)
+        or binding.room_id != turn.room_id
+        or binding.thread_id != turn.resolved_thread_id
+        or binding.requester_id != turn.requester_id
+        or binding.sender_id != turn.client.user_id
+        or (
+            identity is not None
+            and (identity.room_id, identity.resolved_thread_id or identity.thread_id)
+            != (binding.room_id, binding.thread_id)
+        )
+    ):
+        raise MemoryPolicyError
+
+
 @asynccontextmanager
 async def _memory_call(
     operation: MemoryOperation,
@@ -230,6 +268,14 @@ async def _memory_call(
     selector, backend, owner = _resolve(caller, config, runtime_paths, source.plugins if source is not None else None)
     borrow = owner.borrow(selector.removeprefix("plugin:")) if owner is not None else nullcontext()
     async with borrow:
+        if operation != "store_conversation":
+            with _provider_errors(selector, operation=operation):
+                _check_reply_binding(
+                    caller,
+                    selector,
+                    execution_identity or current_execution_identity(),
+                    required=backend is not None and backend.capabilities.requires_delivery_authorization,
+                )
         if scope is not None:
             with _provider_errors(selector, operation=operation):
                 supported = backend is not None and backend.capabilities.supports_scope_hint
