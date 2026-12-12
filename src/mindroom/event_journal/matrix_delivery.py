@@ -729,20 +729,27 @@ class MatrixDeliveryWorker:
         record end up naming different events even though the acknowledgement
         itself was guarded.
         """
-        if (
+        needs_receipt = (
             self.observe_delivered is not None
             and claimed.needs_delivery_projections
             and claimed.reply_row is not None
             and claimed.reply_row.requires_memory_authorization
-            and MATRIX_RECEIPT_RESULT_KEY not in (claimed.result or {})
-        ):
+        )
+        if needs_receipt and not isinstance((claimed.result or {}).get(MATRIX_RECEIPT_RESULT_KEY), str):
             # A failed projection GET must not turn a known acceptance back into a send.
             event_id = await self.store.record_matrix_delivery_result(
                 claimed,
                 key=MATRIX_RECEIPT_RESULT_KEY,
                 value=event_id,
             )
-        delivered_projections = await self._delivered_projections(claimed, event_id)
+        try:
+            delivered_projections = await self._delivered_projections(claimed, event_id)
+        except Exception:
+            if not needs_receipt:
+                raise
+            # The outbox owns settlement from the receipt; the live run need not fail.
+            logger.warning("matrix_delivery_projection_deferred", delivery_id=claimed.delivery_id)
+            return _FlushOutcome(event_id=None, retry_reason="retry_required")
         acknowledged = await self.store.acknowledge_matrix_delivery(
             delivery_id=claimed.delivery_id,
             stage=claimed.stage,

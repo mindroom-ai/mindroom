@@ -914,13 +914,9 @@ async def test_protected_final_recovers_confirmed_receipt_after_observation_fail
         publish_plugins(memory.plugins.generation)
         provider = memory_provider(memory.plugins)
         async with _memory_gateway(tmp_path, principal, memory, server()) as gateway:
-            if receipt in {"edit", "interactive"}:
-                with pytest.raises(RuntimeError, match="Matrix could not read delivered event"):
-                    await final_in_span(gateway, principal, request, regenerates=target_event is not None)
-            else:
-                assert (
-                    await final_in_span(gateway, principal, request, regenerates=target_event is not None)
-                ).ending == Owed()
+            assert (
+                await final_in_span(gateway, principal, request, regenerates=target_event is not None)
+            ).ending == Owed()
             if receipt == "reconciled":
                 changed_device = replace(gateway, deps=replace(gateway.deps, sending_device_id=lambda: "NEW-DEVICE"))
                 assert (await changed_device.recover_deliveries()).failed == 1

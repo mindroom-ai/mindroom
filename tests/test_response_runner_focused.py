@@ -25,6 +25,8 @@ from unittest.mock import AsyncMock, MagicMock, Mock, create_autospec, patch
 
 import nio
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 
 from mindroom import interactive, response_runner
 from mindroom import reply_lifecycle as rl
@@ -107,6 +109,7 @@ from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecor
 from mindroom.logging_config import get_logger
 from mindroom.matrix import typing as typing_module
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
+from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.matrix_content_keys import (
@@ -9785,6 +9788,87 @@ async def test_a_finished_response_tells_automations_its_source_events(
     assert automations.finished == [(tuple(request.sources.logical_source_event_ids), True)]
     assert len(model.requests) == 1
     assert "The scripted answer to the request." in bot.client.room_send.await_args.kwargs["content"]["body"]
+
+
+@pytest.mark.asyncio
+async def test_protected_reply_finishes_run_before_projection_recovery(  # noqa: PLR0915
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An accepted FINAL with a failed event read still runs completed-turn effects exactly once."""
+    bot = _bot(tmp_path)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    request = _plain_request(_target())
+    store = runner.deps.replies.store
+    automations = _RecordedAutomations()
+    monkeypatch.setattr(bot.orchestrator, "_automations", automations)
+    question = '```interactive\n{"question":"Choose","options":[{"emoji":"✅","label":"Yes","value":"yes"}]}\n```'
+    model = ScriptedModel([answer(question)])
+    install_model_providers(monkeypatch, {"default": model})
+    sent: list[dict[str, object]] = []
+    reads = 0
+
+    async def plaintext(_http: web.Request) -> web.Response:
+        return web.json_response({"errcode": "M_NOT_FOUND", "error": "no encryption state"}, status=404)
+
+    async def send(http: web.Request) -> web.Response:
+        sent.append(await http.json())
+        return web.json_response({"event_id": "$accepted"})
+
+    async def observe(_http: web.Request) -> web.Response:
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            return web.json_response({"errcode": "M_UNKNOWN", "error": "try again"}, status=503)
+        return web.json_response(
+            {
+                "room_id": request.room_id,
+                "event_id": "$accepted",
+                "sender": bot.matrix_id.full_id,
+                "origin_server_ts": 1,
+                "type": "m.room.message",
+                "content": sent[0],
+            },
+        )
+
+    app = web.Application()
+    app.router.add_get("/{path:.*}/state/m.room.encryption", plaintext)
+    app.router.add_put("/{path:.*}/send/{event_type}/{tx}", send)
+    app.router.add_get("/{path:.*}/event/$accepted", observe)
+    async with memory_turn(
+        tmp_path / "provider",
+        requires_delivery_authorization=True,
+        stores_conversations=True,
+    ) as fixture:
+        _configure_memory_bot(bot, fixture)
+        persist_entity_accounts(bot.config, runner.deps.runtime_paths)
+        async with bound_memory_plugins(bot.config, runner.deps.runtime_paths) as serving, TestServer(app) as server:
+            publish_plugins(serving.generation)
+            provider = memory_provider(serving)
+            client = MindRoomAsyncClient(str(server.make_url("")), bot.matrix_id.full_id)
+            client.restore_login(bot.matrix_id.full_id, "DEVICE", "test-token")
+            client.rooms[request.room_id] = nio.MatrixRoom(request.room_id, bot.matrix_id.full_id)
+            runner.deps.runtime.client = client
+            monkeypatch.setattr(bot, "_sending_device_id", client.device_id)
+            try:
+                with patch_response_runner_module(typing_indicator=_noop_typing):
+                    assert await runner.generate_response(request) == Owned()
+                assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS, owner=runner.deps.runtime)
+                assert len(sent) == reads == len(provider.authorizations) == 1
+                assert await store.acknowledged_response_outcomes(("$event",)) == {}
+                assert automations.finished == [(("$event",), True)]
+                assert [call[0] for call in provider.calls].count("store") == 1
+
+                gateway = runner.deps.delivery_gateway
+                assert (await gateway.recover_deliveries()).recovered == 1
+                assert await store.acknowledged_response_outcomes(("$event",)) == {"$event": True}
+                assert (await gateway.recover_deliveries()).recovered == 0
+                assert reads == 2
+                assert len(model.requests) == len(sent) == len(provider.authorizations) == 1
+                assert automations.finished == [(("$event",), True)]
+                assert [call[0] for call in provider.calls].count("store") == 1
+            finally:
+                await client.close()
 
 
 def test_a_finished_approval_continuation_tells_automations_its_source_events(
