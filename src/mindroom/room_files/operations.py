@@ -237,6 +237,7 @@ def _append(
         blob = _publish(tree, payload, tree.version(row).mime_type if mime_type is None else mime_type, used_bytes)
     else:
         _check_revision(used_bytes, restored.size_bytes, restored.mime_type)
+        os.close(store.open_blob(tree.root, restored.sha256, restored.size_bytes))
         blob = (restored.sha256, restored.size_bytes, restored.mime_type)
     entry_id, now = row["entry_id"], store.timestamp_ms()
     _insert_version(

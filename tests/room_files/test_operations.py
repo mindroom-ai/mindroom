@@ -17,6 +17,7 @@ from mindroom.room_files.models import (
     InvalidMoveError,
     InvalidPathError,
     NameConflictError,
+    RoomAccessUnavailableError,
     RoomFilesError,
     StaleEtagError,
     normalize_name,
@@ -175,6 +176,36 @@ def test_versions_etags_and_copy_restore(tmp_path: Path) -> None:
     with pytest.raises(EntryNotFoundError) as missing:
         files.read_file_bytes(tmp_path, ROOM, entry.entry_id, version_number=10**50)
     assert missing.value.code == "version_not_found"
+
+
+@pytest.mark.parametrize("damage", ["missing", "truncated"])
+def test_restore_version_rejects_unreadable_source(tmp_path: Path, damage: str) -> None:
+    """An unusable historical blob must not replace a readable current revision."""
+    entry = files.create_file(tmp_path, ALICE_WRITER, name="note", content_bytes=b"old")
+    current = files.update_file(
+        tmp_path,
+        ALICE_WRITER,
+        entry_id=entry.entry_id,
+        expected_etag=entry.etag,
+        content_bytes=b"new",
+    )
+    blob = blob_path(tmp_path, b"old")
+    if damage == "missing":
+        blob.unlink()
+    else:
+        blob.write_bytes(b"o")
+
+    with pytest.raises(RoomAccessUnavailableError) as exc:
+        files.restore_version(
+            tmp_path,
+            ALICE_WRITER,
+            entry_id=entry.entry_id,
+            version_number=1,
+            expected_etag=current.etag,
+        )
+    assert exc.value.code == "storage_unavailable"
+    info, version, data = files.read_file_bytes(tmp_path, ROOM, entry.entry_id)
+    assert (info, version.version_number, data) == (current, 2, b"new")
 
 
 def test_parallel_writers_compare_etag_in_the_write_transaction(tmp_path: Path) -> None:

@@ -159,6 +159,30 @@ def test_detached_subtrees_restore_deterministically_or_to_a_new_destination(tmp
     assert files.read_file_bytes(tmp_path, ROOM, a.entry_id)[2] == b"x"
 
 
+def test_restore_trash_name_conflict_when_no_suggestion_fits(tmp_path: Path) -> None:
+    """A colliding path that already uses all 1024 bytes is still a name conflict."""
+    parent_id = None
+    for _ in range(4):
+        parent_id = files.create_folder(tmp_path, ALICE_WRITER, name="d" * 254, parent_id=parent_id).entry_id
+    entry = files.create_file(tmp_path, ALICE_WRITER, name="note", parent_id=parent_id, content_bytes=b"old")
+    dead = trash_latest(tmp_path, entry)
+    files.create_file(tmp_path, ALICE_WRITER, name="note", parent_id=parent_id, content_bytes=b"new")
+
+    with pytest.raises(NameConflictError) as conflict:
+        trash.restore_trash(tmp_path, ALICE_WRITER, entry_id=dead.entry_id, expected_etag=dead.etag, on_conflict="fail")
+    assert (conflict.value.status_code, conflict.value.code, conflict.value.extra) == (409, "name_conflict", {})
+    with pytest.raises(InvalidPathError) as invalid:
+        trash.restore_trash(
+            tmp_path,
+            ALICE_WRITER,
+            entry_id=dead.entry_id,
+            expected_etag=dead.etag,
+            on_conflict="rename",
+        )
+    assert invalid.value.code == "invalid_path"
+    assert trash.list_trash(tmp_path, ALICE_WRITER) == ([dead], None)
+
+
 def test_trash_purge_permission_and_usage_cover_every_child_and_version(tmp_path: Path) -> None:
     """A subtree creator cannot permanently delete another actor's child, but a moderator can."""
     root = files.create_folder(tmp_path, ALICE_WRITER, name="shared folder")

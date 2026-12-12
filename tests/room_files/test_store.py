@@ -95,7 +95,7 @@ def test_sqlite_schema_uses_composite_keys_and_checked_rows(tmp_path: Path) -> N
         for pragma, value in [
             ("journal_mode", "delete"),
             ("foreign_keys", 1),
-            ("synchronous", 2),
+            ("synchronous", 3),
             ("busy_timeout", 10_000),
             ("user_version", 1),
         ]:
@@ -158,6 +158,18 @@ def test_blob_storage_reports_non_regular_blob_as_unavailable(tmp_path: Path) ->
     assert read_error.value.code == write_error.value.code == "storage_unavailable"
     assert blob.is_dir()
     assert files.list_entries(tmp_path, ROOM) == ([entry], None)
+
+
+def test_upload_repairs_truncated_blob(tmp_path: Path) -> None:
+    """Re-uploading the same bytes repairs a truncated blob instead of reusing it."""
+    payload = b"complete contents"
+    entry = files.create_file(tmp_path, ALICE_WRITER, name="note", content_bytes=payload)
+    blob_path(tmp_path, payload).write_bytes(b"complete")
+
+    files.update_file(tmp_path, ALICE_WRITER, entry_id=entry.entry_id, expected_etag=entry.etag, content_bytes=payload)
+
+    _, version, data = files.read_file_bytes(tmp_path, ROOM, entry.entry_id)
+    assert (version.version_number, data) == (2, payload)
 
 
 def test_failed_metadata_commit_leaves_only_collectible_blob_and_rolls_back_parents(tmp_path: Path) -> None:

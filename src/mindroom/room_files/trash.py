@@ -183,7 +183,12 @@ def restore_trash(
         name, key = normalize_name(row["name"] if name is None else name)
         budget = tree.check_name_budget(name, parent_prefix, entry_id=entry_id)
         if tree.child(destination, key) is not None:
-            suggested, suggested_key = _suggest_name(tree, destination, name, budget)
+            try:
+                suggested, suggested_key = _suggest_name(tree, destination, name, budget)
+            except InvalidPathError:
+                if on_conflict == "fail":
+                    raise NameConflictError from None
+                raise
             if on_conflict == "fail":
                 raise NameConflictError(suggested)
             name, key = suggested, suggested_key

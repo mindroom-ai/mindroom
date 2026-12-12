@@ -139,7 +139,8 @@ def database(storage_root: Path, *, create: bool = True) -> Iterator[sqlite3.Con
                 conn.row_factory = sqlite3.Row
                 conn.execute("PRAGMA busy_timeout = 10000")
                 conn.execute("PRAGMA foreign_keys = ON")
-                conn.execute("PRAGMA synchronous = FULL")
+                # In DELETE journal mode, EXTRA also syncs the directory after journal removal.
+                conn.execute("PRAGMA synchronous = EXTRA")
                 _prepare_database(conn, directory)
                 yield conn
     except (sqlite3.Error, OSError) as error:
@@ -181,10 +182,15 @@ def publish_blob(storage_root: Path, sha256: str, payload: bytes) -> None:
         try:
             fd = open_regular_file_at(directory, sha256)
         except FileNotFoundError:
+            complete = False
+        else:
+            try:
+                complete = os.fstat(fd).st_size == len(payload)
+            finally:
+                os.close(fd)
+        if not complete:
             with atomic_write_file_at(directory, sha256, file_mode=0o600) as output:
                 output.write(payload)
-        else:
-            os.close(fd)
         os.fsync(directory)
 
 
@@ -219,8 +225,7 @@ def _referenced(conn: sqlite3.Connection, sha256: str) -> bool:
 
 
 def _unlink_after_index_sync(storage_root: Path, directory: int, name: str) -> None:
-    # DELETE journaling with synchronous=FULL need not sync the journal's removal.
-    # Under the GC write lock, make that removal durable before unlinking in the blob shard.
+    # Require a successful index directory sync under the GC write lock before unlinking a blob.
     with open_directory_within_root(storage_root, _SUBDIR) as index_directory:
         os.fsync(index_directory)
     os.unlink(name, dir_fd=directory)
