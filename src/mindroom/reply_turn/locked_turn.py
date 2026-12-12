@@ -95,6 +95,7 @@ if TYPE_CHECKING:
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.knowledge.utils import KnowledgeAccessSupport
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+    from mindroom.memory.contracts import MemoryExposure
     from mindroom.message_target import MessageTarget
     from mindroom.participation import ParticipationGate
     from mindroom.post_response_effects import PostResponseEffectsDeps, PostResponseEffectsSupport, ResponseOutcome
@@ -740,6 +741,7 @@ class LockedTurns:
         *,
         response_kind: str,
         telemetry: TurnTelemetry | None = None,
+        memory_exposures: list[MemoryExposure] | None = None,
     ) -> ResponseLifecycle:
         """Build one request's response lifecycle, with the identity its hooks and delivery carry."""
         if (handle := current_span()) is not None:
@@ -759,6 +761,7 @@ class LockedTurns:
                 participating_agent_names=request.participating_agent_names or (self.deps.agent_name,),
                 contact_turn=request.contact is not None,
                 silent_schedule=request.silent_schedule,
+                _memory_exposures=[] if memory_exposures is None else memory_exposures,
             ),
             pipeline_timing=request.pipeline_timing,
             telemetry=telemetry,

@@ -20,7 +20,7 @@ from mindroom.config.worker_projection import worker_config_data
 from mindroom.headless import HeadlessConfigError, run_turn
 from mindroom.hooks.state import chain_hook_room_state_events_queriers
 from mindroom.memory import functions as memory
-from mindroom.memory.contracts import MemoryAccessDeniedError, MemoryBackendUnavailableError
+from mindroom.memory.contracts import MemoryAccessDeniedError, MemoryBackendUnavailableError, MemoryExposure
 from mindroom.memory.entrypoint_snapshots import ConversationRef
 from mindroom.memory.runtime import bind_memory, retire_memory
 from mindroom.memory.shared import MemoryEntrypointContext
@@ -541,6 +541,7 @@ async def test_plugin_handoff_never_inherits_ambient_turn_facts(tmp_path: Path) 
         with detached_requester_context(detached), detached_tool_scope(None):
             await memory.get_agent_memory("m", "general", config.model_copy(), paths)
         ctx = backend.calls[-1][1]
+        assert ctx._exposures is None
         assert ctx.requester_id == "@detached:test"
         assert ctx.room_id is ctx.session_id is None
         assert ctx.room_state_events_querier is turn.hooks.room_state_events_querier
@@ -765,3 +766,28 @@ async def test_plugin_conversation_save_gates_and_failures(tmp_path: Path, case:
                 operation="store_conversation",
             )
         assert len(provider.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_interleaved_reply_exposures_exclude_detached_and_deferred_work(tmp_path: Path) -> None:
+    """Overlapping calls in one conversation must never share a session-level ledger."""
+    async with memory_turn(tmp_path) as turn:
+        assert turn._memory_exposures is None
+        args = ("general", turn.config, turn.runtime_paths)
+        barrier = asyncio.Barrier(2)
+
+        async def reply(requester: str) -> list[MemoryExposure]:
+            exposures: list[MemoryExposure] = []
+            with tool_runtime_context(replace(turn, requester_id=requester, _memory_exposures=exposures)):
+                await memory.search_agent_memories("q", *args)
+                await barrier.wait()
+                if requester == "@first:test":
+                    await memory.get_agent_memory("m", *args)
+                await memory.add_agent_memory("deferred", *args, source=memory.MemorySource(turn.plugins, None))
+                assert memory_provider(turn.plugins).calls[-1][1]._exposures is None
+            return exposures
+
+        first, second = await asyncio.gather(reply("@first:test"), reply("@second:test"))
+        search = MemoryExposure("plugin:notes", "search")
+        assert first == [search, MemoryExposure("plugin:notes", "get")]
+        assert second == [search]

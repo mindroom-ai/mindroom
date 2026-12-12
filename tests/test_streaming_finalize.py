@@ -31,6 +31,7 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, MatrixDeliveryFailure, MatrixDeliveryFailureKind
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
+from mindroom.memory.contracts import MemoryExposure
 from mindroom.message_target import MessageTarget
 from mindroom.post_response_effects import (
     PostResponseEffectsSupport,
@@ -686,3 +687,15 @@ async def test_a_blank_or_failing_final_transform_preserves_the_streamed_body(
     transform.assert_awaited_once()
     warn.assert_called_once()
     assert warn.call_args.args == ("Interactive block not parsed",)
+
+
+def test_memory_exposures_do_not_change_response_identity() -> None:
+    """The private turn list is shared by views but not part of the key or its repr."""
+    identity = ResponseIdentity("ai", _envelope(), "corr", "turn", ResponseSources(("$reply",), ("$reply",)))
+    initial_hash = hash(identity)
+    other = replace(identity, _memory_exposures=[])
+    replace(identity)._memory_exposures.append(MemoryExposure("plugin:notes", "opaque"))
+    assert identity._memory_exposures != other._memory_exposures
+    assert identity == other
+    assert hash(identity) == initial_hash
+    assert repr(identity) == repr(other)

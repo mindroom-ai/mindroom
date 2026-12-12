@@ -91,6 +91,13 @@ from mindroom.history.run_checkpoint import save_run_checkpoint
 from mindroom.history.storage import new_scope_session, remove_history_of_redacted_events
 from mindroom.history.summary_message import compaction_summary_message
 from mindroom.history.types import HistoryScope
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import (
+    EVENT_MESSAGE_AFTER_RESPONSE,
+    EVENT_MESSAGE_BEFORE_RESPONSE,
+    EVENT_MESSAGE_FINAL_RESPONSE_TRANSFORM,
+)
 from mindroom.llm.errors import ProviderUnavailable
 from mindroom.llm.media import Image
 from mindroom.llm.message_meta import MessageMeta
@@ -112,6 +119,8 @@ from mindroom.matrix_content_keys import (
     STREAM_STATUS_STREAMING,
 )
 from mindroom.media_inputs import MediaInputs
+from mindroom.memory import functions as memory
+from mindroom.memory.contracts import MemoryAddResult, MemoryExposure
 from mindroom.message_target import MessageTarget, ResponseLifecycleKey
 from mindroom.mid_turn import MidTurnGate, MidTurnOutcome, QueuedMessage
 from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome, apply_post_response_effects
@@ -175,6 +184,7 @@ from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import follow_up_envelope
 from mindroom.tool_system.approval_exemptions import register_tool_approval_exemption
 from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.events import (
     StreamingPresentation,
     StructuredStreamChunk,
@@ -185,7 +195,7 @@ from mindroom.tool_system.events import (
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
 from mindroom.tool_system.output_files import ToolOutputFilePolicy
 from mindroom.tool_system.plugins import publish_plugins
-from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.runtime_context import member_tool_scope, tool_runtime_context
 from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.toolkits import adapt_callable
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -205,7 +215,7 @@ from tests.approval_continuation_helpers import (
     freeze_resume_final,
     resumed_approval,
 )
-from tests.bot_helpers import unique_room_send_responses
+from tests.bot_helpers import _hook_plugin, unique_room_send_responses
 from tests.delegation_helpers import turn_tool_context
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
 from tests.matrix_state_helpers import make_room_get_state_mock, save_matrix_state
@@ -258,7 +268,12 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.bot_runtime_view import BotRuntimeView
     from mindroom.event_journal.store import PrincipalStore
-    from mindroom.hooks.context import MessageEnvelope
+    from mindroom.hooks.context import (
+        AfterResponseContext,
+        BeforeResponseContext,
+        FinalResponseTransformContext,
+        MessageEnvelope,
+    )
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.reply_scope import ReplyRuntime, SpanHandle
     from mindroom.response_lifecycle import ResponseLifecycle
@@ -5626,6 +5641,84 @@ def _suspended_outcome() -> FinalDeliveryOutcome:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("placeholder", [False, True])
+async def test_delivery_hook_sees_exposures_from_recall_and_tool_reads(
+    tmp_path: Path,
+    streaming: bool,
+    placeholder: bool,
+) -> None:
+    """Delivery has left tool scope, but each hook sees just this answer's hidden contributions."""
+    bot = _bot(tmp_path)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    runner.deps.runtime.config.agents["general"].show_tool_calls = False
+    drafts: list[BeforeResponseContext | FinalResponseTransformContext] = []
+    delivered: list[AfterResponseContext] = []
+
+    @hook(EVENT_MESSAGE_FINAL_RESPONSE_TRANSFORM if streaming else EVENT_MESSAGE_BEFORE_RESPONSE)
+    async def transform(ctx: BeforeResponseContext | FinalResponseTransformContext) -> None:
+        drafts.append(ctx)
+        ctx.draft.response_text += "!"
+
+    @hook(EVENT_MESSAGE_AFTER_RESPONSE)
+    async def after(ctx: AfterResponseContext) -> None:
+        delivered.append(ctx)
+
+    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins(
+        [_hook_plugin("refs", [transform, after])],
+    )
+    async with memory_turn(tmp_path, supports_entrypoint_context=True) as provider:
+        backend = memory_provider(provider.plugins)
+        backend.result = MemoryAddResult("similar", ({"memory": "match"},))
+
+        async def generate(*_args: object, **_kwargs: object) -> AsyncIterator[str]:
+            context = get_tool_runtime_context()
+            assert context is not None
+            assert not context.tool_calls_shown
+            if not backend.calls:
+                args = ("general", provider.config, provider.runtime_paths)
+                with tool_runtime_context(replace(context, plugins=provider.plugins)):
+                    await memory.build_memory_prompt_parts("q", *args)
+                    await memory.search_agent_memories("q", *args)
+                    await memory.list_all_agent_memories(*args)
+                    with member_tool_scope("helper", "default"):
+                        for _ in range(2):
+                            await memory.get_agent_memory("m", "helper", provider.config, provider.runtime_paths)
+                    await memory.add_agent_memory("note", *args)
+            yield "answer"
+
+        unique_room_send_responses(bot.client)
+        with (
+            tool_runtime_context(None),
+            nullcontext()
+            if placeholder
+            else patch.object(DeliveryGateway, "send_text", new=AsyncMock(return_value=None)),
+            patch_response_runner_module(
+                stream_agent_response=generate,
+                should_use_streaming=AsyncMock(return_value=streaming),
+                typing_indicator=_noop_typing,
+                apply_post_response_effects=AsyncMock(),
+            ),
+            patch.object(DeliveryGateway, "deliver_stream", new=_consuming_delivery(stream_completion())),
+        ):
+            for source in ("$first", "$next"):
+                await runner.generate_response(
+                    _plain_request(_target(reply_to_event_id=source), source_event_id=source),
+                )
+
+    expected = tuple(
+        MemoryExposure("plugin:notes", token)
+        for token in ("recall", "entrypoint", "search", "list", "get", "get", "similar")
+    )
+    backend.calls[-1][1].expose("late")
+    assert [ctx.memory_exposures for ctx in drafts] == [expected, ()]
+    assert [ctx.memory_exposures for ctx in delivered] == [expected, ()]
+    assert delivered[0].turn_id == drafts[0].turn_id != drafts[1].turn_id
+    expected_delivery = ("$stream" if streaming else "$sent1", "edited" if placeholder else "sent")
+    assert (delivered[0].result.response_event_id, delivered[0].result.delivery_kind) == expected_delivery
+
+
+@pytest.mark.asyncio
 async def test_non_streaming_response_delivers_through_deliver_final(tmp_path: Path) -> None:
     """The non-streaming path hands the generated text to DeliveryGateway.deliver_final once."""
     bot = _bot(tmp_path)
@@ -6001,6 +6094,8 @@ async def test_non_streaming_failed_edit_preserving_old_body_does_not_mark_subst
     """A preserved old answer must not count as newly delivered substantive content."""
     bot = _bot(tmp_path)
     coordinator = unwrap_extracted_collaborator(bot._response_runner)
+    runner_hooks = coordinator.deps.delivery_gateway.deps.response_hooks
+    runner_hooks._emit_after_response = AsyncMock()
     delivery = FinalDeliveryOutcome(
         ending=Failed(FailureCause.DELIVERY_FAILED),
         event_id="$existing",
@@ -6020,6 +6115,7 @@ async def test_non_streaming_failed_edit_preserving_old_body_does_not_mark_subst
     ):
         await coordinator.generate_response(request)
 
+    runner_hooks._emit_after_response.assert_not_awaited()
     deliver_final.assert_awaited_once()
     assert "first_substantive_reply" not in timing.marks
     assert "first_substantive_kind" not in timing.metadata

@@ -170,11 +170,14 @@ async def _memory_call(
         if backend is None:
             yield None
             return
+        exposures = None
         if source is not None:
             reader = source.room_state_events_querier
         else:
             execution_identity = execution_identity or current_execution_identity()
-            runtime = get_tool_runtime_context() or get_detached_requester_context()
+            turn = get_tool_runtime_context()
+            exposures = turn._memory_exposures if turn is not None else None
+            runtime = turn or get_detached_requester_context()
             reader = runtime.hooks.room_state_events_querier if runtime and runtime.hooks else None
             if execution_identity is None and user_id is None and runtime is not None:
                 user_id = runtime.requester_id
@@ -194,6 +197,7 @@ async def _memory_call(
             team_name=None if isinstance(caller, str) else team_name,
             scope=scope,
             room_state_events_querier=reader,
+            _exposures=exposures,
         )
         with _provider_errors(selector):
             yield backend, ctx

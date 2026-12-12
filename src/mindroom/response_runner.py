@@ -2252,6 +2252,7 @@ class ResponseRunner:
             tool_context=replace(
                 tool_context,
                 tool_calls_shown=show_tool_calls and not request.quiet,
+                _memory_exposures=[],
                 _matrix_reply_available=not request.quiet,
             ),
         )
@@ -2391,7 +2392,12 @@ class ResponseRunner:
         )
         recorder = TurnRecorder(telemetry=telemetry)
         progress = TurnProgress()
-        lifecycle = self.locked.build_lifecycle(request, response_kind=turn.response_kind, telemetry=telemetry)
+        lifecycle = self.locked.build_lifecycle(
+            request,
+            response_kind=turn.response_kind,
+            telemetry=telemetry,
+            memory_exposures=turn.runtime.tool_context._memory_exposures,
+        )
 
         # Set once the turn's generation returned a delivery; a turn cut short later, such as by a Stop during
         # message:before_response, has a completed record but did not deliver it.
@@ -2801,6 +2807,7 @@ class ResponseRunner:
             tool_context=replace(
                 tool_context,
                 tool_calls_shown=show_tool_calls and not request.quiet,
+                _memory_exposures=[],
                 # Contacts and silent schedules can send through tools without a final reply.
                 _matrix_reply_available=request.contact is None and not request.quiet,
             ),

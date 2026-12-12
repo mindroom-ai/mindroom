@@ -99,6 +99,10 @@ class Backend:
         self.calls.append((action, ctx, *data))
         if self.failure:
             raise self.failure
+        if action in ('recall', 'entrypoint', 'search', 'list', 'get'):
+            ctx.expose(action)
+        if action == 'add' and self.result.status == 'similar':
+            ctx.expose('similar')
 
     async def search(self, ctx, query, *, limit, editable=False, recall=False):
         self.record('recall' if recall else 'search', ctx, query, limit, editable)
