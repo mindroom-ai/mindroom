@@ -151,6 +151,8 @@ class _LoadedPlugin:
     discovered_automations: tuple[CheckFn, ...]
     discovered_commands: tuple[RegisteredPluginCommand, ...]
     oauth_callback: Callable[..., object] | None
+    # Whether the plugin was loaded in primary mode, even if it declares no primary-only modules.
+    primary_modules: bool
     # A headless load must notice changes even if the memory module shares another entry point's file.
     memory_modules: bool
     memory_source: tuple[tuple[Path, float], ...]
@@ -614,6 +616,7 @@ def _installed_generation(
     skipped: tuple[SkippedPlugin, ...] = (),
     *,
     primary_owned: bool = False,
+    memory: MemoryRuntime | None = None,
 ) -> PluginGeneration:
     """Return a generation of ``plugins`` holding the canonical plugin modules and module cache installed now."""
     return PluginGeneration(
@@ -622,6 +625,7 @@ def _installed_generation(
         modules=MappingProxyType(_canonical_plugin_modules()),
         module_cache=MappingProxyType(dict(plugin_imports.MODULE_IMPORT_CACHE)),
         primary_owned=primary_owned,
+        memory=memory,
     )
 
 
@@ -734,9 +738,10 @@ def refresh_plugins(config: Config, runtime_paths: RuntimePaths) -> ConfigPlugin
 
     Unchanged plugins stay as installed, and each module of a plugin whose tools, hooks, or OAuth module changed
     executes again, on every worker request, ending the tasks of the modules they replace. The generation only grows
-    or refreshes, so another request's config keeps the plugins it loaded; a plugin that fails to load leaves it until
-    it loads again. Workers serve no HTTP routes or origins and run no lifespans, so they never load routes, origin, or
-    lifecycle modules themselves.
+    or refreshes, so another request's config keeps the plugins it loaded. A worker-loaded plugin that fails to load
+    is dropped until it loads again. Plugins installed by the primary stay untouched until a primary reload, even if
+    their files change. Workers serve no HTTP routes or origins and run no lifespans, so they never load routes,
+    origin, or lifecycle modules themselves.
     """
     with _PLUGIN_LOCK:
         return _refresh_plugins_locked(config, runtime_paths, mode="worker")
@@ -764,7 +769,13 @@ def _refresh_plugins_locked(
 ) -> ConfigPlugins:
     published = _PUBLISHED
     plugins, skipped, replaced = _load_plugins(config, runtime_paths, previous=published, mode=mode)
-    failed_roots = {plugin.root for plugin in skipped} & published.plugins.keys()
+    failed_roots = {
+        root
+        for plugin in skipped
+        if (root := plugin.root) is not None
+        and (existing := published.plugins.get(root)) is not None
+        and not (published.primary_owned and existing.primary_modules)
+    }
     changed = any(published.plugins.get(root) is not plugin for root, plugin in plugins.items())
     if changed or failed_roots:
         generation = _installed_generation(
@@ -772,6 +783,8 @@ def _refresh_plugins_locked(
                 **{root: plugin for root, plugin in published.plugins.items() if root not in failed_roots},
                 **plugins,
             },
+            primary_owned=published.primary_owned,
+            memory=published.memory,
         )
         if changed:
             _log_loaded_plugins(generation)
@@ -1084,6 +1097,15 @@ def _load_each_plugin(
         loaded = previous.plugins.get(collected.root) if previous is not None else None
         if (
             loaded is not None
+            and not primary_modules
+            and previous is not None
+            and previous.primary_owned
+            and loaded.primary_modules
+        ):
+            plugins[collected.root] = loaded
+            continue
+        if (
+            loaded is not None
             and _loaded_from_current_source(loaded, collected)
             and loaded.memory_modules == memory_modules
             and (not memory_modules or loaded.memory_source == _module_source(collected.memory_module_path))
@@ -1206,6 +1228,7 @@ def _materialize_plugin(
             plugin_name=plugin.name,
         ),
         oauth_callback=_oauth_provider_callback(oauth_entry.module) if oauth_entry is not None else None,
+        primary_modules=primary_modules,
         memory_modules=memory_modules,
         memory_source=memory_source or (),
         memory_factory=memory_factory,
