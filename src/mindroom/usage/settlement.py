@@ -8,7 +8,7 @@ from math import isfinite
 from typing import TYPE_CHECKING
 
 from mindroom.budgets.pricing import aggregate_cost_usd, cache_savings_usd, cost_usd
-from mindroom.usage.evidence import attempt_evidence, billable_components, live_evidence
+from mindroom.usage.evidence import attempt_evidence, billable_components, live_evidence, usage_model_key
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
@@ -38,6 +38,10 @@ def revalue_piece(piece: BillablePiece, prices: _Prices) -> tuple[float | None, 
     return amount, savings if savings is not None and isfinite(savings) else None, exact
 
 
+def _unpriced_model(model: ModelKey, prices: _Prices) -> bool:
+    return model not in prices and "unknown" not in model
+
+
 def _quote(
     pieces: Iterable[BillablePiece],
     prices: _Prices,
@@ -47,7 +51,7 @@ def _quote(
     values = [
         revalue_piece(piece, prices)
         for piece in pieces
-        if not unpriced_as_zero or piece.model in prices or "unknown" in piece.model
+        if not unpriced_as_zero or not _unpriced_model(piece.model, prices)
     ]
     return [Decimal(str(amount)) for amount, _, _ in values if amount is not None], any(
         not exact for _, _, exact in values
@@ -64,6 +68,13 @@ def _settle_attempts(
     for attempt in attempts:
         call = attempt.call
         amount = call.cost_usd
+        if (
+            unpriced_as_zero
+            and amount is None
+            and _unpriced_model(usage_model_key(call.provider, call.model_id), prices)
+        ):
+            calls.append(replace(call, cost_usd=None, cost_unknown=False))
+            continue
         unknown = call.cost_unknown or attempt.partial
         if amount is None:
             values, partial = _quote(attempt.pieces, prices, unpriced_as_zero=unpriced_as_zero)

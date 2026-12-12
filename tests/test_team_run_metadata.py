@@ -452,3 +452,52 @@ def test_detached_team_budget_counts_unpriced_models_as_zero_only_with_complete_
 
     assert detached_team_cost_usd(record, config) == (None if expected is None else pytest.approx(expected))
     assert project_turn_usage(record, config, scope="turn").cost_unknown  # Reporting still marks unpriced usage.
+
+
+@pytest.mark.parametrize(
+    ("member_model", "cost_unknown", "settled_cost", "expected"),
+    [
+        pytest.param("unpriced", False, None, 0.002, id="unpriced"),
+        pytest.param("unpriced", True, None, 0.002, id="unpriced-cost-unknown"),
+        pytest.param("leader", False, None, None, id="priced"),
+        pytest.param(None, False, None, None, id="unidentified"),
+        pytest.param("unpriced", True, 0.001, None, id="unpriced-with-partial-settled-cost"),
+    ],
+)
+def test_detached_team_budget_when_member_reports_no_usage(
+    member_model: str | None,
+    cost_unknown: bool,
+    settled_cost: float | None,
+    expected: float | None,
+) -> None:
+    """Only an identified member without a tariff or settled spend can omit usage from the budget quote."""
+    config = Config(
+        models={"leader": ModelConfig(provider="openai", id="leader", pricing=ModelPricing(input=2, output=8))},
+    )
+    leader_metrics = RunMetrics()
+    leader_metrics.add(MessageMetrics(tokens=TokenCounts(input_tokens=1_000)), model_id="leader", provider="OpenAI")
+    call = ProviderCall(
+        provider_attempt_id="member-request",
+        provider="OpenAI",
+        model_id=member_model,
+        outcome="completed",
+        started_at=1,
+        duration_ms=1,
+        tokens=None,
+        cost_usd=settled_cost,
+        cost_unknown=cost_unknown,
+    )
+    record = TeamRunRecord(
+        run_id="leader",
+        team_id="team",
+        status=RunStatus.completed,
+        model="leader",
+        model_provider="OpenAI",
+        metrics=leader_metrics,
+        ended_member_runs=[RunRecord(run_id="member", status=RunStatus.completed, provider_calls=[call])],
+    )
+
+    assert detached_team_cost_usd(record, config) == (None if expected is None else pytest.approx(expected))
+    telemetry = project_run_telemetry(record, config, model_name="leader", budget_fallback_from=None)
+    assert telemetry.cost_unknown
+    assert telemetry.provider_calls == (replace(call, cost_unknown=True),)

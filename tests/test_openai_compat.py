@@ -73,7 +73,7 @@ from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.judgment import TypeSafeJudgmentConfig
 from mindroom.config.main import Config
-from mindroom.config.models import ModelConfig, RouterConfig, ToolConfigEntry
+from mindroom.config.models import ModelConfig, ModelPricing, RouterConfig, ToolConfigEntry
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.execution_preparation import _PreparedExecutionContext
@@ -2899,7 +2899,10 @@ async def test_an_agent_stream_the_client_left_tells_budgets_its_cost_is_unknown
 @pytest.mark.asyncio
 @pytest.mark.parametrize("partial", [True, False], ids=["unknown", "fully-priced"])
 async def test_detached_team_finishes_budget_with_only_a_complete_quote(partial: bool) -> None:
-    """A known subtotal from a predecessor is not the price of an interrupted turn."""
+    """A known subtotal from a predecessor does not settle an interrupted priced attempt."""
+    config = Config(
+        models={"prior": ModelConfig(provider="openai", id="prior-model", pricing=ModelPricing(input=2, output=8))},
+    )
     prior = ProviderCall(
         provider_attempt_id="prior",
         provider="OpenAI",
@@ -2934,7 +2937,7 @@ async def test_detached_team_finishes_budget_with_only_a_complete_quote(partial:
     lock = asyncio.Lock()
     await lock.acquire()
     response = openai_compat._attach_openai_completion_lock_release(
-        await openai_compat._non_stream_team_completion("test-team", "team/test-team", events(), Config(), cost),
+        await openai_compat._non_stream_team_completion("test-team", "team/test-team", events(), config, cost),
         lock,
         monitor,
         "@alice:localhost",
