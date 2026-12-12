@@ -181,7 +181,7 @@ def _build_call_context(
         turn = get_tool_runtime_context()
         exposures_sink = turn._memory_exposures if turn is not None else None
         frozen_exposures = None
-        turn_id = turn.turn_id if turn is not None else None
+        turn_id = (turn._memory_exposure_turn_id or turn.turn_id) if turn is not None else None
         runtime = turn or get_detached_requester_context()
         hooks = runtime.hooks if runtime is not None else None
         reader = hooks.room_state_events_querier if hooks is not None else None

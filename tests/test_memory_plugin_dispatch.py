@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 import nio
 import pytest
 
+from mindroom.delegation.lifecycle import ChildRunObservation, bind_child_run, child_tool_runtime_context
 from mindroom.hooks.state import chain_hook_room_state_events_queriers
 from mindroom.memory import functions as memory
 from mindroom.memory.contracts import MemoryAddResult, MemoryBackendUnavailableError, MemoryExposure, MemoryPolicyError
@@ -24,6 +25,7 @@ from tests.authorization_helpers import isolated_membership_index
 from tests.memory_plugin_support import bound_memory_plugins, memory_provider, memory_turn, note_state
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.support.turn_inputs import message_origin
+from tests.tool_job_helpers import job_child
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -110,6 +112,29 @@ async def test_plugin_prompt_operations_share_a_reply_ledger_not_a_call_context(
         assert recall_ctx.exposures == entrypoint_ctx.exposures == tuple(exposures)
         assert recall_ctx.room_state_snapshot_querier is turn.hooks.room_state_snapshot_querier
         assert exposures == [MemoryExposure("plugin:notes", "recall"), MemoryExposure("plugin:notes", "entrypoint")]
+
+
+@pytest.mark.asyncio
+async def test_delegated_memory_keeps_the_root_reply_ledger_and_turn_id(tmp_path: Path) -> None:
+    """Each delegated tool turn has its own ID, but its contributions belong to the same reply."""
+    async with memory_turn(tmp_path) as turn:
+        ledger = [MemoryExposure("plugin:notes", "recall")]
+        parent = replace(turn, turn_id="reply", _memory_exposures=ledger)
+        for depth, (agent, plugin) in enumerate((("helper", "notes"), ("other", "other")), start=1):
+            child = replace(job_child(), caller_agent_name=parent.agent_name, child_agent_name=agent, depth=depth)
+            observation = ChildRunObservation(child, MagicMock())
+            with bind_child_run(observation):
+                delegated = child_tool_runtime_context(parent, child, config=turn.config)
+                assert delegated.turn_id == observation.turn_id
+                assert delegated.parent_turn_id == parent.turn_id
+                expected = (*ledger, MemoryExposure(f"plugin:{plugin}", "get"))
+                with tool_runtime_context(delegated):
+                    await memory.get_agent_memory("note", agent, turn.config, turn.runtime_paths)
+                [(_, ctx, _)] = memory_provider(turn.plugins, plugin).calls
+                assert ctx.turn_id == "reply"
+                assert ctx.identity == delegated.execution_identity
+                assert ctx.exposures == tuple(ledger) == expected
+            parent = delegated
 
 
 @pytest.mark.asyncio

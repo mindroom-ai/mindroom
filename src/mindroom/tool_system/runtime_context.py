@@ -215,6 +215,8 @@ class ToolRuntimeContext:
     automation_origin: str | None = None
     # Only reply contexts collect contributions; member and delegated views share the reply's list.
     _memory_exposures: list[MemoryExposure] | None = field(default=None, kw_only=True, repr=False, compare=False)
+    # Delegated turns keep the root reply's ID alongside its shared exposure ledger.
+    _memory_exposure_turn_id: str | None = field(default=None, kw_only=True, repr=False, compare=False)
     # Threads resolved during this turn; underscore-prefixed so it stays out of the plugin API constructor signature
     # while remaining an init field so ``replace(...)`` views (e.g. ``tool_runtime_model_context``) share the same set.
     _resolved_thread_ids: set[str] = field(default_factory=set, kw_only=True, repr=False, compare=False)
