@@ -1,0 +1,301 @@
+"""Private Matrix delivery, exercised with nio against a controlled homeserver."""
+
+from __future__ import annotations
+
+import asyncio
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock
+
+import nio
+import pytest
+import pytest_asyncio
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+
+from mindroom.constants import EXACT_MENTIONS_KEY, ROUTER_AGENT_NAME, WAKE_MENTIONED_KEY
+from mindroom.event_journal.models import EventClass, EventKind
+from mindroom.matrix.client_session import MindRoomAsyncClient
+from mindroom.matrix.journal_ingress import _event_class_for
+from mindroom.matrix.rooms import leave_non_dm_rooms
+from mindroom.matrix_content_keys import MEMBER_NOTIFICATION_CONTENT_KEY
+from mindroom.reminders.delivery import ReminderDelivery, _sender
+from mindroom.reminders.models import DeliveryError
+from tests.reminders.conftest import ALICE, BOB, BOT, EVENT, LEASE_MS, ROOM, request_body
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+    from pathlib import Path
+
+    from mindroom.reminders.models import ReminderRecord
+    from mindroom.reminders.store import ReminderStore
+    from tests.reminders.conftest import Clock
+
+pytestmark = pytest.mark.asyncio
+_ENCRYPTION = "m.megolm.v1.aes-sha2"
+
+
+def _state(kind: str, content: dict[str, Any], state_key: str = "") -> dict[str, Any]:
+    return {
+        "type": kind,
+        "state_key": state_key,
+        "content": content,
+        "sender": BOT,
+        "event_id": "$state",
+        "origin_server_ts": 1,
+    }
+
+
+class _Homeserver:
+    def __init__(self) -> None:
+        self.app = web.Application()
+        self.app.add_routes(
+            [
+                web.post("/_matrix/client/{version}/createRoom", self.create_room),
+                web.get("/_matrix/client/{version}/rooms/{room}/state", self.read_state),
+                web.get("/_matrix/client/{version}/user/{owner}/account_data/m.direct", self.read_direct),
+                web.put("/_matrix/client/{version}/user/{owner}/account_data/m.direct", self.write_direct),
+                web.put("/_matrix/client/{version}/rooms/{room}/send/{wire_type}/{transaction}", self.send),
+            ],
+        )
+        self.create_requests: list[dict[str, Any]] = []
+        self.state: dict[str, list[dict[str, Any]]] = {}
+        self.state_reads: list[str] = []
+        self.direct = {BOB: ["!existing:localhost"]}
+        self.puts: list[tuple[str, str, str, dict[str, Any]]] = []
+        self.accepted: dict[tuple[str, str], str] = {}
+        self.client: MindRoomAsyncClient
+        self.bot: SimpleNamespace
+
+    async def create_room(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        self.create_requests.append(body)
+        room_id = f"!dm{len(self.create_requests)}:localhost"
+        [invited] = body["invite"]
+        self.state[room_id] = [
+            _state("m.room.join_rules", {"join_rule": "invite"}),
+            _state("m.room.member", {"membership": "join"}, BOT),
+            _state("m.room.member", {"membership": "invite", "is_direct": body["is_direct"]}, invited),
+            *[_state(event["type"], event["content"]) for event in body["initial_state"]],
+        ]
+        # Model the bot's sync of the newly created room and its pending invite.
+        room = self.client.rooms[room_id] = nio.MatrixRoom(room_id, BOT, encrypted=True)
+        room.add_member(BOT, None, None)
+        room.add_member(invited, None, None, invited=True)
+        return web.json_response({"room_id": room_id})
+
+    async def read_state(self, request: web.Request) -> web.Response:
+        room = request.match_info["room"]
+        self.state_reads.append(room)
+        return web.json_response(self.state[room])
+
+    async def read_direct(self, _request: web.Request) -> web.Response:
+        return web.json_response(self.direct)
+
+    async def write_direct(self, request: web.Request) -> web.Response:
+        self.direct = await request.json()
+        return web.json_response({})
+
+    async def send(self, request: web.Request) -> web.Response:
+        room, wire_type, txn = (request.match_info[key] for key in ("room", "wire_type", "transaction"))
+        self.puts.append((room, wire_type, txn, await request.json()))
+        event = self.accepted.setdefault((room, txn), f"$delivered{len(self.accepted) + 1}")
+        return web.json_response({"event_id": event})
+
+
+@pytest_asyncio.fixture
+async def homeserver(tmp_path: Path) -> AsyncIterator[_Homeserver]:
+    """Use a real nio crypto store and HTTP sender; only the homeserver is controlled."""
+    hs = _Homeserver()
+    async with TestServer(hs.app) as server:
+        hs.client = MindRoomAsyncClient(str(server.make_url("")), BOT, store_path=str(tmp_path))
+        hs.client.restore_login(BOT, "DEVICE", "test-login")
+        hs.client.rooms[ROOM] = nio.MatrixRoom(ROOM, BOT)
+        hs.bot = SimpleNamespace(client=hs.client, running=True)
+        try:
+            yield hs
+        finally:
+            await hs.client.close()
+
+
+async def _claim(store: ReminderStore, clock: Clock, **props: object) -> ReminderRecord:
+    record = await store.create(ALICE, request_body(clock, **props))
+    claimed = await store.claim_due(clock(), "worker")
+    assert claimed is not None
+    assert claimed.reminder_id == record.reminder_id
+    return claimed
+
+
+async def test_send_replays_the_same_encrypted_transaction_after_crash(
+    homeserver: _Homeserver,
+    store: ReminderStore,
+    clock: Clock,
+) -> None:
+    """A crash after acceptance never produces a second event, and reminder content cannot dispatch an agent."""
+    note = "<b>My note & nothing from the source</b>"
+    first = await _claim(store, clock, note=note, event_id="$with/slash", thread_root_id=EVENT)
+    bots = {"helper": homeserver.bot}
+    assert await ReminderDelivery(store).send(first, bots) is None
+    dm, wire_type, txn, ciphertext = homeserver.puts[0]
+    assert dm != ROOM
+    assert wire_type == "m.room.encrypted"
+    assert ciphertext["algorithm"] == _ENCRYPTION
+    assert "body" not in ciphertext
+    assert note not in str(ciphertext)
+    event = nio.Event.parse_event(
+        {
+            "type": wire_type,
+            "event_id": "$accepted",
+            "sender": BOT,
+            "origin_server_ts": 1,
+            "room_id": dm,
+            "content": ciphertext,
+        },
+    )
+    assert isinstance(event, nio.MegolmEvent)
+    decrypted = homeserver.client.decrypt_event(event)
+    assert isinstance(decrypted, nio.RoomMessageText)
+    content = decrypted.source["content"]
+    assert content["msgtype"] == "m.text"
+    assert content["body"].endswith(note)
+    assert content["formatted_body"] == (
+        '<p>Reminder: <a href="https://matrix.to/#/!source:localhost/$with%2Fslash">Open message</a></p>'
+        "<p>&lt;b&gt;My note &amp; nothing from the source&lt;/b&gt;</p>"
+    )
+    assert content["m.mentions"] == {"user_ids": [ALICE]}
+    assert content[MEMBER_NOTIFICATION_CONTENT_KEY] is True
+    assert content[EXACT_MENTIONS_KEY] is True
+    assert content[WAKE_MENTIONED_KEY] is False
+    assert content["io.mindroom.reminder"] == {
+        "reminder_id": first.reminder_id,
+        "room_id": ROOM,
+        "event_id": "$with/slash",
+        "thread_root_id": EVENT,
+        "due_at": first.public().model_dump(mode="json")["due_at"],
+    }
+    assert (
+        _event_class_for(
+            nio.TimelineEventProvenance.RECOVERED,
+            decrypted,
+            EventKind.MESSAGE,
+            sender_is_managed=lambda _: True,
+        )
+        is EventClass.CONTEXT_ONLY
+    )
+    assert txn == f"mindroom-reminder-{first.reminder_id}-r{first.revision}"
+    assert ROOM not in homeserver.state_reads
+    clock.now += LEASE_MS
+    retry = await store.claim_due(clock(), "restarted")
+    assert retry is not None
+    assert retry.delivery_room_id == dm
+    assert await ReminderDelivery(store).send(retry, bots) is None
+    assert [put[:3] for put in homeserver.puts] == [(dm, wire_type, txn)] * 2
+    assert len(homeserver.accepted) == 1
+
+
+async def test_parallel_private_dms_are_rechecked_and_pending_invites_survive_reconciliation(
+    homeserver: _Homeserver,
+    store: ReminderStore,
+    clock: Clock,
+) -> None:
+    """Create at most one DM per concurrent pair and replace it if an invite is withdrawn or the room opens."""
+
+    async def send_new() -> None:
+        claim = await _claim(store, clock)
+        assert claim.lease_token is not None
+        assert await delivery.send(claim, bots) is None
+        assert await store.mark_delivered(claim.reminder_id, claim.lease_token)
+
+    delivery = ReminderDelivery(store)
+    bots = {"helper": homeserver.bot}
+    # Take both claims before running the delivery tasks; both see the same pending invite.
+    first, second = await _claim(store, clock), await _claim(store, clock)
+    assert await asyncio.gather(delivery.send(first, bots), delivery.send(second, bots)) == [None, None]
+    [creation] = homeserver.create_requests
+    assert creation["preset"] == "private_chat"
+    assert creation["is_direct"] is True
+    assert creation["invite"] == [ALICE]
+    assert {event["type"]: event["content"] for event in creation["initial_state"]} == {
+        "m.room.history_visibility": {"history_visibility": "invited"},
+        "m.room.encryption": {"algorithm": _ENCRYPTION},
+    }
+    dm = homeserver.puts[0][0]
+    leave = AsyncMock(return_value=True)
+    await leave_non_dm_rooms(homeserver.client, [dm], leave_room_action=leave)
+    leave.assert_not_awaited()
+    assert homeserver.direct == {BOB: ["!existing:localhost"], ALICE: [dm]}
+    for unsafe in (
+        _state("m.room.member", {"membership": "invite"}, BOB),
+        _state("m.room.member", {"membership": "leave"}, ALICE),
+        _state("m.room.join_rules", {"join_rule": "public"}),
+        _state("m.room.encryption", {}),
+    ):
+        homeserver.state[dm].append(unsafe)
+        await send_new()
+        new = homeserver.puts[-1][0]
+        assert new != dm
+        assert new != ROOM
+        dm = new
+    assert len(homeserver.create_requests) == 5
+
+
+async def test_ambiguous_replay_refuses_device_changes_or_unsafe_pinned_rooms(
+    homeserver: _Homeserver,
+    store: ReminderStore,
+    clock: Clock,
+) -> None:
+    """Neither a replacement device nor a different DM can replay an accepted transaction safely."""
+    bots = {"helper": homeserver.bot}
+    delivery = ReminderDelivery(store)
+    assert await delivery.send(await _claim(store, clock), bots) is None
+    clock.now += LEASE_MS
+    retry = await store.claim_due(clock(), "restarted")
+    assert retry is not None
+    homeserver.client.device_id = "REPLACEMENT"
+    assert await delivery.send(retry, bots) is DeliveryError.REPLAY_UNSAFE
+    homeserver.client.device_id = "DEVICE"
+    dm = homeserver.puts[0][0]
+    homeserver.state[dm].append(_state("m.room.member", {"membership": "join"}, BOB))
+    assert await delivery.send(retry, bots) is DeliveryError.REPLAY_UNSAFE
+    assert len(homeserver.puts) == 1
+    assert len(homeserver.create_requests) == 1
+
+
+async def test_actual_wire_send_cannot_fall_back_to_plaintext(
+    homeserver: _Homeserver,
+    store: ReminderStore,
+    clock: Clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stale cache at nio's final send must not turn a verified encrypted DM into plaintext delivery."""
+    client = homeserver.client
+    original = client.room_send
+
+    async def lose_encryption(room_id: str, **kwargs: object) -> object:
+        client.rooms[room_id].encrypted = False
+        return await original(room_id=room_id, **kwargs)
+
+    monkeypatch.setattr(client, "room_send", lose_encryption)
+    result = await ReminderDelivery(store).send(await _claim(store, clock), {"helper": homeserver.bot})
+    assert result is DeliveryError.SEND_FAILED
+    assert homeserver.puts == []
+    assert len(homeserver.state_reads) == 1
+
+
+async def test_sender_election_prefers_running_router_then_room_poster() -> None:
+    """The router need not belong to the source room, and fallback chooses deterministically."""
+
+    def bot(user: str, *, joined: bool, running: bool = True) -> SimpleNamespace:
+        rooms = {ROOM: nio.MatrixRoom(ROOM, user)} if joined else {}
+        return SimpleNamespace(running=running, client=SimpleNamespace(user_id=user, rooms=rooms))
+
+    router = bot("@mindroom_router:localhost", joined=False)
+    alpha = bot("@mindroom_a:localhost", joined=True)
+    beta = bot("@mindroom_b:localhost", joined=True)
+    bots = {"beta": beta, "alpha": alpha, ROUTER_AGENT_NAME: router}
+    assert _sender(bots, ROOM) is router
+    router.running = False
+    assert _sender(bots, ROOM) is alpha
+    alpha.running = False
+    assert _sender(bots, ROOM) is beta
+    assert _sender(bots, "!different:localhost") is None

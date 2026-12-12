@@ -1,0 +1,157 @@
+"""Exercise the on-disk schema, atomic ownership and lease transitions."""
+
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+import stat
+from contextlib import closing
+from typing import TYPE_CHECKING
+
+import pytest
+from pydantic import ValidationError
+
+from mindroom.reminders.models import DeliveryError, ReminderUpdateRequest
+from mindroom.reminders.store import RETENTION_MS, QuotaExceededError, ReminderConflictError, ReminderStore
+from tests.reminders.conftest import ALICE, BOB, BOT, LEASE_MS, request_body
+
+if TYPE_CHECKING:
+    from mindroom.constants import RuntimePaths
+    from tests.reminders.conftest import Clock
+
+pytestmark = pytest.mark.asyncio
+_DM = "!dm:localhost"
+
+
+async def test_store_upgrade_and_reopen(store: ReminderStore, paths: RuntimePaths, clock: Clock) -> None:
+    """A v0 database migrates in place and an independent instance can reopen its data."""
+    store.path.parent.mkdir(mode=0o755, exist_ok=True)
+    store.path.touch(mode=0o644)
+    record = await store.create(ALICE, request_body(clock, note="My own note"))
+    assert stat.S_IMODE(store.path.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(store.path.stat().st_mode) == 0o600
+    with closing(sqlite3.connect(store.path)) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone() == (1,)
+        assert connection.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        assert {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")} == {
+            "reminders",
+            "reminder_dm_rooms",
+        }
+    reopened = ReminderStore(paths, clock=clock)
+    assert await reopened.get(ALICE, record.reminder_id) == record
+    with closing(sqlite3.connect(store.path)) as connection:
+        connection.execute("PRAGMA user_version = 2")
+    with pytest.raises(sqlite3.DatabaseError, match="Unsupported"):
+        await reopened.create(ALICE, request_body(clock))
+
+
+async def test_active_quota_is_atomic_across_connections(store: ReminderStore, clock: Clock) -> None:
+    """Concurrent creation may not exceed the owner cap, even when one reminder is delivering."""
+    first = await store.create(ALICE, request_body(clock))
+    claimed = await store.claim_due(clock(), "worker")
+    assert claimed is not None
+    assert claimed.reminder_id == first.reminder_id
+    results = await asyncio.gather(
+        *(store.create(ALICE, request_body(clock)) for _ in range(108)),
+        return_exceptions=True,
+    )
+    denied = [result for result in results if isinstance(result, BaseException)]
+    assert len(denied) == 9
+    assert all(isinstance(error, QuotaExceededError) for error in denied)
+    assert len((await store.list_paginated(ALICE, status="pending", limit=100))[0]) == 100
+    assert (await store.create(BOB, request_body(clock))).user_id == BOB
+    alice_rows, _ = await store.list_paginated(ALICE, limit=100)
+    await store.cancel(ALICE, next(row.reminder_id for row in alice_rows if row.status == "pending"))
+    assert (await store.create(ALICE, request_body(clock))).status == "pending"
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"room_id": "#alias:localhost"},
+        {"room_id": "!missing-server"},
+        {"room_id": "!room:evil/host"},
+        {"event_id": "event"},
+        {"event_id": "$"},
+        {"event_id": "$event with spaces"},
+        {"thread_root_id": "!room"},
+        {"due_at": "2030-01-01T00:00:00"},
+        {"due_at": 1893456000},
+        {"note": "x" * 501},
+        {"note": 12},
+        {"body": "E2EE source plaintext"},
+        {"sender_display_name": "Source sender"},
+    ],
+)
+async def test_invalid_requests_never_reach_disk(store: ReminderStore, clock: Clock, fields: dict[str, object]) -> None:
+    """Invalid Matrix IDs, naive dates, oversized notes and source-content fields are refused."""
+    with pytest.raises(ValidationError):
+        await store.create(ALICE, request_body(clock, **fields))
+    assert not store.path.exists()
+
+
+async def test_due_grace_utc_normalization_and_note_presence(store: ReminderStore, clock: Clock) -> None:
+    """A grace-period reminder can fire now; rescheduling changes its revision, but omission does not clear its note."""
+    with pytest.raises(ValueError, match="60 seconds"):
+        await store.create(ALICE, request_body(clock, due_at=clock.at(-60_001)))
+    with pytest.raises(ValueError, match="Matrix ID"):
+        await store.create("@invalid user:localhost", request_body(clock))
+    record = await store.create(ALICE, request_body(clock, due_at=clock.at(-60_000), note="user note"))
+    assert await store.next_due_ms() == clock() - 60_000
+    assert (await store.list_paginated(ALICE, status="pending"))[0] == [record]
+    changed = await store.update(
+        ALICE,
+        record.reminder_id,
+        ReminderUpdateRequest.model_validate({"due_at": "2030-01-01T02:30:00+02:00"}),
+    )
+    assert changed.public().due_at == clock.at(1_800_000)
+    assert changed.revision == record.revision + 1
+    assert changed.note == "user note"
+    assert await store.claim_due(clock(), "worker") is None
+    cleared = await store.update(ALICE, record.reminder_id, ReminderUpdateRequest(note=None))
+    assert cleared.note is None
+    assert cleared.revision == changed.revision
+    with pytest.raises(ValidationError, match="due_at"):
+        ReminderUpdateRequest.model_validate({"due_at": None})
+
+
+async def test_expired_claim_fences_every_old_settlement(store: ReminderStore, clock: Clock) -> None:
+    """One claimant wins, the expired claim keeps its pin, and the old worker can no longer mutate it."""
+    record = await store.create(ALICE, request_body(clock))
+    claims = await asyncio.gather(*(store.claim_due(clock(), f"worker{n}") for n in range(6)))
+    [old] = [item for item in claims if item is not None]
+    assert old.lease_token is not None
+    assert old.attempts == 1
+    assert old.lease_expires_at_ms == clock() + LEASE_MS
+    assert await store.pin_delivery_attempt(record.reminder_id, old.lease_token, _DM, BOT, "DEVICE")
+    clock.now += LEASE_MS - 1
+    assert await store.claim_due(clock(), "worker-new") is None
+    clock.now += 1
+    assert not await store.pin_delivery_attempt(record.reminder_id, old.lease_token, _DM, BOT, "DEVICE")
+    new = await store.claim_due(clock(), "worker-new")
+    assert new is not None
+    assert new.lease_token != old.lease_token
+    assert new.lease_token is not None
+    assert new.attempts == 2
+    assert new.delivery_room_id == _DM
+    assert not await store.pin_delivery_attempt(record.reminder_id, new.lease_token, _DM, BOT, "NEWDEVICE")
+    assert not await store.mark_delivered(record.reminder_id, old.lease_token)
+    assert not await store.mark_retry(record.reminder_id, old.lease_token, DeliveryError.SEND_FAILED, 1)
+    assert not await store.mark_failed(record.reminder_id, old.lease_token, DeliveryError.REPLAY_UNSAFE)
+    assert not await store.release_on_shutdown(record.reminder_id, old.lease_token)
+    with pytest.raises(ReminderConflictError):
+        await store.cancel(ALICE, record.reminder_id)
+    assert await store.mark_delivered(record.reminder_id, new.lease_token)
+    assert (await store.get(ALICE, record.reminder_id)).status == "delivered"
+
+
+async def test_pruning_respects_retention_and_ignores_active(store: ReminderStore, clock: Clock) -> None:
+    """A terminal reminder is retained for 90 days after it became terminal, not after its due time."""
+    record = await store.create(ALICE, request_body(clock))
+    pending = await store.create(ALICE, request_body(clock))
+    await store.cancel(ALICE, record.reminder_id)
+    clock.now += RETENTION_MS
+    assert await store.prune_terminal(clock() - RETENTION_MS) == 0
+    clock.now += 1
+    assert await store.prune_terminal(clock() - RETENTION_MS) == 1
+    assert (await store.list_paginated(ALICE))[0] == [pending]
