@@ -130,6 +130,7 @@ from mindroom.tools.react import react_tools
 from mindroom.tools.reasoning import reasoning_tools
 from mindroom.tools.reddit import reddit_tools
 from mindroom.tools.redshift import redshift_tools
+from mindroom.tools.reminders import reminders_tools
 from mindroom.tools.replicate import replicate_tools
 from mindroom.tools.resend import resend_tools
 from mindroom.tools.scheduler import scheduler_tools

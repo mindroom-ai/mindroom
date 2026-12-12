@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.history_visibility import RoomHistory
     from mindroom.matrix.room_reconciliation import RoomStateSnapshot
     from mindroom.reactive_triggers.service import ReactiveTriggerService
+    from mindroom.reminders.runtime import ReminderRuntimeService
     from mindroom.response_activity import ActiveResponseIdentity, ActiveScriptRunInfo
     from mindroom.response_admission import ResponseAdmissionGate
     from mindroom.scheduling.runtime import ScheduledTaskRuntime
@@ -89,6 +90,7 @@ class EmbeddedRuntime:
     agent_call_room: Callable[[str], AgentCallRoom | None]
     reactive_triggers: ReactiveTriggerService
     owner_client: Callable[[], nio.AsyncClient | None] | None = None
+    reminders: ReminderRuntimeService | None = None
 
 
 @dataclass(frozen=True)

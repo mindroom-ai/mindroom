@@ -170,6 +170,8 @@ from .orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
 from .orchestration.turn_recovery import TurnJournalRecovery
 from .orchestration.workflow_runtime import WorkflowRuntimeLifecycle, build_workflow_runtime
 from .reactive_triggers.service import ReactiveTriggerService
+from .reminders.runtime import ReminderRuntimeService
+from .reminders.store import ReminderStore
 from .room_steward import http_room_steward, membership_observers, room_poster, room_steward
 from .steward_duties import reconcile_held_room_states, runs_room_hooks
 from .thread_export.workspace_sync import WorkspaceThreadExportDeps, WorkspaceThreadExportRunner
@@ -345,6 +347,7 @@ class _MultiAgentOrchestrator:
     _idle_compaction: IdleCompactionService = field(init=False, repr=False)
     _memory_auto_flush: MemoryAutoFlushService = field(init=False, repr=False)
     _listening: ListeningService = field(init=False, repr=False)
+    _reminders: ReminderRuntimeService = field(init=False, repr=False)
     # Services whose lifecycle follows the active config, in start order; they stop in reverse.
     _services: tuple[RuntimeService, ...] = field(init=False, repr=False)
     _skill_reviews: SkillReviewRunner = field(init=False, repr=False)
@@ -540,6 +543,7 @@ class _MultiAgentOrchestrator:
             lambda: self.agent_bots,
             self.agent_reply_memberships,
         )
+        self._reminders = ReminderRuntimeService(ReminderStore(self.runtime_paths), lambda: self.agent_bots)
         self._services = (
             self._memory_auto_flush,
             self._listening,
@@ -548,6 +552,7 @@ class _MultiAgentOrchestrator:
             self._todo_poke_runtime,
             self.thread_snooze,
             self.thread_auto_reopen,
+            self._reminders,
             self.reactive_triggers,
             self._external_trigger_heartbeat,
             self._automations,
@@ -1796,6 +1801,7 @@ class _MultiAgentOrchestrator:
             call_transcripts=self._call_transcripts_runtime.service,
             agent_call_room=self._call_transcripts_runtime.agent_call_room,
             reactive_triggers=self.reactive_triggers,
+            reminders=self._reminders,
             owner_client=lambda: self.running_entity_client(ROUTER_AGENT_NAME),
         )
 

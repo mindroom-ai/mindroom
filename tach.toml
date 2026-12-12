@@ -3524,6 +3524,7 @@ depends_on = [
     "mindroom.api.dictation",
     "mindroom.api.github_requests",
     "mindroom.api.plugin_routes",
+    "mindroom.api.reminders",
     "mindroom.api.request_body_limit",
     "mindroom.api.room_triggers",
     "mindroom.api.workspace_files",
@@ -6313,6 +6314,8 @@ depends_on = [
     "mindroom.plugin_lifecycle",
     "mindroom.response_activity",
     "mindroom.response_admission",
+    "mindroom.reminders.runtime",
+    "mindroom.reminders.store",
     "mindroom.room_steward",
     "mindroom.scheduling.runtime",
     "mindroom.thread_export.workspace_sync",
@@ -7699,6 +7702,7 @@ depends_on = [
     "mindroom.timing",
 ]
 visibility = [
+    "mindroom.reminders.delivery",
     "mindroom.reactive_triggers.notices",
     "mindroom.commands.encryption_commands",
     "mindroom.bot_room_lifecycle",
@@ -7876,6 +7880,7 @@ depends_on = [
     "mindroom.startup_errors",
 ]
 visibility = [
+    "mindroom.reminders.delivery",
     "mindroom.bot",
     "mindroom.matrix.client_delivery",
     "mindroom.matrix.large_messages",
@@ -12394,6 +12399,7 @@ expose = [
 ]
 from = ["mindroom.matrix.client_session"]
 visibility = [
+    "mindroom.reminders.delivery",
     "mindroom.matrix._owned_session",
     "mindroom.matrix.client_delivery",
     "mindroom.matrix.typing",
@@ -18972,6 +18978,7 @@ depends_on = [
 path = "mindroom.tools.native_helpers"
 depends_on = []
 visibility = [
+    "mindroom.custom_tools.reminders",
     "mindroom.custom_tools.agent_manager",
     "mindroom.custom_tools.atlassian",
     "mindroom.custom_tools.calculator",
@@ -20277,6 +20284,7 @@ visibility = ["mindroom.custom_tools.todo"]
 path = "mindroom.custom_tools.tool_payloads"
 depends_on = ["mindroom.tool_system.context_scope"]
 visibility = [
+    "mindroom.custom_tools.reminders",
     "mindroom.agents",
     "mindroom.custom_tools.atlassian",
     "mindroom.custom_tools.attachments",
@@ -21933,4 +21941,77 @@ visibility = [
     "mindroom.orchestration.workflow_runtime",
     "mindroom.reply_turn.workflow",
     "mindroom.turn_plan",
+]
+
+[[modules]]
+path = "mindroom.api.reminders"
+depends_on = [
+    "mindroom.api.app_state",
+    "mindroom.api.config_lifecycle",
+    "mindroom.plugin_http",
+    "mindroom.reminders.models",
+    "mindroom.reminders.store",
+    "mindroom.requester_identity",
+    "mindroom.room_agent_access",
+]
+
+[[modules]]
+path = "mindroom.custom_tools.reminders"
+depends_on = [
+    "mindroom.custom_tools.attachment_helpers",
+    "mindroom.custom_tools.tool_payloads",
+    "mindroom.matrix.rooms",
+    "mindroom.reminders.delivery",
+    "mindroom.reminders.models",
+    "mindroom.reminders.store",
+    "mindroom.requester_identity",
+    "mindroom.tool_system.authoring",
+    "mindroom.tools.native_helpers",
+    "mindroom.turn_restrictions",
+]
+
+[[modules]]
+path = "mindroom.reminders.delivery"
+depends_on = [
+    "mindroom.constants",
+    "mindroom.matrix.client_delivery",
+    "mindroom.matrix.client_session",
+    "mindroom.matrix.provenance",
+    "mindroom.matrix_content_keys",
+    "mindroom.reminders.models",
+    "mindroom.room_steward",
+    "mindroom.turn_restrictions",
+]
+
+[[modules]]
+path = "mindroom.reminders.models"
+depends_on = [
+    "mindroom.matrix.identity",
+    "mindroom.matrix_identifiers",
+]
+
+[[modules]]
+path = "mindroom.reminders.runtime"
+depends_on = [
+    "mindroom.background_tasks",
+    "mindroom.logging_config",
+    "mindroom.reminders.delivery",
+    "mindroom.reminders.models",
+    "mindroom.reminders.store",
+]
+
+[[modules]]
+path = "mindroom.reminders.store"
+depends_on = [
+    "mindroom.background_tasks",
+    "mindroom.reminders.models",
+    "mindroom.sqlite_utils",
+]
+
+[[modules]]
+path = "mindroom.tools.reminders"
+depends_on = [
+    "mindroom.custom_tools.reminders",
+    "mindroom.tool_system.declarations",
+    "mindroom.tool_system.registration",
 ]
