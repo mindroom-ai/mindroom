@@ -9807,7 +9807,8 @@ Before the account is connected, these are the only functions the model sees, so
 When no account is connected, they return a connect link (see [OAuth onboarding in conversation](https://docs.mindroom.chat/oauth-framework/#mindroom-managed-oauth-onboarding-in-conversation)).
 After connecting, `<prefix>_list_tools` returns the server's tools and `<prefix>_call_tool` calls them with that connection's token.
 Once MindRoom has loaded the catalog for that connection, the agent also gets typed `<prefix>_<remote_tool_name>` functions.
-The catalog includes the server's tool annotation hints. Use [MCP read-only approval rules](https://docs.mindroom.chat/tool-approval/#mcp-read-only-hints) to make approval decisions based on `readOnlyHint` for servers you trust.
+The catalog includes the server's tool annotation hints.
+Use [MCP read-only approval rules](https://docs.mindroom.chat/tool-approval/#mcp-read-only-hints) to make approval decisions based on `readOnlyHint` for servers you trust.
 
 A temporary token refresh failure returns `MCP server '<server_id>' OAuth token refresh failed; retry shortly` and keeps the stored credentials.
 To reset a stuck or revoked connection, see [Reset A Connection](https://docs.mindroom.chat/oauth-framework/#reset-a-connection).
@@ -9840,7 +9841,8 @@ These variables do not relax the address rules for the MCP connection itself.
 
 ### OAuth Client Registration
 
-With the defaults (`dynamic_client_registration: true` and `client_registration: auto`), MindRoom prefers Dynamic Client Registration (DCR) when a registration endpoint is available. It sets up the client when the first user connects and reuses it for later users.
+With the defaults (`dynamic_client_registration: true` and `client_registration: auto`), MindRoom prefers Dynamic Client Registration (DCR) when a registration endpoint is available.
+It sets up the client when the first user connects and reuses it for later users.
 With `discovery: auto`, when the authorization server offers no registration endpoint but advertises `client_id_metadata_document_supported`, the client is public (`token_endpoint_auth_method: none`), and `MINDROOM_PUBLIC_URL` is an HTTPS URL on a public DNS hostname, MindRoom uses `<MINDROOM_PUBLIC_URL>/api/oauth/<provider_id>/client-metadata.json` as its client ID instead.
 The authorization server fetches that client ID metadata document when a user connects, so it must be able to reach that URL without signing in.
 
@@ -9856,7 +9858,8 @@ mcp_servers:
       client_registration: cimd
 ```
 
-`cimd` requires `discovery: auto`, `token_endpoint_auth_method: none`, and `dynamic_client_registration: true` (the defaults). If the server does not advertise CIMD or you lack a public HTTPS URL, setup fails without attempting DCR.
+`cimd` requires `discovery: auto`, `token_endpoint_auth_method: none`, and `dynamic_client_registration: true` (the defaults).
+If the server does not advertise CIMD or you lack a public HTTPS URL, setup fails without attempting DCR.
 Use `client_registration: dcr` to require a registration endpoint and never fall back to CIMD.
 Switching from `auto` to `cimd` or `dcr` replaces an incompatible automatically registered client on the next OAuth setup; users of the old client must reconnect.
 Switching back from `cimd` to `auto` keeps the stored CIMD client if the token endpoint is unchanged, even when the server offers DCR.
@@ -19414,7 +19417,8 @@ For `<prefix>_call_tool`, it checks the remote tool named in `tool_name`, not hi
 Missing or false hints, stale or unavailable catalogs, and OAuth credentials that have changed or are due for refresh count as not read-only.
 The rule still has to match the function, agent, and arguments.
 
-For example, auto-approve annotated reads for one server and ask about every other call to that server:
+The `inventory_*` glob matches exposed function names starting with `inventory_` across MCP toolkits, not a particular server.
+For example, these rules auto-approve matching MCP calls with `readOnlyHint: true`, including those from another trusted server, and require approval for all other calls with that prefix:
 
 ```yaml
 tool_approval:

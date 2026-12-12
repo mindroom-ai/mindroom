@@ -13,7 +13,11 @@ from mindroom.mcp.config import MCPOAuthConfig, MCPServerConfig
 from mindroom.mcp.oauth import mcp_oauth_provider
 from mindroom.oauth.credential_lifecycle import refresh_oauth_credentials, resolve_oauth_credential_context
 from mindroom.oauth.discovery import client_id_metadata_document
-from mindroom.oauth.providers import OAuthProviderError, OAuthRuntimeBootstrapper
+from mindroom.oauth.providers import (
+    OAUTH_DYNAMIC_CLIENT_REGISTERED_TOKEN_URL_KEY,
+    OAuthProviderError,
+    OAuthRuntimeBootstrapper,
+)
 from tests.api.test_oauth_api import _make_test_app, _mcp_oauth_config_payload, login_with_api_key
 from tests.api.test_oauth_api import _runtime_paths as _api_runtime_paths
 from tests.oauth_test_utils import publish_oauth_credentials
@@ -190,6 +194,49 @@ async def test_required_mode_never_falls_back(
         await _authorized_client_id(provider, paths)
     assert _MovableAuthorizationServerDiscoveryClient.posts == []
     assert provider.client_config_resolution(paths) is None
+
+
+@pytest.mark.asyncio
+async def test_required_dcr_without_endpoint_does_not_bind_legacy_client(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """New connections must reject missing DCR metadata without changing the existing registration."""
+    paths = _runtime_paths(tmp_path)
+    _serve_movable_discovery(monkeypatch, supports_registration=False)
+    get_runtime_credentials_manager(paths).save_credentials("mcp_demo_oauth_client", _LEGACY_REGISTRATION)
+
+    with pytest.raises(
+        OAuthProviderError,
+        match=r"requires dynamic client registration \(DCR\), but no registration endpoint is available",
+    ):
+        await _authorized_client_id(_provider("dcr"), paths)
+
+    assert _stored_mcp_client(paths) == _LEGACY_REGISTRATION
+    assert _MovableAuthorizationServerDiscoveryClient.posts == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("for_refresh", "has_endpoint"), [(True, False), (False, True)], ids=["refresh", "setup"])
+async def test_required_dcr_binds_legacy_client_on_refresh_or_when_endpoint_exists(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    for_refresh: bool,
+    has_endpoint: bool,
+) -> None:
+    """Refresh or valid setup binds the endpoint without re-registering the legacy client."""
+    paths = _runtime_paths(tmp_path)
+    _serve_movable_discovery(monkeypatch, supports_registration=has_endpoint)
+    get_runtime_credentials_manager(paths).save_credentials("mcp_demo_oauth_client", _LEGACY_REGISTRATION)
+
+    endpoints = await _provider("dcr").runtime_endpoints(paths, for_refresh=for_refresh)
+
+    assert _stored_mcp_client(paths) == {
+        **_LEGACY_REGISTRATION,
+        OAUTH_DYNAMIC_CLIENT_REGISTERED_TOKEN_URL_KEY: endpoints.token_url,
+    }
+    assert _MovableAuthorizationServerDiscoveryClient.posts == []
 
 
 @pytest.mark.asyncio

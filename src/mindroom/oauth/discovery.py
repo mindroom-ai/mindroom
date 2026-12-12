@@ -562,7 +562,13 @@ async def _register_client(
             resolution is not None
             and resolution.dynamically_registered
             and resolution.registered_token_url is None
-            and (for_refresh or config.client_registration != "cimd")
+            and (
+                for_refresh
+                or (
+                    config.client_registration != "cimd"
+                    and not (config.client_registration == "dcr" and metadata.registration_url is None)
+                )
+            )
         )
         callback_moved = (
             for_moved_callback

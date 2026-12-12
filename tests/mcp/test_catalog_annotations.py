@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -16,13 +18,16 @@ from mindroom.mcp.errors import MCPConnectionError
 from mindroom.mcp.manager import MCPServerManager, _AnnotationSafeClientSession
 from mindroom.mcp.toolkit import MindRoomMCPToolkit
 from mindroom.oauth.credential_lifecycle import load_oauth_credentials_snapshot
+from mindroom.oauth.providers import OAuthProvider
 from tests.mcp.catalog_helpers import catalog_config, warm_catalog
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.constants import RuntimePaths
     from mindroom.mcp.types import MCPServerCatalog
     from mindroom.oauth.credential_lifecycle import OAuthCredentialContext, OAuthCredentialsSnapshot
+    from mindroom.oauth.providers import OAuthClientConfig
 
 
 @pytest.mark.asyncio
@@ -150,11 +155,14 @@ async def test_trusted_catalog_uses_only_healthy_current_state(
 
 
 @pytest.mark.asyncio
-async def test_oauth_catalog_rechecks_state_after_reading_credentials(
+@pytest.mark.parametrize("check_client_config", [False, True], ids=["credential-snapshot", "client-config"])
+async def test_oauth_catalog_rechecks_lease_after_credential_io(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    check_client_config: bool,
 ) -> None:
-    """A catalog that becomes stale while reading the stored lease cannot authorize a call."""
+    """Approval reads client config off the event loop and rejects leases changed during I/O."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env={})
     config = catalog_config(paths, oauth=True)
     manager = MCPServerManager(paths)
@@ -163,12 +171,28 @@ async def test_oauth_catalog_rechecks_state_after_reading_credentials(
         _, target = await warm_catalog(manager, monkeypatch, requester_id="@alice:example.org")
         (state,) = manager._scoped_states.values()
 
-        async def read_snapshot(context: OAuthCredentialContext) -> OAuthCredentialsSnapshot:
-            result = await load_oauth_credentials_snapshot(context)
-            state.stale = True
-            return result
+        def invalidate_lease() -> None:
+            state.oauth_lease_version = None
 
-        monkeypatch.setattr("mindroom.mcp.manager.load_oauth_credentials_snapshot", read_snapshot)
+        if check_client_config:
+            loop = asyncio.get_running_loop()
+            loop_thread_id = threading.get_ident()
+            original_client_config = OAuthProvider.client_config
+
+            def read_client_config(provider: OAuthProvider, paths: RuntimePaths) -> OAuthClientConfig | None:
+                assert threading.get_ident() != loop_thread_id
+                loop.call_soon_threadsafe(invalidate_lease)
+                return original_client_config(provider, paths)
+
+            monkeypatch.setattr(OAuthProvider, "client_config", read_client_config)
+        else:
+
+            async def read_snapshot(context: OAuthCredentialContext) -> OAuthCredentialsSnapshot:
+                result = await load_oauth_credentials_snapshot(context)
+                invalidate_lease()
+                return result
+
+            monkeypatch.setattr("mindroom.mcp.manager.load_oauth_credentials_snapshot", read_snapshot)
         assert await manager.trusted_catalog_for_approval("demo", expected_config=config, worker_target=target) is None
     finally:
         await manager.shutdown()

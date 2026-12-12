@@ -720,16 +720,21 @@ class MCPServerManager:
             if not await asyncio.to_thread(oauth_credentials_may_exist, context):
                 return None
             snapshot = await load_oauth_credentials_snapshot(context)
+            credentials = snapshot.credentials or {}
+            token = credentials.get("token") or credentials.get("access_token")
+            if (
+                not isinstance(token, str)
+                or not token
+                or oauth_access_token_expires_soon(credentials)
+                or not await asyncio.to_thread(
+                    oauth_credentials_usable,
+                    context.provider,
+                    self.runtime_paths,
+                    credentials,
+                )
+            ):
+                return None
         except OAuthProviderError:
-            return None
-        credentials = snapshot.credentials or {}
-        token = credentials.get("token") or credentials.get("access_token")
-        if (
-            not isinstance(token, str)
-            or not token
-            or oauth_access_token_expires_soon(credentials)
-            or not oauth_credentials_usable(context.provider, self.runtime_paths, credentials)
-        ):
             return None
         current_lease = _oauth_lease_version(token, snapshot.generation)
         still_current = (

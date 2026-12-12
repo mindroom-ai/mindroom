@@ -62,7 +62,8 @@ For `<prefix>_call_tool`, it checks the remote tool named in `tool_name`, not hi
 Missing or false hints, stale or unavailable catalogs, and OAuth credentials that have changed or are due for refresh count as not read-only.
 The rule still has to match the function, agent, and arguments.
 
-For example, auto-approve annotated reads for one server and ask about every other call to that server:
+The `inventory_*` glob matches exposed function names starting with `inventory_` across MCP toolkits, not a particular server.
+For example, these rules auto-approve matching MCP calls with `readOnlyHint: true`, including those from another trusted server, and require approval for all other calls with that prefix:
 
 ```yaml
 tool_approval:
