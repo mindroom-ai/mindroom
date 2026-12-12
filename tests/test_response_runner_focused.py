@@ -46,6 +46,7 @@ from mindroom.bot_runtime_view import BotRuntimeState
 from mindroom.cancellation import _SYNC_RESTART_CANCEL_MSG, current_task_is_process_shutdown, request_task_cancel
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, TeamConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.cold_cache import ColdCacheConfig
 from mindroom.config.judgment import LLMJudgmentConfig, TypeSafeJudgmentConfig
@@ -183,6 +184,8 @@ from mindroom.tool_system.events import (
 )
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
 from mindroom.tool_system.output_files import ToolOutputFilePolicy
+from mindroom.tool_system.plugins import publish_plugins
+from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.toolkits import adapt_callable
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -206,6 +209,7 @@ from tests.bot_helpers import unique_room_send_responses
 from tests.delegation_helpers import turn_tool_context
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
 from tests.matrix_state_helpers import make_room_get_state_mock, save_matrix_state
+from tests.memory_plugin_support import memory_provider, memory_turn, note_state
 from tests.reply_span_helpers import paused_for_approval, response_span
 from tests.reply_turn_helpers import runner_for
 from tests.response_runner_helpers import (
@@ -4034,6 +4038,7 @@ async def _resumed_streamable_approval(
     )
     continuation = approval_continuation(
         approval_id="approval-streamed",
+        memory_prompt="original request",
         entity_kind=entity_kind,
         show_tool_calls=True,
         runtime_model_name="default",
@@ -4096,6 +4101,60 @@ async def test_approval_continuation_streams_into_its_reply_only_for_streaming_r
     assert ending == Completed()
     progress_edits = [(STREAM_STATUS_STREAMING, body)] if requester_online else []
     assert _approval_reply_edits(runner.locked.client()) == [*progress_edits, (STREAM_STATUS_COMPLETED, body)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recovered", [False, True])
+async def test_approval_memory_uses_live_bot_reader_even_for_recovered_final(
+    tmp_path: Path,
+    *,
+    recovered: bool,
+) -> None:
+    """A frozen answer has no resumed tool context, but the same post-response memory handoff."""
+    bot = _bot(tmp_path)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    target = _target(thread_id="$thread", reply_to_event_id="$source")
+    async with memory_turn(tmp_path, stores_conversations=True) as turn:
+        publish_plugins(turn.plugins.generation)
+        bot.config.plugins = turn.config.plugins
+        bot.config.memory.backend = "plugin:notes"
+        provider = memory_provider(turn.plugins)
+        with tool_runtime_context(None), patch("mindroom.reply_turn.request.typing_indicator", _noop_typing):
+            async with _resumed_streamable_approval(bot, requester_online=False) as claimed:
+                if recovered:
+                    store = runner.deps.replies.store
+                    await freeze_resume_final(store, claimed, text="done", payload={"body": "done"})
+                    assert await store.claim_matrix_delivery(delivery_id="$source", stage=DeliveryStage.FINAL)
+                    await store.acknowledge_matrix_delivery(
+                        delivery_id="$source",
+                        stage=DeliveryStage.FINAL,
+                        event_id="$final",
+                        delivered_projections=(),
+                    )
+                    with patch.object(runner.deps.tool_runtime, "build_turn_context") as build:
+                        assert await runner.approvals._finalize_frozen_final(claimed, target=target)
+                    build.assert_not_called()
+                else:
+                    with patch.object(
+                        type(runner.approvals._approval_execution),
+                        "continue_run",
+                        return_value=CompletedApprovalRun(response_text="done", metadata_content={}),
+                    ) as resume:
+                        assert (
+                            await runner.approvals._run_claimed_approval_lifecycle(claimed, target=target)
+                            == Completed()
+                        )
+                    assert resume.await_args.kwargs["tool_context"].hooks.room_state_events_querier is not None
+                await asyncio.sleep(0)
+        [(action, ctx, _)] = provider.calls
+        assert action == "store"
+        assert ctx.team_name is None
+        assert ctx.execution_identity == claimed.execution_identity
+        client = runner.locked.client()
+        client.room_get_state.return_value = note_state("after resume")
+        state = await ctx.query_room_state_events(ctx.room_id, "notes")
+        assert state[""].content["note"] == "after resume"
+        client.room_get_state.assert_awaited_with(claimed.room_id)
 
 
 @pytest.mark.asyncio
@@ -9167,6 +9226,47 @@ async def test_only_a_completed_response_counts_toward_its_skill_review(succeede
     assert calls == (["run-1"] if succeeded else [])
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tightened", [False, True])
+async def test_queued_mixed_team_memory_keeps_mem0_but_rechecks_live_policy(*, tightened: bool) -> None:
+    """Changing the live destination cannot redirect a queued save or authorize the pinned extractor."""
+    config = Config(
+        agents={
+            "a": AgentConfig(display_name="A", memory_backend="file"),
+            "b": AgentConfig(display_name="B", memory_backend="none"),
+        },
+    )
+    locked = LockedTurns(MagicMock())
+    locked.deps.runtime.config = config
+    queue = locked.memory_persistence(
+        config=config,
+        plugins=MagicMock(),
+        room_state_events_querier=None,
+        agent_name=["a", "b"],
+        session_id="session",
+        execution_identity=MagicMock(),
+        prompt="remember",
+        thread_history=(),
+        user_id=None,
+        hook_source=None,
+        origin=message_origin(),
+    )
+    assert queue is not None
+    with patch("mindroom.reply_turn.locked_turn.store_conversation_memory") as save:
+        queue()
+        live = config.model_copy(deep=True)
+        live.agents["b"].memory_backend = "file"
+        if tightened:
+            live.ai_policy = AIPolicyConfig(default=[], purposes={})
+        locked.deps.runtime.config = live
+        await asyncio.sleep(0)
+        if tightened:
+            save.assert_not_awaited()
+        else:
+            save.assert_awaited_once()
+            assert save.await_args.args[3] is config
+
+
 @pytest.mark.parametrize(
     ("hook_source", "flushed"),
     [
@@ -9184,6 +9284,9 @@ def test_an_automation_turn_is_not_queued_for_memory(hook_source: str | None, fl
     )
 
     queue = locked.memory_persistence(
+        config=locked.deps.runtime.config,
+        plugins=MagicMock(),
+        room_state_events_querier=None,
         agent_name="mind",
         session_id="session",
         execution_identity=MagicMock(),
@@ -9209,6 +9312,9 @@ def test_only_ordinary_turns_queue_team_or_mem0_memory(backend: str, *, no_tools
     )
 
     queue = locked.memory_persistence(
+        config=locked.deps.runtime.config,
+        plugins=MagicMock(),
+        room_state_events_querier=None,
         agent_name=["mind"] if team else "mind",
         session_id="session",
         execution_identity=MagicMock(),
@@ -9385,7 +9491,6 @@ async def test_approval_resume_restores_vetted_cross_room_fork_parent_scopes_for
 ) -> None:
     """Resumed approval turns rebuild fork_parent_scopes so vetted parent images stay viewable and unvetted ones fail."""
     from mindroom.custom_tools.attachments import AttachmentTools  # noqa: PLC0415
-    from mindroom.tool_system.runtime_context import tool_runtime_context  # noqa: PLC0415
     from mindroom.tool_system.tool_function import ToolValue  # noqa: PLC0415
     from tests.agent_tool_helpers import toolkit_offers  # noqa: PLC0415
 
@@ -9515,7 +9620,6 @@ async def test_approval_resume_filters_foreign_parent_pdf_attachment_when_reauth
 ) -> None:
     """Approval resume filters foreign parent PDF IDs on denial or refresh failure while keeping same-room attachments."""
     from mindroom.custom_tools.attachments import AttachmentTools  # noqa: PLC0415
-    from mindroom.tool_system.runtime_context import tool_runtime_context  # noqa: PLC0415
     from tests.agent_tool_helpers import toolkit_offers  # noqa: PLC0415
 
     bot = _bot(tmp_path)

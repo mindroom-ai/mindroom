@@ -33,6 +33,7 @@ from mindroom.config.calls import LiveCustomVoice
 from mindroom.contacts.store import contact_room_ids, is_contact_room
 from mindroom.custom_tools.attachment_helpers import room_access_allowed
 from mindroom.entity_resolution import configured_call_agent_name_for_room
+from mindroom.hooks.state import build_hook_room_state_events_querier
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import send_room_event_result
 from mindroom.matrix.event_types import (
@@ -97,6 +98,7 @@ from mindroom.timing import elapsed_ms_between
 from mindroom.token_counting.counts import count
 from mindroom.token_counting.families import load_o200k, openai_model_counter
 from mindroom.tool_system.dependencies import ensure_optional_deps, optional_dependency_environment
+from mindroom.tool_system.plugins import config_plugins
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
@@ -111,6 +113,7 @@ if TYPE_CHECKING:
     from mindroom.matrix_rtc.call_session import VoiceBridgeLike
     from mindroom.matrix_rtc.voice_agent import CallVoiceAgentOptions
     from mindroom.matrix_rtc.ws_bridge import WebSocketVoiceBridge
+    from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.runtime_context import ToolRuntimeContext, ToolRuntimeSupport
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -312,6 +315,7 @@ class _PreparedCallAgent:
     options: CallVoiceAgentOptions
     transcript: CallTranscript
     config: Config
+    plugins: ConfigPlugins
     execution_identity: ToolExecutionIdentity
     origin_context: CallOriginContext | None
     close_tooling: Callable[[], Awaitable[None]] | None
@@ -729,6 +733,8 @@ class CallManager:
                 context = self._call_room_context(room_id, requester_id, thread_id)
                 if context is None:
                     raise CallUnavailableError
+                config = self._config
+                plugins = config_plugins(config, self._runtime_paths)
                 async with asyncio.timeout(_ORIGIN_RESOLUTION_TIMEOUT_S):
                     if not await self._recheck_direct_member(requester_id, room_id):
                         raise CallUnauthorizedError
@@ -738,6 +744,8 @@ class CallManager:
                 call.prepared = await self._materialize_call_agent(
                     room,
                     call.logical,
+                    config=config,
+                    plugins=plugins,
                     backend=backend,
                     call_config=call.profile,
                     origin_context=origin,
@@ -1687,6 +1695,8 @@ class CallManager:
     ) -> _PreparedCallAgent:
         """Resolve the call's origin and materialize its voice agent, while its session joins the call's media."""
         room_id = room.room_id
+        config = self._config
+        plugins = config_plugins(config, self._runtime_paths)
         # The origin only enriches the call; a slow or broken one must never block it.
         origin_context = None
         try:
@@ -1709,6 +1719,8 @@ class CallManager:
         return await self._materialize_call_agent(
             room,
             logical_call,
+            config=config,
+            plugins=plugins,
             backend=backend,
             call_config=call_config,
             origin_context=origin_context,
@@ -1726,6 +1738,8 @@ class CallManager:
         room: nio.MatrixRoom,
         logical_call: _LogicalCallState,
         *,
+        config: Config,
+        plugins: ConfigPlugins,
         backend: ResolvedVoiceBackend,
         call_config: CallProfile,
         origin_context: CallOriginContext | None,
@@ -1745,7 +1759,6 @@ class CallManager:
                 set_speaking_rate=set_speaking_rate,
                 initial_speaking_rate=_effective_starting_speaking_rate(call_config, logical_call),
             )
-            config = self._config
             transcript = CallTranscript.start(
                 agent_name=self._agent_name,
                 config=config,
@@ -1781,6 +1794,7 @@ class CallManager:
             options=options,
             transcript=transcript,
             config=config,
+            plugins=plugins,
             execution_identity=tooling.execution_identity,
             origin_context=origin_context,
             close_tooling=tooling.close,
@@ -2073,6 +2087,8 @@ class CallManager:
         with call_helper_usage(agent.execution_identity, config=agent.config, runtime_paths=self._runtime_paths):
             await transcript.finalize(
                 config=agent.config,
+                plugins=agent.plugins,
+                room_state_events_querier=build_hook_room_state_events_querier(self._client),
                 runtime_paths=self._runtime_paths,
                 policy_config_provider=self._policy_config_provider or (lambda: self._config),
             )

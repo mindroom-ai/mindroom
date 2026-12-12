@@ -2098,7 +2098,10 @@ class TestAgentBot(AgentBotTestBase):
         assert turn.thread_history[2].body == "Existing agent reply"
 
         assert len(stored_calls) == 1
-        store_args, _ = stored_calls[0]
+        store_args, store_kwargs = stored_calls[0]
+        assert store_kwargs["team_name"] is None
+        assert store_kwargs["source"].room_state_events_querier is not None
+        assert store_args[3] is config
         assert store_args[0] == "What time is it?"
         assert store_args[5] == thread_history
         assert store_args[6] == "@alice:localhost"

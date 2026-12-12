@@ -142,6 +142,7 @@ from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.teams.resume import continue_paused_team_run, hydrate_team_member_runs
 from mindroom.teams.spec import TeamMode
 from mindroom.tool_system.events import body_without_tool_markers
+from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
 
 if TYPE_CHECKING:
@@ -1262,14 +1263,22 @@ class ApprovalContinuationRunner:
 
     def _approval_memory_persistence(self, continuation: ApprovalContinuation) -> Callable[[], None] | None:
         """Return the normal memory handoff for a completed continuation."""
+        config = self.deps.runtime.config
         if continuation.entity_kind == "agent":
             agent_name: str | list[str] = continuation.entity_name
-        elif continuation.entity_name in self.deps.runtime.config.teams:
+            team_name = None
+        elif continuation.entity_name in config.teams:
             agent_name = list(continuation.team_member_names)
+            team_name = continuation.entity_name
         else:
             return None
+        # Recovery of an acknowledged FINAL runs no tools, so bind the bot's reader here too.
         return self.locked.memory_persistence(
             agent_name=agent_name,
+            team_name=team_name,
+            config=config,
+            plugins=config_plugins(config, self.deps.runtime_paths),
+            room_state_events_querier=self.deps.tool_runtime.hook_context.bindings().room_state_events_querier,
             session_id=continuation.session_id,
             execution_identity=continuation.execution_identity,
             prompt=(

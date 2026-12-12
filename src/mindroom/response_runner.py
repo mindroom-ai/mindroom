@@ -2311,6 +2311,10 @@ class ResponseRunner:
         queue_memory_persistence = (
             self.locked.memory_persistence(
                 agent_name=agent_names,
+                team_name=configured_team_name,
+                config=runtime.tool_context.config,
+                plugins=runtime.tool_context.plugins,
+                room_state_events_querier=runtime.tool_context.hooks.room_state_events_querier,
                 session_id=target.session_id,
                 execution_identity=execution_identity,
                 prompt=memory_prompt,
@@ -2976,6 +2980,10 @@ class ResponseRunner:
             if request.contact is not None
             else self.locked.memory_persistence(
                 agent_name=self.deps.agent_name,
+                team_name=None,
+                config=runtime.tool_context.config,
+                plugins=runtime.tool_context.plugins,
+                room_state_events_querier=runtime.tool_context.hooks.room_state_events_querier,
                 session_id=session_id,
                 execution_identity=execution_identity,
                 prompt=memory_prompt,

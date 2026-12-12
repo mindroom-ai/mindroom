@@ -27,6 +27,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import ResponseSources
 from mindroom.routing_judgment import ResponderSelection
+from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_origin import TurnIntent
 from tests.access_schema_support import with_current_room_member_access
@@ -308,8 +309,8 @@ async def _team_memory_saves(
                 team_mode="coordinate",
             )
 
-    if scheduled_tasks:
-        await asyncio.gather(*scheduled_tasks)
+        if scheduled_tasks:
+            await asyncio.gather(*scheduled_tasks)
     return store_calls
 
 
@@ -327,6 +328,8 @@ async def test_completed_team_reply_saves_the_conversation_to_its_team_memory(
     assert args[0] == "@team remember this"
     assert args[1] == ["a1", "a2"]
     assert [message.body for message in args[5]] == ["Earlier note"]
+    assert kwargs["team_name"] == "t1"
+    assert kwargs["source"].room_state_events_querier is not None
     assert kwargs["execution_identity"].requester_id == "@user:localhost"
 
 
@@ -384,7 +387,13 @@ async def test_team_reply_resumed_after_approval_saves_the_conversation(
         queue()
         await asyncio.sleep(0)
 
-    [(args, _kwargs)] = store_calls
+    [(args, kwargs)] = store_calls
+    assert kwargs["team_name"] == "t1"
+    assert kwargs["source"].plugins is config_plugins(config, runtime_paths)
+    assert kwargs["source"].room_state_events_querier is not None
+    assert (
+        bot._response_runner.approvals._approval_memory_persistence(replace(continuation, entity_name="gone")) is None
+    )
     assert args[:3] == ("@team remember this", ["a1", "a2"], "session-1")
 
 
@@ -581,8 +590,8 @@ async def test_team_does_not_respond_to_different_domain_mention(config_with_tea
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("backend", "saves"), [("mem0", 1), ("file", 0)])
-async def test_agent_reply_saves_its_conversation_only_with_mem0(
+@pytest.mark.parametrize(("backend", "saves"), [("mem0", 1), ("file", 0), ("none", 0)])
+async def test_only_mem0_built_in_agent_saves_each_conversation(
     config_with_team: Config,
     tmp_path: Path,
     backend: str,
@@ -610,6 +619,9 @@ async def test_agent_reply_saves_its_conversation_only_with_mem0(
     )
     store = AsyncMock()
     queue = bot._response_runner.locked.memory_persistence(
+        config=config,
+        plugins=config_plugins(config, runtime_paths),
+        room_state_events_querier=None,
         agent_name="a1",
         session_id="session-1",
         execution_identity=identity,
@@ -658,6 +670,9 @@ async def test_job_follow_up_hands_no_prompt_to_memory(
 
     def memory_persistence(agent_name: str | list[str]) -> Callable[[], None] | None:
         return bot._response_runner.locked.memory_persistence(
+            config=config,
+            plugins=config_plugins(config, runtime_paths),
+            room_state_events_querier=None,
             agent_name=agent_name,
             session_id="session-1",
             execution_identity=identity,

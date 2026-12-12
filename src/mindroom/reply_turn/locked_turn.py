@@ -14,13 +14,14 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from mindroom import reply_lifecycle as rl
+from mindroom.ai_policy import entity_ai_policy_scope, is_mem0_extraction_allowed
 from mindroom.ai_run_metadata import model_payload
 from mindroom.ai_runtime import bind_mid_turn_conversation_context
 from mindroom.automations.steps import is_automation_hook_source
 from mindroom.background_tasks import create_background_task
 from mindroom.cancellation import classify_cancel_source, current_task_is_process_shutdown
 from mindroom.config.judgment_resolution import mid_turn
-from mindroom.config.resolution import memory_backend
+from mindroom.config.resolution import memory_backend, team_memory_backend
 from mindroom.contacts.turns import contact_room
 from mindroom.conversation_resolver import read_fresh_thread_history
 from mindroom.conversation_state_writer import session_started_on_creation
@@ -42,7 +43,8 @@ from mindroom.final_delivery import (
 )
 from mindroom.judgment.conversation import conversation_context_before_sources
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
-from mindroom.memory.functions import store_conversation_memory
+from mindroom.memory.contracts import MemoryAccessDeniedError, MemoryBackendUnavailableError
+from mindroom.memory.functions import MemorySource, memory_capabilities, store_conversation_memory
 from mindroom.providers.login_notices import (
     connections_model_accounts_url,
     disconnected_notice_sent,
@@ -80,6 +82,7 @@ if TYPE_CHECKING:
     import structlog
 
     from mindroom.bot_runtime_view import BotRuntimeView
+    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.conversation_resolver import ConversationResolver
     from mindroom.conversation_state_writer import ConversationStateWriter, ReplySession
@@ -87,6 +90,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal.approval_store import ApprovalStore
     from mindroom.final_delivery import TurnEnd
     from mindroom.history.types import HistoryScope
+    from mindroom.hooks.types import HookRoomStateEventsQuerier
     from mindroom.judgment.state import JudgmentMessage
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.knowledge.utils import KnowledgeAccessSupport
@@ -98,6 +102,7 @@ if TYPE_CHECKING:
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_payload_preparation import ResponsePayloadPreparer
     from mindroom.run_telemetry import TurnTelemetry
+    from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.runtime_context import ToolRuntimeSupport
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.turn_origin import TurnOrigin
@@ -268,6 +273,10 @@ class LockedTurns:
         self,
         *,
         agent_name: str | list[str],
+        config: Config,
+        plugins: ConfigPlugins,
+        room_state_events_querier: HookRoomStateEventsQuerier | None,
+        team_name: str | None = None,
         session_id: str,
         execution_identity: ToolExecutionIdentity,
         prompt: str,
@@ -276,7 +285,7 @@ class LockedTurns:
         hook_source: str | None,
         origin: TurnOrigin,
     ) -> Callable[[], None] | None:
-        """Build the completed-turn Mem0 or team memory handoff, or None for a turn whose prompt is not memory."""
+        """Build the completed-turn memory handoff, or None for a turn whose prompt is not memory."""
         # Drafts and automated maintenance are not memory; a job follow-up prompt is an instruction to collect results.
         if (
             origin.restrictions.no_tools
@@ -284,23 +293,51 @@ class LockedTurns:
             or origin.intent is TurnIntent.JOB_FOLLOW_UP
         ):
             return None
-        # A file-memory agent's conversation is saved by auto-flush from stored sessions; a team's goes to its shared
-        # memory.
-        if isinstance(agent_name, str) and memory_backend(self.deps.runtime.config, agent_name) != "mem0":
+        selector = (
+            memory_backend(config, agent_name)
+            if isinstance(agent_name, str)
+            else team_memory_backend(config, agent_name, team_name=team_name)
+        )
+        # Solo file memory uses auto-flush; teams write to their shared memory here.
+        if selector == "none" or (selector == "file" and isinstance(agent_name, str)):
             return None
+
+        def report_failure() -> None:
+            self.deps.logger.warning("memory_persistence_failed", selector=selector, operation="store_conversation")
+
+        try:
+            capabilities = memory_capabilities(agent_name, config, self.deps.runtime_paths, plugins=plugins)
+        except (MemoryAccessDeniedError, MemoryBackendUnavailableError):
+            report_failure()
+            return None
+        if not capabilities.stores_conversations:
+            return None
+
+        async def save() -> None:
+            # Pin the turn's destination, not permission to send data to it.
+            live = self.deps.runtime.config
+            with entity_ai_policy_scope(live, agent_name):
+                if selector == "mem0" and not is_mem0_extraction_allowed(config, live):
+                    return
+                try:
+                    await store_conversation_memory(
+                        prompt,
+                        agent_name,
+                        session_id,
+                        config,
+                        self.deps.runtime_paths,
+                        thread_history,
+                        user_id,
+                        execution_identity=execution_identity,
+                        team_name=team_name,
+                        source=MemorySource(plugins, room_state_events_querier),
+                    )
+                except (MemoryAccessDeniedError, MemoryBackendUnavailableError):
+                    report_failure()
 
         def queue() -> None:
             create_background_task(
-                store_conversation_memory(
-                    prompt,
-                    agent_name,
-                    session_id,
-                    self.deps.runtime.config,
-                    self.deps.runtime_paths,
-                    thread_history,
-                    user_id,
-                    execution_identity=execution_identity,
-                ),
+                save(),
                 name=f"memory_save_{agent_name if isinstance(agent_name, str) else 'team'}_{session_id}",
                 owner=self.deps.runtime,
             )

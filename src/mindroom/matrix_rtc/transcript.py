@@ -29,10 +29,11 @@ from mindroom.ai_policy import (
 from mindroom.config.resolution import memory_backend as agent_memory_backend
 from mindroom.logging_config import get_logger
 from mindroom.matrix_rtc.spoken_turns import spoken_continuation
-from mindroom.memory.functions import add_agent_memory
+from mindroom.memory.functions import MemorySource, add_agent_memory
 from mindroom.memory.prompting import redact_memory_text
 from mindroom.path_confinement import open_directory_within_root, open_regular_file_at, read_regular_file_within_root
 from mindroom.runtime_resolution import resolve_agent_runtime
+from mindroom.tool_system.plugins import config_plugins
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -41,6 +42,8 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.hooks.types import HookRoomStateEventsQuerier
+    from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = ["CallTranscript"]
@@ -282,6 +285,8 @@ class CallTranscript:
         config: Config,
         runtime_paths: RuntimePaths,
         policy_config_provider: Callable[[], Config] | None = None,
+        plugins: ConfigPlugins | None = None,
+        room_state_events_querier: HookRoomStateEventsQuerier | None = None,
     ) -> None:
         """Flush remaining turns and store a memory reference, unless disabled or Mem0 extraction is refused."""
         duration_minutes = max(1, round(self.elapsed_seconds() / 60))
@@ -334,6 +339,7 @@ class CallTranscript:
                     runtime_paths,
                     metadata={"source": "matrix_rtc_call", "transcript_path": transcript_path},
                     execution_identity=self.execution_identity,
+                    source=MemorySource(plugins or config_plugins(config, runtime_paths), room_state_events_querier),
                 )
-        except Exception as error:
-            logger.warning("call_memory_reference_failed", agent=self.agent_name, error=str(error))
+        except Exception:
+            logger.warning("call_memory_reference_failed", selector=memory_backend, operation="add")

@@ -6,7 +6,7 @@ import asyncio
 import json
 from dataclasses import replace
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, call, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import nio
 import pytest
@@ -20,11 +20,12 @@ from mindroom.config.worker_projection import worker_config_data
 from mindroom.headless import HeadlessConfigError, run_turn
 from mindroom.hooks.state import chain_hook_room_state_events_queriers
 from mindroom.memory import functions as memory
-from mindroom.memory.contracts import MemoryBackendUnavailableError
+from mindroom.memory.contracts import MemoryAccessDeniedError, MemoryBackendUnavailableError
 from mindroom.memory.entrypoint_snapshots import ConversationRef
 from mindroom.memory.runtime import bind_memory, retire_memory
 from mindroom.memory.shared import MemoryEntrypointContext
 from mindroom.plugin_check import check_plugin
+from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.tool_system import plugins as plugins_module
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.context_scope import detached_requester_context
@@ -51,12 +52,16 @@ from tests.memory_plugin_support import (
 )
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.support.config_reload import initialize_from_config_file
+from tests.support.turn_inputs import message_origin
 from tests.test_headless_mcp_minimal import _config
 from tests.test_plugin_lifecycle import _apply_config_change
 from tests.test_plugins import _bump_mtime
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
+
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 
 @pytest.mark.parametrize("case", ["missing", "disabled", "no_module", "renamed", "future"])
@@ -658,3 +663,105 @@ async def test_no_rebind_on_removal_shutdown_other_paths_or_detached_views(tmp_p
             assert not memory_provider(fresh, "other" if case == "removed" else "notes").calls
         finally:
             await retire_memory(fresh.generation)
+
+
+def _plugin_handoff(locked: LockedTurns, turn: ToolRuntimeContext, *, team: bool) -> Callable[[], None] | None:
+    return locked.memory_persistence(
+        agent_name=["helper", "general"] if team else "general",
+        team_name="research" if team else None,
+        config=turn.config,
+        plugins=turn.plugins,
+        room_state_events_querier=turn.hooks.room_state_events_querier,
+        session_id="original-session",
+        execution_identity=turn.execution_identity,
+        prompt="private prompt",
+        thread_history=(),
+        user_id="@original:test",
+        hook_source=None,
+        origin=message_origin(),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("team", [False, True])
+@pytest.mark.parametrize("removed", [False, True])
+async def test_completed_plugin_turn_keeps_origin_across_reload(tmp_path: Path, *, team: bool, removed: bool) -> None:
+    """Both scheduling and the owned task resolve only the original selector across a full reload."""
+    async with memory_turn(tmp_path, stores_conversations=True) as turn:
+        paths = turn.runtime_paths
+        publish_plugins(turn.plugins.generation)
+        locked = LockedTurns(MagicMock(runtime_paths=paths))
+        locked.deps.runtime.config = turn.config
+        queue = _plugin_handoff(locked, turn, team=team)
+        assert queue is not None
+        with patch("mindroom.reply_turn.locked_turn.create_background_task") as schedule:
+            queue()
+        pending = schedule.call_args.args[0]
+        live = turn.config.model_copy(deep=True)
+        live.memory.backend = "plugin:other"
+        if not removed:
+            live.agents["other"].memory_backend = "plugin:notes"
+        live.plugins[0].settings["version"] = 2
+        fresh = await bind_memory(live, ConfigPlugins.of(prepare_plugins(live, paths), live, paths))
+        try:
+            locked.deps.runtime.config = live
+            publish_plugins(fresh.generation)
+            await retire_memory(turn.plugins.generation)
+            with (
+                tool_runtime_context(None),
+                patch.object(turn.client, "room_get_state", return_value=note_state("after delivery")),
+            ):
+                await pending
+                assert not memory_provider(fresh, "other").calls
+                warning = locked.deps.logger.warning
+                if removed:
+                    failure = call("memory_persistence_failed", selector="plugin:notes", operation="store_conversation")
+                    assert warning.call_args_list == [failure]
+                    assert _plugin_handoff(locked, turn, team=team) is None
+                    assert warning.call_args_list == [failure, failure]
+                    return
+                assert _plugin_handoff(locked, turn, team=team) is not None
+                warning.assert_not_called()
+                [(action, ctx, _)] = memory_provider(fresh).calls
+                assert action == "store"
+                assert ctx.config is turn.config
+                assert ctx.execution_identity == turn.execution_identity
+                assert ctx.team_name == ("research" if team else None)
+                assert ctx.caller == (("general", "helper") if team else "general")
+                assert (ctx.session_id, ctx.requester_id) == ("original-session", "@original:test")
+                state = await ctx.query_room_state_events(ctx.room_id, "notes")
+                assert state[""].content["note"] == "after delivery"
+        finally:
+            await retire_memory(fresh.generation)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["disabled", "refused", "cancelled"])
+async def test_plugin_conversation_save_gates_and_failures(tmp_path: Path, case: str) -> None:
+    """A refusal is recorded once without a retry; cancellation is not a refusal."""
+    async with memory_turn(tmp_path, stores_conversations=case != "disabled") as turn:
+        locked = LockedTurns(MagicMock(runtime_paths=turn.runtime_paths))
+        locked.deps.runtime.config = turn.config
+        queue = _plugin_handoff(locked, turn, team=True)
+        if case == "disabled":
+            assert queue is None
+            return
+        assert queue is not None
+        with patch("mindroom.reply_turn.locked_turn.create_background_task") as schedule:
+            queue()
+        pending = schedule.call_args.args[0]
+        provider = memory_provider(turn.plugins)
+        if case == "cancelled":
+            provider.failure = asyncio.CancelledError()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+            locked.deps.logger.warning.assert_not_called()
+        else:
+            provider.failure = MemoryAccessDeniedError()
+            await pending
+            locked.deps.logger.warning.assert_called_once_with(
+                "memory_persistence_failed",
+                selector="plugin:notes",
+                operation="store_conversation",
+            )
+        assert len(provider.calls) == 1
