@@ -29,6 +29,7 @@ from mindroom.room_files.models import (
     EntryInfo,
     EntryNotFoundError,
     FileTooLargeError,
+    InvalidContentError,
     InvalidMimeTypeError,
     InvalidMoveError,
     InvalidPathError,
@@ -50,6 +51,27 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
     from types import EllipsisType
+
+__all__ = [
+    "create_file",
+    "create_folder",
+    "decode_content",
+    "get_entry",
+    "get_room_quota",
+    "list_entries",
+    "list_trash",
+    "list_versions",
+    "move_entry",
+    "open_file_blob",
+    "purge_trash",
+    "read_file_bytes",
+    "resolve_path",
+    "restore_trash",
+    "restore_version",
+    "trash_entry",
+    "update_file",
+    "write_file_at_path",
+]
 
 _UNSET = ...
 _MEDIA_NAME = r"[A-Za-z0-9][A-Za-z0-9!#$&.^_+-]{0,126}"
@@ -410,6 +432,17 @@ def create_folder(storage_root: Path, access: RoomAccess, *, name: str, parent_i
     require_write_permission(access)
     with _tree(storage_root, access.room_id, write=True) as tree:
         return tree.info(_create(tree, access, name, parent_id))
+
+
+def decode_content(content: str, encoding: Literal["utf-8", "base64"]) -> bytes:
+    """Decode and check the inline upload limit."""
+    try:
+        payload = content.encode() if encoding == "utf-8" else base64.b64decode(content, validate=True)
+    except ValueError:
+        raise InvalidContentError from None
+    if len(payload) > MAX_INLINE_BYTES:
+        raise FileTooLargeError(inline=True)
+    return payload
 
 
 def _insert_version(

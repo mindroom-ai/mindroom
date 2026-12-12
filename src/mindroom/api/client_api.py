@@ -59,7 +59,7 @@ CLIENT_API_ROUTERS = (
 )
 
 
-DIRECT_HTTP_ONLY_ENDPOINTS = WORKSPACE_FILES_DIRECT_HTTP_ONLY_ENDPOINTS | ROOM_FILES_DIRECT_HTTP_ONLY_ENDPOINTS
+_DIRECT_HTTP_ONLY_ENDPOINTS = WORKSPACE_FILES_DIRECT_HTTP_ONLY_ENDPOINTS | ROOM_FILES_DIRECT_HTTP_ONLY_ENDPOINTS
 
 _MATRIX_PLUGIN_AUTH = (require_client_user, require_room_member, require_room_reader, require_room_messenger)
 
@@ -106,7 +106,7 @@ def _include_http_only_routes(target_app: FastAPI, router: APIRouter) -> None:
     for route in iter_route_contexts(included.routes):
         original = route.original_route
         if not isinstance(original, Route) or any(
-            route.endpoint is endpoint for endpoint in DIRECT_HTTP_ONLY_ENDPOINTS
+            route.endpoint is endpoint for endpoint in _DIRECT_HTTP_ONLY_ENDPOINTS
         ):
             continue
         assert route.path is not None

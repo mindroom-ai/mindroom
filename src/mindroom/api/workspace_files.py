@@ -40,9 +40,11 @@ if TYPE_CHECKING:
 __all__ = [
     "DIRECT_HTTP_ONLY_ENDPOINTS",
     "OpenWorkspace",
+    "RawResponse",
     "RawTicket",
     "create_raw_ticket",
     "delete",
+    "file_io",
     "follow_changes",
     "list_folder",
     "list_workspaces",
@@ -169,7 +171,8 @@ async def read_file(room: _Room, agent_user_id: str, path: str) -> operations.Fi
     return await asyncio.to_thread(operations.read_file, workspace.root, path)
 
 
-async def _file_io[T](call: Callable[..., T], *args: object, discard: Callable[[T], None] | None = None) -> T:
+async def file_io[T](call: Callable[..., T], *args: object, discard: Callable[[T], None] | None = None) -> T:
+    """Run a raw file operation without leaving its descriptor in use on cancellation."""
     # A cancelled await cannot stop the thread. Wait for it before closing an fd it uses, or discard the fd it opened.
     task = asyncio.create_task(asyncio.to_thread(call, *args))
     try:
@@ -189,7 +192,7 @@ async def _open_raw(
     root: Path,
     path: str,
 ) -> operations.OpenedRawFile:
-    return await _file_io(open_file, root, path, discard=lambda opened: os.close(opened.fd))
+    return await file_io(open_file, root, path, discard=lambda opened: os.close(opened.fd))
 
 
 def _raw_root_id(root: Path) -> str:
@@ -225,13 +228,13 @@ async def create_raw_ticket(
 
 
 async def _raw_chunks(fd: int, offset: int, length: int) -> AsyncIterator[bytes]:
-    while length and (chunk := await _file_io(os.pread, fd, min(length, 65536), offset)):
+    while length and (chunk := await file_io(os.pread, fd, min(length, 65536), offset)):
         yield chunk
         offset += len(chunk)
         length -= len(chunk)
 
 
-class _RawResponse(StreamingResponse):
+class RawResponse(StreamingResponse):
     """Own the descriptor even if sending stops before the body iterator starts."""
 
     def __init__(self, fd: int, start: int, length: int, status_code: int, headers: dict[str, str]) -> None:
@@ -239,6 +242,7 @@ class _RawResponse(StreamingResponse):
         self._fd = fd
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Stream the response and release its descriptor even if sending fails."""
         try:
             await super().__call__(scope, receive, send)
         finally:
@@ -282,14 +286,14 @@ async def read_raw_file(request: Request, room_id: str, agent_user_id: str, tick
                 start, end, status = byte_range.start, byte_range.end, 206
                 headers["Content-Range"] = f"bytes {start}-{end}/{opened.size}"
         length = end - start + 1
-        head = await _file_io(os.pread, opened.fd, 4096, 0)
+        head = await file_io(os.pread, opened.fd, 4096, 0)
         media_type, disposition = raw.sniff_safe_media(opened.name, head)
         headers["Content-Type"] = media_type
         headers["Content-Disposition"] = raw.content_disposition(disposition, opened.name)
         headers["Content-Length"] = str(length)
         if request.method == "HEAD" or length == 0:
             return Response(status_code=status, headers=headers)
-        response = _RawResponse(opened.fd, start, length, status, headers)
+        response = RawResponse(opened.fd, start, length, status, headers)
         streaming = True
         return response
     finally:

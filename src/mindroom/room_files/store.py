@@ -25,6 +25,20 @@ from mindroom.sqlite_utils import begun, ensure_delete_journal
 if TYPE_CHECKING:
     from collections.abc import Generator, Iterable, Iterator
 
+__all__ = [
+    "TRASH_RETENTION_MS",
+    "OrphanSweep",
+    "collect_blobs",
+    "database",
+    "delete_trash_root",
+    "iso_time",
+    "open_blob",
+    "publish_blob",
+    "purge_expired_trash",
+    "storage_unavailable",
+    "timestamp_ms",
+]
+
 _SUBDIR = Path("tracking/room_files")
 _DB_NAME = "index.sqlite3"
 _HOUR_MS = 3600_000

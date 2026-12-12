@@ -22,7 +22,7 @@ from starlette.requests import ClientDisconnect
 from mindroom.api.client_sessions import presented_session
 from mindroom.api.config_lifecycle import bind_current_request_snapshot
 from mindroom.api.room_reads import read_in_room
-from mindroom.api.workspace_files import RawTicket, _file_io, _RawResponse
+from mindroom.api.workspace_files import RawResponse, RawTicket, file_io
 from mindroom.bounded_bytes import ByteLimitExceededError, collect_bounded_bytes
 from mindroom.logging_config import get_logger
 from mindroom.matrix.http_protocol import MAX_MXC_BODY_BYTES
@@ -44,7 +44,6 @@ from mindroom.room_files.models import (
     RoomQuotaInfo,
     TrashedEntryInfo,
     VersionInfo,
-    decode_content,
     utf8_text,
 )
 from mindroom.workspace_files import raw
@@ -59,7 +58,36 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
-__all__ = ["DIRECT_HTTP_ONLY_ENDPOINTS", "room_files_maintenance", "router"]
+__all__ = [
+    "DIRECT_HTTP_ONLY_ENDPOINTS",
+    "EntryPage",
+    "FileContent",
+    "RoomFilesStatus",
+    "TrashPage",
+    "VersionPage",
+    "create_file",
+    "create_folder",
+    "create_raw_ticket",
+    "get_entry",
+    "head_raw_file",
+    "list_entries",
+    "list_trash",
+    "list_versions",
+    "move_entry",
+    "purge_trash",
+    "read_file",
+    "read_raw_file",
+    "resolve_path",
+    "restore_trash",
+    "restore_version",
+    "room_files_maintenance",
+    "room_files_status",
+    "router",
+    "trash_entry",
+    "update_file",
+    "upload_file",
+    "upload_file_version",
+]
 
 _RAW_TICKET_KEY = secrets.token_bytes(32)
 _TICKET_SCOPE = "room-files:v1"
@@ -297,7 +325,7 @@ async def create_file(context: _Write, body: _Create) -> EntryInfo:
         parent_id=body.parent_id,
         name=body.name,
         mime_type=body.mime_type,
-        content_bytes=decode_content(body.content, body.encoding),
+        content_bytes=operations.decode_content(body.content, body.encoding),
     )
 
 
@@ -329,7 +357,7 @@ async def update_file(context: _Write, entry_id: str, body: _Update) -> EntryInf
         entry_id=entry_id,
         expected_etag=body.expected_etag,
         mime_type=body.mime_type,
-        content_bytes=decode_content(body.content, body.encoding),
+        content_bytes=operations.decode_content(body.content, body.encoding),
     )
 
 
@@ -472,7 +500,7 @@ async def _open_blob(
     entry_id: str,
     version_number: int | None,
 ) -> tuple[EntryInfo, VersionInfo, int]:
-    return await _file_io(
+    return await file_io(
         partial(operations.open_file_blob, version_number=version_number),
         context.root,
         context.access.room_id,
@@ -509,7 +537,7 @@ class _RawAccessLostError(Exception):
     """An in-flight stream is no longer authorized to send more bytes."""
 
 
-class _CheckedRawResponse(_RawResponse):
+class _CheckedRawResponse(RawResponse):
     def __init__(
         self,
         fd: int,
@@ -596,7 +624,7 @@ async def _raw_reply(
                 start, end, status = byte_range.start, byte_range.end, 206
                 headers["Content-Range"] = f"bytes {start}-{end}/{size}"
         length = end - start + 1
-        media_type, disposition = raw.sniff_safe_media(entry.name, await _file_io(os.pread, fd, 4096, 0))
+        media_type, disposition = raw.sniff_safe_media(entry.name, await file_io(os.pread, fd, 4096, 0))
         headers.update(
             {
                 "Content-Type": media_type,
@@ -648,7 +676,7 @@ async def room_files_maintenance(get_runtime_paths: Callable[[], RuntimePaths]) 
             purge = partial(store.purge_expired_trash, stop=stop_worker, sweep=sweep)
             while not stop.is_set():
                 try:
-                    await _file_io(purge, get_runtime_paths().storage_root)
+                    await file_io(purge, get_runtime_paths().storage_root)
                 except (RoomFilesError, HTTPException) as error:
                     logger.warning("Room-file maintenance failed", error_type=type(error).__name__)
                 with suppress(TimeoutError):

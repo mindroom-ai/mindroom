@@ -19,6 +19,13 @@ from mindroom.room_files.models import (
 if TYPE_CHECKING:
     from collections.abc import Collection
 
+__all__ = [
+    "authorize_room_access",
+    "encryption_state_unavailable",
+    "require_purge_permission",
+    "require_write_permission",
+]
+
 _AUTH_TYPES = {"m.room.create", "m.room.power_levels", "m.room.encryption"}
 _CREATE_KEY = ("m.room.create", "")
 

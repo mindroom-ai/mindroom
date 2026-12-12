@@ -2,10 +2,46 @@
 
 from __future__ import annotations
 
-import base64
 import unicodedata
 from dataclasses import dataclass
 from typing import Literal
+
+__all__ = [
+    "DEFAULT_PAGE_LIMIT",
+    "MAX_ENTRIES_PER_ROOM",
+    "MAX_FILE_BYTES",
+    "MAX_INLINE_BYTES",
+    "MAX_MIME_TYPE_BYTES",
+    "MAX_NAME_BYTES",
+    "MAX_PAGE_LIMIT",
+    "MAX_PATH_BYTES",
+    "MAX_ROOM_BYTES",
+    "MAX_TREE_DEPTH",
+    "MAX_VERSIONS_PER_FILE",
+    "MODERATOR_POWER_LEVEL",
+    "TRASH_RETENTION_DAYS",
+    "EntryInfo",
+    "EntryNotFoundError",
+    "FileTooLargeError",
+    "InvalidContentError",
+    "InvalidMimeTypeError",
+    "InvalidMoveError",
+    "InvalidPathError",
+    "NameConflictError",
+    "QuotaExceededError",
+    "RoomAccess",
+    "RoomAccessForbiddenError",
+    "RoomAccessUnavailableError",
+    "RoomEncryptedError",
+    "RoomFilesError",
+    "RoomQuotaInfo",
+    "StaleEtagError",
+    "TrashedEntryInfo",
+    "VersionInfo",
+    "normalize_name",
+    "split_virtual_path",
+    "utf8_text",
+]
 
 MAX_FILE_BYTES = 16 * 1024 * 1024
 MAX_INLINE_BYTES = 5 * 1024 * 1024
@@ -237,17 +273,6 @@ def split_virtual_path(path: str) -> tuple[str, ...]:
     if len(parts) > MAX_TREE_DEPTH or len("/".join(parts).encode()) > MAX_PATH_BYTES:
         raise InvalidPathError
     return parts
-
-
-def decode_content(content: str, encoding: Literal["utf-8", "base64"]) -> bytes:
-    """Decode and check the inline upload limit."""
-    try:
-        payload = content.encode() if encoding == "utf-8" else base64.b64decode(content, validate=True)
-    except ValueError:
-        raise InvalidContentError from None
-    if len(payload) > MAX_INLINE_BYTES:
-        raise FileTooLargeError(inline=True)
-    return payload
 
 
 def utf8_text(payload: bytes) -> str | None:

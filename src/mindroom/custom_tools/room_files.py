@@ -22,7 +22,6 @@ from mindroom.room_files.models import (
     RoomAccessForbiddenError,
     RoomAccessUnavailableError,
     RoomFilesError,
-    decode_content,
     split_virtual_path,
     utf8_text,
 )
@@ -172,7 +171,7 @@ class RoomFilesTools(Toolkit):
                 root,
                 access,
                 path=path,
-                content_bytes=decode_content(content, "utf-8"),
+                content_bytes=operations.decode_content(content, "utf-8"),
                 expected_etag=expected_etag,
                 mime_type=mime_type,
                 create_parents=create_parents,
