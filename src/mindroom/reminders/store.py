@@ -1,0 +1,394 @@
+"""SQLite reminders with short, token-fenced transactions off the event loop."""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+from contextlib import closing, nullcontext
+from typing import TYPE_CHECKING, Literal
+from uuid import uuid4
+
+from mindroom.background_tasks import run_blocking_until_complete
+from mindroom.reminders.models import DeliveryError, ReminderRecord, due_at_ms, room_id, user_id, utc_now_ms
+from mindroom.sqlite_utils import begun, enter_wal
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
+
+    from mindroom.constants import RuntimePaths
+    from mindroom.reminders.models import PublicStatus, ReminderCreateRequest, ReminderUpdateRequest
+
+__all__ = [
+    "RETENTION_MS",
+    "QuotaExceededError",
+    "ReminderConflictError",
+    "ReminderNotFoundError",
+    "ReminderStore",
+]
+
+_MAX_ATTEMPTS = 5
+_LEASE_MS = 120_000
+RETENTION_MS = 90 * 86_400_000
+_ACTIVE_LIMIT = 100
+_BUSY_TIMEOUT_MS = 5_000
+_SCHEMA = (
+    """CREATE TABLE reminders (
+        reminder_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, room_id TEXT NOT NULL, event_id TEXT NOT NULL,
+        thread_root_id TEXT, due_at_ms INTEGER NOT NULL, note TEXT CHECK(length(note) <= 500),
+        updated_at_ms INTEGER NOT NULL, next_attempt_at_ms INTEGER NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('pending','delivering','delivered','cancelled','failed')),
+        revision INTEGER NOT NULL DEFAULT 1, attempts INTEGER NOT NULL DEFAULT 0,
+        lease_owner TEXT, lease_token TEXT, lease_expires_at_ms INTEGER,
+        delivery_room_id TEXT, delivery_sender_id TEXT, delivery_device_id TEXT,
+        last_error_code TEXT CHECK(length(last_error_code) <= 32)
+    )""",
+    "CREATE INDEX reminders_by_owner ON reminders (user_id, due_at_ms, reminder_id)",
+    """CREATE INDEX reminders_due ON reminders (next_attempt_at_ms, reminder_id)
+       WHERE status IN ('pending','delivering')""",
+    """CREATE TABLE reminder_dm_rooms (
+        sender_user_id TEXT NOT NULL, user_id TEXT NOT NULL, room_id TEXT NOT NULL, updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (sender_user_id, user_id)
+    )""",
+)
+
+
+class QuotaExceededError(ValueError):
+    """An owner already has the maximum number of active reminders."""
+
+
+class ReminderNotFoundError(LookupError):
+    """A reminder does not exist in this owner's scope."""
+
+
+class ReminderConflictError(ValueError):
+    """The reminder can no longer be updated or cancelled."""
+
+
+def _record(row: sqlite3.Row | None) -> ReminderRecord:
+    assert row is not None
+    return ReminderRecord.model_validate(dict(row))
+
+
+def _open(path: Path) -> sqlite3.Connection:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.parent.chmod(0o700)
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW, 0o600), "rb") as db_file:
+        os.fchmod(db_file.fileno(), 0o600)
+    connection = sqlite3.connect(path, isolation_level=None, timeout=_BUSY_TIMEOUT_MS / 1000)
+    try:
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA synchronous = FULL")
+        if connection.execute("PRAGMA user_version").fetchone()[0] != 1:
+            _migrate(connection)
+    except BaseException:
+        connection.close()
+        raise
+    return connection
+
+
+def _migrate(connection: sqlite3.Connection) -> None:
+    # SQLite keeps its existing journal mode if WAL isn't supported by the VFS.
+    enter_wal(connection, timeout_seconds=_BUSY_TIMEOUT_MS / 1000)
+    with begun(connection, write=True):
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        if version == 1:
+            return  # Another opener migrated the file while we waited for the write lock.
+        if version != 0:
+            msg = "Unsupported reminder database version."
+            raise sqlite3.DatabaseError(msg)
+        for statement in _SCHEMA:
+            connection.execute(statement)
+        connection.execute("PRAGMA user_version = 1")
+
+
+class ReminderStore:
+    """Use a private database shared by the scheduler, client routes and agent tools."""
+
+    def __init__(self, runtime_paths: RuntimePaths, *, clock: Callable[[], int] = utc_now_ms) -> None:
+        self.path = runtime_paths.storage_root / "reminders.sqlite3"
+        self.clock = clock
+
+    async def _run[T](self, op: Callable[[sqlite3.Connection], T], *, write: bool = False) -> T:
+        def run() -> T:
+            with closing(_open(self.path)) as db, begun(db, write=True) if write else nullcontext():
+                return op(db)
+
+        return await run_blocking_until_complete(run)
+
+    async def create(self, owner: str, body: ReminderCreateRequest) -> ReminderRecord:
+        """Create a reminder, counting the owner's active rows in the same write transaction."""
+        user_id(owner)
+
+        def insert(db: sqlite3.Connection) -> ReminderRecord:
+            now = self.clock()
+            due = due_at_ms(body.due_at, now)
+            count = db.execute(
+                "SELECT count(*) FROM reminders WHERE user_id=? AND status IN ('pending','delivering')",
+                (owner,),
+            ).fetchone()[0]
+            if count >= _ACTIVE_LIMIT:
+                msg = "At most 100 active reminders are allowed."
+                raise QuotaExceededError(msg)
+            return _record(
+                db.execute(
+                    """INSERT INTO reminders (reminder_id,user_id,room_id,event_id,thread_root_id,note,due_at_ms,
+                   next_attempt_at_ms,updated_at_ms,status) VALUES (?,?,?,?,?,?,?,?,?,'pending')
+                   RETURNING *""",
+                    (
+                        uuid4().hex,
+                        owner,
+                        body.room_id,
+                        body.event_id,
+                        body.thread_root_id,
+                        body.note,
+                        due,
+                        due,
+                        now,
+                    ),
+                ).fetchone(),
+            )
+
+        return await self._run(insert, write=True)
+
+    @staticmethod
+    def _owned(db: sqlite3.Connection, owner: str, reminder_id: str) -> ReminderRecord:
+        row = db.execute("SELECT * FROM reminders WHERE user_id=? AND reminder_id=?", (owner, reminder_id)).fetchone()
+        if row is None:
+            msg = "Reminder not found."
+            raise ReminderNotFoundError(msg)
+        return _record(row)
+
+    async def get(self, owner: str, reminder_id: str) -> ReminderRecord:
+        """Read a record only in its owner's scope."""
+        return await self._run(lambda db: self._owned(db, owner, reminder_id))
+
+    async def list_paginated(
+        self,
+        owner: str,
+        *,
+        status: PublicStatus | None = None,
+        room: str | None = None,
+        event: str | None = None,
+        after: tuple[int, str] | None = None,
+        limit: int = 50,
+    ) -> tuple[list[ReminderRecord], str | None]:
+        """List a bounded owner page, using the immutable ordering keys of that page's last row as a cursor."""
+        clauses = ["user_id=?"]
+        params: list[str | int] = [owner]
+        if status == "pending":
+            clauses.append("status IN ('pending','delivering')")
+        elif status is not None:
+            clauses.append("status=?")
+            params.append(status)
+        if room is not None:
+            clauses.append("room_id=?")
+            params.append(room)
+        if event is not None:
+            clauses.append("event_id=?")
+            params.append(event)
+        if after is not None:
+            clauses.append("(due_at_ms,reminder_id) > (?,?)")
+            params.extend(after)
+        params.append(limit + 1)
+        query = f"SELECT * FROM reminders WHERE {' AND '.join(clauses)} ORDER BY due_at_ms,reminder_id LIMIT ?"  # noqa: S608
+        rows = await self._run(lambda db: [_record(row) for row in db.execute(query, params)])
+        last = rows[limit - 1] if len(rows) > limit else None
+        return rows[:limit], None if last is None else f"{last.due_at_ms}:{last.reminder_id}"
+
+    async def update(self, owner: str, reminder_id: str, body: ReminderUpdateRequest) -> ReminderRecord:
+        """Update only an unclaimed reminder; a new due time gets a fresh delivery revision."""
+
+        def apply(db: sqlite3.Connection) -> ReminderRecord:
+            record = self._owned(db, owner, reminder_id)
+            if record.status != "pending":
+                msg = "Only pending reminders may be updated."
+                raise ReminderConflictError(msg)
+            now = self.clock()
+            due = due_at_ms(body.due_at, now) if body.due_at is not None else record.due_at_ms
+            changed = due != record.due_at_ms
+            note = body.note if "note" in body.model_fields_set else record.note
+            return _record(
+                db.execute(
+                    """UPDATE reminders SET note=?, due_at_ms=?, updated_at_ms=?, revision=revision+?,
+                   next_attempt_at_ms=?, attempts=?, last_error_code=? WHERE reminder_id=? RETURNING *""",
+                    (
+                        note,
+                        due,
+                        now,
+                        int(changed),
+                        due if changed else record.next_attempt_at_ms,
+                        0 if changed else record.attempts,
+                        None if changed else record.last_error_code,
+                        reminder_id,
+                    ),
+                ).fetchone(),
+            )
+
+        return await self._run(apply, write=True)
+
+    async def cancel(self, owner: str, reminder_id: str) -> None:
+        """Cancel a pending reminder; repeat cancellations are harmless."""
+
+        def apply(db: sqlite3.Connection) -> None:
+            record = self._owned(db, owner, reminder_id)
+            if record.status == "cancelled":
+                return
+            if record.status != "pending":
+                msg = "Only pending reminders may be cancelled."
+                raise ReminderConflictError(msg)
+            db.execute(
+                "UPDATE reminders SET status='cancelled', updated_at_ms=? WHERE reminder_id=?",
+                (self.clock(), reminder_id),
+            )
+
+        await self._run(apply, write=True)
+
+    async def claim_due(self, now_ms: int, lease_owner: str, lease_ms: int = _LEASE_MS) -> ReminderRecord | None:
+        """Claim the next eligible row with a fresh token, including claims abandoned by a crashed worker."""
+
+        def claim(db: sqlite3.Connection) -> ReminderRecord | None:
+            db.execute(
+                """UPDATE reminders SET status='failed',updated_at_ms=?,last_error_code=?,
+                   lease_owner=NULL,lease_token=NULL,lease_expires_at_ms=NULL
+                   WHERE status='delivering' AND next_attempt_at_ms<=? AND attempts>=?""",
+                (now_ms, DeliveryError.LEASE_EXPIRED, now_ms, _MAX_ATTEMPTS),
+            )
+            expires = now_ms + lease_ms
+            row = db.execute(
+                """UPDATE reminders SET status='delivering',lease_owner=?,lease_token=?,lease_expires_at_ms=?,
+                   next_attempt_at_ms=?,updated_at_ms=?,attempts=attempts+1 WHERE reminder_id=(
+                   SELECT reminder_id FROM reminders WHERE status IN ('pending','delivering') AND next_attempt_at_ms<=?
+                   ORDER BY next_attempt_at_ms,reminder_id LIMIT 1) RETURNING *""",
+                (lease_owner, uuid4().hex, expires, expires, now_ms, now_ms),
+            ).fetchone()
+            return _record(row) if row is not None else None
+
+        return await self._run(claim, write=True)
+
+    async def next_due_ms(self) -> int | None:
+        """Return the next due, retry, or lease-expiry time."""
+        return await self._run(
+            lambda db: db.execute(
+                "SELECT min(next_attempt_at_ms) FROM reminders WHERE status IN ('pending','delivering')",
+            ).fetchone()[0],
+        )
+
+    async def pin_delivery_attempt(
+        self,
+        reminder_id: str,
+        lease_token: str,
+        room: str,
+        sender: str,
+        device: str,
+    ) -> bool:
+        """Pin the replay target before the first network send; never replace an existing pin."""
+        return await self._run(
+            lambda db: bool(
+                db.execute(
+                    """UPDATE reminders SET delivery_room_id=?,delivery_sender_id=?,delivery_device_id=?
+               WHERE reminder_id=? AND lease_token=? AND lease_expires_at_ms>?
+               AND (delivery_room_id IS NULL OR (delivery_room_id=? AND delivery_sender_id=? AND delivery_device_id=?))""",
+                    (
+                        room_id(room),
+                        user_id(sender),
+                        device,
+                        reminder_id,
+                        lease_token,
+                        self.clock(),
+                        room,
+                        sender,
+                        device,
+                    ),
+                ).rowcount,
+            ),
+            write=True,
+        )
+
+    async def _settle(
+        self,
+        reminder_id: str,
+        lease_token: str,
+        outcome: Literal["delivered", "failed", "retry", "shutdown"],
+        *,
+        code: DeliveryError | None = None,
+        delay_ms: int = 0,
+    ) -> bool:
+        def settle(db: sqlite3.Connection) -> bool:
+            now = self.clock()
+            return bool(
+                db.execute(
+                    """UPDATE reminders SET lease_owner=NULL, lease_token=NULL, lease_expires_at_ms=NULL, updated_at_ms=?,
+                   status=CASE WHEN ? IN ('delivered','failed') THEN ?
+                               WHEN ?='retry' AND attempts>=? THEN 'failed'
+                               WHEN delivery_room_id IS NULL THEN 'pending' ELSE 'delivering' END,
+                   next_attempt_at_ms=?, last_error_code=CASE WHEN ?='shutdown' THEN last_error_code ELSE ? END,
+                   attempts=attempts-(?='shutdown') WHERE reminder_id=? AND lease_token=?""",
+                    (
+                        now,
+                        outcome,
+                        outcome,
+                        outcome,
+                        _MAX_ATTEMPTS,
+                        now + delay_ms,
+                        outcome,
+                        DeliveryError(code) if code is not None else None,
+                        outcome,
+                        reminder_id,
+                        lease_token,
+                    ),
+                ).rowcount,
+            )
+
+        return await self._run(settle, write=True)
+
+    async def mark_delivered(self, reminder_id: str, lease_token: str) -> bool:
+        """Complete an accepted send if the caller still owns its token."""
+        return await self._settle(reminder_id, lease_token, "delivered")
+
+    async def mark_retry(self, reminder_id: str, lease_token: str, code: DeliveryError, delay_ms: int) -> bool:
+        """Back off or fail at the attempt limit; keep pinned payloads immutable during retry."""
+        return await self._settle(reminder_id, lease_token, "retry", code=code, delay_ms=delay_ms)
+
+    async def mark_failed(self, reminder_id: str, lease_token: str, code: DeliveryError) -> bool:
+        """Fail a delivery that cannot be safely replayed."""
+        return await self._settle(reminder_id, lease_token, "failed", code=code)
+
+    async def release_on_shutdown(self, reminder_id: str, lease_token: str) -> bool:
+        """Make work reclaimable now without charging an attempt or dropping a replay pin."""
+        return await self._settle(reminder_id, lease_token, "shutdown")
+
+    async def prune_terminal(self, older_than_ms: int) -> int:
+        """Remove only terminal rows last changed before the cutoff."""
+        return await self._run(
+            lambda db: (
+                db.execute(
+                    "DELETE FROM reminders WHERE status IN ('delivered','cancelled','failed') AND updated_at_ms<?",
+                    (older_than_ms,),
+                ).rowcount
+            ),
+            write=True,
+        )
+
+    async def dm_room(self, sender: str, owner: str) -> str | None:
+        """Get a DM hint, which is not evidence that the room is still private."""
+        row = await self._run(
+            lambda db: db.execute(
+                "SELECT room_id FROM reminder_dm_rooms WHERE sender_user_id=? AND user_id=?",
+                (sender, owner),
+            ).fetchone(),
+        )
+        return row[0] if row is not None else None
+
+    async def remember_dm(self, sender: str, owner: str, room: str) -> None:
+        """Save the latest DM for this bot and owner."""
+        await self._run(
+            lambda db: (
+                db.execute(
+                    """INSERT INTO reminder_dm_rooms VALUES (?,?,?,?) ON CONFLICT(sender_user_id,user_id)
+               DO UPDATE SET room_id=excluded.room_id,updated_at_ms=excluded.updated_at_ms""",
+                    (user_id(sender), user_id(owner), room_id(room), self.clock()),
+                ).rowcount
+            ),
+            write=True,
+        )
