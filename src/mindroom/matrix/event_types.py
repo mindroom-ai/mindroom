@@ -15,15 +15,28 @@ __all__ = [
     "CALL_MEMBER_EVENT_TYPE",
     "MINDROOM_ACCOUNTS_EVENT_TYPE",
     "MINDROOM_SERVER_EVENT_TYPE",
+    "POLL_END_EVENT_TYPES",
+    "POLL_EVENT_TYPES",
+    "POLL_RESPONSE_EVENT_TYPES",
+    "POLL_START_EVENT_TYPES",
     "ROOM_SETTINGS_EVENT_TYPE",
     "ROUTER_BINDING_EVENT_TYPE",
     "RTC_NOTIFICATION_EVENT_TYPE",
+    "STABLE_POLL_END_TYPE",
+    "STABLE_POLL_RESPONSE_TYPE",
+    "STABLE_POLL_START_TYPE",
+    "UNSTABLE_POLL_END_TYPE",
+    "UNSTABLE_POLL_RESPONSE_TYPE",
+    "UNSTABLE_POLL_START_TYPE",
     "WORKFLOW_ANSWER_EVENT_TYPE",
     "WORKFLOW_ANSWER_REJECTED_EVENT_TYPE",
     "WORKFLOW_CONTROL_EVENT_TYPE",
     "WORKFLOW_FRAME_EVENT_TYPE",
     "WORKFLOW_QUESTION_CONTENT_KEY",
     "WORKFLOW_RUN_CONTENT_KEY",
+    "is_poll_end_type",
+    "is_poll_response_type",
+    "is_poll_start_type",
     "is_timeline_event",
 ]
 
@@ -59,6 +72,33 @@ WORKFLOW_ANSWER_REJECTED_EVENT_TYPE = "io.mindroom.workflow_answer_rejected"
 WORKFLOW_CONTROL_EVENT_TYPE = "io.mindroom.workflow_control"
 # Room admins set per-room MindRoom settings, one state event per setting keyed by its name, content `{"value": ...}`.
 ROOM_SETTINGS_EVENT_TYPE = "io.mindroom.room_settings"
+
+
+STABLE_POLL_START_TYPE = "m.poll.start"
+UNSTABLE_POLL_START_TYPE = "org.matrix.msc3381.poll.start"
+STABLE_POLL_RESPONSE_TYPE = "m.poll.response"
+UNSTABLE_POLL_RESPONSE_TYPE = "org.matrix.msc3381.poll.response"
+STABLE_POLL_END_TYPE = "m.poll.end"
+UNSTABLE_POLL_END_TYPE = "org.matrix.msc3381.poll.end"
+POLL_START_EVENT_TYPES = (STABLE_POLL_START_TYPE, UNSTABLE_POLL_START_TYPE)
+POLL_RESPONSE_EVENT_TYPES = (STABLE_POLL_RESPONSE_TYPE, UNSTABLE_POLL_RESPONSE_TYPE)
+POLL_END_EVENT_TYPES = (STABLE_POLL_END_TYPE, UNSTABLE_POLL_END_TYPE)
+POLL_EVENT_TYPES = (*POLL_START_EVENT_TYPES, *POLL_RESPONSE_EVENT_TYPES, *POLL_END_EVENT_TYPES)
+
+
+def is_poll_start_type(event_type: str | None) -> bool:
+    """Whether this is either wire spelling of a poll start."""
+    return event_type in POLL_START_EVENT_TYPES
+
+
+def is_poll_response_type(event_type: str | None) -> bool:
+    """Whether this is either wire spelling of a poll response."""
+    return event_type in POLL_RESPONSE_EVENT_TYPES
+
+
+def is_poll_end_type(event_type: str | None) -> bool:
+    """Whether this is either wire spelling of a poll end."""
+    return event_type in POLL_END_EVENT_TYPES
 
 
 def is_timeline_event(source: Mapping[str, object]) -> bool:

@@ -1,0 +1,365 @@
+"""Wire payloads and deterministic reduction for native Matrix polls (MSC3381)."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from enum import StrEnum
+from secrets import token_hex
+from typing import TYPE_CHECKING
+
+from mindroom.matrix.event_types import (
+    POLL_RESPONSE_EVENT_TYPES,
+    POLL_START_EVENT_TYPES,
+    STABLE_POLL_START_TYPE,
+    UNSTABLE_POLL_END_TYPE,
+    UNSTABLE_POLL_RESPONSE_TYPE,
+    UNSTABLE_POLL_START_TYPE,
+    is_poll_end_type,
+    is_poll_response_type,
+    is_poll_start_type,
+    is_timeline_event,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable, Sequence
+
+_MIN_ANSWERS = 2
+_MAX_AUTHOR_ANSWERS = 10
+_MAX_INCOMING_ANSWERS = 20
+_MAX_SAFE_INTEGER = (1 << 53) - 1
+_TEXT = ("org.matrix.msc1767.text", "m.text")
+_MESSAGE = ("org.matrix.msc1767.message", "m.message")
+
+
+class PollKind(StrEnum):
+    """Whether results are visible before the poll ends."""
+
+    DISCLOSED = "disclosed"
+    UNDISCLOSED = "undisclosed"
+
+
+@dataclass(frozen=True, slots=True)
+class PollAnswer:
+    """An option's opaque wire ID and human-readable text."""
+
+    id: str
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class PollStart:
+    """The definition of a poll at one revision."""
+
+    question: str
+    answers: tuple[PollAnswer, ...]
+    kind: PollKind = PollKind.DISCLOSED
+    max_selections: int = 1
+    event_type: str = UNSTABLE_POLL_START_TYPE
+
+
+@dataclass(frozen=True, slots=True)
+class PollRelationEvent:
+    """A readable timeline event; the same envelope is used for the poll root."""
+
+    event_id: str
+    sender: str
+    origin_server_ts: int
+    event_type: str
+    content: Mapping[str, object]
+
+    @classmethod
+    def from_source(cls, source: Mapping[str, object]) -> PollRelationEvent | None:
+        """Read a timeline envelope, excluding redacted or contentless events."""
+        unsigned = source.get("unsigned")
+        if (
+            not is_timeline_event(source)
+            or "redacted_because" in source
+            or (isinstance(unsigned, Mapping) and "redacted_because" in unsigned)
+            or not isinstance(event_id := source.get("event_id"), str)
+            or not event_id
+            or not isinstance(sender := source.get("sender"), str)
+            or not sender
+            or type(ts := source.get("origin_server_ts")) is not int
+            or not isinstance(event_type := source.get("type"), str)
+            or not isinstance(content := source.get("content"), Mapping)
+            or not content
+        ):
+            return None
+        return cls(event_id, sender, ts, event_type, content)
+
+    @property
+    def order(self) -> tuple[int, str]:
+        """Order events consistently even on a timestamp tie."""
+        return self.origin_server_ts, self.event_id
+
+
+@dataclass(frozen=True, slots=True)
+class PollState:
+    """The effective definition, response tally and read completeness."""
+
+    start: PollStart
+    ended: bool
+    end_event_id: str | None
+    end_ts: int | None
+    show_results: bool
+    has_responses: bool
+    total_voters: int
+    counts: Mapping[str, int]
+    winner_ids: tuple[str, ...]
+    unreadable_count: int
+    unreadable_edit: bool
+    complete: bool
+
+
+def _read_text(content: object) -> str:
+    if not isinstance(content, Mapping):
+        return ""
+    for key in _TEXT:
+        if isinstance(text := content.get(key), str) and text.strip():
+            return text.strip()
+    for key in _MESSAGE:
+        if not isinstance(messages := content.get(key), list):
+            continue
+        for message in messages:
+            if (
+                isinstance(message, Mapping)
+                and message.get("mimetype", "text/plain") == "text/plain"
+                and isinstance(body := message.get("body"), str)
+                and body.strip()
+            ):
+                return body.strip()
+    return ""
+
+
+def parse_poll_start_content(content: Mapping[str, object], event_type: str | None = None) -> PollStart | None:
+    """Parse either wire namespace, reading at most twenty options."""
+    if event_type is not None and not is_poll_start_type(event_type):
+        return None
+    for key in (event_type or UNSTABLE_POLL_START_TYPE, *POLL_START_EVENT_TYPES):
+        if isinstance(record := content.get(key), Mapping):
+            return _parse_start(record, event_type or key)
+    return None
+
+
+def _parse_start(record: Mapping[str, object], event_type: str) -> PollStart | None:
+    question = _read_text(record.get("question"))
+    if not question or not isinstance(options := record.get("answers"), list) or not options:
+        return None
+    answers: list[PollAnswer] = []
+    ids: set[str] = set()
+    for option in options[:_MAX_INCOMING_ANSWERS]:
+        if (
+            not isinstance(option, Mapping)
+            or not isinstance(answer_id := option.get("id"), str)
+            or not answer_id
+            or answer_id in ids
+            or not (text := _read_text(option))
+        ):
+            return None
+        answers.append(PollAnswer(answer_id, text))
+        ids.add(answer_id)
+    maximum = record.get("max_selections")
+    limit = min(maximum, len(answers)) if type(maximum) is int and 0 < maximum <= _MAX_SAFE_INTEGER else 1
+    kind = (
+        PollKind.DISCLOSED
+        if record.get("kind") in ("m.poll.disclosed", "org.matrix.msc3381.poll.disclosed")
+        else PollKind.UNDISCLOSED
+    )
+    return PollStart(question, tuple(answers), kind, limit, event_type)
+
+
+def parse_poll_response_content(content: Mapping[str, object]) -> list[str] | None:
+    """Distinguish a string-array response (including retraction) from malformed content."""
+    for key in POLL_RESPONSE_EVENT_TYPES:
+        if isinstance(record := content.get(key), Mapping):
+            answers = record.get("answers")
+            if isinstance(answers, list) and all(isinstance(answer, str) for answer in answers):
+                return list(answers)
+            return None
+    return None
+
+
+def validate_poll_draft(draft: PollStart) -> None:
+    """Raise ValueError when a draft cannot be authored."""
+    if not draft.question.strip():
+        msg = "A non-blank question is required."
+        raise ValueError(msg)
+    if not _MIN_ANSWERS <= len(draft.answers) <= _MAX_AUTHOR_ANSWERS:
+        msg = "A poll must have 2-10 answers."
+        raise ValueError(msg)
+    texts = {answer.text.strip().casefold() for answer in draft.answers}
+    ids = {answer.id for answer in draft.answers}
+    if (
+        "" in texts
+        or any(not answer_id.strip() for answer_id in ids)
+        or len(texts) != len(draft.answers)
+        or len(ids) != len(draft.answers)
+    ):
+        msg = "Poll answers must have unique, non-blank text and IDs."
+        raise ValueError(msg)
+    if type(draft.max_selections) is not int or not 1 <= draft.max_selections <= len(draft.answers):
+        msg = "max_selections must be between 1 and the number of answers."
+        raise ValueError(msg)
+
+
+def new_answer_id() -> str:
+    """Generate an opaque eight-byte answer ID."""
+    return token_hex(8)
+
+
+def _text_fields(text: str) -> dict[str, str]:
+    return dict.fromkeys(_TEXT, text)
+
+
+def _fallback(body: str) -> dict[str, str]:
+    return {"body": body, **_text_fields(body)}
+
+
+def build_poll_start_content(
+    draft: PollStart,
+    *,
+    thread_relation: Mapping[str, object] | None = None,
+) -> dict[str, object]:
+    """Build a start payload in the draft's event namespace (unstable by default)."""
+    validate_poll_draft(draft)
+    question = draft.question.strip()
+    answers = tuple(PollAnswer(answer.id, answer.text.strip()) for answer in draft.answers)
+    body = "\n".join([question, *(f"{i}. {answer.text}" for i, answer in enumerate(answers, 1))])
+    namespace = "m.poll" if draft.event_type == STABLE_POLL_START_TYPE else "org.matrix.msc3381.poll"
+    content: dict[str, object] = {
+        **_fallback(body),
+        draft.event_type: {
+            "question": _text_fields(question),
+            "answers": [{"id": answer.id, **_text_fields(answer.text)} for answer in answers],
+            "kind": f"{namespace}.{draft.kind}",
+            "max_selections": draft.max_selections,
+        },
+    }
+    if thread_relation is not None:
+        content["m.relates_to"] = dict(thread_relation)
+    return content
+
+
+def build_poll_edit_content(poll_id: str, draft: PollStart) -> dict[str, object]:
+    """Build an m.replace payload; draft.event_type must be the root's exact wire type."""
+    content = build_poll_start_content(draft)
+    return {
+        **content,
+        **_fallback(f"* {content['body']}"),
+        "m.new_content": content,
+        "m.relates_to": {"rel_type": "m.replace", "event_id": poll_id},
+    }
+
+
+def build_poll_response_content(poll_id: str, answer_ids: Sequence[str]) -> dict[str, object]:
+    """Build a reference response, preserving an explicit empty retraction."""
+    return {
+        **_fallback("Poll response."),
+        UNSTABLE_POLL_RESPONSE_TYPE: {"answers": list(answer_ids)},
+        "m.relates_to": {"rel_type": "m.reference", "event_id": poll_id},
+    }
+
+
+def build_poll_end_content(poll_id: str, body: str = "Poll closed.") -> dict[str, object]:
+    """Build a reference end with a text fallback for older clients."""
+    return {
+        **_fallback(body),
+        UNSTABLE_POLL_END_TYPE: {},
+        "m.relates_to": {"rel_type": "m.reference", "event_id": poll_id},
+    }
+
+
+def poll_relation_type(content: Mapping[str, object], poll_id: str) -> str | None:
+    """Return how a clear or encrypted envelope directly relates to this poll."""
+    relates = content.get("m.relates_to")
+    if isinstance(relates, Mapping) and relates.get("event_id") == poll_id:
+        kind = relates.get("rel_type")
+        return kind if isinstance(kind, str) else None
+    return None
+
+
+def _effective_start(root: PollRelationEvent, edits: Iterable[PollRelationEvent]) -> PollStart:
+    start = parse_poll_start_content(root.content, root.event_type)
+    if start is None:
+        msg = "Expected a readable poll start."
+        raise ValueError(msg)
+    order = root.order
+    for edit in edits:
+        if (
+            edit.sender == root.sender
+            and edit.event_type == root.event_type
+            and edit.order > order
+            and poll_relation_type(edit.content, root.event_id) == "m.replace"
+            and isinstance(new := edit.content.get("m.new_content"), Mapping)
+            and (parsed := parse_poll_start_content(new, root.event_type)) is not None
+        ):
+            start, order = parsed, edit.order
+    return start
+
+
+def derive_poll_state(
+    root_event: PollRelationEvent,
+    edits: Iterable[PollRelationEvent],
+    responses: Iterable[PollRelationEvent],
+    ends: Iterable[PollRelationEvent],
+    *,
+    may_close: Callable[[str], bool],
+    unreadable_count: int = 0,
+    unreadable_edit: bool = False,
+    complete: bool = True,
+) -> PollState:
+    """Reduce a snapshot without I/O; select each sender's newest vote before validating it."""
+    start = _effective_start(root_event, edits)
+    end = min(
+        (
+            event
+            for event in ends
+            if is_poll_end_type(event.event_type)
+            and poll_relation_type(event.content, root_event.event_id) == "m.reference"
+            and may_close(event.sender)
+        ),
+        key=lambda event: event.order,
+        default=None,
+    )
+    latest: dict[str, PollRelationEvent] = {}
+    for response in responses:
+        if (
+            is_poll_response_type(response.event_type)
+            and poll_relation_type(response.content, root_event.event_id) == "m.reference"
+            and (end is None or response.origin_server_ts <= end.origin_server_ts)
+            and ((prior := latest.get(response.sender)) is None or response.order > prior.order)
+        ):
+            latest[response.sender] = response
+    counts = dict.fromkeys((answer.id for answer in start.answers), 0)
+    total = 0
+    for response in latest.values():
+        ids = parse_poll_response_content(response.content)
+        if ids and all(answer_id in counts for answer_id in ids):
+            total += 1
+            for answer_id in list(dict.fromkeys(ids))[: start.max_selections]:
+                counts[answer_id] += 1
+    highest = max(counts.values())
+    return PollState(
+        start=start,
+        ended=end is not None,
+        end_event_id=end.event_id if end else None,
+        end_ts=end.origin_server_ts if end else None,
+        show_results=end is not None or start.kind is PollKind.DISCLOSED,
+        has_responses=bool(latest),
+        total_voters=total,
+        counts=counts,
+        winner_ids=tuple(key for key, count in counts.items() if count == highest) if end and highest else (),
+        unreadable_count=unreadable_count,
+        unreadable_edit=unreadable_edit,
+        complete=complete,
+    )
+
+
+def format_poll_context_summary(start: PollStart, event_id: str | None = None) -> str:
+    """Render only the definition, never a tally or open/closed state."""
+    lines = [f"[poll, {start.kind}, choose up to {start.max_selections}]", start.question]
+    lines.extend(f"{i}. {answer.text} (ID: {answer.id})" for i, answer in enumerate(start.answers, 1))
+    if event_id:
+        lines.append(f'poll {event_id}; call polls(action="get", event_id={event_id!r}) for live status/tallies')
+    return "\n".join(lines)

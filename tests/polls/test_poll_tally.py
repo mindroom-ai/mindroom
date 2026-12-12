@@ -1,0 +1,121 @@
+"""Reduction stays deterministic across arrival order and malformed votes."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import pytest
+
+from mindroom.matrix.event_types import STABLE_POLL_END_TYPE, UNSTABLE_POLL_END_TYPE, UNSTABLE_POLL_RESPONSE_TYPE
+from mindroom.matrix.polls import (
+    PollKind,
+    PollRelationEvent,
+    PollStart,
+    build_poll_edit_content,
+    build_poll_end_content,
+    build_poll_response_content,
+    build_poll_start_content,
+    derive_poll_state,
+)
+from tests.polls.conftest import wire_event
+
+
+@pytest.fixture
+def root(draft: PollStart) -> PollRelationEvent:
+    """A readable original poll."""
+    event = PollRelationEvent.from_source(wire_event("$poll", build_poll_start_content(draft)))
+    assert event is not None
+    return event
+
+
+def vote(event_id: str, sender: str, ts: int, *ids: str) -> PollRelationEvent:
+    """One response, including spoiled ballots and retractions."""
+    return PollRelationEvent(
+        event_id,
+        sender,
+        ts,
+        UNSTABLE_POLL_RESPONSE_TYPE,
+        build_poll_response_content("$poll", ids),
+    )
+
+
+def test_latest_response_wins_before_answer_validation(root: PollRelationEvent) -> None:
+    """Duplicate and over-cap picks are trimmed, but even an out-of-cap unknown pick spoils the ballot."""
+    responses = [
+        vote("$old-ann", "ann", 11, "c"),
+        vote("$new-ann", "ann", 12, "a", "unknown"),
+        vote("$new-bob", "bob", 12),
+        vote("$old-bob", "bob", 11, "c"),
+        vote("$y-cid", "cid", 12, "c"),
+        vote("$z-cid", "cid", 12, "a", "a", "b"),
+        vote("$old-deb", "deb", 12, "c"),
+        replace(
+            vote("$new-deb", "deb", 13),
+            content={"m.relates_to": {"rel_type": "m.reference", "event_id": "$poll"}},
+        ),
+    ]
+    tally = derive_poll_state(root, [], responses, [], may_close=lambda _: False)
+    assert tally == derive_poll_state(root, [], reversed(responses), [], may_close=lambda _: False)
+    assert tally.counts == {"a": 1, "b": 0, "c": 0}
+    assert tally.total_voters == 1
+    assert tally.has_responses
+    assert tally.show_results
+    empty = derive_poll_state(root, [], responses[:4], [], may_close=lambda _: False)
+    assert empty.has_responses
+    assert empty.total_voters == 0
+
+
+def test_latest_same_sender_valid_edit_and_earliest_authorized_end(root: PollRelationEvent, draft: PollStart) -> None:
+    """Ties use IDs, and responses at the end timestamp itself still count."""
+
+    def editing(event_id: str, question: str) -> PollRelationEvent:
+        new = replace(draft, question=question, kind=PollKind.UNDISCLOSED, max_selections=2)
+        return PollRelationEvent(
+            event_id,
+            root.sender,
+            12,
+            root.event_type,
+            build_poll_edit_content(root.event_id, new),
+        )
+
+    end_content = build_poll_end_content(root.event_id)
+    ends = [
+        PollRelationEvent("$late", root.sender, 20, UNSTABLE_POLL_END_TYPE, end_content),
+        PollRelationEvent("$ignored", "outsider", 11, STABLE_POLL_END_TYPE, end_content),
+        PollRelationEvent("$z", root.sender, 14, UNSTABLE_POLL_END_TYPE, end_content),
+        PollRelationEvent("$a", "moderator", 14, STABLE_POLL_END_TYPE, end_content),
+    ]
+    edits = [
+        editing("$b", "Winning edit"),
+        editing("$a", "Older edit"),
+        replace(editing("$c", "Wrong sender"), sender="outsider"),
+        replace(editing("$d", "Malformed"), content={"m.relates_to": {"rel_type": "m.replace", "event_id": "$poll"}}),
+    ]
+    responses = [vote("$prior", "voter", 14, "a", "a", "b", "c"), vote("$late-vote", "voter", 15, "c")]
+    tally = derive_poll_state(
+        root,
+        edits,
+        responses,
+        ends,
+        may_close={root.sender, "moderator"}.__contains__,
+        unreadable_count=3,
+        unreadable_edit=True,
+        complete=False,
+    )
+    assert tally.start.question == "Winning edit"
+    assert tally.start.kind is PollKind.UNDISCLOSED
+    assert (tally.ended, tally.end_ts, tally.end_event_id) == (True, 14, "$a")
+    assert tally.counts == {"a": 1, "b": 1, "c": 0}
+    assert tally.winner_ids == ("a", "b")
+    assert tally.total_voters == 1
+    assert tally.show_results
+    assert (tally.unreadable_count, tally.unreadable_edit, tally.complete) == (3, True, False)
+    assert not derive_poll_state(root, edits, [], [], may_close=lambda _: False).show_results
+
+
+def test_redacted_and_contentless_wire_events_do_not_vote_or_end() -> None:
+    """Redaction markers matter even if a server still includes a cached body."""
+    redacted = wire_event("$vote", build_poll_response_content("$poll", ["a"]), event_type=UNSTABLE_POLL_RESPONSE_TYPE)
+    redacted["unsigned"] = {"redacted_because": {}}
+    assert PollRelationEvent.from_source(redacted) is None
+    assert PollRelationEvent.from_source(wire_event("$end", {}, event_type=STABLE_POLL_END_TYPE)) is None
