@@ -108,6 +108,58 @@ async def test_runtime_follows_only_committed_approval_signals_and_drains_on_shu
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool", "arguments", "safe_action"),
+    [
+        ("sharing_read", {"action": "get_item", "item_id": "private-fixture-id"}, "get_item"),
+        (
+            "sharing_write",
+            {"action": "stage_item", "title": "private-fixture-title", "content_markdown": "private-fixture-body"},
+            "stage_item",
+        ),
+        (
+            "call_tool",
+            {"name": "sharing_write", "arguments": {"action": "stage_item", "title": "private-fixture-title"}},
+            "stage_item",
+        ),
+    ],
+)
+async def test_sharing_approval_audit_previews_exclude_private_arguments(
+    tmp_path: Path,
+    tool: str,
+    arguments: dict[str, object],
+    safe_action: str,
+) -> None:
+    """Audit approvals must use the same tool-aware preview allowlist as tool traces."""
+    runtime = _MultiAgentOrchestrator(
+        runtime_paths=runtime_paths_for(tmp_path),
+        config=activity_config(),
+        api_enabled=False,
+    )
+    await runtime._bind_event_journal()
+    try:
+        journal = runtime.event_journal_store()
+        store = runtime.embedded_runtime().activity_store
+        assert store is not None
+        payload = {
+            "agent_name": "helper",
+            "requester_id": ALICE,
+            "tool_name": tool,
+            "requested_at": datetime.now(UTC).isoformat(),
+            "arguments": arguments,
+        }
+        card = approval_signals.ShownCard("share", "$card", ROOM, payload, "journal-owner", "helper@account")
+        await journal.backend.write(lambda tx: approval_signals.shown(tx, card))
+    finally:
+        await runtime.stop()
+    [row] = await store.read("1", (), 2)
+    assert row.detail.redacted_args_preview is not None
+    assert safe_action in row.detail.redacted_args_preview
+    assert "private-fixture-" not in row.detail.model_dump_json()
+    assert b"private-fixture-" not in store.path.read_bytes()
+
+
+@pytest.mark.asyncio
 async def test_approval_settles_after_requester_alias_changes_on_reload(tmp_path: Path) -> None:
     """A terminal signal settles the same card without changing its original attribution or preview."""
     runtime = _MultiAgentOrchestrator(

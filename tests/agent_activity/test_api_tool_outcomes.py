@@ -17,7 +17,7 @@ from googleapiclient.errors import HttpError
 from httplib2 import Response
 
 from mindroom.agent_activity.models import now_ms
-from mindroom.custom_tools import matrix_api, matrix_message, polls
+from mindroom.custom_tools import matrix_api, matrix_message, polls, sharing
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.custom_tools.filesystem import FilesystemTools
 from mindroom.custom_tools.github import GithubTools
@@ -30,6 +30,7 @@ from mindroom.custom_tools.poll_write import PollPower
 from mindroom.custom_tools.reminders import RemindersTools
 from mindroom.matrix.polls import PollAnswer, PollRelationEvent, PollStart, build_poll_start_content, derive_poll_state
 from mindroom.oauth.providers import OAuthConnectionRequired, oauth_connection_required_payload
+from mindroom.sharing.models import ForbiddenError
 from mindroom.tool_system.google_workspaces import (
     GoogleWorkspaceConfig,
     _workspace_tool_factory,
@@ -58,6 +59,7 @@ async def _run_audited_calls(
     audit: AuditAPI,
     *calls: tuple[ToolFunction, dict[str, object]],
     client: nio.AsyncClient | None = None,
+    run_id: str = "run",
 ) -> list[CallResult]:
     bind_test_embedded_runtime(
         audit.https_app,
@@ -71,7 +73,7 @@ async def _run_audited_calls(
                 await run_tool_call(
                     function,
                     arguments,
-                    ToolCallContext(run_id="run", session_id="session", call_id=str(index), user_id=ALICE),
+                    ToolCallContext(run_id=run_id, session_id="session", call_id=str(index), user_id=ALICE),
                     middleware=[build_tool_hook_middleware(context.hooks, audit.config, audit.paths)],
                 )
                 for index, (function, arguments) in enumerate(calls)
@@ -408,6 +410,56 @@ async def test_native_reminder_read_write_and_returned_error_in_audit(audit: Aud
         ("reminders", "completed"),
         ("reminders", "failed"),
     }
+
+
+@pytest.mark.asyncio
+async def test_native_sharing_audit_classifies_calls_without_storing_private_content(
+    audit: AuditAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A visible audit row keeps only the outcome, even when the tool reads a private draft."""
+    title, body, error = "private fixture title", "private fixture body", "private fixture error"
+    client = AsyncMock(spec=nio.AsyncClient, rooms={})
+    monkeypatch.setattr(sharing.MatrixSharingAccess, "source_encryption", AsyncMock(return_value=False))
+    monkeypatch.setattr(sharing, "_require_private", AsyncMock(side_effect=[None, ForbiddenError(error)]))
+    tools = sharing.SharingTools()
+    write = toolkit_function(tools, "sharing_write", registered="sharing")
+    read = toolkit_function(tools, "sharing_read", registered="sharing")
+    assert write is not None
+    assert read is not None
+    [staged] = await _run_audited_calls(
+        audit,
+        (write, {"action": "stage_item", "source_kind": "note", "title": title, "content_markdown": body}),
+        client=client,
+    )
+    item_id = json.loads(str(staged.value))["item"]["item_id"]
+    fetched, refused, invalid = await _run_audited_calls(
+        audit,
+        (read, {"action": "get_item", "item_id": item_id}),
+        (read, {"action": "get_item", "item_id": item_id}),
+        (write, {"action": "stage_item", "title": title}),
+        client=client,
+        run_id="review",
+    )
+    item = json.loads(str(fetched.value))["item"]
+    assert (item["title"], item["content_markdown"]) == (title, body)
+    assert json.loads(str(refused.value))["message"] == error
+    assert json.loads(str(invalid.value))["status"] == "error"
+
+    rows = audit.get(user=BOB).json()["items"]
+    assert {(row["tool_name"], row["category"], row["status"]) for row in rows} == {
+        ("sharing_read", "tool_call", "completed"),
+        ("sharing_read", "tool_call", "failed"),
+        ("sharing_write", "external_write", "completed"),
+        ("sharing_write", "external_write", "failed"),
+    }
+    for row in rows:
+        detail = audit.get(f"/{row['action_id']}", user=BOB).json()
+        assert detail["redacted_args_preview"] is None
+        assert detail["redacted_result_preview"] is None
+        assert detail["redacted_error_preview"] == ("Tool reported an error" if row["status"] == "failed" else None)
+    stored = audit.store.path.read_bytes()
+    assert all(value.encode() not in stored for value in (title, body, item_id, error))
 
 
 @pytest.mark.asyncio

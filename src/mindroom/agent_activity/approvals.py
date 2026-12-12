@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from functools import partial
 from typing import TYPE_CHECKING
 
 from .recorder import ActivityContext, is_configured_activity_agent, record_activity, settle_activity
@@ -24,7 +25,7 @@ def record_approval_activity(
     *,
     decision_status: str | None,
     related_agents: tuple[str, ...],
-    render_arguments: Callable[[dict[str, object]], str],
+    render_arguments: Callable[[str, dict[str, object]], str],
 ) -> None:
     """Record a shown card or settle its exact approval without weakening its original attribution."""
     payload = card.payload
@@ -76,6 +77,6 @@ def record_approval_activity(
         timestamp_ms=int(timestamp.timestamp() * 1000),
         # An expiry can beat the initial Matrix ACK, and a decided card won't emit ShownCard on that ACK.
         arguments=arguments if card.card_event_id and isinstance(arguments, dict) else None,
-        render_arguments=render_arguments,
+        render_arguments=partial(render_arguments, tool),
         raw_status=raw_status,
     )

@@ -1821,7 +1821,7 @@ class _MultiAgentOrchestrator:
                 card,
                 decision_status=card.status if isinstance(card, DecidedCard) else None,
                 related_agents=(agent_of_principal(card.sender_principal_id),) if card.sender_principal_id else (),
-                render_arguments=tool_args_chat_preview,
+                render_arguments=lambda tool, arguments: tool_args_chat_preview(arguments, tool_name=tool),
             )
 
         self._stop_activity_signals = (
