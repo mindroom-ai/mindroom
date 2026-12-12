@@ -24,7 +24,6 @@ from mindroom.delegation.background import _job_acknowledgers, delegation_child
 from mindroom.delegation.cost import (
     SubagentCost,
     descendant_receipts,
-    merge_by_key,
     receipts_metadata,
     receive_subagent_cost,
     receiving_subagent_cost,
@@ -67,7 +66,7 @@ from mindroom.tool_jobs.follow_ups import follow_up_event
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, register_background_runtime
 from mindroom.tool_system.tool_hooks import dispatch_external_tool_hooks
-from mindroom.usage.turn import merge_usage, prior_usage_by_run, with_prior_usage
+from mindroom.usage.turn import merge_by_key, merge_usage, prior_usage_by_run, with_prior_usage
 from mindroom.workflow_constants import JOB_ACKNOWLEDGED_BY_KEY
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import make_test_agent_bot, unique_room_send_responses

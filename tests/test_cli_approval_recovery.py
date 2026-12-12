@@ -186,12 +186,18 @@ def _with_toolkit(build: AgentBuild, toolkit: AdaptedToolkit) -> AgentBuild:
     return replace(build, spec=replace(build.spec, toolkits=(*build.spec.toolkits, authored)))
 
 
-def _saved(store: ConversationStore, session_id: str, record: RunRecord) -> tuple[RunRecord, ConversationSession]:
-    """Store ``record`` as the run an approval paused in, and return it with its session as recovery reads them."""
+def _saved(
+    store: ConversationStore,
+    session_id: str,
+    record: RunRecord,
+    *,
+    record_usage: bool = False,
+) -> tuple[RunRecord, ConversationSession]:
+    """Store ``record`` and return it with its session as recovery reads them."""
     store.save_run(
         ConversationSession(session_id=session_id, kind="agent", owner_id="helper"),
         record,
-        record_usage=False,
+        record_usage=record_usage,
     )
     session = store.load_session(session_id)
     persisted = store.get_run(record.run_id)
@@ -471,6 +477,20 @@ async def test_a_recovered_call_s_follow_up_publishes_the_usage_its_turn_spent_b
     paused_usage = usage(120_000, 1)
     paused_metrics = RunMetrics()
     paused_metrics.add(paused_usage, model_id=model.id, provider=model.provider)
+    _saved(
+        store,
+        runtime.session_id,
+        RunRecord(
+            run_id="run-1",
+            session_id=runtime.session_id,
+            agent_id="helper",
+            status=RunStatus.completed,
+            model=model.id,
+            model_provider=model.provider,
+            metrics=spent,
+        ),
+        record_usage=True,
+    )
     _saved(
         store,
         runtime.session_id,

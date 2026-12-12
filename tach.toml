@@ -14508,7 +14508,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.delegation.cost"
-depends_on = ["mindroom.run_metadata_keys", "mindroom.workflow_constants"]
+depends_on = ["mindroom.run_metadata_keys", "mindroom.usage.turn", "mindroom.workflow_constants"]
 
 [[modules]]
 path = "mindroom.delegation.lifecycle"
@@ -16392,7 +16392,6 @@ depends_on = ["mindroom.budgets.pricing", "mindroom.usage.evidence"]
 path = "mindroom.usage.turn"
 depends_on = [
     "mindroom.budgets.pricing",
-    "mindroom.delegation.cost",
     "mindroom.llm",
     "mindroom.providers.identity",
     "mindroom.run_metadata_keys",
@@ -17357,6 +17356,7 @@ depends_on = [
     "mindroom.budgets.pricing",
     "mindroom.budgets.run_budget",
     "mindroom.history.compaction_status",
+    "mindroom.run_telemetry",
     "mindroom.history.message_content",
     "mindroom.history.tool_pruning",
     "mindroom.history.compaction",
@@ -17382,8 +17382,6 @@ depends_on = [
     "mindroom.session_storage.summary_rows",
     "mindroom.hooks.types",
     "mindroom.tool_system.runtime_context",
-    "mindroom.delegation.cost",
-    "mindroom.usage.turn",
 ]
 visibility = [
     "mindroom.ai",

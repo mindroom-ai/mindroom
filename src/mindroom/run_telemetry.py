@@ -22,13 +22,16 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from mindroom.config.main import Config
+    from mindroom.delegation.cost import SubagentCost
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.llm.usage import ProviderCall
+    from mindroom.usage.turn import TurnUsage
     from mindroom.workflow_runs.store import WorkflowRunStore
 
 __all__ = [
     "RunTelemetry",
     "TurnTelemetry",
+    "meter_turn_usage",
     "project_run_telemetry",
     "workflow_reply_summary",
 ]
@@ -57,6 +60,25 @@ class RunTelemetry:
     tool_count: int | None = None
     tool_error_count: int | None = None
     provider_calls: tuple[ProviderCall, ...] = ()
+
+
+def meter_turn_usage(
+    record: AnyRunRecord,
+    config: Config,
+    *,
+    owns_turn: bool,
+    model_name: str | None,
+    live_elapsed_seconds: float | None,
+) -> tuple[TurnUsage, SubagentCost]:
+    """Project a live meter's own and descendant spend, scoped to the run unless it owns the turn."""
+    usage = project_turn_usage(
+        record,
+        config,
+        scope="turn" if owns_turn else "own_run",
+        model_name=model_name,
+        live_elapsed_seconds=live_elapsed_seconds,
+    )
+    return usage, descendant_receipts(record.metadata if owns_turn else None, live=owns_turn)
 
 
 def project_run_telemetry(

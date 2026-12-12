@@ -18,10 +18,11 @@ from mindroom.run_metadata_keys import (
     SUBAGENT_COST_RUN_METADATA_KEY,
     SUBAGENT_RECEIPTS_RUN_METADATA_KEY,
 )
+from mindroom.usage.turn import merge_by_key, stored_by_id
 from mindroom.workflow_constants import WORKFLOW_RECEIPT_PREFIX, WORKFLOW_SCOPE_RECEIPT_PREFIX
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+    from collections.abc import Collection, Iterator, Mapping
 
     from mindroom.delegation.state import DelegationChild
 
@@ -30,45 +31,14 @@ __all__ = [
     "SubagentCost",
     "carried_subagent_cost",
     "descendant_receipts",
-    "merge_by_key",
     "receipts_metadata",
     "receive_subagent_cost",
     "received_delegation_ids",
     "receiving_subagent_cost",
-    "stored_by_id",
     "stored_direct_runs",
     "stored_receipts",
     "subagent_cost_metadata",
 ]
-
-
-def merge_by_key[T](views: Iterable[Mapping[str, T]], size: Callable[[T], float]) -> dict[str, T]:
-    """Return every key of ``views`` with its largest value by ``size``: an older view of a turn holds less, never more."""
-    merged: dict[str, T] = {}
-    for view in views:
-        for key, value in view.items():
-            if key not in merged or size(value) > size(merged[key]):
-                merged[key] = value
-    return merged
-
-
-def stored_by_id(metadata: Mapping[str, Any] | None, key: str, sum_key: str) -> dict[str, Any]:
-    """Return what a run's ``metadata`` stores under ``key`` by id; a run that stored only its sum holds one entry."""
-    # LEGACY_COMPAT: Run metadata stored with what its turn spent or received before it only as a sum.
-    # Legacy format: a run's metadata holds ``mindroom_subagent_cost_usd`` or ``mindroom_prior_usage`` without the map
-    # by id beside it (``mindroom_subagent_receipts``, ``mindroom_prior_usage_by_run``), or, once such a release
-    # resumed the run after a rollback, a ``mindroom_subagent_cost_usd`` larger than its map's total.
-    # Last legacy release: v2026.11.512; the next, still unreleased, release writes each map beside its sum.
-    # Handling: the sum, or what it exceeds its map by (``stored_receipts``), reads as one entry under
-    # ``LEGACY_COST_ID``, so a resume of that run reports it as those releases did; restart recovery and a job's
-    # continuation drop that entry, which may cover what they read by id.
-    # Coverage: tests/test_restart_turn_cost.py::test_values_stored_as_sums_resume_as_one_entry_that_restart_recovery_drops,
-    # tests/test_restart_turn_cost.py::test_a_continuation_leaves_out_what_its_cut_short_turn_stored_as_a_sum,
-    # tests/test_restart_turn_cost.py::test_a_sum_an_earlier_release_advanced_past_its_map_resumes_with_the_difference.
-    metadata = metadata or {}
-    if isinstance(stored := metadata.get(key), dict):
-        return dict(stored)
-    return {} if metadata.get(sum_key) is None else {LEGACY_COST_ID: metadata[sum_key]}
 
 
 class DirectChildRun(TypedDict):

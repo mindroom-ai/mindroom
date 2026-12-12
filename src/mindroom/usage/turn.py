@@ -7,7 +7,6 @@ from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.budgets.pricing import model_prices
-from mindroom.delegation.cost import merge_by_key, stored_by_id
 from mindroom.llm.runs import PROVIDER_CALLS_INCOMPLETE, TeamRunRecord
 from mindroom.llm.usage import Decoded, RunMetrics, team_run_usage
 from mindroom.providers.identity import model_identity
@@ -20,7 +19,7 @@ from mindroom.run_metadata_keys import (
 from mindroom.usage.settlement import price_run_usage
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
 
     from mindroom.config.main import Config
     from mindroom.llm.runs import AnyRunRecord, ProviderCalls, RunRecord
@@ -33,10 +32,12 @@ __all__ = [
     "carry_provider_calls",
     "carry_usage",
     "dispatch_order",
+    "merge_by_key",
     "merge_usage",
     "predecessor_run_ids",
     "prior_usage_by_run",
     "project_turn_usage",
+    "stored_by_id",
     "turn_members",
     "turn_metrics",
     "turn_metrics_by_run",
@@ -197,6 +198,25 @@ def with_prior_usage(metadata: dict[str, Any] | None, prior_usage: Mapping[str, 
     return {**(metadata or {}), PRIOR_USAGE_RUN_METADATA_KEY: usage.to_dict(), PRIOR_USAGE_BY_RUN_METADATA_KEY: by_run}
 
 
+def stored_by_id(metadata: Mapping[str, Any] | None, key: str, sum_key: str) -> dict[str, Any]:
+    """Return what a run's ``metadata`` stores under ``key`` by id; a run that stored only its sum holds one entry."""
+    # LEGACY_COMPAT: Run metadata stored with what its turn spent or received before it only as a sum.
+    # Legacy format: a run's metadata holds ``mindroom_subagent_cost_usd`` or ``mindroom_prior_usage`` without the map
+    # by id beside it (``mindroom_subagent_receipts``, ``mindroom_prior_usage_by_run``), or, once such a release
+    # resumed the run after a rollback, a ``mindroom_subagent_cost_usd`` larger than its map's total.
+    # Last legacy release: v2026.11.512; the next, still unreleased, release writes each map beside its sum.
+    # Handling: the sum, or what it exceeds its map by (``stored_receipts``), reads as one entry under
+    # ``LEGACY_COST_ID``, so a resume of that run reports it as those releases did; restart recovery and a job's
+    # continuation drop that entry, which may cover what they read by id.
+    # Coverage: tests/test_restart_turn_cost.py::test_values_stored_as_sums_resume_as_one_entry_that_restart_recovery_drops,
+    # tests/test_restart_turn_cost.py::test_a_continuation_leaves_out_what_its_cut_short_turn_stored_as_a_sum,
+    # tests/test_restart_turn_cost.py::test_a_sum_an_earlier_release_advanced_past_its_map_resumes_with_the_difference.
+    metadata = metadata or {}
+    if isinstance(stored := metadata.get(key), dict):
+        return dict(stored)
+    return {} if metadata.get(sum_key) is None else {LEGACY_COST_ID: metadata[sum_key]}
+
+
 def prior_usage_by_run(metadata: Mapping[str, Any] | None) -> dict[str, RunMetrics]:
     """Return the usage the turn of a run with ``metadata`` spent before it, by the run id of each attempt, in order."""
     # LEGACY_COMPAT: a run stored without the usage its turn spent before it.
@@ -219,6 +239,16 @@ def predecessor_run_ids(metadata: Mapping[str, Any] | None) -> set[str]:
     if isinstance(continued, list):
         prior.update(key for key in continued if isinstance(key, str) and key != LEGACY_COST_ID)
     return prior
+
+
+def merge_by_key[T](views: Iterable[Mapping[str, T]], size: Callable[[T], float]) -> dict[str, T]:
+    """Return every key of ``views`` with its largest value by ``size``: an older view of a turn holds less, never more."""
+    merged: dict[str, T] = {}
+    for view in views:
+        for key, value in view.items():
+            if key not in merged or size(value) > size(merged[key]):
+                merged[key] = value
+    return merged
 
 
 def merge_usage(*views: Mapping[str, RunMetrics]) -> dict[str, RunMetrics]:
