@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock
 
@@ -262,6 +262,69 @@ async def test_automation_records_agent_outcome_and_follow_up_post_failure(
     budgets.response_finished.assert_called_once()
     [row] = await recorder.store.read("1", (), 2)
     assert (row.detail.source_kind, row.detail.event_id, row.detail.status) == ("automation", "$prompt", expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delivered", [False, True], ids=["during-send", "after-send"])
+async def test_automation_shutdown_joins_initial_firing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    delivered: bool,
+) -> None:
+    """Join initial firings before the fleet stops, without losing confirmed prompts or auditing unsent ones."""
+    paths, config = runtime_paths_for(tmp_path), activity_config()
+    config.agents["helper"].automations = [PluginAutomation(name="check", cron="0 0 * * *", room=ROOM)]
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=paths, config=config, api_enabled=False)
+    runner = orchestrator.automations
+    blocked, release, joined = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def block(*_args: object, **_kwargs: object) -> None:
+        blocked.set()
+        try:
+            await release.wait()
+        finally:
+            await asyncio.sleep(0)
+            joined.set()
+
+    sender = AsyncMock(return_value="$prompt", side_effect=None if delivered else block)
+    bot = Mock(client=None, hook_context=Mock(send_message=sender))
+    definition = AutomationDefinition("check", Mock(return_value=Ask("Review notes", new_thread=True)), False)
+    monkeypatch.setattr(runner, "bot_provider", lambda _name: bot)
+    monkeypatch.setattr(runner, "definition_provider", lambda _name: definition)
+    if delivered:
+        monkeypatch.setattr(runner, "_tag_thread", block)
+
+    stop_fleet = orchestrator.fleet.stop_all
+    joined_before_fleet = False
+
+    async def observe_fleet_stop() -> _FleetShutdown:
+        nonlocal joined_before_fleet
+        joined_before_fleet = joined.is_set()
+        return await stop_fleet()
+
+    monkeypatch.setattr(orchestrator.fleet, "stop_all", observe_fleet_stop)
+    try:
+        await orchestrator._bind_event_journal()
+        store = orchestrator.embedded_runtime().activity_store
+        assert store is not None
+        now = datetime.now(UTC)
+        await runner._tick(now - timedelta(days=1))
+        await runner._tick(now)
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+            await blocked.wait()
+    finally:
+        try:
+            await orchestrator.stop()
+        finally:
+            release.set()
+            assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS)
+    assert joined_before_fleet
+    rows = await store.read("1", (), 2)
+    assert [(row.detail.event_id, row.detail.status) for row in rows] == ([("$prompt", "running")] if delivered else [])
+    if not delivered:
+        assert not runner._active
+        assert not runner._pending
 
 
 @pytest.mark.asyncio

@@ -75,7 +75,7 @@ from mindroom.tool_system.declarations import (
     ToolValidationInfo,
 )
 from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
-from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
+from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call, run_tool_call
 from mindroom.tool_system.media_transport import encode_media_result
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.output_files import ToolOutputFilePolicy
@@ -93,6 +93,7 @@ from mindroom.tool_system.tool_environment import ToolEnvironment, collected_too
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, ToolOutcome, ToolValue
 from mindroom.tool_system.tool_hooks import (
     SyncToolCompletionTracker,
+    build_tool_hook_middleware,
     owned_sync_tool_completion,
     run_sync_tool_entrypoint,
     track_sync_tool_completion,
@@ -145,6 +146,7 @@ from mindroom.workers.protocol import (
     WorkerFailure,
     WorkerRoute,
 )
+from tests.agent_activity.helpers import recording
 from tests.agent_tool_helpers import blocking_entrypoint, detached_policy
 from tests.api.sandbox_runner_support import execute_call
 from tests.authorization_helpers import (
@@ -162,6 +164,7 @@ from tests.test_attachments_tool import _tool_context
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterator, Mapping
 
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.workers.backend import WorkerBackend
     from mindroom.workers.models import WorkerLaunchConfig
 
@@ -6443,7 +6446,7 @@ def _assert_no_live_config_secrets(sent: object) -> None:
     assert [secret for secret in _LIVE_CONFIG_SECRETS if secret in body] == []
 
 
-def _mind_tool_runtime_context(runtime_paths: RuntimePaths, config: Config) -> object:
+def _mind_tool_runtime_context(runtime_paths: RuntimePaths, config: Config) -> ToolRuntimeContext:
     return make_test_tool_runtime_context(
         agent_name="mind",
         target=MessageTarget.resolve(room_id="!room:example.org", thread_id=None, reply_to_event_id=None),
@@ -6565,6 +6568,56 @@ _MIND_EXECUTION_IDENTITY = ToolExecutionIdentity(
     resolved_thread_id=None,
     session_id="session-1",
 )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "output", "status"),
+    [
+        ("missing", "Error: File not found: missing", "failed"),
+        ("notes", "1| Error: File not found: missing", "completed"),
+    ],
+)
+async def test_worker_filesystem_read_outcomes_in_audit(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    path: str,
+    output: str,
+    status: str,
+) -> None:
+    """The worker's JSON response preserves the distinction between an error and an error-like read."""
+    paths, workspace, sent = _forward_proxy_to_seeded_runner(
+        monkeypatch,
+        tmp_path,
+        proxy_tools=frozenset({"filesystem"}),
+    )
+    config = Config(agents={"mind": AgentConfig(display_name="Mind", tools=["filesystem"])})
+    workspace.mkdir(parents=True)
+    (workspace / "notes").write_text("Error: File not found: missing", encoding="utf-8")
+    toolkit = get_tool_by_name(
+        "filesystem",
+        paths,
+        runtime_config=config,
+        tool_init_overrides={"base_dir": str(workspace)},
+        worker_target=_worker_target(paths, None, "mind", _MIND_EXECUTION_IDENTITY),
+        tools=builtin_tool_registry(),
+    )
+    function = toolkit_function(toolkit, "read_file", registered="filesystem")
+    assert function is not None
+    context = _mind_tool_runtime_context(paths, config)
+    async with recording(paths.storage_root) as recorder:
+        with tool_runtime_context(context):
+            result = await run_tool_call(
+                function,
+                {"path": path},
+                ToolCallContext(run_id="run", session_id="session", call_id="read", user_id=context.requester_id),
+                middleware=[build_tool_hook_middleware(context.hooks, config, paths)],
+            )
+    assert result.status == "ok", result.failure_text
+    assert result.value == output
+    assert [payload["function_name"] for payload in sent] == ["read_file"]
+    [row] = await recorder.store.read("1", (), 2)
+    assert row.detail.status == status
 
 
 @pytest.mark.asyncio

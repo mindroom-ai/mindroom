@@ -218,6 +218,15 @@ def _check(
     return definition.check(context)
 
 
+async def _cancel_and_join(tasks: set[asyncio.Task[None]]) -> None:
+    """Cancel automation work only after it can run its release or settlement finally block."""
+    while pending := tuple(tasks):
+        await asyncio.sleep(0)
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+
+
 @dataclass
 class AutomationRunner:
     """Own the automation schedule loop, the prompts it posts, and the steps that follow their runs."""
@@ -236,6 +245,7 @@ class AutomationRunner:
     # never overlap, because each one's run can change the memory files the other measures or applies to.
     _active: set[_Instance] = field(default_factory=set, init=False)
     _pending: dict[str, _PendingRun] = field(default_factory=dict, init=False)
+    _firings: set[asyncio.Task[None]] = field(default_factory=set, init=False)
     _continuations: set[asyncio.Task[None]] = field(default_factory=set, init=False)
     _wake: asyncio.Event = field(default_factory=asyncio.Event, init=False)
     _loop: SupervisedLoop = field(init=False)
@@ -249,17 +259,14 @@ class AutomationRunner:
         self._loop.start()
 
     async def stop(self) -> None:
-        """Stop the schedule loop; prompts already posted keep their state until the process exits."""
+        """Stop scheduling and join initial firings before the bots they borrow stop."""
         await self._loop.stop()
+        await _cancel_and_join(self._firings)
 
     async def drain_continuations(self) -> None:
         """Cancel and join continuation tasks while the activity recorder still accepts settlements."""
-        while tasks := tuple(self._continuations):
-            # Let newly scheduled tasks enter _advance so cancellation runs its settlement finally block.
-            await asyncio.sleep(0)
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+        await self.stop()
+        await _cancel_and_join(self._continuations)
 
     def response_finished(self, source_event_ids: Sequence[str], *, succeeded: bool) -> None:
         """Continue a live automation or settle its audit entry after recovery."""
@@ -296,10 +303,12 @@ class AutomationRunner:
                 elif due <= now and instance not in self._active:
                     self._next_due[key] = (schedule, _next_time(automation.cron, now, timezone))
                     self._active.add(instance)
-                    create_background_task(
+                    task = create_background_task(
                         self._fire(config, instance, automation, key, clock_offset),
                         name=f"automation:{key}",
                     )
+                    self._firings.add(task)
+                    task.add_done_callback(self._firings.discard)
         for key in set(self._next_due) - enabled:
             del self._next_due[key]
         for event_id, pending in list(self._pending.items()):
@@ -560,6 +569,7 @@ class AutomationRunner:
         delivered = datetime.now(UTC) + clock_offset
         pending = _PendingRun(chain, thread, ask, delivered + _RUN_FALLBACK, event_id, now_ms())
         self._pending[event_id] = pending
+        # Record the confirmed send before yielding to any cancellable thread bookkeeping.
         record_activity(
             config,
             self.runtime_paths,

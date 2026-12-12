@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from base64 import b64decode
 from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -17,6 +18,8 @@ from httplib2 import Response
 
 from mindroom.agent_activity.models import now_ms
 from mindroom.custom_tools import matrix_api, matrix_message
+from mindroom.custom_tools.attachments import AttachmentTools
+from mindroom.custom_tools.filesystem import FilesystemTools
 from mindroom.custom_tools.github import GithubTools
 from mindroom.custom_tools.gmail import GmailTools
 from mindroom.custom_tools.google_calendar import GoogleCalendarTools
@@ -40,6 +43,8 @@ from tests.agent_activity.helpers import ALICE, BOB, NONMEMBER, OTHER, ROOM, Aud
 from tests.runtime_fakes import bind_test_embedded_runtime
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from mindroom.tool_system.invocation import CallResult
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolFunction
@@ -67,6 +72,76 @@ async def _run_audited_calls(
                 )
                 for index, (function, arguments) in enumerate(calls)
             ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "arguments", "prefix", "status"),
+    [
+        ("read_file", {"path": "missing"}, "Error: File not found: missing", "failed"),
+        ("write_file", {"path": ".git/config", "content": "no"}, "Error writing file:", "failed"),
+        ("write_file", {"path": "../outside", "content": "no"}, "Error: Path", "failed"),
+        ("write_file", {"path": ".", "content": "no"}, "Error writing file:", "failed"),
+        (
+            "edit_file",
+            {"path": "notes", "edits": [{"old_text": "absent", "new_text": "new"}]},
+            "Error:",
+            "failed",
+        ),
+        ("delete_file", {"path": "missing"}, "Error removing file:", "failed"),
+        ("ls", {"path": "missing"}, "Error: Path not found: missing", "failed"),
+        ("find_files", {"path": "missing", "pattern": "*"}, "Error: Path not found: missing", "failed"),
+        ("grep", {"path": "notes", "pattern": "["}, "Error", "failed"),
+        ("read_file", {"path": "notes"}, "1| Error: File not found: fake", "completed"),
+        ("write_file", {"path": "new", "content": "yes"}, "Wrote 3 bytes", "completed"),
+        ("ls", {}, "./Error: Path not found: missing", "completed"),
+        ("find_files", {"pattern": "Error:*"}, "./Error: Path not found: missing", "completed"),
+        ("grep", {"pattern": "needle"}, "./Error: Path not found: missing:1:needle", "completed"),
+    ],
+)
+async def test_filesystem_results_in_audit(
+    audit: AuditAPI,
+    tmp_path: Path,
+    name: str,
+    arguments: dict[str, object],
+    prefix: str,
+    status: str,
+) -> None:
+    """Native failures are audited without mistaking error-like names or contents for failures."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "notes").write_text("Error: File not found: fake", encoding="utf-8")
+    (workspace / "Error: Path not found: missing").write_text("needle", encoding="utf-8")
+    filesystem = FilesystemTools(base_dir=str(workspace), enable_delete_file=True)
+    function = toolkit_function(filesystem, name, registered="filesystem")
+    assert function is not None
+    [result] = await _run_audited_calls(audit, (function, arguments))
+    assert result.status == "ok", result.failure_text
+    assert isinstance(result.value, str)
+    assert result.value.startswith(prefix)
+    [item] = audit.get().json()["items"]
+    assert (item["tool_name"], item["status"]) == (name, status)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("view_status", "status"), [("error", "failed"), ("ready", "completed")])
+async def test_view_file_results_in_audit(audit: AuditAPI, tmp_path: Path, view_status: str, status: str) -> None:
+    """An image receipt reports a failed view only when image delivery failed."""
+    path = "plot.png"
+    if view_status == "ready":
+        (tmp_path / path).write_bytes(
+            b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1cAAAAASUVORK5CYII="),
+        )
+    attachments = AttachmentTools(tool_output_workspace_root=tmp_path)
+    function = toolkit_function(attachments, "view_file", registered="attachments")
+    assert function is not None
+    [result] = await _run_audited_calls(audit, (function, {"path": path}))
+    assert result.status == "ok", result.failure_text
+    assert isinstance(result.value, ToolValue)
+    assert json.loads(result.value.content)["view_status"] == view_status
+    assert bool(result.value.images) == (view_status == "ready")
+    [item] = audit.get().json()["items"]
+    assert (item["tool_name"], item["status"]) == ("view_file", status)
 
 
 @pytest.mark.asyncio

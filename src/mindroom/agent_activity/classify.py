@@ -251,6 +251,8 @@ _TEXT_ERROR_PREFIXES = {
     "exa": ("Error: ",),
     "fal": ("Error: ", "Unsupported type in result: "),
     "file_generation": ("Error: ", "Error generating "),
+    # Reads are numbered, writes confirm the action, and listings/searches qualify paths with these prefixes.
+    "filesystem": ("Error: ", "Error "),
     "financial_datasets_api": ("Error: ", "Error making request to ", "Unsupported action: "),
     "firecrawl": ("Error searching with the Firecrawl tool: ",),
     "gemini": ("Failed to generate image: ", "Failed to generate video: "),
@@ -370,6 +372,8 @@ def _native_status_error(toolkit: str, result: dict[str, object], registered_too
 
 def _native_error_object(tool: tuple[str, str], result: dict[str, object]) -> bool:
     toolkit, name = tool
+    if tool == ("attachments", "view_file"):
+        return result.get("view_status") == "error" and isinstance(result.get("message"), str)
     keys = result.keys()
     error = result.get("error")
     if isinstance(error, str):
