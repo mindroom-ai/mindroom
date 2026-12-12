@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter
 from mindroom.api import room_files_transfer
 from mindroom.api.room_files_access import ReadAccess, RoomFileRoute, RoomMembership, WriteAccess, authorize
 from mindroom.matrix.http_protocol import MAX_MXC_BODY_BYTES
-from mindroom.room_files import maintenance, operations, trash
+from mindroom.room_files import operations, trash
 from mindroom.room_files.models import (
     DEFAULT_PAGE_LIMIT,
     MAX_PAGE_LIMIT,
@@ -26,11 +26,7 @@ from mindroom.room_files.models import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-    from contextlib import AbstractAsyncContextManager
     from types import EllipsisType
-
-    from mindroom.constants import RuntimePaths
 
 __all__ = [
     "DIRECT_HTTP_ONLY_ENDPOINTS",
@@ -51,7 +47,6 @@ __all__ = [
     "resolve_path",
     "restore_trash",
     "restore_version",
-    "room_files_maintenance",
     "room_files_status",
     "router",
     "trash_entry",
@@ -328,8 +323,3 @@ DIRECT_HTTP_ONLY_ENDPOINTS: frozenset[object] = frozenset(
         room_files_transfer.head_raw_file,
     },
 )
-
-
-def room_files_maintenance(get_runtime_paths: Callable[[], RuntimePaths]) -> AbstractAsyncContextManager[None]:
-    """Provide the room-file maintenance lifecycle to the API app."""
-    return maintenance.room_files_maintenance(get_runtime_paths)

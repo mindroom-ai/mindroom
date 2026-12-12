@@ -295,7 +295,8 @@ class OrphanSweep:
                     if remaining == 0 or limit == 0:
                         return
             last_name = ""
-        self._after = (0, "")
+        if not stop.is_set():
+            self._after = (0, "")
 
 
 def _has_index(storage_root: Path) -> bool:

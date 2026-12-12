@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock
 import pytest
 from structlog.testing import capture_logs
 
-from mindroom.api import main, request_body_limit, room_files, room_files_transfer
+from mindroom.api import main, request_body_limit, room_files_transfer
 from mindroom.api.client_sessions import client_session_store
 from mindroom.constants import resolve_runtime_paths
 from mindroom.matrix.client_session import _RoomStateResponse
@@ -323,7 +323,7 @@ async def test_maintenance_retries_after_index_probe_error(
     monkeypatch.setattr(Path, "stat", probe)
     monkeypatch.setattr(maintenance, "_MAINTENANCE_SECONDS", 0.01)
     with capture_logs() as logs:
-        async with room_files.room_files_maintenance(lambda: web.paths):
+        async with maintenance.room_files_maintenance(lambda: web.paths):
             await asyncio.wait_for(retried.wait(), timeout=5)
     assert [
         (log["error_type"], log["log_level"]) for log in logs if log["event"] == "Room-file maintenance failed"
@@ -363,7 +363,7 @@ async def test_maintenance_joins_active_batch_without_draining_pending_batches(
 
     monkeypatch.setattr(store, "purge_expired_trash", purge)
     monkeypatch.setattr(store, "delete_trash_root", delete)
-    manager = room_files.room_files_maintenance(lambda: web.paths)
+    manager = maintenance.room_files_maintenance(lambda: web.paths)
     await manager.__aenter__()
     try:
         await asyncio.wait_for(started.wait(), timeout=5)

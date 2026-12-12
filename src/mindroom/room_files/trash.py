@@ -18,16 +18,7 @@ from mindroom.room_files.models import (
     TrashedEntryInfo,
     normalize_name,
 )
-from mindroom.room_files.tree import (
-    SUBTREE,
-    Tree,
-    check_etag,
-    check_name_budget,
-    entry_etag,
-    open_tree,
-    page_cursor,
-    page_key,
-)
+from mindroom.room_files.tree import SUBTREE, Tree, check_etag, entry_etag, open_tree, page_cursor, page_key
 from mindroom.sqlite_utils import begun
 
 if TYPE_CHECKING:
@@ -40,14 +31,14 @@ if TYPE_CHECKING:
 __all__ = ["list_trash", "purge_trash", "restore_trash", "trash_entry"]
 
 
-def _creators(tree: Tree, entry_id: str) -> list[str]:
-    return [
-        r[0]
-        for r in tree.conn.execute(
-            "SELECT DISTINCT created_by FROM entries WHERE room_id = ? AND trash_root_id = ?",
-            (tree.room_id, entry_id),
-        )
-    ]
+def _require_purge(tree: Tree, access: RoomAccess, entry_id: str) -> None:
+    if access.is_moderator:
+        return
+    rows = tree.conn.execute(
+        "SELECT DISTINCT created_by FROM entries WHERE room_id = ? AND trash_root_id = ?",
+        (tree.room_id, entry_id),
+    )
+    require_purge_permission(access, [row[0] for row in rows])
 
 
 def _trash_info(tree: Tree, access: RoomAccess, row: sqlite3.Row) -> TrashedEntryInfo:
@@ -59,7 +50,7 @@ def _trash_info(tree: Tree, access: RoomAccess, row: sqlite3.Row) -> TrashedEntr
         (tree.room_id, entry_id),
     ).fetchone()
     try:
-        require_purge_permission(access, [] if access.is_moderator else _creators(tree, entry_id))
+        _require_purge(tree, access, entry_id)
     except RoomAccessForbiddenError:
         can_purge = False
     else:
@@ -177,13 +168,12 @@ def restore_trash(
         check_etag(row, expected_etag)
         destination = row["original_parent_id"] if parent_id is ... else parent_id
         try:
-            parent = tree.folder_path(destination)
+            parent_prefix = tree.folder_prefix(destination)
         except (EntryNotFoundError, InvalidPathError):
             msg = "restore_parent_missing"
             raise InvalidMoveError(msg, "Choose a live folder to restore this entry into.") from None
         name, key = normalize_name(row["name"] if name is None else name)
-        budget = tree.name_budget(parent, entry_id=entry_id)
-        check_name_budget(name, budget)
+        budget = tree.check_name_budget(name, parent_prefix, entry_id=entry_id)
         if tree.child(destination, key) is not None:
             suggested, suggested_key = _suggest_name(tree, destination, name, budget)
             if on_conflict == "fail":
@@ -210,7 +200,7 @@ def purge_trash(storage_root: Path, access: RoomAccess, *, entry_id: str, expect
         tree = Tree(storage_root, conn, access.room_id)
         with begun(conn, write=True):
             row = tree.entry(entry_id, trash=True)
-            require_purge_permission(access, [] if access.is_moderator else _creators(tree, entry_id))
+            _require_purge(tree, access, entry_id)
             check_etag(row, expected_etag)
             candidates = store.delete_trash_root(conn, tree.room_id, entry_id)
         store.collect_blobs(storage_root, conn, candidates)

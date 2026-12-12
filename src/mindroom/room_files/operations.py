@@ -32,15 +32,7 @@ from mindroom.room_files.models import (
     normalize_name,
     split_virtual_path,
 )
-from mindroom.room_files.tree import (
-    VERSION_COLUMNS,
-    check_etag,
-    check_name_budget,
-    open_tree,
-    page_cursor,
-    page_key,
-    version_info,
-)
+from mindroom.room_files.tree import VERSION_COLUMNS, check_etag, open_tree, page_cursor, page_key, version_info
 
 if TYPE_CHECKING:
     import sqlite3
@@ -119,7 +111,7 @@ def _create(
     mime_type: str | None = None,
 ) -> sqlite3.Row:
     name, key = normalize_name(name)
-    check_name_budget(name, tree.name_budget(tree.folder_path(parent_id)))
+    tree.check_name_budget(name, tree.folder_prefix(parent_id))
     if tree.child(parent_id, key) is not None:
         raise NameConflictError
     quota = tree.quota()
@@ -187,7 +179,10 @@ def _insert_version(
     )
 
 
-def _validate_mime_type(mime_type: str) -> None:
+def _check_revision(used_bytes: int, size: int, mime_type: str) -> None:
+    if used_bytes + size > MAX_ROOM_BYTES:
+        msg = "room_quota_exceeded"
+        raise QuotaExceededError(msg)
     # The syntax is ASCII-only, so valid input has one UTF-8 byte per character.
     if len(mime_type) > MAX_MIME_TYPE_BYTES or not _MEDIA_TYPE.fullmatch(mime_type):
         raise InvalidMimeTypeError
@@ -197,10 +192,7 @@ def _publish(tree: Tree, payload: bytes, mime_type: str, used_bytes: int) -> tup
     size = len(payload)
     if size > MAX_FILE_BYTES:
         raise FileTooLargeError
-    if used_bytes + size > MAX_ROOM_BYTES:
-        msg = "room_quota_exceeded"
-        raise QuotaExceededError(msg)
-    _validate_mime_type(mime_type)
+    _check_revision(used_bytes, size, mime_type)
     digest = hashlib.sha256(payload).hexdigest()
     store.publish_blob(tree.root, digest, payload)
     return digest, size, mime_type
@@ -244,10 +236,7 @@ def _append(
         assert payload is not None
         blob = _publish(tree, payload, tree.version(row).mime_type if mime_type is None else mime_type, used_bytes)
     else:
-        if used_bytes + restored.size_bytes > MAX_ROOM_BYTES:
-            msg = "room_quota_exceeded"
-            raise QuotaExceededError(msg)
-        _validate_mime_type(restored.mime_type)
+        _check_revision(used_bytes, restored.size_bytes, restored.mime_type)
         blob = (restored.sha256, restored.size_bytes, restored.mime_type)
     entry_id, now = row["entry_id"], store.timestamp_ms()
     _insert_version(
@@ -374,11 +363,11 @@ def move_entry(
         parent_id = row["parent_id"] if new_parent_id is ... else new_parent_id
         name, key = normalize_name(row["name"] if new_name is None else new_name)
         try:
-            parent = tree.folder_path(parent_id)
+            parent_prefix = tree.folder_prefix(parent_id)
         except (EntryNotFoundError, InvalidPathError):
             msg = "invalid_move"
             raise InvalidMoveError(msg, "The destination must be a live folder.") from None
-        check_name_budget(name, tree.name_budget(parent, entry_id=entry_id, parent_id=parent_id))
+        tree.check_name_budget(name, parent_prefix, entry_id=entry_id, parent_id=parent_id)
         if (other := tree.child(parent_id, key)) is not None and other["entry_id"] != entry_id:
             raise NameConflictError
         if (parent_id, name) != (row["parent_id"], row["name"]):

@@ -12,7 +12,6 @@ from contextlib import (
     ExitStack,
     asynccontextmanager,
     contextmanager,
-    nullcontext,
     suppress,
 )
 from contextvars import Context
@@ -2398,7 +2397,7 @@ async def main(
         release_file_lock(runtime_lock)
 
 
-async def _run_runtime(  # noqa: C901, PLR0915
+async def _run_runtime(  # noqa: C901, PLR0912, PLR0915
     log_level: str,
     runtime_paths: RuntimePaths,
     *,
@@ -2512,10 +2511,6 @@ async def _run_runtime(  # noqa: C901, PLR0915
             _start_auxiliary_tasks(orchestrator, runtime_paths, shutdown_requested, journal_lost),
         )
 
-        # Use the API lifespan's worker when enabled; otherwise bind it to the primary runtime.
-        await runtime_lifetime.enter_async_context(
-            nullcontext() if api else room_files_maintenance(lambda: runtime_paths),
-        )
         if api:
             api_task = asyncio.create_task(
                 _run_api_server(
@@ -2528,11 +2523,14 @@ async def _run_runtime(  # noqa: C901, PLR0915
                 ),
                 name="api_server",
             )
-        elif egress_broker_enabled(runtime_paths):
-            logger.warning(
-                "egress_broker_not_started",
-                reason="the egress broker runs with the embedded API server, which is disabled",
-            )
+        else:
+            # Use the API lifespan's worker when enabled; otherwise bind it to the primary runtime.
+            await runtime_lifetime.enter_async_context(room_files_maintenance(lambda: runtime_paths))
+            if egress_broker_enabled(runtime_paths):
+                logger.warning(
+                    "egress_broker_not_started",
+                    reason="the egress broker runs with the embedded API server, which is disabled",
+                )
 
         orchestrator_task = asyncio.create_task(orchestrator.start(), name="orchestrator")
         shutdown_wait_task = asyncio.create_task(

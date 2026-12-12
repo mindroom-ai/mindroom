@@ -3537,7 +3537,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.api.main"
 depends_on = [
-    "mindroom.api.room_files",
+    "mindroom.room_files.maintenance",
     "mindroom.api.shared_model_accounts",
     "mindroom.api.client_api",
     "mindroom.api.app_state",
@@ -3636,12 +3636,11 @@ depends_on = [
     "mindroom.api.room_files_access",
     "mindroom.api.room_files_transfer",
     "mindroom.matrix.http_protocol",
-    "mindroom.room_files.maintenance",
     "mindroom.room_files.models",
     "mindroom.room_files.operations",
     "mindroom.room_files.trash",
 ]
-visibility = ["mindroom.api.client_api", "mindroom.api.main"]
+visibility = ["mindroom.api.client_api"]
 
 [[modules]]
 path = "mindroom.api.room_files_access"
@@ -3680,7 +3679,7 @@ depends_on = ["mindroom.plugin_http", "mindroom.room_files.models"]
 [[modules]]
 path = "mindroom.room_files.maintenance"
 depends_on = ["mindroom.background_tasks", "mindroom.logging_config", "mindroom.room_files.models", "mindroom.room_files.store"]
-visibility = ["mindroom.api.room_files", "mindroom.orchestrator"]
+visibility = ["mindroom.api.main", "mindroom.orchestrator"]
 
 [[modules]]
 path = "mindroom.room_files.models"

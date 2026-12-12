@@ -6,6 +6,7 @@ import os
 import sqlite3
 import stat
 from contextlib import closing, contextmanager
+from threading import Event
 from typing import TYPE_CHECKING
 
 import pytest
@@ -273,3 +274,35 @@ def test_orphan_sweep_bounds_inspections_and_resumes(tmp_path: Path, monkeypatch
         assert orphan.exists() == (passes < 2)
         assert later.exists() == (passes < 3)
     assert noise.exists()
+
+
+def test_orphan_sweep_preserves_cursor_when_stopped_in_final_shard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An interrupted scan of shard ff must not look like a completed sweep."""
+    shard = (tmp_path / _DB).parent / "blobs" / "ff"
+    shard.mkdir(parents=True)
+    (shard / ".cursor").touch()
+    monkeypatch.setattr(store, "_ORPHAN_SCAN_LIMIT", 1)
+    sweep, stop = store.OrphanSweep(), Event()
+    scandir = os.scandir
+
+    def interrupt(entries: Iterator[os.DirEntry[str]]) -> Iterator[os.DirEntry[str]]:
+        for entry in entries:
+            stop.set()
+            yield entry
+
+    @contextmanager
+    def stopped_scan(directory: int) -> Iterator[Iterator[os.DirEntry[str]]]:
+        with scandir(directory) as entries:
+            yield interrupt(entries)
+
+    with store.database(tmp_path) as conn:
+        sweep.run(tmp_path, conn, cutoff_ms=0, limit=1, stop=stop)
+        assert sweep._after == (255, ".cursor")
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "scandir", stopped_scan)
+            sweep.run(tmp_path, conn, cutoff_ms=0, limit=1, stop=stop)
+        assert stop.is_set()
+        assert sweep._after == (255, ".cursor")

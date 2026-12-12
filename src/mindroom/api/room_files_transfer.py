@@ -17,7 +17,7 @@ from starlette.requests import ClientDisconnect
 
 from mindroom.api.client_sessions import presented_session
 from mindroom.api.room_files_access import ReadAccess, RoomFileRoute, WriteAccess, refresh_access
-from mindroom.api.workspace_files import RawResponse, RawTicket, file_io
+from mindroom.api.workspace_files import RawResponse, RawTicket, file_io, raw_file_response, require_raw_ticket
 from mindroom.bounded_bytes import ByteLimitExceededError, collect_bounded_bytes
 from mindroom.plugin_http import ClientUser
 from mindroom.room_files import operations
@@ -165,7 +165,7 @@ class _CheckedRawResponse(RawResponse):
         length: int,
         status_code: int,
         headers: dict[str, str],
-        recheck: Callable[[], Awaitable[None]],
+        recheck: Callable[[], Awaitable[object]],
     ) -> None:
         super().__init__(fd, start, length, status_code, headers)
         self._recheck = recheck
@@ -193,12 +193,7 @@ class _CheckedRawResponse(RawResponse):
 
 
 async def _raw_file(request: Request, room_id: str, entry_id: str, ticket: str | None) -> Response:
-    if not ticket:
-        raise HTTPException(401, "A raw file ticket is required.")
-    try:
-        claims = raw.verify_raw_ticket(_RAW_TICKET_KEY, ticket)
-    except raw.InvalidRawTicketError:
-        raise HTTPException(401, "The raw file ticket is invalid or expired.") from None
+    claims = require_raw_ticket(_RAW_TICKET_KEY, ticket)
     claimed_entry, _, version = claims.path.partition("/")
     if (claims.room_id, claims.agent_user_id, claimed_entry) != (room_id, _TICKET_SCOPE, entry_id):
         raise HTTPException(403, "The raw file ticket is for another room or entry.")
@@ -210,57 +205,15 @@ async def _raw_file(request: Request, room_id: str, entry_id: str, ticket: str |
             raise HTTPException(403, "The raw file ticket is for another runtime.")
         return context
 
-    async def recheck() -> None:
-        await checked()
-
     context = await checked()
     entry, info, fd = await _open_blob(context, entry_id, int(version))
-    return await _raw_reply(request, entry, info, fd, recheck)
-
-
-async def _raw_reply(
-    request: Request,
-    entry: EntryInfo,
-    info: VersionInfo,
-    fd: int,
-    recheck: Callable[[], Awaitable[None]],
-) -> Response:
-    streaming = False
-    try:
-        headers = {
-            "Cache-Control": "no-store",
-            "X-Content-Type-Options": "nosniff",
-            "Referrer-Policy": "no-referrer",
-            "Accept-Ranges": "bytes",
-        }
-        size = info.size_bytes
-        start, end, status = 0, size - 1, 200
-        if request.method == "GET" and "if-range" not in request.headers:
-            try:
-                byte_range = raw.parse_byte_range(request.headers.get("range"), size)
-            except raw.UnsatisfiableRangeError:
-                headers.update({"Content-Range": f"bytes */{size}", "Content-Length": "0"})
-                return Response(status_code=416, headers=headers)
-            if byte_range is not None:
-                start, end, status = byte_range.start, byte_range.end, 206
-                headers["Content-Range"] = f"bytes {start}-{end}/{size}"
-        length = end - start + 1
-        media_type, disposition = raw.sniff_safe_media(entry.name, await file_io(os.pread, fd, 4096, 0))
-        headers.update(
-            {
-                "Content-Type": media_type,
-                "Content-Disposition": raw.content_disposition(disposition, entry.name),
-                "Content-Length": str(length),
-            },
-        )
-        if request.method == "HEAD" or length == 0:
-            return Response(status_code=status, headers=headers)
-        response = _CheckedRawResponse(fd, start, length, status, headers, recheck)
-        streaming = True
-        return response
-    finally:
-        if not streaming:
-            os.close(fd)
+    return await raw_file_response(
+        request,
+        fd,
+        info.size_bytes,
+        entry.name,
+        partial(_CheckedRawResponse, recheck=checked),
+    )
 
 
 @router.get("/entries/{entry_id}/raw")

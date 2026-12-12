@@ -41,7 +41,6 @@ __all__ = [
     "VERSION_COLUMNS",
     "Tree",
     "check_etag",
-    "check_name_budget",
     "entry_etag",
     "open_tree",
     "page_cursor",
@@ -187,29 +186,24 @@ class Tree:
             (row["parent_id"], row["name"], self.room_id),
         ).fetchone()[0]
 
-    def folder_path(self, entry_id: str | None) -> str:
-        """Resolve a live folder or the implicit root to a virtual path."""
+    def folder_prefix(self, entry_id: str | None) -> str:
+        """Return the path prefix for the children of a live folder or the implicit root."""
         if entry_id is None:
             return ""
         row = self.entry(entry_id)
         if row["kind"] != "folder":
             raise InvalidPathError(message="The parent entry must be a folder.")
-        return self.path(row)
+        return self.path(row) + "/"
 
     def version(self, row: sqlite3.Row, number: int | None = None) -> VersionInfo:
         """Load the current or selected immutable revision."""
         current = row["current_version"]
-        if current is None:
-            msg = "version_not_found"
-            raise EntryNotFoundError(msg)
-        number = current if number is None else number
-        if not 1 <= number <= current:
-            msg = "version_not_found"
-            raise EntryNotFoundError(msg)
-        version = self.conn.execute(
-            f"SELECT {VERSION_COLUMNS} FROM versions WHERE room_id = ? AND entry_id = ? AND version_number = ?",  # noqa: S608 - fixed SQL; all caller values are bound
-            (self.room_id, row["entry_id"], number),
-        ).fetchone()
+        version = None
+        if current is not None and 1 <= (selected := current if number is None else number) <= current:
+            version = self.conn.execute(
+                f"SELECT {VERSION_COLUMNS} FROM versions WHERE room_id = ? AND entry_id = ? AND version_number = ?",  # noqa: S608 - fixed SQL; all caller values are bound
+                (self.room_id, row["entry_id"], selected),
+            ).fetchone()
         if version is None:
             msg = "version_not_found"
             raise EntryNotFoundError(msg)
@@ -267,8 +261,15 @@ class Tree:
             raise EntryNotFoundError
         return row
 
-    def name_budget(self, parent: str, *, entry_id: str | None = None, parent_id: str | None = None) -> int:
-        """Calculate the remaining UTF-8 name budget for a subtree destination."""
+    def check_name_budget(
+        self,
+        name: str,
+        parent_prefix: str,
+        *,
+        entry_id: str | None = None,
+        parent_id: str | None = None,
+    ) -> int:
+        """Require the name to fit at the destination and return the available UTF-8 byte budget."""
         depth, size, cycle = (
             (0, 0, 0)
             if entry_id is None
@@ -281,9 +282,12 @@ class Tree:
         if cycle:
             msg = "invalid_move"
             raise InvalidMoveError(msg, "A folder cannot be moved into its own subtree.")
-        if (parent.count("/") + 1 if parent else 0) + 1 + depth > MAX_TREE_DEPTH:
+        if parent_prefix.count("/") + 1 + depth > MAX_TREE_DEPTH:
             raise InvalidPathError(message="The destination exceeds the room-file tree depth limit.")
-        return min(MAX_NAME_BYTES, MAX_PATH_BYTES - size - (len(parent.encode()) + 1 if parent else 0))
+        budget = min(MAX_NAME_BYTES, MAX_PATH_BYTES - size - len(parent_prefix.encode()))
+        if len(name.encode()) > budget:
+            raise InvalidPathError(message="The destination exceeds the room-file path length limit.")
+        return budget
 
     def list_entries(
         self,
@@ -294,8 +298,7 @@ class Tree:
         limit: int,
     ) -> tuple[list[EntryInfo], str | None]:
         """List live children or walk the tree in depth-first, folder-first order."""
-        parent_path = self.folder_path(parent_id)
-        prefix = parent_path + "/" if parent_path else ""
+        prefix = self.folder_prefix(parent_id)
         # Hex preserves UTF-8 ordering; '!' makes a shorter sibling key sort before its extensions.
         rows = self.conn.execute(
             """WITH RECURSIVE walk(entry_id, path, sort_key) AS (
@@ -320,12 +323,6 @@ class Tree:
         return [self.info(row, path=prefix + row["path"]) for row in rows[:limit]], (
             _entry_cursor(rows[limit - 1]) if len(rows) > limit else None
         )
-
-
-def check_name_budget(name: str, budget: int) -> None:
-    """Reject a name that exceeds the destination byte budget."""
-    if len(name.encode()) > budget:
-        raise InvalidPathError(message="The destination exceeds the room-file path length limit.")
 
 
 @contextmanager
