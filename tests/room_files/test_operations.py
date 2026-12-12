@@ -17,6 +17,7 @@ from mindroom.room_files.models import (
     InvalidMoveError,
     InvalidPathError,
     NameConflictError,
+    RoomFilesError,
     StaleEtagError,
     normalize_name,
     split_virtual_path,
@@ -73,6 +74,21 @@ def test_folded_sibling_key_preserves_nfc_display_and_room_boundary(tmp_path: Pa
     other = files.create_folder(tmp_path, OTHER_WRITER, name="CAFÉ")
     assert other.entry_id != folder.entry_id
     assert files.list_entries(tmp_path, OTHER_ROOM) == ([other], None)
+
+
+def test_updating_folder_content_returns_kind_conflict(tmp_path: Path) -> None:
+    """An existing folder is not a missing file version and cannot acquire content."""
+    folder = files.create_folder(tmp_path, ALICE_WRITER, name="folder")
+    with pytest.raises(RoomFilesError) as exc:
+        files.update_file(
+            tmp_path,
+            ALICE_WRITER,
+            entry_id=folder.entry_id,
+            expected_etag=folder.etag,
+            content_bytes=b"content",
+        )
+    assert (exc.value.status_code, exc.value.code) == (409, "not_a_file")
+    assert files.resolve_path(tmp_path, ROOM, "folder") == folder
 
 
 def test_keyset_pages_follow_deterministic_folder_first_walk(tmp_path: Path) -> None:

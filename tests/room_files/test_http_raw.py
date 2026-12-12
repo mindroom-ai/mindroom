@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock
 import pytest
 from structlog.testing import capture_logs
 
-from mindroom.api import main, room_files, room_files_transfer
+from mindroom.api import main, request_body_limit, room_files, room_files_transfer
 from mindroom.api.client_sessions import client_session_store
 from mindroom.constants import resolve_runtime_paths
 from mindroom.matrix.client_session import _RoomStateResponse
@@ -81,6 +81,21 @@ def test_large_raw_upload_and_range_on_the_ticketed_version(web: Web) -> None:
     assert attachment.headers["Content-Disposition"].startswith("attachment;")
     assert web.matrix.member_reads >= 9
     assert web.matrix.state_reads >= 9
+
+
+def test_streamed_upload_over_middleware_limit_has_room_file_error(web: Web, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The body-limit middleware's 413 uses the room-file error contract once the route starts reading."""
+    monkeypatch.setattr(request_body_limit, "_MAX_REQUEST_BODY_BYTES", 8)
+    web.app.add_middleware(request_body_limit.RequestBodyLimitMiddleware)
+    response = web.client.post(
+        f"{BASE}/upload",
+        params={"name": "oversized.txt"},
+        content=iter((b"first", b"second")),
+        headers=web.headers(),
+    )
+    assert response.status_code == 413
+    assert response.json()["code"] == "file_too_large"
+    assert not web.paths.storage_root.exists()
 
 
 def test_tampered_wrong_scope_expired_or_revoked_raw_tickets_fail(web: Web, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -221,9 +236,14 @@ async def test_upload_rejects_session_revoked_during_body(web: Web, method: str)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["member-left", "encryption-started", "peer-disconnected"])
-async def test_slow_raw_stream_cancels_and_closes_fd(web: Web, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
-    """While ASGI send is stalled, revoke access or disconnect; no more chunks or descriptors survive."""
+@pytest.mark.parametrize("change", ["member-left", "encryption-started", "recheck-failed", "peer-disconnected"])
+async def test_slow_raw_stream_cancels_and_closes_fd(
+    web: Web,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    change: str,
+) -> None:
+    """While ASGI send is stalled, stop the stream if access is lost, unknown, or the peer disconnects."""
     access = RoomAccess(ROOM, ALICE, True, False)
     created = operations.create_file(web.paths.storage_root, access, name="chunked", content_bytes=b"x" * 150_000)
     ticket = web.ticket(created.entry_id)
@@ -248,6 +268,9 @@ async def test_slow_raw_stream_cancels_and_closes_fd(web: Web, monkeypatch: pyte
                 raise OSError(msg)
             if change == "member-left":
                 web.matrix.members.clear()
+            elif change == "recheck-failed":
+                failure = AsyncMock(side_effect=RuntimeError("recheck failed"))
+                monkeypatch.setattr(room_files_transfer, "refresh_access", failure)
             else:
                 web.matrix.state = _RoomStateResponse.from_dict(
                     [event("m.room.create", {}), event("m.room.encryption", {})],
@@ -259,13 +282,28 @@ async def test_slow_raw_stream_cancels_and_closes_fd(web: Web, monkeypatch: pyte
     assert len(chunks) == 1
     assert len(chunks[0]) == 65_536
     assert len(opened_fds) == 1
+    if change == "recheck-failed":
+        assert "Room-file download access recheck failed (RuntimeError)" in caplog.text
     with pytest.raises(OSError, match="Bad file descriptor"):
         os.fstat(opened_fds[0])
 
 
 @pytest.mark.asyncio
-async def test_maintenance_retries_after_index_probe_error(web: Web, monkeypatch: pytest.MonkeyPatch) -> None:
-    """An inaccessible index is logged and retried without breaking lifespan shutdown."""
+@pytest.mark.parametrize(
+    ("failure", "logged_type", "level"),
+    [
+        (PermissionError(errno.EACCES, "index probe denied"), "RoomAccessUnavailableError", "warning"),
+        (RuntimeError("unexpected index probe failure"), "RuntimeError", "error"),
+    ],
+)
+async def test_maintenance_retries_after_index_probe_error(
+    web: Web,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: Exception,
+    logged_type: str,
+    level: str,
+) -> None:
+    """Even unexpected errors are logged and retried without breaking lifespan shutdown."""
     root = web.paths.storage_root
     index = root / "tracking/room_files/index.sqlite3"
     loop = asyncio.get_running_loop()
@@ -278,7 +316,7 @@ async def test_maintenance_retries_after_index_probe_error(web: Web, monkeypatch
         if path == index:
             if first_probe:
                 first_probe = False
-                raise PermissionError(errno.EACCES, "index probe denied")
+                raise failure
             loop.call_soon_threadsafe(retried.set)
         return stat(path, follow_symlinks=follow_symlinks)
 
@@ -287,8 +325,10 @@ async def test_maintenance_retries_after_index_probe_error(web: Web, monkeypatch
     with capture_logs() as logs:
         async with room_files.room_files_maintenance(lambda: web.paths):
             await asyncio.wait_for(retried.wait(), timeout=5)
-    assert [log["error_type"] for log in logs if log["event"] == "Room-file maintenance failed"] == [
-        "RoomAccessUnavailableError",
+    assert [
+        (log["error_type"], log["log_level"]) for log in logs if log["event"] == "Room-file maintenance failed"
+    ] == [
+        (logged_type, level),
     ]
     assert not root.exists()
 

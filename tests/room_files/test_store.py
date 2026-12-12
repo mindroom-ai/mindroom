@@ -5,18 +5,19 @@ from __future__ import annotations
 import os
 import sqlite3
 import stat
-from contextlib import closing
+from contextlib import closing, contextmanager
 from typing import TYPE_CHECKING
 
 import pytest
 
+from mindroom.path_confinement import open_directory_within_root
 from mindroom.room_files import operations as files
 from mindroom.room_files import store, trash
 from mindroom.room_files.models import RoomAccessUnavailableError
 from tests.room_files.support import ALICE, ALICE_WRITER, BOB, OTHER_ROOM, ROOM, blob_path, trash_latest
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Iterator
     from pathlib import Path
 
 _DB = "tracking/room_files/index.sqlite3"
@@ -142,6 +143,22 @@ def test_blob_storage_does_not_follow_symlinks(tmp_path: Path) -> None:
     assert outside.read_bytes() == b"bad"
 
 
+def test_blob_storage_reports_non_regular_blob_as_unavailable(tmp_path: Path) -> None:
+    """Reading or publishing against a non-file digest reports a storage error without replacing it."""
+    payload = b"xyz"
+    entry = files.create_file(tmp_path, ALICE_WRITER, name="file", content_bytes=payload)
+    blob = blob_path(tmp_path, payload)
+    blob.unlink()
+    blob.mkdir()
+    with pytest.raises(RoomAccessUnavailableError) as read_error:
+        files.read_file_bytes(tmp_path, ROOM, entry.entry_id)
+    with pytest.raises(RoomAccessUnavailableError) as write_error:
+        files.create_file(tmp_path, ALICE_WRITER, name="other", content_bytes=payload)
+    assert read_error.value.code == write_error.value.code == "storage_unavailable"
+    assert blob.is_dir()
+    assert files.list_entries(tmp_path, ROOM) == ([entry], None)
+
+
 def test_failed_metadata_commit_leaves_only_collectible_blob_and_rolls_back_parents(tmp_path: Path) -> None:
     """A failed SQLite write can orphan durable bytes but never expose partial metadata or create parents."""
     files.get_room_quota(tmp_path, ROOM)
@@ -231,23 +248,28 @@ def test_orphan_sweep_bounds_inspections_and_resumes(tmp_path: Path, monkeypatch
     orphan = blob_path(tmp_path, b"orphan")
     orphan.parent.mkdir(parents=True)
     orphan.touch()
-    (orphan.parent / "noise").touch()
+    noise = orphan.parent / ".noise"
+    noise.touch()
+    later = orphan.with_name(orphan.name[:2] + "f" * 62)
+    later.touch()
     now = store.timestamp_ms() + 3600_001
-    original = store._orphan_entries
-    inspected: list[str] = []
+    opened: list[int] = []
 
-    def track(root: Path) -> Generator[tuple[int, str, str]]:
-        with closing(original(root)) as entries:
-            for entry in entries:
-                inspected.append(entry[2])
-                yield entry
+    @contextmanager
+    def track(root: Path, relative: str | Path) -> Iterator[int]:
+        with open_directory_within_root(root, relative) as directory:
+            if relative == orphan.parent.relative_to(root):
+                opened.append(directory)
+            yield directory
 
-    monkeypatch.setattr(store, "_orphan_entries", track)
+    monkeypatch.setattr(store, "open_directory_within_root", track)
     monkeypatch.setattr(store, "_ORPHAN_SCAN_LIMIT", 1)
-    with closing(store.OrphanSweep()) as sweep:
+    sweep = store.OrphanSweep()
+    for passes in range(1, 4):
         assert store.purge_expired_trash(tmp_path, now_ms=now, sweep=sweep) == 0
-        assert len(inspected) == 1
-        assert store.purge_expired_trash(tmp_path, now_ms=now, sweep=sweep) == 0
-        assert sorted(inspected) == sorted(["noise", orphan.name])
-    assert not orphan.exists()
-    assert (orphan.parent / "noise").exists()
+        assert len(opened) == passes
+        with pytest.raises(OSError, match="Bad file descriptor"):
+            os.fstat(opened[-1])
+        assert orphan.exists() == (passes < 2)
+        assert later.exists() == (passes < 3)
+    assert noise.exists()

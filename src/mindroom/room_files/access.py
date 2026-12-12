@@ -48,31 +48,25 @@ def require_write_permission(access: RoomAccess) -> None:
 def _state_key(event: object) -> tuple[str, str]:
     if not isinstance(event, Mapping) or not isinstance(event_type := event.get("type"), str):
         raise encryption_state_unavailable()
-    if not isinstance(key := event.get("state_key"), str):
-        if event_type == "m.room.encryption":
-            raise RoomEncryptedError
-        raise encryption_state_unavailable()
-    if event_type != "m.room.encryption" and not isinstance(event.get("content"), dict):
+    if not isinstance(key := event.get("state_key"), str) or not isinstance(event.get("content"), dict):
         raise encryption_state_unavailable()
     return event_type, key
 
 
 def _plaintext_power(state_response: nio.RoomGetStateResponse) -> RoomPower:
+    # Even a stray key, malformed content, or ambiguous power levels cannot make a room plaintext.
+    if any(isinstance(event, Mapping) and event.get("type") == "m.room.encryption" for event in state_response.events):
+        raise RoomEncryptedError
     auth_keys: set[tuple[str, str]] = set()
     create = None
-    encrypted = False
     for event in state_response.events:
         event_type, key = _state_key(event)
-        # Even a stray state key or malformed content cannot make a room plaintext.
-        encrypted |= event_type == "m.room.encryption"
         if event_type in _AUTH_TYPES:
             if (event_type, key) in auth_keys:
                 raise encryption_state_unavailable()
             auth_keys.add((event_type, key))
         if (event_type, key) == _CREATE_KEY:
             create = event
-    if encrypted:
-        raise RoomEncryptedError
     if create is None:
         raise encryption_state_unavailable()
     # Only the canonical create event may grant v12 creator power.

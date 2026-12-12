@@ -6,8 +6,10 @@ import os
 import re
 import sqlite3
 import stat
-from contextlib import closing, contextmanager, nullcontext, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 from datetime import UTC, datetime
+from heapq import nsmallest
+from itertools import takewhile
 from pathlib import Path
 from threading import Event, Lock
 from time import time_ns
@@ -23,7 +25,7 @@ from mindroom.room_files.models import TRASH_RETENTION_DAYS, RoomAccessUnavailab
 from mindroom.sqlite_utils import begun, ensure_delete_journal
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Iterable, Iterator
+    from collections.abc import Iterable, Iterator
 
 __all__ = [
     "TRASH_RETENTION_MS",
@@ -162,9 +164,20 @@ def _prepare_database(conn: sqlite3.Connection, directory: int) -> None:
                 raise storage_unavailable()
 
 
+@contextmanager
+def _blob_storage_errors() -> Iterator[None]:
+    try:
+        yield
+    except (OSError, ValueError) as error:
+        raise storage_unavailable() from error
+
+
 def publish_blob(storage_root: Path, sha256: str, payload: bytes) -> None:
     """Publish a complete blob before committing a reference, under the database write lock."""
-    with open_durable_directory_within_root(storage_root, _SUBDIR / "blobs" / sha256[:2], mode=0o700) as directory:
+    with (
+        _blob_storage_errors(),
+        open_durable_directory_within_root(storage_root, _SUBDIR / "blobs" / sha256[:2], mode=0o700) as directory,
+    ):
         try:
             fd = open_regular_file_at(directory, sha256)
         except FileNotFoundError:
@@ -177,16 +190,14 @@ def publish_blob(storage_root: Path, sha256: str, payload: bytes) -> None:
 
 def open_blob(storage_root: Path, sha256: str, size_bytes: int) -> int:
     """Pin the immutable bytes before the reader releases its SQLite transaction."""
-    with open_directory_within_root(storage_root, _SUBDIR / "blobs" / sha256[:2]) as directory:
-        fd = open_regular_file_at(directory, sha256)
-    try:
-        if os.fstat(fd).st_size == size_bytes:
-            return fd
-    except BaseException:
-        os.close(fd)
-        raise
-    os.close(fd)
-    raise storage_unavailable()
+    with _blob_storage_errors(), ExitStack() as cleanup:
+        with open_directory_within_root(storage_root, _SUBDIR / "blobs" / sha256[:2]) as directory:
+            fd = open_regular_file_at(directory, sha256)
+            cleanup.callback(os.close, fd)
+        if os.fstat(fd).st_size != size_bytes:
+            raise storage_unavailable()
+        cleanup.pop_all()
+        return fd
 
 
 def delete_trash_root(conn: sqlite3.Connection, room_id: str, entry_id: str) -> set[str]:
@@ -236,59 +247,55 @@ def collect_blobs(
                     _unlink_after_index_sync(storage_root, directory, sha256)
 
 
-def _orphan_entries(storage_root: Path) -> Generator[tuple[int, str, str]]:
-    for shard in range(256):
-        prefix = f"{shard:02x}"
-        with (
-            suppress(FileNotFoundError),
-            open_directory_within_root(storage_root, _SUBDIR / "blobs" / prefix) as directory,
-            os.scandir(directory) as entries,
-        ):
-            for entry in entries:
-                yield directory, prefix, entry.name
+def _collect_orphan(storage_root: Path, conn: sqlite3.Connection, directory: int, name: str, cutoff_ms: int) -> bool:
+    with begun(conn, write=True), suppress(FileNotFoundError):
+        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        if stat.S_ISREG(info.st_mode) and info.st_mtime_ns // 1_000_000 < cutoff_ms and not _referenced(conn, name):
+            _unlink_after_index_sync(storage_root, directory, name)
+            return True
+    return False
 
 
 class OrphanSweep:
-    """Resume a bounded sweep across hourly passes without holding any SQLite connection."""
+    """Resume a bounded sweep across hourly passes, retaining only the last inspected key."""
 
     def __init__(self) -> None:
         self._root: Path | None = None
-        self._entries: Generator[tuple[int, str, str]] | None = None
-
-    def close(self) -> None:
-        """Release the current shard's directory handles, if any."""
-        if self._entries is not None:
-            self._entries.close()
-            self._entries = None
+        self._after = (0, "")
 
     def run(self, storage_root: Path, conn: sqlite3.Connection, cutoff_ms: int, limit: int, stop: Event) -> None:
-        """Bound directory entries inspected as well as deletions, including in a shard full of live blobs."""
+        """Bound candidate inspections and deletions, closing all directories before returning."""
         if storage_root != self._root:
-            self.close()
             self._root = storage_root
-        if self._entries is None:
-            self._entries = _orphan_entries(storage_root)
-        for _ in range(_ORPHAN_SCAN_LIMIT):
+            self._after = (0, "")
+        remaining = _ORPHAN_SCAN_LIMIT
+        first_shard, last_name = self._after
+        for shard in range(first_shard, 256):
             if stop.is_set():
                 return
-            candidate = next(self._entries, None)
-            if candidate is None:
-                self.close()
-                return
-            directory, prefix, name = candidate
-            if not (_TEMP_NAME.fullmatch(name) or (name.startswith(prefix) and _BLOB_NAME.fullmatch(name))):
-                continue
-            with begun(conn, write=True), suppress(FileNotFoundError):
-                info = os.stat(name, dir_fd=directory, follow_symlinks=False)
-                if (
-                    stat.S_ISREG(info.st_mode)
-                    and info.st_mtime_ns // 1_000_000 < cutoff_ms
-                    and not _referenced(conn, name)
-                ):
-                    _unlink_after_index_sync(storage_root, directory, name)
-                    limit -= 1
-                    if limit == 0:
+            prefix = f"{shard:02x}"
+            with (
+                suppress(FileNotFoundError),
+                open_directory_within_root(storage_root, _SUBDIR / "blobs" / prefix) as directory,
+            ):
+                # Read names only to select a bounded window in lexical order, even if the cursor entry was deleted.
+                with os.scandir(directory) as entries:
+                    names = nsmallest(
+                        remaining,
+                        (e.name for e in takewhile(lambda _: not stop.is_set(), entries) if e.name > last_name),
+                    )
+                for name in names:
+                    if stop.is_set():
                         return
+                    self._after = (shard, name)
+                    remaining -= 1
+                    valid = _TEMP_NAME.fullmatch(name) or (name.startswith(prefix) and _BLOB_NAME.fullmatch(name))
+                    if valid and _collect_orphan(storage_root, conn, directory, name, cutoff_ms):
+                        limit -= 1
+                    if remaining == 0 or limit == 0:
+                        return
+            last_name = ""
+        self._after = (0, "")
 
 
 def _has_index(storage_root: Path) -> bool:
@@ -314,8 +321,6 @@ def purge_expired_trash(
         msg = "Trash maintenance needs a positive batch size."
         raise ValueError(msg)
     if not _has_index(storage_root):
-        if sweep is not None:
-            sweep.close()
         return 0
     stop = Event() if stop is None else stop
     if stop.is_set():
@@ -340,6 +345,6 @@ def purge_expired_trash(
             if len(roots) < batch_limit:
                 break
         if not stop.is_set():
-            with closing(OrphanSweep()) if sweep is None else nullcontext(sweep) as orphan_sweep:
-                orphan_sweep.run(storage_root, conn, now_ms - _HOUR_MS, batch_limit, stop)
+            orphan_sweep = OrphanSweep() if sweep is None else sweep
+            orphan_sweep.run(storage_root, conn, now_ms - _HOUR_MS, batch_limit, stop)
     return count

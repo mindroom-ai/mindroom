@@ -27,6 +27,7 @@ from mindroom.room_files.models import (
     InvalidMoveError,
     InvalidPathError,
     NameConflictError,
+    NotAFileError,
     QuotaExceededError,
     normalize_name,
     split_virtual_path,
@@ -225,14 +226,16 @@ def _append(
     access: RoomAccess,
     row: sqlite3.Row,
     *,
+    expected_etag: str | None,
     payload: bytes | None = None,
     mime_type: str | None = None,
-    restored: VersionInfo | None = None,
+    restore_version_number: int | None = None,
 ) -> EntryInfo:
+    if row["kind"] != "file":
+        raise NotAFileError
+    check_etag(row, expected_etag)
+    restored = None if restore_version_number is None else tree.version(row, restore_version_number)
     current = row["current_version"]
-    if current is None:
-        msg = "version_not_found"
-        raise EntryNotFoundError(msg)
     if current >= MAX_VERSIONS_PER_FILE:
         msg = "version_limit_exceeded"
         raise QuotaExceededError(msg)
@@ -277,8 +280,7 @@ def update_file(
     require_write_permission(access)
     with open_tree(storage_root, access.room_id, write=True) as tree:
         row = tree.entry(entry_id)
-        check_etag(row, expected_etag)
-        return _append(tree, access, row, payload=content_bytes, mime_type=mime_type)
+        return _append(tree, access, row, expected_etag=expected_etag, payload=content_bytes, mime_type=mime_type)
 
 
 def write_file_at_path(
@@ -308,8 +310,7 @@ def write_file_at_path(
                 raise InvalidPathError(message="The parent entry must be a folder.")
             parent_id = row["entry_id"]
         if (row := tree.child(parent_id, parts[-1].casefold())) is not None:
-            check_etag(row, expected_etag)
-            return _append(tree, access, row, payload=content_bytes, mime_type=mime_type)
+            return _append(tree, access, row, expected_etag=expected_etag, payload=content_bytes, mime_type=mime_type)
         if expected_etag is not None:
             raise EntryNotFoundError
         return tree.info(_create(tree, access, parts[-1], parent_id, payload=content_bytes, mime_type=mime_type))
@@ -427,6 +428,4 @@ def restore_version(
     require_write_permission(access)
     with open_tree(storage_root, access.room_id, write=True) as tree:
         row = tree.entry(entry_id)
-        check_etag(row, expected_etag)
-        old = tree.version(row, version_number)
-        return _append(tree, access, row, restored=old)
+        return _append(tree, access, row, expected_etag=expected_etag, restore_version_number=version_number)

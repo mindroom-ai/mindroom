@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager, closing, suppress
+from contextlib import asynccontextmanager, suppress
 from functools import partial
 from threading import Event
 from typing import TYPE_CHECKING
@@ -31,15 +31,16 @@ async def room_files_maintenance(get_runtime_paths: Callable[[], RuntimePaths]) 
     stop_worker = Event()
 
     async def maintain() -> None:
-        with closing(store.OrphanSweep()) as sweep:
-            purge = partial(store.purge_expired_trash, stop=stop_worker, sweep=sweep)
-            while not stop.is_set():
-                try:
-                    await run_blocking_until_complete(purge, get_runtime_paths().storage_root)
-                except RoomFilesError as error:
-                    logger.warning("Room-file maintenance failed", error_type=type(error).__name__)
-                with suppress(TimeoutError):
-                    await asyncio.wait_for(stop.wait(), timeout=_MAINTENANCE_SECONDS)
+        purge = partial(store.purge_expired_trash, stop=stop_worker, sweep=store.OrphanSweep())
+        while not stop.is_set():
+            try:
+                await run_blocking_until_complete(purge, get_runtime_paths().storage_root)
+            except RoomFilesError as error:
+                logger.warning("Room-file maintenance failed", error_type=type(error).__name__)
+            except Exception as error:
+                logger.exception("Room-file maintenance failed", error_type=type(error).__name__)
+            with suppress(TimeoutError):
+                await asyncio.wait_for(stop.wait(), timeout=_MAINTENANCE_SECONDS)
 
     task = asyncio.create_task(maintain(), name="room_files_maintenance")
     try:

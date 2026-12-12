@@ -28,6 +28,7 @@ __all__ = [
     "InvalidMoveError",
     "InvalidPathError",
     "NameConflictError",
+    "NotAFileError",
     "QuotaExceededError",
     "RoomAccess",
     "RoomAccessForbiddenError",
@@ -137,6 +138,13 @@ class NameConflictError(RoomFilesError):
             "An entry with this name already exists.",
             extra={} if suggested_name is None else {"suggested_name": suggested_name},
         )
+
+
+class NotAFileError(RoomFilesError):
+    """The target exists but is a folder and cannot hold file versions."""
+
+    def __init__(self) -> None:
+        super().__init__("not_a_file", 409, "The target is a folder, not a file.")
 
 
 class InvalidMoveError(RoomFilesError):

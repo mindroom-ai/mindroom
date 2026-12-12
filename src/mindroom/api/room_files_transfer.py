@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import logging
 import os
 import secrets
 from functools import partial
@@ -11,6 +12,7 @@ from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import ClientDisconnect
 
 from mindroom.api.client_sessions import presented_session
@@ -20,7 +22,7 @@ from mindroom.bounded_bytes import ByteLimitExceededError, collect_bounded_bytes
 from mindroom.plugin_http import ClientUser
 from mindroom.room_files import operations
 from mindroom.room_files.access import require_write_permission
-from mindroom.room_files.models import MAX_FILE_BYTES, EntryInfo, FileTooLargeError, RoomFilesError
+from mindroom.room_files.models import MAX_FILE_BYTES, EntryInfo, FileTooLargeError
 from mindroom.workspace_files import raw
 
 if TYPE_CHECKING:
@@ -42,6 +44,7 @@ __all__ = [
 ]
 
 router = APIRouter(route_class=RoomFileRoute)
+logger = logging.getLogger(__name__)
 
 _RAW_TICKET_KEY = secrets.token_bytes(32)
 _TICKET_SCOPE = "room-files:v1"
@@ -59,7 +62,7 @@ async def _upload(request: Request, context: AuthorizedRoom) -> tuple[Authorized
         payload = await collect_bounded_bytes(request.stream(), max_bytes=MAX_FILE_BYTES)
     except ByteLimitExceededError:
         raise FileTooLargeError from None
-    except HTTPException as error:
+    except StarletteHTTPException as error:
         if error.status_code == 413:
             raise FileTooLargeError from None
         raise
@@ -172,7 +175,8 @@ class _CheckedRawResponse(RawResponse):
             await asyncio.sleep(_RECHECK_SECONDS)
             try:
                 await self._recheck()
-            except (RoomFilesError, HTTPException):
+            except Exception as error:
+                logger.warning("Room-file download access recheck failed (%s)", type(error).__name__)
                 raise _RawAccessLostError from None
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:

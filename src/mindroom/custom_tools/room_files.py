@@ -92,19 +92,6 @@ class RoomFilesTools(Toolkit):
     offer_output_path = False
     allow_output_files = False
 
-    def __init__(self) -> None:
-        super().__init__(
-            tools=[
-                self.list_room_files,
-                self.read_room_file,
-                self.write_room_file,
-                self.move_room_file,
-                self.delete_room_file,
-                self.list_room_file_versions,
-                self.restore_room_file_version,
-            ],
-        )
-
     @tool(read_only=True)
     async def list_room_files(
         self,

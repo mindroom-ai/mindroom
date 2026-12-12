@@ -75,6 +75,7 @@ def context(tmp_path: Path) -> ToolRuntimeContext:
 def test_tool_definition_offers_only_the_settled_actions() -> None:
     """The toolkit cannot emit host output files, offload, or purge and only reads are safe to replay."""
     toolkit = RoomFilesTools()
+    assert toolkit.name == "room_files"
     assert not toolkit.offer_background_after
     assert not toolkit.offer_output_path
     assert not toolkit.allow_output_files
@@ -92,6 +93,17 @@ def test_tool_definition_offers_only_the_settled_actions() -> None:
         "read_room_file",
         "list_room_file_versions",
     }
+
+
+@pytest.mark.asyncio
+async def test_tool_write_to_folder_reports_kind_conflict(context: ToolRuntimeContext) -> None:
+    """A path that names an existing folder is never a writable file, even without an ETag."""
+    toolkit = RoomFilesTools()
+    with tool_runtime_context(context):
+        assert json.loads(await toolkit.write_room_file("folder/notes.md", "kept"))["status"] == "ok"
+        error = json.loads(await toolkit.write_room_file("folder", "replacement"))
+        assert (error["status"], error["code"]) == ("error", "not_a_file")
+        assert json.loads(await toolkit.read_room_file("folder/notes.md"))["content"] == "kept"
 
 
 @pytest.mark.asyncio

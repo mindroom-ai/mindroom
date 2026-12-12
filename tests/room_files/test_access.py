@@ -48,7 +48,7 @@ def test_unrelated_dropped_event_does_not_disable_files() -> None:
     assert authorize_room_access(ROOM, ALICE, _MEMBERS, state).may_write
 
 
-@pytest.mark.parametrize("event_type", ["m.room.create", "m.room.power_levels", "m.room.encryption"])
+@pytest.mark.parametrize("event_type", ["m.room.create", "m.room.power_levels"])
 def test_duplicate_auth_key_never_last_wins(event_type: str) -> None:
     """Duplicates make the authorization state ambiguous, even if the contents agree."""
     events = [] if event_type == "m.room.create" else [event("m.room.create", {})]
@@ -56,6 +56,18 @@ def test_duplicate_auth_key_never_last_wins(event_type: str) -> None:
     state = _RoomStateResponse.from_dict(events, ROOM)
     with pytest.raises(RoomAccessUnavailableError):
         authorize_room_access(ROOM, ALICE, _MEMBERS, state)
+
+
+@pytest.mark.parametrize("duplicate_type", ["m.room.encryption", "m.room.power_levels"])
+def test_encryption_takes_precedence_over_duplicate_auth_keys(duplicate_type: str) -> None:
+    """A positive encryption event disables files even when the authorization state is ambiguous."""
+    events = [event("m.room.create", {}), event(duplicate_type, {}), event(duplicate_type, {})]
+    if duplicate_type != "m.room.encryption":
+        events.append(event("m.room.encryption", {}))
+    state = _RoomStateResponse.from_dict(events, ROOM)
+    with pytest.raises(RoomEncryptedError) as exc:
+        authorize_room_access(ROOM, ALICE, _MEMBERS, state)
+    assert (exc.value.status_code, exc.value.code, exc.value.extra) == (403, "encrypted_room", {"enabled": False})
 
 
 @pytest.mark.parametrize(("key", "content"), [("", {}), ("unexpected", {}), ("unexpected", None)])
