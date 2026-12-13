@@ -120,6 +120,9 @@ const mailPath = "/api/connections/agents/personal/mail";
 const issueDetail = "MindRoom could not verify access to the destination.";
 const clientSetupGuidance =
   "This service needs its OAuth client saved in the MindRoom dashboard before it can connect.";
+const registrationRefusedGuidance =
+  "The authorization server refused automatic OAuth client registration. " +
+  "An administrator can configure a custom OAuth client in the MindRoom dashboard.";
 
 it.each([
   [
@@ -1044,6 +1047,14 @@ describe("connections", () => {
 
   it.each([
     { detail: clientSetupGuidance, expected: clientSetupGuidance },
+    {
+      detail: registrationRefusedGuidance,
+      expected: registrationRefusedGuidance,
+    },
+    {
+      detail: "Could not start account connection",
+      expected: "Could not start account connection",
+    },
     {
       detail: undefined,
       expected: "Could not complete the request. Try again.",

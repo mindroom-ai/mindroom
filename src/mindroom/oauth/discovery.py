@@ -25,6 +25,7 @@ from mindroom.logging_config import get_logger
 from mindroom.oauth.providers import (
     OAuthCallbackRefusedError,
     OAuthClientConfigResolution,
+    OAuthClientRegistrationRefusedError,
     OAuthProvider,
     OAuthProviderError,
     OAuthRuntimeBootstrapper,
@@ -507,9 +508,9 @@ async def _post_registration(
     *,
     callback_moved: bool,
 ) -> dict[str, Any]:
-    """Register a client; the server refusing a moved callback raises `OAuthCallbackRefusedError` naming it."""
+    """Register a client; distinguish an explicit refusal from a failed request."""
     await _validate_url(registration_url, config, runtime_paths)
-    refused = False
+    registration_status = None
     try:
         async with _http_client(config, runtime_paths) as client:
             response = await client.post(
@@ -517,14 +518,16 @@ async def _post_registration(
                 json=_registration_payload(provider, runtime_paths),
                 headers={"Accept": _JSON_CONTENT_TYPE, "Content-Type": _JSON_CONTENT_TYPE},
             )
-            # RFC 7591 answers 400 to client metadata the server refuses, such as a callback it does not accept.
-            refused = callback_moved and response.status_code == 400
+            registration_status = response.status_code
             response.raise_for_status()
             registration = response.json()
     except Exception as exc:
-        if not refused:
+        if registration_status is None or not 400 <= registration_status < 500:
             msg = f"{config.error_label} dynamic client registration failed"
             raise OAuthProviderError(msg) from exc
+        # RFC 7591 answers 400 to client metadata the server refuses, such as a callback it does not accept.
+        if not callback_moved or registration_status != 400:
+            raise OAuthClientRegistrationRefusedError from exc
         redirect_uri = provider.default_redirect_uri(runtime_paths)
         logger.warning("oauth_dynamic_client_callback_refused", provider_id=provider.id, redirect_uri=redirect_uri)
         msg = (

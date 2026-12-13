@@ -48,6 +48,7 @@ __all__ = [
     "OAuthClaimValidationError",
     "OAuthClientConfig",
     "OAuthClientConfigResolution",
+    "OAuthClientRegistrationRefusedError",
     "OAuthConnectionIssue",
     "OAuthConnectionRequired",
     "OAuthConsentGroup",
@@ -247,7 +248,19 @@ class OAuthUserFacingError(OAuthProviderError):
     """Raised when a provider cannot connect for a reason the person can act on; the message is safe to show."""
 
 
-class OAuthCallbackRefusedError(OAuthUserFacingError):
+class OAuthClientRegistrationRefusedError(OAuthUserFacingError):
+    """Raised on an explicit client registration refusal, not a transport or server failure."""
+
+    public_detail = (
+        "The authorization server refused automatic OAuth client registration. "
+        "An administrator can configure a custom OAuth client in the MindRoom dashboard."
+    )
+
+    def __init__(self, message: str | None = None) -> None:
+        super().__init__(message or self.public_detail)
+
+
+class OAuthCallbackRefusedError(OAuthClientRegistrationRefusedError):
     """Raised when the authorization server refuses a client for MindRoom's new callback."""
 
 

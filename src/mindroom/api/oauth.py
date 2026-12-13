@@ -80,6 +80,7 @@ from mindroom.oauth.providers import (
     OAuthAccessVerificationResult,
     OAuthClaimValidationError,
     OAuthClientConfigResolution,
+    OAuthClientRegistrationRefusedError,
     OAuthConnectionIssue,
     OAuthProvider,
     OAuthProviderError,
@@ -214,7 +215,11 @@ class _UnknownOAuthProviderError(HTTPException):
 
 
 class OAuthClientSetupRequiredError(HTTPException):
-    """Connection setup found no stored OAuth client and could not provision one."""
+    """Connection needs a saved OAuth client; portal guidance omits dashboard-only details."""
+
+    def __init__(self, public_detail: str, *, dashboard_detail: str | None = None) -> None:
+        super().__init__(status_code=503, detail=dashboard_detail or public_detail)
+        self.public_detail = public_detail
 
 
 def _load_provider(
@@ -310,6 +315,8 @@ async def _client_config_resolution_for_request(
     """Resolve an OAuth client that can return to the requesting browser host."""
     try:
         resolution = await provider.client_config_resolution_async(runtime_paths)
+    except OAuthClientRegistrationRefusedError as exc:
+        raise OAuthClientSetupRequiredError(exc.public_detail, dashboard_detail=str(exc)) from exc
     except OAuthUserFacingError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except OAuthProviderError as exc:
@@ -440,10 +447,11 @@ async def _connect_context(
         target = _resolve_oauth_credentials_target(request, provider, agent_name=agent_name)
         context = _credential_context(provider, target)
     if resolution is None:
-        detail = (
+        public_detail = "This service needs its OAuth client saved in the MindRoom dashboard before it can connect."
+        dashboard_detail = (
             f"{provider.display_name} needs its OAuth client saved in the MindRoom dashboard before it can connect."
         )
-        raise OAuthClientSetupRequiredError(status_code=503, detail=detail)
+        raise OAuthClientSetupRequiredError(public_detail, dashboard_detail=dashboard_detail)
     return context
 
 
@@ -452,6 +460,8 @@ def _authorization_start_errors(provider: OAuthProvider) -> Iterator[None]:
     """Refuse a connect whose provider cannot start the authorization, naming only what the user can act on."""
     try:
         yield
+    except OAuthClientRegistrationRefusedError as exc:
+        raise OAuthClientSetupRequiredError(exc.public_detail, dashboard_detail=str(exc)) from exc
     except OAuthUserFacingError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except OAuthProviderError as exc:

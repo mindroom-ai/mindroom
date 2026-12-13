@@ -558,7 +558,7 @@ async def connect(
         return await oauth.start_connect(request, provider_id, agent_name=agent_name)
     except HTTPException as exc:
         detail = (
-            "This service needs its OAuth client saved in the MindRoom dashboard before it can connect."
+            exc.public_detail
             if isinstance(exc, oauth.OAuthClientSetupRequiredError)
             else "Could not start account connection"
         )

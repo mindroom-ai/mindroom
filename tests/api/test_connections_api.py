@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import time
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import parse_qs, urlparse
 
@@ -1181,11 +1181,30 @@ def test_state_never_bootstraps_an_oauth_client_to_read_connected_state(
     assert bootstrapped == []
 
 
-@pytest.mark.parametrize("registration_status", [403, 201, None], ids=["refused", "registered", "no-registration"])
+@pytest.mark.parametrize(
+    ("registration_status", "expected_detail"),
+    [
+        pytest.param(
+            403,
+            "The authorization server refused automatic OAuth client registration. "
+            "An administrator can configure a custom OAuth client in the MindRoom dashboard.",
+            id="refused",
+        ),
+        pytest.param(502, "Could not start account connection", id="server-error"),
+        pytest.param("network", "Could not start account connection", id="network-error"),
+        pytest.param(201, None, id="registered"),
+        pytest.param(
+            None,
+            "This service needs its OAuth client saved in the MindRoom dashboard before it can connect.",
+            id="no-registration",
+        ),
+    ],
+)
 def test_mcp_oauth_status_defers_registration_to_connect(
     portal: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
-    registration_status: int | None,
+    registration_status: int | Literal["network"] | None,
+    expected_detail: str | None,
 ) -> None:
     """Only Connect discovers setup options, then registers a client or explains why setup is needed."""
     origin = "https://portal.example.dev"
@@ -1222,9 +1241,16 @@ def test_mcp_oauth_status_defers_registration_to_connect(
             return httpx.Response(200, json=metadata)
         assert operation == ("POST", registration_url)
         assert registration_status is not None
+        if registration_status == "network":
+            msg = "Private network error"
+            raise httpx.ConnectError(msg, request=request)
         return httpx.Response(
             registration_status,
-            json={"client_id": "registered-client", "redirect_uris": [redirect_uri]},
+            json=(
+                {"client_id": "registered-client", "redirect_uris": [redirect_uri]}
+                if registration_status == 201
+                else {"error_description": "Private provider detail"}
+            ),
         )
 
     monkeypatch.setattr(
@@ -1246,18 +1272,11 @@ def test_mcp_oauth_status_defers_registration_to_connect(
     assert not requests
 
     connect = client.post(f"{path}/connect", headers=headers, json={})
-    if registration_status is None:
-        assert requests == [("GET", metadata_url)]
+    assert requests == [("GET", metadata_url)] + ([("POST", registration_url)] if registration_status else [])
+    if expected_detail is not None:
         assert connect.status_code == 503
-        assert connect.json()["detail"] == (
-            "This service needs its OAuth client saved in the MindRoom dashboard before it can connect."
-        )
+        assert connect.json()["detail"] == expected_detail
         assert "no-store" in connect.headers["cache-control"]
-        return
-    assert requests == [("GET", metadata_url), ("POST", registration_url)]
-    if registration_status == 403:
-        assert connect.status_code == 503
-        assert connect.json()["detail"] == "Could not start account connection"
     else:
         assert connect.status_code == 200, connect.text
         query = parse_qs(urlparse(connect.json()["auth_url"]).query)
