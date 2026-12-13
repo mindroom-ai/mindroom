@@ -9776,6 +9776,8 @@ Without a usable icon, Connections picks one matching the server's name, or a pl
 | `max_concurrent_calls` | int | `1` | Maximum concurrent tool calls to the server; at least 1 |
 | `auto_reconnect` | bool | `true` | Reconnect for later calls after a dropped connection; the failed call is never replayed |
 
+On established HTTP sessions, `startup_timeout_seconds` also bounds acknowledgment reads for serialized POSTs: SSE messages and Streamable HTTP notifications and replies.
+
 ## OAuth-Backed Remote MCP
 
 Use `auth.type: oauth` when a remote MCP server needs an OAuth bearer token, so each connection belongs to the right user or agent.

@@ -1312,9 +1312,9 @@ class MCPServerManager:
         refresh_stale: bool = True,
     ) -> None:
         """Discover or recover a session before request-time catalog use or dispatch."""
+        # Report a latched 401 before returning a live catalog or letting refresh clear it.
+        await self._raise_if_oauth_transport_rejected(state, authorization_lease)
         if _request_session_needs_refresh(state, refresh_stale=refresh_stale):
-            # A failed SSE POST can close the writer and latch a 401 that refresh would erase.
-            await self._raise_if_oauth_transport_rejected(state, authorization_lease)
             await self._refresh_server_catalog(
                 state,
                 notify=False,

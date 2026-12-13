@@ -1589,6 +1589,63 @@ async def test_mcp_http_401_disconnects_without_replaying_ambiguous_tool_call(
 
 
 @pytest.mark.asyncio
+async def test_mcp_catalog_retires_live_streamable_http_session_after_late_401(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A cancellation POST can reject the bearer after the timeout without closing the writer."""
+    _patch_manager(monkeypatch)
+    _FakeClientSession.tool_list = [_tool("echo")]
+    _FakeClientSession.planned_tool_results = [SdkMCPError(mcp_types.REQUEST_TIMEOUT, "tool request timed out")]
+    runtime_paths = _runtime_paths(tmp_path)
+    worker_target = _worker_target("@alice:example.test")
+    _save_mcp_oauth_credentials(runtime_paths, worker_target, "first-token")
+    credentials_manager = get_runtime_credentials_manager(runtime_paths)
+    manager = MCPServerManager(runtime_paths)
+
+    async def request_catalog() -> MCPServerCatalog:
+        return await manager.get_request_catalog(
+            "demo",
+            credentials_manager=credentials_manager,
+            worker_target=worker_target,
+        )
+
+    try:
+        await manager.sync_servers(_ConfigStub({"demo": _oauth_mcp_config()}))
+        catalog = await request_catalog()
+        rejected_state = next(iter(manager._scoped_states.values()))
+        first_session = _FakeClientSession.sessions[0]
+        with pytest.raises(MCPTimeoutError):
+            await manager.call_tool(
+                "demo",
+                "echo",
+                {},
+                credentials_manager=credentials_manager,
+                worker_target=worker_target,
+            )
+
+        _FakeClientSession.authorization_rejected = True
+        assert mcp_manager_module._session_is_alive(rejected_state)
+        with pytest.raises(OAuthConnectionRequired) as exc:
+            await request_catalog()
+        assert exc.value.reason == "access_rejected"
+        assert first_session.closed
+        assert rejected_state.retired
+        assert manager._scoped_states == {}
+        assert _FakeClientSession.sessions == [first_session]
+
+        _save_mcp_oauth_credentials(runtime_paths, worker_target, "rotated-token")
+        _FakeClientSession.authorization_rejected = False
+        assert await request_catalog() == catalog
+        assert _FakeClientSession.transport_extra_headers == [
+            {"Authorization": "Bearer first-token"},
+            {"Authorization": "Bearer rotated-token"},
+        ]
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_mcp_discovery_http_401_returns_reconnect_and_evicts_requester_state(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
