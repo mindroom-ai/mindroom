@@ -11,10 +11,12 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import dataclass, replace
+from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import nio
 import pytest
 from structlog.testing import capture_logs
@@ -52,8 +54,10 @@ from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_TOOL_AFTER_CALL, EVENT_TOOL_BEFORE_CALL
 from mindroom.llm.errors import (
     _MODEL_SAFEGUARD_REFUSAL_MESSAGE,
+    QUOTA_EXHAUSTED,
     ModelOutputLimitError,
     ModelSafeguardRefusal,
+    ProviderError,
     RateLimited,
 )
 from mindroom.llm.events import RunFinished
@@ -74,6 +78,8 @@ from mindroom.native_compaction import replay_basis
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_run
 from mindroom.participation import ParticipationGate
 from mindroom.providers.identity import model_identity
+from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
+from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import ResponsePausedForApproval, ResponseTurnContext, TurnSinks
@@ -102,6 +108,7 @@ from tests.fakes.summary_model import summary_model
 from tests.history_helpers import RecordingCompactionLifecycle, SummaryCalls
 from tests.identity_helpers import entity_ids
 from tests.providers.golden_support import pipeline_provider
+from tests.providers.openai_family_support import openai_family_adapter
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import streamed_answer
 from tests.runtime_fixture_helpers import (
@@ -1984,6 +1991,76 @@ async def test_a_safeguard_refusal_is_stored_and_reported_as_an_error(
     [failed] = replaced
     assert failed.status is RunStatus.error
     assert (failed.content, failed.error) == (None, _MODEL_SAFEGUARD_REFUSAL_MESSAGE)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("probe")
+async def test_zero_token_fallback_refusal_names_the_refusing_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An HTTP refusal before output belongs to the selected fallback, not the quota-blocked primary."""
+    quota = ProviderError("Quota exhausted", provider="OpenAI", code=QUOTA_EXHAUSTED, status_code=429)
+    reply = _reply(tmp_path, monkeypatch, [[_raising(quota)]])
+    reply.config.models["default"].display_name = "Primary model"
+    reply.model.identity = model_identity(reply.config.models["default"])
+    settings = ModelConfig(
+        provider="openai",
+        id="backup-id",
+        display_name="Backup model",
+        api="chat_completions",
+        api_key="test-key",
+    )
+    reply.config.models["backup"] = settings
+    adapter_root = tmp_path / "backup-wire"
+    adapter_root.mkdir()
+    backup = pipeline_provider(
+        openai_family_adapter(
+            settings.model_dump(exclude_none=True),
+            adapter_root,
+            lambda _: httpx.Response(400, json={"error": {"code": "content_policy_violation", "message": "Blocked"}}),
+        ),
+    )
+    primary = WrappedProvider(
+        reply.model,
+        partial(
+            fallback_stream,
+            model_name="default",
+            chain=(ChainModel("backup", None, lambda: backup, "refusal-test-backup"),),
+            cooldown_key="refusal-test-primary",
+        ),
+    )
+    install_model_providers(monkeypatch, {"default": primary})
+    replaced = _runs_under_interrupted_records(monkeypatch, reply.storage)
+
+    with tool_runtime_context(reply.runtime):
+        result = await ai_response(
+            _ctx(reply),
+            reply.runtime_paths,
+            reply.config,
+            sinks=TurnSinks(turn_recorder=reply.recorder),
+        )
+
+    assert "Backup model's safeguards blocked this request (content_policy_violation)" in result.text
+    assert "Primary model" not in result.text
+    published = result.run_metadata[AI_RUN_METADATA_KEY]
+    assert published["model"] == {
+        "config": "backup",
+        "display_name": "Backup model",
+        "fallback_from": "default",
+        "id": backup.identity.id,
+        "provider": backup.identity.provider,
+    }
+    [failed] = replaced
+    assert failed.status is RunStatus.error
+    assert (failed.model_name, failed.model, failed.model_provider) == (
+        "backup",
+        backup.identity.id,
+        backup.identity.provider,
+    )
+    assert failed.metrics is not None
+    assert not failed.metrics.reported
+    assert all(message.role != "assistant" for message in failed.messages)
 
 
 @pytest.mark.asyncio

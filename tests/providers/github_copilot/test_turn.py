@@ -128,6 +128,7 @@ async def test_runtime_policy_code_is_not_masked_by_upstream_code() -> None:
         await _handoff(event)
 
     assert raised.value.code == SAFEGUARD_REFUSAL
+    assert raised.value.provider_code == "misalignment_policy_violation"
     assert fails_over(raised.value)
 
 

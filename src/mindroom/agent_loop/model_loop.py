@@ -1255,6 +1255,7 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
     turn: TurnCompleted | None = None
     steered: _StoppedBeforeOutput | None = None
     handed_off = False
+    refused = False
     committed = False
     committed_hosted_work = False
     shown: list[str] = []
@@ -1322,6 +1323,16 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
         # The consumer asked for more, so it holds the turn and accepts it before its next suspension point.
         handed_off = True
     except ModelSafeguardRefusal as error:
+        refused = True
+        _stamp_answering_model(
+            record,
+            replace(
+                tracker.identity,
+                id=error.model_id or tracker.identity.id,
+                provider=error.provider or tracker.identity.provider,
+            ),
+            tracker.model_name,
+        )
         if error.usage.reported and tracker.reported.received is None:
             tracker.reported.observe(UsageReported(error.usage))
         raise
@@ -1337,7 +1348,14 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
             _notify_usage_updated(hooks, state)
         yield _StoppedBeforeOutput() if request.requires_optional_tail else _RetryWithoutOptionalInput()
     finally:
-        if not handed_off and _keep_unaccepted(state.messages, record, turn, tracker, "".join(shown)):
+        if not handed_off and _keep_unaccepted(
+            state.messages,
+            record,
+            turn,
+            tracker,
+            "".join(shown),
+            stamp_model=not refused,
+        ):
             _notify_usage_updated(hooks, state)
 
 

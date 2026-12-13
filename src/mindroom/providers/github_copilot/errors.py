@@ -47,10 +47,17 @@ def classify_copilot_error(
     if dlp_block or re.search(r"\b(?:dlp[ -]block(?:ed)?|inline[ -]restricted|data loss prevention)\b", refusal_detail):
         hint = "GitHub Copilot blocked the request under its data loss prevention policy. Remove restricted content."
         return ProviderError(hint, provider=provider, status_code=status_code, code=DLP_BLOCKED)
-    if "policy" in error_types or any(
-        re.search(r"(?:policy_violation|cyber_policy|content_filter|safety)", value) for value in codes
-    ):
-        return _policy_refusal(provider, status_code, provider_code or code)
+    policy_code = next(
+        (
+            value
+            for value in (provider_code, code)
+            if value
+            and re.search(r"(?:policy_violation|cyber_policy|content_filter|safety)", value, flags=re.IGNORECASE)
+        ),
+        None,
+    )
+    if policy_code is not None or "policy" in error_types:
+        return _policy_refusal(provider, status_code, policy_code or provider_code or code)
 
     code = codes[0] if codes else None
     error_type = error_types[0] if error_types else None
