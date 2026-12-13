@@ -651,7 +651,7 @@ def chat_body_parts(body: Mapping[str, Any], messages: Sequence[Message], parts:
 # --- Replies --------------------------------------------------------------------------------------------------
 
 
-type ChatChunk = Mapping[str, Any]
+type _ChatChunk = Mapping[str, Any]
 
 # Match ChatCompletionChunk.model_fields so declared SDK fields do not leak into model_extra.
 _CHAT_CHUNK_FIELDS = frozenset(
@@ -693,7 +693,7 @@ def _usage_metrics(usage: Mapping[str, Any]) -> MessageMetrics:
     return MessageMetrics(tokens=replace(counts, total_tokens=stream_int(usage.get("total_tokens")) or 0))
 
 
-def _chunk_usage(chunk: ChatChunk, route: str) -> Mapping[str, Any] | None:
+def _chunk_usage(chunk: _ChatChunk, route: str) -> Mapping[str, Any] | None:
     """Return the usage a chunk reports; Groq streams its usage in its own chunk extension."""
     fields = _mapping(chunk.get("x_groq")) if route == "groq" else chunk
     return _mapping(fields.get("usage")) if fields is not None else None
@@ -735,7 +735,7 @@ def _completed_tool_calls(calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return calls
 
 
-def _reply_metadata(chunk: ChatChunk) -> dict[str, Any]:
+def _reply_metadata(chunk: _ChatChunk) -> dict[str, Any]:
     """Return the ``id`` and unknown fields a chunk carried, for stored provider data."""
     data: dict[str, Any] = {}
     if reply_id := chunk.get("id"):
@@ -812,7 +812,7 @@ class ChatStream:
     # finished it, so its reasoning carries this as the thought's start; other routes stream reasoning as it is written.
     _output_at: float = field(default_factory=time.monotonic)
 
-    def add(self, chunk: ChatChunk) -> list[StreamEvent]:
+    def add(self, chunk: object) -> list[StreamEvent]:
         """Fold one chunk and return the events it carried: a partial report of usage it carried, then its deltas.
 
         The usage comes first, so a reply stopped while the chunk's deltas are delivered still settles it.
@@ -844,7 +844,7 @@ class ChatStream:
         events.extend(self._add_reasoning(delta))
         return events
 
-    def _add_content(self, chunk: ChatChunk, content: object) -> list[StreamEvent]:
+    def _add_content(self, chunk: _ChatChunk, content: object) -> list[StreamEvent]:
         if not isinstance(content, str | list):
             return []
         self.parts.provider_data.update(_reply_metadata(chunk))
