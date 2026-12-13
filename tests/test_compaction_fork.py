@@ -567,6 +567,16 @@ def test_prepare_fork_request_happy_path_preserves_prefix_and_pins_hold(tmp_path
     assert "Do NOT copy or project standing system-prompt rules" in prompt_text
 
 
+def test_warm_fork_excludes_ephemeral_messages() -> None:
+    _, fork = _warm_fork()
+    goal = Message(role="user", content="turn-only goal", ephemeral=True)
+    live = replace(fork.request, messages=(*fork.request.messages, goal))
+    request, reason = _gate(replace(fork, request=live, mid_turn=True))
+    assert reason is None
+    assert request is not None
+    assert request.messages[:-1] == fork.request.messages
+
+
 def test_prepare_fork_request_gates() -> None:
     _, fork = _warm_fork()
     assert _gate(fork, identity=ModelIdentity(id="other", provider="Synthetic")) == (None, "different_model")

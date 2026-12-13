@@ -43,6 +43,7 @@ from mindroom.thread_utils import (
 )
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_policy import DispatchPlan, PreparedDispatch, TurnPolicy
+from mindroom.turn_record import SourceDisposition
 from mindroom.turn_restrictions import TurnRestrictions
 from tests.access_schema_support import membership_index, refresh_memberships, with_responder_access
 from tests.authorization_helpers import (
@@ -836,6 +837,17 @@ async def test_router_access_restricts_routing_for_every_steward(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_denied_goal_resume_gets_no_reply_from_steward(config: Config, journal_store: EventJournalStore) -> None:
+    """Even a missing goal must not elicit a rejection from a responder that denies this user."""
+    config.agents["general"].access = ResponderAccessConfig(users=["@owner:localhost"])
+    policy = _policy_for(config, "general", steward="general", journal_store=journal_store)
+    room = _room_with_members(_SENDER, _entity_id(config, "general").full_id)
+    dispatch = replace(_dispatch(_context(), agent_name="general"), source_disposition=SourceDisposition.GOAL_RESUME)
+    assert (await _plan(policy, room, dispatch)).kind == "ignore"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
 async def test_a_steward_only_routes_the_message_of_a_person_it_may_not_answer(tmp_path: Path) -> None:
     """A steward whose own access denies a person routes their message, and never answers or queues it itself."""
     config = bind_runtime_paths(
@@ -1525,3 +1537,72 @@ async def test_desktop_command_mentions_take_precedence_over_its_private_room(
         assert await journal_store.room_event_owner(room.room_id, event_id, "command") == (
             None if names == ["research"] else policy.deps.matrix_id.full_id
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("listed", [False, True])
+async def test_managed_room_resume_requires_a_listed_owner(
+    config: Config,
+    journal_store: EventJournalStore,
+    *,
+    listed: bool,
+) -> None:
+    """Joining the room and retaining a paused goal cannot bypass a room's responder list."""
+    config.agents["research"].rooms = [_ROOM_ID]
+    if listed:
+        config.agents["general"].rooms = [_ROOM_ID]
+    policy = _policy_for(config, "general", journal_store=journal_store)
+    room = _room_with_members(_SENDER, policy.deps.matrix_id.full_id, _entity_id(config, "research").full_id)
+    dispatch = replace(_dispatch(_context(), agent_name="general"), source_disposition=SourceDisposition.GOAL_RESUME)
+    goal = await journal_store.goals.start(
+        room.room_id,
+        dispatch.target.resolved_thread_id,
+        owner_entity="general",
+        owner_entity_kind="agent",
+        requester_id=_SENDER,
+        objective="watch",
+        invocation="original",
+        reply_id="original",
+    )
+    assert goal
+    assert await journal_store.goals.change(goal, "pause", "user_paused")
+    assert (await _plan(policy, room, dispatch)).kind == ("respond" if listed else "ignore")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("waiting", [False, True])
+async def test_unmentioned_resume_addresses_goal_owner_not_thread_responder(
+    config: Config,
+    journal_store: EventJournalStore,
+    *,
+    waiting: bool,
+) -> None:
+    """Research owns the goal even though only General has answered in the thread."""
+    general = _entity_id(config, "general").full_id
+    room = _room_with_members(_SENDER, general, _entity_id(config, "research").full_id)
+    context = _context(
+        thread_id="$thread:localhost",
+        thread_history=[
+            make_visible_message(sender=_SENDER, body="hello"),
+            make_visible_message(sender=general, body="hi"),
+        ],
+    )
+    goal = await journal_store.goals.start(
+        room.room_id,
+        context.thread_id,
+        owner_entity="research",
+        owner_entity_kind="agent",
+        requester_id=_SENDER,
+        objective="watch",
+        invocation="original",
+        reply_id="original",
+    )
+    assert goal
+    if waiting:
+        assert await journal_store.goals.change(goal, "wait", "pending")
+    for name in ("general", "research", ROUTER_AGENT_NAME):
+        policy = _policy_for(config, name, journal_store=journal_store)
+        ordinary = await _plan(policy, room, _dispatch(context, agent_name=name))
+        assert ordinary.kind == ("respond" if name == "general" else "ignore")
+        dispatch = replace(_dispatch(context, agent_name=name), source_disposition=SourceDisposition.GOAL_RESUME)
+        assert (await _plan(policy, room, dispatch)).kind == ("respond" if name == "research" else "ignore")

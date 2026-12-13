@@ -1132,7 +1132,7 @@ def _layout(messages: list[Message], prompt_id: str | None, *, scoped: bool) -> 
         before_summary=tuple(before_summary),
         after_summary=tuple(after_summary),
         history=tuple(history),
-        folded=tuple(folded),
+        folded=tuple(message for message in folded if not message.ephemeral),
         prompt=prompt,
         prompt_before_summary=prompt is not None and any(message is prompt for message in before_summary),
         prompt_folded=any(message.meta.runtime_event == "wake" for message in folded),

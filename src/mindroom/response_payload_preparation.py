@@ -198,6 +198,7 @@ class ResponsePayloadPreparer:
             replace(
                 request,
                 prompt=source.body,
+                mention_names=facts.mention_names,
                 disposition=disposition,
                 response_envelope=replace(request.response_envelope, body=source.body),
                 current_prompt_is_structured=False,

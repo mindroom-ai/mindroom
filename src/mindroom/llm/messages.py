@@ -115,6 +115,8 @@ def is_standing_turn_context(message: Message) -> bool:
 
 def included_in_summary_input(message: Message) -> bool:
     """Return whether portable compaction should read this message."""
+    if message.ephemeral:
+        return False
     event = message.meta.runtime_event
     return event in ("handoff", "wake", "workflow_peer") or (
         not message.is_turn_context and event is None and not is_queued_notice_message(message)
@@ -189,6 +191,8 @@ class Message:
     created_at: int = field(default_factory=_now)
     from_history: bool = False
     is_turn_context: bool = False
+    # Standing owner instructions are reconstructed from journal authority, never serialized or replayed.
+    ephemeral: bool = False
     # An otherwise model-only prompt augmentation should not enter the next turn's history.
     history_content: str | None = field(default=None, repr=False)
     # Only the live batch's hooks need the typed file receipt; the stored message has its presentation text.

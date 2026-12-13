@@ -46,7 +46,7 @@ from mindroom.llm.errors import QUOTA_EXHAUSTED, ModelOutputLimitError, Provider
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.messages import wake_prompt_event
 from mindroom.llm.request_context import bind_llm_request_log_context
-from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RunRequirement, RunStatus, ToolExecution
+from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RUN_LOOP_STOP_REASON, RunRequirement, RunStatus, ToolExecution
 from mindroom.logging_config import get_logger
 from mindroom.owner_run_options import owner_run_metadata
 from mindroom.run_metadata_keys import (
@@ -1173,9 +1173,12 @@ def _record_completed_turn(
 ) -> None:
     """Publish the reply's run metadata, which the turn-ending attempt builds, record the turn, and hand the attempt over."""
     _publish_run_metadata(sinks, resolution.build_run_metadata)
+    metadata = run.run_metadata
+    if resolution.record is not None and (reason := resolution.record.loop_stop_reason):
+        metadata = {**(metadata or {}), RUN_LOOP_STOP_REASON: reason}
     run.record.record_completed(
         run_id=resolution.attempt_run_id or resolution.run_id,
-        run_metadata=run.run_metadata,
+        run_metadata=metadata,
         assistant_text=settle.recorded_text,
         completed_tools=(*run.prior_completed_tools, *settle.recorded_tools),
         model_call_limit_reached=run.model_call_budget is not None

@@ -3,31 +3,37 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Literal, cast, get_args
+from dataclasses import dataclass
+from types import MethodType
+from typing import TYPE_CHECKING, Any, cast
 
+from mindroom.event_journal.goals import MAX_OBJECTIVE, OUTCOMES, Outcome, objective_error
 from mindroom.run_metadata_keys import OWNER_RUN_METADATA_KEY
 from mindroom.tool_system.owner_tools import OwnerToolOffer
 from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction, ToolGate, ToolOutcome
 from mindroom.tool_system.tool_schema import closed_parameters
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
+    from mindroom.event_journal.goals import Action
     from mindroom.llm.runs import AnyRunRecord
 
 __all__ = [
     "GOAL_CONTINUATION_NOTICE_TEXT",
     "GOAL_INSTRUCTIONS",
-    "GOAL_STATUSES",
     "START_GOAL_TOOL_OFFER",
-    "GoalStatus",
+    "GoalTools",
+    "goal_start_error",
+    "is_goal_action",
     "is_goal_start",
     "observed_goal_owner",
     "persist_goal_outcome",
     "recorded_goal_status",
     "stamp_goal_owner",
+    "stateless_completion",
 ]
 
-GoalStatus = Literal["achieved", "partial", "blocked"]
-GOAL_STATUSES = get_args(GoalStatus)
 GOAL_INSTRUCTIONS = (
     "Goal mode is active. Keep working while you can make progress. Before your final response, call "
     "`complete_goal` with the honest status: `achieved`, `partial`, or `blocked`."
@@ -37,9 +43,9 @@ GOAL_CONTINUATION_NOTICE_TEXT = (
 )
 
 
-def recorded_goal_status(value: object) -> GoalStatus | None:
+def recorded_goal_status(value: object) -> Outcome | None:
     """Read only recognized agent-reported outcomes from durable metadata or tool arguments."""
-    return cast("GoalStatus", value) if isinstance(value, str) and value in GOAL_STATUSES else None
+    return cast("Outcome", value) if isinstance(value, str) and value in OUTCOMES else None
 
 
 def observed_goal_owner(record: AnyRunRecord) -> Mapping[str, Any] | None:
@@ -78,14 +84,18 @@ def persist_goal_outcome(record: AnyRunRecord) -> None:
         record.metadata = stamp_goal_owner(record.metadata, owner)
 
 
+def goal_start_error(goal: object) -> str | None:
+    """Validate the start_goal argument both before approval and at execution."""
+    return objective_error(goal.strip() if isinstance(goal, str) else "")
+
+
 def _start_goal(goal: str) -> ToolOutcome:
     """Propose goal mode for multi-step tasks that benefit from autonomous work until you call complete_goal.
 
     Do not use for simple questions or quick replies. Call start_goal alone, not in a batch. The user must approve it.
     """
-    normalized = goal.strip() if isinstance(goal, str) else ""
-    if not normalized:
-        return ToolOutcome(content="Provide a non-blank goal.", is_error=True, stop_after_call=False)
+    if error := goal_start_error(goal):
+        return ToolOutcome(content=error, is_error=True)
     return ToolOutcome(content="Goal mode approved and activated.", stop_after_call=True)
 
 
@@ -98,7 +108,10 @@ START_GOAL_TOOL_OFFER = OwnerToolOffer(
                 description=_start_goal.__doc__,
                 parameters=closed_parameters(
                     _start_goal,
-                    {"type": "object", "properties": {"goal": {"type": "string", "minLength": 1}}},
+                    {
+                        "type": "object",
+                        "properties": {"goal": {"type": "string", "minLength": 1, "maxLength": MAX_OBJECTIVE}},
+                    },
                 ),
                 entrypoint=_start_goal,
                 toolkit="goal",
@@ -120,3 +133,51 @@ START_GOAL_TOOL_OFFER = OwnerToolOffer(
 def is_goal_start(function: ToolFunction | None) -> bool:
     """Identify the owner's built-in offer, not a plugin with the same function name."""
     return function is not None and function.entrypoint is _start_goal
+
+
+async def stateless_completion(status: Outcome | None = None) -> str | ToolOutcome:
+    """Close the current goal with its outcome before the final response."""
+    if status is not None and recorded_goal_status(status) is None:
+        return ToolOutcome(content="status must be achieved, partial, or blocked, or omitted.", is_error=True)
+    return "Goal closed" if status is None else f"Goal closed as {status}"
+
+
+@dataclass(frozen=True)
+class GoalTools:
+    """Native entrypoints with the conversation, reply and goal bound outside their schemas."""
+
+    change: Callable[[Action, str, Outcome | None], Awaitable[bool]]
+
+    async def complete_goal(self, status: Outcome, summary: str = "") -> str | ToolOutcome:
+        """Close this goal with its honest outcome and an optional summary."""
+        if recorded_goal_status(status) and await self.change("complete", summary, status):
+            return f"Goal closed as {status}"
+        return _rejected()
+
+    async def wait_goal(self, reason: str) -> str | ToolOutcome:
+        """Park until a check-in or requester reply. Confirm the wake source first. Call alone."""
+        if await self.change("wait", reason, None):
+            return "Goal waiting. Send a checkpoint or NO_REPLY for a silent check-in."
+        return _rejected()
+
+    async def pause_goal(self, reason: str) -> str | ToolOutcome:
+        """Pause on cancellation, task switch, or a blocker requiring human intervention."""
+        if await self.change("pause", reason, None):
+            return "Goal paused until /goal resume."
+        return _rejected()
+
+
+def _rejected() -> ToolOutcome:
+    return ToolOutcome(
+        content="Goal changed or invalid transition. Check the objective and provide a reason.",
+        is_error=True,
+    )
+
+
+def is_goal_action(function: ToolFunction) -> bool:
+    """A tool name or owner_run_option copied by a plugin cannot mint native receipts."""
+    entry = function.entrypoint
+    return entry is stateless_completion or (
+        isinstance(entry, MethodType)
+        and entry.__func__ in (GoalTools.complete_goal, GoalTools.wait_goal, GoalTools.pause_goal)
+    )

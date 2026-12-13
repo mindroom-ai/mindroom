@@ -22,7 +22,6 @@ from mindroom.hooks.decorators import hook
 from mindroom.hooks.types import EVENT_REACTION_RECEIVED, EVENT_TURN_RESOLVE_PLAN, TurnPlan
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.matrix.users import AgentMatrixUser
-from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_run
 from mindroom.reply_lifecycle import ReplyState, SpanOutcome
 from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY
 from mindroom.skill_learning.transcript import build_session_digest
@@ -31,6 +30,7 @@ from mindroom.turn_record import SourceDisposition, SourceEventMetadata, TurnRec
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, UNRESTRICTED, GitHubPRScope, TurnRestrictions
 from tests.bot_helpers import dispatch_reaction_durably, make_test_agent_bot
 from tests.fakes.scripted_model import Await, answer, calls, tool_call
+from tests.goal_helpers import assert_completed
 from tests.identity_helpers import persist_entity_accounts
 from tests.journal_helpers import admit_dispatch_event
 from tests.response_runner_helpers import _plain_request, _target
@@ -70,6 +70,7 @@ async def _original(
     routed: bool = False,
     legacy: bool = False,
     goal: str | None = None,
+    mention_names: tuple[str, ...] = (),
     restrictions: TurnRestrictions = UNRESTRICTED,
 ) -> str:
     request = _plain_request(_target(thread_id="$root"))
@@ -77,6 +78,7 @@ async def _original(
         request = replace(
             request,
             prompt=goal,
+            mention_names=mention_names,
             response_envelope=replace(request.response_envelope, body=goal),
             disposition=SourceDisposition.GOAL,
         )
@@ -268,15 +270,19 @@ async def test_draft_reply_rerun_stays_out_of_skill_reviews(tmp_path: Path, monk
     assert build_session_digest(runs) == build_session_digest([])
 
 
-@pytest.mark.parametrize("restart", [False, True], ids=["uninterrupted", "restart-after-completion"])
+@pytest.mark.parametrize(
+    ("restart", "mention"),
+    [(False, ""), (True, ""), (False, "General"), (True, "Ops /goal Helper")],
+)
 async def test_reaction_rerun_has_its_own_goal_completion(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     restart: bool,
+    mention: str,
 ) -> None:
-    """A rerun keeps only the original denials through prose continuation and restart."""
-    task = "/goal Summarize the report"
+    """A rerun keeps the authored task and denials, not the original goal receipt or current display names."""
+    task = (f"@{mention} " if mention else "") + "/goal Summarize the report"
     writing_final = asyncio.Event()
     target = _target(thread_id="$root")
     scope = GitHubPRScope("gh", "@user:localhost", "general", target.room_id, "$root", "1" * 64)
@@ -292,16 +298,16 @@ async def test_reaction_rerun_has_its_own_goal_completion(
         streaming=False,
         scripts={
             "default": [
-                calls(tool_call("complete_goal", "finish-original")),
+                calls(tool_call("complete_goal", "finish-original", status="achieved")),
                 answer("Original."),
                 [Await(check_policy), *answer("Checking.")],
-                [Await(check_policy), *calls(tool_call("complete_goal", "finish-rerun"))],
+                [Await(check_policy), *calls(tool_call("complete_goal", "finish-rerun", status="achieved"))],
                 *([[_blocks(writing_final)]] if restart else []),
                 [Await(check_policy), *answer("Rerun.")],
             ],
         },
     )
-    original = await _original(turn, goal=task, restrictions=restrictions)
+    original = await _original(turn, goal=task, mention_names=(mention,) if mention else (), restrictions=restrictions)
     results: list[TurnRerunResult] = []
 
     @hook(EVENT_REACTION_RECEIVED)
@@ -313,7 +319,6 @@ async def test_reaction_rerun_has_its_own_goal_completion(
     inbox = turn.runner.inbox
     principal = turn.bot.journal_principal()
     rerun_id = "rerun:$reaction"
-    owner = OwnerRun(OwnerRunOption.GOAL, rerun_id, fulfilled=True)
     session_id = _target(thread_id="$root").session_id
     if restart:
         await asyncio.wait_for(writing_final.wait(), SETTLE_TIMEOUT_SECONDS)
@@ -321,7 +326,7 @@ async def test_reaction_rerun_has_its_own_goal_completion(
         assert await inbox.finish_process_shutdown_recovery(timeout_seconds=SETTLE_TIMEOUT_SECONDS)
         assert await principal.is_pending(rerun_id)
         _, interrupted = stored_runs(turn.bot.config, turn.bot.runtime_paths, session_id)
-        assert restore_owner_run(interrupted) == owner
+        assert_completed(interrupted, rerun_id, "Summarize the report")
 
         turn.bot._reply_runtime.generation += "-replacement"
         await turn.bot._reply_runtime.start()
@@ -333,9 +338,10 @@ async def test_reaction_rerun_has_its_own_goal_completion(
     assert [result.status for result in results] == ["scheduled"]
     assert not await principal.is_pending(rerun_id)
     original_run, *rerun_runs = stored_runs(turn.bot.config, turn.bot.runtime_paths, session_id)
-    assert restore_owner_run(original_run) == OwnerRun(OwnerRunOption.GOAL, "$event", fulfilled=True)
+    original_id = assert_completed(original_run, "$event", "Summarize the report")
     assert len(rerun_runs) == (2 if restart else 1)
-    assert all(restore_owner_run(run) == owner for run in rerun_runs)
+    [rerun_goal_id] = {assert_completed(run, rerun_id, "Summarize the report") for run in rerun_runs}
+    assert rerun_goal_id != original_id
     requests = turn.models["default"].requests
     assert "complete_goal" in {tool.name for tool in requests[2].tools}
     assert task in requests[2].messages[-1].get_content_string()

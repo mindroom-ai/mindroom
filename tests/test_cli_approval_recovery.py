@@ -113,6 +113,7 @@ from tests.bot_helpers import make_test_agent_bot
 from tests.delegation_helpers import ScriptedAgents, default_delegation_executor
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
+from tests.goal_helpers import goal_context
 from tests.history_helpers import SummaryCalls, store_fold
 from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a pytest fixture
@@ -1473,7 +1474,8 @@ async def _checkpointed_batch(
     saved_session = store.load_session(runtime.session_id)
     assert isinstance(persisted, RunRecord)
     assert saved_session is not None
-    assert restore_owner_run(persisted) == (replace(owner, fulfilled=goal == "completed") if owner else None)
+    expected = replace(owner, fulfilled=True) if owner and goal == "completed" else owner
+    assert restore_owner_run(persisted) == expected
     if completed_receipt is not None:
         receipt = next(message for message in persisted.messages if message.tool_call_id == "goal-receipt")
         assert receipt.to_dict() == completed_receipt.to_dict()
@@ -1721,7 +1723,7 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
     provider = ScriptedProvider(steps=[*steps, "finished"])
     provider.install(monkeypatch)
     build = _with_toolkit(
-        _minimal_build(runtime, owner_tool_offers=resolve_owner_run(record=persisted).owner_tool_offers),
+        _minimal_build(runtime, owner_tool_offers=resolve_owner_run(restore_owner_run(persisted)).owner_tool_offers),
         media_toolkit,
     )
 
@@ -1843,7 +1845,7 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
     assert all(request.messages[: len(first.messages)] == first.messages for request in provider.requests[1:])
     assert [len(receipts(request)) for request in provider.requests] == [1] * len(provider.requests)
     assert offered_tools(first) == ["bash", *(["complete_goal"] if goal == "active" else [])]
-    assert (GOAL_INSTRUCTIONS in system_text(first.messages)) is (goal == "active")
+    assert (GOAL_INSTRUCTIONS in goal_context(first.messages)) is (goal == "active")
     if goal == "active":
         notice = provider.requests[1].messages[-1]
         assert is_continuation_notice(notice)

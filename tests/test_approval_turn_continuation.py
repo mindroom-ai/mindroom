@@ -108,6 +108,7 @@ from tests.approval_continuation_helpers import (
 from tests.delegation_helpers import turn_tool_context
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
+from tests.goal_helpers import goal_context
 from tests.history_helpers import SummaryCalls
 from tests.providers.golden_support import pipeline_provider
 from tests.reply_span_helpers import response_span
@@ -1545,8 +1546,8 @@ async def test_cold_approval_rebuild_restores_the_goal_tool_and_loop(
     assert result.response_text == "Checked the result.\n\nVerified the calculation.\n\nDone."
     assert len(model.requests) == 5
     assert all("complete_goal" in {tool.name for tool in request.tools} for request in model.requests[1:])
-    assert GOAL_INSTRUCTIONS in system_text(model.requests[1].messages)
-    assert owner.objective in system_text(model.requests[1].messages)
+    assert GOAL_INSTRUCTIONS in goal_context(model.requests[1].messages)
+    assert owner.objective in goal_context(model.requests[1].messages)
     third, fourth = model.requests[2:4]
     for notice in (third.messages[-1], fourth.messages[-2]):
         assert is_continuation_notice(notice)

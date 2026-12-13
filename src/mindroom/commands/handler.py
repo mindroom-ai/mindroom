@@ -21,6 +21,7 @@ from mindroom.commands.desktop_commands import (
     handle_desktop_command,
 )
 from mindroom.commands.encryption_commands import handle_e2ee_command, handle_encrypt_command
+from mindroom.commands.goal_commands import handle_goal_command
 from mindroom.commands.mode_commands import handle_mode_command
 from mindroom.commands.model_commands import handle_model_command, handle_structured_model_command
 from mindroom.commands.parsing import Command, CommandType, get_compact_command_entries
@@ -75,6 +76,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.desktop.identity import DesktopControllerIdentity
+    from mindroom.event_journal.goals import GoalStore
+    from mindroom.event_journal.replies import AppliedTransition
     from mindroom.matrix.identity import MatrixID
     from mindroom.model_selection import CommandResultContent
     from mindroom.scheduling.runtime import ScheduledTaskRuntime
@@ -269,6 +272,9 @@ class CommandHandlerContext:
     admit_compaction: AdmitCompaction | None = None
     current_config: Callable[[], Config] | None = None
     agent_name: str = ""
+    goals: GoalStore | None = None
+    receipt_order: int | None = None
+    after_goal_stop: Callable[[str, AppliedTransition], Awaitable[None]] | None = None
 
 
 def _format_agent_description(agent_name: str, config: Config, tools: ToolRegistry) -> str:
@@ -516,6 +522,16 @@ async def handle_command(  # noqa: C901, PLR0912, PLR0915
     elif acts_for_requester and command.type not in _COMMAND_TYPES_AN_ENTITY_MAY_RUN_FOR_A_HUMAN:
         response_text = "❌ Agents cannot run this command for you. Send it yourself."
 
+    elif command.type is CommandType.GOAL:
+        if has_turn_restrictions or contact_owner_substituted:
+            response_text = "Goal commands are unavailable on restricted turns."
+        else:
+            response_text = await handle_goal_command(
+                context,
+                command,
+                requester_user_id,
+                _room_admin_sender(context, event, requester_user_id),
+            )
     elif command.type == CommandType.HELP:
         topic = command.args.get("topic")
         response_text = context.plugins.commands.format_help(topic)

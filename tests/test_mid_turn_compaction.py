@@ -1828,6 +1828,17 @@ def test_a_fold_keeps_an_unread_continuation_notice_but_consumes_a_read_one() ->
     assert layout.kept == (prompt, unread)
 
 
+def test_scoped_fold_excludes_consumed_ephemeral_notices() -> None:
+    standing = Message(role="user", content="Goal context", is_turn_context=True, ephemeral=True)
+    prompt = Message(role="user", content="Work on the draft")
+    read = replace(continuation_notice_message("Continue"), ephemeral=True)
+    answer = Message(role="assistant", content="Reviewed.")
+    unread = replace(continuation_notice_message("Keep working"), ephemeral=True)
+    layout = mid_turn_compaction._layout([standing, prompt, read, answer, unread], prompt.id, scoped=True)
+    assert layout.folded == (answer,)
+    assert layout.kept == (standing, prompt, unread)
+
+
 def test_tool_results_after_an_interleaved_message_fold_with_their_call() -> None:
     prompt = Message(role="user", content="Do the task")
     call = Message(

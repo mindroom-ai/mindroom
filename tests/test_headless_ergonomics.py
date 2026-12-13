@@ -38,7 +38,7 @@ from mindroom.headless import (
 )
 from mindroom.hooks.decorators import hook
 from mindroom.llm.errors import ProviderError
-from mindroom.llm.messages import is_continuation_notice, system_text
+from mindroom.llm.messages import is_continuation_notice
 from mindroom.llm.provider import Capabilities, ModelIdentity, ReasoningDelta, TextDelta, UsageReported
 from mindroom.llm.request_context import apply_request_headers
 from mindroom.memory import file_backend
@@ -56,6 +56,7 @@ from mindroom.tool_system.context_scope import current_tool_call
 from mindroom.tool_system.progress import report_tool_progress
 from mindroom.tool_system.tool_function import ToolGate
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
+from tests.goal_helpers import goal_context
 from tests.support.postgres import postgres_schema_target
 from tests.support.turn_mocks import install_model_providers
 from tests.test_headless import _config, _sent
@@ -419,7 +420,7 @@ async def test_standalone_goal_parses_the_final_block_after_progress(monkeypatch
 
     first, progress, _ = model.requests
     assert {tool.name for tool in first.tools} == {"complete_goal"}
-    assert GOAL_INSTRUCTIONS in system_text(first.messages)
+    assert GOAL_INSTRUCTIONS in goal_context(first.messages)
     assert is_continuation_notice(progress.messages[-1])
     assert (result.stop_reason, result.tool_calls, result.parsed) == ("completed", 1, _Answer(count=2))
     assert result.text == f"Checking.\n\n{final}"
@@ -469,7 +470,7 @@ async def test_minimal_goal_offers_completion_next_to_bash(monkeypatch: pytest.M
 
     assert (result.stop_reason, result.model_calls) == ("completed", 3)
     assert {tool.name for tool in model.requests[0].tools} == {"bash", "complete_goal"}
-    assert GOAL_INSTRUCTIONS in system_text(model.requests[0].messages)
+    assert GOAL_INSTRUCTIONS in goal_context(model.requests[0].messages)
 
 
 @pytest.mark.parametrize("default", [False, True])
@@ -489,7 +490,7 @@ async def test_session_goal_overrides_are_per_send(monkeypatch: pytest.MonkeyPat
             start = len(model.requests)
             result = await session.send(f"Prompt {index}", goal=override)
             request = model.requests[start]
-            assert (GOAL_INSTRUCTIONS in system_text(request.messages)) is active[index]
+            assert (GOAL_INSTRUCTIONS in goal_context(request.messages)) is active[index]
             assert ("complete_goal" in {tool.name for tool in request.tools}) is active[index]
             assert (result.stop_reason, result.model_calls, result.tool_calls) == (
                 ("completed", 3, 1) if active[index] else ("completed", 1, 0)
@@ -915,11 +916,11 @@ async def test_team_goal_is_leader_only_and_has_a_fresh_receipt_each_turn(
         assert (result.stop_reason, result.model_calls) == ("completed", count)
         assert result.text == f"Checking.\n\n{final}"
         assert "complete_goal" in {tool.name for tool in leader.requests[start].tools}
-        assert GOAL_INSTRUCTIONS in system_text(leader.requests[start].messages)
+        assert GOAL_INSTRUCTIONS in goal_context(leader.requests[start].messages)
         assert is_continuation_notice(leader.requests[start + 1].messages[-1])
     [member_request] = worker.requests
     assert "complete_goal" not in {tool.name for tool in member_request.tools}
-    assert GOAL_INSTRUCTIONS not in system_text(member_request.messages)
+    assert GOAL_INSTRUCTIONS not in goal_context(member_request.messages)
     assert "Review this" in _sent(leader.requests[-1], "user")
 
 

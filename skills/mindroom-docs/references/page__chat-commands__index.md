@@ -3,7 +3,7 @@
 Chat commands are messages starting with `/` that you type in any Matrix room where MindRoom agents or teams are present.
 Every command also works with `!` instead of `/` (`!help`, `!list_schedules`, etc.), everywhere, including clients such as Element that intercept unknown `/` commands before they are sent.
 Use them to get help, manage schedules, switch models or modes, manage room encryption, and, when enabled, change configuration from chat.
-This page lists every command and covers `/help`, `/hi`, `/config`, and the `/goal` turn modifier; the other commands are documented on the linked pages.
+This page lists every command and covers `/help`, `/hi`, `/config`, and conversation goals; the other commands are documented on the linked pages.
 
 ## Command List
 
@@ -77,17 +77,25 @@ Start a goal with `/goal <task>` or `!goal <task>`:
 /goal Review the release notes and draft a summary of changes that affect administrators.
 ```
 
-The agent keeps working until it calls `complete_goal`, you interrupt it, or normal run limits stop it.
-Normal tool approvals still apply. Set a clear task and say what counts as done.
+The first message follows normal mentions and routing and starts one goal for this thread (or room in room mode).
+Choose one agent or a configured team; an ad hoc group of agents cannot own a persistent goal.
+An agent can also propose `start_goal` for your explicit approval.
+Normal tool approvals still apply.
+Your follow-ups to the same agent or team continue the goal without changing the objective.
+The owner can call `complete_goal` with an outcome, `wait_goal` to wait without spending tokens, or `pause_goal` to require an explicit resume.
+A waiting goal wakes on your reply or, in a thread, an eligible scheduled check, trigger, or background job for you and that owner.
+`defaults.max_automatic_wakes` limits automated wakes per start or resume (default 10); exceeding it pauses the goal.
 
-`/goal` modifies an ordinary turn and follows normal mentions and routing, not the command handling rules above.
-The model sees `/goal` or `!goal` exactly as you wrote it, as part of your message.
-You can use it in text, a media caption, or a transcribed voice message. Agents and automations cannot activate it on your behalf.
-If you send `/goal` without a task, MindRoom replies with usage guidance without calling a model; edit the message to add your task.
-If MindRoom groups the bare modifier with another message containing a task, it uses both together instead.
+- `/goal` shows the objective, owner, requester, status and wake count.
+- `/goal pause` stops the current reply and pauses the goal, as does 🛑 Stop on that reply.
+- `/goal resume` continues a paused or waiting goal immediately and resets the wake count.
+- `/goal clear` stops any open goal's reply and removes the goal.
+  To change the objective, clear it and start a new goal.
 
-An agent can also propose a goal using `start_goal`; goal mode starts in the same reply only if you accept its approval card.
-For team leaders, use `/goal` directly.
+Only the requester can resume; room and platform administrators can also pause or clear.
+Use the controls above to stop work reliably; ordinary messages are conversation, not commands.
+The words `pause`, `resume`, `clear`, `edit` and `done` are reserved at the start of a task.
+Only starting or resuming calls a model.
 
 ## `/hi`
 

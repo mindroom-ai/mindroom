@@ -262,6 +262,17 @@ class ModelRequest:
     optional_tail_id: str | None = None
     requires_optional_tail: bool = False
 
+    def __post_init__(self) -> None:
+        """Guard against ephemeral input added after history planning by resumes or mid-turn notices."""
+        if (self.native_compaction is not None or self.compact_on_demand) and self.has_ephemeral_messages:
+            object.__setattr__(self, "native_compaction", None)
+            object.__setattr__(self, "compact_on_demand", False)
+
+    @property
+    def has_ephemeral_messages(self) -> bool:
+        """Whether a checkpoint of this request would persist turn-local input."""
+        return any(message.ephemeral for message in self.messages)
+
     def without_optional_tail(self) -> ModelRequest:
         """Drop the optional input, even if another stage has rewritten the surrounding messages."""
         if self.optional_tail_id is None:

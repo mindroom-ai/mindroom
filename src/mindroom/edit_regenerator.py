@@ -261,6 +261,7 @@ class EditRegenerator:
             _EditedSource(original_event_id, revision, reply.event_id, edited_content, live_sources),
             prompt,
             structured=structured,
+            mention_names=facts.mention_names,
         )
         self._regenerate(request)
         return True
@@ -334,6 +335,7 @@ class EditRegenerator:
         prompt: str,
         *,
         structured: bool,
+        mention_names: tuple[str, ...],
     ) -> ResponseRequest:
         requester_id = envelope.requester_id
         revision = edited.revision
@@ -372,6 +374,7 @@ class EditRegenerator:
             thread_history=context.thread_history,
             member_display_names=room_member_display_names(room),
             prompt=prompt,
+            mention_names=mention_names,
             disposition=record.disposition_for(edited.live_source_event_ids),
             response_envelope=envelope,
             sources=ResponseSources(

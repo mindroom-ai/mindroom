@@ -26,6 +26,7 @@ from . import (
     turn_rows,
 )
 from .approval_signals import ApprovalSignals
+from .goals import GoalStore
 from .identity import agent_of_principal
 from .models import (
     IngestionConsumer,
@@ -109,6 +110,11 @@ class PrincipalStore(
     """
 
     _approval_signals: ApprovalSignals
+
+    @property
+    def goals(self) -> GoalStore:
+        """The conversation slot is shared across all responders."""
+        return GoalStore(self._backend)
 
     async def load_or_create_ingestion_consumer(self, *, new_generation: UUID) -> IngestionConsumer:  # noqa: D102
         return await self._write(_consumer, new_generation, None)
@@ -218,6 +224,11 @@ class EventJournalStore:
 
         signals = ApprovalSignals()
         return cls(backend=PostgresBackend.open(database_url, publish=signals.publish), approval_signals=signals)
+
+    @property
+    def goals(self) -> GoalStore:
+        """The conversation slot is shared across all responders."""
+        return GoalStore(self.backend)
 
     def principal(self, principal_id: str) -> PrincipalStore:
         """Return the bound view for one bot."""

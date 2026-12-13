@@ -33,11 +33,9 @@ class TurnMessages:
     """A new turn's input around its prompt.
 
     ``context`` holds the Matrix messages the scope has not stored yet, sent before the prompt and stored with the run.
-    ``transient`` holds turn context (``is_turn_context=True``), such as memory results, that follows the prompt
-    and is stored with the run where it was sent, unless the run stopped after a call. Later turns replay it there
-    outside a message limit, so each request extends the previous one whole: Codex's prompt cache reuses only a prompt
-    an earlier request sent whole, so a turn context left out of later requests would cap their cache hits at the first
-    message it followed.
+    Ephemeral ``transient`` messages precede the prompt and are omitted from stored history. Other turn context
+    follows the prompt and is stored there unless the run stopped after a call. Replaying it outside the history
+    message limit keeps the request prefix intact for provider caches.
     """
 
     prompt: Message
@@ -51,8 +49,13 @@ class TurnMessages:
         return replace(self, prompt=replace(self.prompt, history_content=prompt))
 
     def in_request_order(self) -> tuple[Message, ...]:
-        """Return the turn's messages as a request sends them: the context, the prompt, then the transient context."""
-        return (*self.context, self.prompt, *self.transient)
+        """Send context, ephemeral instructions, the prompt, then the remaining transient context."""
+        return (
+            *self.context,
+            *(m for m in self.transient if m.ephemeral),
+            self.prompt,
+            *(m for m in self.transient if not m.ephemeral),
+        )
 
 
 def scope_history_messages(

@@ -825,6 +825,7 @@ def _build_harness(
     )
     command_executor = CommandTurnExecutor(
         CommandTurnExecutorDeps(
+            receipt_order=AsyncMock(),
             runtime=runtime,
             logger=logger,
             runtime_paths=runtime_paths,
@@ -1280,6 +1281,41 @@ async def test_older_voice_turn_reaches_policy_despite_newer_text(
         assert echo.extra_content[constants.VOICE_SOURCE_EVENT_ID_KEY] == event.event_id
     else:
         assert harness.gateway.sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("history_degraded", [False, True])
+@pytest.mark.parametrize("control", ["/goal resume", "/goal inspect"])
+async def test_goal_control_precedes_pending_requester_followup(
+    config: Config,
+    tmp_path: Path,
+    control: str,
+    *,
+    history_degraded: bool,
+) -> None:
+    """A later pending message must not absorb a goal control in either supersession guard."""
+    harness = _build_harness(config, tmp_path)
+    room = _room_with_members(config, "general")
+    goals = harness.runtime.orchestrator.event_journal_store().goals
+    goal = await goals.start(
+        room.room_id,
+        _THREAD_ROOT,
+        owner_entity="general",
+        owner_entity_kind="agent",
+        requester_id=_SENDER,
+        objective="watch",
+        invocation="original",
+        reply_id="original",
+    )
+    assert goal
+    assert await goals.change(goal, "wait", "pending")
+    earlier = _text_event(control, thread_id=_THREAD_ROOT)
+    await harness.journal_principal.admit(_inbound_event(_ROOM_ID, earlier, EventKind.MESSAGE, EventClass.ACTIONABLE))
+    newer = await _serve_newer_requester_message(harness, config, history_degraded=history_degraded)
+    assert isinstance(newer, nio.RoomMessageText)
+    await harness.deliver(room, earlier)
+    await harness.deliver(room, newer)
+    assert [request.reply_to_event_id for request in harness.runner.requests] == [earlier.event_id, newer.event_id]
 
 
 @pytest.mark.asyncio
@@ -9615,21 +9651,13 @@ async def test_a_route_exactly_at_the_read_limit_is_sent_whole(tmp_path: Path, m
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("bodies", "expected"),
-    [
-        (("/goal inspect the report",), SourceDisposition.GOAL),
-        (("/goal",), SourceDisposition.GOAL_USAGE),
-        (("inspect the report", "!goal"), SourceDisposition.GOAL),
-    ],
-)
+@pytest.mark.parametrize("bodies", [("/goal inspect the report",), ("!goal pause-button styling",)])
 async def test_goal_follows_an_authenticated_steward_handoff(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     bodies: tuple[str, ...],
-    expected: SourceDisposition,
 ) -> None:
-    """Route real tasks normally, but choose a bare goal's responder without a routing model."""
+    """Route natural task text normally even if its first word resembles a goal control."""
     config = _two_agent_config(tmp_path)
     room = _room_with_members(config, ROUTER_AGENT_NAME, "general", "research")
     steward = _build_harness(config, tmp_path / "steward", agent_name=ROUTER_AGENT_NAME)
@@ -9650,22 +9678,22 @@ async def test_goal_follows_an_authenticated_steward_handoff(
     assert batch.handled_turn.source_event_prompts == {event.event_id: event.body for event in events}
     assert route["body"] == batch.event.body
     assert all(body in route["body"] for body in bodies)
-    assert route[content_keys.ROUTE_DISPOSITION_KEY] == expected.value
+    assert route[content_keys.ROUTE_DISPOSITION_KEY] == SourceDisposition.GOAL.value
     assert route[content_keys.ROUTE_EVENT_TYPE]["entity"] == _entity_user_id(config, "general")
-    assert select.await_count == (0 if expected is SourceDisposition.GOAL_USAGE else 1)
+    select.assert_awaited_once()
     await responder.deliver(room, _route_as_delivered(config, route, steward=ROUTER_AGENT_NAME))
     [request] = responder.runner.requests
     assert request.prompt == route["body"]
-    assert request.disposition is expected
+    assert request.disposition is SourceDisposition.GOAL
     assert request.reply_to_event_id == events[-1].event_id
 
 
 @pytest.mark.asyncio
-async def test_bare_goal_routes_deterministically_within_the_threads_eligible_agents(
+async def test_bare_goal_is_a_command_not_a_steward_route(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The lowest room ID is irrelevant when an existing thread restricts the routing pool."""
+    """The steward must never send status requests to a model or create a hidden relay."""
     config = _two_agent_config(tmp_path)
     config.agents["editor"] = AgentConfig(display_name="Editor")
     persist_entity_accounts(config, runtime_paths_for(config))
@@ -9685,8 +9713,7 @@ async def test_bare_goal_routes_deterministically_within_the_threads_eligible_ag
 
     await steward.deliver(room, _text_event("/goal", thread_id=_THREAD_ROOT))
 
-    [route] = steward.gateway.routes
-    assert route[content_keys.ROUTE_EVENT_TYPE]["entity"] == _entity_user_id(config, "general")
+    assert not steward.gateway.routes
     select.assert_not_called()
 
 
