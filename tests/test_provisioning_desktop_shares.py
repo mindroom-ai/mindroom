@@ -18,6 +18,7 @@ from mindroom import requester_identity
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.matrix import provisioning_desktop_shares as shares
+from mindroom.matrix.state import matrix_state_for_runtime
 from tests.test_local_mindroom_provisioning_service import (
     _CONNECTIONS_URL,
     _SHARE_AUDIENCE,
@@ -228,10 +229,8 @@ async def test_publisher_drops_superseded_proof_before_sending(tmp_path: Path, m
 
 
 def _fail_next_matrix_state_read(monkeypatch: pytest.MonkeyPatch) -> None:
-    read_state = requester_identity.matrix_state_for_runtime
-
     def fail_once(_runtime_paths: RuntimePaths) -> MatrixState:
-        monkeypatch.setattr(requester_identity, "matrix_state_for_runtime", read_state)
+        monkeypatch.setattr(requester_identity, "matrix_state_for_runtime", matrix_state_for_runtime)
         message = "Transient Matrix state read failure"
         raise OSError(message)
 

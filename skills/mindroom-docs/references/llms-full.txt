@@ -11917,6 +11917,7 @@ agents:
 | `timeout_seconds` | number | `30` | From 1 to 120; bounds each call and each shell-output download. `run_desktop_shell` command starts always wait up to 120 seconds so the person at the computer has time to decide. |
 
 By default, `defaults.desktop_pairing` is `self_service`, so authorized users can pair their computer with any concrete agent without statically listing `desktop` in `tools` (the tool activates automatically once paired).
+On `mindroom.chat`, `self_service` does not bypass the [linked-owner or explicit guest requirement](https://docs.mindroom.chat/deployment/hosted-matrix/#share-a-linked-agent-for-desktop-pairing) for ordinary agents.
 Set `defaults.desktop_pairing: explicit_only` to restrict pairing to agents that explicitly configure `desktop`, or `disabled` to refuse new pairings while still allowing existing pairings to disconnect.
 
 Never put device identity fields in agent YAML for the `desktop` tool; each user pairs their own computer through chat.
@@ -26660,6 +26661,12 @@ To stop an existing pairing, the computer owner can use Stop, disconnect, or Rev
 An offline install's shared entries disappear from discovery after a few minutes.
 
 ### Replace legacy operator grants
+
+**Before upgrading a plain-ID deployment that relies on legacy grants**, check whether it has a linked owner and credentials.
+A legacy discovery grant alone will not allow new pairing after the backend upgrade; existing devices stay paired.
+If the deployment already had a namespace-exempt link, [recover that same link's owner and credentials](#pair-again) when possible to keep plain IDs eligible for sharing.
+For a truly unlinked deployment, run `mindroom connect`, restart MindRoom, and share an agent with an ID in the assigned namespace; have recipients use that new ID.
+Connecting alone does not migrate old plain IDs.
 
 Upgrade the provisioning service first, then deploy the matching backend with `desktop_pairing_users` and upgrade the recipients' MindRoom Chat clients.
 Before removing a legacy grant, privately verify that `GET /v1/local-mindroom/connections` as the intended recipient lists the exact agent in `desktop_pairing_shares`, and that new pairing works.

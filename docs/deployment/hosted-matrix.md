@@ -167,6 +167,12 @@ An offline install's shared entries disappear from discovery after a few minutes
 
 ### Replace legacy operator grants
 
+**Before upgrading a plain-ID deployment that relies on legacy grants**, check whether it has a linked owner and credentials.
+A legacy discovery grant alone will not allow new pairing after the backend upgrade; existing devices stay paired.
+If the deployment already had a namespace-exempt link, [recover that same link's owner and credentials](#pair-again) when possible to keep plain IDs eligible for sharing.
+For a truly unlinked deployment, run `mindroom connect`, restart MindRoom, and share an agent with an ID in the assigned namespace; have recipients use that new ID.
+Connecting alone does not migrate old plain IDs.
+
 Upgrade the provisioning service first, then deploy the matching backend with `desktop_pairing_users` and upgrade the recipients' MindRoom Chat clients.
 Before removing a legacy grant, privately verify that `GET /v1/local-mindroom/connections` as the intended recipient lists the exact agent in `desktop_pairing_shares`, and that new pairing works.
 The older `desktop_pairing_grants` list alone is not proof: it includes deprecated operator grants as well as plain agent IDs from the new projection, and never namespaced IDs.
