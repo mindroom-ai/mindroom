@@ -10690,7 +10690,6 @@ from = ["mindroom.tool_system.tool_calls"]
 expose = [
     "ToolCallTiming",
     "aclose_tool_call_logs",
-    "flush_tool_call_logs",
     "record_tool_failure",
     "record_tool_success",
     "sanitize_failure_text",

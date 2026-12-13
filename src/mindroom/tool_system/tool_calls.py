@@ -12,17 +12,15 @@ from collections import defaultdict
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from logging.handlers import QueueHandler, RotatingFileHandler
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from queue import SimpleQueue
 from threading import Event, RLock, Thread
 from typing import TYPE_CHECKING, Literal, TypedDict, cast, override
 from weakref import ref
 
-import structlog
-
 from mindroom.background_tasks import run_blocking_until_complete
-from mindroom.logging_config import get_logger
+from mindroom.logging_config import get_logger, logger_uses_queued_handlers
 from mindroom.redaction import redact_sensitive_data, redact_sensitive_text
 
 if TYPE_CHECKING:
@@ -35,7 +33,6 @@ if TYPE_CHECKING:
 __all__ = [
     "ToolCallTiming",
     "aclose_tool_call_logs",
-    "flush_tool_call_logs",
     "record_tool_failure",
     "record_tool_success",
     "sanitize_failure_text",
@@ -340,8 +337,7 @@ class _LogItem:
 
 @dataclass(frozen=True, slots=True)
 class _DrainItem:
-    path: Path | None
-    close_path: bool
+    close_path: Path | None
     done: Event
 
 
@@ -376,30 +372,27 @@ class _RotatingLogFile(RotatingFileHandler):
         raise  # noqa: PLE0704 - called from logging's exception handlers
 
 
-def _main_log_is_queued(*, at_exit: bool = False) -> bool:
-    # Default structlog may write directly to a stream. A full bounded QueueHandler can also report to stderr.
-    if not isinstance(structlog.get_config()["logger_factory"], structlog.stdlib.LoggerFactory):
-        return False
-    handlers: list[logging.Handler] = []
-    current: logging.Logger | None = _stdlib_logger
-    while current is not None:
-        handlers.extend(current.handlers)
-        current = current.parent if current.propagate else None
-    return bool(handlers) and all(
-        isinstance(handler, QueueHandler)
-        and isinstance(handler.queue, SimpleQueue)
-        and (not at_exit or handler.listener is not None)
-        for handler in handlers
-    )
+type _WriteFailure = tuple[Path, str, int]
+type _Notices = tuple[dict[Path, int], _WriteFailure | None]
 
 
-def _report_drops(dropped: dict[Path, int]) -> None:
+def _report_notices(dropped: dict[Path, int], write_failure: _WriteFailure | None) -> None:
     for path, count in dropped.items():
         with suppress(Exception):
             contextvars.Context().run(
                 logger.warning,
                 "Tool call log dropped records while its writes were stalled",
                 path=str(path),
+                dropped_records=count,
+            )
+    if write_failure is not None:
+        path, error, count = write_failure
+        with suppress(Exception):
+            contextvars.Context().run(
+                logger.warning,
+                "Tool call log dropped records due to write errors",
+                first_failed_path=str(path),
+                first_error=error,
                 dropped_records=count,
             )
 
@@ -419,35 +412,44 @@ class _ToolCallLogWriter:
         self._handlers: dict[Path, _RotatingLogFile] = {}
         self._failed_writes = 0
         self._first_write_failure: tuple[Path, str] | None = None
+        self._write_failure_reported = False
 
     def append(self, path: Path, line: str) -> None:
         """Accept a line or drop it until the backlog has completely caught up."""
         with self._lock:
             if self._exiting:
                 return
+            notices = self._take_notices()
             if self._dropping or self._pending_records >= _MAX_QUEUED_TOOL_CALL_RECORDS:
                 self._dropping = True
                 self._dropped[path] += 1
-                return
-            if self._thread is None:
-                thread = Thread(target=self._run, name="mindroom-tool-call-log-writer", daemon=True)
-                thread.start()
-                self._thread = thread
-                if not self._atexit_registered:
-                    atexit.register(self._close_at_exit)
-                    self._atexit_registered = True
-            dropped = self._take_drops()
-            self._pending_records += 1
-            self._queue.put(_LogItem(path, line))
-        _report_drops(dropped)
+            else:
+                if self._thread is None:
+                    thread = Thread(target=self._run, name="mindroom-tool-call-log-writer", daemon=True)
+                    thread.start()
+                    self._thread = thread
+                    if not self._atexit_registered:
+                        atexit.register(self._close_at_exit)
+                        self._atexit_registered = True
+                self._pending_records += 1
+                self._queue.put(_LogItem(path, line))
+        _report_notices(*notices)
 
-    def _take_drops(self, *, at_exit: bool = False) -> dict[Path, int]:
+    def _take_notices(self, *, at_exit: bool = False) -> _Notices:
         # Caller holds the lock. Keep notices until we can report without calling a synchronous sink.
-        if self._pending_records or not self._dropped or (not at_exit and not _main_log_is_queued()):
-            return {}
-        dropped = dict(self._dropped)
-        self._dropped.clear()
-        return dropped
+        if not logger_uses_queued_handlers(_stdlib_logger, at_exit=at_exit):
+            return {}, None
+        dropped = {}
+        if not self._pending_records and self._dropped:
+            dropped = dict(self._dropped)
+            self._dropped.clear()
+        write_failure = None
+        if self._first_write_failure is not None and (at_exit or not self._write_failure_reported):
+            write_failure = (*self._first_write_failure, self._failed_writes)
+            self._first_write_failure = None
+            self._failed_writes = 0
+            self._write_failure_reported = True
+        return dropped, write_failure
 
     def _close_handlers(self, path: Path | None) -> None:
         handlers = list(self._handlers.values()) if path is None else [self._handlers.pop(path, None)]
@@ -465,9 +467,10 @@ class _ToolCallLogWriter:
                 handler = self._handlers[item.path] = _RotatingLogFile(item.path)
             handler.emit(logging.makeLogRecord({"msg": item.line, "levelno": logging.INFO, "levelname": "INFO"}))
         except Exception as error:
-            self._failed_writes += 1
-            if self._first_write_failure is None:
-                self._first_write_failure = (item.path, _safe_error_message(error))
+            with self._lock:
+                self._failed_writes += 1
+                if self._first_write_failure is None:
+                    self._first_write_failure = (item.path, _safe_error_message(error))
 
     def _run(self) -> None:
         try:
@@ -475,8 +478,8 @@ class _ToolCallLogWriter:
                 try:
                     if isinstance(item, _LogItem):
                         self._write(item)
-                    elif item.close_path:
-                        self._close_handlers(item.path)
+                    elif item.close_path is not None:
+                        self._close_handlers(item.close_path)
                 finally:
                     if isinstance(item, _LogItem):
                         with self._lock:
@@ -495,8 +498,8 @@ class _ToolCallLogWriter:
                 self._dropping = False
                 self._thread = None
 
-    def sync(self, item: _DrainItem | _StopItem) -> dict[Path, int]:
-        """Wait for the requested drain or full stop, returning drop notices outside the writer thread."""
+    def sync(self, item: _DrainItem | _StopItem) -> _Notices:
+        """Wait for the requested drain or full stop, returning notices outside the writer thread."""
         with self._lock:
             thread = self._thread
             if thread is not None:
@@ -507,32 +510,20 @@ class _ToolCallLogWriter:
             else:
                 thread.join()
         with self._lock:
-            if isinstance(item, _StopItem) and not self._exiting and self._thread is None and self._atexit_registered:
+            if isinstance(item, _StopItem) and not self._exiting and self._thread is None:
                 atexit.unregister(self._close_at_exit)
                 self._atexit_registered = False
                 self._dropped.clear()
                 self._failed_writes = 0
                 self._first_write_failure = None
-            return self._take_drops(at_exit=isinstance(item, _StopItem) and self._exiting)
+                self._write_failure_reported = False
+            return self._take_notices(at_exit=isinstance(item, _StopItem) and self._exiting)
 
     def _close_at_exit(self) -> None:
         with self._lock:
             self._exiting = True
-        dropped = self.sync(_StopItem())
-        # Only hand notices to listeners still running; do not restart or wait for main log sinks at exit.
-        if not (dropped or self._first_write_failure) or not _main_log_is_queued(at_exit=True):
-            return
-        _report_drops(dropped)
-        if self._first_write_failure is not None:
-            path, error = self._first_write_failure
-            with suppress(Exception):
-                contextvars.Context().run(
-                    logger.warning,
-                    "Tool call log dropped records due to write errors",
-                    first_failed_path=str(path),
-                    first_error=error,
-                    dropped_records=self._failed_writes,
-                )
+        # atexit is LIFO: only queue notices if _QueuedLogHandler._close_at_exit will still drain them.
+        _report_notices(*self.sync(_StopItem()))
 
 
 _TOOL_CALL_WRITER = _ToolCallLogWriter()
@@ -542,25 +533,15 @@ def _tool_call_log_path(storage_root: Path) -> Path:
     return storage_root / "tracking" / "tool_calls.jsonl"
 
 
-def flush_tool_call_logs(runtime_paths: RuntimePaths | None = None) -> None:
-    """Wait for queued tool calls without closing their files or starting a writer."""
-    path = None if runtime_paths is None else _tool_call_log_path(runtime_paths.storage_root)
-    _report_drops(_TOOL_CALL_WRITER.sync(_DrainItem(path, close_path=False, done=Event())))
-
-
 async def aclose_tool_call_logs(storage_root: Path) -> None:
-    """Drain and close a resolved storage root's log, even on cancellation."""
+    """Drain and close a storage root's tool-call log, even on cancellation."""
     await run_blocking_until_complete(_close_tool_call_logs, storage_root)
 
 
 def _close_tool_call_logs(storage_root: Path | None = None) -> None:
     """Close one root's file, or stop the shared writer for test isolation."""
-    item = (
-        _StopItem()
-        if storage_root is None
-        else _DrainItem(_tool_call_log_path(storage_root), close_path=True, done=Event())
-    )
-    _report_drops(_TOOL_CALL_WRITER.sync(item))
+    item = _StopItem() if storage_root is None else _DrainItem(_tool_call_log_path(storage_root.resolve()), Event())
+    _report_notices(*_TOOL_CALL_WRITER.sync(item))
 
 
 def _append_tool_call_record(record: _ToolCallRecord, runtime_paths: RuntimePaths) -> None:

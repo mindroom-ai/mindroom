@@ -23,11 +23,10 @@ from mindroom.tool_system.tool_calls import (
     ToolCallTiming,
     _build_tool_failure_record,
     _build_tool_success_record,
-    flush_tool_call_logs,
     record_tool_failure,
     record_tool_success,
 )
-from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.runtime_fixture_helpers import flush_tool_call_logs, test_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -491,7 +490,7 @@ async def test_stalled_tool_call_log_drops_records_without_blocking_the_loop(
             assert await asyncio.to_thread(stalled.wait, 5)
             observed_queue.idle.clear()
             if not report_on_resume:
-                flushing = asyncio.create_task(asyncio.to_thread(flush_tool_call_logs, paths))
+                flushing = asyncio.create_task(asyncio.to_thread(flush_tool_call_logs))
                 assert await asyncio.to_thread(observed_queue.drain_queued.wait, 5)
                 assert not flushing.done()
             _record_test_call(paths, 1)
@@ -507,7 +506,7 @@ async def test_stalled_tool_call_log_drops_records_without_blocking_the_loop(
             assert await asyncio.to_thread(observed_queue.idle.wait, 5)
             _record_test_call(paths, 4)
             assert _drop_warnings(app_log)  # Reported without an explicit tool-log flush.
-        await asyncio.to_thread(flush_tool_call_logs, paths)
+        await asyncio.to_thread(flush_tool_call_logs)
 
     [warning] = _drop_warnings(app_log)
     assert warning["event"] == "Tool call log dropped records while its writes were stalled"
@@ -542,12 +541,12 @@ def test_tool_call_log_opens_on_the_first_record_on_the_writer_thread(
 
     monkeypatch.setattr(Path, "mkdir", track_mkdir)
     monkeypatch.setattr(logging.FileHandler, "_open", track_open)
-    flush_tool_call_logs(paths)
+    flush_tool_call_logs()
     assert tool_calls._TOOL_CALL_WRITER._thread is None
     assert not log_path.parent.exists()
 
     _record_test_call(paths, 0)
-    flush_tool_call_logs(paths)
+    flush_tool_call_logs()
 
     [(mkdir_op, mkdir_thread), (open_op, open_thread)] = operations
     assert (mkdir_op, open_op) == ("mkdir", "open")
@@ -601,7 +600,7 @@ def test_tool_call_log_recovers_from_filesystem_errors(
         monkeypatch.setattr(logging.FileHandler, "_open", maybe_fail_open)
     _record_test_call(paths, 1)
     _record_test_call(paths, 2)
-    flush_tool_call_logs(paths)
+    flush_tool_call_logs()
     assert tool_calls._TOOL_CALL_WRITER._failed_writes == 1
     assert [json.loads(line)["result"] for line in log_path.read_text().splitlines()] == [2]
 
@@ -631,8 +630,8 @@ from threading import Event
 
 from mindroom.constants import tracking_dir
 from mindroom.logging_config import use_library_logging
-from mindroom.tool_system.tool_calls import aclose_tool_call_logs, flush_tool_call_logs
-from tests.runtime_fixture_helpers import test_runtime_paths
+from mindroom.tool_system.tool_calls import aclose_tool_call_logs
+from tests.runtime_fixture_helpers import flush_tool_call_logs, test_runtime_paths
 from tests.test_tool_calls import _BlockedStderr, _record_test_call
 
 root = Path(sys.argv[1])
@@ -677,7 +676,7 @@ from threading import Event
 
 from mindroom.logging_config import use_library_logging
 from mindroom.tool_system import tool_calls
-from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.runtime_fixture_helpers import flush_tool_call_logs, test_runtime_paths
 from tests.test_tool_calls import _BlockedStderr, _ObservedQueue, _record_test_call
 
 paths = test_runtime_paths(Path(sys.argv[1]))
@@ -708,7 +707,7 @@ try:
         _record_test_call(paths, 2)
     elif point == "close":
         asyncio.run(tool_calls.aclose_tool_call_logs(paths.storage_root))
-    tool_calls.flush_tool_call_logs()
+    flush_tool_call_logs()
     asyncio.run(tool_calls.aclose_tool_call_logs(paths.storage_root))
     assert not writer._handlers
 finally:
@@ -740,8 +739,8 @@ import threading
 from pathlib import Path
 
 from mindroom.constants import tracking_dir
-from mindroom.tool_system.tool_calls import _TOOL_CALL_WRITER, flush_tool_call_logs
-from tests.runtime_fixture_helpers import test_runtime_paths
+from mindroom.tool_system.tool_calls import _TOOL_CALL_WRITER
+from tests.runtime_fixture_helpers import flush_tool_call_logs, test_runtime_paths
 from tests.test_tool_calls import _record_test_call
 
 runtime_paths = test_runtime_paths(Path(sys.argv[1]))
@@ -779,14 +778,86 @@ atexit.register(release.set)
     assert [json.loads(line)["result"] for line in log_path.read_text().splitlines()] == list(range(6))
 
 
+@pytest.mark.parametrize(
+    "report_during_runtime",
+    [False, True],
+    ids=["lazy-listeners-at-exit", "first-failure-promptly"],
+)
+def test_tool_call_log_reports_write_failures_to_queued_app_logs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    report_during_runtime: bool,
+) -> None:
+    """A first failure is visible without exiting, and idle app log listeners can still drain at exit."""
+    monkeypatch.setenv("MINDROOM_LOG_FORMAT", "json")
+    child = """
+import asyncio
+import json
+import logging
+import sys
+from pathlib import Path
+
+from mindroom import logging_config
+from mindroom.constants import tracking_dir
+from mindroom.tool_system.tool_calls import ToolCallTiming, aclose_tool_call_logs, record_tool_failure
+from tests.runtime_fixture_helpers import test_runtime_paths
+
+paths = test_runtime_paths(Path(sys.argv[1]))
+logging_config.setup_logging(level="WARNING", runtime_paths=paths)
+handlers = logging.getLogger().handlers
+assert len(handlers) == 2
+assert all(isinstance(h, logging_config._QueuedLogHandler) and h.listener is None for h in handlers)
+(tracking_dir(paths) / "tool_calls.jsonl").mkdir(parents=True)
+
+def fail_tool_call(index):
+    record_tool_failure(
+        tool_name="explode", arguments={}, error="boom", timing=ToolCallTiming(result_ready_ms=1),
+        agent_name=None, channel=None, room_id=None, thread_id=None, reply_to_event_id=None,
+        requester_id=None, session_id=None, correlation_id=f"call-{index}", runtime_paths=paths,
+    )
+
+def assert_first_notice_written():
+    for handler in handlers:
+        handler.flush()
+    [notice] = [json.loads(line) for line in logging_config.current_log_file().read_text().splitlines()]
+    assert notice["event"] == "Tool call log dropped records due to write errors"
+    assert notice["dropped_records"] == 1
+
+fail_tool_call(0)
+if sys.argv[2] == "True":
+    asyncio.run(aclose_tool_call_logs(paths.storage_root))
+    assert_first_notice_written()
+    for index in range(1, 3):
+        fail_tool_call(index)
+        asyncio.run(aclose_tool_call_logs(paths.storage_root))
+    assert_first_notice_written()
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", child, str(tmp_path), str(report_during_runtime)],
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stderr
+    [app_log] = (tmp_path / "mindroom_data" / "logs").glob("*.log")
+    counts = [1, 2] if report_during_runtime else [1]
+    for output in (result.stderr, app_log.read_text()):
+        notices = [json.loads(line) for line in output.splitlines()]
+        assert [(notice["event"], notice["dropped_records"]) for notice in notices] == [
+            ("Tool call log dropped records due to write errors", count) for count in counts
+        ]
+
+
 @pytest.mark.parametrize("setup_first", [True, False], ids=["setup-first", "setup-after-dictconfig"])
-def test_tool_call_log_reports_drops_at_exit_only_to_running_queues(
+def test_tool_call_log_reports_drops_at_exit_only_to_open_queues(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     setup_first: bool,
 ) -> None:
-    """Exit hands off notices only if the main log listeners have not been stopped."""
+    """Exit hands off notices only if the main log handlers will drain them."""
     monkeypatch.setenv("MINDROOM_LOG_FORMAT", "json")
     child = """
 import atexit
@@ -800,7 +871,7 @@ from structlog.contextvars import bind_contextvars
 from mindroom import logging_config
 from mindroom.constants import tracking_dir
 from mindroom.tool_system import tool_calls
-from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.runtime_fixture_helpers import flush_tool_call_logs, test_runtime_paths
 from tests.test_tool_calls import _record_test_call
 
 runtime_paths = test_runtime_paths(Path(sys.argv[1]))
@@ -819,16 +890,17 @@ def stall_tool_log(handler):
 if setup_first:
     logging_config.setup_logging(runtime_paths=runtime_paths)
 _record_test_call(invalid_paths, 0)
-tool_calls.flush_tool_call_logs()
+flush_tool_call_logs()
 tool_calls._RotatingLogFile._open = stall_tool_log
 tool_calls._MAX_QUEUED_TOOL_CALL_RECORDS = 1
 _record_test_call(runtime_paths, 0)
 assert stalled.wait(5)
-if not setup_first:
-    logging.config.dictConfig({"version": 1, "disable_existing_loggers": False})
-    logging_config.setup_logging(runtime_paths=runtime_paths)
 for index in range(1, 5):
     _record_test_call(runtime_paths, index)
+if not setup_first:
+    # Only atexit can attempt a notice with these newer handlers, which close before the tool log.
+    logging.config.dictConfig({"version": 1, "disable_existing_loggers": False})
+    logging_config.setup_logging(runtime_paths=runtime_paths)
 bind_contextvars(correlation_id="unrelated-exit-context")
 atexit.register(release.set)
 """
@@ -851,7 +923,7 @@ atexit.register(release.set)
         if not setup_first:
             assert not warnings
             continue
-        overflow, failure = warnings
+        failure, overflow = warnings
         assert overflow["event"] == "Tool call log dropped records while its writes were stalled"
         assert overflow["path"] == str(tool_log)
         assert overflow["dropped_records"] == 4
@@ -952,7 +1024,7 @@ def test_tool_call_records_include_success_and_failure_rows(tmp_path: Path) -> N
     assert failure_record.success is False
     assert failure_record.reply_to_event_id == "$reply"
 
-    flush_tool_call_logs(runtime_paths)
+    flush_tool_call_logs()
     records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
     assert len(records) == 2
     assert records[0]["success"] is True
@@ -1010,7 +1082,7 @@ def test_tool_call_records_omit_unmeasured_phases(tmp_path: Path) -> None:
 
     assert success_record.as_dict()["timing"] == {"result_ready_ms": 1.0}
     assert failure_record.as_dict()["timing"] == {"result_ready_ms": 2.0}
-    flush_tool_call_logs(runtime_paths)
+    flush_tool_call_logs()
     records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
     assert [(record["duration_ms"], record["timing"]) for record in records] == [
         (1.0, {"result_ready_ms": 1.0}),

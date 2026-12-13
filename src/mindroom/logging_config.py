@@ -37,6 +37,7 @@ __all__ = [
     "current_log_file",
     "exception_frames",
     "get_logger",
+    "logger_uses_queued_handlers",
     "setup_logging",
     "setup_subprocess_logging",
     "subprocess_logging_env",
@@ -315,8 +316,9 @@ class _QueuedLogHandler(logging.handlers.QueueHandler):
         self._target = target
         self.output = output
         self._dropped_records = 0
+        self._closed_at_exit = False
         # A later `dictConfig`, such as uvicorn's, drops this handler from the list `logging.shutdown` closes at exit.
-        atexit.register(self.close)
+        atexit.register(self._close_at_exit)
 
     @classmethod
     def to_file(cls, filename: str, mode: str, encoding: str) -> _QueuedLogHandler:
@@ -377,6 +379,31 @@ class _QueuedLogHandler(logging.handlers.QueueHandler):
         self.flush()
         self._target.close()
         super().close()
+
+    def _close_at_exit(self) -> None:
+        # Ordinary close() calls from dictConfig still allow this handler to restart on its next record.
+        self._closed_at_exit = True
+        self.close()
+
+
+def logger_uses_queued_handlers(target_logger: logging.Logger, *, at_exit: bool = False) -> bool:
+    """Check that structlog can hand records to queues without writing to a stream on the caller."""
+    if not isinstance(structlog.get_config()["logger_factory"], structlog.stdlib.LoggerFactory):
+        return False
+    handlers: list[logging.Handler] = []
+    current: logging.Logger | None = target_logger
+    while current is not None:
+        handlers.extend(current.handlers)
+        current = current.parent if current.propagate else None
+    return bool(handlers) and all(
+        isinstance(handler, logging.handlers.QueueHandler)
+        and isinstance(handler.queue, queue.SimpleQueue)
+        and (
+            not at_exit
+            or (not handler._closed_at_exit if isinstance(handler, _QueuedLogHandler) else handler.listener is not None)
+        )
+        for handler in handlers
+    )
 
 
 def _flush_logs_before_excepthook(

@@ -21,7 +21,7 @@ from mindroom.file_locks import file_lock_is_held
 from mindroom.tool_system import tool_calls
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.headless_cli_helpers import cli_fixture, configured_agent, run_state  # noqa: F401 - pytest fixture.
-from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.runtime_fixture_helpers import flush_tool_call_logs, test_runtime_paths
 from tests.support.turn_mocks import install_model_providers
 from tests.test_tool_calls import _record_test_call
 
@@ -98,8 +98,8 @@ async def test_temporary_headless_storage_waits_for_the_tool_log_writer(
         assert path.parent.parent.is_dir(), "writer would recreate deleted storage"
         return open_file(handler)
 
-    def observe_drain(item: tool_calls._DrainItem | tool_calls._StopItem) -> dict[Path, int]:
-        if isinstance(item, tool_calls._DrainItem) and item.close_path:
+    def observe_drain(item: tool_calls._DrainItem | tool_calls._StopItem) -> tool_calls._Notices:
+        if isinstance(item, tool_calls._DrainItem) and item.close_path is not None:
             draining.set()
         return sync(item)
 
@@ -147,6 +147,25 @@ async def test_closing_caller_storage_does_not_accumulate_writers_or_handlers(tm
         assert [thread for thread in threading.enumerate() if thread.name == "mindroom-tool-call-log-writer"] == [
             writer._thread,
         ]
+
+
+@pytest.mark.asyncio
+async def test_closing_symlinked_storage_releases_the_resolved_tool_log(tmp_path: Path) -> None:
+    """The CLI can close the root it was given even when the writer used its resolved path."""
+    paths = test_runtime_paths(tmp_path)
+    log_path = tracking_dir(paths) / "tool_calls.jsonl"
+    alias = tmp_path / "alias"
+    alias.symlink_to(paths.storage_root, target_is_directory=True)
+    _record_test_call(paths, 0)
+    await asyncio.to_thread(flush_tool_call_logs)
+    handlers = tool_calls._TOOL_CALL_WRITER._handlers
+    stream = handlers[log_path].stream
+    assert not stream.closed
+
+    await tool_calls.aclose_tool_call_logs(alias)
+
+    assert log_path not in handlers
+    assert stream.closed
 
 
 @pytest.mark.asyncio

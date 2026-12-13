@@ -90,7 +90,6 @@ from mindroom.tool_system.runtime_context import (
     member_tool_scope,
     tool_runtime_context,
 )
-from mindroom.tool_system.tool_calls import flush_tool_call_logs
 from mindroom.tool_system.tool_function import ToolGate, ToolOutcome, ToolValue
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.tool_schema import validated_entrypoint
@@ -108,7 +107,7 @@ from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.bot_helpers import _hook_plugin
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
-from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
+from tests.runtime_fixture_helpers import flush_tool_call_logs, make_conversation_reader_mock, make_relation_lookup
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
@@ -901,7 +900,7 @@ assert all(not row['ok'] for row in results)
     with recording_tool_calls(None):
         result = await _script_result(source, authority, data, hooks=LoopHooks(tool_middleware=(policy,)))
     assert "Result: guest done" in result
-    flush_tool_call_logs(authority.runtime_paths)
+    flush_tool_call_logs()
     log = (authority.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl").read_text(encoding="utf-8")
     assert "private guest tracking value" not in log
     assert "private rejection" not in log
@@ -3554,7 +3553,7 @@ async def test_namespace_and_media_do_not_leak_to_run_record_or_tool_calls_jsonl
         _, record = await _run(model, authority, data, hooks=LoopHooks(tool_middleware=(policy,)))
     assert f"Result: {len(private_value)}" in _result(record, 1)
     stored = json.dumps(record.to_dict())
-    flush_tool_call_logs(authority.runtime_paths)
+    flush_tool_call_logs()
     log = (authority.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl").read_text(encoding="utf-8")
     assert private_value not in stored
     assert private_value not in log

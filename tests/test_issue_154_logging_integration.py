@@ -28,14 +28,13 @@ from mindroom.response_payload_preparation import DispatchPayloadInputs
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.runtime_context import tool_runtime_context
-from mindroom.tool_system.tool_calls import flush_tool_call_logs
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
 from mindroom.turn_policy import PreparedDispatch, ResponseAction
 from mindroom.turn_record import TurnRecord
 from tests.bot_helpers import make_test_agent_bot
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
 from tests.providers.golden_support import pipeline_provider
-from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
+from tests.runtime_fixture_helpers import bind_runtime_paths, flush_tool_call_logs, test_runtime_paths
 from tests.scripted_agent_helpers import registered_toolkit, stored_runs, streamed_text
 from tests.support.turn_deps import replace_turn_deps
 from tests.support.turn_inputs import request_envelope
@@ -140,7 +139,7 @@ def _json_log_payloads(stderr_text: str) -> list[dict[str, object]]:
 
 
 def _read_tool_call_entries(runtime_paths: RuntimePaths) -> list[dict[str, object]]:
-    flush_tool_call_logs(runtime_paths)
+    flush_tool_call_logs()
     return _read_jsonl(tracking_dir(runtime_paths) / "tool_calls.jsonl")
 
 
