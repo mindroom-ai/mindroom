@@ -78,6 +78,8 @@ def _state(
             "content": power_levels if power_levels is not None else {"users": {ALICE: 100}},
         },
     ]
+    for user_id, content in (members if members is not None else {ROUTER: {"membership": "join"}}).items():
+        events.append({"type": "m.room.member", "state_key": user_id, "sender": user_id, "content": content})
     if encrypted:
         events.append(
             {
@@ -87,14 +89,14 @@ def _state(
                 "content": {"algorithm": "m.megolm.v1.aes-sha2"},
             },
         )
-    for user_id, content in (members or {}).items():
-        events.append({"type": "m.room.member", "state_key": user_id, "sender": user_id, "content": content})
-    return nio.RoomGetStateResponse(events, ROOM)
+    return nio.RoomGetStateResponse(
+        [event | {"event_id": f"${i}", "origin_server_ts": i} for i, event in enumerate(events)],
+        ROOM,
+    )
 
 
 def _filtered_state(state: nio.RoomGetStateResponse, dropped: dict[str, object]) -> nio.RoomGetStateResponse:
-    events = [event | {"event_id": f"${i}", "origin_server_ts": i} for i, event in enumerate(state.events)]
-    response = _RoomStateResponse.from_dict([*events, dropped], ROOM)
+    response = _RoomStateResponse.from_dict([*state.events, dropped], ROOM)
     assert isinstance(response, nio.RoomGetStateResponse)
     return response
 
@@ -320,6 +322,27 @@ async def test_plaintext_power_is_fresh_and_uses_only_canonical_creator_power() 
     assert renewed.may_send(BOB, "m.room.message")
     assert client.room_get_state.await_count == 2
     client.joined_members.assert_awaited_once_with(ROOM)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decoder", [nio.RoomGetStateResponse, _RoomStateResponse])
+@pytest.mark.parametrize("reader_membership", ["leave", "missing", "duplicate"])
+async def test_plaintext_power_requires_current_state(
+    decoder: type[nio.RoomGetStateResponse],
+    reader_membership: str,
+) -> None:
+    """A joined requester cannot use a departure snapshot or one without an unambiguous join for the reading bot."""
+    members = {ALICE: {"membership": "join"}}
+    if reader_membership != "missing":
+        members[ROUTER] = {"membership": "join" if reader_membership == "duplicate" else reader_membership}
+    state = _state(members=members)
+    if reader_membership == "duplicate":
+        state.events.append(state.events[-1] | {"event_id": "$leave", "content": {"membership": "leave"}})
+    response = decoder.from_dict(state.events, ROOM)
+    assert isinstance(response, nio.RoomGetStateResponse)
+    reader = await _reader(_client(state=response))
+    assert reader.user.user_id == ALICE
+    assert (await _answer(reader.plaintext_power()))[0] == 503
 
 
 @pytest.mark.asyncio

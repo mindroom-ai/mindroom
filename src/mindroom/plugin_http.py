@@ -155,8 +155,8 @@ _SESSION_ENDED_CLOSE_CODE = 4401
 _NOT_A_MEMBER = "Not a member of this room."
 _MAX_NOTIFY_MENTIONS = 32
 _PLAINTEXT_POWER_FAILED = "Room encryption and power could not be verified; try again."
-_AUTH_STATE_TYPES = {"m.room.create", "m.room.power_levels", "m.room.encryption"}
-_RELEVANT_STATE_TYPES = _AUTH_STATE_TYPES | {"m.room.member"}
+_AUTH_STATE_TYPES = {"m.room.create", "m.room.power_levels"}
+_RELEVANT_STATE_TYPES = _AUTH_STATE_TYPES | {"m.room.encryption", "m.room.member"}
 _KNOWN_ROOM_VERSIONS = {str(version) for version in range(1, 13)} | {"org.matrix.hydra.11"}
 
 
@@ -384,11 +384,14 @@ class _RoomStateDropReport(Protocol):
     dropped_state_event_types: frozenset[str]
 
 
-def _verified_plaintext_power(room_id: str, response: object) -> RoomPower | None:
+async def _read_plaintext_power(room_id: str, client: nio.AsyncClient) -> RoomPower | None:
+    reader_id = client.user_id
+    response = await client.room_get_state(room_id)
     if (
         not isinstance(response, nio.RoomGetStateResponse)
         or response.room_id != room_id
         or not isinstance(response.events, list)
+        or any(isinstance(event, dict) and event.get("room_id", room_id) != room_id for event in response.events)
     ):
         raise HTTPException(503, _PLAINTEXT_POWER_FAILED)
     # Nio's base response does not drop events; a filtering response must attest completeness.
@@ -402,12 +405,11 @@ def _verified_plaintext_power(room_id: str, response: object) -> RoomPower | Non
         )
     ):
         raise HTTPException(503, _PLAINTEXT_POWER_FAILED)
-    if any(isinstance(event, dict) and event.get("room_id", room_id) != room_id for event in response.events):
-        raise HTTPException(503, _PLAINTEXT_POWER_FAILED)
     # A reported encryption event is enough to refuse plaintext, whatever its key or algorithm.
     if any(isinstance(event, dict) and event.get("type") == "m.room.encryption" for event in response.events):
         return None
 
+    reader_join = ("m.room.member", reader_id)
     auth: dict[tuple[str, str], dict[str, object]] = {}
     for event in response.events:
         if (
@@ -418,11 +420,15 @@ def _verified_plaintext_power(room_id: str, response: object) -> RoomPower | Non
             or not isinstance(event.get("content"), dict)
         ):
             raise HTTPException(503, _PLAINTEXT_POWER_FAILED)
-        if kind in _AUTH_STATE_TYPES:
+        if kind in _AUTH_STATE_TYPES or (kind, key) == reader_join:
             if (kind, key) in auth:
                 raise HTTPException(503, _PLAINTEXT_POWER_FAILED)
             auth[kind, key] = event
 
+    # Matrix can return a departure snapshot after the reading account leaves.
+    membership = cast("dict[str, object]", auth.get(reader_join, {}).get("content", {}))
+    if not _valid_matrix_user_id(reader_id) or membership.get("membership") != "join":
+        raise HTTPException(503, _PLAINTEXT_POWER_FAILED)
     creators = _verified_creators(auth.get(("m.room.create", "")))
     levels = cast("dict[str, object]", auth.get(("m.room.power_levels", ""), {}).get("content", {}))
     if not valid_power_levels(levels):
@@ -455,8 +461,11 @@ async def tool_room_plaintext_power(context: ToolRuntimeContext) -> RoomPower | 
     This does not verify the requester's membership or authority; the tool must check both separately.
     """
     room_id = context.room_id
-    response = await bounded_room_read(room_id, lambda: context.client.room_get_state(room_id), _PLAINTEXT_POWER_FAILED)
-    return _verified_plaintext_power(room_id, response)
+    return await bounded_room_read(
+        room_id,
+        partial(_read_plaintext_power, room_id, context.client),
+        _PLAINTEXT_POWER_FAILED,
+    )
 
 
 @dataclass(frozen=True)
@@ -476,7 +485,7 @@ class RoomReader:
         repr=False,
     )
     _workspace_terminals: Callable[[AgentWorkspace, bool], Awaitable[WorkerTerminals | None]] = field(repr=False)
-    _raw_room_state: Callable[[], Awaitable[nio.RoomGetStateResponse | nio.RoomGetStateError]] = field(repr=False)
+    _plaintext_power: Callable[[], Awaitable[RoomPower | None]] = field(repr=False)
 
     def human_members(self) -> Mapping[str, str | None]:
         """Return the read-only roster of joined people eligible for ``RoomMessenger.notify_members()``.
@@ -508,10 +517,10 @@ class RoomReader:
     async def plaintext_power(self) -> RoomPower | None:
         """Read fresh power for an unencrypted room, or return None when encryption is reported.
 
-        Answer 503 when the relevant state cannot be verified. This does not recheck membership or grant permission;
-        use the session's ``user.user_id`` to check what the caller may do with the returned power levels.
+        Answer 503 when the relevant state cannot be verified. This does not recheck the caller's membership or grant
+        permission; use the session's ``user.user_id`` to check what the caller may do with the returned power levels.
         """
-        return _verified_plaintext_power(self._room_id, await self._raw_room_state())
+        return await self._plaintext_power()
 
     def modes(self) -> RoomModes:
         """Return the room's thread and reply mode overrides and the reply mode it uses, answering 503 without an agent."""
@@ -652,7 +661,7 @@ async def _room_reader(connection: HTTPConnection, user: ClientUser, room_id: st
             read_in_room,
             connection.app,
             room_id,
-            lambda client: client.room_get_state(room_id),
+            partial(_read_plaintext_power, room_id),
             _PLAINTEXT_POWER_FAILED,
         ),
     )

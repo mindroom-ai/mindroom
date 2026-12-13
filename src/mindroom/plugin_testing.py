@@ -117,6 +117,7 @@ __all__ = ["LoadedPlugin", "Room", "SentMessage", "TurnRefused", "load_plugin"]
 
 # The origin a plugin's websocket clients connect from; `load_plugin` allows it.
 _CLIENT_ORIGIN = "http://localhost"
+_STATE_SENDER = "@plugin-testing-state:localhost"
 
 # Each message event a turn emits: its context, and for a response event the context field and type that hold the envelope.
 _TURN_EVENTS: dict[str, tuple[Callable[..., HookContext], tuple[str, Callable[..., object]] | None]] = {
@@ -164,26 +165,40 @@ class Room:
     sent: list[SentMessage] = field(default_factory=list)
 
 
-def _state_events(room: Room) -> list[dict[str, Any]]:
+def _state_events(room: Room, reader_id: str | None = None) -> list[dict[str, Any]]:
     """Return the room's state as a homeserver lists it, each member joined since the epoch."""
     events: list[tuple[str, str, Mapping[str, Any]]] = [
         ("m.room.history_visibility", "", {"history_visibility": room.history_visibility}),
     ]
     if room.power_levels is not None:
         events.append(("m.room.power_levels", "", room.power_levels))
+    members = room.members
+    if reader_id is not None and reader_id not in members:
+        # The kit's transport-only reader is joined for its state reads, not part of the fixture roster.
+        members = {**members, reader_id: None}
     events.extend(
         ("m.room.member", user, {"membership": "join", "displayname": name, "is_direct": room.direct})
-        for user, name in room.members.items()
+        for user, name in members.items()
     )
     return [
         {
-            "type": kind,
-            "state_key": key,
-            "sender": key if kind == "m.room.member" else "@plugin-testing-state:localhost",
-            "content": content,
+            "type": "m.room.create",
+            "state_key": "",
+            "sender": _STATE_SENDER,
+            "event_id": "$plugin-testing-create",
+            "content": {"creator": _STATE_SENDER, "room_version": "10"},
             "origin_server_ts": 0,
-        }
-        for kind, key, content in events
+        },
+        *(
+            {
+                "type": kind,
+                "state_key": key,
+                "sender": key if kind == "m.room.member" else _STATE_SENDER,
+                "content": content,
+                "origin_server_ts": 0,
+            }
+            for kind, key, content in events
+        ),
     ]
 
 
@@ -239,10 +254,18 @@ class LoadedPlugin:
         self._memberships = AgentReplyMembershipIndex()
         # Agents keep whether a room is direct for minutes, by their user ID and the room's.
         self._direct_user = f"@plugin-testing-{uuid4().hex}:localhost"
-        # The running bots: a reader of the kit's own, in every room and a member of none, and each agent, team or
-        # owner account a room lists among its members, in the rooms that list it.
+        # The running bots: a transport-only reader in every room, and each agent, team or owner account in the rooms
+        # that list it. Hooks query the fixture state without the transport account.
         self._bots: dict[str, AgentBot] = {}
         self._client = self._bot_client("", f"@plugin-testing-reader-{uuid4().hex}:localhost")
+        self._hook_client = cast(
+            "nio.AsyncClient",
+            _StandIn(
+                "Matrix client",
+                room_get_state=self._room_get_state,
+                room_get_state_event=self._room_get_state_event,
+            ),
+        )
         self._app = FastAPI()
         state = ensure_app_state(self._app)
         state.api_state = ApiState(threading.Lock(), ApiSnapshot(1, runtime_paths, runtime_config=config))
@@ -303,7 +326,7 @@ class LoadedPlugin:
         async def room_get_state(room_id: str) -> nio.RoomGetStateResponse | nio.RoomGetStateError:
             if room_id not in rooms:
                 return nio.RoomGetStateError("Not in this room", "M_FORBIDDEN")
-            return await self._room_get_state(room_id)
+            return await self._room_get_state(room_id, reader_id=user_id)
 
         async def room_get_state_event(
             room_id: str,
@@ -578,9 +601,9 @@ class LoadedPlugin:
                 registry=plugins.hooks,
                 registry_state=HookRegistryState(plugins.hooks),
                 message_sender=self._send,
-                room_state_querier=build_hook_room_state_querier(self._client),
-                room_state_events_querier=build_hook_room_state_events_querier(self._client),
-                room_state_snapshot_querier=build_hook_room_state_snapshot_querier(self._client),
+                room_state_querier=build_hook_room_state_querier(self._hook_client),
+                room_state_events_querier=build_hook_room_state_events_querier(self._hook_client),
+                room_state_snapshot_querier=build_hook_room_state_snapshot_querier(self._hook_client),
             ),
         )
 
@@ -616,11 +639,16 @@ class LoadedPlugin:
             room_id,
         )
 
-    async def _room_get_state(self, room_id: str) -> nio.RoomGetStateResponse | nio.RoomGetStateError:
+    async def _room_get_state(
+        self,
+        room_id: str,
+        *,
+        reader_id: str | None = None,
+    ) -> nio.RoomGetStateResponse | nio.RoomGetStateError:
         room = self._rooms.get(room_id)
         if room is None:
             return nio.RoomGetStateError("Not in this room", "M_FORBIDDEN")
-        return nio.RoomGetStateResponse(_state_events(room), room_id)
+        return nio.RoomGetStateResponse(_state_events(room, reader_id), room_id)
 
     async def _room_get_state_event(
         self,

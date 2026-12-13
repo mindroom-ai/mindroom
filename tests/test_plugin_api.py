@@ -1311,14 +1311,16 @@ async def test_tool_room_plaintext_power_reads_the_turn_room(tmp_path: Path, mon
     actor = context.requester_id
     create = {"type": "m.room.create", "state_key": "", "sender": actor, "content": {"room_version": "12"}}
     encryption = {"type": "m.room.encryption", "state_key": "unexpected", "content": {}}
+    member = {"type": "m.room.member", "state_key": context.client.user_id, "content": {"membership": "join"}}
 
     async def stalled_read(_room_id: str) -> None:
         await asyncio.Event().wait()
 
     states = [
-        nio.RoomGetStateResponse([create], context.room_id),
-        nio.RoomGetStateResponse([create, encryption], context.room_id),
-        nio.RoomGetStateResponse([create], "!foreign:example.com"),
+        nio.RoomGetStateResponse([create, member], context.room_id),
+        nio.RoomGetStateResponse([create, member, encryption], context.room_id),
+        nio.RoomGetStateResponse([create, member], "!foreign:example.com"),
+        nio.RoomGetStateResponse([create, member | {"content": {"membership": "leave"}}], context.room_id),
     ]
     read = AsyncMock(side_effect=states)
     joined_members = AsyncMock()
@@ -1331,7 +1333,10 @@ async def test_tool_room_plaintext_power_reads_the_turn_room(tmp_path: Path, mon
     with pytest.raises(HTTPException) as wrong_room:
         await plugin_http.tool_room_plaintext_power(context)
     assert wrong_room.value.status_code == 503
-    assert [call.args for call in read.await_args_list] == [(context.room_id,)] * 3
+    with pytest.raises(HTTPException) as left_room:
+        await plugin_http.tool_room_plaintext_power(context)
+    assert left_room.value.status_code == 503
+    assert [call.args for call in read.await_args_list] == [(context.room_id,)] * len(states)
 
     monkeypatch.setattr(room_reads, "_ROOM_READ_TIMEOUT_SECONDS", 0.01)
     read.side_effect = stalled_read
