@@ -21,6 +21,7 @@ __all__ = [
     "send_power_level",
     "state_power_level",
     "user_power_level",
+    "valid_power_levels",
 ]
 
 _PRIVILEGED_CREATOR_PREVIEW_VERSION = "org.matrix.hydra.11"
@@ -84,6 +85,20 @@ def _level(value: object) -> int | None:
         return int(value)
     except ValueError:
         return None
+
+
+def valid_power_levels(content: Mapping[str, object]) -> bool:
+    """Check known power-level fields before granting authority with defaults for absent fields."""
+    scalars = {"ban", "events_default", "invite", "kick", "redact", "state_default", "users_default"}
+    if any(_level(content[name]) is None for name in scalars & content.keys()):
+        return False
+    for name in {"events", "notifications", "users"} & content.keys():
+        levels = content[name]
+        if not isinstance(levels, Mapping) or not all(
+            isinstance(key, str) and _level(level) is not None for key, level in levels.items()
+        ):
+            return False
+    return True
 
 
 def _event_power_level(

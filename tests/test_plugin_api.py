@@ -8,6 +8,7 @@ and bump `PLUGIN_API_VERSION` as docs/plugins.md says.
 
 from __future__ import annotations
 
+import asyncio
 import enum
 import hashlib
 import inspect
@@ -22,8 +23,10 @@ import nio
 import pytest
 import typing_extensions
 from aiohttp import ClientError
+from fastapi import HTTPException
 
 from mindroom import plugin_api, plugin_http, plugin_testing
+from mindroom.api import room_reads
 from mindroom.history.types import HistoryScope
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system import plugin_imports
@@ -219,6 +222,7 @@ _EXPORTS = [
     "automation_threads",
     "build_model_provider",
     "build_oauth_connect_instruction",
+    "canonical_human_requester_id",
     "command",
     "complete_prompt",
     "config_plugins",
@@ -230,6 +234,7 @@ _EXPORTS = [
     "emit_custom_event",
     "ensure_worker_service",
     "entity_directory",
+    "equivalent_requester_ids",
     "fetch_public_url",
     "fetch_public_url_sync",
     "get_logger",
@@ -238,6 +243,7 @@ _EXPORTS = [
     "google_cloud_oauth_provider",
     "google_workspace_oauth_providers",
     "hook",
+    "is_access_checked_requester_id",
     "is_human_user",
     "is_platform_administrator",
     "load_worker_target",
@@ -488,6 +494,7 @@ _SIGNATURES = {
     "automation_threads": "(runtime_paths)",
     "build_model_provider": "(config, runtime_paths, model_name, *, execution_identity, purpose)",
     "build_oauth_connect_instruction": "(provider, connect_url)",
+    "canonical_human_requester_id": "(user_id, config, runtime_paths)",
     "command": "(name, *, description, syntax, aliases, side_effects, admin_only, allow_entity_for_human)",
     "complete_prompt": "(provider, prompt, *, instructions, schema, overrides, tool_choice, run_id)",
     "config_plugins": "(config, runtime_paths)",
@@ -499,6 +506,7 @@ _SIGNATURES = {
     "emit_custom_event": "(plugin_name, event_name, payload)",
     "ensure_worker_service": "(context, service, target)",
     "entity_directory": "(config, runtime_paths)",
+    "equivalent_requester_ids": "(user_id, config, runtime_paths)",
     "fetch_public_url": "(url, *, max_bytes, use_env_proxy, user_agent)",
     "fetch_public_url_sync": "(url, *, max_bytes, use_env_proxy, user_agent)",
     "get_logger": "(name)",
@@ -513,6 +521,7 @@ _SIGNATURES = {
     "google_cloud_oauth_provider": "()",
     "google_workspace_oauth_providers": "(workspace)",
     "hook": "(event, *, name, priority, timeout_ms, agents, rooms, required, scope)",
+    "is_access_checked_requester_id": "(user_id, config, runtime_paths)",
     "is_human_user": "(user_id, config, runtime_paths)",
     "is_platform_administrator": "(user_id, config, runtime_paths)",
     "load_worker_target": "(data)",
@@ -725,6 +734,7 @@ _MEMBERS = {
     "mindroom.plugin_http.RoomReader": {
         "human_members": "(self)",
         "power": "(self)",
+        "plaintext_power": "(self)",
         "is_direct": "(self)",
         "agents": "(self)",
         "agent": "(self, agent_user_id)",
@@ -874,6 +884,7 @@ _HTTP_EXPORTS = [
     "require_room_messenger",
     "require_room_reader",
     "stream_room_reader",
+    "tool_room_plaintext_power",
     "worker_relay",
 ]
 _TESTING_EXPORTS = ["LoadedPlugin", "Room", "SentMessage", "TurnRefused", "load_plugin"]
@@ -907,6 +918,7 @@ _ELSEWHERE_SIGNATURES = {
     "mindroom.plugin_http.require_room_reader": "(request, room_id)",
     "mindroom.plugin_http.stream_room_reader": "(websocket, user, room_id)",
     "mindroom.plugin_http.TerminalError": "(status_code, detail)",
+    "mindroom.plugin_http.tool_room_plaintext_power": "(context)",
     "mindroom.terminal.session.TerminalInfo": "(id, cols, rows, alive, exit_code, created_at)",
     "mindroom.plugin_http.WorkerRelay": "()",
     "mindroom.plugin_http.worker_relay": "(connection, target)",
@@ -917,7 +929,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 68), "cfa3f08783a8b72cbfc386962da5d012de24de96168c04513a2d2ec4100daeb3")
+_PINNED_VERSION = ((1, 69), "470c738c531d8b341c36c31c5eebe049bd43454448418a7a2d2be20281ee0a95")
 
 
 def _is_enum(obj: object) -> bool:
@@ -942,6 +954,29 @@ def test_plugin_api_exports_exactly_the_supported_names() -> None:
     """Adding or removing a supported name is a deliberate change to this list."""
     assert plugin_api.__all__ == _EXPORTS
     assert all(hasattr(plugin_api, name) for name in plugin_api.__all__)
+
+
+def test_plugin_requester_identities_follow_live_aliases_and_account_kinds(tmp_path: Path) -> None:
+    """Tools can distinguish human owners from access-checked bots without caching alias mappings."""
+    human, bridge, bot = (f"@{name}:example.com" for name in ("human", "bridge", "bot"))
+    config = membership_config(tmp_path)
+    paths = runtime_paths_for(config)
+    managed = entity_ids(config, paths)["talent"].full_id
+    config.bot_accounts = [bot]
+    config.authorization.aliases = {human: [bridge, bot]}
+
+    assert plugin_api.canonical_human_requester_id(bridge, config, paths) == human
+    assert plugin_api.equivalent_requester_ids(human, config, paths) == {human, bridge}
+    assert plugin_api.equivalent_requester_ids(bot, config, paths) == {bot}
+    assert plugin_api.is_access_checked_requester_id(human, config, paths)
+    assert plugin_api.is_access_checked_requester_id(bot, config, paths)
+    assert not plugin_api.is_access_checked_requester_id(managed, config, paths)
+    assert plugin_api.canonical_human_requester_id(bot, config, paths) is None
+
+    config.agents.pop("talent")
+    config.authorization.aliases = {human: [managed]}
+    assert plugin_api.canonical_human_requester_id(managed, config, paths) is None
+    assert plugin_api.canonical_human_requester_id(bridge, config, paths) == bridge
 
 
 def test_provider_call_from_dict_keeps_strict_request_token_validation() -> None:
@@ -1267,6 +1302,43 @@ async def _room_access_context(
         room=None,
         agent_reply_memberships=memberships,
     )
+
+
+@pytest.mark.asyncio
+async def test_tool_room_plaintext_power_reads_the_turn_room(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tools get the same fresh power and failure modes without an implicit membership check."""
+    context = await _room_access_context(tmp_path, room_members={})
+    actor = context.requester_id
+    create = {"type": "m.room.create", "state_key": "", "sender": actor, "content": {"room_version": "12"}}
+    encryption = {"type": "m.room.encryption", "state_key": "unexpected", "content": {}}
+
+    async def stalled_read(_room_id: str) -> None:
+        await asyncio.Event().wait()
+
+    states = [
+        nio.RoomGetStateResponse([create], context.room_id),
+        nio.RoomGetStateResponse([create, encryption], context.room_id),
+        nio.RoomGetStateResponse([create], "!foreign:example.com"),
+    ]
+    read = AsyncMock(side_effect=states)
+    joined_members = AsyncMock()
+    monkeypatch.setattr(context.client, "room_get_state", read)
+    monkeypatch.setattr(context.client, "joined_members", joined_members)
+    power = await plugin_http.tool_room_plaintext_power(context)
+    assert power is not None
+    assert power.is_admin(actor)
+    assert await plugin_http.tool_room_plaintext_power(context) is None
+    with pytest.raises(HTTPException) as wrong_room:
+        await plugin_http.tool_room_plaintext_power(context)
+    assert wrong_room.value.status_code == 503
+    assert [call.args for call in read.await_args_list] == [(context.room_id,)] * 3
+
+    monkeypatch.setattr(room_reads, "_ROOM_READ_TIMEOUT_SECONDS", 0.01)
+    read.side_effect = stalled_read
+    with pytest.raises(HTTPException) as stalled:
+        await plugin_http.tool_room_plaintext_power(context)
+    assert stalled.value.status_code == 503
+    joined_members.assert_not_awaited()
 
 
 @pytest.mark.asyncio

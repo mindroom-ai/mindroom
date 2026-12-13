@@ -174,8 +174,13 @@ from mindroom.plugin_worker_services import (
 from mindroom.providers.registry import build_model_provider
 from mindroom.public_fetch import PublicFetchError, PublicFetchResult, fetch_public_url, fetch_public_url_sync
 from mindroom.redaction import redact_sensitive_text
+from mindroom.requester_identity import (
+    canonical_human_requester_id,
+    equivalent_requester_ids,
+    is_access_checked_requester_id,
+    is_platform_administrator,
+)
 from mindroom.requester_identity import is_human_requester_id as is_human_user
-from mindroom.requester_identity import is_platform_administrator
 from mindroom.run_telemetry import RunTelemetry
 from mindroom.tool_system.atlassian_connections import (
     AtlassianConnectionConfig,
@@ -404,6 +409,7 @@ __all__ = [
     "automation_threads",
     "build_model_provider",
     "build_oauth_connect_instruction",
+    "canonical_human_requester_id",
     "command",
     "complete_prompt",
     "config_plugins",
@@ -415,6 +421,7 @@ __all__ = [
     "emit_custom_event",
     "ensure_worker_service",
     "entity_directory",
+    "equivalent_requester_ids",
     "fetch_public_url",
     "fetch_public_url_sync",
     "get_logger",
@@ -423,6 +430,7 @@ __all__ = [
     "google_cloud_oauth_provider",
     "google_workspace_oauth_providers",
     "hook",
+    "is_access_checked_requester_id",
     "is_human_user",
     "is_platform_administrator",
     "load_worker_target",

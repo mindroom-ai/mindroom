@@ -224,6 +224,7 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](hooks.md) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
+Plugin API 1.69 adds verified plaintext power reads for [routes](#reading-a-room) and [tools](#tool-runtime-context), and the [requester identity helpers](#people-agents-and-administrators).
 Plugin API 1.68 adds [`OAuthDiscoveryConfig.client_registration`](#oauth-providers), an opt-in registration preference of `"auto"`, `"dcr"`, or `"cimd"`.
 Plugin API 1.67 adds [memory backends](#memory-backends), [reply memory exposures](hooks.md#reply-memory-exposures), and [multi-type room state snapshots](hooks.md#room-state-and-recent-messages).
 Plugin API 1.66 adds optional `ProviderCall.request_tokens`, the known individual token counts when one dispatch combines multiple billable requests.
@@ -726,6 +727,10 @@ To resolve a room reference and enforce requester access inside a tool call, cal
 To list every room the agent has joined where a human effective requester (`context.requester_id`) is proven joined right now and authorized to access (preserving room order), call `await shared_room_ids(context, *, contact_room_ok=False)`; a non-human effective requester receives `[]`, including for the current room, while a trusted relay acting for a human uses that human's membership.
 Passing `contact_room_ok=True` to either helper permits read-only inspection of contact rooms, not unrestricted posts to active or removed contact rooms.
 A plugin that uses `resolve_accessible_room_id` or `shared_room_ids` states `"mindroom_plugin_api": "1.35"` in its manifest.
+
+`await tool_room_plaintext_power(context: ToolRuntimeContext) -> RoomPower | None` from `mindroom.plugin_http` verifies the turn's room with the same [fresh state read and 503 failures](#reading-a-room) as `RoomReader.plaintext_power()`.
+It returns `None` when encryption is reported; it does not check requester membership or permissions, which the tool must verify separately using the authenticated requester, not its bot's identity.
+Plugins using this helper declare `"mindroom_plugin_api": "1.69"` and run the tool in the primary runtime to use the live Matrix client.
 
 ### Planning provider tool batches
 
@@ -1278,6 +1283,10 @@ The start falls later, so the caller sees less, never more, when MindRoom cannot
 Each call to `power()` or `history()` reads again, and `members` is read anew for each request, so a changed name, power level, or history visibility shows on the next one.
 `power()`, `is_direct()`, and `history()` pick their bot as membership does and answer 503 with `No running MindRoom bot is in this room.` once none is in the room.
 `power()` answers 503 rather than `False` with `Room state read failed; try again.` when its read fails or times out.
+`await reader.plaintext_power() -> RoomPower | None` reads the room's power levels afresh for operations that require a room without Matrix encryption.
+It returns `None` when the room reports encryption, including at a nonstandard state key, and answers 503 when it cannot verify the relevant room state.
+It neither rechecks membership nor grants permission: use `reader.user.user_id` with the returned `RoomPower` to check the session user's power, not the bot's.
+Plugins using this method declare `"mindroom_plugin_api": "1.69"`.
 `history()` reads the caller's membership again and answers 403 like `require_room_member` once they are no longer joined, and 503 with `Room history read failed; try again.` when its read fails or times out.
 `is_direct()` keeps its answer for a few minutes; it answers 503 with `Direct message lookup failed; try again.` when the bot's direct-message list or the room's state cannot be read and nothing else marks the room as direct, or when the lookup raises or times out.
 
@@ -2621,7 +2630,16 @@ A tool name grants nothing, so never decide what a caller may do from one.
 
 A route only administrators may use depends on `require_platform_administrator` from `mindroom.plugin_http`, which returns the same `ClientUser` as `require_client_user`.
 It answers 401 as `require_client_user` does, and 403 unless the caller is an administrator in the config MindRoom serves at that moment, so a config change that removes someone from `administrators` refuses their next request.
-A plugin that uses anything in this section states `"mindroom_plugin_api": "1.5"` in its manifest, so an older MindRoom skips it with a clear reason.
+A plugin that uses these helpers declares `"mindroom_plugin_api": "1.5"` in its manifest.
+
+The following requester identity helpers in `mindroom.plugin_api` require `"mindroom_plugin_api": "1.69"`.
+They use the bridge aliases in the supplied config, so pass the current config rather than caching the result across calls.
+
+| Function | Returns |
+|----------|---------|
+| `canonical_human_requester_id(user_id, config, runtime_paths) -> str \| None` | The canonical human Matrix ID, resolving a human bridge alias, or `None` for an invalid ID, a configured bot, or a MindRoom account including previously managed bots |
+| `equivalent_requester_ids(user_id, config, runtime_paths) -> set[str]` | The canonical ID and its equivalent human bridge aliases; a configured bot account matches only itself |
+| `is_access_checked_requester_id(user_id, config, runtime_paths) -> bool` | Whether responder access rules apply to the requester, including humans and configured bot accounts, rather than a grant of access or proof of human ownership |
 
 ## Plugin skills
 
