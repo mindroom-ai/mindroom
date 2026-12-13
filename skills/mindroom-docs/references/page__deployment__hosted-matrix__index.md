@@ -127,22 +127,38 @@ To register agent accounts directly with the homeserver without pairing, set `MA
 On the provisioning service itself, set `MINDROOM_PROVISIONING_APPROVE_URL=https://chat.your-matrix.example.com/connect` so pairing links open your own chat UI.
 It defaults to `https://chat.mindroom.chat/connect` and is not read by the local `mindroom` process.
 
-### Allow desktop pairing for a shared agent
+## Share a linked agent for desktop pairing
 
-On the provisioning service, optionally set `MINDROOM_PROVISIONING_DESKTOP_PAIRING_GRANTS_FILE` (`services.mindroom-local-provisioning.desktopPairingGrantsFile` on NixOS) to a private JSON file mapping exact human Matrix IDs to arrays of exact agent Matrix IDs.
-Keep the file outside home directories and the Nix store, readable by the service and writable only by trusted operators.
-The `example.org` IDs below illustrate the generic file format; MindRoom Chat uses these grants only for `mindroom.chat` accounts, and shared invitations require updated versions of both the browser client and the Mac app.
+On an installation linked to `mindroom.chat`, set [`desktop_pairing_users`](https://docs.mindroom.chat/configuration/agents/#configuration-options) on the specific agent you want to share:
 
-```json
-{"@alice:example.org": ["@mindroom_lark:example.org"]}
+```yaml
+agents:
+  lark:
+    display_name: Lark
+    desktop_pairing_users: ["@guest:mindroom.chat"]
 ```
 
-List only independently run agents you control, on the provisioning service's Matrix server along with the approved humans.
-Use the plain `mindroom_<agent_name>` account, where `<agent_name>` is the actual configured agent key and matches `[a-z0-9_]{1,128}`; `router` and custom IDs that do not match the key are not supported.
-The service accepts otherwise valid entries at startup but omits them when listing grants if the suffix after the last underscore in `<agent_name>` is a claimed namespace or matches `[abcdefghjkmnpqrstuvwxyz23456789]{8}` (generated) or `[0-9a-f]{8}` (legacy).
-A grant makes the agent eligible for desktop pairing even without a paired local MindRoom install; it does not confer ownership, registration privileges, or runtime access rights.
-The agent's existing runtime authorization and consent on the local desktop are still required.
+Keep the guest's normal [conversation access](https://docs.mindroom.chat/authorization/) and the deployment's [Desktop pairing policy](https://docs.mindroom.chat/tools/desktop/) enabled for that agent.
+The linked owner remains eligible; administrator status alone does not give anyone else pairing eligibility.
+If the install has no linked owner, run `mindroom connect` again and restart the runtime before trying to pair.
+Personal and user-created agents keep their own owner rules, and this setting does not change pairing on custom homeservers.
 
-The service reads the file at startup and refuses to start if the configured file is missing or invalid.
-Remove an entry and restart the provisioning service to withdraw a grant, or unset the setting (use `null` on NixOS) and restart to disable all grants.
-Neither action automatically unpairs an already paired desktop.
+Supported agents appear as shared, not owned, in compatible versions of MindRoom Chat.
+Discovery supports the standard `mindroom_<agent_name>_<namespace>` identity and the plain `mindroom_<agent_name>` identity on an explicitly namespace-exempt install; use lowercase agent keys of letters, digits and underscores.
+Sharing neither grants conversation access nor gives the agent access to a computer: the computer owner still has to approve pairing and choose what access to grant.
+Only pair with an agent whose operator you trust with that access.
+
+Remove a user from the list to stop new pairing, including confirmation or rotation of a pending pairing, as soon as the edit applies.
+This does not delete or disable any device already paired, or change what the Mac has allowed.
+To stop an existing pairing, the computer owner can use Stop, disconnect, or Revoke on their own device.
+An offline install's shared entries disappear from discovery after a few minutes.
+
+### Replace legacy operator grants
+
+Upgrade the provisioning service first, then deploy the matching backend with `desktop_pairing_users` and upgrade the recipients' MindRoom Chat clients.
+Before removing a legacy grant, privately verify that `GET /v1/local-mindroom/connections` as the intended recipient lists the exact agent in `desktop_pairing_shares`, and that new pairing works.
+The older `desktop_pairing_grants` list alone is not proof: it includes deprecated operator grants as well as plain agent IDs from the new projection, and never namespaced IDs.
+
+The optional `MINDROOM_PROVISIONING_DESKTOP_PAIRING_GRANTS_FILE` (`services.mindroom-local-provisioning.desktopPairingGrantsFile` on NixOS) remains a deprecated plain-ID discovery input, not a runtime permission.
+Keep it private, outside the Nix store and writable only by trusted operators.
+Remove migrated entries and restart the provisioning service, or unset the setting (use `null` on NixOS) and restart when no legacy entries remain.

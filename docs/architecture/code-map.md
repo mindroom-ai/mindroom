@@ -593,6 +593,7 @@ Matrix sync callback
 | `matrix/inline_dollar_math.py` | Inline dollar math and currency boundary matching for formatted messages |
 | `matrix/guarded_rooms.py` | The one room a task context may send into only from an allowed scope, checked by every Matrix send: a contact turn guards its contact room, and `matrix_message` allows the sends its contact policy approved |
 | `matrix/provisioning.py` | Hosted provisioning client flow used for local pairing and server-side agent registration |
+| `matrix/provisioning_desktop_shares.py` | Renewable discovery for applied Desktop pairing shares, proven by the authenticated agents themselves; not an authorization source |
 | `matrix/provisioning_heartbeat.py` | Best-effort startup and periodic "last seen" heartbeat from paired installs to the hosted provisioning service |
 | `matrix/provisioning_env.py` | Slim environment readers deciding whether a hosted install registers by token, shared secret, or pairing, plus the paired-install client-credential headers (no Matrix/HTTP imports) |
 | `matrix/image_handler.py` | Image message download, decryption, and AI processing |
