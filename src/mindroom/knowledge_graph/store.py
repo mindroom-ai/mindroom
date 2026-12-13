@@ -518,7 +518,11 @@ class GraphitiStore:
         # Relate's clone(database=...) returns the same driver. UUID and raw Cypher reads have no group filter.
         root = self._runtime_paths.storage_root / "knowledge_graph" / "relate"
         root.mkdir(parents=True, exist_ok=True)
-        slow_operation_threshold_seconds = event_loop_stall_stack_threshold_seconds(self._runtime_paths)
+        try:
+            slow_operation_threshold_seconds = event_loop_stall_stack_threshold_seconds(self._runtime_paths)
+        except ValueError:
+            # The detector may be off, leaving its stack threshold unvalidated. Don't block graph access.
+            slow_operation_threshold_seconds = None
         driver = await MindRoomRelateDriver.open(
             root / name,
             slow_operation_threshold_seconds=slow_operation_threshold_seconds,

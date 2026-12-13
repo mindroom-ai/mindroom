@@ -934,18 +934,24 @@ async def test_relate_telemetry_cannot_fail_database_calls() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("threshold", "should_warn"), [("0.5", True), ("1.0", False), ("0", False)])
+@pytest.mark.parametrize(("threshold", "should_warn"), [("0.5", True), ("1.0", False), ("0", False), ("250ms", False)])
 async def test_relate_uses_runtime_stack_threshold(tmp_path: Path, threshold: str, should_warn: bool) -> None:
-    """GraphitiStore shares the runtime's event-loop stack threshold, including the off switch."""
+    """With the detector off, valid thresholds still apply and malformed ones don't break the graph."""
     paths = resolve_runtime_paths(
         config_path=tmp_path / "config.yaml",
         storage_path=tmp_path,
-        process_env={"MINDROOM_EVENT_LOOP_STALL_STACK_THRESHOLD_SECONDS": threshold},
+        process_env={
+            "MINDROOM_EVENT_LOOP_STALL_THRESHOLD_SECONDS": "0",
+            "MINDROOM_EVENT_LOOP_STALL_STACK_THRESHOLD_SECONDS": threshold,
+        },
     )
     graph_store = GraphitiStore(Config, paths, asyncio.get_running_loop())
     with capture_logs() as logs, patch.object(clients_module, "monotonic", side_effect=count(0.0, 0.5)):
         try:
-            await _opened_client(graph_store, ALPHA)
+            entity_id = await _seed_entity(graph_store, ALPHA, "Alice", name_embedding=[1.0] * 32)
+            entity = await graph_store.entity(ALPHA, "Alice")
+            assert entity is not None
+            assert entity.uuid == entity_id
         finally:
             await graph_store.close()
 

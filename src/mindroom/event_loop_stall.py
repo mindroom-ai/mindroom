@@ -78,7 +78,11 @@ def _event_loop_stall_threshold_seconds(runtime_paths: RuntimePaths) -> float:
 
 
 def event_loop_stall_stack_threshold_seconds(runtime_paths: RuntimePaths) -> float | None:
-    """Return the sub-second stack-sampling threshold; zero or negative disables sampling."""
+    """Return the threshold from ``MINDROOM_EVENT_LOOP_STALL_STACK_THRESHOLD_SECONDS``.
+
+    It also controls RelateDB slow-operation warnings even when the stall detector is disabled.
+    Zero or negative disables both stack sampling and slow-operation warnings.
+    """
     raw = (runtime_paths.env_value(_EVENT_LOOP_STALL_STACK_ENV) or "").strip()
     seconds = float(raw) if raw else _DEFAULT_EVENT_LOOP_STALL_STACK_SECONDS
     return seconds if seconds > 0 else None
