@@ -1600,13 +1600,24 @@ async def test_resume_waits_until_the_runs_last_job_has_ended(
 ) -> None:
     """A job that still has the run's last report to deliver keeps the run: a resume now would take that report away."""
     handle = await _started(stack)
-    monkeypatch.setattr(stack.engine, "wait", lambda _run_id: asyncio.Event().wait())
-    await stack.finish_attempt(result="the first report")
+    entered, release = asyncio.Event(), asyncio.Event()
+    delivery = stack.engine.delivery
 
-    refusal = await _refused(stack, "workflow_write", action="resume", run_id=handle["run_id"])
+    async def hold_delivery(run: WorkflowRun) -> str:
+        entered.set()
+        await release.wait()
+        return await delivery(run)
 
-    assert refusal == f"Run {handle['run_id']} is still delivering its report. Try again in a moment."
-    assert stack.store.get_run(stack.run_id).result == "the first report"
+    monkeypatch.setattr(stack.engine, "delivery", hold_delivery)
+    try:
+        await stack.finish_attempt(result="the first report")
+        await asyncio.wait_for(entered.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+        refusal = await _refused(stack, "workflow_write", action="resume", run_id=handle["run_id"])
+        assert refusal == f"Run {handle['run_id']} is still delivering its report. Try again in a moment."
+        assert stack.store.get_run(stack.run_id).result == "the first report"
+    finally:
+        release.set()
+    await _ended_job(stack, handle["job_id"])
 
 
 @pytest.mark.asyncio
