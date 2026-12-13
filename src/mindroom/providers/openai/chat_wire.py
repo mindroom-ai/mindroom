@@ -887,10 +887,12 @@ class ChatStream:
         return [ReasoningDelta(reasoning, started_at=started_at)] if reasoning else []
 
     def _add_call_delta(self, call: Mapping[str, Any], position: int) -> StreamProgress | None:
-        """Fold one call delta into the call at its index; a server that sends no index places it by its position."""
+        """Fold one call delta by index, falling back to its position if the index is missing or invalid."""
         function = _mapping(call.get("function")) or {}
         name, arguments = function.get("name"), function.get("arguments")
         idx = call.get("index")
+        if isinstance(idx, float):
+            idx = stream_int(idx)
         index = idx if isinstance(idx, int) and not isinstance(idx, bool) else position
         entry = self._calls.setdefault(index, {"id": None, "type": None, "function": {"name": "", "arguments": ""}})
         if name:

@@ -536,8 +536,23 @@ async def test_chat_stream_tolerates_sparse_tool_call_indexes(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
-async def test_chat_stream_places_calls_by_explicit_index_or_position(tmp_path: Path) -> None:
-    """An explicit zero wins over position, while an omitted index keeps its position even after a malformed entry."""
+async def test_chat_stream_keeps_integral_float_tool_call_indexes_separate(tmp_path: Path) -> None:
+    second = {"id": "call_2", "type": "function", "function": {"name": "get_time", "arguments": '{"city": "Rome"}'}}
+    reply = _chat_reply(
+        _chunk({"tool_calls": [{**_CALL, "index": 0.0}]}),
+        _chunk({"tool_calls": [{**second, "index": 1.0}]}, finish_reason="tool_calls"),
+    )
+    built = _Built(tmp_path, _OPENAI_CHAT, reply)
+
+    turn = await _adapter_turn(built, ModelRequest(messages=[_user()]))
+
+    assert turn.tool_calls == [_CALL, second]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallback", [{}, {"index": False}, {"index": 0.5}], ids=["missing", "boolean", "fractional"])
+async def test_chat_stream_places_calls_by_explicit_index_or_position(tmp_path: Path, fallback: dict[str, Any]) -> None:
+    """An explicit zero wins over position; a missing or invalid index uses its position after a malformed entry."""
     calls = [
         {"id": f"call_{city}", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": '}}
         for city in ("paris", "rome")
@@ -545,7 +560,7 @@ async def test_chat_stream_places_calls_by_explicit_index_or_position(tmp_path: 
     more = {
         "tool_calls": [
             None,
-            {"function": {"arguments": '"Rome"}'}},
+            {**fallback, "function": {"arguments": '"Rome"}'}},
             {"index": 0, "function": {"arguments": '"Paris"}'}},
         ],
     }
