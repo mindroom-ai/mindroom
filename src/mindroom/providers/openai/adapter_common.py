@@ -8,6 +8,8 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
 
+from pydantic import TypeAdapter, ValidationError
+
 from mindroom.llm.errors import ToolFreeRequestUnsupported
 from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT
 from mindroom.providers.tool_policy import disables_tools
@@ -29,6 +31,7 @@ __all__ = [
     "raw_stream",
     "reject_native_tools",
     "request_settings",
+    "stream_int",
     "uses_openai_local_tokenizer",
     "with_large_fields_untyped",
 ]
@@ -36,6 +39,7 @@ __all__ = [
 
 # Groq Compound runs hosted tools on its own, which a decision that must not run tools cannot allow.
 _GROQ_COMPOUND_MODELS = frozenset({"groq/compound", "groq/compound-mini", "compound-beta", "compound-beta-mini"})
+_STREAM_INT = TypeAdapter(int)
 
 
 def is_openrouter_endpoint(route: str, endpoint: str | None) -> bool:
@@ -125,6 +129,16 @@ def raw_stream(stream: Any) -> AsyncIterator[object]:  # noqa: ANN401 - heteroge
         # The SDK reads this once on first iteration; ``object`` bypasses model construction.
         stream._cast_to = object
     return cast("AsyncIterator[object]", stream)
+
+
+def stream_int(value: object) -> int | None:
+    """Keep the SDK's lax integer coercion for a raw SSE field without constructing its model."""
+    if type(value) is int or value is None:
+        return value
+    try:
+        return _STREAM_INT.validate_python(value)
+    except ValidationError:
+        return None
 
 
 @dataclass(frozen=True, slots=True)

@@ -38,7 +38,7 @@ from mindroom.providers.names import (
     is_openrouter_gemini_model,
     is_unpinned_openrouter_route,
 )
-from mindroom.providers.openai.adapter_common import native_tool_kind
+from mindroom.providers.openai.adapter_common import native_tool_kind, stream_int
 from mindroom.providers.openai.media import chat_audio_part, chat_file_part, chat_image_part, chat_video_part
 from mindroom.providers.openai.schema import strict_response_schema
 from mindroom.providers.openai.tool_ids import chat_call_id, reformat_tool_call_ids
@@ -676,14 +676,13 @@ def _mapping(value: object) -> Mapping[str, Any] | None:
 
 def _detail(usage: Mapping[str, Any], section: str, name: str) -> int | None:
     details = _mapping(usage.get(section))
-    value = details.get(name) if details is not None else None
-    return value if isinstance(value, int) else None
+    return stream_int(details.get(name)) if details is not None else None
 
 
 def _usage_metrics(usage: Mapping[str, Any]) -> MessageMetrics:
     counts = TokenCounts(
-        input_tokens=usage.get("prompt_tokens") or 0,
-        output_tokens=usage.get("completion_tokens") or 0,
+        input_tokens=stream_int(usage.get("prompt_tokens")) or 0,
+        output_tokens=stream_int(usage.get("completion_tokens")) or 0,
         cache_read_tokens=_detail(usage, "prompt_tokens_details", "cached_tokens") or 0,
         cache_write_tokens=_detail(usage, "prompt_tokens_details", "cache_write_tokens") or 0,
         reasoning_tokens=_detail(usage, "completion_tokens_details", "reasoning_tokens") or 0,
@@ -691,7 +690,7 @@ def _usage_metrics(usage: Mapping[str, Any]) -> MessageMetrics:
         audio_output_tokens=_detail(usage, "completion_tokens_details", "audio_tokens") or 0,
     ).with_totals()
     # ``with_totals`` derives the audio total; the token total is the one the provider reports.
-    return MessageMetrics(tokens=replace(counts, total_tokens=usage.get("total_tokens") or 0))
+    return MessageMetrics(tokens=replace(counts, total_tokens=stream_int(usage.get("total_tokens")) or 0))
 
 
 def _chunk_usage(chunk: ChatChunk, route: str) -> Mapping[str, Any] | None:

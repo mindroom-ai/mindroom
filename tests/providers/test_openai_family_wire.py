@@ -647,6 +647,36 @@ def test_chat_empty_usage_is_a_zero_report(route: str, report: dict[str, Any]) -
     assert stream.add(report) == [UsageReported(MessageMetrics(tokens=TokenCounts()), final=False)]
 
 
+@pytest.mark.parametrize("route", ["openai", "groq"])
+def test_chat_usage_normalizes_wire_integers(route: str) -> None:
+    stream = ChatStream(ChatWire(route=route, system_role="system"))
+    usage = {
+        "prompt_tokens": "12",
+        "completion_tokens": 3.0,
+        "total_tokens": "15",
+        "prompt_tokens_details": {"cached_tokens": 8.0, "cache_write_tokens": "1", "audio_tokens": "2"},
+        "completion_tokens_details": {"reasoning_tokens": "1", "audio_tokens": 2.0},
+    }
+    chunk = {"x_groq": {"usage": usage}} if route == "groq" else {"usage": usage}
+
+    [report] = stream.add(chunk)
+
+    counts = TokenCounts(
+        input_tokens=12,
+        output_tokens=3,
+        total_tokens=15,
+        cache_read_tokens=8,
+        cache_write_tokens=1,
+        reasoning_tokens=1,
+        audio_input_tokens=2,
+        audio_output_tokens=2,
+        audio_total_tokens=4,
+    )
+    assert isinstance(report, UsageReported)
+    assert report == UsageReported(MessageMetrics(tokens=counts), final=False)
+    assert all(type(count) is int for count in report.usage.tokens.to_dict().values())
+
+
 def test_chat_metadata_excludes_declared_sdk_fields() -> None:
     stream = ChatStream(ChatWire(route="openrouter", system_role="system"))
     chunk = _chunk({"content": "Hi"}, moderation={}, obfuscation="pad", provider="upstream", x_groq={})["data"]
@@ -2528,6 +2558,35 @@ def test_responses_empty_usage_is_a_zero_report() -> None:
     assert stream.finish().usage == MessageMetrics(tokens=TokenCounts())
 
 
+def test_responses_usage_normalizes_wire_integers() -> None:
+    stream = ResponsesStream("openai", None, False, None, "")
+    usage = {
+        "input_tokens": "12",
+        "output_tokens": 3.0,
+        "total_tokens": "15.0",
+        "input_tokens_details": {"cached_tokens": 8.0, "cache_write_tokens": "1"},
+        "output_tokens_details": {"reasoning_tokens": "1"},
+    }
+    event = {"type": "response.completed", "response": _response(usage=usage)}
+    metrics = MessageMetrics(
+        tokens=TokenCounts(
+            input_tokens=12,
+            output_tokens=3,
+            total_tokens=15,
+            cache_read_tokens=8,
+            cache_write_tokens=1,
+            reasoning_tokens=1,
+        ),
+    )
+
+    report = usage_report(event)
+    assert report is not None
+    assert report == UsageReported(metrics, final=False)
+    assert all(type(count) is int for count in report.usage.tokens.to_dict().values())
+    stream.add(event)
+    assert stream.finish().usage == metrics
+
+
 @pytest.mark.asyncio
 async def test_responses_error_event_is_classified_by_its_code(tmp_path: Path) -> None:
     """The event's code names the failure; the event has no HTTP status of its own."""
@@ -2613,11 +2672,11 @@ _FUNCTION_CALL = {
 _SERVER_ERROR = {"type": "error", "sequence_number": 8, "code": "server_error", "message": "boom", "param": None}
 
 
-def _item_event(kind: str, item: dict[str, Any], *, output_index: int = 0) -> dict[str, Any]:
+def _item_event(kind: str, item: dict[str, Any], *, output_index: float = 0) -> dict[str, Any]:
     return {"type": f"response.output_item.{kind}", "sequence_number": 1, "output_index": output_index, "item": item}
 
 
-def _argument_delta(delta: str, *, output_index: int = 0, item_id: str = "fc_1") -> dict[str, Any]:
+def _argument_delta(delta: str, *, output_index: float = 0, item_id: str = "fc_1") -> dict[str, Any]:
     return {
         "type": "response.function_call_arguments.delta",
         "sequence_number": 2,
@@ -2625,6 +2684,26 @@ def _argument_delta(delta: str, *, output_index: int = 0, item_id: str = "fc_1")
         "output_index": output_index,
         "delta": delta,
     }
+
+
+def test_responses_tool_call_accepts_integral_float_output_index() -> None:
+    stream = ResponsesStream("openai", None, False, None, "")
+    arguments = '{"city": "Paris"}'
+    finished = {**_FUNCTION_CALL, "arguments": arguments, "status": "completed"}
+
+    assert stream.add(_item_event("added", _FUNCTION_CALL, output_index=0.0)) == [StreamProgress(produced_work=True)]
+    assert stream.add(_argument_delta("stray", output_index=0.5)) == []
+    assert stream.add(_argument_delta(arguments, output_index=0.0)) == [
+        StreamProgress(produced_work=True, tool_args=arguments, tool_call_key="fc_1"),
+    ]
+    [ready] = stream.add(_item_event("done", finished, output_index=0.0))
+    assert isinstance(ready, ToolCallReady)
+    assert ready.call["function"]["arguments"] == arguments
+
+    assert stream.add(_completed()) == []
+    parts = stream.finish()
+    assert parts.tool_calls == [ready.call]
+    assert parts.provider_data[RESPONSE_OUTPUT_KEY] == [finished]
 
 
 @pytest.mark.asyncio

@@ -35,6 +35,7 @@ from mindroom.llm.request_identity import is_v2_stamp
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.native_compaction import checkpoint_items, native_checkpoint_state, native_replay
 from mindroom.providers.errors import classify_provider_error
+from mindroom.providers.openai.adapter_common import stream_int
 from mindroom.providers.openai.chat_wire import function_definition, sdk_call_kwargs
 from mindroom.providers.openai.codex_auth import codex_installation_metadata, codex_session_headers
 from mindroom.providers.openai.errors import body_retry_after, rejected_download_media
@@ -569,13 +570,13 @@ def _usage(usage: Mapping[str, Any]) -> MessageMetrics:
     input_details = _mapping(usage.get("input_tokens_details")) or {}
     output_details = _mapping(usage.get("output_tokens_details")) or {}
     counts = TokenCounts(
-        input_tokens=usage.get("input_tokens") or 0,
-        output_tokens=usage.get("output_tokens") or 0,
+        input_tokens=stream_int(usage.get("input_tokens")) or 0,
+        output_tokens=stream_int(usage.get("output_tokens")) or 0,
         # The total is the one the provider reports.
-        total_tokens=usage.get("total_tokens") or 0,
-        cache_read_tokens=input_details.get("cached_tokens") or 0,
-        cache_write_tokens=input_details.get("cache_write_tokens") or 0,
-        reasoning_tokens=output_details.get("reasoning_tokens") or 0,
+        total_tokens=stream_int(usage.get("total_tokens")) or 0,
+        cache_read_tokens=stream_int(input_details.get("cached_tokens")) or 0,
+        cache_write_tokens=stream_int(input_details.get("cache_write_tokens")) or 0,
+        reasoning_tokens=stream_int(output_details.get("reasoning_tokens")) or 0,
     )
     return MessageMetrics(tokens=counts)
 
@@ -726,16 +727,16 @@ class ResponsesStream:
         """Track an output item as it starts, or buffer the raw item at completion for possible replay."""
         if not isinstance(item := event.get("item"), Mapping):
             return []
-        kind, index = item.get("type"), event.get("output_index")
+        kind, index = item.get("type"), stream_int(event.get("output_index"))
         if done:
-            if not isinstance(index, int):
+            if index is None:
                 return []
             self._items[index] = dict(item)
             return self._ready_calls((index,)) or ([StreamProgress(produced_work=True)] if kind == "reasoning" else [])
         if kind == "reasoning":
             # Its summary streams seconds after the model began reasoning, so the summary's deltas carry this start.
             self._reasoning_started_at = time.monotonic()
-        elif kind == "function_call" and isinstance(index, int):
+        elif kind == "function_call" and index is not None:
             arguments = item.get("arguments")
             arguments = arguments if isinstance(arguments, str) else ""
             self._pending_calls[index] = (item, [arguments] if arguments else [])
@@ -746,8 +747,8 @@ class ResponsesStream:
         return []
 
     def _call_delta(self, event: ResponsesEvent) -> list[StreamEvent]:
-        delta, index = event.get("delta"), event.get("output_index")
-        if isinstance(delta, str) and delta and isinstance(index, int) and (pending := self._pending_calls.get(index)):
+        delta, index = event.get("delta"), stream_int(event.get("output_index"))
+        if isinstance(delta, str) and delta and index is not None and (pending := self._pending_calls.get(index)):
             item, fragments = pending
             fragments.append(delta)
             return [StreamProgress(produced_work=True, tool_args=delta, tool_call_key=item.get("id") or index)]
