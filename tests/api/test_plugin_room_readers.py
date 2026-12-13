@@ -316,12 +316,31 @@ async def test_plaintext_power_is_fresh_and_uses_only_canonical_creator_power() 
     assert not power.may_send(reader.user.user_id, "m.room.message")
     assert not power.is_admin(ROUTER)
 
-    client.room_get_state.return_value = _state(power_levels={"users": {BOB: "50"}, "events_default": "50"})
+    client.room_get_state.return_value = _state(
+        room_version="9",
+        power_levels={"users": {BOB: "50"}, "events_default": "50"},
+    )
     renewed = await reader.plaintext_power()
     assert renewed is not None
     assert renewed.may_send(BOB, "m.room.message")
     assert client.room_get_state.await_count == 2
     client.joined_members.assert_awaited_once_with(ROOM)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("room_version", ["9", "10", "12", "org.matrix.hydra.11"])
+@pytest.mark.parametrize(
+    "threshold",
+    [{"events_default": "50"}, {"events": {"m.room.message": "50"}}],
+    ids=["scalar", "map"],
+)
+async def test_plaintext_power_only_accepts_string_thresholds_before_version_10(
+    room_version: str,
+    threshold: dict[str, object],
+) -> None:
+    """Verify both scalar and event-specific thresholds according to the canonical room version."""
+    reader = await _reader(_client(state=_state(room_version=room_version, power_levels=threshold)))
+    assert (await _answer(reader.plaintext_power()))[0] == (200 if room_version == "9" else 503)
 
 
 @pytest.mark.asyncio

@@ -429,14 +429,14 @@ async def _read_plaintext_power(room_id: str, client: nio.AsyncClient) -> RoomPo
     membership = cast("dict[str, object]", auth.get(reader_join, {}).get("content", {}))
     if not _valid_matrix_user_id(reader_id) or membership.get("membership") != "join":
         raise HTTPException(503, _PLAINTEXT_POWER_FAILED)
-    creators = _verified_creators(auth.get(("m.room.create", "")))
+    room_version, creators = _verified_create(auth.get(("m.room.create", "")))
     levels = cast("dict[str, object]", auth.get(("m.room.power_levels", ""), {}).get("content", {}))
-    if not valid_power_levels(levels):
+    if not valid_power_levels(levels, room_version=room_version):
         raise HTTPException(503, _PLAINTEXT_POWER_FAILED)
     return RoomPower(levels, creators, encrypted=False)
 
 
-def _verified_creators(create: dict[str, object] | None) -> frozenset[str]:
+def _verified_create(create: dict[str, object] | None) -> tuple[str, frozenset[str]]:
     if create is None or not _valid_matrix_user_id(create.get("sender")):
         raise HTTPException(503, _PLAINTEXT_POWER_FAILED)
     content = cast("dict[str, object]", create["content"])
@@ -447,7 +447,7 @@ def _verified_creators(create: dict[str, object] | None) -> frozenset[str]:
         additional = content.get("additional_creators", [])
         if not isinstance(additional, list) or not all(_valid_matrix_user_id(user) for user in additional):
             raise HTTPException(503, _PLAINTEXT_POWER_FAILED)
-    return privileged_creators(create)
+    return version, privileged_creators(create)
 
 
 def _valid_matrix_user_id(value: object) -> bool:

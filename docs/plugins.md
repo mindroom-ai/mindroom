@@ -1286,6 +1286,7 @@ Each call to `power()` or `history()` reads again, and `members` is read anew fo
 `await reader.plaintext_power() -> RoomPower | None` reads the room's power levels afresh for operations that require a room without Matrix encryption.
 It returns `None` when the room reports encryption, including at a nonstandard state key, and answers 503 when it cannot verify the relevant room state.
 It neither rechecks membership nor grants permission: use `reader.user.user_id` with the returned `RoomPower` to check the session user's power, not the bot's.
+Verified reads accept integer strings as power levels only in Matrix room versions 1–9.
 Plugins using this method declare `"mindroom_plugin_api": "1.69"`.
 `history()` reads the caller's membership again and answers 403 like `require_room_member` once they are no longer joined, and 503 with `Room history read failed; try again.` when its read fails or times out.
 `is_direct()` keeps its answer for a few minutes; it answers 503 with `Direct message lookup failed; try again.` when the bot's direct-message list or the room's state cannot be read and nothing else marks the room as direct, or when the lookup raises or times out.
@@ -2638,8 +2639,11 @@ They use the bridge aliases in the supplied config, so pass the current config r
 | Function | Returns |
 |----------|---------|
 | `canonical_human_requester_id(user_id, config, runtime_paths) -> str \| None` | The canonical human Matrix ID, resolving a human bridge alias, or `None` for an invalid ID, a configured bot, or a MindRoom account including previously managed bots |
-| `equivalent_requester_ids(user_id, config, runtime_paths) -> set[str]` | The canonical ID and its equivalent human bridge aliases; a configured bot account matches only itself |
+| `equivalent_requester_ids(user_id, config, runtime_paths) -> set[str]` | The canonical ID and its equivalent bridge aliases; a configured bot account matches only itself |
 | `is_access_checked_requester_id(user_id, config, runtime_paths) -> bool` | Whether responder access rules apply to the requester, including humans and configured bot accounts, rather than a grant of access or proof of human ownership |
+
+`equivalent_requester_ids` checks equivalence, not whether an ID is human, and its results can include previously managed bot accounts.
+For a human-only check, pass each candidate ID to `canonical_human_requester_id` and reject candidates for which it returns `None`.
 
 ## Plugin skills
 
