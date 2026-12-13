@@ -19,6 +19,8 @@ from threading import Event, RLock, Thread
 from typing import TYPE_CHECKING, Literal, TypedDict, cast, override
 from weakref import ref
 
+import structlog
+
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_data, redact_sensitive_text
@@ -41,6 +43,7 @@ __all__ = [
 ]
 
 logger = get_logger(__name__)
+_stdlib_logger = logging.getLogger(__name__)
 
 _TRUNCATED = "... [truncated]"
 _MAX_STRING_LENGTH = 2048
@@ -373,6 +376,20 @@ class _RotatingLogFile(RotatingFileHandler):
         raise  # noqa: PLE0704 - called from logging's exception handlers
 
 
+def _main_log_is_queued() -> bool:
+    # Default structlog may write directly to a stream. A full bounded QueueHandler can also report to stderr.
+    if not isinstance(structlog.get_config()["logger_factory"], structlog.stdlib.LoggerFactory):
+        return False
+    handlers: list[logging.Handler] = []
+    current: logging.Logger | None = _stdlib_logger
+    while current is not None:
+        handlers.extend(current.handlers)
+        current = current.parent if current.propagate else None
+    return bool(handlers) and all(
+        isinstance(handler, QueueHandler) and isinstance(handler.queue, SimpleQueue) for handler in handlers
+    )
+
+
 def _report_drops(dropped: dict[Path, int]) -> None:
     for path, count in dropped.items():
         with suppress(Exception):
@@ -394,6 +411,7 @@ class _ToolCallLogWriter:
         self._atexit_registered = False
         self._exiting = False
         self._pending_records = 0
+        self._dropping = False
         self._dropped: defaultdict[Path, int] = defaultdict(int)
         self._handlers: dict[Path, _RotatingLogFile] = {}
         self._failed_writes = 0
@@ -404,8 +422,8 @@ class _ToolCallLogWriter:
         with self._lock:
             if self._exiting:
                 return
-            pending = self._pending_records
-            if pending >= _MAX_QUEUED_TOOL_CALL_RECORDS or (self._dropped and pending):
+            if self._dropping or self._pending_records >= _MAX_QUEUED_TOOL_CALL_RECORDS:
+                self._dropping = True
                 self._dropped[path] += 1
                 return
             if self._thread is None:
@@ -415,13 +433,15 @@ class _ToolCallLogWriter:
                 if not self._atexit_registered:
                     atexit.register(self._close_at_exit)
                     self._atexit_registered = True
-            dropped = self._take_drops() if not pending else {}
+            dropped = self._take_drops()
             self._pending_records += 1
             self._queue.put(_LogItem(path, line))
         _report_drops(dropped)
 
-    def _take_drops(self) -> dict[Path, int]:
-        # Caller holds the lock. Report only after releasing it.
+    def _take_drops(self, *, at_exit: bool = False) -> dict[Path, int]:
+        # Caller holds the lock. Save notices for exit when the main logger could block on a synchronous sink.
+        if self._pending_records or not self._dropped or (not at_exit and not _main_log_is_queued()):
+            return {}
         dropped = dict(self._dropped)
         self._dropped.clear()
         return dropped
@@ -458,6 +478,8 @@ class _ToolCallLogWriter:
                     if isinstance(item, _LogItem):
                         with self._lock:
                             self._pending_records -= 1
+                            if not self._pending_records:
+                                self._dropping = False
                     else:
                         item.done.set()
         finally:
@@ -467,6 +489,7 @@ class _ToolCallLogWriter:
                     if isinstance(item := self._queue.get_nowait(), _DrainItem):
                         item.done.set()
                 self._pending_records = 0
+                self._dropping = False
                 self._thread = None
 
     def sync(self, item: _DrainItem | _StopItem) -> dict[Path, int]:
@@ -484,9 +507,10 @@ class _ToolCallLogWriter:
             if isinstance(item, _StopItem) and not self._exiting and self._thread is None and self._atexit_registered:
                 atexit.unregister(self._close_at_exit)
                 self._atexit_registered = False
+                self._dropped.clear()
                 self._failed_writes = 0
                 self._first_write_failure = None
-            return self._take_drops() if not self._pending_records else {}
+            return self._take_drops(at_exit=isinstance(item, _StopItem) and self._exiting)
 
     def _close_at_exit(self) -> None:
         with self._lock:
