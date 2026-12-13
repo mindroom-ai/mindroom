@@ -325,6 +325,51 @@ async def test_pre_output_policy_denial_does_not_take_over_from_a_billed_refusal
 
 
 @pytest.mark.parametrize(
+    ("failure", "requests", "summary"),
+    [
+        pytest.param(
+            RateLimited("still limited", provider="OpenAI", status_code=429),
+            5,
+            "backup-id hit OpenAI's rate limit. Try again shortly.",
+            id="rate-limit",
+        ),
+        pytest.param(
+            ContextWindowExceeded("too big", provider="OpenAI", status_code=400),
+            1,
+            "This conversation exceeded backup-id's context window. Compact the thread or start a new one.",
+            id="context-window",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_terminal_fallback_error_names_the_fallback_and_keeps_primary_refusal_usage(
+    monkeypatch: pytest.MonkeyPatch,
+    failure: ProviderError,
+    requests: int,
+    summary: str,
+) -> None:
+    monkeypatch.setattr(retry_stage, "_retry_delay_seconds", lambda _attempt: 0.0)
+    billed = MessageMetrics(tokens=TokenCounts(input_tokens=12, output_tokens=3).with_totals())
+    primary = _Model("primary", [[ModelSafeguardRefusal(provider="Anthropic", usage=billed)]])
+    primary.identity = ModelIdentity(id="primary-id", provider="Anthropic")
+    backup = _Model("backup", [[failure]])
+    backup.identity = ModelIdentity(id="backup-id", provider="OpenAI")
+    chain = (ChainModel("backup", None, lambda: pipeline_provider(backup), "backup"),)
+    provider = WrappedProvider(primary, partial(fallback_stream, model_name="primary", chain=chain, cooldown_key="p"))
+
+    record = await _persisted_run(provider, raises=type(failure))
+
+    assert (len(primary.requests), len(backup.requests)) == (1, requests)
+    assert (record.model, record.model_provider, record.model_name) == ("backup-id", "OpenAI", "backup")
+    info = describe_reply_error(failure, model_label=record.model, provider=record.model_provider)
+    assert info.summary == summary
+    assert record.metrics is not None
+    assert record.metrics.tokens == billed.tokens
+    [detail] = (record.metrics.details or {})["model"]
+    assert (detail.provider, detail.id, detail.tokens) == ("Anthropic", "primary-id", billed.tokens)
+
+
+@pytest.mark.parametrize(
     "error",
     [
         InvalidRequest("bad body", provider="P", status_code=400),

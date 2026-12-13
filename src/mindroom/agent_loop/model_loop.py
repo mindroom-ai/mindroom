@@ -1239,7 +1239,7 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
 
     When the stream is cut off by cancellation, a provider error, or a consumer that stops reading, the active attempt's
     reported usage is kept under its billing identity and the run record updates its answering model whenever the active
-    attempt emitted output or usage.
+    attempt emitted output or usage. A terminal provider error identifies its route even without output or usage.
     """
     record, budget, control = state.record, state.model_call_budget, hooks.turn_control
 
@@ -1255,7 +1255,7 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
     turn: TurnCompleted | None = None
     steered: _StoppedBeforeOutput | None = None
     handed_off = False
-    refused = False
+    stamped_model = False
     committed = False
     committed_hosted_work = False
     shown: list[str] = []
@@ -1323,7 +1323,7 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
         # The consumer asked for more, so it holds the turn and accepts it before its next suspension point.
         handed_off = True
     except ModelSafeguardRefusal as error:
-        refused = True
+        stamped_model = True
         _stamp_answering_model(
             record,
             replace(
@@ -1336,8 +1336,11 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
         if error.usage.reported and tracker.reported.received is None:
             tracker.reported.observe(UsageReported(error.usage))
         raise
-    except (ContextWindowExceeded, RequiredInputUnavailableError):
+    except (ContextWindowExceeded, RequiredInputUnavailableError) as error:
         if request.optional_tail_id is None or committed or (turn is not None and turn.message.tool_calls):
+            if isinstance(error, ProviderError):
+                _stamp_answering_model(record, tracker.identity, tracker.model_name)
+                stamped_model = True
             raise
         # Keep usage from declined routes without changing the answering model or replay history.
         billing_messages = []
@@ -1347,6 +1350,10 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
         if recorded_usage:
             _notify_usage_updated(hooks, state)
         yield _StoppedBeforeOutput() if request.requires_optional_tail else _RetryWithoutOptionalInput()
+    except ProviderError:
+        _stamp_answering_model(record, tracker.identity, tracker.model_name)
+        stamped_model = True
+        raise
     finally:
         if not handed_off and _keep_unaccepted(
             state.messages,
@@ -1354,7 +1361,7 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
             turn,
             tracker,
             "".join(shown),
-            stamp_model=not refused,
+            stamp_model=not stamped_model,
         ):
             _notify_usage_updated(hooks, state)
 

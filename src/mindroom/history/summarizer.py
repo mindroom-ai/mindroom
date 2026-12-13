@@ -497,7 +497,6 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
 
     first = st.current_model
     last_error: Exception | None = st.warm_failure if isinstance(st.warm_failure, AuthenticationFailed) else None
-    reusable: _BuiltInput | None = None
     for route in st._xml_models():
         if route is first and isinstance(st.warm_failure, ModelSafeguardRefusal) and last_error is not None:
             # A distinct route was actually tried; don't send the history back to the refusing route.
@@ -523,11 +522,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                 token_estimator=estimate,
             )
             budget = min(budget, max(shrunk_budget, whole_run))
-        xml = (
-            reusable
-            if reusable is not None and await asyncio.to_thread(estimate, reusable.text) <= budget
-            else await build(budget, estimate)
-        )
+        xml = await build(budget, estimate)
         if not xml.text:
             continue
         retry = DEFAULT_SUMMARY_RETRY_POLICY
@@ -615,7 +610,6 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                         shrunk_budget = budget
                         continue
 
-                reusable = xml if budget == candidate.input_budget_tokens else None
                 break
             fields["duration_ms"] = _elapsed_ms(started)
             logger.info("Compaction summary chunk completed", **fields, compaction_strategy="xml")

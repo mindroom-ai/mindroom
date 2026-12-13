@@ -68,7 +68,13 @@ from mindroom.history.types import (
     HistoryScopeState,
     with_force_compaction,
 )
-from mindroom.llm.errors import ContextWindowExceeded, ModelSafeguardRefusal, ProviderError, ProviderUnavailable
+from mindroom.llm.errors import (
+    AuthenticationFailed,
+    ContextWindowExceeded,
+    ModelSafeguardRefusal,
+    ProviderError,
+    ProviderUnavailable,
+)
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelIdentity, StreamProgress
 from mindroom.llm.runs import RunRecord, RunStatus
@@ -1298,6 +1304,43 @@ async def test_active_model_takes_over_when_a_later_chunk_outgrows_the_configure
     assert handoff.strip() in text
     assert "two content" in text
     assert "one content" not in text
+
+
+@pytest.mark.asyncio
+async def test_larger_active_fallback_rebuilds_the_full_run_after_an_excerpt_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, paths = _make_config(tmp_path)
+    config.defaults.compaction = CompactionConfig(model="summary", reserve_tokens=5_000)
+    config.models["summary"] = ModelConfig(
+        provider="anthropic",
+        id="summary-model",
+        context_window=48_000,
+        fallbacks=["backup"],
+    )
+    config.models["backup"] = ModelConfig(provider="openai", id="backup-model", context_window=12_000)
+    settings = config.resolve_scope("test_agent").history_settings
+    inputs = resolve_history_preparation_inputs(config=config, history_settings=settings, active_model_name="default")
+    primary = summary_model(ModelSafeguardRefusal(provider="anthropic"), provider="anthropic")
+    rejected = AuthenticationFailed("bad key", provider="openai")
+    backup = summary_model(rejected, model_id="backup-model", provider="openai")
+    active = summary_model("Full summary", model_id="test-model", provider="openai")
+    install_model_providers(monkeypatch, {"summary": primary, "backup": backup})
+    summarizer = _load_fallback_summarizer(inputs, config, paths, active_model=active)
+    run = _completed_run("oversized", padding=24_000)
+    final_fact = "The delivery moved to Dock 17."
+    run.messages[-1].content = f"{run.messages[-1].get_content_string()} {final_fact}"
+
+    assert await summarize_runs(summarizer, None, [run]) == ("Full summary", "default")
+
+    [first], [second], [third] = primary.requests, backup.requests, active.requests
+    excerpt = second.messages[-1].get_content_string()
+    full = third.messages[-1].get_content_string()
+    assert "Run truncated to fit compaction budget." in excerpt
+    assert final_fact not in excerpt
+    assert final_fact in full
+    assert full == first.messages[-1].get_content_string()
 
 
 @pytest.mark.asyncio
