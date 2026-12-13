@@ -16,6 +16,7 @@ from nio.api import Api
 from nio.crypto.sessions import OutboundGroupSession
 
 import mindroom.live_frames.transport as transport_module
+from mindroom.live_frames.frames import FRAME_VERSION
 from mindroom.live_frames.transport import LiveSendOutcome, frame_fits, homeserver_relays_live_frames, send_live_frame
 from tests.runtime_fixture_helpers import make_matrix_client_mock
 
@@ -152,7 +153,7 @@ def test_a_frame_fits_by_the_size_it_goes_out_at() -> None:
 )
 def test_encrypted_envelope_bound_covers_nio_json(encrypted: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> None:
     """Even escaped keys and values fit whenever the envelope shortcut returns true."""
-    content = {"v": transport_module.FRAME_VERSION, "encrypted": encrypted}
+    content = {"v": FRAME_VERSION, "encrypted": encrypted}
     actual_size = len(Api.to_json(content))
     assert transport_module._encrypted_envelope_fits(encrypted)
     monkeypatch.setattr(transport_module, "_MAX_FRAME_BYTES", actual_size - 1)
@@ -168,7 +169,7 @@ def test_encrypted_envelope_bound_defers_non_flat_dicts(encrypted: object) -> No
 def test_encrypted_envelope_bound_at_exact_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keys, values, quotes, separators, and the outer envelope all count toward the inclusive cap."""
     encrypted = {"\x00": "\x01", "\x02": "\x03"}
-    actual_size = len(Api.to_json({"v": transport_module.FRAME_VERSION, "encrypted": encrypted}))
+    actual_size = len(Api.to_json({"v": FRAME_VERSION, "encrypted": encrypted}))
     monkeypatch.setattr(transport_module, "_MAX_FRAME_BYTES", actual_size)
     assert transport_module._encrypted_envelope_fits(encrypted)
     monkeypatch.setattr(transport_module, "_MAX_FRAME_BYTES", actual_size - 1)
