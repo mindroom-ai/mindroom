@@ -412,6 +412,7 @@ async def test_bot_regenerates_response_on_edit(tmp_path: Path) -> None:
             is_thread=True,
             thread_id=stored_target.resolved_thread_id,
             thread_history=[],
+            requires_model_history_refresh=False,
             mentioned_agents=[fixture_entity_matrix_id("test_agent", "example.com", runtime_paths_for(config))],
         )
         # Process the edit event
@@ -750,7 +751,8 @@ async def test_handle_message_edit_reuses_persisted_target_and_thread_scope(
             am_i_mentioned=False,
             is_thread=True,
             thread_id=stored_target.resolved_thread_id,
-            thread_history=thread_history_result([], is_full_history=True),
+            thread_history=thread_history_result([], is_full_history=False),
+            requires_model_history_refresh=True,
             mentioned_agents=[],
             has_non_agent_mentions=False,
         )
@@ -771,6 +773,7 @@ async def test_handle_message_edit_reuses_persisted_target_and_thread_scope(
     )
     mock_remove_stale_runs.assert_called_once()
     request = mock_generate_response.call_args.args[0]
+    assert request.requires_model_history_refresh is True
     response_target = request.response_envelope.target
     assert response_target.reply_to_event_id == "$router-echo:example.com"
     assert response_target.resolved_thread_id == stored_target.resolved_thread_id
@@ -889,6 +892,7 @@ async def test_team_bot_regenerates_edits_against_team_history_storage(tmp_path:
             is_thread=True,
             thread_id=stored_target.resolved_thread_id,
             thread_history=[],
+            requires_model_history_refresh=False,
             mentioned_agents=[fixture_entity_matrix_id("test_team", "example.com", runtime_paths)],
         )
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING
@@ -24,7 +25,7 @@ from mindroom.requester_identity import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Mapping, Sequence
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -170,20 +171,19 @@ def _required_parent_humans(
     return None if fork_author is None else (requester_id, fork_author)
 
 
-async def _collect_authorized_destination_audience(
+def _collect_authorized_destination_audience(
     client: nio.AsyncClient,
     config: Config,
     runtime_paths: RuntimePaths,
     *,
     parent_room_id: str,
     parent_state: _ForkRoomState,
-    destination_room_ids: Iterable[str],
+    destination_states: Mapping[str, _ForkRoomState | None],
 ) -> set[frozenset[str]] | None:
     """Validate encryption, visibility, and audience for every destination room."""
     parent_joined = parent_state.history.joined_members.keys()
     audience: set[frozenset[str]] = set()
-    for room_id in destination_room_ids:
-        destination = parent_state if room_id == parent_room_id else await _read_fork_room_state(client, room_id)
+    for room_id, destination in destination_states.items():
         if (
             destination is None
             or client.user_id not in destination.history.joined_members
@@ -229,7 +229,11 @@ async def authorize_cross_room_fork_access(
     ):
         return _DENIED
 
-    parent_state = await _read_fork_room_state(client, hop.parent_room_id)
+    destination_room_ids = dict.fromkeys((hop.target_room_id, effective_output_room_id))
+    room_ids = dict.fromkeys((hop.parent_room_id, *destination_room_ids))
+    snapshots = await asyncio.gather(*(_read_fork_room_state(client, room_id) for room_id in room_ids))
+    room_states = dict(zip(room_ids, snapshots, strict=True))
+    parent_state = room_states[hop.parent_room_id]
     if parent_state is None or client.user_id not in parent_state.history.joined_members:
         return _DENIED
     parent_joined = parent_state.history.joined_members.keys()
@@ -240,13 +244,13 @@ async def authorize_cross_room_fork_access(
     if frozenset() in required_groups:
         return _DENIED
 
-    destination_audience = await _collect_authorized_destination_audience(
+    destination_audience = _collect_authorized_destination_audience(
         client,
         config,
         runtime_paths,
         parent_room_id=hop.parent_room_id,
         parent_state=parent_state,
-        destination_room_ids=dict.fromkeys((hop.target_room_id, effective_output_room_id)),
+        destination_states={room_id: room_states[room_id] for room_id in destination_room_ids},
     )
     if destination_audience is None:
         return _DENIED

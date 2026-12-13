@@ -32,6 +32,7 @@ from mindroom.matrix.media import is_matrix_media_dispatch_event
 from mindroom.matrix.message_content import MXC_TEXT_MAX_BYTES
 from mindroom.matrix.room_history_reads import UnresolvedOpaqueRoomHistoryError
 from mindroom.matrix.source_provenance import TurnSource
+from mindroom.matrix.thread_forks import has_deferred_cross_room_fork
 from mindroom.matrix_content_keys import (
     ROUTE_DISPOSITION_KEY,
     SILENT_SCHEDULE_CLEARTEXT_KEY,
@@ -124,15 +125,32 @@ async def _select_responder(
     *,
     fixed_reply: bool,
     command_event_ids: frozenset[str],
+    current_source_ids: set[str],
+    requires_model_history_refresh: bool,
 ) -> ResponderSelection:
     """Return the solo responder or thread team selected to answer one turn."""
     if not responder_candidates:
         deps.logger.debug("No responders to route to in this room for sender", sender=requester_user_id)
         return ResponderSelection()
+
+    def before_sources(history: Sequence[ResolvedVisibleMessage]) -> Sequence[ResolvedVisibleMessage]:
+        # Hydrated history can already contain the physical events of this turn, including all parts of a batch.
+        end = next((i for i, item in enumerate(history) if item.event_id in current_source_ids), len(history))
+        return history[:end]
+
+    planning_history = before_sources(thread_history)
+
+    async def history_for_ai() -> Sequence[ResolvedVisibleMessage]:
+        if thread_id is not None and (requires_model_history_refresh or has_deferred_cross_room_fork(thread_history)):
+            return before_sources(
+                await deps.resolver.fetch_thread_history(room.room_id, thread_id, requester_id=requester_user_id),
+            )
+        return planning_history
+
     with bound_log_context(room_id=room.room_id, thread_id=thread_id):
         config, paths = deps.runtime.config, deps.runtime_paths
         if thread_id is not None and not has_multiple_non_agent_users_in_thread(
-            thread_history,
+            planning_history,
             config,
             paths,
             current_sender_id=requester_user_id,
@@ -140,15 +158,16 @@ async def _select_responder(
             command_event_ids=command_event_ids,
         ):
             eligible = set(responder_candidates)
-            participants = get_agents_in_thread(thread_history, config, paths, room_id=room.room_id)
+            participants = get_agents_in_thread(planning_history, config, paths, room_id=room.room_id)
             thread_candidates = [agent for agent in participants if agent in eligible]
             if len(participants) >= 2 and thread_candidates:
                 responder_candidates = thread_candidates
                 if len(thread_candidates) >= 2 and not fixed_reply:
+                    ai_history = await history_for_ai()
                     registry = entity_identity_registry(config, paths)
                     names = [registry.entity_name_or_username(agent) for agent in thread_candidates]
                     last_responder = get_last_thread_responder(
-                        thread_history,
+                        ai_history,
                         config,
                         paths,
                         room_id=room.room_id,
@@ -160,7 +179,7 @@ async def _select_responder(
                         last_responder,
                         config,
                         paths,
-                        thread_history,
+                        ai_history,
                         room_id=room.room_id,
                         thread_id=thread_id,
                     )
@@ -171,7 +190,7 @@ async def _select_responder(
                 responder_candidates,
                 deps.runtime.config,
                 deps.runtime_paths,
-                thread_history,
+                await history_for_ai(),
                 room_id=room.room_id,
                 thread_id=thread_id,
             )
@@ -388,6 +407,7 @@ async def execute_router_relay(  # noqa: PLR0911
     requester_user_id: str,
     restrictions: TurnRestrictions,
     command_event_ids: frozenset[str] = frozenset(),
+    requires_model_history_refresh: bool = False,
     extra_content: dict[str, Any] | None = None,
     media_events: list[MediaDispatchEvent] | None = None,
     handled_turn: TurnRecord | None = None,
@@ -402,23 +422,19 @@ async def execute_router_relay(  # noqa: PLR0911
         return replayed if replayed is not False else None
 
     responder_pool = await deps.turn_policy.responder_candidates_for_room(room, requester_user_id)
-    current_ids = {*source_turn.source_event_ids, event.event_id}
-    # Hydrated history can already contain this turn's physical events, including all parts of a batch.
-    history_end = next(
-        (i for i, item in enumerate(thread_history) if item.event_id in current_ids),
-        len(thread_history),
-    )
     selection = await _select_responder(
         deps,
         room,
         event,
-        thread_history[:history_end],
+        thread_history,
         responder_pool,
         thread_id,
         message,
         requester_user_id,
         fixed_reply=disposition is not None and disposition.fixed_reply is not None,
         command_event_ids=command_event_ids,
+        current_source_ids={*source_turn.source_event_ids, event.event_id},
+        requires_model_history_refresh=requires_model_history_refresh,
     )
     selected_team = _selected_team(deps, selection.team_members, responder_pool) if selection.team_members else None
     if selected_team is not None:

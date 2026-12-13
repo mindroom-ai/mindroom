@@ -372,6 +372,7 @@ class EditRegenerator:
                 membership_index=self.deps.runtime.agent_reply_memberships,
             ),
             thread_history=context.thread_history,
+            requires_model_history_refresh=context.requires_model_history_refresh,
             member_display_names=room_member_display_names(room),
             prompt=prompt,
             mention_names=mention_names,

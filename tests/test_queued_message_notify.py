@@ -1567,9 +1567,7 @@ async def test_refresh_model_history_after_lock_does_not_reprove_room_target(
         "fetch_thread_history",
         new=AsyncMock(side_effect=AssertionError("room targets have no model thread history to refresh")),
     ):
-        request = await coordinator.locked.refresh_model_history(
-            _request(envelope, requires_model_history_refresh=True),
-        )
+        request = await coordinator.locked.refresh_model_history(_request(envelope))
 
     assert request.thread_id is None
     assert request.thread_history == []

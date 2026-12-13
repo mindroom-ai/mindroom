@@ -21644,6 +21644,7 @@ depends_on = []
 path = "mindroom.router.relay"
 depends_on = [
     "mindroom.matrix.source_provenance",
+    "mindroom.matrix.thread_forks",
     "mindroom.router.route_event",
     "mindroom.routing_judgment",
     "mindroom.teams.formation",

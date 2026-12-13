@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from mindroom.attachments.storage import parse_attachment_ids_from_event_source
@@ -28,7 +28,7 @@ from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.message_content import resolve_event_source_content
 from mindroom.matrix.thread_diagnostics import is_thread_history_degraded
 from mindroom.matrix.thread_fork_access import authorize_cross_room_fork_access
-from mindroom.matrix.thread_forks import is_thread_fork_root, with_fork_prefix
+from mindroom.matrix.thread_forks import has_deferred_cross_room_fork, is_thread_fork_root, with_fork_prefix
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.matrix.thread_membership import (
     RelatedEventUnavailableError,
@@ -501,6 +501,30 @@ class ConversationResolver:
             source_degraded=source_degraded,
         )
 
+    async def extract_mention_context(
+        self,
+        room: nio.MatrixRoom,
+        event: DispatchEvent | MatrixMediaEvent,
+        *,
+        thread_id: str | None,
+        payload_metadata: DispatchPayloadMetadata | None = None,
+    ) -> MessageContext:
+        """Resolve the event's canonical mentions without reading its thread or command claims."""
+        resolved_event_source = await resolve_event_source_content(event.source, self._client())
+        facts = self._source_mentions(resolved_event_source, room, payload_metadata)
+        mentions = merge_mention_analyses(facts)
+        return MessageContext(
+            am_i_mentioned=mentions.am_i_mentioned,
+            is_thread=thread_id is not None,
+            thread_id=thread_id,
+            thread_history=(),
+            mentioned_agents=mentions.mentioned_agents,
+            has_non_agent_mentions=mentions.has_non_agent_mentions,
+            unjoined_mentioned_agents=mentions.unjoined_mentioned_agents,
+            raw_mentioned_agent_groups=tuple(tuple(fact.raw_mentioned_agents) for fact in facts),
+            requires_model_history_refresh=thread_id is not None,
+        )
+
     async def _message_context(
         self,
         room: nio.MatrixRoom,
@@ -510,12 +534,17 @@ class ConversationResolver:
         thread_history: ThreadHistoryResult | None,
         payload_metadata: DispatchPayloadMetadata | None,
     ) -> MessageContext:
-        """Assemble one context from the event's mentions and its thread's history, which is ``None`` while deferred."""
-        resolved_event_source = await resolve_event_source_content(event.source, self._client())
-        facts = self._source_mentions(resolved_event_source, room, payload_metadata)
-        mentions = merge_mention_analyses(facts)
-        if mentions.am_i_mentioned:
+        """Add planning history to the event's mentions, or keep history deferred until the lock."""
+        context = await self.extract_mention_context(
+            room,
+            event,
+            thread_id=thread_id,
+            payload_metadata=payload_metadata,
+        )
+        if context.am_i_mentioned:
             self.deps.logger.info("Mentioned", event_id=event.event_id, room_id=room.room_id)
+        if thread_history is None:
+            return context
         command_event_ids: frozenset[str] = frozenset()
         if thread_history and thread_history.is_full_history and not is_thread_history_degraded(thread_history):
             # Command claims are room-wide in the journal, unlike per-bot turn records. This also covers silent replies.
@@ -523,18 +552,13 @@ class ConversationResolver:
                 room.room_id,
                 tuple(msg.event_id for msg in local_thread_history(thread_history, room.room_id)),
             )
-        return MessageContext(
-            am_i_mentioned=mentions.am_i_mentioned,
+        return replace(
+            context,
             command_event_ids=command_event_ids,
-            is_thread=thread_id is not None,
-            thread_id=thread_id,
-            thread_history=() if thread_history is None else thread_history,
-            mentioned_agents=mentions.mentioned_agents,
-            has_non_agent_mentions=mentions.has_non_agent_mentions,
-            unjoined_mentioned_agents=mentions.unjoined_mentioned_agents,
-            raw_mentioned_agent_groups=tuple(tuple(fact.raw_mentioned_agents) for fact in facts),
+            thread_history=thread_history,
             requires_model_history_refresh=(
-                thread_id is not None and (thread_history is None or not thread_history.is_full_history)
+                thread_id is not None
+                and (not thread_history.is_full_history or has_deferred_cross_room_fork(thread_history))
             ),
         )
 
@@ -554,6 +578,10 @@ class ConversationResolver:
         replay, and the target says which thread the source is in under the
         room's thread mode. A non-blocking read that degrades is repeated
         strictly, because planning must not take a partial read for the thread.
+
+        Both reads stop at the first cross-room fork hop. Round trips (A->B->A)
+        and incomplete foreign parents can affect planning and debounce timing,
+        not authorization or the strict model history read after the lock.
         """
         history: ThreadHistoryResult | None = None
         if thread_id is not None:
@@ -561,12 +589,14 @@ class ConversationResolver:
                 room.room_id,
                 thread_id,
                 requester_id=requester_id,
+                include_cross_room_forks=False,
             )
             history = (
                 await self.fetch_thread_history(
                     room.room_id,
                     thread_id,
                     requester_id=requester_id,
+                    include_cross_room_forks=False,
                 )
                 if is_thread_history_degraded(snapshot)
                 else snapshot
@@ -642,6 +672,7 @@ class ConversationResolver:
         *,
         mode: ThreadReadMode,
         requester_id: str | None = None,
+        include_cross_room_forks: bool = True,
     ) -> ThreadHistoryResult:
         """Read a thread and, when it is a fork, put its parent chain's messages in front.
 
@@ -666,6 +697,7 @@ class ConversationResolver:
                 requester_id=requester_id,
                 nonblocking=mode is ThreadReadMode.NONBLOCKING,
             ),
+            include_cross_room_forks=include_cross_room_forks,
             logger=self.deps.logger,
         )
 
@@ -675,6 +707,7 @@ class ConversationResolver:
         thread_id: str,
         *,
         requester_id: str | None = None,
+        include_cross_room_forks: bool = True,
     ) -> ThreadHistoryResult:
         """Read one thread, and the parents it forks from, without waiting for the homeserver.
 
@@ -686,6 +719,7 @@ class ConversationResolver:
             thread_id,
             mode=ThreadReadMode.NONBLOCKING,
             requester_id=requester_id,
+            include_cross_room_forks=include_cross_room_forks,
         )
 
     async def fetch_thread_history(
@@ -694,6 +728,7 @@ class ConversationResolver:
         thread_id: str,
         *,
         requester_id: str | None = None,
+        include_cross_room_forks: bool = True,
     ) -> ThreadHistoryResult:
         """Fetch complete thread history, and the parents it forks from, from the conversation projection."""
         return await self._with_fork_prefix(
@@ -701,6 +736,7 @@ class ConversationResolver:
             thread_id,
             mode=ThreadReadMode.STRICT,
             requester_id=requester_id,
+            include_cross_room_forks=include_cross_room_forks,
         )
 
     async def consecutive_agent_messages(self, room_id: str, thread_id: str | None, *, limit: int) -> int:

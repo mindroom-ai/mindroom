@@ -15,7 +15,7 @@ from mindroom.authorization import ResponderCandidatePermissions
 from mindroom.bot_runtime_view import BotRuntimeState
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.constants import ATTACHMENT_IDS_KEY, ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY
+from mindroom.constants import ATTACHMENT_IDS_KEY, FORK_CONTENT_KEY, ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY
 from mindroom.conversation_resolver import MessageContext
 from mindroom.dispatch_handoff import PreparedIngress, prepare_media_ingress
 from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND
@@ -28,7 +28,8 @@ from mindroom.router.relay import execute_router_relay
 from mindroom.routing_judgment import ResponderSelection
 from mindroom.teams.formation import TeamResolution
 from mindroom.thread_utils import AgentResponseDecision
-from mindroom.turn_record import TurnRecord
+from mindroom.turn_policy import TurnPolicy
+from mindroom.turn_record import SourceDisposition, TurnRecord
 from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.turns.dispatch import TurnDispatcher, _PreparedTextDispatch
 from tests.access_schema_support import with_current_room_member_access
@@ -43,12 +44,14 @@ from tests.bot_helpers import (
     make_test_agent_bot,
 )
 from tests.identity_helpers import entity_ids
+from tests.matrix_state_helpers import make_room_get_state_mock
 from tests.runtime_fakes import ready_runtime
 from tests.runtime_fixture_helpers import make_matrix_client_mock, runtime_paths_for
 from tests.support.common import TEST_PASSWORD
 from tests.support.turn_deps import install_runtime_journal_support
 from tests.support.turn_inputs import drain_coalescing
-from tests.support.turn_mocks import install_generate_response_mock, install_send_response_mock
+from tests.support.turn_mocks import install_generate_response_mock, install_send_response_mock, make_visible_message
+from tests.threading_helpers import seed_thread_history
 from tests.turn_dispatch_helpers import make_test_turn
 
 if TYPE_CHECKING:
@@ -124,6 +127,95 @@ def _router_room(router_id: str) -> nio.MatrixRoom:
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["judge", "suggest", "single", "thread-candidate", "fixed"])
+async def test_router_refreshes_deferred_fork_only_for_ai_selection(tmp_path: Path, mode: str) -> None:
+    """AI sees authorized history before current sources; deterministic selection never authorizes the fork."""
+    config = _config(tmp_path, "general", "calculator", "research")
+    paths = runtime_paths_for(config)
+    ids = entity_ids(config, paths)
+    owner = _owner_user()
+    bot = make_test_agent_bot(owner, config=config, runtime_paths=paths)
+    client = make_matrix_client_mock(user_id=owner.user_id)
+    bot.client = client
+    sender = "@user:localhost"
+    room = _matrix_room(
+        "!test:localhost",
+        owner.user_id,
+        user_ids=(owner.user_id, sender, *(i.full_id for i in ids.values())),
+    )
+    source = _matrix_room("!source:localhost", owner.user_id, user_ids=(owner.user_id, sender))
+    client.rooms = {r.room_id: r for r in (room, source)}
+    client.room_get_state = make_room_get_state_mock(client)
+    client.room_send.return_value = _room_send_response("$route")
+    await seed_thread_history(
+        bot,
+        room_id=source.room_id,
+        thread_id="$parent",
+        messages=[make_visible_message(sender=sender, body="cross-room parent", event_id="$parent")],
+    )
+    local_history = [
+        make_visible_message(
+            sender=sender,
+            event_id="$fork",
+            body="fork",
+            content={
+                FORK_CONTENT_KEY: {"room_id": source.room_id, "thread_id": "$parent", "event_id": "$parent"},
+            },
+        ),
+    ]
+    if mode in {"judge", "thread-candidate"}:
+        local_history.extend(
+            make_visible_message(sender=ids[name].full_id, body="earlier answer") for name in ("general", "calculator")
+        )
+    local_history.append(make_visible_message(sender=sender, event_id="$current", body="go on"))
+    await seed_thread_history(bot, room_id=room.room_id, thread_id="$fork", messages=local_history)
+    event = PreparedIngress(sender, "$current", "go on", {"content": {"msgtype": "m.text", "body": "go on"}})
+    deps = bot._turn_dispatcher.deps
+    context = await deps.resolver.extract_dispatch_context(room, event, thread_id="$fork", requester_id=sender)
+    client.room_get_state.assert_not_awaited()
+    candidates = [ids["general"]]
+    if mode != "single":
+        candidates.append(ids["calculator" if mode == "judge" else "research"])
+    turn = TurnRecord.create(
+        [event.event_id],
+        source_event_prompts={event.event_id: event.body},
+        source_dispositions={event.event_id: SourceDisposition.GOAL_USAGE} if mode == "fixed" else None,
+    )
+
+    with (
+        patch.object(TurnPolicy, "responder_candidates_for_room", AsyncMock(return_value=candidates)),
+        patch(
+            "mindroom.router.relay.judge_thread_responder",
+            AsyncMock(return_value=ResponderSelection("general")),
+        ) as judge,
+        patch(
+            "mindroom.router.relay.suggest_responder_for_message",
+            AsyncMock(return_value=ResponderSelection("general")),
+        ) as suggest,
+    ):
+        await execute_router_relay(
+            deps,
+            room,
+            event,
+            context.thread_history,
+            thread_id="$fork",
+            requester_user_id=sender,
+            restrictions=TurnRestrictions(),
+            requires_model_history_refresh=mode == "suggest" and context.requires_model_history_refresh,
+            handled_turn=turn,
+        )
+
+    assert judge.await_count == (mode == "judge")
+    assert suggest.await_count == (mode == "suggest")
+    if mode in {"judge", "suggest"}:
+        assert [call.args[0] for call in client.room_get_state.await_args_list] == [source.room_id, room.room_id]
+        ai_history = judge.await_args.args[5] if mode == "judge" else suggest.await_args.args[4]
+        assert [message.event_id for message in ai_history] == ["$parent", *(m.event_id for m in local_history[:-1])]
+    else:
+        client.room_get_state.assert_not_awaited()
+
+
 class TestAgentBot(AgentBotTestBase):
     """Bot behavior tests moved verbatim from tests/test_multi_agent_bot.py."""
 
@@ -188,6 +280,7 @@ class TestAgentBot(AgentBotTestBase):
             message="[Attached image]",
             requester_user_id="@user:localhost",
             command_event_ids=frozenset(),
+            requires_model_history_refresh=False,
             extra_content={"com.mindroom.original_sender": "@user:localhost"},
             media_events=[event],
             handled_turn=ANY,

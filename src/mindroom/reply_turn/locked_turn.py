@@ -481,6 +481,9 @@ class LockedTurns:
             )
             return replace(request, requires_model_history_refresh=True)
         if refreshed_history is None:
+            if request.requires_model_history_refresh:
+                msg = "Required model history could not be refreshed after acquiring the lifecycle lock"
+                raise RuntimeError(msg)
             return request
         if exclude_event_id is not None:
             filtered_history = [message for message in refreshed_history if message.event_id != exclude_event_id]

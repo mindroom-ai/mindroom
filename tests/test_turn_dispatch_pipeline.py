@@ -61,6 +61,7 @@ from mindroom.matrix_content_keys import STREAM_STATUS_ERROR, STREAM_STATUS_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnMode, MidTurnOutcome, QueuedMessage
 from mindroom.reply_turn.locked_turn import LockedTurns
+from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_payload_preparation import DispatchPayloadInputs, ResponsePayloadPreparer
 from mindroom.response_runner import ResponseRunner
 from mindroom.response_sources import Owned, ResponseSources
@@ -91,6 +92,7 @@ from tests.bot_helpers import (
 )
 from tests.identity_helpers import entity_ids
 from tests.journal_membership_helpers import admit_room_membership
+from tests.matrix_state_helpers import room_state_from_room
 from tests.response_runner_helpers import streamed_answer
 from tests.room_settings_helpers import set_room_thread_mode_override
 from tests.runtime_fixture_helpers import runtime_paths_for
@@ -114,7 +116,6 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Iterator, Sequence
     from pathlib import Path
 
-    from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_lifecycle import QueuedHumanNoticeReservation, _Conversation
     from mindroom.response_runner import _LockedTurn
     from mindroom.turn_restrictions import TurnRestrictions
@@ -401,6 +402,7 @@ class TestAgentBot(AgentBotTestBase):
             exclude_event_id: str | None = None,
         ) -> ResponseRequest:
             del exclude_event_id
+            assert request.requires_model_history_refresh
             return replace(
                 request,
                 thread_history=ThreadHistoryResult(full_history, is_full_history=True),
@@ -481,6 +483,86 @@ class TestAgentBot(AgentBotTestBase):
         assert list(delivered_turn.request.thread_history) == full_history
         assert delivered_turn.request.attachment_ids == ("att_older",)
         assert call_order == ["action", "payload", "generate"]
+
+    @pytest.mark.asyncio
+    async def test_cross_room_fork_authorizes_model_history_after_placeholder(
+        self,
+        mock_agent_user: AgentMatrixUser,
+        tmp_path: Path,
+    ) -> None:
+        """The first authoritative state read follows the visible acknowledgement, not dispatch planning."""
+        config = self._config_for_storage(tmp_path)
+        bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
+        client = _make_matrix_client_mock()
+        bot.client = client
+        unique_room_send_responses(client)
+        sender = "@user:localhost"
+        agent = bot.matrix_id.full_id
+        room = _matrix_room("!test:localhost", agent, user_ids=(agent, sender))
+        parent_room = _matrix_room("!source:localhost", agent, user_ids=(agent, sender))
+        client.user_id = agent
+        client.rooms = {r.room_id: r for r in (room, parent_room)}
+        await seed_thread_history(
+            bot,
+            room_id=parent_room.room_id,
+            thread_id="$parent",
+            messages=[_visible_message(sender=sender, body="parent", event_id="$parent")],
+        )
+        await seed_thread_history(
+            bot,
+            room_id=room.room_id,
+            thread_id="$fork",
+            messages=[
+                _visible_message(
+                    sender=sender,
+                    body="fork",
+                    event_id="$fork",
+                    content={
+                        FORK_CONTENT_KEY: {
+                            "room_id": parent_room.room_id,
+                            "thread_id": "$parent",
+                            "event_id": "$parent",
+                        },
+                    },
+                ),
+            ],
+        )
+
+        placeholder_seen: list[bool] = []
+
+        def read_state(room_id: str) -> nio.RoomGetStateResponse:
+            placeholder_seen.append(
+                any(call.kwargs["content"]["body"] == "Thinking..." for call in client.room_send.await_args_list),
+            )
+            return room_state_from_room(client.rooms[room_id])
+
+        client.room_get_state = AsyncMock(side_effect=read_state)
+        event = nio.RoomMessageText.from_dict(
+            {
+                "type": "m.room.message",
+                "sender": sender,
+                "event_id": "$followup",
+                "origin_server_ts": 1000,
+                "content": {
+                    "msgtype": "m.text",
+                    "body": "go on",
+                    "m.mentions": {"user_ids": [agent]},
+                    "m.relates_to": {"rel_type": "m.thread", "event_id": "$fork"},
+                },
+            },
+        )
+        with patch.object(ResponseRunner, "_generate_and_settle", new_callable=AsyncMock) as generate:
+            await dispatch_test_turn(bot._turn_dispatcher, room, event, sender)
+            await drain_coalescing(bot)
+
+        assert placeholder_seen == [True, True]
+        generate.assert_awaited_once()
+        request = generate.await_args.args[0].request
+        assert [(m.room_id, m.event_id) for m in request.thread_history] == [
+            (parent_room.room_id, "$parent"),
+            (None, "$fork"),
+        ]
+        assert not request.requires_model_history_refresh
 
     @pytest.mark.asyncio
     async def test_dispatch_text_message_skip_path_does_not_hydrate_full_history_before_planning(
@@ -785,6 +867,7 @@ class TestAgentBot(AgentBotTestBase):
             requester_user_id: str,
             restrictions: TurnRestrictions,
             command_event_ids: frozenset[str],
+            requires_model_history_refresh: bool,
             extra_content: dict[str, Any] | None = None,
             media_events: list[object] | None = None,
             handled_turn: TurnRecord | None = None,
@@ -796,6 +879,7 @@ class TestAgentBot(AgentBotTestBase):
             assert requester_user_id == "@user:localhost"
             assert not restrictions.is_restricted
             assert not command_event_ids
+            assert not requires_model_history_refresh
             assert extra_content is None
             assert media_events is None
             assert handled_turn is not None
@@ -3174,8 +3258,6 @@ class TestAgentBot(AgentBotTestBase):
 @pytest.mark.asyncio
 async def test_cross_room_fork_routing_uses_target_room_participation(tmp_path: Path) -> None:
     """Cross-room forks ignore source-room humans and source-only agents when routing in the target room."""
-    from mindroom.reply_turn.request import ResponseRequest  # noqa: PLC0415
-
     config = _runtime_bound_config(
         Config(
             agents={
@@ -3307,6 +3389,36 @@ async def test_cross_room_fork_routing_uses_target_room_participation(tmp_path: 
     runner.deps.resolver.fetch_thread_history = AsyncMock(side_effect=RuntimeError("homeserver down"))
     with pytest.raises(RuntimeError, match="homeserver down"):
         await runner.locked.refresh_model_history(request)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["no-history", "read-error"])
+async def test_required_model_history_refresh_never_falls_back_to_local_snapshot(
+    mock_agent_user: AgentMatrixUser,
+    tmp_path: Path,
+    failure: str,
+) -> None:
+    """Neither a missing target nor a failed strict read can satisfy a deferred refresh."""
+    config = _runtime_bound_config(Config(agents={"general": AgentConfig(display_name="General")}), tmp_path)
+    bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    target = MessageTarget.resolve("!test:localhost", "$fork" if failure == "read-error" else None, "$event")
+    request = ResponseRequest(
+        thread_history=[_visible_message(sender="@user:localhost", body="only the local root", event_id="$fork")],
+        prompt="go on",
+        response_envelope=_hook_envelope(body="go on", source_event_id="$event", target=target),
+        sources=ResponseSources(pending_event_ids=("$event",), logical_source_event_ids=("$event",)),
+        requires_model_history_refresh=True,
+    )
+    read = AsyncMock(side_effect=ConversationReadError("strict read failed"))
+    with patch.object(ConversationResolver, "fetch_thread_history", read):
+        if failure == "read-error":
+            with pytest.raises(ConversationReadError, match="strict read failed"):
+                await runner.locked.refresh_model_history(request)
+        else:
+            with pytest.raises(RuntimeError, match="Required model history"):
+                await runner.locked.refresh_model_history(request)
+            read.assert_not_awaited()
 
 
 @pytest.mark.asyncio

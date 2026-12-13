@@ -634,6 +634,16 @@ class TurnIngress:
             or not facts.origin.may_answer_interactive_prompt
         ):
             return 0.0
+        mention_context = await self.deps.resolver.extract_mention_context(room, event, thread_id=key.thread_id)
+        if (
+            self.deps.turn_policy.may_use_adaptive_participation_before_history(
+                context=mention_context,
+                room=room,
+                requester_user_id=facts.lane_requester_id,
+            )
+            is None
+        ):
+            return 0.0
         context = await self.deps.resolver.extract_dispatch_context(
             room,
             event,
