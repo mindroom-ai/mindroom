@@ -154,6 +154,7 @@ async def _session_storage(store: Path) -> AsyncIterator[None]:
     from mindroom._headless_config import isolate_session_storage  # noqa: PLC0415
     from mindroom.providers.live_sessions import temporary_storage_live_sessions  # noqa: PLC0415
     from mindroom.runtime_env_policy import CONTROL_STATE_PATH_ENV  # noqa: PLC0415
+    from mindroom.tool_system.tool_calls import aclose_tool_call_logs  # noqa: PLC0415
 
     if store.is_symlink():
         msg = "Headless session store must not be a symbolic link."
@@ -166,10 +167,14 @@ async def _session_storage(store: Path) -> AsyncIterator[None]:
             async with temporary_storage_live_sessions(store):
                 yield
     finally:
-        if previous is None:
-            os.environ.pop(CONTROL_STATE_PATH_ENV, None)
-        else:
-            os.environ[CONTROL_STATE_PATH_ENV] = previous
+        try:
+            # This turn owns the store under the session lock or in a private temporary directory.
+            await aclose_tool_call_logs(store)
+        finally:
+            if previous is None:
+                os.environ.pop(CONTROL_STATE_PATH_ENV, None)
+            else:
+                os.environ[CONTROL_STATE_PATH_ENV] = previous
 
 
 def _result_fields(result: HeadlessResult) -> Run:

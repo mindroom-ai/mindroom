@@ -128,6 +128,7 @@ from mindroom.tool_system.plugins import (
     validate_memory_plugins,
 )
 from mindroom.tool_system.skills import clear_skill_cache, default_skill_roots, get_skill_snapshot
+from mindroom.tool_system.tool_calls import aclose_tool_call_logs
 from mindroom.turn_restrictions import DENY_ALL
 from mindroom.workers.runtime import (
     bind_worker_launch_config_source,
@@ -2534,7 +2535,10 @@ async def main(
             api_socket_holder=api_socket_holder,
         )
     finally:
-        release_file_lock(runtime_lock)
+        try:
+            await aclose_tool_call_logs(runtime_paths.storage_root)
+        finally:
+            release_file_lock(runtime_lock)
 
 
 async def _run_runtime(  # noqa: C901, PLR0915

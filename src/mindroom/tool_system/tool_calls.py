@@ -2,29 +2,40 @@
 
 from __future__ import annotations
 
+import atexit
+import contextvars
 import json
 import logging
 import math
+import os
 import traceback
+from collections import defaultdict
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from logging.handlers import RotatingFileHandler
-from threading import Lock
-from typing import TYPE_CHECKING, Literal, TypedDict, cast
+from logging.handlers import QueueHandler, RotatingFileHandler
+from pathlib import Path
+from queue import SimpleQueue
+from threading import Event, RLock, Thread
+from typing import TYPE_CHECKING, Literal, TypedDict, cast, override
+from weakref import ref
 
-from mindroom.constants import tracking_dir
+import structlog
+
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_data, redact_sensitive_text
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from pathlib import Path
+    from io import TextIOWrapper
 
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
     from mindroom.constants import RuntimePaths
 
 __all__ = [
     "ToolCallTiming",
+    "aclose_tool_call_logs",
     "record_tool_failure",
     "record_tool_success",
     "sanitize_failure_text",
@@ -32,6 +43,7 @@ __all__ = [
 ]
 
 logger = get_logger(__name__)
+_stdlib_logger = logging.getLogger(__name__)
 
 _TRUNCATED = "... [truncated]"
 _MAX_STRING_LENGTH = 2048
@@ -40,8 +52,7 @@ _MAX_COLLECTION_ITEMS = 25
 _MAX_REDACTION_DEPTH = 6
 _TOOL_CALL_LOG_MAX_BYTES = 10 * 1024 * 1024
 _TOOL_CALL_LOG_BACKUPS = 5
-_TOOL_CALL_LOGGERS: dict[Path, logging.Logger] = {}
-_TOOL_CALL_LOGGER_LOCK = Lock()
+_MAX_QUEUED_TOOL_CALL_RECORDS = 10_000
 
 type _JsonValue = None | bool | int | float | str | list["_JsonValue"] | dict[str, "_JsonValue"]
 
@@ -321,34 +332,276 @@ def _origin_record_fields(origin: BackgroundScriptToolOrigin | None) -> dict[str
     }
 
 
-def _tool_call_log_path(runtime_paths: RuntimePaths) -> Path:
-    return tracking_dir(runtime_paths) / "tool_calls.jsonl"
+@dataclass(frozen=True, slots=True)
+class _LogItem:
+    path: Path
+    line: str
 
 
-def _tool_call_logger(path: Path) -> logging.Logger:
-    with _TOOL_CALL_LOGGER_LOCK:
-        cached = _TOOL_CALL_LOGGERS.get(path)
-        if cached is not None:
-            return cached
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tool_call_logger = logging.getLogger(f"mindroom.tool_calls.{path}")
-        tool_call_logger.handlers.clear()
-        tool_call_logger.setLevel(logging.INFO)
-        tool_call_logger.propagate = False
-        handler = RotatingFileHandler(
-            path,
-            maxBytes=_TOOL_CALL_LOG_MAX_BYTES,
-            backupCount=_TOOL_CALL_LOG_BACKUPS,
-            encoding="utf-8",
-        )
-        handler.setFormatter(logging.Formatter("%(message)s"))
-        tool_call_logger.addHandler(handler)
-        _TOOL_CALL_LOGGERS[path] = tool_call_logger
-        return tool_call_logger
+@dataclass(frozen=True, slots=True)
+class _DrainItem:
+    close_path: Path | None
+    done: Event
+
+
+@dataclass(frozen=True, slots=True)
+class _StopItem:
+    pass
+
+
+class _RotatingLogFile(RotatingFileHandler):
+    """A lazy rotating file owned by the writer, not the process-wide logging configuration."""
+
+    def __init__(self, path: Path) -> None:
+        # Even unattached handlers are registered by logging.Handler. Remove this one before dictConfig can close it.
+        with logging._lock:  # ty: ignore[missing-attribute]
+            super().__init__(
+                path,
+                maxBytes=_TOOL_CALL_LOG_MAX_BYTES,
+                backupCount=_TOOL_CALL_LOG_BACKUPS,
+                encoding="utf-8",
+                delay=True,
+            )
+            logging._removeHandlerRef(ref(self))  # ty: ignore[missing-attribute]
+        self.setFormatter(logging.Formatter("%(message)s"))
+
+    def _open(self) -> TextIOWrapper:
+        Path(self.baseFilename).parent.mkdir(parents=True, exist_ok=True)
+        return super()._open()
+
+    @override
+    def handleError(self, record: logging.LogRecord) -> None:
+        """Propagate the write failure to the writer without touching stderr."""
+        raise  # noqa: PLE0704 - called from logging's exception handlers
+
+
+type _DropNotice = tuple[Path, int]
+type _WriteFailure = tuple[Path, str, int]
+type _Notices = tuple[_DropNotice | None, _WriteFailure | None]
+
+
+def _main_log_is_queued() -> bool:
+    """Check that structlog can hand records to queues without writing to a stream on the caller."""
+    if not isinstance(structlog.get_config()["logger_factory"], structlog.stdlib.LoggerFactory):
+        return False
+    if not _stdlib_logger.isEnabledFor(logging.WARNING):
+        return False
+    handlers: list[logging.Handler] = []
+    current: logging.Logger | None = _stdlib_logger
+    while current is not None:
+        handlers.extend(h for h in current.handlers if h.level <= logging.WARNING)
+        current = current.parent if current.propagate else None
+    return bool(handlers) and all(isinstance(h, QueueHandler) and isinstance(h.queue, SimpleQueue) for h in handlers)
+
+
+def _report_notices(dropped: _DropNotice | None, write_failure: _WriteFailure | None) -> None:
+    if dropped is not None:
+        path, count = dropped
+        with suppress(Exception):
+            contextvars.Context().run(
+                logger.warning,
+                "Tool call log dropped records while its writes were stalled",
+                first_dropped_path=str(path),
+                dropped_records=count,
+            )
+    if write_failure is not None:
+        path, error, count = write_failure
+        with suppress(Exception):
+            contextvars.Context().run(
+                logger.warning,
+                "Tool call log dropped records due to write errors",
+                first_failed_path=str(path),
+                first_error=error,
+                dropped_records=count,
+            )
+
+
+class _ToolCallLogWriter:
+    """One process-wide writer; callers enqueue without waiting on filesystem I/O."""
+
+    def __init__(self) -> None:
+        self._queue = SimpleQueue[_LogItem | _DrainItem | _StopItem]()
+        self._lock = RLock()
+        self._thread: Thread | None = None
+        self._atexit_registered = False
+        self._exiting = False
+        self._pending_records = 0
+        self._pending_by_path: defaultdict[Path, int] = defaultdict(int)
+        self._dropping = False
+        self._dropped_records = 0
+        self._first_dropped_path: Path | None = None
+        self._handlers: dict[Path, _RotatingLogFile] = {}
+        self._failed_writes = 0
+        self._first_write_failure: tuple[Path, str] | None = None
+        self._write_failure_reported = False
+
+    def append(self, path: Path, line: str) -> None:
+        """Accept a line or drop it until the backlog has completely caught up."""
+        with self._lock:
+            if self._exiting:
+                return
+            notices = self._take_notices()
+            if self._dropping or self._pending_records >= _MAX_QUEUED_TOOL_CALL_RECORDS:
+                self._dropping = True
+                self._dropped_records += 1
+                if self._first_dropped_path is None:
+                    self._first_dropped_path = path
+            else:
+                if self._thread is None:
+                    thread = Thread(target=self._run, name="mindroom-tool-call-log-writer", daemon=True)
+                    thread.start()
+                    self._thread = thread
+                    if not self._atexit_registered:
+                        atexit.register(self._close_at_exit)
+                        self._atexit_registered = True
+                self._pending_records += 1
+                self._pending_by_path[path] += 1
+                self._queue.put(_LogItem(path, line))
+        _report_notices(*notices)
+
+    def _take_notices(self) -> _Notices:
+        # Caller holds the lock. Keep notices until we can report without calling a synchronous sink.
+        has_dropped = not self._pending_records and self._dropped_records > 0
+        has_write_failure = self._first_write_failure is not None and not self._write_failure_reported
+        if not has_dropped and not has_write_failure:
+            return None, None
+        if not _main_log_is_queued():
+            return None, None
+        dropped = None
+        if has_dropped and self._first_dropped_path is not None:
+            dropped = (self._first_dropped_path, self._dropped_records)
+            self._dropped_records = 0
+            self._first_dropped_path = None
+        write_failure = None
+        if has_write_failure and self._first_write_failure is not None:
+            write_failure = (*self._first_write_failure, self._failed_writes)
+            self._first_write_failure = None
+            self._failed_writes = 0
+            self._write_failure_reported = True
+        return dropped, write_failure
+
+    def _close_handlers(self, path: Path | None) -> None:
+        with self._lock:
+            handlers = list(self._handlers.values()) if path is None else [self._handlers.pop(path, None)]
+            if path is None:
+                self._handlers.clear()
+        for handler in handlers:
+            if handler is not None:
+                with suppress(Exception):
+                    handler.close()
+
+    def _write(self, item: _LogItem) -> None:
+        try:
+            handler = self._handlers.get(item.path)
+            if handler is None:
+                handler = _RotatingLogFile(item.path)
+                with self._lock:
+                    self._handlers[item.path] = handler
+            handler.emit(logging.makeLogRecord({"msg": item.line, "levelno": logging.INFO, "levelname": "INFO"}))
+        except Exception as error:
+            with self._lock:
+                if self._write_failure_reported:
+                    return
+                self._failed_writes += 1
+                if self._first_write_failure is None:
+                    self._first_write_failure = (item.path, _safe_error_message(error))
+
+    def _run(self) -> None:
+        try:
+            while not isinstance(item := self._queue.get(), _StopItem):
+                try:
+                    if isinstance(item, _LogItem):
+                        self._write(item)
+                    elif item.close_path is not None:
+                        self._close_handlers(item.close_path)
+                finally:
+                    if isinstance(item, _LogItem):
+                        with self._lock:
+                            self._pending_records -= 1
+                            self._pending_by_path[item.path] -= 1
+                            if not self._pending_by_path[item.path]:
+                                del self._pending_by_path[item.path]
+                            if not self._pending_records:
+                                self._dropping = False
+                    else:
+                        item.done.set()
+        finally:
+            self._close_handlers(None)
+            with self._lock:
+                while not self._queue.empty():
+                    if isinstance(item := self._queue.get_nowait(), _DrainItem):
+                        item.done.set()
+                self._pending_records = 0
+                self._pending_by_path.clear()
+                self._dropping = False
+                self._thread = None
+
+    def sync(self, item: _DrainItem | _StopItem) -> _Notices:
+        """Wait for the requested drain or full stop, returning notices outside the writer thread."""
+        with self._lock:
+            path = item.close_path if isinstance(item, _DrainItem) else None
+            if path is not None and path not in self._pending_by_path and path not in self._handlers:
+                return self._take_notices()
+            thread = self._thread
+            if thread is not None:
+                self._queue.put(item)
+        if thread is not None:
+            if isinstance(item, _DrainItem):
+                item.done.wait()
+            else:
+                thread.join()
+        with self._lock:
+            if isinstance(item, _StopItem):
+                if self._exiting:
+                    return None, None
+                if self._thread is None:
+                    atexit.unregister(self._close_at_exit)
+                    self._atexit_registered = False
+                    self._dropped_records = 0
+                    self._first_dropped_path = None
+                    self._failed_writes = 0
+                    self._first_write_failure = None
+                    self._write_failure_reported = False
+            return self._take_notices()
+
+    def _close_at_exit(self) -> None:
+        with self._lock:
+            self._exiting = True
+        self.sync(_StopItem())
+
+
+_TOOL_CALL_WRITER = _ToolCallLogWriter()
+
+
+def _reset_tool_call_writer_after_fork() -> None:
+    """Discard inherited writer thread state in a forked child."""
+    global _TOOL_CALL_WRITER
+    atexit.unregister(_TOOL_CALL_WRITER._close_at_exit)
+    _TOOL_CALL_WRITER = _ToolCallLogWriter()
+
+
+if os.name == "posix":
+    os.register_at_fork(after_in_child=_reset_tool_call_writer_after_fork)
+
+
+def _tool_call_log_path(storage_root: Path) -> Path:
+    return storage_root / "tracking" / "tool_calls.jsonl"
+
+
+async def aclose_tool_call_logs(storage_root: Path) -> None:
+    """Drain and close a storage root's tool-call log, even on cancellation."""
+    await run_blocking_until_complete(_close_tool_call_logs, storage_root)
+
+
+def _close_tool_call_logs(storage_root: Path | None = None) -> None:
+    """Close one root's file, or stop the shared writer for test isolation."""
+    item = _StopItem() if storage_root is None else _DrainItem(_tool_call_log_path(storage_root.resolve()), Event())
+    _report_notices(*_TOOL_CALL_WRITER.sync(item))
 
 
 def _append_tool_call_record(record: _ToolCallRecord, runtime_paths: RuntimePaths) -> None:
-    _tool_call_logger(_tool_call_log_path(runtime_paths)).info(
+    _TOOL_CALL_WRITER.append(
+        _tool_call_log_path(runtime_paths.storage_root),
         json.dumps(record.as_dict(), sort_keys=True, allow_nan=False),
     )
 

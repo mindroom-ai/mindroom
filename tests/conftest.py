@@ -428,6 +428,14 @@ def _isolate_structlog_configuration(
 
 
 @pytest.fixture(autouse=True)
+def _close_tool_call_logs() -> Generator[None]:
+    """Drain and stop tool-call writer threads left by the test."""
+    yield
+    if (tool_calls := _loaded_module_for_isolation("mindroom.tool_system.tool_calls")) is not None:
+        tool_calls._close_tool_call_logs()
+
+
+@pytest.fixture(autouse=True)
 def _isolate_desktop_home(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
     """Keep desktop helpers and their subprocesses away from the developer's extension install.
 

@@ -21,7 +21,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.usage.turn import with_prior_usage
 from tests.judgment_helpers import install_judgment_post
-from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.runtime_fixture_helpers import flush_tool_call_logs, test_runtime_paths
 from tests.support.plugins import publish_hook_plugin
 from tests.support.turn_mocks import completed_ai_response_mock, completing, install_model_providers
 
@@ -4351,6 +4351,7 @@ class TestTeamCompletion:
         assert "requester_id" not in request_log_contexts[0]
         assert request_log_contexts[0]["correlation_id"] == correlation_id
         assert request_log_contexts[0]["full_prompt"] == "Build it"
+        flush_tool_call_logs()
         records = _read_jsonl(_tool_calls_path(runtime_paths))
         assert records[0]["correlation_id"] == correlation_id
         assert records[0]["reply_to_event_id"] is None

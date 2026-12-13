@@ -77,6 +77,7 @@ from tests.agent_activity.helpers import recording
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
+    flush_tool_call_logs,
     make_conversation_reader_mock,
     make_relation_lookup,
     runtime_paths_for,
@@ -1194,9 +1195,10 @@ async def test_script_broker_records_background_origin_and_durable_request_prove
     receipt = await _call_through_gateway(broker, _request(call_id="audited-call"), token)
 
     assert receipt.state is ScriptCallState.COMPLETED
+    runtime_paths = _runtime_paths(tmp_path)
+    flush_tool_call_logs()
     [record] = [
-        json.loads(line)
-        for line in (tracking_dir(_runtime_paths(tmp_path)) / "tool_calls.jsonl").read_text().splitlines()
+        json.loads(line) for line in (tracking_dir(runtime_paths) / "tool_calls.jsonl").read_text().splitlines()
     ]
     assert record["origin"] == "background_script"
     assert record["run_id"] == "run-1"

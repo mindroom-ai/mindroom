@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 from collections.abc import MutableMapping
 from dataclasses import dataclass, field
+from threading import Event
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 from unittest.mock import DEFAULT, AsyncMock, MagicMock
@@ -16,6 +17,7 @@ from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.event_journal.models import ConversationPage
 from mindroom.matrix.relation_lookup import RelationLookup
+from mindroom.tool_system import tool_calls
 from tests.identity_helpers import persist_entity_accounts
 
 if TYPE_CHECKING:
@@ -260,6 +262,11 @@ def test_runtime_paths(tmp_root: Path) -> RuntimePaths:
 
 
 test_runtime_paths.__dict__["__test__"] = False
+
+
+def flush_tool_call_logs() -> None:
+    """Drain queued tool calls without closing their files."""
+    tool_calls._report_notices(*tool_calls._TOOL_CALL_WRITER.sync(tool_calls._DrainItem(None, Event())))
 
 
 def bind_runtime_paths(
