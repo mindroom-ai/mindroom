@@ -6135,6 +6135,19 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.matrix.provisioning_desktop_shares"
+depends_on = [
+    "mindroom.constants",
+    "mindroom.desktop.configuration",
+    "mindroom.logging_config",
+    "mindroom.matrix.provisioning",
+    "mindroom.matrix.provisioning_env",
+    "mindroom.matrix_identifiers",
+    "mindroom.matrix_openid",
+]
+visibility = ["mindroom.orchestrator"]
+
+[[modules]]
 path = "mindroom.matrix.provisioning_heartbeat"
 depends_on = [
     "mindroom.matrix.provisioning",
@@ -6444,6 +6457,7 @@ depends_on = [
     "mindroom.event_journal.opening",
     "mindroom.integrations",
     "mindroom.knowledge.watch",
+    "mindroom.matrix.provisioning_desktop_shares",
     "mindroom.matrix.provisioning_heartbeat",
     "mindroom.matrix.room_cleanup",
     "mindroom.matrix.users",

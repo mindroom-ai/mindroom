@@ -1,0 +1,150 @@
+"""Publish short-lived Desktop pairing discovery from the current authenticated fleet."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+from contextlib import suppress
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+from urllib.parse import quote
+
+import httpx
+
+from mindroom.constants import DEFAULT_MATRIX_HOMESERVER
+from mindroom.desktop.configuration import (
+    desktop_pairing_error,
+    public_desktop_pairing_requesters,
+    uses_public_desktop_pairing,
+)
+from mindroom.logging_config import get_logger
+from mindroom.matrix.provisioning import local_client_credentials_rejected
+from mindroom.matrix.provisioning_env import (
+    local_client_headers,
+    local_provisioning_client_credentials_from_env,
+    provisioning_url_from_env,
+)
+from mindroom.matrix_identifiers import agent_username_localpart
+from mindroom.matrix_openid import MatrixOpenIDToken
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
+    from mindroom.bot import AgentBot
+    from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
+
+__all__ = ["run_desktop_pairing_share_publication"]
+
+logger = get_logger(__name__)
+_REFRESH_SECONDS = 120
+_SHARE_PATH = "/v1/local-mindroom/desktop-pairing-shares"
+_SHARE_AUDIENCE = f"{DEFAULT_MATRIX_HOMESERVER}/local-mindroom/desktop-pairing-shares"
+_PUBLIC_MATRIX_DOMAIN = DEFAULT_MATRIX_HOMESERVER.removeprefix("https://")
+
+
+@dataclass(frozen=True)
+class _AgentShare:
+    user_id: str
+    access_token: str = field(repr=False)
+    recipients: tuple[str, ...]
+
+
+def _share_snapshot(config: Config | None, bots: Mapping[str, AgentBot], paths: RuntimePaths) -> list[_AgentShare]:
+    shares = []
+    if config is None:
+        return shares
+    for name, agent in config.agents.items():
+        if not agent.desktop_pairing_users or not re.fullmatch(r"[a-z0-9_]{1,128}", name):
+            continue
+        bot = bots.get(name)
+        if bot is None or not bot.running or not bot.first_sync_complete or (client := bot.client) is None:
+            continue
+        expected_id = f"@{agent_username_localpart(name, paths)}:{_PUBLIC_MATRIX_DOMAIN}"
+        if client.user_id != expected_id or not client.access_token or desktop_pairing_error(config, name) is not None:
+            continue
+        requesters = public_desktop_pairing_requesters(config, name, paths)
+        if requesters and len(requesters) > 1:
+            shares.append(_AgentShare(expected_id, client.access_token, requesters[1:]))
+    return shares
+
+
+async def _mint_agent_proof(client: httpx.AsyncClient, share: _AgentShare) -> str:
+    user_path = quote(share.user_id, safe="")
+    response = await client.post(
+        f"{DEFAULT_MATRIX_HOMESERVER}/_matrix/client/v3/user/{user_path}/openid/request_token",
+        headers={"Authorization": f"Bearer {share.access_token}"},
+        json={"io.mindroom.audience": _SHARE_AUDIENCE},
+    )
+    response.raise_for_status()
+    token = MatrixOpenIDToken.model_validate_json(response.content)
+    if token.matrix_server_name != _PUBLIC_MATRIX_DOMAIN:
+        msg = "Unexpected Matrix server for Desktop pairing proof"
+        raise ValueError(msg)
+    return token.access_token
+
+
+def _publication_headers(paths: RuntimePaths) -> dict[str, str] | None:
+    if not uses_public_desktop_pairing(paths) or provisioning_url_from_env(paths) != DEFAULT_MATRIX_HOMESERVER:
+        return None
+    try:
+        credentials = local_provisioning_client_credentials_from_env(paths)
+    except ValueError:
+        return None  # Startup already diagnoses incomplete pairing credentials.
+    return None if credentials is None else local_client_headers(*credentials)
+
+
+async def run_desktop_pairing_share_publication(
+    paths: RuntimePaths,
+    *,
+    applied_config: Callable[[], Config | None],
+    running_bots: Callable[[], Mapping[str, AgentBot]],
+    changed: asyncio.Event,
+) -> None:
+    """Reconcile on readiness, applied reloads and a lease timer, with one request in flight."""
+    headers = _publication_headers(paths)
+    if headers is None:
+        return
+
+    def snapshot() -> list[_AgentShare]:
+        return _share_snapshot(applied_config(), running_bots(), paths)
+
+    # A lost response might still have installed a snapshot. Try to clear it on removal, too.
+    may_have_published = False
+    while True:
+        changed.clear()
+        shares = snapshot()
+        if shares or may_have_published:
+            try:
+                async with httpx.AsyncClient(timeout=15) as client:
+                    async with asyncio.timeout(10):
+                        projection = [
+                            {
+                                "user_id": share.user_id,
+                                "openid_token": await _mint_agent_proof(client, share),
+                                "recipients": share.recipients,
+                            }
+                            for share in shares
+                        ]
+                    if snapshot() != shares:
+                        continue
+                    may_have_published |= bool(shares)
+                    response = await client.put(
+                        f"{DEFAULT_MATRIX_HOMESERVER}{_SHARE_PATH}",
+                        headers=headers,
+                        json={"shares": projection},
+                    )
+                if local_client_credentials_rejected(response):
+                    logger.warning("Desktop pairing share publication rejected; run `mindroom connect` again.")
+                    return
+                if response.status_code == 204:
+                    may_have_published = bool(shares)
+                elif response.status_code in {404, 405}:
+                    may_have_published = False  # This version of provisioning does not accept snapshots.
+                else:
+                    logger.debug("Desktop pairing share publication rejected", status_code=response.status_code)
+            except (httpx.HTTPError, TimeoutError, ValueError):
+                # Do not log HTTP exception details or validation inputs (which can contain credentials).
+                logger.debug("Desktop pairing share publication failed; will retry")
+        with suppress(TimeoutError):
+            await asyncio.wait_for(changed.wait(), timeout=_REFRESH_SECONDS)
