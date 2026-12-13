@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import random
 import time
+from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import nullcontext
 from datetime import UTC, datetime
@@ -48,6 +49,7 @@ logger = get_logger(__name__)
 # Excludes "cancelled" so cancel-in-progress workflows on new pushes never wake as CI failures or all-green passes.
 _CI_FAIL_CONCLUSIONS = frozenset({"failure", "timed_out", "action_required"})
 _CI_PASS_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
+_BLOCKED_PR_MERGEABILITY = frozenset({"conflicting", "unknown"})
 _ACTIVITY_WEBHOOK_EVENTS = frozenset({"issue_comment", "pull_request_review", "pull_request_review_comment"})
 _CI_WEBHOOK_EVENTS = frozenset({"check_run", "check_suite"})
 _IGNORED_TIMELINE_EVENTS = frozenset(
@@ -77,7 +79,8 @@ _github_pr_http_client = partial(stateless_http_client, timeout=20.0)
 type _JsonDict = dict[str, Any]
 type _FetchFn = Callable[[str, str | None], Awaitable[ghc.GitHubGetResult]]
 type _EventPairs = list[tuple[_JsonDict, str]]
-type _SyncResult = tuple[Literal["open", "closed", "merged"], str | None, _JsonDict, _EventPairs, _JsonDict | None]
+type _SeededCI = tuple[_JsonDict, str | None]
+type _SyncResult = tuple[Literal["open", "closed", "merged"], str | None, _JsonDict, _EventPairs, _SeededCI | None]
 
 
 class _GitHubPRWatchError(ValueError):
@@ -264,7 +267,7 @@ async def seed_github_pr_watch(
             webhook_source_id=webhook_source_id,
         )
         try:
-            pr_state, head_sha, state, _, ci = await _sync_pr(
+            pr_state, head_sha, state, _, seeded_ci = await _sync_pr(
                 source_spec,
                 None,
                 _fetch,
@@ -282,37 +285,46 @@ async def seed_github_pr_watch(
         state=state,
         updated_at=now,
     )
+    ci, note = seeded_ci or (None, None)
     if "ci" in source_spec.events and head_sha is None:
         ci = {"status": "unavailable"}
-    note = _seeded_ci_note(ci) if ci is not None else None
+        note = _seeded_ci_note(ci)
     return _SeededPRState(checkpoint=checkpoint, auth_mode=auth_mode, ci=ci, note=note)
 
 
-def _seeded_ci_note(ci: _JsonDict) -> str | None:
+def _seeded_ci_note(ci: _JsonDict, *, breakdown: str | None = None, mergeability_gate: str | None = None) -> str | None:
     match ci["status"]:
         case "failing":
-            return (
+            note = (
                 "Existing failing Check Runs were seeded as the baseline and will not re-notify; "
                 "inspect ci.failed_checks now."
             )
         case "passing":
-            return (
-                "All observed Check Runs already passed for this head SHA; "
-                "no ci_passing notification will fire for this baseline."
+            summary = (
+                "All observed Check Runs already passed for this head SHA"
+                if breakdown is None
+                else f"Observed Check Runs for this head SHA already completed ({breakdown})"
             )
+            note = f"{summary}; no ci_passing notification will fire for this baseline."
         case "non_passing":
-            return (
+            note = (
                 "Observed Check Runs for this head SHA already completed without all passing (for example cancelled); "
                 "no notification will fire for this baseline."
             )
         case "unavailable":
-            return "PR head SHA was unavailable when seeding, so existing Check Runs were not inspected."
+            note = "PR head SHA was unavailable when seeding, so existing Check Runs were not inspected."
         case "pending" | "none" if ci["truncated"]:
-            return (
+            note = (
                 "GitHub Check Runs or Check Suites extend past the first 3 pages and ci_passing is suppressed "
                 "while truncated."
             )
-    return None
+        case "pending" if mergeability_gate == "conflicting":
+            note = "The PR has merge conflicts; ci_passing is suppressed until the conflicts are resolved."
+        case "pending" if mergeability_gate == "unknown":
+            note = "GitHub is still computing PR mergeability; ci_passing is deferred until mergeability is known."
+        case _:
+            note = None
+    return note
 
 
 def _next_poll_at(
@@ -328,7 +340,7 @@ def _next_poll_at(
     settle_poll_at = state.pop("ci_settle_poll_at", None)
     if source_spec.webhook_source_id is None:
         return now + poll_delay
-    # The completing run's webhook can arrive before the suite is reported completed.
+    # A completing run's webhook can arrive before the suite completes or mergeability clears.
     attempts = state.get("ci_suite_gate_attempts", 0)
     if attempts > 0:
         poll_at = now + min(_MAX_BACKOFF_SECONDS, min_poll * slowdown * (2 ** (attempts - 1)))
@@ -336,7 +348,7 @@ def _next_poll_at(
         poll_at = max(float(settle_poll_at), now + min_poll * slowdown) if slowdown > 1.0 else float(settle_poll_at)
     else:
         return None
-    # Startup catch-up recognizes both kinds of follow-up by this marker.
+    # Startup catch-up recognizes CI follow-ups by this marker.
     state["ci_suite_gate_poll_at"] = poll_at
     return poll_at
 
@@ -554,6 +566,16 @@ class GitHubPRPoller:
         )
 
 
+def _pr_mergeability(payload: Mapping[str, Any]) -> Literal["conflicting", "unknown", "clear", "unavailable"]:
+    mergeable = payload.get("mergeable")
+    mergeable_state = (_clean_str(payload.get("mergeable_state")) or "").lower()
+    if mergeable is False or mergeable_state == "dirty":
+        return "conflicting"
+    if ("mergeable" in payload and mergeable is None) or mergeable_state == "unknown":
+        return "unknown"
+    return "clear" if mergeable is True or mergeable_state else "unavailable"
+
+
 async def _sync_pr(
     source_spec: rm.GitHubPRSourceSpec,
     checkpoint: rm.GitHubPRCheckpoint | None,
@@ -571,8 +593,20 @@ async def _sync_pr(
     pr_state = previous_pr_state
     closed_at: str | None = None
 
+    previous_mergeability = state.get("pr_mergeability")
+    pr_etag = None if is_seed else _clean_str(state.get("pr_etag"))
+    # LEGACY_COMPAT: Prior PR checkpoints may lack pr_mergeability.
+    # Legacy format: Cached PR metadata without an observed mergeability value.
+    # Last legacy release at this base: v2026.12.426; the replacement records mergeability on PR 200s.
+    # Handling: Bypass the PR ETag until mergeability has been refreshed, even if the fields are unavailable.
+    # Coverage: tests/test_github_pr_watcher.py::test_poller_learns_check_suites_before_rerun_from_legacy_checkpoint.
+    if "ci" in source_spec.events and (
+        "pr_mergeability" not in state or previous_mergeability in _BLOCKED_PR_MERGEABILITY
+    ):
+        # GitHub can return a 304 while computing mergeability or after a base-branch-only change.
+        pr_etag = None
     pr_path = f"/repos/{source_spec.repo}/pulls/{source_spec.number}"
-    response = await fetch(pr_path, None if is_seed else _clean_str(state.get("pr_etag")))
+    response = await fetch(pr_path, pr_etag)
     if response.status_code == 200 and isinstance(payload := response.data, dict):
         merged = payload.get("merged") is True or payload.get("merged_at") is not None
         raw_state = (_clean_str(payload.get("state")) or "").lower()
@@ -583,6 +617,7 @@ async def _sync_pr(
             pr_etag=response.etag,
             pr_title=_clean_str(payload.get("title"), _SEEN_AND_TEXT_LIMIT),
             pr_url=_clean_str(payload.get("html_url")),
+            pr_mergeability=_pr_mergeability(payload),
         )
     elif response.status_code == 304:
         state["pr_etag"] = response.etag
@@ -597,9 +632,19 @@ async def _sync_pr(
     if "activity" in source_spec.events:
         await _poll_timeline(source_spec, state, fetch, pairs, seed_only=is_seed)
         await _poll_review_comments(source_spec, state, fetch, pairs, seed_only=is_seed, now=now)
-    ci = None
+    seeded_ci = None
     if "ci" in source_spec.events and pr_state == "open" and head_sha:
-        ci = await _poll_check_runs(
+        if (
+            state.get("ci_head_sha") == head_sha
+            and previous_mergeability in _BLOCKED_PR_MERGEABILITY
+            and state.get("pr_mergeability") not in _BLOCKED_PR_MERGEABILITY
+        ):
+            state["checks_etag"] = None
+            if previous_mergeability == "conflicting" and state.get("last_ci_overall") != "passing":
+                # Workflows can now register without a new head SHA.
+                state["ci_head_seen_at"] = now
+                state.pop("ci_suite_gate_attempts", None)
+        seeded_ci = await _poll_check_runs(
             source_spec,
             head_sha,
             state,
@@ -619,7 +664,7 @@ async def _sync_pr(
         occurrence_key = closed_at or head_sha or ""
         terminal_item: _JsonDict = {"type": pr_state, "url": state.get("pr_url"), "summary": summary}
         pairs.append((terminal_item, f"pr:{pr_state}:{occurrence_key}"))
-    return pr_state, head_sha, state, pairs, ci
+    return pr_state, head_sha, state, pairs, seeded_ci
 
 
 def _load_seen_ids(state: _JsonDict, key: str, *, seed_only: bool) -> dict[str, None]:
@@ -770,7 +815,7 @@ async def _poll_check_runs(  # noqa: C901 - keep suite gating, settling, and CI 
     seed_only: bool,
     now: float,
     min_poll: float,
-) -> _JsonDict | None:
+) -> _SeededCI | None:
     if seed_only or state.get("ci_head_sha") != head_sha:
         state.update(
             ci_head_sha=head_sha,
@@ -783,34 +828,25 @@ async def _poll_check_runs(  # noqa: C901 - keep suite gating, settling, and CI 
         state.pop("ci_suite_gate_attempts", None)
     state.pop("ci_settle_poll_at", None)
     suite_gate_attempts = state.pop("ci_suite_gate_attempts", 0)
-    # LEGACY_COMPAT: Prior PR checkpoints may lack seen_check_suite_ids.
-    # Legacy format: Per-SHA CI state without check suite history.
-    # Last legacy release at this base: v2026.12.260; the replacement records observed suites.
-    # Handling: Bypass the cached ETag until a poll has recorded suite history, even if it is empty.
-    # Coverage: tests/test_github_pr_watcher.py::test_poller_learns_check_suites_before_rerun_from_legacy_checkpoint.
-    request_etag = _clean_str(state.get("checks_etag")) if "seen_check_suite_ids" in state else None
     seen_suite_ids = _load_seen_ids(state, "seen_check_suite_ids", seed_only=seed_only)
-    runs: dict[str, Mapping[str, Any]] = {}
-    single_page_etag: str | None = None
-    page = 1
-    truncated = False
-
     commit_path = f"/repos/{source_spec.repo}/commits/{head_sha}"
-    for step in range(_MAX_PAGES):
-        check_path = f"{commit_path}/check-runs?per_page=100&page={page}"
-        response = await fetch(check_path, None if step > 0 else request_etag)
-        if response.status_code == 304:
-            state["checks_etag"] = response.etag
-            return None
-        _collect_check_runs(response.data, runs, seen_suite_ids)
-        if response.next_page is None or step + 1 >= _MAX_PAGES:
-            truncated = response.next_page is not None
-            single_page_etag = response.etag if step == 0 and not truncated else None
-            break
-        page = response.next_page
+    snapshot = await _fetch_check_runs(commit_path, state, fetch, seen_suite_ids)
+    if snapshot is None:
+        return None
+    runs, single_page_etag, truncated = snapshot
 
     failed, overall, pending_count = _tally_checks(runs, truncated=truncated)
-    if overall == "passing":
+    was_passing = state.get("last_ci_overall") == "passing"
+    mergeability = state.get("pr_mergeability")
+    # An already-green baseline must survive transient unknown mergeability without re-notifying.
+    mergeability_gated = (
+        overall == "passing" and (seed_only or not was_passing) and mergeability in _BLOCKED_PR_MERGEABILITY
+    )
+    if mergeability_gated:
+        overall = "pending"
+        single_page_etag = None
+        state["ci_suite_gate_attempts"] = min(suite_gate_attempts + 1, _MAX_SUITE_GATE_ATTEMPTS)
+    elif overall == "passing":
         pending_suite, suites_truncated = await _poll_check_suites(commit_path, fetch, seen_suite_ids)
         if pending_suite or suites_truncated:
             overall = "pending"
@@ -821,7 +857,7 @@ async def _poll_check_runs(  # noqa: C901 - keep suite gating, settling, and CI 
                 state["ci_suite_gate_attempts"] = min(suite_gate_attempts + 1, _MAX_SUITE_GATE_ATTEMPTS)
         elif (
             not seed_only
-            and state.get("last_ci_overall") != "passing"
+            and not was_passing
             and (settle_until := _ci_settle_until(state, now=now, min_poll=min_poll)) is not None
         ):
             overall = "pending"
@@ -836,16 +872,67 @@ async def _poll_check_runs(  # noqa: C901 - keep suite gating, settling, and CI 
         summary = f"CI check '{failed[key]['name']}' finished with {failed[key]['conclusion']}"
         failure_item: _JsonDict = {"type": "ci_failure", "id": key, "sha": head_sha, "summary": summary, **failed[key]}
         out.append((failure_item, f"ci:fail:{head_sha}:{key}"))
-    if not seed_only and overall == "passing" and state.get("last_ci_overall") != "passing":
+    new_pass = overall == "passing" and not was_passing
+    breakdown = _ci_passing_breakdown(runs) if new_pass else None
+    if new_pass and not seed_only:
         run_ids_digest = hashlib.sha256(",".join(sorted(runs)).encode()).hexdigest()[:16]
-        summary = f"All {len(runs)} GitHub Check Runs passed for {head_sha[:7]}"
+        summary = (
+            f"All {len(runs)} GitHub Check Runs passed for {head_sha[:7]}"
+            if breakdown is None
+            else f"GitHub Check Runs for {head_sha[:7]}: {breakdown}"
+        )
         pass_item: _JsonDict = {"type": "ci_passing", "sha": head_sha, "total": len(runs), "summary": summary}
         out.append((pass_item, f"ci:pass:{head_sha}:{run_ids_digest}"))
     state["checks_etag"] = single_page_etag
     state["seen_check_suite_ids"] = list(seen_suite_ids)[-_SEEN_AND_TEXT_LIMIT:]
     state["notified_failed_checks"] = sorted(notified_failed | set(failed))
     state["last_ci_overall"] = overall
-    return _seeded_ci_summary(failed, overall, len(runs), pending_count, truncated=truncated) if seed_only else None
+    if not seed_only:
+        return None
+    ci = _seeded_ci_summary(failed, overall, len(runs), pending_count, truncated=truncated)
+    return ci, _seeded_ci_note(ci, breakdown=breakdown, mergeability_gate=mergeability if mergeability_gated else None)
+
+
+async def _fetch_check_runs(
+    commit_path: str,
+    state: _JsonDict,
+    fetch: _FetchFn,
+    seen_suite_ids: dict[str, None],
+) -> tuple[dict[str, Mapping[str, Any]], str | None, bool] | None:
+    # LEGACY_COMPAT: Prior PR checkpoints may lack seen_check_suite_ids.
+    # Legacy format: Per-SHA CI state without check suite history.
+    # Last legacy release at this base: v2026.12.260; the replacement records observed suites.
+    # Handling: Bypass the cached ETag until a poll has recorded suite history, even if it is empty.
+    # Coverage: tests/test_github_pr_watcher.py::test_poller_learns_check_suites_before_rerun_from_legacy_checkpoint.
+    request_etag = _clean_str(state.get("checks_etag")) if "seen_check_suite_ids" in state else None
+    runs: dict[str, Mapping[str, Any]] = {}
+    page = 1
+    for step in range(_MAX_PAGES):
+        check_path = f"{commit_path}/check-runs?per_page=100&page={page}"
+        response = await fetch(check_path, None if step > 0 else request_etag)
+        if response.status_code == 304:
+            state["checks_etag"] = response.etag
+            return None
+        _collect_check_runs(response.data, runs, seen_suite_ids)
+        if response.next_page is None:
+            return runs, response.etag if step == 0 else None, False
+        page = response.next_page
+    return runs, None, True
+
+
+def _ci_passing_breakdown(runs: dict[str, Mapping[str, Any]]) -> str | None:
+    """Return the conclusion breakdown, or None if every run succeeded."""
+    counts = Counter((_clean_str(run.get("conclusion")) or "").lower() for run in runs.values())
+    if counts["success"] == len(runs):
+        return None
+    parts = [
+        f"{count} {label}"
+        for conclusion, label in (("success", "passed"), ("neutral", "neutral"), ("skipped", "skipped"))
+        if (count := counts[conclusion])
+    ]
+    if not counts["success"]:
+        parts.append("none passed")
+    return ", ".join(parts)
 
 
 def _collect_check_runs(
