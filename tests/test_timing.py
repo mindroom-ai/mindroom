@@ -414,7 +414,7 @@ def test_load_compaction_model_preserves_history_prepare_subspan() -> None:
     labels = _timing_probe_labels(
         module_name="mindroom.history.summarizer",
         call_expression='target_module._load_compaction_model(object(), object(), "compaction-model")',
-        patch_target="mindroom.providers.registry.build_model_provider",
+        patch_target="mindroom.providers.registry.build_single_model_provider",
     )
     assert labels == ["system_prompt_assembly.history_prepare.compaction_model_init"]
 

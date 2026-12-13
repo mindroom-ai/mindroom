@@ -1626,7 +1626,7 @@ def test_tool_free_readiness_rejects_openrouter_presets_and_sonar(
     assert supports_tool_free_requests(model, runtime_paths) is supported
 
 
-_SYNC_PROVIDER_BUILDERS = {"build_model_provider", "_build_composer_model_provider"}
+_SYNC_PROVIDER_BUILDERS = {"build_model_provider", "build_single_model_provider", "_build_composer_model_provider"}
 
 
 def _provider_builder_sources() -> Iterator[tuple[Path, ast.Module]]:

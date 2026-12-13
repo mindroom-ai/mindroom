@@ -106,6 +106,7 @@ class _Provider:
 def provider(monkeypatch: pytest.MonkeyPatch) -> _Provider:
     built = _Provider()
     monkeypatch.setattr("mindroom.providers.registry.build_model_provider", built.build)
+    monkeypatch.setattr("mindroom.providers.registry.build_single_model_provider", built.build)
     return built
 
 

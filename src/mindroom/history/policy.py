@@ -53,6 +53,7 @@ def _resolve_history_execution_plan(
     active_model_name: str,
     active_context_window: int | None = None,
     pin_active_context_window: bool = False,
+    active_config: Config | None = None,
 ) -> ResolvedHistoryExecutionPlan:
     """Resolve all history-budget policy for one run scope in one place.
 
@@ -112,6 +113,7 @@ def _resolve_history_execution_plan(
             compaction_model_name,
             active_model_name,
             effective_active_window,
+            active_config or config,
         ),
         compaction_context_window=compaction_context_window,
         active_model_name=active_model_name,
@@ -127,8 +129,12 @@ def resolve_history_preparation_inputs(
     active_model_name: str,
     active_context_window: int | None = None,
     pin_active_context_window: bool = False,
+    active_config: Config | None = None,
 ) -> HistoryPreparationInputs:
-    """Resolve history policy for one run scope, optionally preserving even an unknown active window."""
+    """Resolve history policy for one run scope, optionally preserving even an unknown active window.
+
+    On reload, ``active_config`` describes the turn's retained provider rather than the live routes in ``config``.
+    """
     return HistoryPreparationInputs(
         history_settings=history_settings,
         execution_plan=_resolve_history_execution_plan(
@@ -137,6 +143,7 @@ def resolve_history_preparation_inputs(
             active_model_name=active_model_name,
             active_context_window=active_context_window,
             pin_active_context_window=pin_active_context_window,
+            active_config=active_config,
         ),
     )
 
@@ -241,20 +248,29 @@ def _resolve_compaction_fallbacks(
     primary: str,
     active: str,
     active_context_window: int | None,
+    active_config: Config,
 ) -> tuple[CompactionFallbackCandidate, ...]:
     refs = fallback_references(config.models, primary) if primary in config.models else []
-    if primary != active and active not in refs:
+    use_bound_active = True
+    if active in refs:
+        # An authored alias follows the live destination, unlike the implicit fallback to the turn's provider.
+        pinned = active_config.models.get(active)
+        use_bound_active = (
+            pinned is not None and pinned.configured_destination() == config.models[active].configured_destination()
+        )
+    elif primary != active:
         refs.append(active)
     candidates = []
     for name in refs:
+        use_bound_route = name == active and use_bound_active
         budget, reason = _resolve_summary_input_budget(
             compaction_context_window=active_context_window
-            if name == active
+            if use_bound_route
             else config.get_model_context_window(name),
             reserve_tokens=compaction.reserve_tokens,
         )
         if budget is not None and reason is None:
-            candidates.append(CompactionFallbackCandidate(name, budget))
+            candidates.append(CompactionFallbackCandidate(name, budget, use_bound_active_route=use_bound_route))
     return tuple(candidates)
 
 

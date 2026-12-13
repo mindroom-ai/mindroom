@@ -318,7 +318,7 @@ async def test_prepare_history_for_run_required_compaction_edits_failure_when_mo
     seed_session(storage, session)
     lifecycle = RecordingCompactionLifecycle()
 
-    with patch("mindroom.providers.registry.build_model_provider", side_effect=ValueError("bad summary model")):
+    with patch("mindroom.providers.registry.build_single_model_provider", side_effect=ValueError("bad summary model")):
         prepared = await prepare_history_for_run_for_test(
             agent_name="test_agent",
             full_prompt="Current prompt",
@@ -1479,7 +1479,7 @@ async def test_prepare_history_for_run_failure_notice_reports_serving_fallback_m
 
     with (
         patch(
-            "mindroom.providers.registry.build_model_provider",
+            "mindroom.providers.registry.build_single_model_provider",
             side_effect=lambda _config, _paths, name, **_kwargs: summary_model(model_id=f"{name}-id"),
         ),
         patch(
@@ -1548,7 +1548,7 @@ async def test_prepare_history_for_run_compacts_on_primary_when_fallback_constru
     lifecycle = RecordingCompactionLifecycle()
 
     with (
-        patch("mindroom.providers.registry.build_model_provider", side_effect=_load_model),
+        patch("mindroom.providers.registry.build_single_model_provider", side_effect=_load_model),
         patch("mindroom.history.summarizer.generate_compaction_summary", new=summary_mock),
         patch("mindroom.history.summarizer.logger.warning") as warning_mock,
     ):
@@ -2100,7 +2100,7 @@ async def _prepare_reply(
     sizer = _RecordingSizer(model=model, configured_provider=None)
     with (
         patch(
-            "mindroom.providers.registry.build_model_provider",
+            "mindroom.providers.registry.build_single_model_provider",
             return_value=summary_model(),
         ),
         patch(

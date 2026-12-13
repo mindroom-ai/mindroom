@@ -54,6 +54,7 @@ if TYPE_CHECKING:
 
 
 _REAL_BUILD_MODEL_PROVIDER = provider_registry.build_model_provider
+_REAL_BUILD_SINGLE_MODEL_PROVIDER = provider_registry.build_single_model_provider
 
 
 _VISIBLE_MESSAGE_IDS = count(1)
@@ -304,29 +305,35 @@ def install_model_providers(monkeypatch: pytest.MonkeyPatch, providers: Mapping[
     An earlier install builds the other models; a model no install maps raises ``LookupError`` instead of building
     a real provider. ``providers`` is read at every build, so a test may replace a provider between two turns.
     """
-    earlier = provider_registry.build_model_provider
 
-    def build(
-        config: Config,
-        paths: RuntimePaths,
-        model_name: str = "default",
-        *,
-        purpose: AIPurpose = "chat",
-        execution_identity: "ToolExecutionIdentity | None" = None,
-        allow_fallbacks: bool = True,
-    ) -> "ModelProvider":
-        if model_name in providers:
-            return providers[model_name]
-        if earlier is _REAL_BUILD_MODEL_PROVIDER:
-            msg = f"no provider installed for model {model_name!r}"
-            raise LookupError(msg)
-        return earlier(
-            config,
-            paths,
-            model_name,
-            execution_identity=execution_identity,
-            purpose=purpose,
-            allow_fallbacks=allow_fallbacks,
-        )
+    def override(
+        earlier: Callable[..., "ModelProvider"],
+        real: Callable[..., "ModelProvider"],
+    ) -> Callable[..., "ModelProvider"]:
+        def build(
+            config: Config,
+            paths: RuntimePaths,
+            model_name: str = "default",
+            *,
+            purpose: AIPurpose = "chat",
+            execution_identity: "ToolExecutionIdentity | None" = None,
+        ) -> "ModelProvider":
+            if model_name in providers:
+                return providers[model_name]
+            if earlier is real:
+                msg = f"no provider installed for model {model_name!r}"
+                raise LookupError(msg)
+            return earlier(config, paths, model_name, execution_identity=execution_identity, purpose=purpose)
 
-    monkeypatch.setattr(provider_registry, "build_model_provider", build)
+        return build
+
+    monkeypatch.setattr(
+        provider_registry,
+        "build_model_provider",
+        override(provider_registry.build_model_provider, _REAL_BUILD_MODEL_PROVIDER),
+    )
+    monkeypatch.setattr(
+        provider_registry,
+        "build_single_model_provider",
+        override(provider_registry.build_single_model_provider, _REAL_BUILD_SINGLE_MODEL_PROVIDER),
+    )

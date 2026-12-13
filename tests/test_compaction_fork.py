@@ -1878,26 +1878,37 @@ async def test_warm_fork_pins_the_primary_and_uses_fallback_only_for_cold_xml(er
     assert not request.overrides.allow_fallbacks
 
 
+@pytest.mark.parametrize("backup_fails", [False, True], ids=["backup-serves", "primary-xml-last"])
 @pytest.mark.asyncio
-async def test_fork_timeout_downgrades_to_cold_fallback() -> None:
-    primary = summary_model(
-        ProviderUnavailable("primary XML failed", provider=_ID.provider),
-        model_id=_ID.id,
-        provider=_ID.provider,
-        default=None,
+async def test_fork_timeout_downgrades_to_cold_xml(*, backup_fails: bool) -> None:
+    primary = summary_model("primary XML", model_id=_ID.id, provider=_ID.provider)
+    fallback = summary_model(
+        ProviderError("no quota", provider="openai", code=QUOTA_EXHAUSTED) if backup_fails else "fallback XML",
+        model_id="fallback-model",
     )
-    fallback = summary_model("fallback XML", model_id="fallback-model")
     fork_model, summarizer, fork, runs = _fork_case(
         [_wait_step(asyncio.Event())],
         primary,
         xml_fallback=fallback,
         timeout_s=0.01,
     )
+    attempts: list[str] = []
+    summarizer = replace(summarizer, on_model_attempt=attempts.append)
 
     summary, served = await summarize_runs(summarizer, None, runs, fork=fork)
 
-    assert len(fork_model.requests) == 1
-    assert (summary, served, len(primary.requests), len(fallback.requests)) == ("fallback XML", "fallback", 0, 1)
+    assert len(fork_model.requests) == len(fallback.requests) == 1
+    assert is_transient_context(fork_model.requests[0].messages[-1].content)
+    for request in [*fallback.requests, *primary.requests]:
+        assert "<new_conversation>" in request.messages[-1].get_content_string()
+    if backup_fails:
+        assert (summary, served) == ("primary XML", summarizer.model.name)
+        assert attempts == [summarizer.model.name, "fallback", summarizer.model.name]
+        assert len(primary.requests) == 1
+    else:
+        assert (summary, served) == ("fallback XML", "fallback")
+        assert attempts == [summarizer.model.name, "fallback"]
+        assert not primary.requests
 
 
 @pytest.mark.asyncio

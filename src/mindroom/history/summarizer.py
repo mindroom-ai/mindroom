@@ -131,7 +131,7 @@ class ChunkState:
         while self.fallbacks:
             fallback, self.fallbacks = self.fallbacks[0], self.fallbacks[1:]
             yield fallback
-        if self.prefer_fallback and self.current_model is current:
+        if self.prefer_fallback:
             yield current
 
 
@@ -164,12 +164,11 @@ def _load_compaction_model(
     *,
     execution_identity: ToolExecutionIdentity | None = None,
 ) -> ModelProvider:
-    return provider_registry.build_model_provider(
+    return provider_registry.build_single_model_provider(
         config,
         runtime_paths,
         model_name,
         execution_identity=execution_identity,
-        allow_fallbacks=False,
     )
 
 
@@ -200,14 +199,17 @@ def load_summarizer(
     models: list[SummaryModel] = []
     primary_error: Exception | None = None
     with refresh_active_ai_policy_scope(config):
-        for name, window_budget in [
-            (primary, plan.summary_input_budget_tokens),
-            *((candidate.model_name, candidate.input_budget_tokens) for candidate in plan.compaction_fallbacks),
+        for name, window_budget, use_bound_active_route in [
+            (primary, plan.summary_input_budget_tokens, False),
+            *(
+                (candidate.model_name, candidate.input_budget_tokens, candidate.use_bound_active_route)
+                for candidate in plan.compaction_fallbacks
+            ),
         ]:
             budget = focused_summary_budget(window_budget, steer)
             if name != primary and budget < COMPACTION_SUMMARY_MIN_INPUT_TOKENS:
                 continue
-            bound = active_model if name != primary and name == plan.active_model_name else None
+            bound = active_model if use_bound_active_route else None
             route_config = active_config if bound is not None else config
             eligibility = None
             if name != primary:
@@ -466,7 +468,8 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
             continue
         budget = candidate.input_budget_tokens
         estimate = candidate.estimate
-        if candidate is first and st.shrunk_budget_tokens is not None and sources[0].runs:
+        shrunk_budget = st.shrunk_budget_tokens if candidate is first else None
+        if shrunk_budget is not None and sources[0].runs:
             whole_run = await asyncio.to_thread(
                 whole_run_input_tokens,
                 previous_summary=sources[0].previous_summary,
@@ -474,7 +477,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                 history_settings=summarizer.history_settings,
                 token_estimator=estimate,
             )
-            budget = min(budget, max(st.shrunk_budget_tokens, whole_run))
+            budget = min(budget, max(shrunk_budget, whole_run))
         xml = (
             reusable
             if reusable is not None and await asyncio.to_thread(estimate, reusable.text) <= budget
@@ -518,9 +521,6 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
             }
             if candidate.eligible is not None and not candidate.eligible(candidate.name):
                 break
-            if st.current_model is not candidate:
-                st.current_model, st.shrunk_budget_tokens = candidate, None
-            st.limit_xml_retry = False
             summarizer._begin_attempt(candidate.name)
             started = asyncio.get_running_loop().time()
             logger.info("Compaction summary chunk request", **fields)
@@ -558,7 +558,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                     rebuilt = await build(decision.budget, estimate)
                     if rebuilt.text and await asyncio.to_thread(estimate, rebuilt.text) < input_est:
                         xml, budget = rebuilt, decision.budget
-                        st.shrunk_budget_tokens = budget
+                        shrunk_budget = budget
                         continue
 
                 last_error = exc
@@ -566,6 +566,8 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                 break
             fields["duration_ms"] = _elapsed_ms(started)
             logger.info("Compaction summary chunk completed", **fields, compaction_strategy="xml")
+            st.current_model, st.shrunk_budget_tokens = candidate, shrunk_budget
+            st.limit_xml_retry = False
             st.prefer_fallback = False
             return SummaryChunk(summary, list(runs[:folded_count]), candidate.name, candidate.model.identity.id)
 

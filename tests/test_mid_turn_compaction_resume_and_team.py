@@ -119,8 +119,8 @@ def _personal_fallback(config: Config, monkeypatch: pytest.MonkeyPatch) -> tuple
     primary = summary_model(refusal, provider="openai")
     fallback = summary_model("Summary from personal fallback", model_id="gpt-6.2-sol", provider="codex")
     install_model_providers(monkeypatch, {"summary": primary, alias: fallback})
-    build_model = Mock(wraps=registry.build_model_provider)
-    monkeypatch.setattr(registry, "build_model_provider", build_model)
+    build_model = Mock(wraps=registry.build_single_model_provider)
+    monkeypatch.setattr(registry, "build_single_model_provider", build_model)
     return build_model, fallback
 
 

@@ -86,6 +86,7 @@ __all__ = [
     "abuild_composer_model_provider",
     "abuild_model_provider",
     "build_model_provider",
+    "build_single_model_provider",
     "check_extra_kwargs",
     "configured_model",
     "fallback_eligibility",
@@ -260,9 +261,8 @@ def build_model_provider(
     *,
     execution_identity: ToolExecutionIdentity | None = None,
     purpose: AIPurpose = "chat",
-    allow_fallbacks: bool = True,
 ) -> ModelProvider:
-    """Build a configured provider with its full request pipeline and, by default, its configured fallbacks.
+    """Build a configured provider with its full request pipeline and configured fallbacks.
 
     ``execution_identity`` scopes Codex and Kimi sessions and Claude Code and GitHub Copilot processes.
     Raises ``ValueError`` for an unknown model, unsupported provider, or unsupported provider settings.
@@ -273,7 +273,25 @@ def build_model_provider(
         model_name,
         execution_identity=execution_identity,
         purpose=purpose,
-        allow_fallbacks=allow_fallbacks,
+    )
+
+
+def build_single_model_provider(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    model_name: str = "default",
+    *,
+    execution_identity: ToolExecutionIdentity | None = None,
+    purpose: AIPurpose = "chat",
+) -> ModelProvider:
+    """Build one configured route with its standard pipeline, without attaching model fallbacks."""
+    return _build_model_provider(
+        config,
+        runtime_paths,
+        model_name,
+        execution_identity=execution_identity,
+        purpose=purpose,
+        fallback_models=(),
     )
 
 
@@ -363,7 +381,6 @@ def _build_model_provider(
     purpose: AIPurpose = "chat",
     budget_monitor: BudgetMonitor | None = None,
     fallback_models: Sequence[str] | None = None,
-    allow_fallbacks: bool = True,
 ) -> ModelProvider:
     bound_scope = current_ai_policy_scope()
     provider = _build_single_provider(
@@ -374,17 +391,13 @@ def _build_model_provider(
         purpose=purpose,
         bound_scope=bound_scope,
     )
-    chain = (
-        _fallback_chain(
-            config,
-            runtime_paths,
-            model_name,
-            execution_identity=execution_identity,
-            purpose=purpose,
-            references=fallback_models,
-        )
-        if allow_fallbacks
-        else ()
+    chain = _fallback_chain(
+        config,
+        runtime_paths,
+        model_name,
+        execution_identity=execution_identity,
+        purpose=purpose,
+        references=fallback_models,
     )
     if chain:
         stage = partial(

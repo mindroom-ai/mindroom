@@ -667,7 +667,7 @@ def test_resolve_history_execution_plan_orders_configured_and_active_fallbacks(t
     assert execution_plan.compaction_model_name == "summary-model"
     assert execution_plan.compaction_fallbacks == (
         CompactionFallbackCandidate("fallback-model", 10_800),
-        CompactionFallbackCandidate("default", 24_816),
+        CompactionFallbackCandidate("default", 24_816, use_bound_active_route=True),
     )
 
 

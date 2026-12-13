@@ -83,7 +83,7 @@ from mindroom.providers.pipeline import retry as retry_stage
 from mindroom.providers.pipeline.connectivity import connectivity_retry_stream
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
-from mindroom.providers.registry import _fallback_chain, build_model_provider
+from mindroom.providers.registry import _fallback_chain, build_model_provider, build_single_model_provider
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.usage.settlement import price_run_usage
 from tests.fakes.request_sizing import PlainRequestSizing
@@ -915,6 +915,7 @@ def test_only_a_model_with_fallbacks_gets_the_fallback_stage(runtime_paths: Runt
 
     chained = build_model_provider(config, runtime_paths, "merlin")
     plain = build_model_provider(config, runtime_paths, "codex")
+    pinned = build_single_model_provider(config, runtime_paths, "merlin")
 
     assert isinstance(chained, WrappedProvider)
     assert cast("partial[object]", chained.stage).func is connectivity_retry_stream
@@ -922,6 +923,9 @@ def test_only_a_model_with_fallbacks_gets_the_fallback_stage(runtime_paths: Runt
     assert isinstance(plain, WrappedProvider)
     assert cast("partial[object]", plain.stage).func is connectivity_retry_stream
     assert _find_fallback_stage(plain) is None
+    assert isinstance(pinned, WrappedProvider)
+    assert cast("partial[object]", pinned.stage).func is connectivity_retry_stream
+    assert _find_fallback_stage(pinned) is None
     [codex] = _fallback_chain(config, runtime_paths, "merlin")
     assert codex.build() is codex.build()
 
