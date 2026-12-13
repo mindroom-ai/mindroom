@@ -256,7 +256,6 @@ def test_audit_mixed_trust(mixed_trust: Config) -> None:
         row["destination"] for row in report["entries"] if row["fallback_of"] == "agents.mind.compaction.model"
     ] == [
         "models.onbox",
-        "models.backup",
         "models.default@high",
     ]
     assert "unresolved" in report["ungoverned_egress"]["plugins[0]"]
@@ -321,6 +320,36 @@ def test_audit_manual_compaction_when_automatic_compaction_is_disabled() -> None
         for row in audit_ai_policy(config)["entries"]
         if row["site"] == "agents.mind.compaction.model"
     ] == ["models.summary", "models.backup", "models.default"]
+
+
+def test_audit_compaction_omits_fallbacks_without_a_usable_summary_budget() -> None:
+    """Neither a missing window nor one below the retry floor creates a degraded compaction route."""
+    config = Config.model_validate(
+        {
+            "ai_policy": {"default": ["local"]},
+            "models": {
+                "default": {"provider": "openai", "id": "reply", "context_window": 4000, "tags": ["local"]},
+                "summary": {
+                    "provider": "openai",
+                    "id": "summary",
+                    "context_window": 100_000,
+                    "tags": ["local"],
+                    "fallbacks": ["unknown", "tiny", "backup"],
+                },
+                "unknown": {"provider": "openai", "id": "unknown", "tags": ["cloud"]},
+                "tiny": {"provider": "openai", "id": "tiny", "context_window": 4000, "tags": ["cloud"]},
+                "backup": {"provider": "openai", "id": "backup", "context_window": 100_000, "tags": ["local"]},
+            },
+            "agents": {"mind": {"display_name": "Mind", "compaction": {"model": "summary", "reserve_tokens": 500}}},
+        },
+    )
+    report = audit_ai_policy(config)
+    assert [
+        (row["destination"], row["verdict"])
+        for row in report["entries"]
+        if row["site"] == "agents.mind.compaction.model"
+    ] == [("models.summary", "ALLOW"), ("models.backup", "ALLOW")]
+    assert report["degraded_fallback_count"] == 0
 
 
 @pytest.mark.parametrize(

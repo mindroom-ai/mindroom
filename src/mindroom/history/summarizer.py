@@ -249,7 +249,7 @@ def load_summarizer(  # noqa: C901 - Keep route planning and initial provider pr
                     ),
                     route_name,
                 )
-                if not eligibility():
+                if not models and not eligibility():
                     continue
             cfg = route_config.models.get(route_name)
             keeps = bool(cfg and cfg.reasoning and cfg.reasoning.default == "off")

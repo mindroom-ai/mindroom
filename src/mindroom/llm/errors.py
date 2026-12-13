@@ -8,7 +8,7 @@ from mindroom.llm.usage import MessageMetrics
 
 if TYPE_CHECKING:
     from mindroom.llm.provider import ModelIdentity
-    from mindroom.llm.usage import HelperUsage, ProviderCall
+    from mindroom.llm.usage import ProviderCall
 
 # MindRoom's own ``ProviderError.code`` markers, which a code the provider sent never matches.
 # The marker for a tool call the provider could not parse from the model's output, such as Gemini's
@@ -165,8 +165,7 @@ class ModelSafeguardRefusal(ProviderError):  # noqa: N818
     """The model's safeguards stopped the response; another model may answer, but the same route is not retried.
 
     ``usage`` is the refused response's usage, for a caller that reads only the finished turn, such as ``complete``.
-    ``provider_calls`` holds any dispatches the caller captured before the refusal. ``helper_usage`` is set by
-    ``complete_prompt`` so its callers can record the refusal without reconstructing its accounting evidence.
+    ``provider_calls`` holds any dispatches the caller captured before the refusal.
     """
 
     def __init__(
@@ -201,7 +200,6 @@ class ModelSafeguardRefusal(ProviderError):  # noqa: N818
         self.prior_usage = prior_usage
         self.model_id = model_id
         self.provider_calls = provider_calls
-        self.helper_usage: HelperUsage | None = None
 
 
 # Statuses after which an unchanged request can succeed: request timeout, OpenAI's transient conflict (409),

@@ -47,6 +47,7 @@ __all__ = [
     "GEMINI_FILTERED_FINISH_REASONS",
     "IMAGE_DOWNLOAD_ERROR_CODES",
     "MALFORMED_FUNCTION_CALL_FINISH_REASON",
+    "SAFEGUARD_CODES",
     "CliLoginError",
     "classify_provider_error",
     "media_ids",
@@ -273,7 +274,7 @@ def _is_quota_exhausted(names: set[str], lowered: str) -> bool:
     )
 
 
-_SAFEGUARD_CODES = frozenset(
+SAFEGUARD_CODES = frozenset(
     {
         "cyber_policy",
         "content_policy_violation",
@@ -377,10 +378,10 @@ def classify_provider_error(  # noqa: C901, PLR0911 - one rule per provider fail
     )
     if client_side and not rejected_download and _CREDENTIAL_WORDING.search(_ERROR_HTTP_URL.sub(" ", lowered)):
         return typed(AuthenticationFailed)
-    if client_side and (names & _SAFEGUARD_CODES or any(phrase in lowered for phrase in _SAFEGUARD_WORDING)):
+    if client_side and (names & SAFEGUARD_CODES or any(phrase in lowered for phrase in _SAFEGUARD_WORDING)):
         # Keep the actual refusal code rather than a proxy's numeric wrapper status.
         safeguard_code = next(
-            (value for value in (code, error_type) if value and value.casefold() in _SAFEGUARD_CODES),
+            (value for value in (code, error_type) if value and value.casefold() in SAFEGUARD_CODES),
             provider_code,
         )
         return ModelSafeguardRefusal(

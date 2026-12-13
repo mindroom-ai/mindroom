@@ -742,11 +742,9 @@ async def test_failed_fallback_counts_billed_attempts_once(
     rows = api.usage_rows()
     assert len(rows) == 1
     row = json.loads(rows[0])
-    assert (row["model"], row["model_provider"], row["user_id"]) == (
-        backup.identity.id,
-        backup.identity.provider,
-        _ALICE,
-    )
+    # A timeout before the backup emits an event leaves the primary as the selected route.
+    selected = primary_id if failure == "timeout" else backup.identity
+    assert (row["model"], row["model_provider"], row["user_id"]) == (selected.id, selected.provider, _ALICE)
     billed = {(primary_id.provider, primary_id.id): 10}
     if failure == "refusal":
         billed[backup.identity.provider, backup.identity.id] = 20

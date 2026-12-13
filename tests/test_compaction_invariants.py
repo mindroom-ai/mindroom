@@ -1610,6 +1610,48 @@ async def test_compaction_rechecks_live_policy_and_budget_before_dispatch(
 
 
 @pytest.mark.asyncio
+async def test_compaction_loads_a_fallback_that_becomes_eligible_during_the_primary_request(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, paths = _make_config(tmp_path)
+    config.defaults.compaction = CompactionConfig(reserve_tokens=500)
+    config.models["default"].tags = ["local"]
+    config.models["default"].fallbacks = ["cloud"]
+    config.models["cloud"] = ModelConfig(provider="openai", id="cloud", context_window=48_000, tags=["cloud"])
+    live = config.model_copy(update={"ai_policy": AIPolicyConfig(default=["local"])})
+    built: list[str] = []
+    primary_id = config.models["default"].id
+
+    async def allow_cloud() -> None:
+        nonlocal live
+        assert built == [primary_id]
+        live = config
+
+    primary = ScriptedModel(
+        [[Await(allow_cloud), raising(ModelSafeguardRefusal(provider="OpenAI"))]],
+        identity=ModelIdentity(id=primary_id, provider="OpenAI"),
+    )
+    cloud = summary_model("Summary by cloud", model_id="cloud")
+
+    def build_adapter(model: ModelConfig, *_args: object, **_kwargs: object) -> ModelProvider:
+        built.append(model.id)
+        return {primary_id: primary, "cloud": cloud}[model.id]
+
+    monkeypatch.setattr(registry, "_build_adapter", build_adapter)
+    settings = config.resolve_scope("test_agent").history_settings
+    inputs = resolve_history_preparation_inputs(config=config, history_settings=settings, active_model_name="default")
+
+    with live_config_context(lambda: live):
+        summarizer = _load_fallback_summarizer(inputs, config, paths)
+        assert built == [primary_id]
+        assert await summarize_runs(summarizer, None, [_completed_run("one")]) == ("Summary by cloud", "cloud")
+
+    assert built == [primary_id, "cloud"]
+    assert len(primary.requests) == len(cloud.requests) == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("lowered", [False, True], ids=["new-zero-cap", "lowered-cap-with-retargeted-budget-fallback"])
 async def test_retargeted_implicit_active_fallback_still_obeys_the_live_cap(
     tmp_path: Path,

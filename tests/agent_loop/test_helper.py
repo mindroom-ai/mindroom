@@ -10,7 +10,7 @@ import pytest
 from pydantic import BaseModel
 from structlog.testing import capture_logs
 
-from mindroom.agent_loop.helper import complete_prompt
+from mindroom.agent_loop.helper import complete_prompt, complete_prompt_with_failed_usage
 from mindroom.agent_loop.structured import output_format_prompt
 from mindroom.llm.errors import QUOTA_EXHAUSTED, ModelSafeguardRefusal, ProviderError, ProviderUnavailable
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
     from mindroom.llm.provider import StructuredOutput, TokenCounter
+    from mindroom.llm.usage import HelperUsage
 
 IDENTITY = ModelIdentity(id="claude-sonnet-5-5", provider="Anthropic")
 LUNA = ModelIdentity(id="gpt-6-luna", provider="OpenAI")
@@ -244,21 +245,27 @@ async def test_a_stream_that_never_finishes_its_turn_raises() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("run_id", [None, "helper-1"])
-async def test_a_refusal_preserves_its_error_and_carries_helper_usage(run_id: str | None) -> None:
+async def test_a_refusal_preserves_its_error_and_reports_helper_usage(run_id: str | None) -> None:
     """Direct adapter refusals use the helper's run ID and answering route even without dispatch telemetry."""
     raw = MessageMetrics(tokens=TokenCounts(input_tokens=12).with_totals())
     error = ModelSafeguardRefusal(provider=LUNA.provider, usage=raw, provider_code="safety")
     provider = ScriptedModel([[raising(error)]], identity=LUNA)
+    failed_usage: list[HelperUsage] = []
 
     with pytest.raises(ModelSafeguardRefusal, match="blocked the response") as refused:
-        await complete_prompt(provider, "Edit this draft", run_id=run_id)
+        await complete_prompt_with_failed_usage(
+            provider,
+            "Edit this draft",
+            run_id=run_id,
+            on_failed_usage=failed_usage.append,
+        )
 
     assert refused.value is error
     assert (error.usage, error.provider_code, error.model_id, error.provider_calls) == (raw, "safety", None, ())
     [request] = provider.requests
-    sink, usage = request.provider_call_sink, error.helper_usage
+    sink = request.provider_call_sink
+    [usage] = failed_usage
     assert sink is not None
-    assert usage is not None
     assert usage.run_id
     assert usage.run_id == sink.run_id
     if run_id is not None:

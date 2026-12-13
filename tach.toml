@@ -5714,10 +5714,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.history.policy"
-depends_on = [
-    "mindroom.config.models",
-    "mindroom.history.types",
-]
+depends_on = ["mindroom.history.types"]
 
 [[modules]]
 path = "mindroom.history.native"
@@ -14037,9 +14034,9 @@ depends_on = [
     "mindroom.config.judgment",
     "mindroom.config.judgment_resolution",
     "mindroom.config.knowledge",
-    "mindroom.config.models",
     "mindroom.config.resolution",
     "mindroom.embeddings.embedder_health",
+    "mindroom.history.policy",
     "mindroom.matrix_identifiers",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registry",

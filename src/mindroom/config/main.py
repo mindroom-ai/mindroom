@@ -68,6 +68,8 @@ from mindroom.config.models import (
     ModelConfig,
     ModelTable,
     RouterConfig,
+    effective_model_reference,
+    fallback_references,
     reject_unmergeable_spellings,
     split_model_reference,
     unsupported_level_message,
@@ -1451,6 +1453,14 @@ class Config(BaseModel):
         """Return the configured context window for one model name, when known."""
         model_config = self.models.get(model_name)
         return model_config.context_window if model_config and model_config.context_window else None
+
+    def fallback_references(self, model_name: str) -> list[str]:
+        """Return the configured chain of fallback model references in order."""
+        return fallback_references(self.models, model_name)
+
+    def effective_model_reference(self, model_name: str) -> tuple[str, str | None]:
+        """Return the model alias and its effective reasoning level."""
+        return effective_model_reference(self.models, model_name)
 
     def get_worker_grantable_credentials(self) -> frozenset[str]:
         """Return shared credential service names allowed inside isolated workers."""

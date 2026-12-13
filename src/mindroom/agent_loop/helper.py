@@ -112,16 +112,37 @@ async def complete_prompt[T: BaseModel](
     overrides: RequestOverrides = _NO_OVERRIDES,
     tool_choice: ToolChoice | None = None,
     run_id: str | None = None,
-    on_failed_usage: Callable[[HelperUsage], None] | None = None,
 ) -> HelperResult[T]:
     """Send ``prompt`` as one request under a system message of the caller's ``instructions``, each as written.
 
     The instructions join with one blank line between them. Returns the answer with the call's usage, under ``run_id``
-    when given, which the caller records (``helper_usage.py``). On failure, ``on_failed_usage`` receives any usage or
-    dispatch evidence before the error is re-raised. A safeguard refusal also carries this evidence on the exception.
+    when given, which the caller records (``helper_usage.py``).
     ``schema`` asks for structured output the way ``provider`` supports it: a ``forced_tool`` route answers with a
     forced tool call, and a JSON-mode route also gets the JSON prompt at the end of the system message.
     """
+    return await complete_prompt_with_failed_usage(
+        provider,
+        prompt,
+        instructions=instructions,
+        schema=schema,
+        overrides=overrides,
+        tool_choice=tool_choice,
+        run_id=run_id,
+    )
+
+
+async def complete_prompt_with_failed_usage[T: BaseModel](
+    provider: ModelProvider,
+    prompt: str,
+    *,
+    instructions: Sequence[str] = (),
+    schema: type[T] | None = None,
+    overrides: RequestOverrides = _NO_OVERRIDES,
+    tool_choice: ToolChoice | None = None,
+    run_id: str | None = None,
+    on_failed_usage: Callable[[HelperUsage], None] | None = None,
+) -> HelperResult[T]:
+    """Complete a helper request, reporting usage or dispatch evidence before re-raising a failure."""
     system = join_sections((*instructions, output_format_prompt(provider.capabilities, schema)))
     messages = (*([Message(role="system", content=system)] if system else []), Message(role="user", content=prompt))
     usage_id = run_id or str(uuid4())
@@ -141,11 +162,10 @@ async def complete_prompt[T: BaseModel](
         calls = tuple(provider_calls)
         if isinstance(error, ModelSafeguardRefusal):
             error.provider_calls = calls = calls or error.provider_calls
-        failed_usage = _failed_usage(tracker, error, calls, usage_id, messages[-1].created_at)
-        if isinstance(error, ModelSafeguardRefusal):
-            error.helper_usage = failed_usage
-        if failed_usage is not None and on_failed_usage is not None:
-            on_failed_usage(failed_usage)
+        if on_failed_usage is not None:
+            failed_usage = _failed_usage(tracker, error, calls, usage_id, messages[-1].created_at)
+            if failed_usage is not None:
+                on_failed_usage(failed_usage)
         raise
     reply = turn.message
     capabilities = turn.capabilities or provider.capabilities
@@ -176,4 +196,4 @@ async def complete_prompt[T: BaseModel](
     )
 
 
-__all__ = ["HelperResult", "complete_prompt"]
+__all__ = ["HelperResult", "complete_prompt", "complete_prompt_with_failed_usage"]

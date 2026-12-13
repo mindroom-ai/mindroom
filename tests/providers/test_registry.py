@@ -28,7 +28,7 @@ from google.oauth2.credentials import Credentials
 from pydantic import ValidationError
 from structlog.testing import capture_logs
 
-from mindroom.agent_loop.helper import complete_prompt
+from mindroom.agent_loop.helper import complete_prompt_with_failed_usage
 from mindroom.ai_policy import AIPolicyScope, current_ai_policy_scope, rebind_ai_policy_scope
 from mindroom.budgets.pricing import model_prices
 from mindroom.config.budgets import BudgetsConfig
@@ -96,7 +96,7 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
     from mindroom.llm.provider import StreamEvent
-    from mindroom.llm.usage import ProviderCall
+    from mindroom.llm.usage import HelperUsage, ProviderCall
 
 _GOOGLE_TOKEN = "parity-google-token"  # noqa: S105 - synthetic SDK credential
 _BAD_REQUEST = {"type": "error", "error": {"type": "invalid_request_error", "message": "bad", "code": 400}}
@@ -1379,16 +1379,17 @@ async def test_configured_refusal_chain_streams_thinking_and_accounts_for_all_fa
     config = Config(models=routes)
     provider = build_model_provider(config, runtime_paths, "primary")
     wire.replies.extend([_claude_refusal] * 3)
+    failed_usage: list[HelperUsage] = []
 
     with pytest.raises(ModelSafeguardRefusal) as raised:
-        await complete_prompt(provider, "Summarize this")
+        await complete_prompt_with_failed_usage(provider, "Summarize this", on_failed_usage=failed_usage.append)
 
     error = raised.value
     assert [identity.id for identity, _ in error.prior_usage] == ["claude-primary", "claude-z-first"]
     assert error.model_id == "claude-a-last"
-    assert error.helper_usage is not None
-    assert error.helper_usage.metrics.tokens.total_tokens == 3 * 49
-    assert error.helper_usage.provider_calls == error.provider_calls
+    [usage] = failed_usage
+    assert usage.metrics.tokens.total_tokens == 3 * 49
+    assert usage.provider_calls == error.provider_calls
     assert [
         (call.model_name, call.outcome, call.tokens.total_tokens) for call in error.provider_calls if call.tokens
     ] == [(name, "failed", 49) for name in routes]

@@ -18,9 +18,9 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.ai_policy import AI_PURPOSES
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.knowledge import KnowledgeRerankerConfig
-from mindroom.config.models import effective_model_reference, fallback_references
 from mindroom.config.resolution import memory_backend, memory_search, team_uses_mem0
 from mindroom.embeddings.embedder_health import semantic_embedder_configured
+from mindroom.history.policy import static_compaction_fallbacks
 from mindroom.matrix_identifiers import authored_rooms_match
 from mindroom.providers.key_checks import authored_gemini_upload_endpoint, authored_model_endpoint
 from mindroom.reactive_triggers.store import active_triage_judgments
@@ -54,7 +54,7 @@ class _Site(NamedTuple):
     name: str
     purpose: AIPurpose
     target: str | _Target | None
-    implicit_fallback: str | None = None
+    fallbacks: tuple[str, ...] | None = None
     fallback_of: str | None = None
     owner: str | tuple[str, ...] | None = None
 
@@ -87,14 +87,7 @@ def _rows(config: Config, use: _Site) -> Iterator[dict[str, Any] | _Warning]:
 
     refs = [target]
     if isinstance(target, str):
-        refs.extend(fallback_references(config.models, target))
-    if (backup := use.implicit_fallback) is not None and backup in config.models:
-        effective_backup = effective_model_reference(config.models, backup)
-        if all(
-            not isinstance(ref, str) or effective_model_reference(config.models, ref) != effective_backup
-            for ref in refs
-        ):
-            refs.append(backup)
+        refs.extend(use.fallbacks if use.fallbacks is not None else config.fallback_references(target))
     primary_blocked = False
     site = use.name
     for i, ref in enumerate(refs):
@@ -140,9 +133,18 @@ def _judgment(site: str, judge: JudgmentConfig | None, *, owner: str | None = No
     return _Site(site, "judgment", target, owner=owner)
 
 
-def _compaction(site: str, settings: CompactionConfig, model: str, *, owner: str | None = None) -> _Site:
+def _compaction(
+    config: Config,
+    site: str,
+    settings: CompactionConfig,
+    model: str,
+    *,
+    owner: str | None = None,
+) -> _Site:
     # Manual compaction still uses these destinations when automatic compaction is disabled.
-    return _Site(f"{site}.compaction.model", "chat", settings.model, implicit_fallback=model, owner=owner)
+    primary = settings.model
+    fallbacks = static_compaction_fallbacks(config, settings, primary, model) if primary is not None else ()
+    return _Site(f"{site}.compaction.model", "chat", primary, fallbacks=fallbacks, owner=owner)
 
 
 def _agent_site(name: str) -> str:
@@ -308,7 +310,7 @@ def _agent_sites(config: Config) -> Iterator[_Site | _Warning | tuple[str, str]]
         cheap = cold_cache[1] if cold_cache else None
         yield _Site(site, "chat", agent.model, owner=name)
         yield from _subagent_model_sites(config, agent, site, name, workflow="workflow" in resolved.tools.tool_names)
-        yield _compaction(site, resolved.history_settings.compaction_config, agent.model, owner=name)
+        yield _compaction(config, site, resolved.history_settings.compaction_config, agent.model, owner=name)
         zoned = _has_zone(config, name)
         if zoned:
             yield from _entity_room_sites(config, site, name, agent.rooms)
@@ -356,6 +358,7 @@ def _team_sites(config: Config) -> Iterator[_Site]:
     for name, team in config.teams.items():
         yield _Site(f"teams.{name}", "chat", team.model, owner=name)
         yield _compaction(
+            config,
             f"teams.{name}",
             config.resolve_scope(name).history_settings.compaction_config,
             team.model,
@@ -401,7 +404,7 @@ def _active_sites(
     ad_hoc_teams: bool,
 ) -> Iterator[_Site | _Warning | tuple[str, str]]:
     if ad_hoc_teams and (defaults := config.defaults.compaction) is not None:
-        yield _compaction("defaults", defaults, "default")
+        yield _compaction(config, "defaults", defaults, "default")
     yield from _agent_sites(config)
     yield from _team_sites(config)
     yield from _room_sites(config)

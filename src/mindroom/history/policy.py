@@ -5,7 +5,6 @@ from __future__ import annotations
 from functools import partial
 from typing import TYPE_CHECKING
 
-from mindroom.config.models import effective_model_reference, fallback_references
 from mindroom.history.types import (
     COMPACTION_SUMMARY_MIN_INPUT_TOKENS,
     COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS,
@@ -26,6 +25,7 @@ __all__ = [
     "describe_compaction_unavailability",
     "fork_input_limit_tokens",
     "resolve_history_preparation_inputs",
+    "static_compaction_fallbacks",
 ]
 
 
@@ -242,6 +242,24 @@ def _resolve_summary_input_budget(
     return summary_input_budget_tokens, None
 
 
+def static_compaction_fallbacks(
+    config: Config,
+    compaction: CompactionConfig,
+    primary: str,
+    active: str,
+) -> tuple[str, ...]:
+    """List compaction fallback references that fit the configured summary budget, without live eligibility checks."""
+    candidates = _resolve_compaction_fallbacks(
+        config,
+        compaction,
+        primary,
+        active,
+        config.get_model_context_window(active),
+        config,
+    )
+    return tuple(candidate.model_name for candidate in candidates)
+
+
 def _resolve_compaction_fallbacks(
     config: Config,
     compaction: CompactionConfig,
@@ -250,11 +268,11 @@ def _resolve_compaction_fallbacks(
     active_context_window: int | None,
     active_config: Config,
 ) -> tuple[CompactionFallbackCandidate, ...]:
-    refs = fallback_references(config.models, primary) if primary in config.models else []
-    active_reference = effective_model_reference(active_config.models, active)
+    refs = config.fallback_references(primary) if primary in config.models else []
+    active_reference = active_config.effective_model_reference(active)
     bound_name: str | None = active
     for name in (primary, *refs):
-        equivalent = effective_model_reference(config.models, name) == active_reference
+        equivalent = config.effective_model_reference(name) == active_reference
         if name != active and not equivalent:
             continue
         # Keep the authored position, but don't reuse the turn's provider for a changed route.

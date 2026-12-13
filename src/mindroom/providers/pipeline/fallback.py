@@ -163,7 +163,7 @@ def _log_fallback(failure: tuple[str, ProviderError] | None, *, to_model: str) -
         to_model=to_model,
         error_type=type(error).__name__,
         error_code=error.code,
-        provider_code=error.provider_code,
+        provider_code=redact_sensitive_text(error.provider_code, max_length=120) if error.provider_code else None,
         status_code=error.status_code,
         provider=error.provider,
         error=redact_sensitive_text(str(error), max_length=500),
@@ -294,21 +294,25 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
             excluded_by_size |= target == "context_window"
             continue
         provider, sent = target
-        _log_fallback(failure, to_model=member.name)
-        if saw_reasoning:
-            yield ReasoningReset()
-        committed_output = committed_tool = saw_reasoning = False
+        selected = ModelSelected(
+            identity=provider.identity,
+            model_name=member.name,
+            capabilities=provider.capabilities,
+            login_required_provider=login_required_provider if is_fallback else None,
+        )
+        selection: tuple[StreamEvent, ...] = (ReasoningReset(), selected) if saw_reasoning else (selected,)
+        committed_output = committed_tool = False
         usage = ReportedUsage()
         try:
-            yield ModelSelected(
-                identity=provider.identity,
-                model_name=member.name,
-                capabilities=provider.capabilities,
-                login_required_provider=login_required_provider if is_fallback else None,
-            )
             events = provider.stream(sent)
             async with closing_async_stream(events):
                 async for event in events:
+                    if selection:
+                        _log_fallback(failure, to_model=member.name)
+                        for transition in selection:
+                            yield transition
+                        selection = ()
+                        saw_reasoning = False
                     usage.observe(event)
                     if isinstance(event, TextDelta):
                         committed_output |= bool(event.text)
@@ -333,11 +337,17 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
                         member.name,
                         omitted_optional_tail=request.optional_tail_id is not None and sent.optional_tail_id is None,
                     )
-        except AIPolicyError:
-            # Eligibility can change again while this fallback prepares or retries its request.
-            if not is_fallback or committed_output or committed_tool or saw_reasoning:
+        except (AIPolicyError, ProviderError) as error:
+            # A fallback denied before its first event never took over from the preceding route.
+            if isinstance(error, AIPolicyError) and is_fallback and selection:
+                continue
+            if selection:
+                _log_fallback(failure, to_model=member.name)
+                for transition in selection:
+                    yield transition
+                saw_reasoning = False
+            if isinstance(error, AIPolicyError):
                 raise
-        except ProviderError as error:
             # Local tool calls are only executed once a completed turn accepts them.
             refusal = _is_refusal(error)
             committed = committed_output or (committed_tool and not refusal)

@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Annotated, Literal, Self
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from mindroom.agent_loop.helper import complete_prompt
+from mindroom.agent_loop.helper import complete_prompt_with_failed_usage
 from mindroom.ai_policy import AIPolicyError, is_model_allowed
 from mindroom.api.app_state import app_state
 from mindroom.api.composer_access import authorize_composer_user
@@ -348,7 +348,7 @@ async def rewrite_composer_text(
                     budget_monitor=editor.monitor,
                     fallback_models=fallbacks,
                 )
-                result = await complete_prompt(
+                result = await complete_prompt_with_failed_usage(
                     provider,
                     _prompt(payload),
                     instructions=(_INSTRUCTIONS, _FIX if payload.mode == "fix" else _PROMPT),

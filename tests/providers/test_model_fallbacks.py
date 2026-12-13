@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Literal, Never, cast
@@ -15,11 +16,13 @@ import pytest
 from pydantic import ValidationError
 from structlog.testing import capture_logs
 
+from mindroom.agent_loop.helper import complete_prompt_with_failed_usage
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import AgentSpec, RunContext, UnstoredSession
 from mindroom.ai_run_metadata import build_ai_run_metadata_content
 from mindroom.budgets.pricing import model_prices
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing, ReasoningConfig
@@ -65,6 +68,7 @@ from mindroom.llm.provider import (
 )
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import MessageMetrics, TokenCounts
+from mindroom.providers import registry
 from mindroom.providers.anthropic.prompt_cache import prepare_request_body
 from mindroom.providers.credentials import model_with_dashboard_key
 from mindroom.providers.errors import classify_provider_error
@@ -85,6 +89,7 @@ from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.providers.registry import _fallback_chain, build_model_provider, build_single_model_provider
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
+from mindroom.tool_system.runtime_context import live_config_context
 from mindroom.usage.settlement import price_run_usage
 from tests.fakes.request_sizing import PlainRequestSizing
 from tests.fakes.token_counter import fake_token_counter
@@ -100,6 +105,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.llm.events import RunEvent
     from mindroom.llm.provider import ModelProvider, StreamEvent, TokenCounter
+    from mindroom.llm.usage import HelperUsage
 
 type _Step = StreamEvent | BaseException | Callable[[], None]
 
@@ -209,11 +215,7 @@ async def _persisted_run(
         persist=persist,
         request_template=EMPTY_REQUEST,
     )
-    if raises is not None:
-        with pytest.raises(raises):
-            async for _ in stream:
-                pass
-    else:
+    with pytest.raises(raises) if raises is not None else nullcontext():
         async for event in stream:
             if events is not None:
                 events.append(event)
@@ -237,6 +239,89 @@ async def test_a_quota_failure_fails_over_to_the_chain_in_order_and_logs_it() ->
     ]
     assert used == [("merlin", "codex", "ProviderError"), ("codex", "bedrock", "ProviderUnavailable")]
     assert all(log["log_level"] == "warning" for log in logs if log["event"] == "model_fallback_used")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "logged_code"),
+    [("content_filter", "content_filter"), ("https://tester:fake-password@example.test", "https://***@example.test")],
+    ids=["safeguard-code", "redacted-diagnostic"],
+)
+async def test_fallback_logs_only_the_redacted_provider_code(code: str, logged_code: str) -> None:
+    primary = _Model("primary", [[ModelSafeguardRefusal(provider="Anthropic", provider_code=code)]])
+    backup = _Model("backup", [_answer("backup")])
+
+    with capture_logs() as logs:
+        await drain(_with_fallbacks(primary, backup), _request())
+
+    [fallback_log] = [log for log in logs if log["event"] == "model_fallback_used"]
+    assert fallback_log["provider_code"] == logged_code
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller", ["model-loop", "helper"])
+async def test_pre_output_policy_denial_does_not_take_over_from_a_billed_refusal(
+    caller: str,
+    runtime_paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    billed = MessageMetrics(tokens=TokenCounts(input_tokens=12, output_tokens=3).with_totals())
+    refusal = ModelSafeguardRefusal(provider="Anthropic", usage=billed)
+    alpha = _Model("alpha", [[ReasoningDelta("Abandoned thought."), refusal]])
+    alpha.identity = ModelIdentity(id="alpha-id", provider=refusal.provider)
+    beta = _Model("beta", [_answer("beta")])
+    config = Config(
+        models={
+            "alpha": ModelConfig(provider="anthropic", id=alpha.identity.id, tags=["local"], fallbacks=["beta"]),
+            "beta": ModelConfig(provider="openai", id=beta.identity.id, tags=["cloud"]),
+        },
+    )
+    restricted = config.model_copy(update={"ai_policy": AIPolicyConfig(default=["local"])})
+    live = config
+
+    def build_adapter(model: ModelConfig, *_args: object, **_kwargs: object) -> ModelProvider:
+        nonlocal live
+        if model.id == beta.identity.id:
+            # Reload after beta passed the chain's eligibility check, but before its stream guard checks again.
+            live = restricted
+            return beta
+        assert model.id == alpha.identity.id
+        return alpha
+
+    monkeypatch.setattr(registry, "_build_adapter", build_adapter)
+    provider = build_model_provider(config, runtime_paths, "alpha")
+
+    with live_config_context(lambda: live):
+        if caller == "model-loop":
+            events: list[RunEvent] = []
+            record = await _persisted_run(provider, raises=ModelSafeguardRefusal, events=events)
+            assert not any(isinstance(event, ReasoningReset) for event in events)
+            metadata = build_ai_run_metadata_content(
+                config,
+                record,
+                model_name="alpha",
+                session_id="session",
+                status=RunStatus.error,
+            )[AI_RUN_METADATA_KEY]
+            model = metadata["model"]
+            assert (model["config"], model["provider"], model["id"]) == ("alpha", "Anthropic", "alpha-id")
+            assert metadata["usage"]["total_tokens"] == billed.tokens.total_tokens
+            metrics = record.metrics
+            assert metrics is not None
+        else:
+            failed: list[HelperUsage] = []
+            with pytest.raises(ModelSafeguardRefusal) as raised:
+                await complete_prompt_with_failed_usage(provider, "Draft", on_failed_usage=failed.append)
+            assert raised.value is refusal
+            [reported] = failed
+            assert (reported.provider, reported.model) == ("Anthropic", "alpha-id")
+            metrics = reported.metrics
+
+    assert live is restricted
+    assert not beta.requests
+    assert metrics.tokens == billed.tokens
+    [detail] = (metrics.details or {})["model"]
+    assert (detail.provider, detail.id, detail.tokens) == ("Anthropic", "alpha-id", billed.tokens)
 
 
 @pytest.mark.parametrize(
